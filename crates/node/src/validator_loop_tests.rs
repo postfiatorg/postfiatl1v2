@@ -5098,7 +5098,7 @@ fn enter_height_refreshes_carryover_pending_entries_to_next_height_leader() {
     for (peer, rx) in &receivers {
         if peer == &leader_h1 {
             match rx.try_recv() {
-                Ok(PeerJob::Share(entries)) => {
+                Ok(PeerJob::Share(entries, _)) => {
                     assert_eq!(mempool_tx_ids(&entries), vec![carryover_tx.tx_id.clone()]);
                 }
                 Ok(PeerJob::Timeout(_)) => {
@@ -5748,7 +5748,10 @@ fn wc1_view_growth_and_isolated_timeout_queue() {
     workers.senders.insert("v".into(), bulk);
     workers.priority.insert("v".into(), priority);
     for _ in 0..2 {
-        workers.send("v", PeerJob::Share(postfiat_types::MempoolState::empty()));
+        workers.send(
+            "v",
+            PeerJob::Share(postfiat_types::MempoolState::empty(), Instant::now()),
+        );
     }
     workers.broadcast_timeout(&ValidatorLoopTimeoutBody {
         votes: vec![],
@@ -5814,6 +5817,7 @@ fn wc1_signed_pull_survives_endpoint_change_and_rejects_tampering() {
             &routes,
             &local,
             &serde_json::to_string(r).unwrap(),
+            None,
         )
     };
     dispatch(&mut out, &req).unwrap();

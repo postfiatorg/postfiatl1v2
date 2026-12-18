@@ -105,9 +105,11 @@ A **signed envelope** is a request with a signature over its frame and network c
 | Prepare and Precommit vote requests | Profile nodes share a sealed round session. Legacy nodes sign requests over plain TCP. |
 | Certified batch delivery | Profile nodes seal for a member of the next block's roster. For a removed member, signed plain delivery is allowed only for an earlier certified height at which it was a member. Other out-of-roster deliveries fail. Legacy delivery uses a signed envelope. |
 | Late attendance vote | Signed one-shot TCP by default. `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session` requires registered profile links and a v2 hello. It uses a separate session with a five-second deadline including setup. Failure does not trigger a plain retry. |
+| Transaction copy to each peer | Signed one-shot TCP by default. `POSTFIAT_VALIDATOR_TX_SHARE=session` sends it on a separate v2 session, with one deadline per copy and at most five seconds per exchange. A receiver takes it only with `POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT=session` (implied by the send setting); otherwise it closes the connection as before. Both settings require registered profile links and a v2 hello. A peer whose last two session exchanges were closed without an answer gets the signed copy for ten minutes; those signatures are made one at a time. See the [safety note](tx-share-over-session-v1.md). |
+| Timeout votes and batch pulls | Signed one-shot TCP. The sealed handler refuses them. |
 | History reads, health and remote proposals | Signed requests outside the sealed channel. History replies rely on request matching and block verification. |
 
-For vote, batch and attendance requests the receiver checks schema, topology, topic, destination and payload. Outside a session it requires envelope authentication. Inside a session it requires the authenticated peer as sender and rejects an extra envelope signature. Those three request types are the only ones the sealed handler accepts.
+For vote, batch, attendance and transaction copy requests the receiver checks schema, topology, topic, destination and payload. Outside a session it requires envelope authentication. Inside a session it requires the authenticated peer as sender and rejects an extra envelope signature. Those four request types are the only ones the sealed handler accepts, and the fourth only on a v2 session of a validator that has the accept setting.
 
 ### R6. Verify the right key
 

@@ -531,6 +531,24 @@ pub(crate) fn is_validator_loop_schema(schema: &str) -> bool {
     )
 }
 
+/// The one validator-loop message a validator session carries: a transaction
+/// copy. Timeout votes and batch pulls keep their link-key signature.
+#[cfg(any(test, feature = "new-devnet-accounts"))]
+pub(crate) fn session_carries(schema: &str) -> bool {
+    schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA
+}
+
+/// Whether this validator takes a transaction copy on a session: its loop
+/// runs and started with `POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT=session`, or
+/// sends copies on sessions itself. Unset, the answer is no, and the
+/// listener treats such a copy as it did before the setting existed.
+#[cfg(feature = "new-devnet-accounts")]
+pub(crate) fn session_copies_accepted(data_dir: &Path) -> bool {
+    lookup_inbox(data_dir)
+        .and_then(|inbox| inbox.send_path.get().copied())
+        .is_some_and(|settings| settings.tx_share_accept)
+}
+
 fn topic_for_schema(schema: &str) -> Option<&'static str> {
     match schema {
         PULL_SCHEMA => Some("validator_loop_batch_pull"),
@@ -570,9 +588,12 @@ fn send_validator_loop_message(
     let auth = if options.skip_signature {
         None
     } else {
-        Some(options.timed_sign(|| {
-            sign_transport_envelope_auth(data_dir, topology, local_node_id, &frame)
-        })?)
+        let sign = || sign_transport_envelope_auth(data_dir, topology, local_node_id, &frame);
+        Some(if schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA {
+            options.sign_copy(data_dir, sign)?
+        } else {
+            options.timed_sign(sign)?
+        })
     };
     let envelope = ValidatorLoopEnvelope {
         schema: schema.to_string(),
@@ -604,10 +625,13 @@ fn send_validator_loop_message(
             }
         }
     }
+    // A copy with a deadline of its own gets what is left of it at each
+    // step; without one these are `timeout_ms`, as before.
+    let dial_ms = options.step_timeout_ms(timeout_ms)?;
     let stream = options.timed(send_path::SendStep::Connect, || {
-        connect_transport_stream(&address, timeout_ms, "validator loop dial")
+        connect_transport_stream(&address, dial_ms, "validator loop dial")
     })?;
-    set_stream_timeout(&stream, timeout_ms)?;
+    set_stream_timeout(&stream, options.step_timeout_ms(timeout_ms)?)?;
     options.timed(send_path::SendStep::Write, || {
         write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)
     })?;
@@ -621,30 +645,89 @@ fn send_validator_loop_message(
             }),
         );
     }
+    let read_deadline = options.deadline;
     let line = options
         .timed(send_path::SendStep::Answer, || {
-            read_transport_line_detailed(&stream, "validator loop ack read", None, Some(stopping))
+            read_transport_line_detailed(
+                &stream,
+                "validator loop ack read",
+                read_deadline,
+                Some(stopping),
+            )
         })
         .map_err(TransportLineReadError::into_message)?;
     let _ = stream.shutdown(std::net::Shutdown::Both);
-    if let Ok(error) = serde_json::from_str::<serde_json::Value>(&line) {
-        if error.get("schema").and_then(serde_json::Value::as_str)
-            != Some(VALIDATOR_LOOP_ACK_SCHEMA)
-        {
-            return Err(format!(
-                "validator loop peer `{target}` refused: {}",
-                transport_text(line.trim(), TRANSPORT_DETAIL_BYTES)
-            ));
+    validator_loop_ack_from_line(&line, target, local_node_id, &envelope.frame.message_id)
+        .map_err(AckError::into_message)
+}
+
+/// Why a peer's answer is not an ack for the message it answers.
+enum AckError {
+    /// The service's typed refusal line. `busy` is read from the refusal's
+    /// own `error` field, in full: the peer's store had another writer.
+    Refused {
+        message: String,
+        #[cfg_attr(
+            all(not(test), not(feature = "new-devnet-accounts")),
+            expect(dead_code, reason = "only a session copy acts on a busy refusal")
+        )]
+        busy: bool,
+    },
+    /// Another JSON line that is not an ack.
+    NotAnAck(String),
+    /// Not JSON, not an ack, or an ack for another message or validator.
+    Malformed(String),
+}
+
+impl AckError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Refused { message, .. } | Self::NotAnAck(message) | Self::Malformed(message) => {
+                message
+            }
         }
     }
-    let mut ack: ValidatorLoopAck = serde_json::from_str(&line)
-        .map_err(|error| format!("validator loop ack parse failed: {error}"))?;
-    if ack.from != target || ack.to != local_node_id || ack.message_id != envelope.frame.message_id
-    {
-        return Err(format!(
+}
+
+/// The peer's one-line answer to a validator-loop message: its ack, checked
+/// against the message it answers, or why it is not one.
+fn validator_loop_ack_from_line(
+    line: &str,
+    target: &str,
+    local_node_id: &str,
+    message_id: &str,
+) -> Result<ValidatorLoopAck, AckError> {
+    if let Ok(error) = serde_json::from_str::<serde_json::Value>(line) {
+        let schema = error.get("schema").and_then(serde_json::Value::as_str);
+        if schema != Some(VALIDATOR_LOOP_ACK_SCHEMA) {
+            let message = format!(
+                "validator loop peer `{target}` refused: {}",
+                transport_text(line.trim(), TRANSPORT_DETAIL_BYTES)
+            );
+            return Err(
+                if schema == Some("postfiat-transport-validator-serve-rejection-v1") {
+                    // The field itself, not the shortened text above: the
+                    // listener marks a busy store by this name in `error`
+                    // (`transport_store_busy`).
+                    let busy = error
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|reason| reason.contains("storage_writer_busy"));
+                    AckError::Refused { message, busy }
+                } else {
+                    AckError::NotAnAck(message)
+                },
+            );
+        }
+    }
+    let mut ack: ValidatorLoopAck = serde_json::from_str(line).map_err(|error| {
+        AckError::Malformed(format!("validator loop ack parse failed: {error}"))
+    })?;
+    if ack.from != target || ack.to != local_node_id || ack.message_id != message_id {
+        return Err(AckError::Malformed(format!(
             "validator loop ack from `{}` is misaddressed",
             transport_text(&ack.from, TRANSPORT_KIND_BYTES)
-        ));
+        )));
     }
     ack.detail.truncate(4);
     for detail in &mut ack.detail {
@@ -654,14 +737,260 @@ fn send_validator_loop_message(
     Ok(ack)
 }
 
+/// What a sealed answer to a session copy means for the sender: a typed
+/// refusal is terminal unless it says the peer's store is busy; anything
+/// else that is not an ack for this copy is a protocol error.
+#[cfg(any(test, feature = "new-devnet-accounts"))]
+fn session_copy_answer(
+    line: &str,
+    target: &str,
+    local_node_id: &str,
+    message_id: &str,
+) -> Result<ValidatorLoopAck, send_path::SessionSendError> {
+    use send_path::SessionSendError;
+    validator_loop_ack_from_line(line, target, local_node_id, message_id).map_err(|error| {
+        match error {
+            AckError::Refused {
+                message,
+                busy: true,
+            } => SessionSendError::Busy(message),
+            AckError::Refused { message, .. } => SessionSendError::Refused(message),
+            AckError::NotAnAck(message) | AckError::Malformed(message) => {
+                SessionSendError::Protocol(message)
+            }
+        }
+    })
+}
+
+/// Sends one transaction copy to `target` over the copies' validator session
+/// (`POSTFIAT_VALIDATOR_TX_SHARE=session`). The envelope is the one the
+/// signed path sends, without its signature: the session authenticates the
+/// sender (docs/specs/tx-share-over-session-v1.md). No link-key signature is
+/// made and no connection is opened while a session to the peer is open.
+/// The exchange ends by `options.deadline`.
+#[cfg(feature = "new-devnet-accounts")]
+fn send_tx_share_on_session(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_node_id: &str,
+    target: &str,
+    body_json: &str,
+    options: &mut send_path::SendOptions,
+) -> Result<ValidatorLoopAck, send_path::SessionSendError> {
+    use send_path::SessionSendError;
+    let deadline = options
+        .deadline
+        .ok_or_else(|| SessionSendError::Failed("a session copy needs a deadline".to_string()))?;
+    let frame = frame_message(
+        &network_domain_from_topology(topology),
+        local_node_id.to_string(),
+        Some(target.to_string()),
+        VALIDATOR_LOOP_TX_SHARE_TOPIC,
+        body_json.as_bytes(),
+    )
+    .map_err(|error| SessionSendError::Failed(format!("validator loop frame failed: {error}")))?;
+    options.note_message_id(&frame.message_id);
+    let message_id = frame.message_id.clone();
+    let envelope = ValidatorLoopEnvelope {
+        schema: VALIDATOR_LOOP_TX_SHARE_SCHEMA.to_string(),
+        topology_id: topology.topology_id.clone(),
+        frame,
+        auth: None,
+        body_json: body_json.to_string(),
+    };
+    let envelope_json = serde_json::to_string(&envelope).map_err(|error| {
+        SessionSendError::Failed(format!(
+            "validator loop envelope serialization failed: {error}"
+        ))
+    })?;
+    trace_hop(
+        data_dir,
+        local_node_id,
+        "forward_sent",
+        serde_json::json!({
+            "to": target, "message_id": message_id, "forward_sent_ms": unix_ms()
+        }),
+    );
+    let (line, connect_ms, write_ms, read_ms) = crate::transport_runtime::tx_share_on_session(
+        data_dir,
+        topology,
+        local_node_id,
+        target,
+        &envelope_json,
+        deadline,
+    )
+    .map_err(|error| match error {
+        crate::transport_runtime::SessionExchangeError::Unreachable(message) => {
+            SessionSendError::Unreachable(message)
+        }
+        crate::transport_runtime::SessionExchangeError::NotTaken(message) => {
+            SessionSendError::NotTaken(message)
+        }
+        crate::transport_runtime::SessionExchangeError::Failed(message) => {
+            SessionSendError::Failed(message)
+        }
+    })?;
+    options.note_session_exchange(connect_ms, write_ms, read_ms);
+    session_copy_answer(&line, target, local_node_id, &message_id)
+}
+
+#[cfg(not(feature = "new-devnet-accounts"))]
+fn send_tx_share_on_session(
+    _: &Path,
+    _: &NetworkTopology,
+    _: &str,
+    _: &str,
+    _: &str,
+    _: &mut send_path::SendOptions,
+) -> Result<ValidatorLoopAck, send_path::SessionSendError> {
+    Err(send_path::SessionSendError::Failed(
+        "validator sessions need the new-devnet-accounts build".to_string(),
+    ))
+}
+
+/// What a sending thread needs for one copy.
+struct CopyTarget<'a> {
+    data_dir: &'a Path,
+    topology: &'a NetworkTopology,
+    local: &'a str,
+    target: &'a str,
+    timeout_ms: u64,
+    stopping: &'a AtomicBool,
+    events: &'a LoopEventLog,
+    settings: send_path::SendPathSettings,
+    /// When the job was put in the queue and when this thread took it.
+    queued: (Instant, Instant),
+}
+
+impl CopyTarget<'_> {
+    fn timing_event(&self, options: &send_path::SendOptions, ok: bool) {
+        if let Some(fields) = options.event_fields(self.target, ok) {
+            write_loop_event(
+                self.events,
+                self.local,
+                send_path::SEND_TIMINGS_EVENT,
+                fields,
+            );
+        }
+    }
+
+    /// Waits before the next try, never past `deadline`; false when the
+    /// workers are stopping or the deadline has come.
+    fn pause(&self, delay: Duration, deadline: Instant) -> bool {
+        let until = (Instant::now() + delay).min(deadline);
+        while Instant::now() < until && !self.stopping.load(Ordering::Acquire) {
+            thread::park_timeout(until.saturating_duration_since(Instant::now()));
+        }
+        !self.stopping.load(Ordering::Acquire) && Instant::now() < deadline
+    }
+
+    /// One transaction copy under `POSTFIAT_VALIDATOR_TX_SHARE=session`.
+    ///
+    /// The copy has one deadline, `timeout_ms` from the moment its thread
+    /// takes it. Every session exchange, every pause between tries and the
+    /// signed fallback get what is left of it.
+    ///
+    /// The copy goes on the session, up to `SESSION_SHARE_ATTEMPTS` times
+    /// while the failure is transient. A terminal refusal and a protocol
+    /// error end it at once. A peer that is down, slow, or refuses costs no
+    /// link-key signature. Only a peer in the `Signed` state of
+    /// `SessionShareState` gets the signed copy of today, and those
+    /// signatures are made one at a time across all peers
+    /// (`SendOptions::sign_copy`).
+    fn send_share_session_first(
+        &self,
+        body: &str,
+        tx_ids: Option<Vec<String>>,
+        state: &mut send_path::SessionShareState,
+    ) -> Result<ValidatorLoopAck, String> {
+        use send_path::{SessionSendError, SharePath};
+        let schema = VALIDATOR_LOOP_TX_SHARE_SCHEMA;
+        let deadline = self.queued.1 + Duration::from_millis(self.timeout_ms);
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let mut options =
+                send_path::SendOptions::for_message(self.settings, schema, tx_ids.clone())
+                    .on_path(state.route(Instant::now()));
+            options.deadline = Some(deadline);
+            options.queued = Some(self.queued);
+            options.attempt = attempt;
+            if options.path == SharePath::SignedFallback {
+                let result = send_validator_loop_message(
+                    self.data_dir,
+                    self.topology,
+                    self.local,
+                    self.target,
+                    schema,
+                    body,
+                    self.timeout_ms,
+                    self.stopping,
+                    &mut options,
+                );
+                self.timing_event(&options, result.is_ok());
+                return result;
+            }
+            let sent = send_tx_share_on_session(
+                self.data_dir,
+                self.topology,
+                self.local,
+                self.target,
+                body,
+                &mut options,
+            );
+            self.timing_event(&options, sent.is_ok());
+            let error = match sent {
+                Ok(ack) => {
+                    state.record(send_path::ShareOutcome::Answered, Instant::now());
+                    return Ok(ack);
+                }
+                Err(error) => error,
+            };
+            let judged_old = state.record(error.outcome(), Instant::now());
+            if let SessionSendError::Protocol(message) = &error {
+                write_loop_event(
+                    self.events,
+                    self.local,
+                    "tx_share_protocol_error",
+                    serde_json::json!({ "to": self.target, "error": message }),
+                );
+            }
+            if !error.transient() {
+                return Err(error.message().to_string());
+            }
+            if judged_old {
+                write_loop_event(
+                    self.events,
+                    self.local,
+                    "tx_share_session_unsupported",
+                    serde_json::json!({ "to": self.target, "error": error.message() }),
+                );
+                // The next pass sends this copy the signed way.
+                continue;
+            }
+            if attempt >= send_path::SESSION_SHARE_ATTEMPTS
+                || !self.pause(reconnect_delay(attempt), deadline)
+            {
+                return Err(error.message().to_string());
+            }
+        }
+    }
+}
+
 /// Called by the transport service for the two validator-loop schemas. The
 /// envelope must be signed by a validator in the topology and addressed here.
+///
+/// `session_peer` is the authenticated peer of the validator session that
+/// carried the line, if one did. A transaction copy on a session needs no
+/// link-key signature (`send_path::check_session_copy`); everything after
+/// that check, the queue and the admission, is the same either way.
 pub(crate) fn handle_validator_loop_line(
     stream: &mut impl std::io::Write,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
     line: &str,
+    session_peer: Option<&str>,
 ) -> Result<(), String> {
     let envelope: ValidatorLoopEnvelope = serde_json::from_str(line)
         .map_err(|error| format!("validator loop envelope parse failed: {error}"))?;
@@ -697,7 +1026,22 @@ pub(crate) fn handle_validator_loop_line(
     ) {
         return Err("validator loop envelope payload does not match its frame".to_string());
     }
-    if !send_path::unsigned_tx_share_accepted(
+    if let Some(session_peer) = session_peer {
+        send_path::check_session_copy(
+            &envelope.schema,
+            envelope.auth.is_some(),
+            &envelope.frame.from,
+            session_peer,
+            lookup_inbox(data_dir)
+                .and_then(|inbox| inbox.send_path.get().copied())
+                .is_some_and(|settings| settings.tx_share_accept),
+        )?;
+        send_path::check_session_copy_size(
+            line.len(),
+            &envelope.frame.from,
+            transport_frame_limit(data_dir),
+        )?;
+    } else if !send_path::unsigned_tx_share_accepted(
         &envelope.schema,
         envelope.auth.is_some(),
         &topology.chain_id,
@@ -1319,7 +1663,8 @@ fn reconnect_delay(failures: u32) -> Duration {
 }
 
 enum PeerJob {
-    Share(postfiat_types::MempoolState),
+    /// The entries and the moment they were put in the queue.
+    Share(postfiat_types::MempoolState, Instant),
     Timeout(String),
 }
 
@@ -1359,6 +1704,7 @@ impl PeerWorkers {
                 handles.push(thread::spawn(move || {
                     let mut failures = 0u32;
                     let mut retry_at = Instant::now();
+                    let mut session_state = send_path::SessionShareState::default();
                     while let Ok(job) = receiver.recv() {
                         while Instant::now() < retry_at && !stopping.load(Ordering::Acquire) {
                             thread::park_timeout(retry_at.saturating_duration_since(Instant::now()));
@@ -1366,8 +1712,13 @@ impl PeerWorkers {
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
+                        let taken = Instant::now();
+                        let queued = match &job {
+                            PeerJob::Share(_, queued) => *queued,
+                            PeerJob::Timeout(_) => taken,
+                        };
                         let (schema, body, label, tx_ids) = match job {
-                            PeerJob::Share(entries) => {
+                            PeerJob::Share(entries, _) => {
                                 let count = entries.len();
                                 let tx_ids = settings.timers.then(|| mempool_tx_ids(&entries));
                                 match serde_json::to_string(&ValidatorLoopTxShareBody { entries }) {
@@ -1387,27 +1738,40 @@ impl PeerWorkers {
                                 None,
                             ),
                         };
-                        let mut options =
-                            send_path::SendOptions::for_message(settings, schema, tx_ids);
-                        let result = send_validator_loop_message(
-                            &data_dir,
-                            &topology,
-                            &local,
-                            &target,
-                            schema,
-                            &body,
+                        let copy = CopyTarget {
+                            data_dir: &data_dir,
+                            topology: &topology,
+                            local: &local,
+                            target: &target,
                             timeout_ms,
-                            &stopping,
-                            &mut options,
-                        );
-                        if let Some(fields) = options.event_fields(&target, result.is_ok()) {
-                            write_loop_event(
-                                &events,
+                            stopping: &stopping,
+                            events: &events,
+                            settings,
+                            queued: (queued, taken),
+                        };
+                        let result = if settings.tx_share_session
+                            && schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA
+                        {
+                            copy.send_share_session_first(&body, tx_ids, &mut session_state)
+                        } else {
+                            let mut options =
+                                send_path::SendOptions::for_message(settings, schema, tx_ids);
+                            options.queued = Some((queued, taken));
+                            options.attempt = 1;
+                            let result = send_validator_loop_message(
+                                &data_dir,
+                                &topology,
                                 &local,
-                                send_path::SEND_TIMINGS_EVENT,
-                                fields,
+                                &target,
+                                schema,
+                                &body,
+                                timeout_ms,
+                                &stopping,
+                                &mut options,
                             );
-                        }
+                            copy.timing_event(&options, result.is_ok());
+                            result
+                        };
                         if let Err(error) = result {
                             failures = failures.saturating_add(1);
                             retry_at = Instant::now() + reconnect_delay(failures);
@@ -1437,7 +1801,7 @@ impl PeerWorkers {
     fn send(&self, peer: &str, job: PeerJob) {
         let queue = match &job {
             PeerJob::Timeout(_) => &self.priority,
-            PeerJob::Share(_) => &self.senders,
+            PeerJob::Share(..) => &self.senders,
         };
         if let Some(sender) = queue.get(peer) {
             // A full queue drops the job: the peer is slow or down, and the
@@ -1451,7 +1815,7 @@ impl PeerWorkers {
             return;
         }
         for chunk in chunk_mempool(entries) {
-            self.send(peer, PeerJob::Share(chunk));
+            self.send(peer, PeerJob::Share(chunk, Instant::now()));
         }
     }
 
@@ -1932,6 +2296,14 @@ pub(crate) fn run_validator_loop(
     // Resolved once, here: nothing on the message path reads the environment.
     let send_path_settings = send_path::SendPathSettings::from_env(&topology.chain_id);
     send_path_settings.announce();
+    if let Some(setting) = send_path_settings.session_setting() {
+        crate::transport_runtime::check_tx_share_session_fits_chain(
+            &setting,
+            &config.data_dir,
+            &topology,
+            &local_status.node_id,
+        )?;
+    }
     let inbox = register_inbox(
         &config.data_dir,
         config.heartbeat_interval_ms,
@@ -2015,6 +2387,15 @@ pub(crate) fn run_validator_loop(
                 "max_block_bytes": config.max_block_bytes,
             }),
         );
+        if send_path_settings.tx_share_session || send_path_settings.tx_share_accept {
+            runtime.event(
+                "send_path_settings",
+                serde_json::json!({
+                    "tx_share": if send_path_settings.tx_share_session { "session" } else { "signed" },
+                    "tx_share_accept": send_path_settings.tx_share_accept,
+                }),
+            );
+        }
         let now = Instant::now();
         let mut state = LoopState {
             height: 0,

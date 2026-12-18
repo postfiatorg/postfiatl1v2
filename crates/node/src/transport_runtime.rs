@@ -2360,6 +2360,12 @@ static OVERSIZED_ANSWERS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new())
 #[cfg(test)]
 static FAILED_REPLIES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
+/// Test hook: as `FAILED_REPLIES`, set from outside this module.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+pub(super) fn fail_next_reply_for_test(data_dir: &Path) {
+    FAILED_REPLIES.lock().unwrap().insert(data_dir.to_path_buf());
+}
+
 fn transport_validator_request_limit(_data_dir: &Path) -> u64 {
     #[cfg(test)]
     if let Some(limit) = REQUEST_LIMITS.lock().unwrap().get(_data_dir) {
@@ -2688,12 +2694,24 @@ fn handle_transport_validator_connection(
         #[cfg(feature = "new-devnet-accounts")]
         let line = if let Some(channel) = session.as_mut() {
             let opened = channel.open(&line, frame_limit)?;
-            if !matches!(
-                transport_envelope_schema(&opened)?.as_str(),
-                TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
-                    | TRANSPORT_BATCH_SCHEMA
-                    | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
-            ) {
+            let opened_kind = transport_envelope_schema(&opened)?;
+            // A payment copy is the one validator-loop message a session
+            // carries, and only where this validator's loop runs with
+            // `POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT=session` (or sends copies on
+            // sessions itself) and the session was set up with a v2 hello.
+            // Anywhere else it is refused as before this setting existed
+            // (docs/specs/tx-share-over-session-v1.md).
+            let session_tx_share = crate::validator_loop::session_carries(&opened_kind)
+                && channel.is_v2()
+                && crate::validator_loop::session_copies_accepted(&data_dir);
+            if !session_tx_share
+                && !matches!(
+                    opened_kind.as_str(),
+                    TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+                        | TRANSPORT_BATCH_SCHEMA
+                        | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+                )
+            {
                 return Err("unexpected validator vote session request".into());
             }
             session_confirmed = true;
@@ -3136,8 +3154,9 @@ fn handle_transport_validator_connection(
                     &topology,
                     &local_status,
                     &line,
+                    peer.as_deref(),
                 ) {
-                    record_transport_validator_rejection(
+                    let written = record_transport_validator_rejection(
                         &mut writer,
                         &data_dir,
                         &topology,
@@ -3148,6 +3167,11 @@ fn handle_transport_validator_connection(
                         &event_writer,
                         &shared_state,
                     )?;
+                    // A payment copy refused on a session keeps the session
+                    // once its whole refusal went out, as a refused relay.
+                    if in_session && written && !reply_failed.get() {
+                        continue;
+                    }
                     break;
                 }
             }
@@ -3585,6 +3609,96 @@ fn late_vote_relay_on_session(
     _: &str,
 ) -> Result<String, String> {
     Err("validator sessions need the new-devnet-accounts build".to_string())
+}
+
+/// The whole exchange of one payment copy on a session, dial and set-up
+/// included, ends by this deadline, as the attendance relay's.
+#[cfg(feature = "new-devnet-accounts")]
+const TX_SHARE_SESSION_DEADLINE_MS: u64 = 5_000;
+
+/// `POSTFIAT_VALIDATOR_TX_SHARE=session` needs registered profile links on
+/// this chain and a v2 hello: without the first no session can open, and a
+/// v1 hello signs with the SLH-DSA link key, so the first payment after a
+/// start would make one slow signature per peer at once. The validator loop
+/// does not start with either missing.
+pub(super) fn check_tx_share_session_fits_chain(
+    setting: &str,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local: &str,
+) -> Result<(), String> {
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let hello = transport_session::HelloMode::from_env()?;
+        if hello == transport_session::HelloMode::V1 {
+            return Err(format!(
+                "{setting} needs {}=v2 or v2-only, not v1",
+                transport_session::HELLO_ENV
+            ));
+        }
+        current_session_link(data_dir, topology, local)
+            .map(drop)
+            .map_err(|error| format!("{setting} cannot be used on this chain: {error}"))
+    }
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    {
+        let _ = (data_dir, topology, local);
+        Err(format!("{setting} needs a build with validator sessions"))
+    }
+}
+
+/// Sends one payment copy to `target` on the copies' own validator session,
+/// opening one when none is usable, and returns the peer's one-line answer
+/// (an ack or a refusal) with the connect, write and read times. No link-key
+/// signature is made here.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn tx_share_on_session(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local: &str,
+    target: &str,
+    envelope_json: &str,
+    job_deadline: Instant,
+) -> Result<(String, f64, f64, f64), SessionExchangeError> {
+    let peer = topology.peer(target).ok_or_else(|| {
+        SessionExchangeError::Failed(format!("target `{target}` is not in topology"))
+    })?;
+    let address = socket_address(&peer.host, peer.p2p_port);
+    // One try gets what is left of the copy's own deadline, and never more
+    // than the deadline of a single exchange.
+    let left = job_deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .min(u128::from(TX_SHARE_SESSION_DEADLINE_MS)) as u64;
+    if left == 0 {
+        return Err(SessionExchangeError::Failed(
+            "the copy's deadline passed before the session exchange".to_string(),
+        ));
+    }
+    let timeout = left;
+    profile_session_exchange_classified(
+        SessionPurpose::Share,
+        data_dir,
+        topology,
+        (local, target, &address),
+        envelope_json,
+        (timeout, timeout),
+        Some(Instant::now() + Duration::from_millis(timeout)),
+        transport_frame_limit(data_dir),
+        Duration::from_millis(TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS),
+    )
+}
+
+/// Sessions this data directory holds open for payment copies, by peer.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+pub(super) fn tx_share_sessions_for_test(data_dir: &Path) -> Vec<(String, u64)> {
+    validator_session_pool()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| id.0 == data_dir && id.5 == SessionPurpose::Share)
+        .map(|(id, link)| (id.3.clone(), link.requests))
+        .collect()
 }
 
 static PENDING_ATTENDANCE_BROADCASTS: Mutex<Vec<std::thread::JoinHandle<()>>> =
@@ -5819,6 +5933,9 @@ type ValidatorSessionPool = std::collections::HashMap<
 enum SessionPurpose {
     Round,
     Relay,
+    /// Payment copies (`POSTFIAT_VALIDATOR_TX_SHARE=session`): a copy never
+    /// takes the round's session out of the pool while a vote request needs it.
+    Share,
 }
 
 #[cfg(feature = "new-devnet-accounts")]
@@ -5895,9 +6012,68 @@ fn profile_transport_exchange_aged(
     )
 }
 
+/// Sessions kept open for payment copies, across all peers of this process.
+/// One over the limit is closed after its exchange and opened again for the
+/// next copy; it never takes a place from a round or relay session.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) const SHARE_SESSION_POOL_LIMIT: usize = 64;
+
+/// Whether a session is kept after its exchange. `copies` of the `kept`
+/// sessions are for payment copies. Rounds and relays have 128 places, as
+/// before; copies have `SHARE_SESSION_POOL_LIMIT` of their own.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn session_pool_has_room(for_copies: bool, copies: usize, kept: usize) -> bool {
+    if for_copies {
+        copies < SHARE_SESSION_POOL_LIMIT
+    } else {
+        kept.saturating_sub(copies) < 128
+    }
+}
+
+/// Why a session exchange failed, for a caller that acts on the cause.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) enum SessionExchangeError {
+    /// No connection to the peer could be opened.
+    Unreachable(String),
+    /// The peer accepted the connection and then closed it without an
+    /// answer, at set-up or after the request, or answered the hello with a
+    /// refusal that is not a session reply.
+    NotTaken(String),
+    /// Anything else: a timeout, a local error, an answer that does not open.
+    Failed(String),
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+impl SessionExchangeError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::Unreachable(message) | Self::NotTaken(message) | Self::Failed(message) => message,
+        }
+    }
+}
+
 #[cfg(feature = "new-devnet-accounts")]
 #[allow(clippy::too_many_arguments)]
 fn profile_session_exchange(
+    purpose: SessionPurpose,
+    dir: &Path,
+    topology: &NetworkTopology,
+    peers: (&str, &str, &str),
+    request: &str,
+    timeouts: (u64, u64),
+    deadline: Option<Instant>,
+    limit: u64,
+    max_age: Duration,
+) -> Result<(String, f64, f64, f64), String> {
+    profile_session_exchange_classified(
+        purpose, dir, topology, peers, request, timeouts, deadline, limit, max_age,
+    )
+    .map_err(SessionExchangeError::into_message)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[allow(clippy::too_many_arguments)]
+fn profile_session_exchange_classified(
     purpose: SessionPurpose,
     dir: &Path,
     topology: &NetworkTopology,
@@ -5907,7 +6083,8 @@ fn profile_session_exchange(
     deadline: Option<Instant>,
     limit: u64,
     max_age: Duration,
-) -> Result<(String, f64, f64, f64), String> {
+) -> Result<(String, f64, f64, f64), SessionExchangeError> {
+    use SessionExchangeError::{Failed, NotTaken, Unreachable};
     let pool = validator_session_pool();
     let id = (
         dir.to_path_buf(),
@@ -5921,7 +6098,7 @@ fn profile_session_exchange(
     // check is a socket call and must not hold up other dialers.
     let removed = pool
         .lock()
-        .map_err(|_| "validator session pool is poisoned")?
+        .map_err(|_| Failed("validator session pool is poisoned".into()))?
         .remove(&id);
     let cached = removed.filter(|link| {
         link.opened.elapsed() < max_age
@@ -5929,19 +6106,38 @@ fn profile_session_exchange(
             && !pooled_transport_stream_closed(&link.stream)
     });
     let start = Instant::now();
-    let establish = || -> Result<ProfileSessionLink, String> {
+    let establish = || -> Result<ProfileSessionLink, SessionExchangeError> {
         let mut stream = connect_transport_stream(
             address,
-            vote_request_step_timeout_ms(timeout, deadline)?,
+            vote_request_step_timeout_ms(timeout, deadline).map_err(Failed)?,
             "validator session dial",
-        )?;
-        let mode = transport_session::HelloMode::from_env()?;
+        )
+        .map_err(Unreachable)?;
+        let mode = transport_session::HelloMode::from_env().map_err(Failed)?;
+        // Whether the peer closed on the hello, or answered it with a
+        // refusal line in place of a session reply.
+        let not_taken = std::cell::Cell::new(false);
         let channel = transport_session::initiate(dir, topology, local, peer, mode, |hello| {
-            transport_vote_exchange_on_stream(&mut stream, hello, timeout, deadline, 96 * 1024)
-                .map(|v| v.0)
-                .map_err(TransportVoteExchangeError::into_message)
+            match transport_vote_exchange_on_stream(&mut stream, hello, timeout, deadline, 96 * 1024)
+            {
+                Ok(answer) => {
+                    not_taken.set(transport_refusal_reason(&answer.0).is_some());
+                    Ok(answer.0)
+                }
+                Err(error) => {
+                    not_taken.set(matches!(error, TransportVoteExchangeError::StaleStream(_)));
+                    Err(error.into_message())
+                }
+            }
+        })
+        .map_err(|error| {
+            if not_taken.get() {
+                NotTaken(error)
+            } else {
+                Failed(error)
+            }
         })?;
-        set_validator_session_keepalive(&stream)?;
+        set_validator_session_keepalive(&stream).map_err(Failed)?;
         // The event only counts set-ups: a log that cannot be written must not
         // fail a request whose handshake succeeded.
         let sink = validator_session_event_sinks()
@@ -5992,7 +6188,8 @@ fn profile_session_exchange(
     let (link, sent) = match cached {
         // The resend relies on every request sent here being safe to receive
         // twice: a vote request meets the vote lock and gets the same vote
-        // back, a batch already applied gets an ack. Check a new session
+        // back, a batch already applied gets an ack, a payment copy already
+        // waiting is counted as known by admission. Check a new session
         // request kind for that before it inherits this resend.
         Some(mut link) => match send(&mut link) {
             Err(TransportVoteExchangeError::StaleStream(_)) => {
@@ -6008,13 +6205,22 @@ fn profile_session_exchange(
             (fresh, sent)
         }
     };
-    let (result, write_ms, read_ms) = sent.map_err(TransportVoteExchangeError::into_message)?;
+    let (result, write_ms, read_ms) = sent.map_err(|error| match error {
+        TransportVoteExchangeError::StaleStream(message) => NotTaken(message),
+        TransportVoteExchangeError::Failed(message) => Failed(message),
+    })?;
     // Dial, set-up and sealing: what the round spends before write and read.
     let connect_ms = (monotonic_elapsed_ms(start) - write_ms - read_ms).max(0.0);
     let mut guard = pool
         .lock()
-        .map_err(|_| "validator session pool is poisoned")?;
-    if guard.len() < 128 {
+        .map_err(|_| Failed("validator session pool is poisoned".into()))?;
+    // Sessions for payment copies are kept apart from the 128 the pool keeps
+    // for rounds and relays: they neither use that room nor are limited by it.
+    let copies = guard
+        .keys()
+        .filter(|kept| kept.5 == SessionPurpose::Share)
+        .count();
+    if session_pool_has_room(purpose == SessionPurpose::Share, copies, guard.len()) {
         guard.insert(id, link);
     }
     Ok((result, connect_ms, write_ms, read_ms))

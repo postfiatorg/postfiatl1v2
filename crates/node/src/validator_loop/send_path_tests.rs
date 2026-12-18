@@ -372,8 +372,14 @@ impl Fixture {
         .expect("status");
         local.node_id = PEER.to_string();
         let mut out = Vec::new();
-        let result =
-            handle_validator_loop_line(&mut out, &self.data_dir, &self.topology, &local, line);
+        let result = handle_validator_loop_line(
+            &mut out,
+            &self.data_dir,
+            &self.topology,
+            &local,
+            line,
+            None,
+        );
         (result, String::from_utf8(out).expect("utf8 reply"), inbox)
     }
 
@@ -513,6 +519,7 @@ fn public_testnet_refuses_both_test_switches_and_keeps_timers() {
             timers: true,
             no_tx_share: false,
             unsigned_tx_share: false,
+            ..SendPathSettings::default()
         }
     );
     // One line per refused switch, written where start-up was told to.
@@ -544,6 +551,7 @@ fn public_testnet_refuses_both_test_switches_and_keeps_timers() {
             timers: true,
             no_tx_share: true,
             unsigned_tx_share: true,
+            ..SendPathSettings::default()
         }
     );
     assert_eq!(report.iter().filter(|byte| **byte == b'\n').count(), 2);
@@ -822,7 +830,7 @@ fn no_tx_share_switch_queues_no_copy_and_leaves_timeout_messages() {
     };
     on.share_all(&mempool);
     match share_queue.try_recv() {
-        Ok(PeerJob::Share(entries)) => {
+        Ok(PeerJob::Share(entries, _)) => {
             assert_eq!(mempool_tx_ids(&entries), mempool_tx_ids(&mempool));
         }
         _ => panic!("the default shares the transaction with the peer"),
