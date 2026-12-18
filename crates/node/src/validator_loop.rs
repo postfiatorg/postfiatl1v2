@@ -887,14 +887,17 @@ impl CopyTarget<'_> {
     /// One transaction copy under `POSTFIAT_VALIDATOR_TX_SHARE=session`.
     ///
     /// The copy has one deadline, `timeout_ms` from the moment its thread
-    /// takes it. Every session exchange, every pause between tries and the
-    /// signed fallback get what is left of it.
+    /// takes it from the queue, before any pause left by an earlier failed
+    /// copy. That pause, every session exchange, every pause between tries
+    /// and the signed fallback get what is left of it.
     ///
     /// The copy goes on the session, up to `SESSION_SHARE_ATTEMPTS` times
     /// while the failure is transient. A terminal refusal and a protocol
-    /// error end it at once. A peer that is down, slow, or refuses costs no
-    /// link-key signature. Only a peer in the `Signed` state of
-    /// `SessionShareState` gets the signed copy of today, and those
+    /// error end it at once. While the peer's state is `Session`, a peer
+    /// that is down, slow, or refuses costs no link-key signature. A peer in
+    /// the `Signed` state of `SessionShareState` gets the signed copy of
+    /// today: it is signed before the peer is dialled, so a signature is
+    /// made even if that peer has since become unreachable. Those
     /// signatures are made one at a time across all peers
     /// (`SendOptions::sign_copy`).
     fn send_share_session_first(
@@ -1706,13 +1709,15 @@ impl PeerWorkers {
                     let mut retry_at = Instant::now();
                     let mut session_state = send_path::SessionShareState::default();
                     while let Ok(job) = receiver.recv() {
+                        // Taken now: the pause after an earlier failure
+                        // counts against this copy's deadline.
+                        let taken = Instant::now();
                         while Instant::now() < retry_at && !stopping.load(Ordering::Acquire) {
                             thread::park_timeout(retry_at.saturating_duration_since(Instant::now()));
                         }
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
-                        let taken = Instant::now();
                         let queued = match &job {
                             PeerJob::Share(_, queued) => *queued,
                             PeerJob::Timeout(_) => taken,

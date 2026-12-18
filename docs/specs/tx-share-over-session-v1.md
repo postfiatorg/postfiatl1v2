@@ -112,7 +112,7 @@ closes. This holds for every request on a session, of every kind.
 
 **The signed path has the same three properties.** A signed copy is checked
 in `handle_validator_loop_line` by `validate_transport_envelope_auth`
-(`transport_protocol.rs:715`), which calls `profile_link_key`
+(`transport_protocol.rs:721`), which calls `profile_link_key`
 (`transport_protocol.rs:84`): the same store reads, the same validator
 set for the next block, once, at request time, with no lease and no
 recovery, and before the same queue and the same later admission. So on
@@ -137,10 +137,10 @@ marked **new**. Line numbers are those of this branch.
 | 7 | `transport_runtime.rs:2704` | **New.** A payment copy is let through only if the session is `v2` (`Session::is_v2`, `transport_session.rs:269`) and this validator accepts copies (`session_copies_accepted`, `validator_loop.rs:546`). Otherwise the connection closes with no answer, as before this change. |
 | 8 | `transport_runtime.rs:2402` `transport_request_store_and_status`, checks at `:2470` and `:2550` | **The registration check on every request.** Calls `Session::check_peer` twice: before the request is handled, and again after any interrupted block commit has been recovered. |
 | 9 | `transport_session.rs:278` `Session::check_peer` → `:45` `Version::identity` → `profile_session_key` (step 4) | Looks the peer up again at the current next block. If it is no longer a member, or its scheme or key differs from the pinned one, the request is refused (`peer link changed since session establishment`) and the session closes. |
-| 10 | `transport_runtime.rs:3151` → `validator_loop.rs:987` `handle_validator_loop_line` | Topology, topic, receiver and sender-in-topology checks, and the body against the frame's hash. Unchanged. |
-| 11 | `validator_loop.rs:1030` → `send_path.rs:277` `check_session_copy` | **New.** In place of the signature check: must be a transaction copy, this validator must accept copies, the copy must carry no signature, and its sender must be the session peer of steps 3 and 9. Then `check_session_copy_size` (`send_path.rs:316`). |
-| 12 | `validator_loop.rs:1102` | The copy is put in the sender's queue: at most 16 per sender. Unchanged. |
-| 13 | `validator_loop.rs:1625` `run_shared_entry_admission` → `:1407` `admit_shared_entries` | The admission thread takes copies by turns between senders. Unchanged. |
+| 10 | `transport_runtime.rs:3151` → `validator_loop.rs:990` `handle_validator_loop_line` | Topology, topic, receiver and sender-in-topology checks, and the body against the frame's hash. Unchanged. |
+| 11 | `validator_loop.rs:1033` → `send_path.rs:306` `check_session_copy` | **New.** In place of the signature check: must be a transaction copy, this validator must accept copies, the copy must carry no signature, and its sender must be the session peer of steps 3 and 9. Then `check_session_copy_size` (`send_path.rs:345`). |
+| 12 | `validator_loop.rs:1105` | The copy is put in the sender's queue: at most 16 per sender. Unchanged. |
+| 13 | `validator_loop.rs:1628` `run_shared_entry_admission` → `:1410` `admit_shared_entries` | The admission thread takes copies by turns between senders. Unchanged. |
 | 14 | `mempool_proposals.rs:142` `submit_signed_transfer_json_to_mempool` → `:281` `admit_signed_transfer_to_mempool` | The admission checks of section 4, with the owner's signature. Unchanged. |
 
 Tests of steps 4, 6, 7, 8 and 9, each against a running validator:
@@ -257,7 +257,8 @@ most 131,072 bytes, on both paths.
 
 **One deadline per copy.** A copy has one deadline: the loop's round timeout
 (15 s by default) from the moment its sending thread takes it from the
-queue. Every session exchange, every pause between tries, the wait at the
+queue. If the thread is pausing after an earlier failed copy to the same
+peer, that pause comes out of this copy's time. Every session exchange, every pause between tries, the wait at the
 fallback gate, the signature, the dial and the read of the signed fallback
 get what is left of it. One session exchange never gets more than 5 s. When
 the deadline has passed the copy is dropped, as a failed copy is dropped
@@ -313,11 +314,12 @@ copies, and nothing else moves the state toward signing.
 **No path signs 24 copies at once.** Only a peer in the Signed state gets a
 signed copy. All such signatures on one validator pass one gate, one at a
 time (`FallbackTurn`). A copy does not wait at the gate past its deadline.
-The deadline is checked when the turn is granted and again immediately
-before the signature. The guarantee is: **no signature starts after the
-copy's deadline; a signature that has started finishes.** A signature cannot
-be interrupted, so a copy can end up to one signature time, about 0.6 s,
-after its deadline.
+The deadline is checked when the turn is granted, again when the signing
+code is entered, and once more after the key lookup, on the line before the
+signature is made. The guarantee is: **no signature starts after the copy's
+deadline; a signature that has started finishes.** A signature cannot be
+interrupted. This note gives no bound on how long after the deadline a
+started signature finishes.
 So if every peer were in the Signed state at once, the validator makes one
 slow signature at a time. With 24 such peers and the default 15 s deadline
 the last copies are dropped at the gate, unsigned and unsent. This is the
@@ -415,9 +417,14 @@ this path. Each is compared with today.
 - **Hold one more open connection.** Yes, one.
 
 An attacker on the network who is not a validator can delay or cut
-connections, as today. It cannot open a session, read a copy, change one or
-replay one. By cutting connections it could put a peer in the Signed state
-and cost the sender signatures, one at a time.
+connections, as today. For a copy carried in a sealed session frame, it
+cannot read the copy, change it or replay it, and it cannot open a session
+of its own. This holds only for copies in sealed frames. A copy sent by the
+signed fallback travels as a signed copy does today: over plain TCP, where
+it can be read, and with today's replay behaviour, where a captured signed
+copy can be sent again and is admitted at most once. By cutting connections
+the attacker could put a peer in the Signed state, which costs the sender
+signatures, one at a time, and moves that peer's copies to that exposure.
 
 What is given up is the signed proof, to others, that a validator sent a
 copy. Nothing reads it.

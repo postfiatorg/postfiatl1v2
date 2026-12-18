@@ -1722,6 +1722,33 @@ fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
     assert_eq!(share_signatures(&dir), 0, "a signature was counted");
     // The gate is free again after each refusal.
 
+    // 4. After the key lookup, on the line before the signing call: the
+    //    production signing code is entered in time, the lookup outlasts
+    //    the deadline, and the signature is not made.
+    let fixture = Fixture::new("deadline-after-lookup", PUBLIC_CHAIN);
+    let frame = fixture.frame(VALIDATOR_LOOP_TX_SHARE_TOPIC, FIXED_SHARE_BODY);
+    let production = || {
+        sign_transport_envelope_auth(&fixture.data_dir, &fixture.topology, LOCAL, &frame)
+            .map(|auth| auth.signature_hex.len())
+    };
+    TEST_PAUSE_AFTER_KEY_LOOKUP.with(|pause| pause.set(Duration::from_millis(400)));
+    let late = fallback(Instant::now() + Duration::from_millis(150)).sign_copy(&dir, production);
+    TEST_PAUSE_AFTER_KEY_LOOKUP.with(|pause| pause.set(Duration::ZERO));
+    assert_eq!(
+        late,
+        Err("the copy's deadline passed after the key lookup, before its signature".to_string())
+    );
+    // In time, the same call signs; and a message with no deadline is never
+    // stopped there, however long its lookup took.
+    assert!(fallback(Instant::now() + Duration::from_secs(60))
+        .sign_copy(&dir, production)
+        .is_ok_and(|hex| hex > 0));
+    TEST_PAUSE_AFTER_KEY_LOOKUP.with(|pause| pause.set(Duration::from_millis(50)));
+    let undated = SendOptions::default().sign_copy(&dir, production);
+    TEST_PAUSE_AFTER_KEY_LOOKUP.with(|pause| pause.set(Duration::ZERO));
+    assert!(undated.is_ok());
+    assert_eq!(signature_may_start(), Ok(()));
+
     // In time, it signs, and the wait at the gate is reported. A signature
     // that has started runs to its end even if the deadline passes in it.
     let mut signing = fallback(Instant::now() + Duration::from_millis(150));
@@ -1730,7 +1757,7 @@ fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
         Ok(7)
     });
     assert_eq!(signed, Ok(7));
-    assert_eq!(share_signatures(&dir), 1);
+    assert_eq!(share_signatures(&dir), 4);
     assert!(signing.gate_wait < Duration::from_millis(150));
 }
 

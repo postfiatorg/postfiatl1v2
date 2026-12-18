@@ -264,6 +264,35 @@ pub(crate) fn key_lookup_finished(started: Option<Instant>) {
     }
 }
 
+thread_local! {
+    /// The deadline of the copy this thread is signing, while it signs one
+    /// that has a deadline.
+    static SIGNATURE_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: a pause on this thread after the key lookup, before the
+    /// last deadline check and the signing call.
+    pub(super) static TEST_PAUSE_AFTER_KEY_LOOKUP: Cell<Duration> =
+        const { Cell::new(Duration::ZERO) };
+}
+
+/// Called by `sign_transport_envelope_auth` after the key lookup, on the
+/// line before each call that makes the signature. An error when this
+/// thread signs a copy whose deadline has passed; otherwise, and for every
+/// message without a deadline, nothing.
+pub(crate) fn signature_may_start() -> Result<(), String> {
+    #[cfg(test)]
+    thread::sleep(TEST_PAUSE_AFTER_KEY_LOOKUP.with(|pause| pause.get()));
+    match SIGNATURE_DEADLINE.with(|deadline| deadline.get()) {
+        Some(deadline) if Instant::now() >= deadline => {
+            Err("the copy's deadline passed after the key lookup, before its signature".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn duration_ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
@@ -708,10 +737,12 @@ impl SendOptions {
     /// for its turn first, at most until the copy's deadline; the wait is
     /// reported apart from `sign_ms`.
     ///
-    /// No signature starts after the copy's deadline: the deadline is
-    /// checked when the turn is granted and again immediately before the
-    /// signature. A signature that has started cannot be interrupted and
-    /// finishes.
+    /// No signature starts after the copy's deadline. The deadline is
+    /// checked when the turn is granted, again before the signing call is
+    /// entered, and once more inside it, after the key lookup, on the line
+    /// before the signature is made (`signature_may_start`). A signature
+    /// that has started cannot be interrupted and finishes; how long after
+    /// the deadline that is has no bound here.
     pub(super) fn sign_copy<T>(
         &mut self,
         _data_dir: &Path,
@@ -743,7 +774,9 @@ impl SendOptions {
                 FALLBACK_PEAK.fetch_max(now, Ordering::SeqCst);
             }
         }
+        SIGNATURE_DEADLINE.with(|deadline| deadline.set(self.deadline));
         let out = self.timed_sign(run);
+        SIGNATURE_DEADLINE.with(|deadline| deadline.set(None));
         #[cfg(test)]
         if _turn.is_some() {
             FALLBACK_IN_PROGRESS.fetch_sub(1, Ordering::SeqCst);
