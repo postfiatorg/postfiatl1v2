@@ -1485,13 +1485,15 @@ wss } = runtime;
     const PROPOSER_TIP_TTL_MS = Number.isFinite(runtime.PROPOSER_TIP_TTL_MS) && runtime.PROPOSER_TIP_TTL_MS > 0
         ? runtime.PROPOSER_TIP_TTL_MS
         : 15_000;
+    const PROPOSER_TIP_MAX_LEAD_BLOCKS = 1n;
     const tipClockMs = typeof runtime.upstreamClockMs === 'function'
         ? runtime.upstreamClockMs
         : () => Number(process.hrtime.bigint() / 1_000_000n);
     const unhealthyEndpoints = new Map();
     let forwardRoundRobinIndex = 0;
     let lastRoundRobinEndpointKey = null;
-    let latestObservedTip = null;
+    // Last tip height each fleet validator reported, keyed by host:port.
+    const validatorTipHeights = new Map();
 
     function isProposerPreferredSubmitMethod(method) {
         if (typeof method !== 'string' || method.length === 0) return false;
@@ -1585,31 +1587,54 @@ wss } = runtime;
         return null;
     }
 
-    function isObservedTipFresh(now = tipClockMs()) {
-        if (!latestObservedTip || latestObservedTip.expired) return false;
-        const ageMs = now - latestObservedTip.observedAtMs;
-        if (ageMs < 0 || ageMs > PROPOSER_TIP_TTL_MS) {
-            latestObservedTip.expired = true;
-            return false;
-        }
-        return true;
+    function isTipObservationFresh(observation, now) {
+        const ageMs = now - observation.observedAtMs;
+        return ageMs >= 0 && ageMs <= PROPOSER_TIP_TTL_MS;
     }
 
-    function recordObservedTipHeight(height, now = tipClockMs(), fromReplica = false) {
+    // A stale report is dropped for good, so a backward clock step cannot revive it.
+    function pruneStaleValidatorTips(now) {
+        for (const [key, observation] of validatorTipHeights) {
+            if (!isTipObservationFresh(observation, now)) validatorTipHeights.delete(key);
+        }
+    }
+
+    function isFleetValidatorEndpoint(endpoint) {
+        if (!RPC_FLEET_CONFIGURED || !Array.isArray(RPC_FLEET)) return false;
+        return RPC_FLEET.some((entry) => entry && entry.host === endpoint.host && entry.port === endpoint.port);
+    }
+
+    // Only fleet validators count: read replicas and single-upstream answers
+    // never move the proposer choice.
+    function recordObservedTipHeight(height, endpoint, now = tipClockMs()) {
+        pruneStaleValidatorTips(now);
         if (typeof height !== 'bigint' || height < 0n) return;
-        const fresh = isObservedTipFresh(now);
-        if (fromReplica) {
-            // Preserve the high-water mark across TTL expiry: a lagging or
-            // repeating replica must strictly advance the known tip height
-            // before restoring proposer preference.
-            if (!latestObservedTip || height > latestObservedTip.height) {
-                latestObservedTip = { height, observedAtMs: now, expired: false };
-            }
-            return;
+        if (!isFleetValidatorEndpoint(endpoint)) return;
+        const key = endpointAddressKey(endpoint);
+        const previous = validatorTipHeights.get(key);
+        if (!previous || height >= previous.height) {
+            validatorTipHeights.set(key, { height, observedAtMs: now });
         }
-        if (!fresh || height >= latestObservedTip.height) {
-            latestObservedTip = { height, observedAtMs: now, expired: false };
+    }
+
+    // The tip height used for the proposer choice, from fresh reports only: the
+    // highest height a BFT quorum of the fleet has reached, or a single report up
+    // to PROPOSER_TIP_MAX_LEAD_BLOCKS above it, so a finality reply that names
+    // the new block moves the choice at once. Reports further ahead are ignored
+    // until a quorum reaches them. Null when fewer than a quorum have reported
+    // within the TTL.
+    function quorumObservedTipHeight(fleet, now) {
+        pruneStaleValidatorTips(now);
+        const heights = [];
+        for (const entry of fleet) {
+            const observation = validatorTipHeights.get(endpointAddressKey(entry));
+            if (observation) heights.push(observation.height);
         }
+        const quorum = bftQuorumThreshold(fleet.length);
+        if (heights.length < quorum) return null;
+        heights.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+        const leadLimit = heights[quorum - 1] + PROPOSER_TIP_MAX_LEAD_BLOCKS;
+        return heights.find((height) => height <= leadLimit);
     }
 
     function observeTipHeightFromResponseLine(request, line, host, port) {
@@ -1619,8 +1644,7 @@ wss } = runtime;
             const parsed = JSON.parse(line);
             const height = extractTipHeightFromResponse(request, parsed);
             if (height === null) return;
-            const fromReplica = isReadReplicaEndpoint({ host, port });
-            recordObservedTipHeight(height, tipClockMs(), fromReplica);
+            recordObservedTipHeight(height, { host, port }, tipClockMs());
         } catch (_) {
             // Opportunistic height observation must never interfere with RPC forwarding.
         }
@@ -1648,7 +1672,6 @@ wss } = runtime;
 
     function preferredNextProposerEndpoint(fleet = RPC_FLEET, now = upstreamClockMs(), tipNow = tipClockMs()) {
         if (!RPC_FLEET_CONFIGURED || !Array.isArray(fleet) || fleet.length === 0) return null;
-        if (!isObservedTipFresh(tipNow)) return null;
         const seen = new Set();
         for (const entry of fleet) {
             if (!entry || typeof entry.validatorId !== 'string' || entry.validatorId.length === 0) {
@@ -1657,12 +1680,14 @@ wss } = runtime;
             if (seen.has(entry.validatorId)) return null;
             seen.add(entry.validatorId);
         }
+        const tipHeight = quorumObservedTipHeight(fleet, tipNow);
+        if (tipHeight === null) return null;
         // Sort validator IDs by UTF-8 bytes to match Rust leader_for_view (BTreeSet<String>).
         const sorted = [...fleet].sort((a, b) => Buffer.compare(
             Buffer.from(a.validatorId, 'utf8'),
             Buffer.from(b.validatorId, 'utf8'),
         ));
-        const nextHeight = latestObservedTip.height + 1n;
+        const nextHeight = tipHeight + 1n;
         const candidate = sorted[Number(nextHeight % BigInt(sorted.length))];
         if (!candidate || !isEndpointHealthy(candidate, now)) return null;
         return candidate;
@@ -1696,7 +1721,7 @@ wss } = runtime;
         forwardRoundRobinIndex = 0;
         lastRoundRobinEndpointKey = null;
         replicaRoundRobinIndex = 0;
-        latestObservedTip = null;
+        validatorTipHeights.clear();
     }
 
     // Read replicas (RPC_READ_REPLICAS, same form as RPC_FLEET): non-voting
