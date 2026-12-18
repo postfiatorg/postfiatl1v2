@@ -169,8 +169,71 @@ pub(super) fn check_batch(
     batch.checks_with_effects(genesis, anchored_work(effects)?)
 }
 
-/// Bound supplied work before replaying owner or committee signatures.
+/// The FastPay effects of the next block: selected when proposing, checked
+/// when supplied by a proposal or a block certificate.
 pub(super) fn block_effects(
+    store: &crate::NodeStore,
+    genesis: &Genesis,
+    ledger: &mut crate::LedgerState,
+    shielded: &crate::ShieldedState,
+    batch: &impl BatchAccountWork,
+    supplied: Option<&[FastPayVersionFenceV1]>,
+    certified: bool,
+) -> io::Result<Vec<FastPayVersionFenceV1>> {
+    if supplied.is_none() && !certified {
+        let carried = crate::carried_over_fastpay_effects(store, ledger)?;
+        if !carried.is_empty() {
+            return offer_carried_over_effects(store, genesis, ledger, shielded, batch, carried);
+        }
+    }
+    bounded_block_effects(store, genesis, ledger, shielded, batch, supplied, certified)
+}
+
+/// A proposer adds carried-over effects to its local selection only when the
+/// whole list passes the check every peer runs on the proposal. Peers never
+/// demand these effects, so an offer that fails the check leaves the proposal
+/// as it would be without it.
+fn offer_carried_over_effects(
+    store: &crate::NodeStore,
+    genesis: &Genesis,
+    ledger: &mut crate::LedgerState,
+    shielded: &crate::ShieldedState,
+    batch: &impl BatchAccountWork,
+    carried: Vec<FastPayVersionFenceV1>,
+) -> io::Result<Vec<FastPayVersionFenceV1>> {
+    let mut local_ledger = ledger.clone();
+    let local = bounded_block_effects(
+        store,
+        genesis,
+        &mut local_ledger,
+        shielded,
+        batch,
+        None,
+        false,
+    )?;
+    let room = postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK.saturating_sub(local.len());
+    let mut offered = local.clone();
+    offered.extend(carried.into_iter().take(room));
+    offered.sort_by(|left, right| left.lock_id.cmp(&right.lock_id));
+    match bounded_block_effects(
+        store,
+        genesis,
+        ledger,
+        shielded,
+        batch,
+        Some(&offered),
+        false,
+    ) {
+        Ok(effects) => Ok(effects),
+        Err(_) => {
+            *ledger = local_ledger;
+            Ok(local)
+        }
+    }
+}
+
+/// Bound supplied work before replaying owner or committee signatures.
+fn bounded_block_effects(
     store: &crate::NodeStore,
     genesis: &Genesis,
     ledger: &mut crate::LedgerState,

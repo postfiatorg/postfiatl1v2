@@ -1727,6 +1727,53 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
     ))
 }
 
+/// Journal effects an intervening certified block left out that a later block
+/// can still carry: never settled, the order window is open and every input is
+/// still at its signed version. The reads above keep them out of the FastPay
+/// view, so no validator demands them; a proposer offers them. A quorum may
+/// have applied such an effect after voting for the block that omitted it.
+pub(super) fn carried_over_fastpay_effects(
+    store: &NodeStore,
+    ledger: &LedgerState,
+) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
+    if !store.transactional_storage_active()? {
+        return Ok(Vec::new());
+    }
+    let _db_lease = store.transactional_store_lease()?;
+    let tip = store.read_chain_tip()?;
+    let journal = read_fastpay_speculative_journal(store.data_dir())?;
+    let mut effects = Vec::new();
+    for record in journal.effects {
+        let retained_height = record
+            .retained_tip
+            .as_ref()
+            .map_or(record.fence.decided_at_height, |base| base.height);
+        let fence = record.fence;
+        let window_open = fence
+            .certificate
+            .as_ref()
+            .is_some_and(|certificate| tip.height <= certificate.recovery().expires_at_height);
+        let inputs_unspent = fence.inputs.iter().all(|input| {
+            ledger
+                .owned_object(&input.id)
+                .is_some_and(|object| object.version == input.version)
+        });
+        if retained_height < tip.height
+            && ledger.fastpay_fence(&fence.lock_id).is_none()
+            && window_open
+            && inputs_unspent
+            && store
+                .transactional_store()?
+                .anchored_fastpay_effect(&fence.lock_id)?
+                .is_none()
+        {
+            effects.push(fence);
+        }
+    }
+    effects.sort_by(|left, right| left.lock_id.cmp(&right.lock_id));
+    Ok(effects)
+}
+
 fn format_fastpay_owned_transfer_error(
     prefix: &str,
     error: postfiat_execution::OwnedTransferError,
