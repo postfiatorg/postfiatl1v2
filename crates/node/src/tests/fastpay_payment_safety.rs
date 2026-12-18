@@ -3201,7 +3201,14 @@ pub(super) fn active_fastpay_transfer(
     dirs: &[PathBuf],
     owner: &postfiat_crypto_provider::MlDsa65KeyPair,
 ) -> postfiat_types::OwnedTransferCertificateV3 {
-    let mut order = active_fastpay_order(dirs, ACTIVE_INPUT);
+    active_fastpay_transfer_of_order(dirs, owner, active_fastpay_order(dirs, ACTIVE_INPUT))
+}
+
+fn active_fastpay_transfer_of_order(
+    dirs: &[PathBuf],
+    owner: &postfiat_crypto_provider::MlDsa65KeyPair,
+    mut order: postfiat_types::OwnedTransferOrderV3,
+) -> postfiat_types::OwnedTransferCertificateV3 {
     order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
     let signed = postfiat_types::SignedOwnedTransferOrderV3 {
         owner_pubkey_hex: bytes_to_hex(&owner.public_key),
