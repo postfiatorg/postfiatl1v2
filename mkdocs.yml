@@ -43,6 +43,7 @@ exclude_docs: |
   !status/empirical-fee-sizing-and-soak-20261215.md
   !status/live-network-performance-20261215.md
   !status/normal-payment-forwarding-20261217.md
+  !status/link-signature-cause-test-20261218.md
   !status/feature-payments-20261216.md
   !status/feature-payments-20261217.md
   !status/payment-performance-plan-20261217.md
@@ -328,6 +329,7 @@ nav:
       - Empirical Fee Sizing and Soak: status/empirical-fee-sizing-and-soak-20261215.md
       - Live Network Performance: status/live-network-performance-20261215.md
       - Normal Payment Forwarding: status/normal-payment-forwarding-20261217.md
+      - Link Signature Cause Test: status/link-signature-cause-test-20261218.md
       - Payment Confirmation Times: status/feature-payments-20261216.md
       - Payment Times on 17 December: status/feature-payments-20261217.md
       - Payment Performance Plan: status/payment-performance-plan-20261217.md
