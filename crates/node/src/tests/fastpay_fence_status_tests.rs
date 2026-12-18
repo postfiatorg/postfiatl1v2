@@ -237,6 +237,87 @@ fn owned_fence_status_never_reports_a_rolled_back_speculative_effect_anchored() 
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Certifies a plain transfer batch on every node and returns its proposal.
+fn commit_transfer_block(
+    root: &Path,
+    dirs: &[PathBuf],
+    name: &str,
+) -> BlockProposalFile {
+    let batch_file = root.join(format!("{name}-batch.json"));
+    create_transfer_batch(BatchTransferOptions {
+        data_dir: dirs[0].clone(),
+        key_file: None,
+        to: "pffastpayanchor00000000000000000000000001".into(),
+        amount: 1,
+        batch_file: batch_file.clone(),
+    })
+    .unwrap();
+    let (cert_file, proposal) = active_fastpay_certify(&dirs[0], root, batch_file.clone());
+    for dir in dirs {
+        apply_batch(ApplyBatchOptions {
+            data_dir: dir.clone(),
+            batch_file: batch_file.clone(),
+            certificate_file: Some(cert_file.clone()),
+        })
+        .unwrap();
+    }
+    proposal
+}
+
+#[test]
+fn owned_fence_status_stays_anchored_after_pruning_retires_the_fence() {
+    let (root, dirs, owner) = active_fastpay_fixture();
+    let transfer = active_fastpay_transfer(&dirs, &owner);
+    let unwrap = active_fastpay_unwrap(&dirs, &owner, &transfer);
+    let lock_id = unwrap.order.recovery.lock_id.clone();
+    let json = serde_json::to_string(&unwrap).unwrap();
+    for (index, dir) in dirs.iter().take(5).enumerate() {
+        owned_unwrap_apply_v3(
+            NodeOptions {
+                data_dir: dir.clone(),
+            },
+            &json,
+            &format!("validator-{index}"),
+        )
+        .unwrap();
+    }
+    let anchor = commit_transfer_block(&root, &dirs, "anchor");
+    assert_eq!(anchor.fastpay_pre_state_effects.len(), 1);
+    let anchored = fence_status_at(&dirs[0], 0, &lock_id);
+    assert_eq!(anchored.anchored_at_or_before_height, Some(2));
+    let committee = NodeStore::new(&dirs[0]).read_ledger().unwrap().fastpay_recovery_committees[0].clone();
+    for (tip, name) in [(3, "after-anchor"), (4, "later")] {
+        let block = commit_transfer_block(&root, &dirs, name);
+        assert!(block.fastpay_pre_state_effects.is_empty());
+        // Pruning retired the anchored fence from every ledger.
+        for dir in &dirs {
+            assert!(NodeStore::new(dir).read_ledger().unwrap().fastpay_fence(&lock_id).is_none());
+        }
+        clear_fastpay_fence_status_cache_for_data_dirs(&dirs);
+        let statuses = dirs
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(index, dir)| fence_status_at(dir, index, &lock_id))
+            .collect::<Vec<_>>();
+        for status in &statuses {
+            assert_eq!(status.observed_height, tip);
+            assert_eq!(status.terminal_answer(), anchored.terminal_answer());
+            assert_eq!(status.anchored_at_or_before_height, Some(2));
+        }
+        let proved = postfiat_execution::verify_fastpay_fence_status_quorum_ml_dsa_v2(
+            &statuses,
+            &committee,
+            &committee.registry_root,
+            &lock_id,
+        )
+        .expect("a quorum still proves the anchored unwrap after pruning");
+        assert_eq!((proved.anchored_at_or_before_height, proved.signers.len()), (Some(2), 5));
+    }
+    clear_fastpay_fence_status_cache_for_data_dirs(&dirs);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn clearing_fastpay_fence_status_cache_for_one_data_dir_preserves_other_dirs() {
     let (root, dirs, _owner) = active_fastpay_fixture();
