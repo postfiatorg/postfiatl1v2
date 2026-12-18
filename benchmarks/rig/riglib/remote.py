@@ -34,6 +34,12 @@ PROXY_PORT = 8080
 # The client's forwarded port has the proxy's number, so the Origin the proxy allows is one value.
 TUNNEL_PORT = PROXY_PORT
 NODE_SETUP = "https://deb.nodesource.com/setup_22.x"
+# The node refuses to listen on a public address. Validators talk over a private
+# WireGuard overlay, as the live network's do; the operator still uses SSH on the
+# public address.
+OVERLAY_NET = "10.213.77"
+WG_INTERFACE = "perfrig"
+WG_PORT = 51820
 WALLET_PAIRS = 9  # two serial series, five lanes, and a block-nudge pair for each client
 PARALLEL = 14
 CLEANUP_MARGIN_SECONDS = 900
@@ -82,8 +88,8 @@ class Ssh:
             ["ssh", *self.options, f"root@{ip_literal(address)}", "bash -seuo pipefail"],
             input=script, capture_output=True, text=True, timeout=timeout, env=safe_env())
         if check and result.returncode != 0:
-            tail = (result.stderr.strip().splitlines() or ["no error text"])[-1][:300]
-            raise RigError(f"a step on a rented machine failed ({result.returncode}): {tail}")
+            raise RigError(f"a step on a rented machine failed ({result.returncode}): "
+                           + failure_text(result.stderr, result.stdout))
         return result
 
     def put(self, address, local, remote_path):
@@ -112,6 +118,17 @@ class Ssh:
              f"root@{ip_literal(address)}"], stdin=subprocess.DEVNULL, env=safe_env())
 
 
+def failure_text(stderr, stdout="", lines=8):
+    """The last lines a failed step printed, made safe to show: its error stream, or its
+    output when that is empty."""
+    kept = [line.strip() for line in (stderr or "").splitlines() if line.strip()] \
+        or [line.strip() for line in (stdout or "").splitlines() if line.strip()]
+    if not kept:
+        return "it printed nothing"
+    return " | ".join("".join(char if 32 <= ord(char) < 127 else "?" for char in line)[:300]
+                      for line in kept[-lines:])
+
+
 def unit(name, command, env=None, cwd=None, log_dir=f"{REMOTE}/net/logs"):
     """Shell text that starts one service as a transient unit named perf-rig-…"""
     parts = ["systemd-run", "--quiet", "--collect", f"--unit=perf-rig-{name}",
@@ -131,6 +148,99 @@ STOP_UNITS = "systemctl stop 'perf-rig-*.service' 2>/dev/null || true\n" \
 def wait_file(path, seconds=600):
     return (f"for i in $(seq {int(seconds)}); do test -e {q(str(path))} && break; sleep 1; done\n"
             f"test -e {q(str(path))}\n")
+
+
+def unit_log_tail(name, log_dir):
+    """Shell text that prints the end of a unit's error log, or of its journal."""
+    log = q(f"{log_dir}/{name}.stderr.log")
+    return (f"{{ test -s {log} && tail -n 8 {log}; }} >&2 || "
+            f"journalctl -u {q('perf-rig-' + name)} -n 8 --no-pager >&2 || true\n")
+
+
+def wait_unit(name, path=None, seconds=600, log_dir=f"{REMOTE}/net/logs"):
+    """Shell text that waits for a started unit: until `path` exists, or, with no path,
+    for a moment to see that it stays up. If the unit stops first, or never gets
+    ready, the step fails and prints the unit's own last error lines."""
+    service = q(f"perf-rig-{name}")
+    ready = f"test -e {q(str(path))}" if path else "test $i -ge 3"
+    return (f"for i in $(seq {int(seconds)}); do\n"
+            f"  {ready} && break\n"
+            f"  systemctl is-active --quiet {service} || break\n"
+            "  sleep 1\ndone\n"
+            f"if ! systemctl is-active --quiet {service} || ! {{ {ready}; }}; then\n"
+            f"  echo {q('unit perf-rig-' + name + ' did not come up:')} >&2\n"
+            f"  {unit_log_tail(name, log_dir)}"
+            "  exit 1\nfi\n")
+
+
+def overlay_plan(machines):
+    """A private overlay address for each machine of the run, by its place in the run."""
+    if len(machines) > 250:
+        raise RigError("too many machines for the overlay network")
+    return {machine["name"]: f"{OVERLAY_NET}.{index + 1}" for index, machine in enumerate(machines)}
+
+
+def overlay_config(machine, run, public_keys):
+    """WireGuard settings for one machine, without its private key: every other machine
+    of the run as a peer, reached at its public address, routed by its overlay address."""
+    lines = ["[Interface]", f"Address = {ip_literal(machine['overlay'])}/24", f"ListenPort = {WG_PORT}"]
+    for peer in run["machines"]:
+        if peer["name"] != machine["name"]:
+            lines += ["", "[Peer]", f"PublicKey = {public_keys[peer['name']]}",
+                      f"AllowedIPs = {ip_literal(peer['overlay'])}/32",
+                      f"Endpoint = {ip_literal(peer['address'])}:{WG_PORT}", "PersistentKeepalive = 25"]
+    return "\n".join(lines) + "\n"
+
+
+def ensure_overlay(home, run, ssh):
+    """Build the full-mesh overlay between the run's machines, once. Each machine makes
+    its own private key, which never leaves it and goes when the machine is deleted."""
+    if (run.get("overlay") or {}).get("ready"):
+        return
+    machines = run["machines"]
+    plan = overlay_plan(machines)
+    for m in machines:
+        m["overlay"] = plan[m["name"]]
+    each(machines, lambda m: ssh.run(m["address"], firewall_script(m, run)))
+    key = f"/etc/wireguard/{WG_INTERFACE}.key"
+    install = ("export DEBIAN_FRONTEND=noninteractive\n"
+               "for attempt in $(seq 12); do\n"
+               "  command -v wg >/dev/null && break\n"
+               "  apt-get install -y wireguard-tools >/dev/null 2>&1 || { apt-get update >/dev/null 2>&1; sleep 15; }\n"
+               "done\ncommand -v wg >/dev/null\numask 077\nmkdir -p /etc/wireguard\n"
+               f"test -s {key} || wg genkey > {key}\nwg pubkey < {key}\n")
+    answers = each(machines, lambda m: ssh.run(m["address"], install, timeout=900).stdout.strip().splitlines())
+    public_keys = {}
+    for m, lines in zip(machines, answers):
+        if not lines or len(lines[-1]) != 44 or not lines[-1].endswith("="):
+            raise RigError(f"{m['name']} did not return an overlay public key")
+        public_keys[m["name"]] = lines[-1]
+
+    def bring_up(m):
+        conf = f"/etc/wireguard/{WG_INTERFACE}.conf"
+        body = overlay_config(m, run, public_keys)
+        # The private key is put into the file on the machine itself.
+        ssh.run(m["address"],
+                f"umask 077\nwg-quick down {WG_INTERFACE} >/dev/null 2>&1 || true\n"
+                f"printf '%s' {q(body)} | sed \"s#^ListenPort#PrivateKey = $(cat {key})\\nListenPort#\" > {conf}\n"
+                f"wg-quick up {WG_INTERFACE} 2>&1 | tail -n 3 >&2\nip -4 addr show dev {WG_INTERFACE} | grep -q "
+                f"{q(m['overlay'] + '/')}\n")
+    each(machines, bring_up)
+
+    def reach_all(m):
+        others = " ".join(q(peer["overlay"]) for peer in machines if peer["name"] != m["name"])
+        ssh.run(m["address"],
+                f"for peer in {others}; do\n  ok=0\n  for attempt in 1 2 3 4 5; do\n"
+                "    ping -c 1 -W 3 $peer >/dev/null 2>&1 && ok=1 && break\n  done\n"
+                "  test $ok -eq 1 || { echo \"no overlay route to $peer\" >&2; exit 1; }\ndone\n", timeout=300)
+    each(machines, reach_all)
+    run["overlay"] = {"ready": True, "kind": "WireGuard full mesh", "network": f"{OVERLAY_NET}.0/24",
+                      "interface": WG_INTERFACE, "port": WG_PORT,
+                      "addresses": {m["name"]: m["overlay"] for m in machines}}
+    run["round_trips_ms"] = {"direct": round_trips(ssh, run, "address"),
+                             "overlay": round_trips(ssh, run, "overlay")}
+    home.write_run(run)
+    say(f"overlay up: {len(machines)} machines on {OVERLAY_NET}.0/24, every pair reachable")
 
 
 def by_role(run, role):
@@ -170,23 +280,27 @@ def source_bundle(folder):
 
 
 def firewall_script(machine, run):
-    """Rules for one machine: SSH from the operator and the run's machines; a validator's
-    peer port from the validators; its RPC port from the proxy host and itself. Nothing else."""
+    """Rules for one machine. SSH from the operator and the run's machines. The overlay's
+    UDP port from the run's machines only. A validator's peer port from the validators'
+    overlay addresses; its RPC port from the proxy host's overlay address and its own.
+    Nothing else comes in."""
     validators = by_role(run, "validator")
     lines = ["ufw --force reset >/dev/null", "ufw default deny incoming >/dev/null",
              "ufw default allow outgoing >/dev/null"]
 
-    def allow(source, port):
-        lines.append(f"ufw allow proto tcp from {q(ip_literal(source))} to any port {int(port)} >/dev/null")
+    def allow(source, port, proto="tcp"):
+        lines.append(f"ufw allow proto {proto} from {q(ip_literal(source))} to any port {int(port)} >/dev/null")
     allow(run["operator_ip"], 22)
     for other in run["machines"]:
         allow(other["address"], 22)
-    if machine["role"] == "validator":
+        if other["name"] != machine["name"]:
+            allow(other["address"], WG_PORT, "udp")
+    if machine["role"] == "validator" and "overlay" in machine:
         index = validators.index(machine)
         for peer in validators:
-            allow(peer["address"], P2P_BASE + 2 * index)
-        allow(by_role(run, "proxy")[0]["address"], RPC_BASE + index)
-        allow(machine["address"], RPC_BASE + index)
+            allow(peer["overlay"], P2P_BASE + 2 * index)
+        allow(by_role(run, "proxy")[0]["overlay"], RPC_BASE + index)
+        allow(machine["overlay"], RPC_BASE + index)
     lines += ["ufw --force enable >/dev/null", f"mkdir -p -m 700 {REMOTE}/builds {REMOTE}/results"]
     return "\n".join(lines) + "\n"
 
@@ -206,10 +320,8 @@ def prepare_machines(home, run, client):
         raise RigError(f"{m['name']} did not answer over SSH")
     each(machines, reach)
 
-    def close(m):
-        ssh.run(m["address"], firewall_script(m, run))
-        ssh.run(m["address"], "ufw status | grep -q '^Status: active'\n")  # a fresh connection
-    each(machines, close)
+    ensure_overlay(home, run, ssh)  # closes each machine, then builds the private overlay
+    each(machines, lambda m: ssh.run(m["address"], "ufw status | grep -q '^Status: active'\n"))  # fresh connections
     bundle = source_bundle(folder)
     # A new machine may still hold the package lock for its first-boot updates.
     node = ("export DEBIAN_FRONTEND=noninteractive\n"
@@ -233,18 +345,18 @@ def prepare_machines(home, run, client):
             ssh.run(m["address"], f"printf '%s\\n' {q(restricted)} >> /root/.ssh/authorized_keys\n")
     each([m for m in machines if m["role"] != "validator"], install)
     bundle.unlink()
-    run["round_trips_ms"] = round_trips(ssh, run)
     say(f"{len(machines)} machines reachable, closed to outsiders and installed")
 
 
-def round_trips(ssh, run):
-    """Average ping time between the first validator of every pair of regions."""
+def round_trips(ssh, run, field="address"):
+    """Average ping time between the first validator of every pair of regions, over the
+    public addresses (`address`) or over the overlay (`overlay`)."""
     first = {}
     for m in by_role(run, "validator"):
         first.setdefault(m["region"], m)
     table = {}
     for region, source in first.items():
-        script = "".join(f"echo {q(other)} $(ping -c 5 -q {q(ip_literal(target['address']))} | tail -1 || true)\n"
+        script = "".join(f"echo {q(other)} $(ping -c 5 -q {q(ip_literal(target[field]))} | tail -1 || true)\n"
                          for other, target in first.items() if other != region)
         row = {}
         for line in ssh.run(source["address"], script).stdout.splitlines():
@@ -288,7 +400,7 @@ class Deployment:
         os.umask(0o077)
         self.stage.mkdir(parents=True)
         self.chain = network.generate_network(
-            self.stage, self.tools, self.chain_id, [m["address"] for m in self.validators],
+            self.stage, self.tools, self.chain_id, [m["overlay"] for m in self.validators],
             P2P_BASE, RPC_BASE)
         say(f"chain {self.chain_id}; build {self.digest[:12]}; installing on {len(self.validators)} validators")
         each(self.validators, self.install_validator)
@@ -330,34 +442,39 @@ class Deployment:
         guard = layout.signer_dir(name) / "guard" / "state.json"
         self.ssh.run(address, f"{init} >/dev/null\n"
                      # First use of the fresh signer store, once, outside the routine unit.
-                     f"{first_use} >/dev/null 2>&1 &\nfirst=$!\n" + wait_file(guard, 60)
+                     f"{first_use} > {q(f'{REMOTE}/net/logs/{name}-signer-first-use.log')} 2>&1 &\nfirst=$!\n"
+                     + wait_file(guard, 60).replace(
+                         f"test -e {q(str(guard))}\n",
+                         f"test -e {q(str(guard))} || {{ tail -n 8 "
+                         f"{q(f'{REMOTE}/net/logs/{name}-signer-first-use.log')} >&2; exit 1; }}\n", 1)
                      + f"kill $first\nwait $first 2>/dev/null || true\nrm -f {q(str(layout.socket(name)))}\n"
                      + unit(f"{name}-signer", network.signer_command(layout, name, self.chain, 0)) + "\n"
-                     + wait_file(layout.socket(name), 60))
+                     + wait_unit(f"{name}-signer", layout.socket(name), 60))
 
     def start_validator(self, m):
         name = m["name"]
         self.ssh.run(m["address"], unit(
-            name, network.validator_command(self.layout, name, m["address"], self.timers),
+            name, network.validator_command(self.layout, name, m["overlay"], self.timers),
             network.validator_env(self.layout, name, self.extra_validator_env)) + "\n"
-            + wait_file(self.layout.ready(name, "transport-validator")))
+            + wait_unit(name, self.layout.ready(name, "transport-validator")))
 
     def start_rpc(self, m):
         name = m["name"]
         port = RPC_BASE + self.names.index(name)
         self.ssh.run(m["address"], unit(
-            f"{name}-rpc", network.rpc_command(self.layout, name, m["address"], port),
+            f"{name}-rpc", network.rpc_command(self.layout, name, m["overlay"], port),
             network.rpc_env(self.extra_validator_env)) + "\n"
-            + wait_file(self.layout.ready(name, "rpc")))
+            + wait_unit(f"{name}-rpc", self.layout.ready(name, "rpc")))
 
     def start_proxy(self):
-        fleet = {m["name"]: (m["address"], RPC_BASE + index) for index, m in enumerate(self.validators)}
+        fleet = {m["name"]: (m["overlay"], RPC_BASE + index) for index, m in enumerate(self.validators)}
         env = {**network.proxy_env(PROXY_PORT, fleet, f"{REMOTE}/proxy/fastpay-outbox.json", self.extra_proxy_env),
                "WALLET_PROXY_API_TOKEN": self.token, "HOME": f"{REMOTE}/proxy"}
         address = self.proxy["address"]
         self.ssh.run(address, STOP_UNITS + f"rm -rf {REMOTE}/proxy\nmkdir -p -m 700 {REMOTE}/proxy/logs\n"
                      + unit("proxy", ["/usr/bin/node", "server.js"], env,
-                            cwd=f"{REMOTE}/src/wallet-proxy", log_dir=f"{REMOTE}/proxy/logs") + "\n")
+                            cwd=f"{REMOTE}/src/wallet-proxy", log_dir=f"{REMOTE}/proxy/logs") + "\n"
+                     + wait_unit("proxy", seconds=10, log_dir=f"{REMOTE}/proxy/logs"))
         tunnel = ["/usr/bin/ssh", "-F", "/dev/null", "-N", "-i", "/root/.ssh/perf-rig-tunnel",
                   "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
                   "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
@@ -367,7 +484,8 @@ class Deployment:
             self.ssh.guard(address)
             self.ssh.run(client["address"], STOP_UNITS + f"rm -rf {REMOTE}/wallets {REMOTE}/client-logs\n"
                          f"mkdir -p -m 700 {REMOTE}/wallets {REMOTE}/client-logs\n"
-                         + unit("tunnel", tunnel, log_dir=f"{REMOTE}/client-logs") + "\n")
+                         + unit("tunnel", tunnel, log_dir=f"{REMOTE}/client-logs") + "\n"
+                         + wait_unit("tunnel", seconds=10, log_dir=f"{REMOTE}/client-logs"))
 
     def rpc(self, index=0):
         """A local port forwarded to one validator's RPC port; the first one by default."""
@@ -376,7 +494,7 @@ class Deployment:
                                         and candidate not in self.forward_ports)["proxy"]
             self.forward_ports.add(port)
             target = self.validators[index]
-            process = self.ssh.forward(target["address"], port, target["address"], RPC_BASE + index)
+            process = self.ssh.forward(target["address"], port, target["overlay"], RPC_BASE + index)
             network.wait_for(lambda: not network.loopback_port_free(port), 60, "the RPC forward")
             self.forwards[index] = (process, ("127.0.0.1", port))
         return self.forwards[index][1]
@@ -528,6 +646,8 @@ def run_builds(args, home, run, client):
     if not builds:
         raise RigError("--builds names no folder")
     check_schedule(builds, args, run)
+    # A run rented before the overlay existed gets it now; otherwise this does nothing.
+    ensure_overlay(home, run, Ssh(home.run_dir(run["run_id"]), vultr.Guard(client, run)))
     root = Path(args.out or home.path / "results" / run["run_id"]).resolve()
     root.mkdir(parents=True, exist_ok=True)
     (root / "round-trips.json").write_text(json.dumps(run.get("round_trips_ms", {}), indent=2) + "\n")
@@ -549,6 +669,7 @@ def run_builds(args, home, run, client):
                          "rpc_env": network.rpc_env(deployment.extra_validator_env),
                          "proxy_env": {**network.PROXY_ENV, **deployment.extra_proxy_env}},
             "client_route": "each client reaches the proxy through an SSH forwarded port",
+            "overlay": run.get("overlay"),
             "round_trips_ms": run.get("round_trips_ms", {}),
             "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert,
                        "nudge_delay_ms": args.nudge_delay_ms},

@@ -1341,6 +1341,8 @@ class Remote(unittest.TestCase):
         machines = ledger.machine_layout(6, "p")
         for index, machine in enumerate(machines):
             machine["address"] = f"198.51.100.{index + 10}"
+        for machine in machines:
+            machine["overlay"] = remote.overlay_plan(machines)[machine["name"]]
         return {"run_id": RUN, "operator_ip": "203.0.113.5", "machines": machines}
 
     def test_firewall_admits_only_the_operator_the_run_and_the_needed_ports(self):
@@ -1350,17 +1352,100 @@ class Remote(unittest.TestCase):
         ssh = [line for line in rules if line.endswith("port 22 >/dev/null")]
         self.assertEqual(len(ssh), 1 + len(run["machines"]))
         self.assertIn("from 203.0.113.5 to any port 22", ssh[0])
+        # The overlay's UDP port: from the run's other machines, at their public addresses, and no one else.
+        overlay = [line for line in rules if "proto udp" in line]
+        self.assertEqual(len(overlay), len(run["machines"]) - 1)
+        self.assertTrue(all(f"port {remote.WG_PORT} " in line and "from 198.51.100." in line for line in overlay))
+        self.assertFalse([line for line in overlay if "203.0.113.5" in line])
+        # Validator ports: only from overlay addresses.
         peer = [line for line in rules if f"port {remote.P2P_BASE + 4} " in line]
-        self.assertEqual(len(peer), 6)
+        self.assertEqual(sorted(line.split()[5] for line in peer), [f"10.213.77.{n}" for n in range(1, 7)])
         rpc = [line for line in rules if f"port {remote.RPC_BASE + 2} " in line]
-        self.assertEqual(sorted(line.split()[5] for line in rpc), ["198.51.100.12", "198.51.100.16"])
-        self.assertEqual(len(rules), len(ssh) + len(peer) + len(rpc))
+        self.assertEqual(sorted(line.split()[5] for line in rpc), ["10.213.77.3", "10.213.77.7"])
+        self.assertEqual(len(rules), len(ssh) + len(overlay) + len(peer) + len(rpc))
         script = remote.firewall_script(validator, run)
-        self.assertIn("ufw default deny incoming", script)
         self.assertLess(script.index("default deny"), script.index("--force enable"))
         client = run["machines"][-1]
-        self.assertTrue(all(line.endswith("port 22 >/dev/null") for line in
-                            remote.firewall_script(client, run).splitlines() if "allow proto" in line))
+        self.assertFalse([line for line in remote.firewall_script(client, run).splitlines()
+                          if "allow proto tcp" in line and not line.endswith("port 22 >/dev/null")])
+
+    def test_every_machine_gets_a_private_overlay_address_the_node_accepts(self):
+        import ipaddress
+        machines = ledger.machine_layout(25, "p")
+        plan = remote.overlay_plan(machines)
+        self.assertEqual(len(set(plan.values())), 28)
+        self.assertEqual((plan["validator-0"], plan["proxy"], plan["client-far"]),
+                         ("10.213.77.1", "10.213.77.26", "10.213.77.28"))
+        for address in plan.values():
+            parsed = ipaddress.ip_address(address)
+            self.assertTrue(parsed.is_private and not parsed.is_loopback)   # what the node's bind check wants
+            self.assertEqual(remote.ip_literal(address), address)
+        with self.assertRaises(RigError):
+            remote.overlay_plan([{"name": str(n)} for n in range(251)])
+
+    def test_the_overlay_is_a_full_mesh_and_binds_and_upstreams_use_it(self):
+        run = self.run_record()
+        keys = {m["name"]: f"key-{m['name']}" for m in run["machines"]}
+        config = remote.overlay_config(run["machines"][0], run, keys)
+        self.assertEqual(config.count("[Peer]"), len(run["machines"]) - 1)
+        self.assertIn("Address = 10.213.77.1/24", config)
+        self.assertIn("AllowedIPs = 10.213.77.2/32\nEndpoint = 198.51.100.11:51820", config)
+        self.assertNotIn("PrivateKey", config)               # the private key never leaves its machine
+        self.assertNotIn("key-validator-0", config)
+        deployment = remote.Deployment.__new__(remote.Deployment)
+        deployment.layout = network.Layout("/opt/perf-rig/net", "/n")
+        deployment.validators = remote.by_role(run, "validator")
+        deployment.names = [m["name"] for m in deployment.validators]
+        deployment.timers, deployment.extra_validator_env = {}, {}
+        scripts = []
+        deployment.ssh = mock.Mock(run=lambda address, script, **k: scripts.append((address, script)))
+        deployment.start_validator(deployment.validators[1])
+        deployment.start_rpc(deployment.validators[1])
+        for address, script in scripts:
+            self.assertEqual(address, "198.51.100.11")                      # SSH: the public address
+            self.assertIn("--bind-host 10.213.77.2", script)                # the service: the overlay
+            self.assertNotIn("--bind-host 198.51.100", script)
+
+    def test_an_existing_overlay_is_not_built_twice(self):
+        run = self.run_record()
+        run["overlay"] = {"ready": True}
+        ssh = mock.Mock()
+        remote.ensure_overlay(mock.Mock(), run, ssh)
+        ssh.run.assert_not_called()
+
+    def test_a_failed_step_shows_the_units_own_error(self):
+        self.assertEqual(remote.failure_text("", ""), "it printed nothing")
+        self.assertEqual(remote.failure_text("\n\nfirst\nerror: bind refused\x07\n"), "first | error: bind refused?")
+        self.assertEqual(remote.failure_text("", "only output\n"), "only output")
+        ssh = remote.Ssh("/nonexistent", lambda address: address)
+        failed = subprocess.CompletedProcess([], 1, "", "unit perf-rig-validator-0 did not come up:\n"
+                                             "error: transport listener host would expose plaintext\n")
+        with mock.patch.object(subprocess, "run", return_value=failed), self.assertRaises(RigError) as error:
+            ssh.run("198.51.100.1", "true\n")
+        self.assertIn("would expose plaintext", str(error.exception))
+        self.assertNotIn("no error text", str(error.exception))
+
+    def test_a_unit_that_stops_at_once_fails_the_step_with_its_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "validator-0.stderr.log").write_text("starting\nerror: bind refused by the node\n")
+            stubs = "systemctl() { return 3; }\njournalctl() { :; }\n"   # the unit is not active
+            script = stubs + remote.wait_unit("validator-0", Path(folder) / "never.ready", 30, log_dir=folder)
+            started = time.monotonic()
+            result = subprocess.run(["bash", "-seuo", "pipefail"], input=script, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertLess(time.monotonic() - started, 5)               # it does not wait out the timeout
+            self.assertIn("perf-rig-validator-0 did not come up", result.stderr)
+            self.assertIn("error: bind refused by the node", result.stderr)
+            # A unit that is up and ready passes.
+            (Path(folder) / "ok.ready").write_text("{}")
+            up = "systemctl() { return 0; }\n" + remote.wait_unit("validator-0", Path(folder) / "ok.ready", 30,
+                                                                   log_dir=folder)
+            self.assertEqual(subprocess.run(["bash", "-seuo", "pipefail"], input=up, capture_output=True,
+                                            text=True).returncode, 0)
+            # With no ready file to wait for, it must simply stay up for a moment.
+            stays = "systemctl() { return 0; }\n" + remote.wait_unit("proxy", seconds=5, log_dir=folder)
+            self.assertEqual(subprocess.run(["bash", "-seuo", "pipefail"], input=stays, capture_output=True,
+                                            text=True).returncode, 0)
 
     def test_ownership_is_checked_again_before_every_connection(self):
         run = self.run_record()

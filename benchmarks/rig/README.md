@@ -263,11 +263,25 @@ second key that can do one thing: open the forwarded port to the proxy's
 loopback port. Access keys are removed at the provider by recorded id, and
 only while the key under that id still has the recorded fingerprint.
 
+**Overlay.** The node refuses to listen on a public address, so the run's
+machines are joined in a WireGuard full mesh, as the live network's
+validators are. Each machine gets a private address in `10.213.77.0/24` and
+makes its own key, which never leaves it. The topology, the validator and
+RPC listeners and the proxy's upstreams use the overlay addresses; the
+operator still reaches each machine by SSH on its public address.
+`meta.json` records the overlay, and `round-trips.json` holds the ping
+times between regions both directly and over the overlay.
+
 **Firewall.** Before any service starts, each machine admits SSH from
-`--operator-ip` and from the run's machines only; a validator admits its
-peer port from the validators, and its RPC port from the proxy host and
-itself. Nothing else comes in. The rig then opens a fresh connection to
-each machine before it goes on.
+`--operator-ip` and from the run's machines only, and the overlay's UDP
+port from the run's other machines only. A validator admits its peer port
+from the validators' overlay addresses, and its RPC port from the proxy
+host's overlay address and its own. Nothing else comes in. The rig then
+opens a fresh connection to each machine before it goes on.
+
+**Errors.** A step that fails on a machine prints the last lines of what
+it wrote. A service that stops right after it was started, or never
+becomes ready, fails its step with the end of its own error log.
 
 **Private material.** Keys for each build are staged in the run's state
 folder, never in the result folder, and deleted when that build ends. A
@@ -300,27 +314,23 @@ and the test provider follow them:
 - the image list names `Ubuntu 24.04 LTS x64`;
 - an access key has `id`, `name` and `ssh_key`.
 
-### Not yet run for real
+### Run for real on 18 December
 
-No machine has been rented and no SSH step has run against a real host.
-The first rental should check what only a write can show, starting with
-`--validators 6`:
+One rental of six validators, a proxy host and two clients was taken
+through `cloud up`, `cloud run` (five of each, from both clients) and
+`cloud down`. That confirmed: the create reply carries `id` and `tags`; a
+machine is ready at `status` `active` with `main_ip` set; the image lets
+`root` in with the registered key and has `ufw`, `curl` and `systemd-run`;
+`wireguard-tools` installs on it; the restricted tunnel key is accepted; a
+`postfiat-node` built on Ubuntu 24.04 runs there; the watchdog timer was
+armed for the recorded moment; deleted machines left the listing and the
+sweep verified the account clean.
 
-- creating a machine accepts `tags`, `sshkey_id`, `os_id` and `hostname`,
-  and its reply carries `id` and `tags`; a refusal is an HTTP error status;
-- a machine is ready when its `status` is `active` and `main_ip` is set;
-- a deleted machine answers 404 by id and leaves the listing within ten
-  minutes;
-- the reply to registering a key returns the stored `ssh_key` text;
-- the image lets `root` in with the registered key and has `ufw`, `curl`
-  and `systemd-run`;
-- the restricted tunnel key (`restrict,port-forwarding,permitopen`) is
-  accepted by the image's SSH server;
-- a `postfiat-node` built on Ubuntu 24.04 runs on that image;
-- user lingering is on for the operator (`loginctl show-user`), and a
-  transient `--on-calendar` timer fires at the stated UTC moment (it did in
-  the test on this machine);
-- machine clocks agree well enough to compare log times across machines.
+Not yet exercised on real machines: a provider refusal and the fallback to
+13 validators; a create with an unknown outcome and `cloud resolve`; the
+watchdog firing on a live run; 13 or 25 validators; more than one build in
+a run. Machine clocks are assumed to agree well enough to compare log
+times across machines.
 
 ## Result folder
 
