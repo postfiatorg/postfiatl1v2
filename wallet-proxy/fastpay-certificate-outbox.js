@@ -73,9 +73,15 @@ function lockContent(lockPath) {
   }
 }
 
+function writerBusy(filePath) {
+  return new Error(`FastPay certificate outbox ${filePath} is held by another writer `
+    + `(${filePath}${LOCK_SUFFIX}); a lock whose holder stopped is taken over after ${LOCK_STALE_MS} ms`);
+}
+
 // Move a stale lock aside, then check that the file moved is the one judged
 // stale; a lock created in between by another starter is put back.
-function removeStaleLock(lockPath, staleContent) {
+function removeStaleLock(filePath, staleContent) {
+  const lockPath = filePath + LOCK_SUFFIX;
   const aside = `${lockPath}.stale-${crypto.randomUUID()}`;
   try {
     fs.renameSync(lockPath, aside);
@@ -85,7 +91,12 @@ function removeStaleLock(lockPath, staleContent) {
   }
   try {
     if (fs.readFileSync(aside, 'utf8') !== staleContent) {
-      fs.linkSync(aside, lockPath);
+      try {
+        fs.linkSync(aside, lockPath);
+      } catch (error) {
+        if (error.code === 'EEXIST') throw writerBusy(filePath);
+        throw error;
+      }
       throw new Error('FastPay certificate outbox lock changed while it was being taken over');
     }
   } finally {
@@ -223,12 +234,13 @@ class FastpayCertificateOutbox {
     this.acquireLock();
     try {
       this.load();
+      for (const record of [...this.records.values(), ...this.completedRecords.values()]) {
+        this.trackSize(record.certificate_id, Buffer.byteLength(JSON.stringify(record)) + 1);
+      }
+      this.assertLockHeld();
     } catch (error) {
       this.close();
       throw error;
-    }
-    for (const record of [...this.records.values(), ...this.completedRecords.values()]) {
-      this.trackSize(record.certificate_id, Buffer.byteLength(JSON.stringify(record)) + 1);
     }
   }
 
@@ -248,11 +260,8 @@ class FastpayCertificateOutbox {
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
         const stale = attempt === 0 ? staleLockContent(lockPath) : null;
-        if (stale === null) {
-          throw new Error(`FastPay certificate outbox ${this.filePath} is held by another writer `
-            + `(${lockPath}); a lock whose holder stopped is taken over after ${LOCK_STALE_MS} ms`);
-        }
-        removeStaleLock(lockPath, stale);
+        if (stale === null) throw writerBusy(this.filePath);
+        removeStaleLock(this.filePath, stale);
       }
     }
     try {
@@ -312,6 +321,7 @@ class FastpayCertificateOutbox {
         if (end < data.length) {
           const fd = fs.openSync(this.filePath, 'r+');
           try {
+            this.assertLockHeld();
             fs.ftruncateSync(fd, end);
             fs.fsyncSync(fd);
           } finally { fs.closeSync(fd); }

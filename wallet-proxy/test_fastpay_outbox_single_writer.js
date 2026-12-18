@@ -28,6 +28,100 @@ async function holdInChild(file, wal) {
   return child;
 }
 
+function checkFreshLocks(dir) {
+  const file = join(dir, 'fresh.json');
+  const open = () => new Outbox(file);
+  for (const partial of ['', '{"schema":']) {
+    fs.writeFileSync(file + '.lock', partial);
+    assert.throws(open, HELD, 'another writer may still be filling in its lock');
+    assert.equal(fs.readFileSync(file + '.lock', 'utf8'), partial);
+  }
+
+  writeLock(file, { pid: process.ppid, host: hostname() });
+  const kill = process.kill;
+  try {
+    process.kill = (pid, signal) => {
+      assert.equal(pid, process.ppid);
+      assert.equal(signal, 0);
+      throw Object.assign(new Error('permission denied'), { code: 'EPERM' });
+    };
+    assert.throws(open, HELD, 'a process we cannot signal may still be alive');
+  } finally { process.kill = kill; }
+}
+
+async function checkLostCheckpoint(dir) {
+  const file = join(dir, 'checkpoint.wal');
+  const open = () => new Outbox(file, { wal: true });
+  const first = open();
+  const checkpoint = first.writeCheckpoint();
+  fs.rmSync(file + '.lock');
+  const next = open();
+  try {
+    next.enqueue(record('next'));
+    const wal = fs.readFileSync(file);
+    await assert.rejects(checkpoint, /lost its writer lock/);
+    assert.deepEqual(fs.readFileSync(file), wal, 'a stale checkpoint must not replace the new WAL');
+  } finally {
+    first.close();
+    next.close();
+  }
+}
+
+function checkStaleTakeover(dir, thirdStarter) {
+  const file = join(dir, thirdStarter ? 'three.json' : 'two.json');
+  const lock = file + '.lock';
+  const open = () => new Outbox(file);
+  writeLock(file, { pid: process.pid, host: FOREIGN_HOST }, LOCK_STALE_MS + 1_000);
+
+  const rename = fs.renameSync;
+  let second, third;
+  try {
+    // The second starter wins after the stale read but before the rename.
+    // The third can then claim the path before the first restores the lock.
+    fs.renameSync = (from, to) => {
+      fs.renameSync = rename;
+      assert.equal(from, lock);
+      fs.rmSync(lock);
+      second = open();
+      rename(from, to);
+      if (thirdStarter) third = open();
+    };
+    assert.throws(open, thirdStarter ? HELD : /lock changed/);
+    if (thirdStarter) {
+      assert.throws(() => second.enqueue(record('displaced')), /lost its writer lock/);
+      third.enqueue(record('third'));
+    } else {
+      second.enqueue(record('second'));
+    }
+  } finally {
+    fs.renameSync = rename;
+    second?.close();
+    third?.close();
+  }
+}
+
+function checkLostDuringOpen(dir, wal) {
+  const file = join(dir, wal ? 'startup.wal' : 'startup.json');
+  const open = () => new Outbox(file, { wal });
+  if (wal) {
+    open().close();
+    fs.appendFileSync(file, 'partial record');
+  }
+  const original = wal && fs.readFileSync(file);
+  const sync = fs.fsyncSync;
+  try {
+    fs.fsyncSync = fd => {
+      fs.fsyncSync = sync;
+      sync(fd);
+      fs.rmSync(file + '.lock');
+      writeLock(file, { pid: process.pid, host: FOREIGN_HOST });
+    };
+    assert.throws(open, /lost its writer lock/);
+    assert.throws(open, HELD, 'failed startup must leave the replacement lock in place');
+    if (wal) assert.deepEqual(fs.readFileSync(file), original, 'only the owner can trim a partial WAL');
+  } finally { fs.fsyncSync = sync; }
+}
+
 async function checkForm(dir, wal) {
   const file = join(dir, wal ? 'outbox.wal' : 'outbox.json');
   const open = () => new Outbox(file, { wal });
@@ -82,6 +176,12 @@ async function main() {
   }
   const dir = fs.mkdtempSync(join(tmpdir(), 'outbox-writer-'));
   try {
+    checkFreshLocks(dir);
+    await checkLostCheckpoint(dir);
+    checkStaleTakeover(dir, false);
+    checkStaleTakeover(dir, true);
+    checkLostDuringOpen(dir, false);
+    checkLostDuringOpen(dir, true);
     await checkForm(dir, false);
     await checkForm(dir, true);
     console.log('PASS single_writer_lock for json and wal outboxes, live refusal, stale takeover, lost lock');
