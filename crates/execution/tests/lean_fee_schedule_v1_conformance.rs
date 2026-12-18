@@ -179,21 +179,7 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
     let spec_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/specs/fee-schedule-v1.md");
     let spec = fs::read_to_string(&spec_path).unwrap();
-    let mut stated = Vec::new();
-    for (line, text) in spec.lines().enumerate() {
-        let words: Vec<&str> = text.split_whitespace().collect();
-        for (i, word) in words.iter().enumerate() {
-            let Ok(count) = word.parse::<usize>() else {
-                continue;
-            };
-            let next = &words[i + 1..];
-            if next.iter().take(3).any(|w| w.starts_with("vectors"))
-                || next.starts_with(&["Rust", "fee", "and", "unit", "pairs"])
-            {
-                stated.push((line + 1, count));
-            }
-        }
-    }
+    let stated = stated_vector_counts(&spec);
     assert!(
         !stated.is_empty(),
         "no vector count found in {}",
@@ -252,4 +238,59 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         assert_eq!(check().status.code(), Some(1));
     }
     println!("fee-schedule-v1 differential oracle passed (23 vectors)");
+}
+
+/// Every (line, count) where the spec states how many vectors this test
+/// compares: a number followed within three words by `vectors`, or followed by
+/// `Rust fee and unit pairs`. Markdown emphasis and punctuation around a word
+/// are not part of it, so `**18**` reads as 18 and `vectors.` as `vectors`.
+fn stated_vector_counts(spec: &str) -> Vec<(usize, usize)> {
+    let mut stated = Vec::new();
+    for (line, text) in spec.lines().enumerate() {
+        let words: Vec<&str> = text
+            .split_whitespace()
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+            .collect();
+        for (i, word) in words.iter().enumerate() {
+            let Ok(count) = word.parse::<usize>() else {
+                continue;
+            };
+            let next = &words[i + 1..];
+            if next.iter().take(3).any(|&w| w == "vectors")
+                || next.starts_with(&["Rust", "fee", "and", "unit", "pairs"])
+            {
+                stated.push((line + 1, count));
+            }
+        }
+    }
+    stated
+}
+
+#[test]
+fn stated_vector_counts_reads_the_spec_phrasings() {
+    let spec = "the 23 floor vectors, budget soundness\n\
+                the 23 canonical vectors.\n\
+                passes the 23 canonical floor vectors offline.\n\
+                compares all 23 Rust fee and unit pairs to the Lean executable\n\
+                on all 23 vectors. Check admission results";
+    assert_eq!(
+        stated_vector_counts(spec),
+        [(1, 23), (2, 23), (3, 23), (4, 23), (5, 23)]
+    );
+}
+
+#[test]
+fn stated_vector_counts_reads_an_emphasised_count() {
+    assert_eq!(
+        stated_vector_counts("23 vectors.\n**18** vectors"),
+        [(1, 23), (2, 18)]
+    );
+}
+
+#[test]
+fn stated_vector_counts_needs_the_whole_word_vectors() {
+    assert_eq!(
+        stated_vector_counts("2 vectorscope\npinned by T-6 vectors"),
+        Vec::<(usize, usize)>::new()
+    );
 }
