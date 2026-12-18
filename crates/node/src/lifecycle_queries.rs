@@ -3464,7 +3464,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     // keeps the ledger after the executable mempool.
     let admission_view =
         is_export || asset_execution_compatibility.asset_gate_v1_active(block_height);
-    let quote_ledger = if operation.is_root_control() {
+    let (quote_ledger, committed_for_source) = if operation.is_root_control() {
         if genesis.root_account_hash.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3501,7 +3501,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
                 "account already has a pending root control",
             ));
         }
-        std::sync::Arc::new(overlay)
+        (std::sync::Arc::new(overlay), 0)
     } else {
         let orchard_balances = if admission_view {
             store
@@ -3516,24 +3516,25 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
         } else {
             PendingStage::Offers
         };
-        mempool
-            .checkpoint(
-                &ledger,
-                &PendingExecution {
-                    genesis: &genesis,
-                    block_height,
-                    compatibility: asset_execution_compatibility,
-                    orchard_balances: &orchard_balances,
-                },
-                stage,
-            )
-            .map_err(|stale| {
-                if admission_view {
-                    stale.into_error("asset fee quote")
-                } else {
-                    stale.into_error_with_code("mempool dry-run")
-                }
-            })?
+        quote_checkpoint(
+            &ledger,
+            &mempool,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &orchard_balances,
+            },
+            stage,
+            &options.source,
+        )
+        .map_err(|stale| {
+            if admission_view {
+                stale.into_error("asset fee quote")
+            } else {
+                stale.into_error_with_code("mempool dry-run")
+            }
+        })?
     };
     let sender = match quote_ledger.account(&options.source) {
         Some(sender) => sender,
@@ -3567,7 +3568,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "root sequence overflow"))?,
         None => mempool.next_sequence(&options.source, base_sequence.unwrap_or(sender.sequence))?,
     };
-    let mempool_pending_for_sender = mempool.count(&options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source) - committed_for_source;
 
     let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
     let prepaid = operation.has_prepaid_edit(sender);
@@ -3728,6 +3729,67 @@ fn export_above_released_message(
     ))
 }
 
+/// The ledger after the pending list up to `stage`, for a quote that runs the
+/// list. A block can be visible before its entries leave the pending list, so
+/// on a stale-entry failure this runs again on a private copy without the
+/// entries the base ledger has already used, as `transfer_fee_quote` does
+/// (#811): payments and `payment_v2` entries whose sender sequence is used,
+/// and root controls whose root sequence is used (a committed root control is
+/// refused as `bad_key_epoch`, or as `fee_too_low` once a prepaid key edit has
+/// spent its free edit). Real gaps and conflicts still fail, and when nothing
+/// is dropped the first error is returned unchanged. Also returns how many of
+/// the dropped entries `source`'s pending count includes (the admission
+/// snapshot leaves key edits out of it).
+fn quote_checkpoint(
+    ledger: &LedgerState,
+    mempool: &crate::admission_snapshot::AdmissionSnapshot,
+    execution: &PendingExecution<'_>,
+    stage: PendingStage,
+    source: &str,
+) -> Result<(std::sync::Arc<LedgerState>, u64), crate::mempool_pending_view::StalePending> {
+    let stale = match mempool.checkpoint(ledger, execution, stage) {
+        Ok(quote_ledger) => return Ok((quote_ledger, 0)),
+        Err(stale) => stale,
+    };
+    if !matches!(
+        stale.code.as_str(),
+        "bad_sequence" | "bad_key_epoch" | "fee_too_low"
+    ) {
+        return Err(stale);
+    }
+    let sequence_used =
+        |from: &str, sequence: u64| ledger.account(from).is_some_and(|a| sequence <= a.sequence);
+    let mut dropped_for_source = 0;
+    let mut keep = |from: &str, used: bool, counted: bool| {
+        if used && counted && from == source {
+            dropped_for_source += 1;
+        }
+        !used
+    };
+    let mut pending = (*mempool.state).clone();
+    pending.pending.retain(|e| {
+        let tx = &e.transfer.unsigned;
+        keep(&tx.from, sequence_used(&tx.from, tx.sequence), true)
+    });
+    pending.pending_payment_v2.retain(|e| {
+        let tx = &e.payment.unsigned;
+        keep(&tx.from, sequence_used(&tx.from, tx.sequence), true)
+    });
+    pending.pending_asset_transactions.retain(|e| {
+        let tx = &e.transaction.unsigned;
+        let used = tx.uses_root_authority()
+            && ledger
+                .account(&tx.source)
+                .and_then(|a| a.root_authority.as_ref())
+                .is_some_and(|auth| tx.sequence <= auth.root_sequence());
+        keep(&tx.source, used, !tx.operation.is_key_edit())
+    });
+    if pending.len() == mempool.len() {
+        return Err(stale);
+    }
+    pending_checkpoint(ledger, &pending, execution, stage).map(|l| (l, dropped_for_source))
+}
+
 pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQuoteReport> {
     if options.operation_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
         return Err(io::Error::new(
@@ -3765,20 +3827,21 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
     let bridge_governance = store.read_governance()?;
     let asset_execution_compatibility =
         asset_execution_compatibility_from_store(&store, &bridge_governance)?;
-    let quote_ledger = mempool
-        .checkpoint(
-            &ledger,
-            &PendingExecution {
-                genesis: &genesis,
-                block_height,
-                compatibility: asset_execution_compatibility,
-                orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
-                    &store, &mempool,
-                )?,
-            },
-            PendingStage::Offers,
-        )
-        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
+    let (quote_ledger, committed_for_source) = quote_checkpoint(
+        &ledger,
+        &mempool,
+        &PendingExecution {
+            genesis: &genesis,
+            block_height,
+            compatibility: asset_execution_compatibility,
+            orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+                &store, &mempool,
+            )?,
+        },
+        PendingStage::Offers,
+        &options.source,
+    )
+    .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
     let sender = quote_ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -3788,7 +3851,7 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool.count(&options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source) - committed_for_source;
 
     let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
     let mut fee = MIN_TRANSFER_FEE;
@@ -3919,20 +3982,21 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
     let bridge_governance = store.read_governance()?;
     let asset_execution_compatibility =
         asset_execution_compatibility_from_store(&store, &bridge_governance)?;
-    let quote_ledger = mempool
-        .checkpoint(
-            &ledger,
-            &PendingExecution {
-                genesis: &genesis,
-                block_height,
-                compatibility: asset_execution_compatibility,
-                orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
-                    &store, &mempool,
-                )?,
-            },
-            PendingStage::Offers,
-        )
-        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
+    let (quote_ledger, committed_for_source) = quote_checkpoint(
+        &ledger,
+        &mempool,
+        &PendingExecution {
+            genesis: &genesis,
+            block_height,
+            compatibility: asset_execution_compatibility,
+            orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+                &store, &mempool,
+            )?,
+        },
+        PendingStage::Offers,
+        &options.source,
+    )
+    .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
     let (operation, issuer_transfer_fee, issuer_transfer_fee_recipient) =
         normalize_nft_fee_quote_operation(&quote_ledger, operation)?;
     let sender = quote_ledger.account(&options.source).ok_or_else(|| {
@@ -3944,7 +4008,7 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool.count(&options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source) - committed_for_source;
 
     let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
     let mut fee = MIN_TRANSFER_FEE;
@@ -4103,20 +4167,21 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
         .map_err(|(code, message)| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}"))
         })?;
-    let quote_ledger = mempool
-        .checkpoint(
-            &ledger,
-            &PendingExecution {
-                genesis: &genesis,
-                block_height,
-                compatibility: asset_execution_compatibility,
-                orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
-                    &store, &mempool,
-                )?,
-            },
-            PendingStage::Offers,
-        )
-        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
+    let (quote_ledger, committed_for_source) = quote_checkpoint(
+        &ledger,
+        &mempool,
+        &PendingExecution {
+            genesis: &genesis,
+            block_height,
+            compatibility: asset_execution_compatibility,
+            orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+                &store, &mempool,
+            )?,
+        },
+        PendingStage::Offers,
+        &options.source,
+    )
+    .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
     let sender = quote_ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -4126,7 +4191,7 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool.count(&options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source) - committed_for_source;
 
     let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
     let mut fee = MIN_TRANSFER_FEE;

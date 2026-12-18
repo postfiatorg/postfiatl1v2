@@ -46,6 +46,9 @@ mod tests {
     mod fastpay_payment_safety;
     mod fastpay_recovery_committee_read_tests;
     mod fastpay_vote_order;
+    mod fee_quote_pending_committed_payment;
+    #[cfg(feature = "new-devnet-accounts")]
+    mod fee_quote_pending_committed_root_control;
     mod genesis_external_lane_tests;
     mod genesis_native_supply_100b_tests;
     mod governance_amendment_replay_tests;
