@@ -83,6 +83,17 @@ fn keyed_commit_burns_a_direct_fastpay_fee_once() {
     }
 }
 
+/// Several instances hold one committed state with the owned objects in two
+/// equivalent orders. Three direct FastPay effects are pending, written to the
+/// journal under one of the orders. Every instance undoes them to the same parent root, builds the same
+/// block, accepts and applies the block the other order certified, and ends
+/// with the same block hash and state root; then each builds the next block
+/// by itself and they agree again.
+#[test]
+fn keyed_instances_with_different_object_orders_build_and_apply_the_same_blocks() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::TwoOrders));
+}
+
 /// The same direct unwrap, anchored by a certified governance block with one
 /// account-policy action, on the same root-key keyed chain, with fee 0 and fee 1.
 #[test]
@@ -168,6 +179,9 @@ enum Anchor {
     IssuedRecovery,
     /// No anchor block: recovery and direct FastPay receipts, pinned.
     ReceiptPins,
+    /// Four instances of one state, two holding the owned objects in another
+    /// order, propose, vote on and apply the same blocks.
+    TwoOrders,
 }
 
 impl Anchor {
@@ -366,6 +380,11 @@ fn exercise_epoch_mode(
     assert!(receipt.accepted, "{receipt:?}");
     if anchor == Anchor::ReceiptPins {
         exercise_receipt_pins(&genesis, &first, &old, &committee, &keys);
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
+    if anchor == Anchor::TwoOrders {
+        exercise_two_object_orders(&genesis, &root_dir, &old, &deposit_tx, &committee, &validators);
         fs::remove_dir_all(root_dir).unwrap();
         return;
     }
@@ -2065,6 +2084,38 @@ fn exercise_issued_owned_custody(
         nonce: 33,
         memos: vec![],
     };
+    {
+        // Two processes on one data directory hold these objects in different orders.
+        let mut padded = ledger.clone();
+        let copy = |object: &OwnedObject, id: u8, value: u64| OwnedObject {
+            id: format!("{id:02x}").repeat(32),
+            value,
+            ..object.clone()
+        };
+        // The issued supply stays 100: the first object is split in two.
+        padded.owned_objects[0].value = 60;
+        let (issued_2, fee_2) = (copy(&issued, 0xa2, 40), copy(&fee, 0xa4, 1));
+        let transfer = OwnedTransferOrder {
+            outputs: vec![output(&id, 50), output(&id, 10), output("PFT", 1)],
+            ..order.clone()
+        };
+        for object in [copy(&fee, 0xa1, 7), issued_2.clone(), copy(&fee, 0xa3, 7), fee_2.clone()] {
+            padded.owned_objects.push(object);
+        }
+        let unwrap = OwnedUnwrapOrder {
+            domain: committee.certificate_domain(),
+            inputs: vec![input(&issued_2), input(&fee_2)],
+            to_address: holder.clone(),
+            amount: 25,
+            asset: id.clone(),
+            fee: 1,
+            nonce: 35,
+            memos: vec![],
+        };
+        crate::fastpay_recovery_node::assert_issued_rollback_accepts_another_object_order(
+            &padded, &transfer, &unwrap, &public, height,
+        );
+    }
     let before = ledger.clone();
     order.outputs[0].value -= 1;
     assert!(
@@ -3269,4 +3320,500 @@ fn filing_form_refusal_keeps_store_errors_apart_from_refusals() {
     });
     assert!(opened.expect("no panic").is_err());
     fs::remove_dir_all(parent).unwrap();
+}
+
+fn exercise_two_object_orders(
+    genesis: &Genesis,
+    root_dir: &Path,
+    wallet: &EverydayBackup,
+    deposit_tx: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    validators: &[String],
+) {
+    let first = root_dir.join(&validators[0]);
+    let key = wallet.restore().unwrap();
+    let deposit = |dir: &Path, label: &str, step: u64| {
+        let mut tx = deposit_tx.clone();
+        let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut tx.operation else {
+            unreachable!()
+        };
+        signed.deposit.sequence += step;
+        signed.deposit.nonce = [50 + step as u8; 32];
+        signed.signature = signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+            &signed.deposit.signing_bytes().unwrap(),
+        )
+        .unwrap();
+        let receipt = commit_fastlane_primary_for_test(dir, label, tx);
+        assert!(receipt.accepted, "{receipt:?}");
+    };
+    for step in 1..=4 {
+        deposit(&first, &format!("deposit-{step}"), step);
+    }
+    let store = NodeStore::new(&first);
+    let tip = store.read_chain_tip().unwrap().height;
+    let objects = store.read_ledger().unwrap().owned_objects.to_vec();
+    assert_eq!(objects.len(), 5);
+
+    // Three direct unwraps of four of the five objects; the second has two inputs.
+    let owner = bytes_to_hex(&key.public_key);
+    let signed_unwrap = |inputs: &[&OwnedObject], recipient: u8, nonce: u64| {
+        let mut order = OwnedUnwrapOrderV3 {
+            domain: committee.certificate_domain(),
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(1),
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 1,
+                lock_id: String::new(),
+                valid_from_height: tip,
+                expires_at_height: tip + 1,
+                recovery_closes_at_height: tip + 3,
+            },
+            inputs: inputs
+                .iter()
+                .map(|object| OwnedObjectRef {
+                    id: object.id.clone(),
+                    version: object.version,
+                })
+                .collect(),
+            to_address: RootAddress([recipient; 32]).to_string(),
+            asset: "PFT".into(),
+            amount: inputs.iter().map(|object| object.value).sum::<u64>() - 2,
+            fee: 1,
+            nonce,
+            memos: vec![],
+        };
+        order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&order);
+        let owner_signature_hex = bytes_to_hex(
+            &signature::sign(
+                EVERYDAY,
+                &key.private_key,
+                &everyday_lane_context(postfiat_execution::OWNED_UNWRAP_CONTEXT_V3, 1),
+                &postfiat_execution::owned_unwrap_v3_signing_bytes(&order),
+            )
+            .unwrap(),
+        );
+        SignedOwnedUnwrapOrderV3 {
+            owner_pubkey_hex: owner.clone(),
+            owner_signature_hex,
+            order,
+        }
+    };
+    let orders = [
+        signed_unwrap(&[&objects[0]], 37, 1),
+        signed_unwrap(&[&objects[1], &objects[4]], 38, 2),
+        signed_unwrap(&[&objects[2]], 39, 3),
+    ];
+    let options = |i: usize| NodeOptions {
+        data_dir: root_dir.join(&validators[i]),
+    };
+    for (i, id) in validators.iter().enumerate().skip(1) {
+        copy_fastpay_node_dir(&first, &options(i).data_dir);
+        rewrite_fastpay_node_id(&options(i).data_dir, id);
+    }
+    let certificates = orders
+        .iter()
+        .map(|signed| {
+            let signed_json = serde_json::to_string(signed).unwrap();
+            let votes = validators
+                .iter()
+                .take(committee.quorum)
+                .enumerate()
+                .map(|(i, id)| {
+                    serde_json::from_str(
+                        &owned_unwrap_sign_v3(options(i), &signed_json, id).unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            serde_json::to_string(&OwnedUnwrapCertificateV3 {
+                order: signed.order.clone(),
+                owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
+                owner_signature_hex: signed.owner_signature_hex.clone(),
+                votes,
+            })
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    // Four instances of the committed state. `first` applies the effects and
+    // writes the journal; the others read that journal, as two processes on
+    // one data directory do.
+    let a1 = first.clone();
+    let instance = |name: &str| {
+        let dir = root_dir.join(name);
+        copy_fastpay_node_dir(&first, &dir);
+        dir
+    };
+    let (a2, a3, b1, b2, b3) = (
+        instance("a2"),
+        instance("a3"),
+        instance("b1"),
+        instance("b2"),
+        instance("b3"),
+    );
+    for certificate in &certificates {
+        owned_unwrap_apply_v3(options(0), certificate, &validators[0]).unwrap();
+    }
+    let journal = "fastpay_speculative_effects_v2.wal";
+    assert!(a1.join(journal).is_file());
+    for dir in [&a2, &a3, &b1, &b2, &b3] {
+        fs::copy(a1.join(journal), dir.join(journal)).unwrap();
+    }
+    let order_of = |dir: &Path| {
+        NodeStore::new(dir)
+            .read_block_ledger()
+            .unwrap()
+            .owned_objects
+            .iter()
+            .map(|object| object.id.clone())
+            .collect::<Vec<_>>()
+    };
+    // The A copies keep the order the journal was written under. The B
+    // copies get a second, equivalent order of the same objects, chosen with
+    // a small model of the list so that the identity rule is the one
+    // exercised there. Both orders must give the same block hashes and roots.
+    let writer_order = order_of(&a1);
+    let spent = orders
+        .iter()
+        .map(|signed| {
+            signed
+                .order
+                .inputs
+                .iter()
+                .map(|input| input.id.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let apply_in = |list: &mut Vec<String>, inputs: &[String], change: usize| {
+        let mut slots = inputs
+            .iter()
+            .map(|id| list.iter().position(|held| held == id).unwrap())
+            .collect::<Vec<_>>();
+        slots.sort_unstable();
+        let recorded = slots
+            .iter()
+            .map(|slot| (*slot, list[*slot].clone()))
+            .collect::<Vec<_>>();
+        for slot in slots.iter().rev() {
+            list.swap_remove(*slot);
+        }
+        list.push(format!("change-{change}"));
+        recorded
+    };
+    let mut writer_list = writer_order.clone();
+    let recorded = spent
+        .iter()
+        .enumerate()
+        .map(|(change, inputs)| apply_in(&mut writer_list, inputs, change))
+        .collect::<Vec<_>>();
+    let inverts_by_position = |order: &[String]| {
+        let mut list = order.to_vec();
+        for (change, inputs) in spent.iter().enumerate() {
+            apply_in(&mut list, inputs, change);
+        }
+        for (change, slots) in recorded.iter().enumerate().rev() {
+            if list.pop() != Some(format!("change-{change}")) {
+                return false;
+            }
+            for (slot, id) in slots {
+                match (*slot).cmp(&list.len()) {
+                    std::cmp::Ordering::Greater => return false,
+                    std::cmp::Ordering::Equal => list.push(id.clone()),
+                    std::cmp::Ordering::Less => {
+                        let moved = std::mem::replace(&mut list[*slot], id.clone());
+                        list.push(moved);
+                    }
+                }
+            }
+        }
+        true
+    };
+    assert!(inverts_by_position(&writer_order));
+    // Rotations and the reverse of the writer's order are tried in turn.
+    let mut candidates = (1..writer_order.len())
+        .map(|shift| {
+            let mut order = writer_order.clone();
+            order.rotate_left(shift);
+            order
+        })
+        .collect::<Vec<_>>();
+    candidates.push(writer_order.iter().rev().cloned().collect());
+    let other_order = candidates
+        .into_iter()
+        .find(|order| !inverts_by_position(order))
+        .expect("an order the positional rule cannot invert");
+    let reversed = |order: &[String]| order.iter().rev().cloned().collect::<Vec<_>>();
+    for dir in [&a2, &a3] {
+        crate::keyed_ledger::set_owned_object_order_for_test(dir, &writer_order).unwrap();
+        assert_eq!(order_of(dir), writer_order);
+    }
+    for dir in [&b1, &b2, &b3] {
+        crate::keyed_ledger::set_owned_object_order_for_test(dir, &other_order).unwrap();
+        assert_eq!(order_of(dir), other_order);
+    }
+
+    // The parent after the rollback, under the positional rule alone and
+    // under the chain's rule.
+    let pending = |dir: &Path| {
+        let store = NodeStore::new(dir);
+        let ledger = crate::fastpay_recovery_node::read_fastpay_ledger(&store).unwrap();
+        let local =
+            crate::block_replay_wallet::fastpay_pre_state_effects_for_next_block(&store, &ledger)
+                .unwrap();
+        assert_eq!(local.len(), 3);
+        (store, ledger, local)
+    };
+    let committed_root = crate::keyed_ledger::full_root(&store.read_block_ledger().unwrap()).unwrap();
+    for dir in [&a1, &a2, &b1, &b2] {
+        let (store, ledger, local) = pending(dir);
+        let mut by_position = ledger.clone();
+        let positional =
+            crate::fastpay_recovery_node::rollback_unanchored_fastpay_effects_with_order_rule(
+                &store,
+                &mut by_position,
+                &local,
+                false,
+            );
+        if dir == &a1 || dir == &a2 {
+            positional.expect("the writer's own order inverts by position");
+        } else if dir == &b1 || dir == &b2 {
+            let error = positional.expect_err("another order cannot be inverted by position");
+            assert!(
+                [
+                    "FastPay unwrap rollback change object was changed or reordered",
+                    "FastPay rollback input position or identity mismatch",
+                ]
+                .contains(&error.to_string().as_str()),
+                "{error}"
+            );
+        }
+        let mut parent = ledger.clone();
+        crate::fastpay_recovery_node::rollback_unanchored_fastpay_effects_for_certified_block(
+            &store,
+            genesis,
+            &mut parent,
+            &local,
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        assert!(parent.fastpay_version_fences.len() + 3 == ledger.fastpay_version_fences.len());
+        assert_eq!(
+            crate::keyed_ledger::full_root(&parent).unwrap(),
+            committed_root,
+            "{}",
+            dir.display()
+        );
+
+        // An unrelated object missing from the ledger is refused.
+        let mut missing = ledger.clone();
+        let unrelated = missing
+            .owned_objects
+            .iter()
+            .position(|object| object.id == objects[3].id)
+            .unwrap();
+        missing.owned_objects.swap_remove(unrelated);
+        let missing_before = missing.clone();
+        assert!(
+            crate::fastpay_recovery_node::rollback_unanchored_fastpay_effects_for_certified_block(
+                &store,
+                genesis,
+                &mut missing,
+                &local,
+            )
+            .is_err(),
+            "{}",
+            dir.display()
+        );
+        assert_eq!(missing, missing_before, "{}", dir.display());
+    }
+
+    // Two recorded inputs changed by opposite amounts in the journal. Each
+    // record alone conserves its total, so the positional rule undoes all
+    // three in the writer's order (`a3`) and identity undoes them in the other
+    // (`b3`). Both are refused against the committed parent, and the caller's
+    // ledger and fences are left as they were.
+    for dir in [&a3, &b3] {
+        crate::fastpay_recovery_node::shift_two_recorded_input_values_for_test(dir, 5).unwrap();
+        let (store, mut ledger, local) = pending(dir);
+        let before = ledger.clone();
+        let error =
+            crate::fastpay_recovery_node::rollback_unanchored_fastpay_effects_for_certified_block(
+                &store,
+                genesis,
+                &mut ledger,
+                &local,
+            )
+            .expect_err("changed inputs");
+        assert_eq!(
+            error.to_string(),
+            "FastPay rollback does not restore the committed parent's owned objects",
+            "{}",
+            dir.display()
+        );
+        assert_eq!(ledger, before, "{}", dir.display());
+        // The positional rule by itself, as on a chain without the engine,
+        // accepts the changed inputs where the positions are its own.
+        if dir == &a3 {
+            crate::fastpay_recovery_node::rollback_unanchored_fastpay_effects_with_order_rule(
+                &store,
+                &mut ledger,
+                &local,
+                false,
+            )
+            .expect("each record alone conserves its total");
+        }
+    }
+
+    // The same proposal from both orders.
+    let batch_file = root_dir.join("two-orders.batch.json");
+    let batch = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(genesis), vec![])
+        .unwrap()
+        .batch;
+    atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+    let proposal = |dir: &Path| {
+        propose_batch(BatchProposalOptions {
+            data_dir: dir.to_owned(),
+            verify_block_log: false,
+            batch_kind: Some(BATCH_KIND_TRANSPARENT.to_owned()),
+            batch_file: batch_file.clone(),
+            proposal_file: dir.join("two-orders.proposal.json"),
+            view: None,
+            timeout_certificate_file: None,
+            key_file: None,
+            validator_id: None,
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+    };
+    let (from_a, from_b) = (proposal(&a1), proposal(&b1));
+    assert_eq!(from_a.fastpay_pre_state_effects.len(), 3);
+    assert_eq!(
+        serde_json::to_vec(&from_a).unwrap(),
+        serde_json::to_vec(&from_b).unwrap()
+    );
+
+    // Each order certifies the block; the other order accepts and applies it.
+    let state = |dir: &Path| {
+        let store = NodeStore::new(dir);
+        let tip = store.read_chain_tip().unwrap();
+        let ledger = store.read_ledger().unwrap();
+        let mut owned = ledger.owned_objects.to_vec();
+        owned.sort_by(|left, right| left.id.cmp(&right.id));
+        (
+            tip.height,
+            tip.block_hash,
+            tip.state_root,
+            crate::keyed_ledger::full_root(&ledger).unwrap(),
+            owned,
+        )
+    };
+    let certified_by_a = certify(&a1, &batch_file, BATCH_KIND_TRANSPARENT);
+    let certified_by_b = certify(&b2, &batch_file, BATCH_KIND_TRANSPARENT);
+    let mut results = Vec::new();
+    for (dir, certificate) in [
+        (&b1, &certified_by_a),
+        (&a1, &certified_by_a),
+        (&a2, &certified_by_b),
+        (&b2, &certified_by_b),
+    ] {
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: dir.clone(),
+            batch_file: batch_file.clone(),
+            certificate_file: Some(certificate.clone()),
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        assert_eq!(receipts.len(), 3, "{receipts:?}");
+        assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+        verify_blocks(NodeOptions { data_dir: dir.clone() }).unwrap();
+        verify_state(NodeOptions { data_dir: dir.clone() }).unwrap();
+        results.push((receipts, state(dir)));
+    }
+    assert_eq!(results[0].1 .0, tip + 1);
+    for result in &results[1..] {
+        assert_eq!(result, &results[0]);
+    }
+    let still_different = order_of(&a1) != order_of(&b1);
+
+    // The next block carries a deposit. Both orders build the same proposal
+    // for it, the other order certifies it this time, and all four apply it.
+    let mut after = deposit_tx.clone();
+    let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut after.operation else {
+        unreachable!()
+    };
+    signed.deposit.sequence += 5;
+    signed.deposit.nonce = [55; 32];
+    signed.signature = signature::sign(
+        EVERYDAY,
+        &key.private_key,
+        &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+        &signed.deposit.signing_bytes().unwrap(),
+    )
+    .unwrap();
+    // Applying one block can bring two orders together; the second block is
+    // built and applied under two orders again.
+    for (a, b) in [(&a1, &b1), (&a2, &b2)] {
+        if order_of(a) == order_of(b) {
+            crate::keyed_ledger::set_owned_object_order_for_test(b, &reversed(&order_of(a)))
+                .unwrap();
+        }
+        assert_ne!(order_of(a), order_of(b));
+    }
+    admit_fastlane_primary_to_mempool(&b1, after).unwrap();
+    let next_batch = root_dir.join("two-orders-next.batch.json");
+    create_mempool_batch(MempoolBatchOptions {
+        data_dir: b1.clone(),
+        batch_file: next_batch.clone(),
+        max_transactions: 1,
+    })
+    .unwrap();
+    let next_proposal = |dir: &Path| {
+        propose_batch(BatchProposalOptions {
+            data_dir: dir.to_owned(),
+            verify_block_log: false,
+            batch_kind: Some(BATCH_KIND_TRANSPARENT.to_owned()),
+            batch_file: next_batch.clone(),
+            proposal_file: dir.join("two-orders-next.proposal.json"),
+            view: None,
+            timeout_certificate_file: None,
+            key_file: None,
+            validator_id: None,
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+    };
+    assert_eq!(
+        serde_json::to_vec(&next_proposal(&a1)).unwrap(),
+        serde_json::to_vec(&next_proposal(&b1)).unwrap()
+    );
+    let next_certificate = certify(&b1, &next_batch, BATCH_KIND_TRANSPARENT);
+    let mut next = Vec::new();
+    for dir in [&a1, &a2, &b1, &b2] {
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: dir.clone(),
+            batch_file: next_batch.clone(),
+            certificate_file: Some(next_certificate.clone()),
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        assert!(receipts.len() == 1 && receipts[0].accepted, "{receipts:?}");
+        verify_blocks(NodeOptions { data_dir: dir.clone() }).unwrap();
+        verify_state(NodeOptions { data_dir: dir.clone() }).unwrap();
+        next.push(state(dir));
+    }
+    assert_eq!(next[0].0, tip + 2);
+    for result in &next[1..] {
+        assert_eq!(result, &next[0]);
+    }
+    eprintln!(
+        "two orders: still different after the first block: {still_different}; \
+         block {} hash {} root {}; block {} hash {} root {}",
+        results[0].1 .0,
+        &results[0].1 .1[..16],
+        &results[0].1 .2[..16],
+        next[0].0,
+        &next[0].1[..16],
+        &next[0].2[..16],
+    );
+    for dir in [&a1, &a2, &a3, &b1, &b2, &b3] {
+        crate::keyed_ledger::forget_test_parent(dir).unwrap();
+    }
 }

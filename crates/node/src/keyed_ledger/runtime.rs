@@ -1309,6 +1309,32 @@ pub(crate) fn crash_boundary() {
     }
 }
 
+/// Tests only: put this process's owned objects in the given order of
+/// IDs, as a process that opened the engine at another height holds them.
+/// The rows the engine commits are keyed by identity and do not change.
+#[cfg(test)]
+pub(super) fn set_owned_object_order_for_test(
+    store: &NodeStore,
+    genesis: &Genesis,
+    ids: &[String],
+) -> io::Result<()> {
+    with_runtime(store, genesis, |runtime| {
+        let ledger = Arc::make_mut(&mut runtime.ledger);
+        if ids.len() != ledger.owned_objects.len() {
+            return Err(invalid("order names another number of objects"));
+        }
+        // Moving each object to the end, in the wanted order, leaves that order.
+        for id in ids {
+            let position = ledger
+                .owned_object_position(id)
+                .ok_or_else(|| invalid("order names an unknown object"))?;
+            let object = ledger.owned_objects.remove(position);
+            ledger.owned_objects.push(object);
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn forget(path: &Path) -> io::Result<()> {
     let path = std::fs::canonicalize(path)?;
     loop {
