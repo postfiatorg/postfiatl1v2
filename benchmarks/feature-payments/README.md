@@ -24,6 +24,8 @@ Use a fresh output directory for a new run. Resume with the same directory, wall
 
 `measurements.jsonl` and standard output contain one `feature-measurement-v1` line per attempted step with a final result. Nearest-rank percentiles use confirmed, timed results. Setup is separate in `samples.jsonl`. A mixed fee or missing timing is null. `state.json` stores the cursor, gross total and any unresolved operation.
 
+Each sample's `client_proxy` counts UTF-8 bytes in the original WebSocket messages (`upload_bytes`, `download_bytes`) and matched request/reply pairs (`exchanges`). The summary gives the number of confirmed samples with counts and nearest-rank p50 and p95 for each field. Counts start at submission, including parallel votes, late vote replies, CERT if requested, apply, retries, error replies and receipt lookups. A sent request without a reply adds only upload bytes. Preparation, balance checks, later block monitoring, browser control traffic and WebSocket/TLS/network overhead are excluded. A resumed pending payment has null counts. Concurrent exchanges can share a network round trip. These totals cannot tell how many TCP round trips an upload took.
+
 The clock starts at submission and stops at a matching accepted receipt. FastPay starts at the first vote request and ends at a verified quorum of distinct signed apply acknowledgements. Balance visibility is checked afterwards. The proxy's later committee reports give an upper bound on the block height of inclusion. Before spending a FastPay output, the runner waits separately for a quorum to report it in a block. Run a block producer on private chains. Resume after a timeout with the same command. Recovery by later block inclusion carries no FastPay latency.
 
 ## Call timings
