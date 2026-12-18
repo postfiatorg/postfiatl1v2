@@ -105,14 +105,16 @@ The 20 scheduled empty rounds at heights 57–76 contained no transactions. I ex
 
 The [plan](payment-performance-plan-20261217.md) asks whether skipping the link signature removes at least half the extra time a payment round takes over an empty round. I used the median round on the proposer for all three terms in `(signed − signature off) / (signed − empty)`.
 
-| Signed baseline | Extra time over empty | Time saved with signature off | Share removed |
+| Signed baseline | Extra time over empty | Time saved with signature off | Share removed (20 of 50 planned empty rounds) |
 | --- | ---: | ---: | ---: |
 | First | 10.414 − 3.352 = 7.062 s | 10.414 − 3.232 = 7.182 s | **101.70%** |
 | Closing | 10.697 − 3.352 = 7.345 s | 10.697 − 3.232 = 7.465 s | **101.63%** |
 
 ## What this shows
 
-Both comparisons clear the 50% threshold. On these machines, skipping the link signature brought the payment round down to about the time of an empty round. The percentages exceed 100% because the median with the signature off was 0.120 s below empty. The two signed baselines differed by more than that, 0.283 s on the proposer.
+Using 20 of 50 planned empty rounds, I got 101.70% for the first baseline and 101.63% for the closing baseline, both above the 50% threshold. On these machines, skipping the link signature brought the payment round down to about the time of an empty round. The percentages exceed 100% because the median with the signature off was 0.120 s below empty. The two signed baselines differed by more than that, 0.283 s on the proposer.
+
+If all 30 missing empty rounds had been as fast as the fastest I measured (2,315 ms), the shares would be 88.68% and 89.06%, both still above 50% (a what-if, not an estimate).
 
 ## What it does not show
 
