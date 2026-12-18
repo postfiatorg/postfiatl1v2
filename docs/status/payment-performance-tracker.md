@@ -95,7 +95,7 @@ The series did not start: the node refuses to listen on a public address ("bind 
 
 I ran [the test](link-signature-cause-test-20261218.md) on 25 rented machines in the same locations and sizes as on 17 December. The first signed baseline is comparable to the 14.80 s series on 17 December. Both used the same proxy settings and timed all 50 payments. Restarts interrupted the closing baseline.
 
-| Series in run order | Timed / confirmed | Median client wait | Median proposer round | Gap removed by skipping the signature |
+| Series in run order | Timed / confirmed | Median client wait | Median proposer round | Gap removed by skipping the signature (20 of 50 planned empty rounds) |
 |---|---:|---:|---:|---:|
 | First signed baseline | 50 / 50 | 12.786 s | 10.414 s | 101.70% |
 | Empty rounds | 20 / 20 | — | 3.352 s | — |
