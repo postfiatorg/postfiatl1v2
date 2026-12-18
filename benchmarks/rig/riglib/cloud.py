@@ -196,10 +196,12 @@ def describe(machines, placement, spent, cap, source, reserve):
     return "\n".join(lines)
 
 
-def layouts_for(args):
+def layouts_for(args, host_plan=None, host_cores=None):
     """(machines, placement or None, fallback machines or None) for the layout asked for."""
     if getattr(args, "packed", False):
-        machines, placement = money.packed_layout(args.validators, args.plan)
+        machines, placement = money.packed_layout(
+            args.validators, args.plan, host_plan or getattr(args, "host_plan", None) or money.HOST_PLAN,
+            host_cores or money.HOST_CORES)
         return machines, placement, None  # a smaller fallback would not be the layout asked for
     return (money.machine_layout(args.validators, args.plan), None,
             money.fallback_layout(args.validators, args.plan))
@@ -699,6 +701,48 @@ def reconcile(home, book):
                            f"({', '.join(missing)}); repair the ledger by hand before any rental")
 
 
+MAX_HOST_PRICE = 500_000  # millionths of a dollar an hour; a dearer host is never chosen
+
+
+def choose_host_plan(args, client):
+    """The plan for the packed layout's hosts: the one asked for, or else the cheapest one
+    that has the cores and memory for the fullest host and can be ordered today in every
+    region that gets a host. Returns (plan, cores, {region: orderable plans})."""
+    cores, memory = money.packed_needs(args.validators)
+    regions = sorted(set(money.region_spread(args.validators)))
+    stock = {region: client.available_plans(region) for region in regions}
+    specs = client.plan_specs()
+    asked = getattr(args, "host_plan", None)
+    candidates = [asked] if asked else sorted(
+        plan for plan, spec in specs.items()
+        if spec["cores"] >= cores and spec["memory_mb"] >= memory
+        and all(plan in stock[region] for region in regions))
+    priced_candidates = []
+    for plan in candidates:
+        if plan not in specs:
+            raise RigError(f"the provider does not list plan {plan}")
+        if specs[plan]["cores"] < cores or specs[plan]["memory_mb"] < memory:
+            raise RigError(f"plan {plan} is too small: a host needs {cores} cores and {memory} MB")
+        missing = [region for region in regions if plan not in stock[region]]
+        if missing:
+            raise RigError(f"plan {plan} cannot be ordered in {', '.join(missing)} today. Nothing was created")
+        try:
+            rates, _ = client.plan_rates(plan, regions)
+        except RigError:
+            continue
+        total = sum(rates.values())
+        if max(rates.values()) <= MAX_HOST_PRICE or asked:
+            priced_candidates.append((total, plan))
+    if not priced_candidates:
+        raise RigError(f"no plan with {cores} cores and {memory} MB can be ordered in all of "
+                       f"{', '.join(regions)} today within {money.dollars(MAX_HOST_PRICE)} dollars an hour. "
+                       "Nothing was created")
+    _, plan = min(priced_candidates)
+    say(f"host plan {plan}: {specs[plan]['cores']} cores, {specs[plan]['memory_mb']} MB, "
+        f"orderable in all {len(regions)} regions")
+    return plan, specs[plan]["cores"], stock
+
+
 def priced(machines, rates):
     """Give each machine its own plan's rate in its own region."""
     for machine in machines or []:
@@ -759,7 +803,18 @@ def _up(args, home, client, systemd, sleep, prepare, key):
     if systemd.pending() or [r for r in home.run_ids() if not home.read_run(r).get("clean")]:
         raise RigError("an earlier run is not verified clean or its watchdog is pending; "
                        "run cloud sweep first")
-    full, placement, fallback = layouts_for(args)
+    host_plan, host_cores, stock = None, None, {}
+    if getattr(args, "packed", False):
+        host_plan, host_cores, stock = choose_host_plan(args, client)
+    full, placement, fallback = layouts_for(args, host_plan, host_cores)
+    # Stock is asked for every machine before anything is created: a plan can be on sale
+    # in a region and still not be orderable there today.
+    for machine in full:
+        if machine["region"] not in stock:
+            stock[machine["region"]] = client.available_plans(machine["region"])
+        if machine["plan"] not in stock[machine["region"]]:
+            raise RigError(f"plan {machine['plan']} cannot be ordered in {machine['region']} today. "
+                           "Nothing was created")
     # The account's own ceiling: counted from the full listing before anything is created.
     held = len(client.inventory())
     if held + len(full) > args.max_account_machines:
@@ -782,7 +837,8 @@ def _up(args, home, client, systemd, sleep, prepare, key):
            "rates_microusd_per_hour": rates, "price_basis": basis, "account": account,
            "creates": [], "clean": False}
     if placement:
-        run.update(layout="packed", placement=placement, layout_note=money.PACKED_NOTE)
+        run.update(layout="packed", placement=placement, layout_note=money.PACKED_NOTE,
+                   host_plan=host_plan, host_cores=host_cores)
     folder = home.run_dir(run["run_id"])
     folder.mkdir(parents=True, mode=0o700)
     home.write_run(run)
@@ -823,11 +879,64 @@ def _up(args, home, client, systemd, sleep, prepare, key):
     return 0
 
 
-def wait_for_addresses(client, run, sleep=time.sleep, seconds=900):
-    """Wait until every machine of this run is active, still ours and has an address."""
-    waited = 0
+def resume_up(args, home=None, client=None, systemd=None, sleep=time.sleep, prepare=None):
+    """Finish a `cloud up` that was interrupted after its machines were asked for: wait
+    for them again and prepare them. The run's watchdog must still be waiting. A failure
+    here sweeps, as in `cloud up`."""
+    home, systemd = home or Home(), systemd or Systemd()
+    with home.lock():
+        run = home.current()
+        client = client or default_client()
+        machines = [entry for entry in run.get("creates") or [] if entry.get("state") == "created"]
+        if (run.get("overlay") or {}).get("ready") or not machines or ambiguous(run):
+            raise RigError("that run cannot be resumed: it is already prepared, or its machines are not all known")
+        if f"{unit_name(run['run_id'])}.timer" not in systemd.pending():
+            raise RigError("that run's watchdog is not waiting; run cloud sweep")
+        if not same_account(client, [run]):
+            raise RigError("the key in use is not the one this run was rented with")
+        if "machines" not in run:
+            full, _, _ = layouts_for(argparse_like(run), run.get("host_plan"), run.get("host_cores"))
+            by_label = {entry["label"].split("v-", 1)[1]: entry["id"] for entry in machines}
+            if set(by_label) != {machine["name"] for machine in full}:
+                raise RigError("the run's record does not hold one machine for every place in its layout")
+            for machine in full:
+                machine["id"] = by_label[machine["name"]]
+            run["machines"] = full
+        try:
+            run["validators"] = len(money.validator_nodes(run))
+            wait_for_addresses(client, run, sleep, seconds=args.wait_seconds)
+            home.write_run(run)
+            if prepare is None:
+                from . import remote
+                prepare = remote.prepare_machines
+            prepare(home, run, client)
+            home.write_run(run)
+        except BaseException as error:
+            loud(f"RESUME FAILED ({vultr.sanitise(error)}). Sweeping now; the watchdog stays until the "
+                 "account is verified clean.")
+            if sweep_once(home, client, systemd, sleep=sleep) == 2:
+                loud("THE SWEEP IS NOT VERIFIED. Machines may still be billed. Run: rig cloud sweep")
+            raise
+    say("machines ready. Next: rig cloud run --builds DIR[,DIR…]; then rig cloud down")
+    return 0
+
+
+class argparse_like:
+    """The layout options of a recorded run, in the shape `layouts_for` reads."""
+
+    def __init__(self, run):
+        self.validators = run["requested_validators"]
+        self.plan = run["plan"]
+        self.packed = run.get("layout") == "packed"
+        self.host_plan = run.get("host_plan")
+
+
+def wait_for_addresses(client, run, sleep=time.sleep, seconds=900, clock=time.monotonic):
+    """Wait until every machine of this run is active, still ours and has an address.
+    The time allowed is real time, however long the provider takes to answer."""
+    deadline = clock() + seconds
     while True:
-        ready = 0
+        waiting = []
         for machine in run["machines"]:
             current = client.instance(machine["id"])
             if current is None or vultr.owner_run(current) != run["run_id"]:
@@ -835,13 +944,13 @@ def wait_for_addresses(client, run, sleep=time.sleep, seconds=900):
             address = current.get("main_ip")
             if current.get("status") == "active" and valid_address(address):
                 machine["address"] = address
-                ready += 1
-        if ready == len(run["machines"]):
+            else:
+                waiting.append(f"{machine['name']} ({vultr.sanitise(current.get('status'))[:20]})")
+        if not waiting:
             return
-        if waited >= seconds:
-            raise RigError(f"only {ready} of {len(run['machines'])} machines became active")
+        if clock() >= deadline:
+            raise RigError(f"not active after {seconds} s: {', '.join(waiting)}")
         sleep(15)
-        waited += 15
 
 
 def valid_address(text):

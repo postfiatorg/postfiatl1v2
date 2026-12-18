@@ -21,7 +21,8 @@ MAX_FEE_ATOMS = 5000
 AMOUNT_ATOMS = 2000
 CYCLE_PAYMENTS = 10
 LANES = 5
-ATTEMPTS = 3
+ATTEMPTS = 8
+RESUME_PAUSE_SECONDS = 30
 
 
 def check_count(count):
@@ -106,9 +107,9 @@ def measurement(meta, step, label, tries, confirmed, waits, note):
             "wait_ms": wait_summary(waits), "note": note}
 
 
-def run_resumable(runner, pair, meta, out, extra):
+def run_resumable(runner, pair, meta, out, extra, pause=time.sleep):
     """Run the benchmark, and after a failure run it again in the same folder, which
-    is how it resumes. Returns (exit code, attempts).
+    is how it resumes, after a pause. Returns (exit code, attempts).
 
     `runner.execute(arguments, out)` runs it and leaves its files in `out`;
     `runner.path(out)` is that folder as the benchmark process sees it.
@@ -116,8 +117,11 @@ def run_resumable(runner, pair, meta, out, extra):
     for attempt in range(1, ATTEMPTS + 1):
         code = runner.execute(runner_arguments(runner.proxy_url, pair, meta, runner.path(out), extra,
                                                attempt), out)
-        if code == 0:
+        if code == 0 or attempt == ATTEMPTS:
             break
+        # The usual cause is a read that ran ahead of a slow validator ("waiting for matching
+        # balances", a quote with an old sequence). Give the network time before resuming.
+        pause(RESUME_PAUSE_SECONDS)
     # Any other exit, a signal's negative code included, is a failure.
     return (0 if code == 0 else 1), attempt
 
@@ -136,28 +140,43 @@ def fastpay_rows(samples_text):
                if any(f'"step":"{step}"' in line for step in NUDGE_STEPS))
 
 
-def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False, poll=1.0,
+NUDGE_ATTEMPTS = 2
+
+
+def run_payments(runner, pair, nudge_pairs, meta, out, count, gap_ms, cert=False, poll=1.0,
                  nudge_delay=0.0):
     """`count` normal and `count` FastPay payments, with a block nudge after each FastPay step.
-    Returns (exit code, attempts, {"attempted": n, "succeeded": m}) for the nudges.
+    Returns (exit code, attempts, nudge tally).
 
-    A nudge counts as succeeded only when its benchmark process exits zero. One is
-    sent for every newly seen FastPay row. An error in the watcher stops the
-    series' result from being trusted: it is raised here once the series ends.
+    `nudge_pairs` are wallet pairs kept for nudging. A nudge counts as succeeded only
+    when its benchmark process exits zero. When one fails, its pair may be left with a
+    payment the benchmark cannot resolve, so the next nudge uses the next pair. With no
+    pair left the series goes on without nudges: each FastPay step then waits for the
+    next empty block. An error in the watcher is raised here once the series ends.
     """
     out = Path(out)
     nudges = out.parent / f"{out.name}-nudges"
-    tally = {"attempted": 0, "succeeded": 0}
+    tally = {"attempted": 0, "succeeded": 0, "pairs_given_up": 0}
     done, fault = threading.Event(), []
+    left = list(nudge_pairs if isinstance(nudge_pairs[0], list) else [nudge_pairs])
 
-    def nudge():
+    def nudge(pause=time.sleep):
+        """One nudge with the pair in use; on failure that pair is given up."""
+        if not left:
+            return False
         tally["attempted"] += 1
         folder = nudges / f"nudge-{tally['attempted']:03d}"
-        code = runner.execute(runner_arguments(runner.proxy_url, nudge_pair, meta, runner.path(folder),
-                                               lane_arguments(1, 0)), folder, fetch=False)
-        if code == 0:
-            tally["succeeded"] += 1
-        return code == 0
+        for attempt in range(1, NUDGE_ATTEMPTS + 1):
+            code = runner.execute(runner_arguments(runner.proxy_url, left[0], meta, runner.path(folder),
+                                                   lane_arguments(1, 0), attempt), folder, fetch=False)
+            if code == 0:
+                tally["succeeded"] += 1
+                return True
+            if attempt < NUDGE_ATTEMPTS:
+                pause(RESUME_PAUSE_SECONDS)
+        left.pop(0)
+        tally["pairs_given_up"] += 1
+        return False
 
     seen = [0]
 
@@ -166,7 +185,7 @@ def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False,
         while seen[0] < rows and not stop_early():
             seen[0] += 1
             done.wait(nudge_delay)  # let every validator take the FastPay step in before the block
-            nudge()
+            nudge(done.wait)
 
     def watch():
         try:
@@ -176,8 +195,10 @@ def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False,
         except BaseException as error:  # noqa: BLE001 - handed to the caller below
             fault.append(error)
 
-    if not nudge():  # appoints the third wallet's key and proves the nudge works before the series
-        return 1, 0, tally
+    # The first nudge appoints a nudge wallet's key and proves the nudge works before the series.
+    while left and not nudge():
+        pass
+    tally["without_nudges"] = not left
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     try:

@@ -281,6 +281,24 @@ class Vultr:
                 return rates, "the provider's plan list, with a region's own price where it differs"
         raise RigError(f"the provider does not list plan {plan}")
 
+    def plan_specs(self):
+        """Every plan the provider lists, as {id: {"cores", "memory_mb"}} where it states both."""
+        specs = {}
+        for entry in self._pages("/plans", "plans", strict=False):
+            if (isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                    and type(entry.get("vcpu_count")) is int and type(entry.get("ram")) is int):
+                specs[entry["id"]] = {"cores": entry["vcpu_count"], "memory_mb": entry["ram"]}
+        return specs
+
+    def available_plans(self, region):
+        """The plans that can be ordered in a region right now. A plan can be on sale in a
+        region and still be out of stock there."""
+        reply = self._call("GET", f"/regions/{urllib.parse.quote(region, safe='')}/availability")
+        plans = reply.get("available_plans")
+        if not isinstance(plans, list) or not all(isinstance(plan, str) for plan in plans):
+            raise Uncertain(f"the availability reply for {region} is malformed")
+        return set(plans)
+
     def account_identity(self):
         """A fingerprint of the provider account the key belongs to."""
         account = self._call("GET", "/account").get("account")

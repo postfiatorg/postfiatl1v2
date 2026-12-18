@@ -63,8 +63,10 @@ payments in every deposit-and-withdrawal cycle, so the rig uses the largest
 cycle size up to ten that divides `--count` exactly: 50 is five cycles of
 ten, 25 is five of five, 13 is thirteen of one.
 
-If a benchmark process exits with anything but zero, the rig runs it again
-in the same folder, up to three times; that is how the benchmark resumes.
+If a benchmark process exits with anything but zero, the rig waits 30 s
+and runs it again in the same folder, up to eight times in all; that is how
+the benchmark resumes. On a slow network the usual cause is a read that ran
+ahead of a validator, which the wait cures.
 `meta.json` counts the attempts of each series, and a series that still
 fails makes `run` exit non-zero. So does a series that confirmed fewer
 payments than `--count`, whatever its exit code: the shortfall is printed
@@ -109,8 +111,12 @@ benchmark stopped with "FastPay applied but not yet observed in a block".
 With no nudge, or with the wait, the step was in the next block. The
 nudge starts after the measured clock of that step has stopped; its own
 round can still be running when the next step starts. `meta.json` records
-`block_nudge` with the nudges attempted and those that succeeded. If the
-first nudge fails the series is not started. A samples file that is not
+`block_nudge` with the nudges attempted and those that succeeded. A nudge
+that fails is tried once more; if it fails again its wallet pair is put
+aside (a payment that was sent and not resolved cannot be sent again) and
+a spare pair takes over. Three pairs are kept for this. When all are used
+up the series goes on without nudges and `block_nudge.without_nudges` says
+so. A samples file that is not
 there yet counts as no rows; one that cannot be read, or a client that
 cannot be reached, fails the series. The empty-rounds series still takes one
 heartbeat per round.
@@ -143,6 +149,33 @@ Frankfurt, and a distant client in Singapore: 28 machines of plan
 `cloud plan` prints an estimate from the plan document's price (about 3
 dollars for two hours). `cloud up` uses the provider's own price list and
 refuses to start without it.
+
+**Packed layout.** `cloud up --validators 25 --packed` rents nine machines
+in place of 28, for an account that may not hold more: one 12-core host in
+each region carrying that region's four or five validators, and the proxy
+host and the two clients on `--plan`. The host plan is `--host-plan`, or by
+default the cheapest plan with enough cores and memory that can be ordered
+in every region that day. On a host each validator, with its signer and
+its RPC service, runs in its own control group held to two cores of its own
+(cores 2i and 2i+1 for the validator in place i) and 4 GB of memory, to
+stand for the two-core machines the live validators use. `cloud run
+--no-pin-cores` drops the core limit for one build and says so in
+`meta.json`. Each validator has its own ports, store, keys, logs and signer
+folder. The validators of a host share the host's one overlay address: the
+node counts connections by source address and allows an address as many as
+it has validators, so a validator dialling out from any other address is
+refused as a stranger. `meta.json` records the layout, which
+validators share a host, and the cores and memory of each. It also says
+what the layout cannot show: validators on one host share one disk, and
+validators of the same region have no network distance between them.
+
+`cloud up` first asks the provider, for every machine, whether its plan
+can be ordered in its region that day (a plan can be on sale in a region
+and out of stock there), and counts the account's machines; it refuses,
+before creating anything, a run that would pass `--max-account-machines`
+(default 30). If the provider answers
+that the account has reached its machine limit, no smaller layout is
+tried: the rig sweeps and stops.
 
 A build is a folder holding `postfiat-node` and `postfiat-root-account`.
 `cloud run` installs each build in turn on the same machines as a fresh
@@ -214,7 +247,8 @@ list is complete (every page, no repeated page, the count the provider
 states), every record is well formed, and none is a rig machine. Anything
 else, a machine listed twice included, is a non-zero exit, and the
 watchdog stays. Only a plain client-error answer to a create request counts
-as a refusal. After a timeout, a server error, a rate limit or a malformed
+as a refusal, and a refusal for the account's machine limit is never followed
+by the fallback. After a timeout, a server error, a rate limit or a malformed
 reply the outcome is unknown: the request stays in the ledger and the
 fallback is not tried. No amount of time closes it. The run stays open, the
 watchdog stays and every sweep exits non-zero until the operator has looked
@@ -248,6 +282,12 @@ rig sweeps at once. If the provider refuses the layout, the rig deletes
 what it got, verifies that, rents 13 validators and says so in a banner.
 A failed `cloud run` leaves the machines for another attempt; the watchdog
 and `cloud down` still apply.
+
+`cloud up` waits 15 minutes of real time for the machines to become active
+and names the ones that did not. If `cloud up` itself was interrupted after
+the machines were asked for, `cloud resume-up` waits for them again
+(`--wait-seconds`, default 1800) and prepares them; it needs the run's
+watchdog to be still waiting and sweeps if it fails.
 
 **The key.** Only the provider client and the watchdog unit get
 `VULTR_API_KEY`. Every other child process (ssh, scp, node, the benchmark,

@@ -14,6 +14,7 @@ LOCK_PORTS = range(20000, 23000)
 # keeps to half of that, so the series that follows is not refused.
 SUBMITS_PER_WINDOW = 8
 SUBMIT_WINDOW_SECONDS = 65
+SETTLE_SECONDS = 900  # how long a funding transaction may take to show its effect
 
 ADDRESS_NAMESPACE = "postfiat.address.v1"
 EVERYDAY_SCHEME = "ML-DSA-87"
@@ -94,6 +95,16 @@ class Faucet:
     def call(self, method, params=None, timeout=240):
         return rpc_call(*self.rpc, method, params, timeout=timeout)
 
+    def submit(self, method, params):
+        """Hand a signed transaction in. If the validator admits it but cannot report it
+        final in time, it stays pending there: the caller's own wait decides."""
+        self.aim()
+        try:
+            self.call(method, params)
+        except RigError as error:
+            if "rpc_finality_timeout" not in str(error):
+                raise
+
     def next_endpoint(self):
         """Choose the validator for the next submission: the one used least in the last
         window. If every one is at the rig's own limit, wait for the window to move."""
@@ -105,8 +116,9 @@ class Faucet:
                 self.rpc = self.next_proposer_endpoint()
             else:
                 self.rpc = min(self.rpcs, key=lambda entry: len(self.sent[entry]))
-            if len(self.sent[self.rpc]) < SUBMITS_PER_WINDOW:
-                self.sent[self.rpc].append(now)
+            stamps = self.sent.setdefault(self.rpc, [])  # a proposer's endpoint may be new here
+            if len(stamps) < SUBMITS_PER_WINDOW:
+                stamps.append(now)
                 return self.rpc
             self.sleep(1)  # at the limit: wait; with a proposer rule the next block moves the turn on
 
@@ -119,7 +131,7 @@ class Faucet:
         """Immediately before a submission: if the turn has moved on since the endpoint
         was chosen, move with it, still within the limit."""
         if self.proposer is not None and self.next_proposer_endpoint() != self.rpc:
-            self.sent[self.rpc].pop()
+            self.sent.setdefault(self.rpc, [None]).pop()
             self.next_endpoint()
 
     def quote(self, method, params):
@@ -150,11 +162,10 @@ class Faucet:
         signed = work / "faucet-appoint.json"
         run_tool([tools.root_account, "appoint", *domain_args(self.chain), self.root, consent,
                   str(quote["minimum_fee"]), signed])
-        self.aim()
-        self.call("mempool_submit_signed_asset_transaction_finality",
-                  {"signed_asset_transaction_json": signed.read_text()})
+        self.submit("mempool_submit_signed_asset_transaction_finality",
+                    {"signed_asset_transaction_json": signed.read_text()})
         wait_for(lambda: self.account(self.address).get("root_authority", {}).get("epoch") == 1,
-                 300, "the faucet's everyday key", poll=1)
+                 SETTLE_SECONDS, "the faucet's everyday key", poll=1)
         self.applied = lambda: self.account(self.address).get("root_authority", {}).get("epoch") == 1
 
     def caught_up(self):
@@ -179,14 +190,13 @@ class Faucet:
             "signature_algorithm_id": EVERYDAY_SCHEME, "from": self.address, "to": to,
             "amount": amount, "fee": quote["minimum_fee"], "sequence": quote["sequence"]}))
         run_tool([self.tools.root_account, "sign", "transfer", self.everyday, "1", unsigned, signed])
-        self.aim()
-        self.call("mempool_submit_signed_transfer_finality",
-                  {"signed_transfer_json": signed.read_text()})
+        self.submit("mempool_submit_signed_transfer_finality",
+                    {"signed_transfer_json": signed.read_text()})
 
         def arrived():
             try:
                 return self.account(to).get("balance", 0) >= amount
             except RigError:
                 return False
-        wait_for(arrived, 300, f"funds at {to[:10]}", poll=1)
+        wait_for(arrived, SETTLE_SECONDS, f"funds at {to[:10]}", poll=1)
         self.applied = lambda: self.account(to).get("balance", 0) >= amount

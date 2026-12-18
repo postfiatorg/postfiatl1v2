@@ -25,7 +25,8 @@ STATE_FILE = "rig-state.json"
 LOCAL_NOTE = ("Local network: every validator shares one machine and one processor, with no "
               "network distance. It proves the tooling is correct. It does not give payment times.")
 LANES = 5
-PAIRS = LANES + 2  # the serial series, five lanes, and the block nudge
+NUDGE_PAIRS = 3
+PAIRS = 1 + LANES + NUDGE_PAIRS  # the serial series, five lanes, and pairs for the block nudge
 WALLET_ATOMS = 1_000_000_000
 
 
@@ -351,7 +352,7 @@ def run(args):
     log(f"results in {result}")
     log(f"payments: {args.count} normal and {args.count} FastPay, one at a time, with block nudges")
     facts["outcome"]["payments"], facts["attempts"]["payments"], nudges = series.run_payments(
-        runner, pairs[0], pairs[-1], meta, result / "payments", args.count, args.gap_ms, args.cert,
+        runner, pairs[0], pairs[1 + LANES:], meta, result / "payments", args.count, args.gap_ms, args.cert,
         nudge_delay=args.nudge_delay_ms / 1000)
     facts["block_nudge"] = {"used": True, **nudges, "note": series.NUDGE_NOTE}
     per_cycle, cycle_count = series.cycles(args.count)

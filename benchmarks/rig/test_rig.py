@@ -63,6 +63,11 @@ class FakeProvider:
         self.instances = {i.get("id", f"no-id-{n}"): i for n, i in enumerate(instances)}
         self.limit = options.get("limit")            # machines the account may hold at once
         self.limit_text = options.get("limit_text", "the region is out of stock")
+        self.out_of_stock = options.get("out_of_stock", {})   # {plan: regions where it cannot be ordered}
+        self.specs = {"vhp-12c-24gb-amd": {"vcpu_count": 12, "ram": 24576},
+                      "voc-c-16c-32gb": {"vcpu_count": 16, "ram": 32768},
+                      "vc2-16c-64gb": {"vcpu_count": 16, "ram": 65536},
+                      "vc2-2c-4gb": {"vcpu_count": 2, "ram": 4096}}
         self.stuck = set(options.get("stuck", ()))   # ids that survive deletion
         self.page_size = options.get("page_size", 500)
         self.cyclic = options.get("cyclic", False)
@@ -120,8 +125,13 @@ class FakeProvider:
             differing = {region: {"hourly_cost": price, "monthly_cost": price * 672}
                          for region, price in (self.region_prices or {}).items()}
             return self.page([{"id": k, "hourly_cost": v, "monthly_cost": v and v * 672,
-                               "locations": self.locations, "location_cost": differing}
+                               "locations": self.locations, "location_cost": differing,
+                               **self.specs.get(k, {"vcpu_count": 4, "ram": 8192})}
                               for k, v in self.prices.items()], "plans", query)
+        if method == "GET" and path.startswith("/regions/") and path.endswith("/availability"):
+            region = path.split("/")[2]
+            return 200, {"available_plans": [plan for plan in self.prices
+                                             if region not in self.out_of_stock.get(plan, ())]}
         if method == "POST" and path == "/ssh-keys":
             made = {"id": f"key-{len(self.keys)}", "name": body["name"], "ssh_key": body["ssh_key"]}
             self.keys[made["id"]] = made
@@ -190,7 +200,8 @@ class CloudCase(unittest.TestCase):
     def args(self, **values):
         return argparse.Namespace(**{"cap": None, "validators": 25, "plan": ledger.DEFAULT_PLAN,
                                      "operator_ip": "203.0.113.5", "watchdog": False, "run": None,
-                                     "packed": False, "max_account_machines": 1000, **values})
+                                     "packed": False, "max_account_machines": 1000, "host_plan": None,
+                                     **values})
 
     def client(self, provider):
         return vultr.Vultr(KEY, provider)
@@ -1165,25 +1176,24 @@ class Packed(CloudCase):
         for index, machine in enumerate(machines):
             machine["address"] = f"198.51.100.{index + 10}"
             machine["overlay"] = remote.overlay_plan(machines)[machine["name"]]
-        own = remote.validator_overlay_plan(placement)
-        for entry in placement:
-            entry["overlay"] = own[entry["name"]]
         return {"run_id": RUN, "operator_ip": "203.0.113.5", "machines": machines, "placement": placement}
 
-    def test_each_packed_validator_has_its_own_overlay_address_on_its_host(self):
+    def test_packed_validators_share_their_hosts_overlay_address_and_differ_by_port(self):
         run = self.packed_run()
         nodes = ledger.validator_nodes(run)
-        self.assertEqual(len({n["overlay"] for n in nodes}), 25)
-        self.assertEqual((nodes[0]["overlay"], nodes[24]["overlay"]), ("10.213.77.101", "10.213.77.125"))
+        # One address for each host: the node allows an address as many connections as it
+        # has validators, and treats any other source address as a stranger.
+        self.assertEqual(sorted({n["overlay"] for n in nodes}), [f"10.213.77.{n}" for n in range(1, 7)])
+        self.assertEqual({n["overlay"] for n in nodes if n["host"] == "host-ewr"}, {"10.213.77.1"})
         self.assertEqual(nodes[6]["address"], "198.51.100.10")                # SSH goes to its host
+        ports = [(remote.P2P_BASE + 2 * i, remote.RPC_BASE + i) for i in range(25)]
+        self.assertEqual(len({port for pair in ports for port in pair}), 50)  # no two validators share a port
         keys = {m["name"]: f"key-{m['name']}" for m in run["machines"]}
-        host, other = run["machines"][0], run["machines"][1]
-        config = remote.overlay_config(host, run, keys)
-        for address in ("10.213.77.1", "10.213.77.101", "10.213.77.107", "10.213.77.125"):
-            self.assertIn(f"Address = {address}/24", config)                  # its own and its validators'
-        peer = config[config.index("PublicKey = key-host-sea"):].split("[Peer]")[0]
-        self.assertIn("AllowedIPs = 10.213.77.2/32, 10.213.77.102/32, 10.213.77.108/32", peer)
-        self.assertEqual(remote.overlay_addresses(other, run)[:2], ["10.213.77.2", "10.213.77.102"])
+        config = remote.overlay_config(run["machines"][0], run, keys)
+        self.assertEqual(config.count("Address = "), 1)
+        self.assertIn("AllowedIPs = 10.213.77.2/32\n", config)
+        run["placement"][0]["overlay"] = "10.213.77.101"                       # a stale record is ignored
+        self.assertEqual(ledger.validator_nodes(run)[0]["overlay"], "10.213.77.1")
 
     def test_a_host_opens_each_of_its_validators_ports_to_the_overlay_only(self):
         run = self.packed_run()
@@ -1194,7 +1204,9 @@ class Packed(CloudCase):
         self.assertEqual(ports, sorted([remote.P2P_BASE + 2 * i for i in mine] + [remote.RPC_BASE + i for i in mine]))
         self.assertTrue(all(line.split()[5].startswith("10.213.77.") for line in rules))
         peer_rules = [line for line in rules if f"port {remote.P2P_BASE + 12} " in line]
-        self.assertEqual(len(peer_rules), 25)
+        self.assertEqual(sorted(line.split()[5] for line in peer_rules), [f"10.213.77.{n}" for n in range(1, 7)])
+        rpc_rules = [line for line in rules if f"port {remote.RPC_BASE + 12} " in line]
+        self.assertEqual(sorted(line.split()[5] for line in rpc_rules), ["10.213.77.1", "10.213.77.7"])
         proxy_rules = remote.firewall_script(run["machines"][6], run)
         self.assertNotIn(str(remote.P2P_BASE), proxy_rules)
 
@@ -1204,6 +1216,7 @@ class Packed(CloudCase):
         self.assertEqual(remote.slice_name("validator-18"), "perfrigvalidator18.slice")
         self.assertNotIn("-", remote.slice_name("validator-18").removesuffix(".slice"))
         self.assertEqual(remote.slice_file(node).split("[Slice]")[1].strip(), "AllowedCPUs=6-7\nMemoryMax=4G")
+        self.assertEqual(remote.slice_file(node, pin=False).split("[Slice]")[1].strip(), "MemoryMax=4G")
         deployment = remote.Deployment.__new__(remote.Deployment)
         deployment.layout = network.Layout("/opt/perf-rig/net", "/n")
         deployment.validators = ledger.validator_nodes(run)
@@ -1216,10 +1229,39 @@ class Packed(CloudCase):
         for address, script in scripts:
             self.assertEqual(address, "198.51.100.10")
             self.assertIn("--slice=perfrigvalidator18.slice", script)
-            self.assertIn("--bind-host 10.213.77.119", script)
+            self.assertIn("--bind-host 10.213.77.1 ", script)
         self.assertIn(f"--port {remote.RPC_BASE + 18}", scripts[1][1])
         plain = remote.unit("validator-0", ["/n", "x"])
         self.assertNotIn("--slice", plain)                                   # unpacked: no limits
+
+    def test_the_host_plan_is_the_cheapest_big_enough_one_in_stock_everywhere(self):
+        self.ledger()
+        provider = FakeProvider(out_of_stock={"vhp-12c-24gb-amd": ["sea"]})
+        provider.prices.update({"voc-c-16c-32gb": 0.32, "vc2-16c-64gb": 0.44})
+        self.assertEqual(self.up(provider, packed=True), 0)
+        run = self.home.current()
+        self.assertEqual((run["host_plan"], run["host_cores"]), ("voc-c-16c-32gb", 16))
+        hosts = [made for made in provider.instances.values() if "host-" in made["label"]]
+        self.assertEqual({made["plan"] for made in hosts}, {"voc-c-16c-32gb"})
+        self.assertIn("host plan voc-c-16c-32gb", self.text.getvalue())
+
+    def test_a_plan_out_of_stock_is_refused_before_anything_is_created(self):
+        self.ledger()
+        for options, values in (({"out_of_stock": {"vhp-12c-24gb-amd": ["sea"]}}, {"packed": True}),
+                                ({"out_of_stock": {"vhp-12c-24gb-amd": ["sea"]}},
+                                 {"packed": True, "host_plan": "vhp-12c-24gb-amd"}),
+                                ({"out_of_stock": {"vc2-4c-8gb": ["nrt"]}}, {"validators": 6})):
+            provider = FakeProvider(**options)
+            with self.assertRaises(RigError) as refusal:
+                self.up(provider, **values)
+            self.assertIn("Nothing was created", str(refusal.exception))
+            self.assertEqual(provider.count("POST", "/instances"), 0)
+            self.assertEqual(provider.count("POST", "/ssh-keys"), 0)
+            self.assertEqual(self.systemd.timers, {})
+        with self.assertRaises(RigError):
+            self.up(FakeProvider(), packed=True, host_plan="vc2-4c-8gb")   # too small for five validators
+        self.assertEqual(ledger.packed_needs(25), (10, 22528))
+        self.assertEqual(ledger.packed_needs(6), (2, 6144))
 
     def test_the_account_ceiling_is_checked_before_anything_is_created(self):
         self.ledger()
@@ -1494,6 +1536,38 @@ class Layout(unittest.TestCase):
             vultr.key_from_environment()
 
 
+class WaitForMachines(unittest.TestCase):
+    class Client:
+        def __init__(self, statuses):
+            self.statuses = statuses
+
+        def instance(self, identifier):
+            return {"id": identifier, "status": self.statuses[identifier], "main_ip": "198.51.100.7",
+                    "tags": ["perf-rig", "perf-rig-run-20261218-010203-ab12"]}
+
+    def test_the_wait_is_real_time_and_names_the_machine_that_is_not_active(self):
+        run = {"run_id": "20261218-010203-ab12", "machines": [{"id": "a", "name": "proxy"}, {"id": "b", "name": "client-far"}]}
+        now = [0.0]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += 200  # each pass costs far more real time than the pause
+
+        with self.assertRaises(cloud.RigError) as caught:
+            cloud.wait_for_addresses(self.Client({"a": "active", "b": "pending"}), run, sleep,
+                                     seconds=900, clock=lambda: now[0])
+        self.assertEqual(len(sleeps), 5)
+        self.assertIn("client-far (pending)", str(caught.exception))
+        self.assertNotIn("proxy", str(caught.exception))
+        self.assertEqual(run["machines"][0]["address"], "198.51.100.7")
+
+    def test_the_wait_ends_when_every_machine_is_active(self):
+        run = {"run_id": "20261218-010203-ab12", "machines": [{"id": "a", "name": "proxy"}]}
+        cloud.wait_for_addresses(self.Client({"a": "active"}), run, lambda seconds: self.fail("slept"))
+        self.assertEqual(run["machines"][0]["address"], "198.51.100.7")
+
+
 class Remote(unittest.TestCase):
     def run_record(self):
         machines = ledger.machine_layout(6, "p")
@@ -1566,15 +1640,23 @@ class Remote(unittest.TestCase):
 
     def test_an_existing_overlay_is_not_built_twice(self):
         run = self.run_record()
-        run["overlay"] = {"ready": True}
+        run["overlay"] = {"ready": True, "firewall": remote.FIREWALL_VERSION}
         ssh = mock.Mock()
         remote.ensure_overlay(mock.Mock(), run, ssh)
         ssh.run.assert_not_called()
+        run["overlay"]["firewall"] = 1                        # closed under older rules: renewed, not rebuilt
+        with contextlib.redirect_stdout(io.StringIO()):
+            remote.ensure_overlay(mock.Mock(), run, ssh)
+        self.assertEqual(ssh.run.call_count, len(run["machines"]))
+        self.assertTrue(all("ufw" in call.args[1] and "wg" not in call.args[1] for call in ssh.run.call_args_list))
 
     def test_a_failed_step_shows_the_units_own_error(self):
         self.assertEqual(remote.failure_text("", ""), "it printed nothing")
-        self.assertEqual(remote.failure_text("\n\nfirst\nerror: bind refused\x07\n"), "first | error: bind refused?")
+        self.assertEqual(remote.failure_text("\n\nfirst\nerror: bind refused\x07\n"), "error: bind refused?")
+        self.assertEqual(remote.failure_text("first\nsecond\n"), "first | second")
         self.assertEqual(remote.failure_text("", "only output\n"), "only output")
+        usage = "error: init failed: store exists\nusage:\n" + "  postfiat-node x\n" * 40
+        self.assertEqual(remote.failure_text(usage), "error: init failed: store exists")
         ssh = remote.Ssh("/nonexistent", lambda address: address)
         failed = subprocess.CompletedProcess([], 1, "", "unit perf-rig-validator-0 did not come up:\n"
                                              "error: transport listener host would expose plaintext\n")
@@ -2061,7 +2143,7 @@ class Series(unittest.TestCase):
         runner.execute = execute
         _, _, nudges = series.run_payments(runner, self.pair, self.nudge, self.meta,
                                            Path("/local/payments"), 5, 1000, poll=30)
-        self.assertEqual(nudges, {"attempted": 3, "succeeded": 3})   # the first one, then one per late row
+        self.assertEqual((nudges["attempted"], nudges["succeeded"]), (3, 3))   # the first, then one per late row
 
     def test_a_missing_sample_file_is_zero_rows_and_an_unreadable_one_is_an_error(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -2124,7 +2206,8 @@ class Series(unittest.TestCase):
         def execute(self, arguments, out, fetch=True):
             step = arguments[arguments.index("--step") + 1]
             self.calls.append((step, arguments[arguments.index("--out") + 1],
-                               Path(arguments[arguments.index("--trace") + 1]).name))
+                               Path(arguments[arguments.index("--trace") + 1]).name,
+                               arguments[arguments.index("--root-1") + 1]))
             if step == "normal-payment":
                 self.in_nudge = True
                 time.sleep(0.02)
@@ -2139,29 +2222,32 @@ class Series(unittest.TestCase):
 
     def test_a_failed_run_is_resumed_in_the_same_folder_with_a_new_trace(self):
         runner = self.Runner([1, 0])
-        code, attempts, _ = series.run_payments(runner, self.pair, self.nudge, self.meta,
-                                                Path("/local/payments"), 5, 1000, poll=0.01)
+        pauses = []
+        code, attempts = series.run_resumable(runner, self.pair, self.meta, Path("/local/payments"),
+                                              series.payments_arguments(5, 1000), pause=pauses.append)
         self.assertEqual((code, attempts), (0, 2))
+        self.assertEqual(pauses, [series.RESUME_PAUSE_SECONDS])   # it waits before it resumes, not after success
         main = [call for call in runner.calls if call[0] == "all"]
-        self.assertEqual(main, [("all", "/remote/payments", "trace.jsonl"),
-                                ("all", "/remote/payments", "trace-2.jsonl")])
+        self.assertEqual([call[:3] for call in main], [("all", "/remote/payments", "trace.jsonl"),
+                                                       ("all", "/remote/payments", "trace-2.jsonl")])
 
     def test_any_non_zero_exit_is_a_failure(self):
-        for codes in ([1, 1, 1], [-9, -9, -9], [255, 2, -15]):
+        for codes in ([1] * 8, [-9] * 8, [255, 2, -15, 1, 1, 1, 1, 1]):
             runner = self.Runner(codes)
-            code, attempts, _ = series.run_payments(runner, self.pair, self.nudge, self.meta,
-                                                    Path("/x/p"), 5, 0, poll=0.01)
-            self.assertEqual((code, attempts), (1, 3))
+            with mock.patch.object(series, "RESUME_PAUSE_SECONDS", 0):
+                code, attempts, _ = series.run_payments(runner, self.pair, self.nudge, self.meta,
+                                                        Path("/x/p"), 5, 0, poll=0.01)
+            self.assertEqual((code, attempts), (1, series.ATTEMPTS))
 
     def test_a_block_nudge_follows_each_fastpay_step(self):
-        runner = self.Runner([0], rows=[0, 0, 1, 1, 3, 3, 3], nudge_codes=[0, 0, 1, 0])
+        runner = self.Runner([0], rows=[0, 0, 1, 1, 3, 3, 3])
         code, _, nudges = series.run_payments(runner, self.pair, self.nudge, self.meta,
                                               Path("/local/payments"), 5, 1000, poll=0.01)
         sent = [call for call in runner.calls if call[0] == "normal-payment"]
         self.assertEqual(code, 0)
         # One to prime the wallet, then one for every newly seen row, also when two rows appear at once.
         self.assertEqual(len(sent), 4)
-        self.assertEqual(nudges, {"attempted": 4, "succeeded": 3})   # a failed nudge is not counted as sent
+        self.assertEqual((nudges["attempted"], nudges["succeeded"]), (4, 4))
         self.assertEqual(sent[0][1], "/remote/nudge-001")
         self.assertFalse(runner.in_nudge)                            # the watcher had stopped before the return
 
@@ -2188,11 +2274,23 @@ class Series(unittest.TestCase):
         self.assertEqual(cli.argument_parser().parse_args(["local", "run", "--dir", "/x"]).nudge_delay_ms, 8000)
 
     def test_a_failed_first_nudge_or_a_broken_watcher_fails_the_series(self):
-        runner = self.Runner([0], nudge_codes=[1])
-        code, attempts, nudges = series.run_payments(runner, self.pair, self.nudge, self.meta,
-                                                     Path("/local/payments"), 5, 1000, poll=0.01)
-        self.assertEqual((code, attempts, nudges), (1, 0, {"attempted": 1, "succeeded": 0}))
-        self.assertFalse([call for call in runner.calls if call[0] == "all"])   # the series never started
+        # A nudge pair that fails is given up for the next one; a failed nudge is not counted as sent.
+        spare = [("r5", "e5"), ("r6", "e6")]
+        runner = self.Runner([0], rows=[0, 1, 1, 2, 2], nudge_codes=[1, 1, 0, 0, 0])
+        with mock.patch.object(series, "RESUME_PAUSE_SECONDS", 0):
+            code, attempts, nudges = series.run_payments(runner, self.pair, [self.nudge, spare], self.meta,
+                                                         Path("/local/payments"), 5, 1000, poll=0.01)
+        self.assertEqual((code, nudges["pairs_given_up"], nudges["without_nudges"]), (0, 1, False))
+        self.assertEqual((nudges["attempted"], nudges["succeeded"]), (4, 3))
+        used = [call[3] for call in runner.calls if call[0] == "normal-payment"]
+        self.assertEqual(used, ["r3", "r3", "r5", "r5", "r5"])                  # the first pair twice, then the spare
+        # With no pair left the series still runs, without nudges, and says so.
+        runner = self.Runner([0], nudge_codes=[1] * 4)
+        with mock.patch.object(series, "RESUME_PAUSE_SECONDS", 0):
+            code, attempts, nudges = series.run_payments(runner, self.pair, [self.nudge, spare], self.meta,
+                                                         Path("/local/payments"), 5, 1000, poll=0.01)
+        self.assertEqual((code, attempts, nudges["without_nudges"], nudges["succeeded"]), (0, 1, True, 0))
+        self.assertEqual(len([call for call in runner.calls if call[0] == "all"]), 1)
         broken = self.Runner([0])
         broken.fastpay_rows = mock.Mock(side_effect=OSError("cannot read the samples"))
         with self.assertRaises(RigError) as failure:
@@ -2309,6 +2407,30 @@ class WalletPairs(unittest.TestCase):
         self.assertEqual([tip for _, tip in submitted], [11, 12, 13])
         self.assertGreaterEqual(len(asked), 6)                  # chosen, and checked again before sending
         self.assertTrue(all(len(stamps) <= wallets.SUBMITS_PER_WINDOW for stamps in faucet.sent.values()))
+
+    def test_a_submission_admitted_but_not_yet_final_is_waited_for(self):
+        calls = []
+
+        def rpc_call(host, port, method, params=None, timeout=30):
+            calls.append(method)
+            if method.startswith("mempool_submit"):
+                raise RigError('x was refused: {"code": "rpc_finality_timeout", "message": "it stays pending"}')
+            if method == "transfer_fee_quote":
+                return {"minimum_fee": 40, "sequence": 1}
+            return {"balance": 10**9 if calls.count("account") > 2 else 0}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wallets, "rpc_call", rpc_call), \
+                mock.patch.object(wallets, "run_tool", lambda *a, **k: ""), \
+                mock.patch.object(wallets, "wait_for", lambda check, seconds, what, poll=1: [
+                    check() for _ in range(5)][-1] or self.fail("never arrived")):
+            root = Path(folder) / "root.json"
+            root.write_text(json.dumps({"address": "PFAA"}))
+            faucet = wallets.Faucet(mock.Mock(), {"chain_id": "local-x", "genesis_hash": "ab", "protocol_version": 1},
+                                    root, ("127.0.0.1", 1), Path(folder) / "work")
+            (Path(folder) / "work" / "pay-1.signed.json").write_text("{}")
+            faucet.pay("pfbb", 5)                            # the timeout is not fatal; the balance decides
+            with mock.patch.object(wallets, "rpc_call", side_effect=RigError("was refused: bad_signature")):
+                with self.assertRaises(RigError):
+                    faucet.submit("mempool_submit_signed_transfer_finality", {})   # a real refusal still is
 
     def test_pairs_get_distinct_ports_below_the_system_range(self):
         made = []

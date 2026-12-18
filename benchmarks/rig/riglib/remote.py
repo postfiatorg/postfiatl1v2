@@ -41,7 +41,10 @@ NODE_SETUP = "https://deb.nodesource.com/setup_22.x"
 OVERLAY_NET = "10.213.77"
 WG_INTERFACE = "perfrig"
 WG_PORT = 51820
-WALLET_PAIRS = 9  # two serial series, five lanes, and a block-nudge pair for each client
+FIREWALL_VERSION = 2
+NUDGE_PAIRS = 3
+# Two serial series, five lanes, and for each client its own pairs for the block nudge.
+WALLET_PAIRS = 7 + 2 * NUDGE_PAIRS
 PARALLEL = 14
 CLEANUP_MARGIN_SECONDS = 900
 q = shlex.quote
@@ -126,6 +129,9 @@ def failure_text(stderr, stdout="", lines=8):
         or [line.strip() for line in (stdout or "").splitlines() if line.strip()]
     if not kept:
         return "it printed nothing"
+    # The node prints its error and then its whole usage text: the error lines are what matter.
+    errors = [line for line in kept if line.lower().startswith(("error", "unit perf-rig-"))]
+    kept = errors or kept
     return " | ".join("".join(char if 32 <= ord(char) < 127 else "?" for char in line)[:300]
                       for line in kept[-lines:])
 
@@ -136,11 +142,13 @@ def slice_name(validator):
     return "perfrig" + validator.replace("-", "") + ".slice"
 
 
-def slice_file(node):
-    """A slice that holds a packed validator to its own cores and its memory limit."""
+def slice_file(node, pin=True):
+    """A slice that holds a packed validator to its memory limit and, unless pinning is
+    switched off for the run, to its own cores."""
     cores = node["cores"]
+    cpus = f"AllowedCPUs={cores[0]}-{cores[-1]}\n" if pin else ""
     return (f"[Unit]\nDescription=perf-rig {node['name']}\n\n[Slice]\n"
-            f"AllowedCPUs={cores[0]}-{cores[-1]}\nMemoryMax={node['memory_max']}\n")
+            f"{cpus}MemoryMax={node['memory_max']}\n")
 
 
 def unit(name, command, env=None, cwd=None, log_dir=f"{REMOTE}/net/logs", slice_unit=None):
@@ -195,17 +203,10 @@ def overlay_plan(machines):
     return {machine["name"]: f"{OVERLAY_NET}.{index + 1}" for index, machine in enumerate(machines)}
 
 
-def validator_overlay_plan(placement):
-    """In the packed layout each validator has an overlay address of its own on its host."""
-    if len(placement) > 100:
-        raise RigError("too many validators for the overlay network")
-    return {entry["name"]: f"{OVERLAY_NET}.{index + 101}" for index, entry in enumerate(placement)}
-
-
 def overlay_addresses(machine, run):
-    """Every overlay address that lives on one machine: its own, then its validators'."""
-    own = [entry["overlay"] for entry in run.get("placement") or [] if entry["host"] == machine["name"]]
-    return [machine["overlay"], *own]
+    """The overlay addresses that live on one machine. There is one: packed validators
+    share their host's address and differ by port."""
+    return [machine["overlay"]]
 
 
 def overlay_config(machine, run, public_keys):
@@ -226,14 +227,19 @@ def ensure_overlay(home, run, ssh):
     """Build the full-mesh overlay between the run's machines, once. Each machine makes
     its own private key, which never leaves it and goes when the machine is deleted."""
     if (run.get("overlay") or {}).get("ready"):
+        if run["overlay"].get("firewall") != FIREWALL_VERSION:
+            # The rules changed since this run's machines were closed: lay them down again.
+            each(run["machines"], lambda m: ssh.run(m["address"], firewall_script(m, run)))
+            run["overlay"]["firewall"] = FIREWALL_VERSION
+            home.write_run(run)
+            say("firewall rules renewed on every machine")
         return
     machines = run["machines"]
     plan = overlay_plan(machines)
     for m in machines:
         m["overlay"] = plan[m["name"]]
-    own = validator_overlay_plan(run.get("placement") or [])
     for entry in run.get("placement") or []:
-        entry["overlay"] = own[entry["name"]]
+        entry.pop("overlay", None)  # a packed validator uses its host's address
     each(machines, lambda m: ssh.run(m["address"], firewall_script(m, run)))
     key = f"/etc/wireguard/{WG_INTERFACE}.key"
     install = ("export DEBIAN_FRONTEND=noninteractive\n"
@@ -268,11 +274,11 @@ def ensure_overlay(home, run, ssh):
                 "    ping -c 1 -W 3 $peer >/dev/null 2>&1 && ok=1 && break\n  done\n"
                 "  test $ok -eq 1 || { echo \"no overlay route to $peer\" >&2; exit 1; }\ndone\n", timeout=300)
     each(machines, reach_all)
-    run["overlay"] = {"ready": True, "kind": "WireGuard full mesh", "network": f"{OVERLAY_NET}.0/24",
+    run["overlay"] = {"ready": True, "firewall": FIREWALL_VERSION, "kind": "WireGuard full mesh", "network": f"{OVERLAY_NET}.0/24",
                       "interface": WG_INTERFACE, "port": WG_PORT,
                       "addresses": {m["name"]: m["overlay"] for m in machines},
-                      "validator_addresses": {entry["name"]: entry["overlay"]
-                                              for entry in run.get("placement") or []}}
+                      "validator_addresses": {node["name"]: node["overlay"]
+                                              for node in money.validator_nodes(run)}}
     run["round_trips_ms"] = {"direct": round_trips(ssh, run, "address"),
                              "overlay": round_trips(ssh, run, "overlay")}
     home.write_run(run)
@@ -331,14 +337,19 @@ def firewall_script(machine, run):
         allow(other["address"], 22)
         if other["name"] != machine["name"]:
             allow(other["address"], WG_PORT, "udp")
+    carriers = {node["host"] for node in validators}
+    peer_addresses = {address for other in run["machines"] if other["name"] in carriers and "overlay" in other
+                      for address in overlay_addresses(other, run)}
     if "overlay" in machine:
         for index, node in enumerate(validators):
             if node["host"] != machine["name"]:
                 continue
-            for peer in validators:
-                allow(peer["overlay"], P2P_BASE + 2 * index)
+            # A validator dials out from its machine's first overlay address, not its own,
+            # so every overlay address of every machine that carries a validator is admitted.
+            for source in sorted(peer_addresses):
+                allow(source, P2P_BASE + 2 * index)
             allow(by_role(run, "proxy")[0]["overlay"], RPC_BASE + index)
-            allow(node["overlay"], RPC_BASE + index)
+            allow(machine["overlay"], RPC_BASE + index)
     lines += ["ufw --force enable >/dev/null", f"mkdir -p -m 700 {REMOTE}/builds {REMOTE}/results"]
     return "\n".join(lines) + "\n"
 
@@ -434,6 +445,7 @@ class Deployment:
         self.extra_proxy_env = network.parse_env(args.proxy_env)
         self.timers = {"heartbeat-ms": args.heartbeat_ms} if args.heartbeat_ms else {}
         self.forwards, self.forward_ports = {}, set()
+        self.pin = not getattr(args, "no_pin_cores", False)
 
     def start(self):
         os.umask(0o077)
@@ -478,7 +490,7 @@ class Deployment:
             self.ssh.put(address, local, remote_path)
         packed = [node for node in self.validators if node["host"] == host and node.get("cores")]
         if packed:
-            script = "".join(f"printf '%s' {q(slice_file(node))} > "
+            script = "".join(f"printf '%s' {q(slice_file(node, self.pin))} > "
                              f"{q('/etc/systemd/system/' + slice_name(node['name']))}\n" for node in packed)
             self.ssh.run(address, script + "systemctl daemon-reload\n")
 
@@ -565,11 +577,11 @@ class Deployment:
             except RigError:
                 return None
         network.wait_for(active, 900, "an active FastPay committee", poll=2)
-        proposer = None
-        if network.no_tx_share(self.extra_validator_env):
-            # No copies between validators: every funding payment goes to the next proposer.
-            proposer = lambda height: self.rpc(self.names.index(  # noqa: E731
-                network.next_proposer(self.tools.node, self.stage / "draft", height)))
+        # Every funding payment goes to the validator that proposes the next block, as the
+        # proxy sends a client's: it is then in a block at once, with no wait for the copies
+        # between validators, which a small or distant validator can take minutes over.
+        proposer = lambda height: self.rpc(self.names.index(  # noqa: E731
+            network.next_proposer(self.tools.node, self.stage / "draft", height)))
         faucet = wallets.Faucet(self.tools, self.chain, self.chain["faucet_root"], self.rpc(),
                                 folder / "faucet-work", proposer=proposer)
         faucet.appoint()
@@ -736,15 +748,21 @@ def run_builds(args, home, run, client):
                                   "validators": [n["name"] for n in deployment.validators
                                                  if n["host"] == m["name"]]}
                       for m in run["machines"] if m["role"] in ("host", "validator")},
-            "validator_limits": {n["name"]: {"host": n["host"], "cores": n["cores"],
+            "validator_limits": {n["name"]: {"host": n["host"],
+                                             "cores": n["cores"] if deployment.pin else None,
                                              "memory_max": n["memory_max"]}
                                  for n in deployment.validators},
+            "core_pinning": ("each packed validator is held to its own two cores" if run.get("placement")
+                             and deployment.pin else
+                             "OFF for this build: the validators of a host share all its cores"
+                             if run.get("placement") else "not applicable: one machine for each validator"),
             "round_trips_ms": run.get("round_trips_ms", {}),
             "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert,
                        "nudge_delay_ms": args.nudge_delay_ms},
             "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "outcome": {},
             "attempts": {},  # runs of the benchmark per series; above 1 it failed and was resumed
-            "block_nudge": {"used": True, "attempted": 0, "succeeded": 0, "note": series.NUDGE_NOTE},
+            "block_nudge": {"used": True, "attempted": 0, "succeeded": 0, "pairs_given_up": 0,
+                            "note": series.NUDGE_NOTE},
         }
 
         def save():
@@ -768,14 +786,17 @@ def run_builds(args, home, run, client):
                     "network": deployment.chain_id, "validators": len(deployment.validators)}
             near = RemoteRunner(deployment, deployment.clients["client-near"])
             far = RemoteRunner(deployment, deployment.clients["client-far"])
-            for name, runner, pair, nudge in (("payments-near", near, 0, 7), ("payments-far", far, 1, 8)):
+            for name, runner, pair, nudge in (("payments-near", near, 0, 7),
+                                              ("payments-far", far, 1, 7 + NUDGE_PAIRS)):
                 say(f"{label}: {name}, {args.count} normal and {args.count} FastPay payments")
                 facts["outcome"][name], facts["attempts"][name], nudges = series.run_payments(
-                    runner, deployment.remote_pair(pair), deployment.remote_pair(nudge), meta,
+                    runner, deployment.remote_pair(pair),
+                    [deployment.remote_pair(nudge + spare) for spare in range(NUDGE_PAIRS)], meta,
                     result / name, args.count, args.gap_ms, args.cert, poll=3.0,
                     nudge_delay=args.nudge_delay_ms / 1000)
-                for kind in ("attempted", "succeeded"):
+                for kind in ("attempted", "succeeded", "pairs_given_up"):
                     facts["block_nudge"][kind] += nudges[kind]
+                facts["block_nudge"].setdefault("without_nudges", {})[name] = nudges["without_nudges"]
                 check_short(name, {"normal-payment": args.count, "fast-payment": args.count,
                                    "into-fastpay": cycle_count, "out-of-fastpay": cycle_count})
                 save()

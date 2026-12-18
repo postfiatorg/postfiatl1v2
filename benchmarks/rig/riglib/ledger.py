@@ -33,7 +33,8 @@ CORES_PER_VALIDATOR = 2
 MEMORY_PER_VALIDATOR = "4G"
 DEFAULT_ACCOUNT_MACHINES = 30
 PACKED_NOTE = ("Packed layout: the validators of one region run on one machine. Each has its own two "
-               "cores and a memory limit, and its own overlay address, store, keys, logs and signer. "
+               "cores and a memory limit, and its own ports, store, keys, logs and signer; the "
+               "validators of a machine share its one overlay address. "
                "Validators on one machine share one disk, and there is no network distance between "
                "validators of the same region.")
 REGIONS = {"ewr": "New Jersey", "sea": "Seattle", "lhr": "London", "fra": "Frankfurt",
@@ -89,7 +90,14 @@ def fallback_layout(count, plan):
     return machine_layout(FALLBACK_VALIDATORS, plan) if count > FALLBACK_VALIDATORS else None
 
 
-def packed_layout(count, small_plan=DEFAULT_PLAN):
+def packed_needs(count):
+    """What a host must have for the fullest region of a packed layout: (cores, memory in MB)."""
+    spread = region_spread(count)
+    most = max(spread.count(region) for region in set(spread))
+    return most * CORES_PER_VALIDATOR, most * 4096 + 2048
+
+
+def packed_layout(count, small_plan=DEFAULT_PLAN, host_plan=HOST_PLAN, host_cores=HOST_CORES):
     """Machines and placement for the packed layout: one host per region that has a
     validator, then the proxy host and the two clients on the small plan.
 
@@ -98,11 +106,11 @@ def packed_layout(count, small_plan=DEFAULT_PLAN):
     2i and 2i+1, so no two validators on a host share a core.
     """
     spread = region_spread(count)
-    per_host = HOST_CORES // CORES_PER_VALIDATOR
+    per_host = host_cores // CORES_PER_VALIDATOR
     machines, placement, slots = [], [], {}
     for region in REGIONS:
         if region in spread:
-            machines.append({"role": "host", "name": f"host-{region}", "region": region, "plan": HOST_PLAN})
+            machines.append({"role": "host", "name": f"host-{region}", "region": region, "plan": host_plan})
     for index, region in enumerate(spread):
         slot = slots.get(region, 0)
         slots[region] = slot + 1
@@ -124,7 +132,12 @@ def validator_nodes(run):
     there. In the usual layout a validator is a machine; packed, several share a host."""
     machines = {machine["name"]: machine for machine in run["machines"]}
     if run.get("placement"):
-        return [{**entry, "address": machines[entry["host"]].get("address")} for entry in run["placement"]]
+        # Packed validators share their host's one overlay address and differ by port. The
+        # node counts connections by source address and allows an address as many as it has
+        # validators, so validators that dialled out from an address of their own would be
+        # refused as strangers.
+        return [{**entry, "address": machines[entry["host"]].get("address"),
+                 "overlay": machines[entry["host"]].get("overlay")} for entry in run["placement"]]
     return [{"name": m["name"], "host": m["name"], "region": m["region"], "slot": 0, "cores": None,
              "memory_max": None, "address": m.get("address"), "overlay": m.get("overlay")}
             for m in run["machines"] if m["role"] == "validator"]

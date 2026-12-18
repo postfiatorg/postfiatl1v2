@@ -90,6 +90,9 @@ def argument_parser():
         action.add_argument("--packed", action="store_true",
                             help="one large machine per region holding that region's validators, each "
                                  "pinned to two cores; 25 validators then need nine machines")
+        action.add_argument("--host-plan",
+                            help="plan of a packed host; default: the cheapest that is big enough and "
+                                 "can be ordered in every region today")
         action.add_argument("--max-account-machines", type=positive,
                             default=ledger.DEFAULT_ACCOUNT_MACHINES,
                             help="the account's ceiling on machines; cloud up refuses a run that would pass it")
@@ -106,6 +109,10 @@ def argument_parser():
     up.add_argument("--operator-ip", required=True,
                     help="the public IPv4 address of this machine; SSH is admitted from it only")
     up.set_defaults(handler=cloud.up)
+    resume = actions.add_parser("resume-up", help="finish a cloud up that was interrupted after renting")
+    resume.add_argument("--wait-seconds", type=positive, default=1800,
+                        help="how long to wait for the machines to become active")
+    resume.set_defaults(handler=cloud.resume_up)
     run = actions.add_parser("run", help="install each build in turn and run the series")
     run.add_argument("--builds", required=True,
                      help="comma-separated folders, each holding postfiat-node and postfiat-root-account")
@@ -114,6 +121,9 @@ def argument_parser():
         HERE / "genesis-tool" / "target" / "release" / "perf-rig-genesis-tool"))
     add_series_arguments(run)
     add_network_arguments(run)
+    run.add_argument("--no-pin-cores", action="store_true",
+                     help="packed layout only: let the validators of a host share all its cores "
+                          "instead of two each; the memory limit stays")
     run.set_defaults(handler=cloud.run_series)
     down = actions.add_parser("down", help="delete the run's machines and check the account is clean")
     down.set_defaults(handler=cloud.down)
