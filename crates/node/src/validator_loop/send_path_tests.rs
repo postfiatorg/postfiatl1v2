@@ -359,6 +359,17 @@ impl Fixture {
         line: &str,
         resolved: Option<SendPathSettings>,
     ) -> (Result<(), String>, String, Option<Arc<ValidatorLoopInbox>>) {
+        self.receive_from(line, resolved, None)
+    }
+
+    /// As `receive`; with `session_peer`, as if the line arrived on a
+    /// validator session whose authenticated peer has that name.
+    fn receive_from(
+        &self,
+        line: &str,
+        resolved: Option<SendPathSettings>,
+        session_peer: Option<&str>,
+    ) -> (Result<(), String>, String, Option<Arc<ValidatorLoopInbox>>) {
         unregister_inbox(&self.data_dir);
         let inbox = resolved.map(|resolved| {
             let inbox = register_inbox(&self.data_dir, 1_000, 0).expect("inbox");
@@ -378,7 +389,7 @@ impl Fixture {
             &self.topology,
             &local,
             line,
-            None,
+            session_peer,
         );
         (result, String::from_utf8(out).expect("utf8 reply"), inbox)
     }
@@ -1163,4 +1174,520 @@ fn key_lookup_is_timed_only_inside_a_timed_send() {
     assert!(timings.key_lookup_ms >= 2.0, "{timings:?}");
     assert!(timings.sign_ms >= 2.0, "{timings:?}");
     assert!(key_lookup_started().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// The two settings for real networks (docs/specs/tx-share-over-session-v1.md):
+// `POSTFIAT_VALIDATOR_TX_SHARE=session` and
+// `POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT=session`. The tests that need a
+// validator session are in `validator_loop_session_share_tests.rs`.
+// ---------------------------------------------------------------------------
+
+fn network_settings(tx_share: Option<&str>, accept: Option<&str>) -> SendPathSettings {
+    SendPathSettings::default().with_network_settings(tx_share, accept)
+}
+
+/// A receiver that takes session copies and does not send them.
+fn accepting() -> SendPathSettings {
+    network_settings(None, Some("session"))
+}
+
+#[test]
+fn network_settings_are_on_only_for_their_exact_values() {
+    for (value, on) in [
+        (None, false),
+        (Some("session"), true),
+        (Some(" session\n"), true),
+        (Some("Session"), false),
+        (Some("sessions"), false),
+        (Some("signed"), false),
+        (Some("one-shot"), false),
+        (Some("1"), false),
+        (Some(""), false),
+    ] {
+        // The send setting: on means sending and accepting.
+        let send = network_settings(value, None);
+        assert_eq!(
+            (send.tx_share_session, send.tx_share_accept),
+            (on, on),
+            "{value:?}"
+        );
+        // The accept setting: on means accepting, and never sending.
+        let accept = network_settings(None, value);
+        assert_eq!(
+            (accept.tx_share_session, accept.tx_share_accept),
+            (false, on),
+            "{value:?}"
+        );
+    }
+    // Unset, or set to something else, a validator runs with the settings of
+    // a build that does not know these two names.
+    assert_eq!(network_settings(None, None), SendPathSettings::default());
+    assert_eq!(
+        network_settings(Some("SESSION"), Some("yes")),
+        SendPathSettings::default()
+    );
+    assert_eq!(SendPathSettings::default().session_setting(), None);
+    assert_eq!(
+        accepting().session_setting().as_deref(),
+        Some("POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT=session")
+    );
+    assert_eq!(
+        network_settings(Some("session"), None)
+            .session_setting()
+            .as_deref(),
+        Some("POSTFIAT_VALIDATOR_TX_SHARE=session")
+    );
+    // They are for real networks: a chain id that is not a test name does
+    // not switch them off, and they leave the other settings alone.
+    let public = settings(Some("1"), Some("1"), Some("1"), PUBLIC_CHAIN)
+        .with_network_settings(Some("session"), None);
+    assert_eq!(
+        public,
+        SendPathSettings {
+            timers: true,
+            no_tx_share: false,
+            unsigned_tx_share: false,
+            tx_share_session: true,
+            tx_share_accept: true,
+        }
+    );
+    // Neither setting takes the signature off a copy sent the signed way.
+    let options = SendOptions::for_message(public, VALIDATOR_LOOP_TX_SHARE_SCHEMA, None);
+    assert!(!options.skip_signature);
+    assert_eq!(options.path, SharePath::Signed);
+}
+
+/// Every line of the table on `SessionShareState`, one assertion each.
+#[test]
+fn the_fallback_state_machine_follows_its_table() {
+    use ShareOutcome::{Answered, NoAnswer, NotTaken};
+    use SharePeerState::{Session, Signed};
+    let recheck = Duration::from_secs(600);
+    assert_eq!(SESSION_SHARE_RECHECK, recheck);
+    assert_eq!(SESSION_SHARE_NOT_TAKEN_LIMIT, 2);
+    let t0 = Instant::now();
+    let after = |start: SharePeerState, outcome| {
+        let mut state = SessionShareState::in_state(start);
+        let judged = state.record(outcome, t0);
+        (state.state(), judged)
+    };
+    let until = t0 + recheck;
+    // Session(0)
+    assert_eq!(
+        after(Session { closes: 0 }, Answered),
+        (Session { closes: 0 }, false)
+    );
+    assert_eq!(
+        after(Session { closes: 0 }, NoAnswer),
+        (Session { closes: 0 }, false)
+    );
+    assert_eq!(
+        after(Session { closes: 0 }, NotTaken),
+        (Session { closes: 1 }, false)
+    );
+    // Session(1)
+    assert_eq!(
+        after(Session { closes: 1 }, Answered),
+        (Session { closes: 0 }, false)
+    );
+    assert_eq!(
+        after(Session { closes: 1 }, NoAnswer),
+        (Session { closes: 0 }, false)
+    );
+    assert_eq!(
+        after(Session { closes: 1 }, NotTaken),
+        (Signed { until }, true)
+    );
+    // Signed: the result of a signed copy does not move the state.
+    for outcome in [Answered, NoAnswer, NotTaken] {
+        assert_eq!(after(Signed { until }, outcome), (Signed { until }, false));
+    }
+    // Signed: the next copy before and at the recheck time.
+    let mut state = SessionShareState::in_state(Signed { until });
+    assert_eq!(state.route(t0), SharePath::SignedFallback);
+    assert_eq!(
+        state.route(until - Duration::from_millis(1)),
+        SharePath::SignedFallback
+    );
+    assert_eq!(state.state(), Signed { until });
+    assert_eq!(state.route(until), SharePath::Session);
+    assert_eq!(state.state(), Session { closes: 0 });
+    // A process that starts again knows nothing of its peers.
+    assert_eq!(SessionShareState::default().state(), Session { closes: 0 });
+    assert_eq!(SessionShareState::default().route(t0), SharePath::Session);
+
+    // An interrupted sequence: a close, then a peer that cannot be reached,
+    // then a close. Not two in a row, so the peer is not judged old.
+    let mut state = SessionShareState::default();
+    assert!(!state.record(NotTaken, t0));
+    assert!(!state.record(NoAnswer, t0));
+    assert!(!state.record(NotTaken, t0));
+    assert_eq!(state.state(), Session { closes: 1 });
+    assert_eq!(state.route(t0), SharePath::Session);
+    // Recovery: judged old, the time passes, the peer answers on a session.
+    assert!(state.record(NotTaken, t0));
+    assert_eq!(state.route(t0), SharePath::SignedFallback);
+    assert_eq!(state.route(until), SharePath::Session);
+    assert!(!state.record(Answered, until));
+    assert_eq!(state.state(), Session { closes: 0 });
+    // Still old at the recheck: one close is not enough again, two are.
+    let mut state = SessionShareState::in_state(Signed { until });
+    assert_eq!(state.route(until), SharePath::Session);
+    assert!(!state.record(NotTaken, until));
+    assert!(state.record(NotTaken, until));
+    assert_eq!(
+        state.state(),
+        Signed {
+            until: until + recheck
+        }
+    );
+
+    // What each failure of a session copy means for the state and for the
+    // copy: which are tried again, which end it.
+    let text = String::new;
+    for (error, outcome, transient) in [
+        (SessionSendError::Unreachable(text()), NoAnswer, true),
+        (SessionSendError::Failed(text()), NoAnswer, true),
+        (SessionSendError::NotTaken(text()), NotTaken, true),
+        (SessionSendError::Busy(text()), Answered, true),
+        (SessionSendError::Refused(text()), Answered, false),
+        (SessionSendError::Protocol(text()), Answered, false),
+    ] {
+        assert_eq!(
+            (error.outcome(), error.transient()),
+            (outcome, transient),
+            "{error:?}"
+        );
+    }
+}
+
+/// A sealed answer to a session copy: an ack for this copy, a refusal that
+/// ends the copy, a busy store that does not, and everything else, which is
+/// a protocol error.
+#[test]
+fn answers_to_a_session_copy_are_an_ack_a_refusal_or_a_protocol_error() {
+    let ack = |from: &str, to: &str, message_id: &str| {
+        serde_json::to_string(&ValidatorLoopAck {
+            schema: VALIDATOR_LOOP_ACK_SCHEMA.to_string(),
+            from: from.to_string(),
+            to: to.to_string(),
+            message_id: message_id.to_string(),
+            ..ValidatorLoopAck::default()
+        })
+        .expect("ack")
+    };
+    let answer = |line: &str| session_copy_answer(line, PEER, LOCAL, "m1");
+    assert!(answer(&ack(PEER, LOCAL, "m1")).is_ok());
+    let refusal = |error: &str| {
+        serde_json::json!({
+            "schema": "postfiat-transport-validator-serve-rejection-v1", "error": error,
+        })
+        .to_string()
+    };
+    assert!(matches!(
+        answer(&refusal("validator loop is not running on this validator")),
+        Err(SessionSendError::Refused(_))
+    ));
+    assert!(matches!(
+        answer(&refusal("storage_writer_busy: try again")),
+        Err(SessionSendError::Busy(_))
+    ));
+    // A busy refusal so long that the text kept for the log is cut before
+    // its reason: the reason is read from the refusal's own field.
+    let long_busy = serde_json::json!({
+        "schema": "postfiat-transport-validator-serve-rejection-v1",
+        "node_id": "v".repeat(4 * TRANSPORT_DETAIL_BYTES),
+        "error": format!("{}storage_writer_busy: try again", " ".repeat(TRANSPORT_DETAIL_BYTES)),
+    })
+    .to_string();
+    match answer(&long_busy) {
+        Err(SessionSendError::Busy(message)) => {
+            assert!(
+                !message.contains("storage_writer_busy"),
+                "the kept text was not cut"
+            );
+        }
+        other => panic!("a long busy refusal was read as {other:?}"),
+    }
+    // The word in another field does not make a refusal a busy one.
+    let named_busy = serde_json::json!({
+        "schema": "postfiat-transport-validator-serve-rejection-v1",
+        "node_id": "storage_writer_busy",
+        "error": "validator loop is not running on this validator",
+    })
+    .to_string();
+    assert!(matches!(
+        answer(&named_busy),
+        Err(SessionSendError::Refused(_))
+    ));
+    for malformed in [
+        ack(PEER, LOCAL, "another-message"),
+        ack("validator-2", LOCAL, "m1"),
+        ack(PEER, "validator-2", "m1"),
+        r#"{"schema":"something-else"}"#.to_string(),
+        "not json".to_string(),
+        String::new(),
+    ] {
+        assert!(
+            matches!(answer(&malformed), Err(SessionSendError::Protocol(_))),
+            "{malformed}"
+        );
+    }
+}
+
+#[test]
+fn a_session_copy_needs_no_signature_and_must_name_the_session_peer() {
+    let share = VALIDATOR_LOOP_TX_SHARE_SCHEMA;
+    let fixture = Fixture::new("session-copy", PUBLIC_CHAIN);
+    let body = fixture.share_body();
+    let wire = fixture.unsigned_wire(share, &body);
+    // A receiver with every setting unset does not take a copy on a
+    // session. (Its listener closes the connection before this handler, as
+    // the program before the setting did; the handler refuses as well.)
+    let (result, reply, inbox) =
+        fixture.receive_from(&wire, Some(SendPathSettings::default()), Some(LOCAL));
+    assert_eq!(
+        result.expect_err("accept unset"),
+        "this validator does not take transaction copies on a session"
+    );
+    assert!(reply.is_empty());
+    assert!(inbox
+        .expect("inbox")
+        .shared_entries
+        .lock()
+        .expect("inbox")
+        .is_empty());
+    // Sending on sessions implies accepting; the accept setting alone does
+    // not send.
+    assert!(accepting().tx_share_accept && !accepting().tx_share_session);
+    assert!(!SendPathSettings::default().tx_share_accept);
+    let off = Some(accepting());
+
+    // Outside a session the unsigned copy is refused, as today.
+    assert_eq!(
+        fixture.receive(&wire, off).0.expect_err("no session"),
+        MISSING_AUTH
+    );
+    // On the sender's own session it is accepted and queued under the
+    // sender's name, by a receiver whose own settings are all off.
+    let (result, reply, inbox) = fixture.receive_from(&wire, off, Some(LOCAL));
+    result.expect("session copy accepted");
+    let ack: ValidatorLoopAck = serde_json::from_str(&reply).expect("ack");
+    assert_eq!((ack.admitted, ack.refused), (1, 0));
+    let inbox = inbox.expect("inbox");
+    assert_eq!(inbox.shared_entries.lock().expect("inbox")[LOCAL].len(), 1);
+
+    // On another validator's session the same copy is refused: a validator
+    // cannot send a copy under another validator's name.
+    let (result, reply, inbox) = fixture.receive_from(&wire, off, Some("validator-2"));
+    assert_eq!(
+        result.expect_err("another validator's session"),
+        "validator loop tx share sender is not the session peer"
+    );
+    assert!(reply.is_empty());
+    assert!(inbox
+        .expect("inbox")
+        .shared_entries
+        .lock()
+        .expect("inbox")
+        .is_empty());
+
+    // A copy that also carries a signature is refused on a session, even a
+    // valid one: a session request is not checked against a signature.
+    let mut signed: ValidatorLoopEnvelope = serde_json::from_str(&wire).expect("envelope");
+    signed.auth = Some(
+        sign_transport_envelope_auth(&fixture.data_dir, &fixture.topology, LOCAL, &signed.frame)
+            .expect("sign"),
+    );
+    let signed = serde_json::to_string(&signed).expect("json");
+    fixture
+        .receive(&signed, off)
+        .0
+        .expect("signed copy accepted outside a session");
+    assert_eq!(
+        fixture
+            .receive_from(&signed, off, Some(LOCAL))
+            .0
+            .expect_err("signed copy on a session"),
+        "request differs from authenticated validator session"
+    );
+
+    // A timeout message keeps its signature: unsigned, it is refused on a
+    // session as it is outside one.
+    let timeout_body = serde_json::to_string(&ValidatorLoopTimeoutBody {
+        votes: Vec::new(),
+        certificate: None,
+    })
+    .expect("timeout body");
+    let timeout = fixture.unsigned_wire(VALIDATOR_LOOP_TIMEOUT_SCHEMA, &timeout_body);
+    assert_eq!(
+        fixture
+            .receive_from(&timeout, off, Some(LOCAL))
+            .0
+            .expect_err("timeout on a session"),
+        "only a transaction copy travels on a validator session"
+    );
+    assert!(session_carries(share));
+    assert!(!session_carries(VALIDATOR_LOOP_TIMEOUT_SCHEMA));
+    assert!(!session_carries(PULL_SCHEMA));
+
+    // The checks made before the sender is authenticated still apply on a
+    // session: a body that does not match its frame is refused.
+    let mut altered: ValidatorLoopEnvelope = serde_json::from_str(&wire).expect("envelope");
+    altered.body_json = r#"{"entries":{"pending":[]}}"#.to_string();
+    let altered = serde_json::to_string(&altered).expect("json");
+    assert_eq!(
+        fixture
+            .receive_from(&altered, off, Some(LOCAL))
+            .0
+            .expect_err("altered body"),
+        "validator loop envelope payload does not match its frame"
+    );
+}
+
+#[test]
+fn workers_with_both_settings_unset_send_the_frozen_signed_envelope() {
+    let mut fixture = Fixture::fixed("workers-default");
+    let (path, events) = fixture.events_file("default");
+    let peer = fixture.serve_one();
+    let workers = fixture.workers(network_settings(Some("signed"), Some("0")), events);
+    workers.send(
+        PEER,
+        PeerJob::Share(fixture_empty_mempool(), Instant::now()),
+    );
+    let wire = peer
+        .recv_timeout(LIMIT)
+        .expect("peer answered")
+        .expect("peer");
+    stop_bounded(workers);
+    // The line on the wire is the one frozen from public main: same frame,
+    // same signed bytes, a link signature that verifies, nothing added.
+    let sent: ValidatorLoopEnvelope = serde_json::from_str(&wire).expect("sent envelope");
+    let auth = fixture.independently_verified_auth(&sent, FIXED_SHARE_SIGNED_BYTES);
+    assert_eq!(
+        wire,
+        fixed_wire_line(
+            "postfiat-validator-loop-tx-share-v1",
+            FIXED_SHARE_FRAME,
+            &auth,
+            FIXED_SHARE_BODY,
+        )
+    );
+    assert_eq!(share_signatures(&fixture.data_dir), 1);
+    for event in [
+        "tx_share_session_unsupported",
+        "tx_share_protocol_error",
+        SEND_TIMINGS_EVENT,
+        "peer_send_failed",
+    ] {
+        assert!(events_named(&path, event).is_empty(), "{event}");
+    }
+}
+
+fn fixture_empty_mempool() -> postfiat_types::MempoolState {
+    postfiat_types::MempoolState::empty()
+}
+
+#[test]
+fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
+    // No deadline: every step gets the timeout it got before.
+    let mut options = SendOptions::default();
+    assert_eq!(options.step_timeout_ms(5_000), Ok(5_000));
+    // A deadline: no step gets more than what is left, and none starts
+    // once it has passed.
+    options.deadline = Some(Instant::now() + Duration::from_millis(300));
+    let left = options.step_timeout_ms(5_000).expect("time left");
+    assert!((1..=300).contains(&left), "{left}");
+    assert_eq!(options.step_timeout_ms(100), Ok(100));
+    options.deadline = Some(Instant::now());
+    assert_eq!(
+        options.step_timeout_ms(5_000),
+        Err("the copy's deadline passed".to_string())
+    );
+
+    // No signature starts after the deadline. Three places hold that.
+    let dir = PathBuf::from("/nonexistent/fallback-gate-deadline");
+    let never = || -> Result<(), String> { panic!("a signature started after the deadline") };
+    let fallback = |deadline: Instant| {
+        let mut options = SendOptions::default().on_path(SharePath::SignedFallback);
+        options.deadline = Some(deadline);
+        options
+    };
+
+    // 1. While the copy waits for its turn: it stops waiting at the
+    //    deadline.
+    let turn = FallbackTurn::take(None).expect("a free gate");
+    let started = Instant::now();
+    assert_eq!(
+        fallback(Instant::now() + Duration::from_millis(200)).sign_copy(&dir, never),
+        Err("the copy's deadline passed while it waited to be signed".to_string())
+    );
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    drop(turn);
+
+    // 2. At the moment the turn would be granted: the gate is free and the
+    //    deadline has passed, so no turn is given.
+    assert_eq!(
+        fallback(Instant::now()).sign_copy(&dir, never),
+        Err("the copy's deadline passed while it waited to be signed".to_string())
+    );
+    assert!(
+        FallbackTurn::take(Some(Instant::now() + Duration::from_secs(30))).is_ok(),
+        "the refused copy kept the gate"
+    );
+
+    // 3. Immediately before the signature: the turn was granted in time,
+    //    the deadline passed before the signature would start.
+    TEST_PAUSE_BEFORE_SIGNATURE.with(|pause| pause.set(Duration::from_millis(300)));
+    let late = fallback(Instant::now() + Duration::from_millis(100)).sign_copy(&dir, never);
+    TEST_PAUSE_BEFORE_SIGNATURE.with(|pause| pause.set(Duration::ZERO));
+    assert_eq!(
+        late,
+        Err("the copy's deadline passed before its signature".to_string())
+    );
+    assert_eq!(share_signatures(&dir), 0, "a signature was counted");
+    // The gate is free again after each refusal.
+
+    // In time, it signs, and the wait at the gate is reported. A signature
+    // that has started runs to its end even if the deadline passes in it.
+    let mut signing = fallback(Instant::now() + Duration::from_millis(150));
+    let signed = signing.sign_copy(&dir, || {
+        thread::sleep(Duration::from_millis(300));
+        Ok(7)
+    });
+    assert_eq!(signed, Ok(7));
+    assert_eq!(share_signatures(&dir), 1);
+    assert!(signing.gate_wait < Duration::from_millis(150));
+}
+
+#[test]
+fn the_timing_event_reports_queue_wait_gate_wait_and_total() {
+    let mut fixture = Fixture::new("timing-total", PUBLIC_CHAIN);
+    let mempool = fixture.one_transaction();
+    let (path, events) = fixture.events_file("total");
+    let peer = fixture.serve_one();
+    let workers = fixture.workers(settings(Some("1"), None, None, PUBLIC_CHAIN), events);
+    workers.share_all(&mempool);
+    peer.recv_timeout(LIMIT)
+        .expect("peer answered")
+        .expect("peer");
+    let sent = wait_for_event(&path, SEND_TIMINGS_EVENT);
+    stop_bounded(workers);
+    let event = &sent[0];
+    assert_eq!(
+        (&event["path"], &event["attempt"]),
+        (&"signed".into(), &1.into())
+    );
+    assert_eq!(event["gate_wait_ms"], 0.0);
+    let queue_wait = event["queue_wait_ms"].as_f64().expect("queue wait");
+    let total = event["total_ms"].as_f64().expect("total");
+    let steps = event["send_timings_ms"]
+        .as_object()
+        .expect("steps")
+        .values()
+        .map(|ms| ms.as_f64().expect("ms"))
+        .sum::<f64>();
+    assert!(queue_wait >= 0.0);
+    assert!(total >= queue_wait + steps, "{event}");
 }

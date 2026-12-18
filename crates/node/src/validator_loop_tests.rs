@@ -6013,3 +6013,7 @@ fn mempool_wake_observes_atomic_replacement_before_poll() {
 
 #[path = "validator_loop_receipt_path_tests.rs"]
 mod receipt_path;
+
+#[cfg(all(unix, feature = "new-devnet-accounts"))]
+#[path = "validator_loop_session_share_tests.rs"]
+mod session_share;
