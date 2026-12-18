@@ -220,7 +220,7 @@ async function startRpcFixture(captures) {
   return { server, port };
 }
 
-function startProxy({ port, rpcPort, residentPort, token }) {
+function startProxy({ port, rpcPort, residentPort, token, outboxPath }) {
   const output = [];
   const child = spawn(process.execPath, ['server.js'], {
     cwd: PROXY_ROOT,
@@ -242,6 +242,7 @@ function startProxy({ port, rpcPort, residentPort, token }) {
       NAVSWAP_IDEMPOTENCY_STORE_PATH: 'off',
       PFTL_PRIVATE_SWAP_URL: `http://127.0.0.1:${residentPort}`,
       PFTL_PRIVATE_SWAP_TIMEOUT_MS: '5000',
+      FASTPAY_CERTIFICATE_OUTBOX_PATH: outboxPath,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -351,7 +352,13 @@ test('fresh self-custody wallet adds a trustline and sends a two-decimal issued 
     const residentPort = await reservePort();
     const proxyPort = await reservePort();
     const origin = `http://127.0.0.1:${proxyPort}`;
-    proxy = startProxy({ port: proxyPort, rpcPort: rpcFixture.port, residentPort, token });
+    proxy = startProxy({
+      port: proxyPort,
+      rpcPort: rpcFixture.port,
+      residentPort,
+      token,
+      outboxPath: join(tempRoot, 'fastpay-certificate-outbox.json'),
+    });
     await waitForHttp(`${origin}/healthz`, proxy.child, proxy.output);
 
     // Fixture self-assertion through the proxy before any browser launch: the
