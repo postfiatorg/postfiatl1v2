@@ -28,7 +28,7 @@ The [gate report](payment-performance-gate-20261218.md) used 25 validators in si
 | 7 | Gate report | Step 1 | Written: [gate report](payment-performance-gate-20261218.md) | | Claude |
 | 8 | Independent repeat of the cause test on other machines | Step 1b | [Passed against both baselines](link-signature-cause-test-20261218.md), 20 of 50 empty rounds | | DRavlic |
 | 9 | Review and merge of #795 (one writer for the proxy's certificate file) | B1 | Merged | [#795](https://github.com/postfiatorg/postfiatl1v2/pull/795) | DRavlic |
-| 10 | Measure the proxy append log, verify-once, and binary transport with votes-only apply, one at a time | B1 | Open for pick-up | | open |
+| 10 | Measure the proxy append log, verify-once, and binary transport with votes-only apply, one at a time | B1 | Rented runs open | [Local checks](#fastpay-traffic-checks-18-december) | open |
 | 11 | A1, payment copies over the validator session | Track A | Built, ten review passes, measured. Draft; merges only with Alexander's word | [#810](https://github.com/postfiatorg/postfiatl1v2/pull/810) | Claude |
 | 12 | B2, wallet uploads once | Track B | Not started | | open |
 | 14 | A validator that receives a payment copy sends it on to every peer | Track A | Cause found and fixed on branch `perf/no-reshare`; in review | not opened | Claude |
@@ -37,6 +37,22 @@ The [gate report](payment-performance-gate-20261218.md) used 25 validators in si
 | 13 | A FastPay step that never reaches a block when a block follows it within seconds on 25 validators | outside the plan | Observed twice on a local network; cause not found. See below | | open |
 
 ## Results so far
+
+### FastPay traffic checks, 18 December
+
+Seven simulated validators on `ba4881b97` confirmed 20 of 20 payments in each group. All 100 reached a block. These checks cover the switches and [traffic counters](https://github.com/postfiatorg/postfiatl1v2/blob/main/benchmarks/feature-payments/README.md). Payment speed and distant clients remain untested here.
+
+Bytes per payment, median / p95. Upload goes from the wallet to the proxy or from the proxy to the validators. The validator totals include all sign and apply deliveries.
+
+| Setting, in run order | Wallet upload | Wallet download | Proxy upload | Proxy download |
+|---|---:|---:|---:|---:|
+| Off | 254503 / 254503 | 120842 / 120853 | 615083 / 615195 | 138159 / 138159 |
+| Append log | 254511 / 254511 | 120845 / 120851 | 614950 / 615118 | 138159 / 138159 |
+| Off | 254519 / 254527 | 120849 / 120854 | 615006 / 615181 | 138159 / 138159 |
+| Binary transport | 254535 / 254535 | 120854 / 120863 | 234744 / 234759 | 68046 / 68047 |
+| Off | 254535 / 254535 | 120860 / 120865 | 615083 / 615244 | 138159 / 138159 |
+
+Median and p95 were eight exchanges on the wallet side and 14 on the validator side in every group. Parallel votes can overlap, so these counts do not establish TCP round trips. The binary run used 140 votes-only applies with no full-order fallback. It also enabled strict verification automatically. The wallet used APPLY throughout.
 
 ### Link signature bench
 
