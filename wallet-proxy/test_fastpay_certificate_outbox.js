@@ -158,6 +158,7 @@ function testFinishedRecordsNeverFillTheFile() {
     assert.strictEqual(box.complete(id), true);
   }
   assert.ok(fs.statSync(full).size <= 16 * 1024 * 1024);
+  box.close();
   const reopened = new FastpayCertificateOutbox(full);
   const ids = reopened.completed().map(r => r.certificate_id);
   assert.ok(ids.includes('big-7') && !ids.includes('big-0'), 'the newest finished record stays and the oldest goes');
