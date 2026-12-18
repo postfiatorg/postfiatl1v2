@@ -144,7 +144,7 @@ benchmarks/rig/rig cloud resolve --run ID --none        # or --instance MACHINE_
 
 The layout is 25 validators over New Jersey, Seattle, London, Frankfurt,
 Singapore and Tokyo (four or five each), a proxy host and a client in
-Frankfurt, and a distant client in Singapore: 28 machines of plan
+Frankfurt, and a distant client in Tokyo: 28 machines of plan
 `vc2-4c-8gb`. `--plan vc2-2c-4gb` and `--validators 6` or `13` change it.
 `cloud plan` prints an estimate from the plan document's price (about 3
 dollars for two hours). `cloud up` uses the provider's own price list and

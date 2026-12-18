@@ -1003,9 +1003,9 @@ class Binding(CloudCase):
                                          "sea": 55_000, "sgp": 70_000}})
         by_label = {m["label"].split("6v-")[1]: m["price"] for m in book["machines"]}
         self.assertEqual((by_label["validator-5"], by_label["validator-0"], by_label["client-far"]),
-                         (80_000, 55_000, 70_000))
-        # validators: one per region; proxy and near client in fra; far client in sgp
-        hourly = 4 * 55_000 + 70_000 + 80_000 + 2 * 55_000 + 70_000
+                         (80_000, 55_000, 80_000))
+        # validators: one per region; proxy and near client in fra; far client in nrt
+        hourly = 4 * 55_000 + 70_000 + 80_000 + 2 * 55_000 + 80_000
         self.assertEqual(book["runs"][0]["reserved"], hourly * 6)
         self.assertNotIn("ASSUMED", run["price_basis"])
 
@@ -1117,7 +1117,7 @@ class Packed(CloudCase):
                          [(f"host-{r}", "vhp-12c-24gb-amd") for r in ("ewr", "sea", "lhr", "fra", "sgp", "nrt")])
         self.assertEqual([(m["name"], m["region"], m["plan"]) for m in machines[6:]],
                          [("proxy", "fra", "vc2-4c-8gb"), ("client-near", "fra", "vc2-4c-8gb"),
-                          ("client-far", "sgp", "vc2-4c-8gb")])
+                          ("client-far", "nrt", "vc2-4c-8gb")])
         per_host = {}
         for entry in placement:
             per_host.setdefault(entry["host"], []).append(entry)
@@ -1510,7 +1510,7 @@ class Layout(unittest.TestCase):
         machines = ledger.machine_layout(25, "vc2-2c-4gb")
         self.assertEqual(len(machines), 28)
         others = [(m["name"], m["region"]) for m in machines if m["role"] != "validator"]
-        self.assertEqual(others, [("proxy", "fra"), ("client-near", "fra"), ("client-far", "sgp")])
+        self.assertEqual(others, [("proxy", "fra"), ("client-near", "fra"), ("client-far", "nrt")])
 
     def test_refuses_counts_outside_the_supported_range(self):
         for count in (0, 3, 26):

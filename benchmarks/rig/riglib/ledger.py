@@ -40,7 +40,9 @@ PACKED_NOTE = ("Packed layout: the validators of one region run on one machine. 
 REGIONS = {"ewr": "New Jersey", "sea": "Seattle", "lhr": "London", "fra": "Frankfurt",
            "sgp": "Singapore", "nrt": "Tokyo"}
 PROXY_REGION = "fra"
-DISTANT_REGION = "sgp"
+# Tokyo is about 246 ms from the proxy in Frankfurt, close to the plan's 230 ms; small
+# machines in Singapore stayed "pending" at the provider on 18 December.
+DISTANT_REGION = "nrt"
 SCHEMA = "perf-rig-ledger-v2"
 STATE_HOME = Path.home() / ".local" / "state" / "perf-rig"
 
