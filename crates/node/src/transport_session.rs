@@ -264,6 +264,12 @@ impl Session {
         })
     }
 
+    /// Whether the session was set up with a v2 hello, signed with the
+    /// validators' vote keys. Only such a session carries a payment copy.
+    pub(super) fn is_v2(&self) -> bool {
+        self.version == Version::V2
+    }
+
     #[cfg(test)]
     pub(super) fn pinned(&self) -> &str {
         &self.link
