@@ -495,6 +495,109 @@ fn a_carried_over_fastpay_step_stays_a_candidate_across_a_restart() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Two steps that missed a block spend the same input, because the owner
+/// signed twice: together they fail the check every peer runs. The proposer
+/// then offers them one at a time, so the first still reaches a block that
+/// every validator accepts and the second never does.
+#[test]
+fn a_failing_carried_over_fastpay_step_does_not_keep_a_valid_one_out() {
+    let (root, dirs, owner) = active_fastpay_fixture();
+    let transfer = active_fastpay_transfer(&dirs, &owner);
+    let unwrap = active_fastpay_unwrap(&dirs, &owner, &transfer);
+    take_fastpay_step(&dirs[..1], &transfer);
+    NextBlock::certify(&root, &dirs, 5, "omitting-transfer").commit(&dirs);
+    // The view skips the left-out transfer, so its input is free there again.
+    owned_unwrap_apply_v3(
+        NodeOptions {
+            data_dir: dirs[0].clone(),
+        },
+        &serde_json::to_string(&unwrap).unwrap(),
+        "validator-0",
+    )
+    .unwrap();
+    NextBlock::certify(&root, &dirs, 5, "omitting-unwrap").commit(&dirs);
+    let mut locks = vec![
+        transfer.order.recovery.lock_id.clone(),
+        unwrap.order.recovery.lock_id.clone(),
+    ];
+    locks.sort();
+    assert_eq!(carried_over_locks(&dirs[0]), locks);
+
+    let offering = NextBlock::certify(&root, &dirs, 0, "offering");
+    assert_eq!(offering.locks(), vec![locks[0].clone()]);
+    for dir in &dirs {
+        offering
+            .vote_check(dir)
+            .expect("every validator accepts the step that passes");
+    }
+    offering.commit(&dirs);
+    assert_eq!(anchored_heights(&dirs, &locks[0]), vec![Some(4); SIGNERS]);
+    assert!(carried_over_locks(&dirs[0]).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A step that missed a block and a step taken at the current tip go into one
+/// block, in lock order, and every validator accepts it.
+#[test]
+fn a_carried_over_fastpay_step_and_a_step_of_the_current_tip_share_one_block() {
+    let (root, dirs, owner) = active_fastpay_fixture_with_inputs(
+        unique_test_dir("postfiat-fastpay-carried-and-tip"),
+        0,
+        ACTIVE_INPUT,
+        &[ACTIVE_INPUT_ID, SECOND_ACTIVE_INPUT_ID],
+    );
+    let carried = active_fastpay_transfer(&dirs, &owner);
+    take_fastpay_step(&dirs[..1], &carried);
+    NextBlock::certify(&root, &dirs, 5, "omitting").commit(&dirs);
+    let mut order = active_fastpay_order(&dirs, ACTIVE_INPUT);
+    order.inputs[0].id = SECOND_ACTIVE_INPUT_ID.into();
+    // Another nonce, so the two steps do not create the same output.
+    order.nonce += 1;
+    let at_tip = active_fastpay_transfer_of_order(&dirs, &owner, order);
+    take_fastpay_step(&dirs[..SIGNERS], &at_tip);
+
+    let both = NextBlock::certify(&root, &dirs, 0, "both");
+    let mut locks = vec![
+        carried.order.recovery.lock_id.clone(),
+        at_tip.order.recovery.lock_id.clone(),
+    ];
+    locks.sort();
+    assert_eq!(both.locks(), locks);
+    for dir in &dirs {
+        both.vote_check(dir)
+            .expect("every validator accepts both steps in one block");
+    }
+    both.commit(&dirs);
+    for lock_id in &locks {
+        assert_eq!(anchored_heights(&dirs, lock_id), vec![Some(3); SIGNERS]);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// On the last parent inside the order window the step still reaches a block
+/// that every validator accepts, not only the proposer's candidate list.
+#[test]
+fn a_carried_over_fastpay_step_is_anchored_on_the_last_parent_inside_its_window() {
+    let (root, dirs, owner) = active_fastpay_fixture();
+    let mut order = active_fastpay_order(&dirs, ACTIVE_INPUT);
+    order.recovery.expires_at_height = 2;
+    let certificate = active_fastpay_transfer_of_order(&dirs, &owner, order);
+    let lock_id = certificate.order.recovery.lock_id.clone();
+    take_fastpay_step(&dirs[..1], &certificate);
+    NextBlock::certify(&root, &dirs, 5, "omitting").commit(&dirs);
+
+    let boundary = NextBlock::certify(&root, &dirs, 0, "boundary");
+    assert_eq!(boundary.locks(), vec![lock_id.clone()]);
+    for dir in &dirs {
+        boundary
+            .vote_check(dir)
+            .expect("every validator accepts the step at the end of its window");
+    }
+    boundary.commit(&dirs);
+    assert_eq!(anchored_heights(&dirs, &lock_id), vec![Some(3); SIGNERS]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn clearing_fastpay_fence_status_cache_for_one_data_dir_preserves_other_dirs() {
     let (root, dirs, _owner) = active_fastpay_fixture();

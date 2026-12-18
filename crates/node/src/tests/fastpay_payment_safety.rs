@@ -3004,6 +3004,23 @@ pub(super) fn active_fastpay_fixture_with_value(
     Vec<PathBuf>,
     postfiat_crypto_provider::MlDsa65KeyPair,
 ) {
+    active_fastpay_fixture_with_inputs(root, extra_accounts, input_value, &[ACTIVE_INPUT_ID])
+}
+
+const ACTIVE_INPUT_ID: &str = "active-fastpay-input";
+const SECOND_ACTIVE_INPUT_ID: &str = "active-fastpay-input-2";
+
+/// The active fixture with one owned input of `input_value` per id.
+fn active_fastpay_fixture_with_inputs(
+    root: PathBuf,
+    extra_accounts: usize,
+    input_value: u64,
+    input_ids: &[&str],
+) -> (
+    PathBuf,
+    Vec<PathBuf>,
+    postfiat_crypto_provider::MlDsa65KeyPair,
+) {
     let data_dir = root.join("validator-0");
     init_consensus_v2(InitConsensusV2Options {
         data_dir: data_dir.clone(),
@@ -3070,20 +3087,23 @@ pub(super) fn active_fastpay_fixture_with_value(
     write_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE), &keys).unwrap();
     write_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
     let owner = ml_dsa_65_keygen_from_seed(&[80; 32]);
+    let funded = input_value * input_ids.len() as u64;
     ledger
         .accounts
         .iter_mut()
-        .find(|a| a.balance >= input_value)
+        .find(|a| a.balance >= funded)
         .unwrap()
-        .balance -= input_value;
-    ledger.owned_objects.push(postfiat_types::OwnedObject {
-        owner_address: None,
-        id: "active-fastpay-input".into(),
-        version: 1,
-        owner_pubkey_hex: bytes_to_hex(&owner.public_key),
-        value: input_value,
-        asset: "PFT".into(),
-    });
+        .balance -= funded;
+    for id in input_ids {
+        ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
+            id: (*id).into(),
+            version: 1,
+            owner_pubkey_hex: bytes_to_hex(&owner.public_key),
+            value: input_value,
+            asset: "PFT".into(),
+        });
+    }
     store.write_ledger(&ledger).unwrap();
     let fixture_dir = data_dir.join("fastpay-fixture-generation");
     let target = store.open_transactional_store_at(&fixture_dir).unwrap();
@@ -3183,7 +3203,7 @@ fn active_fastpay_order(dirs: &[PathBuf], value: u64) -> postfiat_types::OwnedTr
             recovery_closes_at_height: 20,
         },
         inputs: vec![postfiat_types::OwnedObjectRef {
-            id: "active-fastpay-input".into(),
+            id: ACTIVE_INPUT_ID.into(),
             version: 1,
         }],
         outputs: vec![postfiat_types::OwnedOutputSpec {
