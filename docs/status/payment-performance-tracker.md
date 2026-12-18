@@ -36,7 +36,7 @@ No rented run has been made under this plan yet, so the "latest measured" column
 
 ### FastPay traffic checks, 18 December
 
-Seven simulated validators on `ba4881b97` confirmed 20 of 20 payments in each group. All 100 reached a block. These checks cover the switches and [traffic counters](../../benchmarks/feature-payments/README.md). Payment speed and distant clients remain untested here.
+Seven simulated validators on `ba4881b97` confirmed 20 of 20 payments in each group. All 100 reached a block. These checks cover the switches and [traffic counters](https://github.com/postfiatorg/postfiatl1v2/blob/main/benchmarks/feature-payments/README.md). Payment speed and distant clients remain untested here.
 
 Bytes per payment, median / p95. Upload goes from the wallet to the proxy or from the proxy to the validators. The validator totals include all sign and apply deliveries.
 
