@@ -41,11 +41,12 @@ def reserve(run, cost, month, write):
     with (LANE / "phase5/aws-budget.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         ledger = load(LANE / "phase5/aws-budget.json")
-        fixed = sum(
+        charges = [
             Decimal(str(row["reserved_upper_usd"]))
             for row in ledger["prior_phase2"]["runs"] + ledger["runs"]
-        )
-        fixed = fixed.quantize(Decimal(".01"), rounding=ROUND_CEILING)
+        ]
+        require(all(v > 0 for v in charges), "invalid prior reservation")
+        fixed = rounded(sum(charges, Decimal(0)))
         rows = []
         for path in (LANE / "daily/monthly-budget.json", DAILY / "monthly-budget.json"):
             if path.exists():
@@ -55,6 +56,7 @@ def reserve(run, cost, month, write):
         if not any(r["run_id"] == prior for _, r in rows):
             previous = load(PRIOR / "capture/cost-preflight.json")["resource_time_bound_usd"]
             rows.append(("2026-12", dict(run_id=prior, reserved_usd=str(rounded(previous)))))
+        require(all(Decimal(r["reserved_usd"]) > 0 for _, r in rows), "invalid reservation")
         amount = rounded(cost)
         require(0 < amount <= 9, "per-capture limit")
         cumulative = fixed + sum(Decimal(r["reserved_usd"]) for _, r in rows) + amount
