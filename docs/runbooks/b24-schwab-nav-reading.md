@@ -70,6 +70,31 @@ and binds the issuer profile. The `read` command requires explicit permission fo
 balance reads and the flag `--allow-public-balance-reads`. These are attested sources.
 A stale market price must stop collection. Never reuse a pre-restart packet.
 
+For weekday BMNRC readings, the operator must have clearance for the existing read-only
+Ethereum balance checks. Configure a private `~/.config/postfiat/bmnrc-r14.env` with
+absolute paths for `BMNRC_PYTHON`, `PYTHONPATH` (reviewed adapter), `RESERVE_PROOF_CLI`
+and `TMPDIR` (private scratch). Use the same testnet selector as B24. After registration,
+check the template and install the units from the live checkout.
+
+```bash
+install -m 644 ops/b24-live/bmnrc-nav.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now bmnrc-nav.timer
+systemctl --user list-timers bmnrc-nav.timer
+journalctl --user -u bmnrc-nav.service -n 20
+```
+
+The timer calls `scheduled --allow-public-balance-reads` every five minutes from
+01:05 through 23:55 UTC Monday through Friday. A stale quote logs a deferral and leaves
+the epoch open. Each new attempt collects fresh evidence. The job checks the 120-second
+market and 1,800-second finalized-block limits before attestation and uses CPU proving.
+A successful day skips subsequent triggers. A daily reading does not cover all 100-block
+pricing windows.
+
+Check the issuer's `BMNRC/epoch-N` directory for both receipts and `complete.json`.
+A successful service exit alone can mean a deferral. Only a certified submit with a
+matching pending packet on all six can resume at finalization.
+
 Each operation writes an intent before submission. If an intent lacks finality, inspect
 the issuer history and the certified transaction on all six nodes before any further action.
 Never resubmit on a timeout. Stop the timer before changing networks. Preserve the journal
