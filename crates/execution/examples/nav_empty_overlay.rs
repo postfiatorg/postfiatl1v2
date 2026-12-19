@@ -1,18 +1,18 @@
 //! Offline profile derivation and Groth16 verification for an issuer without
 //! allocations or primary-market principal. The chain checks the actual cutoff.
 use postfiat_execution::{
-    NavReserveVerifyContext, validate_nav_reserve_public_values_context_v2,
-    verify_bounded_sp1_groth16,
+    validate_nav_reserve_public_values_context_v2, verify_bounded_sp1_groth16,
+    NavReserveVerifyContext,
 };
 use postfiat_nav_reserve_protocol::{
-    NavOverlayPolicyV1, nav_overlay_source_root_v2,
-    nav_reserve_subscription_composite_source_root_v2,
+    nav_overlay_source_root_v2, nav_reserve_subscription_composite_source_root_v2,
+    NavOverlayPolicyV1,
 };
 use postfiat_types::{
-    NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1, NavProfileRegisterOperation, NavReservePublicValuesV1,
-    nav_reserve_valuation_unit_id,
+    nav_reserve_valuation_unit_id, NavProfileRegisterOperation, NavReservePublicValuesV1,
+    NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{error::Error, io};
 
 fn main() -> Result<(), Box<dyn Error>> {
