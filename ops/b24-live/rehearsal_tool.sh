@@ -14,7 +14,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 coord=${B23_COORD:-/home/postfiat/repos/b23-coord}
 dest=$coord/artifacts/$name
 full=$(git -C "$repo" rev-parse --verify "$commit^{commit}")
-root=/tmp/b23-nav-canary-build
+root=${B23_BUILD_ROOT:-/tmp/b23-nav-canary-build}
 src=$root/$full
 target=$root/$full.target
 mkdir -p "$root"
