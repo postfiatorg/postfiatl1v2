@@ -73,7 +73,10 @@ A stale market price must stop collection. Never reuse a pre-restart packet.
 For weekday BMNRC readings, the operator must have clearance for the existing read-only
 Ethereum balance checks. Configure a private `~/.config/postfiat/bmnrc-r14.env` with
 absolute paths for `BMNRC_PYTHON`, `PYTHONPATH` (reviewed adapter), `RESERVE_PROOF_CLI`
-and `TMPDIR` (private scratch). Use the same testnet selector as B24. After registration,
+and `TMPDIR` (private scratch). This SP1 CPU backend needs the local
+`ghcr.io/succinctlabs/sp1-gnark:v6.1.0` image to finish Groth16 proofs. The service uses
+`sg docker` for an operator already in that group and checks access before collection.
+Use the same testnet selector as B24. After registration,
 check the template and install the units from the live checkout.
 
 ```bash

@@ -7,7 +7,10 @@ Type=oneshot
 WorkingDirectory=%h/repos/postfiatl1v2-live
 EnvironmentFile=%h/.config/postfiat/bmnrc-r14.env
 Environment=RAYON_NUM_THREADS=24 GOMAXPROCS=24
-ExecStart=/usr/bin/env ${BMNRC_PYTHON} -B ops/b24-live/bmnrc_reading.py scheduled --allow-public-balance-reads
+# The lingering user manager may predate the operator's Docker membership.
+# Fail before collecting if the CPU prover cannot run the local Groth16 image.
+ExecStartPre=/usr/bin/sg docker -c 'docker info >/dev/null && docker image inspect ghcr.io/succinctlabs/sp1-gnark:v6.1.0 >/dev/null'
+ExecStart=:/usr/bin/sg docker -c 'exec "$BMNRC_PYTHON" -B ops/b24-live/bmnrc_reading.py scheduled --allow-public-balance-reads'
 UMask=0077
 Nice=8
 MemoryMax=53G
