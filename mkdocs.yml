@@ -203,6 +203,7 @@ nav:
       - RPC And Resource Policy: privacy/rpc-and-resource-policy.md
   - NAVCoins:
       - Overview: navcoins/index.md
+      - Launch a NAV coin on Post Fiat: guides/launch-a-nav-coin.md
       - Create And Swap Specification: navcoins/navcoin-create-and-swap-spec.md
       - Specification Platform Review 2026-10-01: review/navcoin-spec-platform-review-20261001.md
       - BMNRC Protocol Enforcement Check 2026-10-02: review/bmnrc-protocol-enforcement-check-20261002.md
