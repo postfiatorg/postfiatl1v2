@@ -33,7 +33,7 @@ CPU processor-time benchmarks across 14 validator operation families ([`benchmar
 
 | Status | Items |
 |---|---|
-| Machine-checked in Lean (compiles, no `sorry`) | Fee formulas, the 18 floor vectors, budget soundness, the reserved SP1 slot, burn conservation, fee and budget rejection before verification, activation (Section 5) |
+| Machine-checked in Lean (compiles, no `sorry`) | Fee formulas, the 23 floor vectors, budget soundness, the reserved SP1 slot, burn conservation, fee and budget rejection before verification, activation (Section 5) |
 | Rust and release verification scope | Stages 1, 3, 4, and 6, fee-authorization commitment, signature-unit accounting, mempool rules, the parallel schedule (Section 6.2) |
 | Measured and calibrated (Section 3.3) | FastPay at 17/25, native Orchard at 1, 2 and 8 actions, private primary issue and redeem, internal PQ Binius |
 | Remaining T-13 measurements | Six SP1 operations, dual-proof egress and FastSwap at the larger quorum |
@@ -415,7 +415,7 @@ Each floor is the Section 4.2 formula applied to the Lean `bench*` fixture metri
 - **Proof families.** Every measured proof-bearing floor exceeds both its p50 ratio and its like-for-like p95 ratio.
 - **Non-proof families** are calibrated to p50. Two fall below p95: pruned FastPay cert (`10.05×` against `13.23×`) and FastSwap (`47.95×` against `54.22×`). The gap is under `3 ms` CPU per transaction and is accepted (L-7).
 
-**Follow-up fixtures.** These totals project the calibrated rules onto the measured JSON payloads, with no new accounts and the minimum PQ multiplier. The signed v1 envelope can change the byte fee. `FeeScheduleV1.v1_calibrated_fixtures` checks the pruned FastPay and proof rows separately from the 18 canonical vectors.
+**Follow-up fixtures.** These totals project the calibrated rules onto the measured JSON payloads, with no new accounts and the minimum PQ multiplier. The signed v1 envelope can change the byte fee. `FeeScheduleV1.v1_calibrated_fixtures` checks the pruned FastPay and proof rows separately from the 23 canonical vectors.
 
 | Shape | Calculation in atoms | Floor | Units |
 |---|---|---:|---:|
@@ -619,8 +619,8 @@ Eight two-action bundles consume `2,600` units. A swap or four PQ proofs would e
 
 **Status.**
 
-- **Done.** The Lean 4 package [`formal/lean/fee-schedule-v1`](../../formal/lean/fee-schedule-v1/README.md) (`FeeScheduleV1`: `Types.lean`, `Schedule.lean`, [`Safety.lean`](../../formal/lean/fee-schedule-v1/FeeScheduleV1/Safety.lean); Mathlib-free, no `sorry`) compiles. Its executable `fee_schedule_v1_check` passes the 18 canonical floor vectors offline.
-- **Rust comparison.** The [differential test](../../crates/execution/tests/lean_fee_schedule_v1_conformance.rs) compares all 18 Rust fee and unit pairs to the Lean executable and checks that mutated traces fail.
+- **Done.** The Lean 4 package [`formal/lean/fee-schedule-v1`](../../formal/lean/fee-schedule-v1/README.md) (`FeeScheduleV1`: `Types.lean`, `Schedule.lean`, [`Safety.lean`](../../formal/lean/fee-schedule-v1/FeeScheduleV1/Safety.lean); Mathlib-free, no `sorry`) compiles. Its executable `fee_schedule_v1_check` passes the 23 canonical floor vectors offline.
+- **Rust comparison.** The [differential test](../../crates/execution/tests/lean_fee_schedule_v1_conformance.rs) compares all 23 Rust fee and unit pairs to the Lean executable and checks that mutated traces fail.
 
 | Claim in this spec | Lean theorem | Exact scope |
 |---|---|---|
@@ -682,7 +682,7 @@ The matrix defines release checks. Local fixture results do not establish archiv
 | **T-9** | Mempool | Single-transaction cap refusals. Acceptance is independent of other pending load. The three conflict checks refuse without cryptography. A corrupted proof is dropped, never forwarded or proposed, and lowers the peer's score. |
 | **T-10** | Structure and inventory | A zero-`value_balance` `OrchardV1`, a 9-action bundle, and a two-proof `PqPaymentV1` are rejected. Every transaction type maps to an explicit family, and an unlisted proof-bearing type is rejected at Stage 1. |
 | **T-11** | Sequential state | Two transfers in one block to the same new account: the first is priced with new-account terms, the second without. |
-| **T-12** | Lean differential oracle | `crates/execution/tests/lean_fee_schedule_v1_conformance.rs` matches Rust `minimum_fee_v1` and `tx_proof_units_v1` against `fee_schedule_v1_check` on all 18 vectors. Check admission results at boundary heights separately under T-2. |
+| **T-12** | Lean differential oracle | `crates/execution/tests/lean_fee_schedule_v1_conformance.rs` matches Rust `minimum_fee_v1` and `tx_proof_units_v1` against `fee_schedule_v1_check` on all 23 vectors. Check admission results at boundary heights separately under T-2. |
 | **T-13** | New benchmarks (**pre-reset gate**) | Retain the 13 fixtures in Section 3.3, qualify funded v1 encodings and benchmark each remaining row. Refit any failed assumption before reset. |
 | **T-14** | Schedule equivalence | Block results are byte-identical to the sequential reference with `RAYON_NUM_THREADS` = `1`, `4`, `8`, with the cache on and off. This includes a block where a later transaction depends on the effects of an earlier class-S transaction with a corrupted proof. Apply wall clock for a 4-SP1 block on the 8-core reference machine is recorded, cached and uncached. |
 | **T-15** | Soak | On the fresh 25-validator network, the Gate 8/9 mixed-block load runs with each composition of Section 4.7. Record the 25-validator empty-round baseline, proposer apply wall clock, round p50 and p90 against `< 3.0 s` / `< 3.5 s`, and backlog growth. |
