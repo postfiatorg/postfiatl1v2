@@ -164,7 +164,10 @@ fn nft_mint_is_finalized_by_the_proposers_rpc_serve() {
     let finality = &result["finality"];
     assert_eq!(finality["confirmed"], true, "{finality}");
     assert_eq!(finality["receipt"]["accepted"], true, "{finality}");
-    assert_eq!(finality["receipt"]["tx_id"], result["tx_id"]);
+    // The id is the transaction's own, derived here, not only consistent inside the answer.
+    let tx_id = postfiat_execution::nft_transaction_tx_id(&signed);
+    assert_eq!(result["tx_id"], tx_id.as_str());
+    assert_eq!(finality["receipt"]["tx_id"], tx_id.as_str());
     assert_eq!(finality["block"]["header"]["height"], 2, "{finality}");
     let minted_tip = (
         2,
@@ -210,7 +213,8 @@ fn nft_mint_is_finalized_by_the_proposers_rpc_serve() {
         );
     }
 
-    // The same serial again is admitted to nothing: the chain refuses it and no NFT changes.
+    // A second, freshly signed mint of the same serial is refused for that reason, by name, before
+    // any block: the tip does not move and the NFT is as it was.
     let proposer3 = chain.proposer(3);
     let again = signed_mint(
         &chain,
@@ -219,6 +223,7 @@ fn nft_mint_is_finalized_by_the_proposers_rpc_serve() {
         collection_id,
         serial,
     );
+    assert_ne!(postfiat_execution::nft_transaction_tx_id(&again), tx_id);
     let refused = rpc_call_raw(
         chain.rpc_ports[proposer3],
         &RpcRequest::new(
@@ -227,9 +232,20 @@ fn nft_mint_is_finalized_by_the_proposers_rpc_serve() {
             json!({ "signed_nft_transaction_json": serde_json::to_string(&again).unwrap() }),
         ),
     );
+    let refusal = refused
+        .error
+        .as_ref()
+        .unwrap_or_else(|| panic!("a second mint of one serial must be refused: {refused:?}"));
+    assert_eq!(refusal.code, "rpc_finality_submit_failed", "{refused:?}");
     assert!(
-        !refused.ok,
-        "a second mint of one serial must not be accepted: {refused:?}"
+        refusal.message.contains("nft_serial_already_used")
+            || refusal.message.contains("duplicate_nft"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        chain.tip(proposer3),
+        minted_tip,
+        "a refused mint makes no block"
     );
     let info = rpc_call(
         chain.rpc_ports[proposer3],
@@ -237,5 +253,7 @@ fn nft_mint_is_finalized_by_the_proposers_rpc_serve() {
     )
     .result
     .expect("nft_info");
+    assert_eq!(info["found"], true);
     assert_eq!(info["nft"]["owner"], owner.as_str());
+    assert_eq!(info["nft"]["metadata_hash"], "ab".repeat(48).as_str());
 }

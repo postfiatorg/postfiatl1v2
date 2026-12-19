@@ -2792,8 +2792,16 @@ fn nft_mint_is_finalized_through_the_finality_submit_method() {
     );
     assert_eq!(result["finality"]["confirmed"], true, "{result}");
     assert_eq!(result["finality"]["receipt"]["accepted"], true, "{result}");
-    let tx_id = result["tx_id"].as_str().expect("tx_id").to_string();
+    // The id is the transaction's own, derived here, not only consistent inside the answer.
+    let tx_id = postfiat_execution::nft_transaction_tx_id(&signed);
+    assert_eq!(result["tx_id"], tx_id.as_str());
     assert_eq!(result["finality"]["receipt"]["tx_id"], tx_id.as_str());
+    // The block was proposed by another validator than the one that took the request: the
+    // transaction reached it through the loop's sharing.
+    let block_proposer = result["finality"]["block"]["header"]["proposer"]
+        .as_str()
+        .expect("block proposer");
+    assert_ne!(block_proposer, cluster.validators[submitter], "{result}");
     let height = result["finality"]["block"]["header"]["height"]
         .as_u64()
         .expect("block height");
@@ -2828,6 +2836,11 @@ fn nft_mint_is_finalized_through_the_finality_submit_method() {
     .expect("a repeat is answered from the committed block");
     assert_eq!(again["tx_id"], tx_id.as_str());
     assert_eq!(again["idempotent_replay"], true, "{again}");
+    assert_eq!(again["finality"]["receipt"], result["finality"]["receipt"]);
+    assert_eq!(
+        again["finality"]["block"]["header"]["block_hash"],
+        result["finality"]["block"]["header"]["block_hash"]
+    );
     assert_eq!(cluster.rpc_status_tip(submitter).0, height);
 
     cluster.verify_offline_parity_all(height);
