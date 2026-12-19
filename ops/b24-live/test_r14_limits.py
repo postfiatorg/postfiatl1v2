@@ -44,6 +44,11 @@ class LimitTests(unittest.TestCase):
             daily.reserve("b", "8", "2027-01", True)
         self.assertEqual(len(nav.load(daily.DAILY / "monthly-budget.json")["months"]["2026-12"]), 1)
 
+    def test_circuit_manifest_survives_fetcher_chdir(self):
+        with patch.object(Path, "read_bytes", return_value=b"stub"):
+            # fetch-circuits checks sums from the installed circuit directory.
+            self.assertIn("python3 fetch-circuits.py /content/circuits.sha256", gpu.start_script())
+
     def test_open_rentals_and_cumulative_gpu_limit(self):
         directory = gpu.budget()
         for i in range(8):

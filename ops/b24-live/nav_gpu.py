@@ -133,7 +133,7 @@ def start_script():
             "command -v python3 || (apt-get update -qq && apt-get install -y -qq python3)",
             write(FETCH),
             write(SUMS),
-            "python3 fetch-circuits.py circuits.sha256",
+            "python3 fetch-circuits.py /content/circuits.sha256",
             "touch /content/ready",
         ]
     )
@@ -265,7 +265,7 @@ cd /content
 chmod 700 server prover
 mkdir -p /root/.sp1/bin
 ln -sf /content/server /root/.sp1/bin/sp1-gpu-server
-export CUDA_VISIBLE_DEVICES=0 RAYON_NUM_THREADS=20
+export CUDA_VISIBLE_DEVICES=0 SP1_PROVER=cuda RAYON_NUM_THREADS=16
 test "$(./server --version)" = 6.3.1
 for i in $(seq 1 240); do test -f ready && break; sleep 1; done
 test -f ready
@@ -283,6 +283,14 @@ test -f ready
             data = remote(f"head -c {limit + 1} /content/proof/{name}")
             require(0 < len(data) <= limit, "bad proof output size")
             (out / name).write_bytes(data)
+        report = load(out / "proof-report.json")
+        require(
+            report["proof_verified"] is True
+            and report["backend"] == "cuda"
+            and report["proof_bytes"] == (out / "proof-calldata.bin").stat().st_size == 356
+            and report["elf_sha256"] == hashlib.sha256(elf.read_bytes()).hexdigest(),
+            "wrong GPU proof report",
+        )
     finally:
         key.unlink(missing_ok=True)
         cleanup(directory)
