@@ -101,6 +101,8 @@ A single-node test reproduced `expected sequence 2, got 1` after payment 1 was i
 
 The quote now retries a sequence error on a copy of the list, excluding payments whose sender sequence the ledger has already used. With payment 2 still pending, the full quote for payment 3 matches the one after cleanup. The same check passes for a memo payment. A real gap still fails. Submission and block processing are unchanged.
 
+On a root-account chain a committed root control that is still listed, such as a new wallet's everyday-key appointment, blocked every transfer quote the same way (`bad_key_epoch`, or `fee_too_low` for a prepaid key edit); the retry also skips root controls whose root sequence the ledger has already used.
+
 ### First rental, 18 December
 
 `rig cloud up --validators 6` rented nine machines (six validators, a proxy and two clients) in New Jersey, Seattle, London, Frankfurt, Singapore and Tokyo, tagged them, closed them to outsiders and armed the watchdog. The machines that were already on the account were not touched. Round trips between regions ran from 12 ms (London to Frankfurt) to 244 ms (New Jersey to Singapore).
