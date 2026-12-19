@@ -3644,6 +3644,25 @@ fn parse_loop_submit(
                     }),
                 })
             }
+            "mempool_submit_signed_nft_transaction_finality" => {
+                let json = param(request, "signed_nft_transaction_json")?.to_string();
+                let signed: postfiat_types::SignedNftTransaction = parsed(&json)?;
+                Ok(LoopSubmit {
+                    form_refusal: None,
+                    tx_id: postfiat_execution::nft_transaction_tx_id(&signed),
+                    schema: "postfiat-rpc-mempool-submit-signed-nft-transaction-finality-v1",
+                    event: "mempool_submit_signed_nft_transaction_finality",
+                    admit: Box::new(move |data_dir| {
+                        postfiat_node::submit_signed_nft_transaction_json_to_mempool(
+                            postfiat_node::SignedNftTransactionJsonSubmitOptions {
+                                data_dir: data_dir.to_path_buf(),
+                                signed_nft_transaction_json: json.clone(),
+                            },
+                        )
+                        .map(|_| ())
+                    }),
+                })
+            }
             "mempool_submit_signed_atomic_swap_transaction_finality" => {
                 let json = param(request, "signed_atomic_swap_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedAtomicSwapTransaction = parsed(&json)?;

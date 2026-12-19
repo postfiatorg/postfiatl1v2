@@ -6017,3 +6017,90 @@ mod receipt_path;
 #[cfg(all(unix, feature = "new-devnet-accounts"))]
 #[path = "validator_loop_session_share_tests.rs"]
 mod session_share;
+
+/// `mempool_submit_signed_nft_transaction_finality` is a loop submit: the
+/// loop admits the NFT transaction and answers with its finality, as it does
+/// for the other signed families. With no transaction in the request the
+/// answer names the missing field, so a client can learn that the method is
+/// served without submitting anything.
+#[test]
+fn nft_transaction_finality_is_a_validator_loop_submit() {
+    const METHOD: &str = "mempool_submit_signed_nft_transaction_finality";
+    let issuer = format!("pf{}", "1".repeat(40));
+    let signed = postfiat_types::SignedNftTransaction {
+        unsigned: postfiat_types::UnsignedNftTransaction {
+            everyday_intent: None,
+            root_business: None,
+            chain_id: "postfiat-loop-nft".to_string(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+            address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
+            transaction_kind: postfiat_types::NFT_MINT_TRANSACTION_KIND.to_string(),
+            signature_algorithm_id: "ML-DSA-65".to_string(),
+            source: issuer.clone(),
+            fee: 94,
+            sequence: 1,
+            operation: postfiat_types::NftTransactionOperation::NftMint(
+                postfiat_types::NftMintOperation {
+                    issuer,
+                    collection_id: "LOOP-SUBMIT".to_string(),
+                    // Bit 63 set, as on a migrated NFT: it must survive the JSON round trip.
+                    serial: (1u64 << 63) | 7,
+                    owner: format!("pf{}", "2".repeat(40)),
+                    metadata_hash: "cd".repeat(48),
+                    metadata_uri: "ipfs://bafkreitest".to_string(),
+                    flags: 1,
+                    collection_flags: 0,
+                    issuer_transfer_fee: 0,
+                },
+            ),
+        },
+        algorithm_id: "ML-DSA-65".to_string(),
+        public_key_hex: "ab".repeat(8),
+        signature_hex: "cd".repeat(8),
+    };
+    let dir = std::env::temp_dir();
+    let request = RpcRequest::new(
+        "nft",
+        METHOD,
+        serde_json::json!({ "signed_nft_transaction_json": serde_json::to_string(&signed).unwrap() }),
+    );
+    let submit = parse_loop_submit(&request, &dir)
+        .expect("a loop submit")
+        .expect("parsed");
+    assert_eq!(submit.tx_id, postfiat_execution::nft_transaction_tx_id(&signed));
+    assert_eq!(
+        submit.schema,
+        "postfiat-rpc-mempool-submit-signed-nft-transaction-finality-v1"
+    );
+    assert_eq!(submit.event, METHOD);
+    assert!(submit.form_refusal.is_none());
+
+    for params in [
+        serde_json::json!({}),
+        serde_json::json!({ "signed_nft_transaction_json": "   " }),
+        serde_json::json!({ "signed_nft_transaction_json": 7 }),
+    ] {
+        let request = RpcRequest::new("nft-empty", METHOD, params.clone());
+        match parse_loop_submit(&request, &dir) {
+            Some(Err((code, message))) => {
+                assert_eq!(code, "rpc_protocol_error", "{params}");
+                assert_eq!(message, "missing or empty signed_nft_transaction_json", "{params}");
+            }
+            _ => panic!("{params}: a request without a transaction is refused by name"),
+        }
+    }
+    let request = RpcRequest::new(
+        "nft-bad",
+        METHOD,
+        serde_json::json!({ "signed_nft_transaction_json": "{\"not\":\"an nft transaction\"}" }),
+    );
+    assert!(matches!(parse_loop_submit(&request, &dir), Some(Err(_))));
+    // The plain method is not a loop submit: it stays an ordinary admission.
+    let plain = RpcRequest::new(
+        "nft-plain",
+        "mempool_submit_signed_nft_transaction",
+        serde_json::json!({ "signed_nft_transaction_json": serde_json::to_string(&signed).unwrap() }),
+    );
+    assert!(parse_loop_submit(&plain, &dir).is_none());
+}

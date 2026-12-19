@@ -3871,6 +3871,36 @@ mod rpc_cli_tests {
         ));
     }
 
+    /// NFT transactions have a finality submit served under the finality
+    /// switch, like the other signed families. A validator started with
+    /// `--allow-mempool-submit-finality` alone (the live profile) had no way
+    /// to take an NFT transaction before it: the plain method stays behind
+    /// `--allow-mempool-submit`.
+    #[test]
+    fn nft_transaction_finality_is_served_under_the_finality_switch_only() {
+        const FINALITY: &str = "mempool_submit_signed_nft_transaction_finality";
+        const PLAIN: &str = "mempool_submit_signed_nft_transaction";
+        assert!(is_mempool_submit_signed_method(FINALITY));
+        assert!(is_mempool_submit_signed_transfer_finality_method(FINALITY));
+        assert!(!is_mempool_submit_signed_transfer_finality_method(PLAIN));
+        // (method, --allow-mempool-submit, --allow-mempool-submit-finality) -> served
+        for (method, submit, finality, served) in [
+            (FINALITY, false, true, true),
+            (FINALITY, true, true, true),
+            (FINALITY, false, false, false),
+            (FINALITY, true, false, false),
+            (PLAIN, false, true, false),
+            (PLAIN, true, false, true),
+            (PLAIN, false, false, false),
+        ] {
+            assert_eq!(
+                rpc_serve_method_allowed(method, submit, finality, false),
+                served,
+                "{method} with submit={submit} finality={finality}"
+            );
+        }
+    }
+
     #[test]
     fn atomic_swap_rpc_methods_have_exact_capability_gates_and_classifiers() {
         const QUOTE: &str = "atomic_swap_fee_quote";
