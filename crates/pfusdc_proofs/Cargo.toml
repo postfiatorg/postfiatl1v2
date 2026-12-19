@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [features]
+solana-testnet = ["postfiat-ordering-fast/new-devnet-accounts"]
 mldsa-guest-acceleration = ["postfiat-crypto-provider/mldsa-guest-acceleration"]
 mldsa-cycle-tracking = ["postfiat-crypto-provider/sp1-cycle-tracking"]
 # Signed consensus-v2 blocks for the tests of the crates built on this one.
