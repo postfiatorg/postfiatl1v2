@@ -322,11 +322,24 @@ class FailureAlertTests(unittest.TestCase):
         self.assertEqual((record['stage'],record['mode'],record['notification']),('inputs','now','unset'))
         self.assertEqual(self.messages(),[]);self.assertFalse((self.tmp/'daily').exists())
 
+    def test_a_chain_the_seed_reading_was_not_made_for_is_refused_before_capture(self):
+        seed=dict(pftl_genesis_hash='aa'*48,nav_asset_id='bb'*48);status=dict(chain_id='other-chain',genesis_hash='cc'*48)
+        with patch.object(daily,'load',return_value=seed):
+            with self.assertRaisesRegex(ValueError,'B24 is not on other-chain .genesis cccccccc.: the job.s seed reading is for genesis aaaaaaaa'):daily.chain_check(status,dict(found=True,active_profile={}))
+            with self.assertRaisesRegex(ValueError,'has no NAV asset bbbbbbbb: register B24'):daily.chain_check(dict(status,genesis_hash='aa'*48),dict(found=False,active_profile=None))
+            self.assertEqual(daily.chain_check(dict(status,genesis_hash='aa'*48),dict(found=True,active_profile=dict(profile_id='p')))['asset_id'],'bb'*48)
+        collected=MagicMock()
+        with patch.object(daily,'require_runtime'),patch.object(daily,'runtime_check'),patch.object(daily,'collect',collected),patch.object(daily,'chain_check',side_effect=ValueError('B24 is not on other-chain')):
+            with self.assertRaisesRegex(ValueError,'B24 is not on other-chain'):daily.run(self.now)
+        collected.assert_not_called()
+        [run]=[p for p in (self.tmp/'daily').iterdir() if p.is_dir()];self.assertEqual(daily.load(run/'failure.json')['stage'],'chain-identity')
+        for text in ("B24 is not on postfiat-testnet-1 (genesis ded9fc11): the job's seed reading is for genesis ce22ca8c. Register the coin on this chain and install its first reading there as the seed; no run before that",):self.assertLessEqual(len('ValueError: '+text),280)
+
     def fixture_submission(self,finalized_epoch):
         manifest=dict(observation_epoch=7);ops=[dict(operation=dict(reserve_packet_hash='packet'))]
         landed={'ledger':{'nav_assets':[dict(asset_id=daily.B24,finalized_epoch=finalized_epoch,finalized_reserve_packet_hash='packet',nav_per_unit=1_000_000)]}}
         submitted=MagicMock(return_value=(self.tmp/'final.json',[]))
-        patches=[patch.object(daily,'require_runtime'),patch.object(daily,'collect',return_value=(manifest,self.tmp/'capture',{})),patch.object(daily,'runtime_check'),
+        patches=[patch.object(daily,'require_runtime'),patch.object(daily,'collect',return_value=(manifest,self.tmp/'capture',{})),patch.object(daily,'runtime_check'),patch.object(daily,'chain_check'),
             patch.object(daily,'export',return_value=landed),patch.object(daily,'prepare',return_value=ops),patch.object(daily,'run_operations',submitted)]
         for patcher in patches:patcher.start();self.addCleanup(patcher.stop)
         return submitted

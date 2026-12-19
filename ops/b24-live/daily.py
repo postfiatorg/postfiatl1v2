@@ -16,7 +16,7 @@ from decimal import Decimal,ROUND_CEILING
 from sign import *
 from snapshot import export
 from live import run_operations,LOCK,read_six,points,receipt_rows
-from rpc import read
+from rpc import read,call
 from release_pin import Refusal
 import common,live,release_pin,sign,snapshot
 from reading_alert import record_failure
@@ -115,6 +115,7 @@ def execute(now,on_demand=False,progress=None):
         stamp=now.strftime('%Y%m%dt%H%M%S%f');mode='now' if on_demand else 'daily'
         p.stage='run-directory';d=DAILY/(mode+'-'+stamp);d.mkdir(mode=0o700,exist_ok=False);p.directory=d
         p.stage='pre-capture-runtime-check';runtime_check(d, 'pre-capture-runtimes.json')
+        p.stage='chain-identity';chain_check()
         manifest,capture,budget=collect(now,on_demand,d,mode,stamp,p)
         submit(d,capture,manifest,budget,p)
 def collect(now,on_demand,d,mode,stamp,p):
@@ -162,6 +163,19 @@ def release_check():
     chosen['validator0_copy']=remote_copy(chosen['tool'],chosen['tool_sha256'])
     use_tool(Path(chosen['tool']))
     return dict(release=chosen,processes=versions)
+def chain_check(status=None,proof_status=None):
+    """The chain the six run is the one the seed reading was made for, and the coin is registered on it.
+
+    A validator release line and a built tool do not make a reading possible: the proof commits to
+    the genesis hash and the asset id, and after a new genesis the coin, its proof profile and its
+    route do not exist until they are registered again. Read-only; refuses before any AWS call."""
+    seed=load(SEED/'manifest.json');status=status or read('status');asset=seed['nav_asset_id']
+    if status['genesis_hash']!=seed['pftl_genesis_hash']:
+        raise ValueError(f"B24 is not on {status['chain_id']} (genesis {status['genesis_hash'][:8]}): the job's seed reading is for genesis {seed['pftl_genesis_hash'][:8]}. Register the coin on this chain and install its first reading there as the seed; no run before that")
+    found=proof_status or call('nav_reserve_proof_status',{'asset_id':asset})
+    if not found.get('found'):
+        raise ValueError(f"{status['chain_id']} has no NAV asset {asset[:8]}: register B24 and its proof profile on this chain; no run before that")
+    return dict(chain_id=status['chain_id'],genesis_hash=status['genesis_hash'],asset_id=asset)
 def runtime_check(d, filename='runtime-hashes.json'):
     try:result=release_check()
     except Refusal as refusal:save(d/filename,dict(refused=str(refusal)));raise
@@ -263,7 +277,7 @@ def resume(d,progress=None,now=None):
 def main():
     ap=argparse.ArgumentParser(description=__doc__);g=ap.add_mutually_exclusive_group(required=True);g.add_argument('--check',action='store_true');g.add_argument('--execute',action='store_true');g.add_argument('--now',action='store_true');g.add_argument('--resume',type=Path,help='Run directory with a captured, proven reading');a=ap.parse_args();now=datetime.now(timezone.utc)
     if a.check:
-        require_runtime();pin=release_check()['release']
+        require_runtime();pin=release_check()['release'];chain_check()
         seed=load(SEED/'manifest.json');m=helpers.reading_manifest(seed,max(int(now.timestamp()*1000)+120000,seed['cutoff_unix_ms']+1),seed['observation_height'],seed['observation_epoch'],seed['cutoff_unix_ms'])
         plan=load(DEPLOYMENT/'capture-plan.json');helpers.runner_module().check_inputs(helpers.runner_module().reviewed_plan(plan),m)
         identity=json.loads(subprocess.check_output([str(NATIVE),'identity','--elf',str(helpers.ELF)]));assert identity['program_vkey']==load(SEED/'profile.json')['sp1_program_vkey']
