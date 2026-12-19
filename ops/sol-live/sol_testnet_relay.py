@@ -267,9 +267,110 @@ def check_observer_slot():
     return int(json.loads(run.stdout)["result"])
 
 
+def archived_route(port):
+    """r14's generic family lookup deliberately skips Solana ingress profiles."""
+    profile = json.loads(Path(os.environ["SOL_PROFILE_FILE"]).read_text())
+    first = profile["activation_height"]
+    digest = os.environ["SOL_PROFILE_HASH"]
+    block_hash = os.environ["SOL_ACTIVATION_BLOCK"]
+    status = pftl_rpc(port, "status")
+    tip = status["block_height"]
+    if (status["chain_id"], status["genesis_hash"]) != (
+        CHAIN_ID,
+        GENESIS_HASH,
+    ) or tip < first:
+        raise ValueError("activation missing on this chain")
+    # Link the pinned activation block through the committed tip. Fail closed on
+    # gaps or a new governance action affecting this Solana route.
+    parent = None
+    activation = None
+    height = first
+    while height <= tip:
+        blocks = pftl_rpc(
+            port, "blocks", {"from_height": height, "limit": min(16, tip - height + 1)}
+        )
+        if not blocks:
+            raise ValueError("missing committed blocks")
+        for block in blocks:
+            h = block["header"]
+            if (
+                h["height"] != height
+                or height > tip
+                or (parent is not None and h["parent_hash"] != parent)
+            ):
+                raise ValueError("discontinuous route history")
+            parent = h["block_hash"]
+            if height == first and (
+                parent != block_hash or h["batch_kind"] != "governance"
+            ):
+                raise ValueError("wrong activation block")
+            height += 1
+            if h["batch_kind"] != "governance":
+                continue
+            entries = pftl_rpc(
+                port,
+                "batch_archive",
+                {"batch_id": h["batch_id"], "batch_kind": "governance", "limit": 2},
+            )
+            if (
+                len(entries) != 1
+                or entries[0]["batch_id"] != h["batch_id"]
+                or entries[0]["batch_kind"] != "governance"
+            ):
+                raise ValueError("missing governance archive")
+            payload = json.loads(entries[0]["payload_json"])
+            if payload["batch_id"] != h["batch_id"]:
+                raise ValueError("governance payload mismatch")
+            for item in payload.get("vault_bridge_route_profile_activations", []):
+                p = item["profile"]
+                if p["route_id"] != ROUTE_ID:
+                    continue
+                m = item["amendment"]
+                aid = m["amendment_id"]
+                if (
+                    activation is not None
+                    or h["height"] != first
+                    or p != profile
+                    or m["activation_height"] != first
+                    or m["chain_id"] != CHAIN_ID
+                    or m["genesis_hash"] != GENESIS_HASH
+                    or m["value"] != profile["route_epoch"]
+                    or m["kind"] != f"vault_bridge_route_v1:{ASSET_ID}:{digest}"
+                    or aid not in block["receipt_ids"]
+                ):
+                    raise ValueError("different or superseding Solana activation")
+                rows = pftl_rpc(port, "receipts", {"tx_id": aid})
+                if (
+                    len(rows) != 1
+                    or rows[0]["tx_id"] != aid
+                    or rows[0]["accepted"] is not True
+                    or rows[0]["code"] != "accepted"
+                ):
+                    raise ValueError("no accepted activation receipt")
+                activation = aid
+    if not activation or parent != status["block_tip_hash"]:
+        raise ValueError("activation not linked to committed tip")
+    return {
+        "active": True,
+        "chain_id": CHAIN_ID,
+        "genesis_hash": GENESIS_HASH,
+        "profile_hash": digest,
+        "profile": profile,
+        "governance_amendment_id": activation,
+        "current_height": tip,
+    }
+
+
 def checked_route():
+    for port in VALIDATOR_PORTS:
+        try:
+            report = archived_route(port)
+            break
+        except (OSError, RuntimeError):
+            continue
+    else:
+        raise RuntimeError("no readable Solana activation archive")
     epoch = sol_rpc("getEpochInfo", [{"commitment": "finalized"}])
-    report = pftl_any("vault_bridge_route", {"asset_id": ASSET_ID}, timeout=8)
     return validate_route(report, epoch)
 
 

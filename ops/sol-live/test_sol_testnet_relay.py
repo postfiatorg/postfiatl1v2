@@ -70,6 +70,106 @@ class AnchorTests(unittest.TestCase):
 
 
 class RelayTests(unittest.TestCase):
+    def test_solana_archive_requires_receipt_and_contiguous_tip(self):
+        import json
+
+        profile = {
+            "route_id": relay.ROUTE_ID,
+            "activation_height": 42,
+            "route_epoch": 1,
+        }
+        amendment = {
+            "amendment_id": "a",
+            "chain_id": relay.CHAIN_ID,
+            "genesis_hash": relay.GENESIS_HASH,
+            "activation_height": 42,
+            "value": 1,
+            "kind": f"vault_bridge_route_v1:{relay.ASSET_ID}:digest",
+        }
+        payload = {
+            "batch_id": "batch",
+            "vault_bridge_route_profile_activations": [
+                {"profile": profile, "amendment": amendment}
+            ],
+        }
+        blocks = [
+            {
+                "header": {
+                    "height": 42,
+                    "batch_id": "batch",
+                    "batch_kind": "governance",
+                    "block_hash": "block",
+                },
+                "receipt_ids": ["a"],
+            },
+            {
+                "header": {
+                    "height": 43,
+                    "batch_kind": "transparent",
+                    "block_hash": "tip",
+                    "parent_hash": "block",
+                }
+            },
+        ]
+        receipt = {"tx_id": "a", "accepted": True, "code": "accepted"}
+
+        def rpc(port, method, params=None):
+            self.assertEqual(port, 1)
+            return {
+                "status": {
+                    "chain_id": relay.CHAIN_ID,
+                    "genesis_hash": relay.GENESIS_HASH,
+                    "block_height": 43,
+                    "block_tip_hash": "tip",
+                },
+                "blocks": blocks,
+                "batch_archive": [
+                    {
+                        "batch_id": "batch",
+                        "batch_kind": "governance",
+                        "payload_json": json.dumps(payload),
+                    }
+                ],
+                "receipts": [receipt],
+            }[method]
+
+        with tempfile.TemporaryDirectory() as work:
+            pin = Path(work) / "profile.json"
+            pin.write_text(json.dumps(profile))
+            with (
+                patch.dict(
+                    os.environ,
+                    SOL_PROFILE_FILE=str(pin),
+                    SOL_ACTIVATION_BLOCK="block",
+                    SOL_PROFILE_HASH="digest",
+                ),
+                patch.object(relay, "pftl_rpc", rpc),
+            ):
+                self.assertEqual(
+                    relay.archived_route(1)["governance_amendment_id"], "a"
+                )
+                for row, edits in [
+                    (receipt, {"accepted": False}),
+                    (receipt, {"tx_id": "wrong"}),
+                    (amendment, {"kind": "other"}),
+                    (amendment, {"genesis_hash": "wrong"}),
+                    (blocks[0], {"receipt_ids": []}),
+                    (blocks[0]["header"], {"block_hash": "other"}),
+                    (blocks[1]["header"], {"parent_hash": "gap"}),
+                    (blocks[1]["header"], {"height": 44}),
+                    (
+                        blocks[1]["header"],
+                        {"batch_kind": "governance", "batch_id": "batch"},
+                    ),
+                    (profile, {"route_epoch": 2}),
+                ]:
+                    with (
+                        self.subTest(edits=edits),
+                        patch.dict(row, edits),
+                        self.assertRaises(ValueError),
+                    ):
+                        relay.archived_route(1)
+
     def test_route_domain_and_activation(self):
         epoch = {"epoch": 2, "absoluteSlot": 107, "slotIndex": 7}
         sol = {

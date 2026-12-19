@@ -29,6 +29,7 @@ Set the following values in a private operator environment.
 | Variables | Meaning |
 | --- | --- |
 | SOL_L1_GENESIS, SOL_ASSET, SOL_VAULT_HEX, SOL_ROUTE_BINDING | Hex pins for this chain, PFUSDC family, vault program and Solana route |
+| SOL_ACTIVATION_BLOCK, SOL_PROFILE_HASH, SOL_PROFILE_FILE | Finalized activation block hash, approved profile hash and exact approved profile JSON |
 | SOL_VALIDATOR_PORTS | Space-separated local validator RPC tunnel ports in proposer order |
 | SOL_SUBMITTER, SOL_SIGNER_FILE, SOL_ROOT_CLI | Fee payer, everyday signing file and account CLI |
 | SOL_OBSERVER_CONFIG | Dedicated SSH configuration with a pinned host key and alias `obs` |
@@ -41,6 +42,12 @@ Set the following values in a private operator environment.
 python3 ops/sol-live/sol_testnet_relay.py --check
 python3 ops/sol-live/sol_testnet_relay.py
 ```
+
+The generic family route lookup skips Solana ingress on this release. The relay reads the
+committed governance batch and the accepted amendment receipt, matches the configured
+profile and follows block hashes from activation through the current tip. A later activation
+for the same route requires operator review. Use a recent activation with the complete block
+archive available on the selected validator.
 
 The first command checks the governed route, observer and prover independently. The second
 runs the custody watcher and the local wallet API. Operator mode keeps public readiness at
