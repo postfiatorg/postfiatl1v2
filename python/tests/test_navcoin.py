@@ -309,9 +309,11 @@ def test_basis_policy_nav_and_invariants():
     )
     assert len(policy_hash(descriptor)) == 96
 
+    # A stake account's delegation is part of its balance: 100 SOL in the
+    # account, 100 SOL less 2,282,880 lamports of it delegated.
     sol_obs = {
-        "balance_lamports": 0,
-        "stake": {"delegated_lamports": 100_000_000_000},  # 100 SOL staked
+        "balance_lamports": 100_000_000_000,
+        "stake": {"delegated_lamports": 100_000_000_000 - 2_282_880},
     }
     hl_obs = {
         "perp": {

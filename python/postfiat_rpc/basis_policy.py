@@ -73,6 +73,24 @@ def _position_for(hl_observation: dict[str, Any], symbol: str) -> dict[str, Any]
     return None
 
 
+def _account_lamports(obs: dict[str, Any]) -> Decimal:
+    """Lamports held by one observed Solana account.
+
+    A stake account's delegated stake is part of its balance, so the account
+    is valued at its balance once. An observation whose delegation exceeds
+    its balance is refused, as tools/nav-reserve-proof/contracts/
+    solana-stake-reader does.
+    """
+    balance = Decimal(obs["balance_lamports"])
+    delegated = Decimal(obs["stake"]["delegated_lamports"])
+    if delegated > balance:
+        raise ValueError(
+            f"solana observation {obs.get('address', '')!r}: delegated_lamports "
+            f"{delegated} exceeds balance_lamports {balance}"
+        )
+    return balance
+
+
 def evaluate(
     descriptor: dict[str, Any],
     solana_observations: list[dict[str, Any]],
@@ -85,10 +103,7 @@ def evaluate(
     symbol = descriptor["asset_symbol"]
     haircut = Decimal(1) - Decimal(descriptor["stake_haircut_bp"]) / Decimal(10_000)
 
-    staked_lamports = sum(
-        Decimal(obs["balance_lamports"]) + Decimal(obs["stake"]["delegated_lamports"])
-        for obs in solana_observations
-    )
+    staked_lamports = sum(_account_lamports(obs) for obs in solana_observations)
     staked_qty = staked_lamports / LAMPORTS_PER_SOL
     staked_value = staked_qty * mark * haircut
 
