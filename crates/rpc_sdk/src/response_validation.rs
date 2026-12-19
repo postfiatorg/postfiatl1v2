@@ -1839,14 +1839,18 @@ fn validate_solana_exit_backing_bucket(
     backing: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     use postfiat_types::solana_exit;
+    let route = solana_exit::custody(result.get("chain_id").and_then(Value::as_str).unwrap_or_default());
     let Some(covered) = result.get("covered_bucket_ids") else {
+        if route.profile_hash == solana_exit::TESTNET_PROFILE_HASH {
+            return Err(invalid_result("covered_bucket_ids", "expected testnet custody coverage"));
+        }
         expect_string_eq(backing, "bucket_id", solana_exit::BUCKET)?;
         return expect_string_eq(backing, "policy_hash", solana_exit::POLICY);
     };
     let policy = clean_string_field(backing, "policy_hash")?;
     let bucket = postfiat_types::vault_bridge_bucket_id(
-        solana_exit::FAMILY,
-        solana_exit::SOURCE_DOMAIN,
+        route.family,
+        route.domain,
         policy,
     )
     .map_err(|_| invalid_result("source_backing.policy_hash", "expected a 48-byte policy hash"))?;
@@ -1964,11 +1968,14 @@ fn validate_vault_bridge_route_result(result: &Value) -> Result<(), RpcResponseV
     }
 
     use postfiat_types::solana_exit;
-    let is_solana_exit = profile_hash == solana_exit::PROFILE_HASH;
+    let route = solana_exit::custody(clean_string_field(result, "chain_id")?);
+    let is_solana_exit = profile_hash == solana_exit::PROFILE_HASH || profile_hash == solana_exit::TESTNET_PROFILE_HASH;
     let (policy_hash, expected_trust_class) = if is_solana_exit {
-        if decoded != solana_exit::descriptor()
+        if decoded != route.descriptor()
+            || (profile_hash == solana_exit::TESTNET_PROFILE_HASH &&
+                clean_string_field(result, "genesis_hash")? != solana_exit::TESTNET_GENESIS)
         {
-            return Err(invalid_result("profile", "expected the pinned revision-8 descriptor"));
+            return Err(invalid_result("profile", "expected the pinned Solana exit descriptor"));
         }
         let backing = field(result, "source_backing")?;
         if u64_field(backing, "revision")? != u64::from(route_epoch) {

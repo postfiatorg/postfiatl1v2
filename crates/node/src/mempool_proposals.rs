@@ -582,8 +582,9 @@ fn admit_signed_asset_transaction_to_mempool(
     }
     // Explain the release gate at ingress while preserving historical block receipts.
     if let AssetTransactionOperation::VaultBridgeBurnToRedeem(op) = &signed.unsigned.operation {
-        if op.bucket_id == postfiat_types::solana_exit::BUCKET
-            && op.asset_id == postfiat_types::solana_exit::FAMILY
+        let route = postfiat_types::solana_exit::custody(&genesis.chain_id);
+        if op.bucket_id == route.bucket
+            && op.asset_id == route.family
             && op.destination_ref.starts_with("solana-spl:")
             && postfiat_types::solana_exit::release_height(
                 &genesis.chain_id,

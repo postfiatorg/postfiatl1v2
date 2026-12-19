@@ -14,7 +14,66 @@ pub const POLICY: &str = "5bb5a3d99616945cb7330c07a51c47c0453ff54f6c622f44f18c5b
 pub const PROFILE_HASH: &str = "37e3c05d8e353d93d56819bfdc3b10f314e5ae298cf43a34cefac477d06893953ceca391165ec3bc977c5e5b273b4046";
 pub const FAMILY: &str = "02c46a36eb0da3516b4d8affea8f4028ad3f36825a3e8f0e009ea9dbbbcfb3c233f6830bd5221fe2717fb6a1a7005d7b";
 
-const RELEASES: &[(&str, &str, Option<u64>)] = &[(
+pub const TESTNET_CHAIN: &str = "postfiat-testnet-1";
+pub const TESTNET_GENESIS: &str = "ded9fc1113e6ca7325091d51277fd6a9b79ceb92a20c6aef633f5b86cce45db5bae4079ca309df20efa3691f5e55d5f1";
+pub const TESTNET_PROFILE_HASH: &str = "45e744844b25565299d48d69eea41631d052b8b76a5e50121d29d5858ed1f2549a54a782c4c010a25da1a5f4d9c2c5db";
+pub const TESTNET_HEIGHT: u64 = 3000;
+
+pub struct Custody {
+    pub family: &'static str,
+    pub domain: &'static str,
+    pub bucket: &'static str,
+    pub policy: &'static str,
+    pub profile_hash: &'static str,
+}
+
+pub const WAN: Custody = Custody {
+    family: FAMILY,
+    domain: SOURCE_DOMAIN,
+    bucket: BUCKET,
+    policy: POLICY,
+    profile_hash: PROFILE_HASH,
+};
+pub const TESTNET: Custody = Custody {
+    family: "c72ae06a60d65e7e4c637baf8733737576b483347ef8f09c4fb580b49e8d4125a2e101d963e5efb9566c14dffc525a8c",
+    domain: "spl:45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0:8f5aa36df41e6f7e6560fecfa6555c825ec469f37022786a42e5c1c6ad5f6a0b:c6fa7af3bedbad3a3d65f36aabc97431b1bbe4c2d2f6e0e47ca60203452f5d61",
+    bucket: "a6e434300511c2ff5e89c8765c6cefe72b2fee168a9ce1c8192c934e4001d69a1e63e6bbe509e42e101a98175db9e157",
+    policy: "cad95eb66b0db9e912d1178be92ec99b368bd660f6f3295dc93047976b7f0c4d52fe7d4ef1d4ffa4e510ca5b078e5972",
+    profile_hash: TESTNET_PROFILE_HASH,
+};
+
+/// Use only after selecting the release by chain, genesis and inclusion height.
+/// Legacy tests exercise the WAN policy on synthetic chain IDs.
+pub fn custody(chain: &str) -> &'static Custody {
+    if chain == TESTNET_CHAIN {
+        &TESTNET
+    } else {
+        &WAN
+    }
+}
+
+impl Custody {
+    pub fn descriptor(&self) -> VaultBridgeRouteProfileV1 {
+        if self.profile_hash == TESTNET_PROFILE_HASH {
+            serde_json::from_str(include_str!("solana_exit_testnet.json"))
+                .expect("checked testnet descriptor")
+        } else {
+            descriptor()
+        }
+    }
+
+    pub fn matches(&self, bucket: &VaultBridgeBucketState, second: bool) -> bool {
+        if !second {
+            return self.profile_hash == PROFILE_HASH && matches_bucket(bucket, false);
+        }
+        bucket.asset_id == self.family
+            && bucket.source_domain == self.domain
+            && vault_bridge_bucket_id(self.family, self.domain, &bucket.policy_hash).as_deref()
+                == Ok(bucket.bucket_id.as_str())
+    }
+}
+
+const RELEASES: &[(&str, &str, Option<u64>)] = &[(TESTNET_CHAIN, TESTNET_GENESIS, Some(TESTNET_HEIGHT)), (
     "postfiat-wan-devnet-2",
     "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9",
     Some(1841), // Agreed WAN release height.
@@ -46,7 +105,7 @@ pub fn set_first_release_for_tests(height: Option<u64>) {
 
 /// The second Solana exit release. Unset means off: the build then follows the first release
 /// at every height, byte for byte.
-const SECOND_RELEASES: &[(&str, &str, Option<u64>)] = &[(
+const SECOND_RELEASES: &[(&str, &str, Option<u64>)] = &[(TESTNET_CHAIN, TESTNET_GENESIS, Some(TESTNET_HEIGHT)), (
     "postfiat-wan-devnet-2",
     "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9",
     Some(1890), // Agreed WAN height of the second release.
@@ -131,31 +190,39 @@ pub fn matches_bucket(bucket: &VaultBridgeBucketState, second: bool) -> bool {
             && vault_bridge_bucket_id(FAMILY, &bucket.source_domain, POLICY).as_deref()
                 == Ok(BUCKET);
     }
-    bucket.asset_id == FAMILY
-        && bucket.source_domain == SOURCE_DOMAIN
-        && vault_bridge_bucket_id(FAMILY, SOURCE_DOMAIN, &bucket.policy_hash).as_deref()
-            == Ok(bucket.bucket_id.as_str())
+    WAN.matches(bucket, true)
 }
 
 pub fn registered(
     governance: &GovernanceState,
 ) -> Option<(&VaultBridgeRouteProfileRecordV1, &GovernanceAmendment)> {
-    if !governance
+    governance
         .vault_bridge_route_profiles
         .iter()
-        .any(|r| r.profile_hash == PROFILE_HASH)
-    {
-        return None;
-    }
-    let r = governance
-        .authorized_vault_bridge_route_profile(FAMILY, PROFILE_HASH)
-        .ok()?;
-    let a = governance
-        .amendments
-        .iter()
-        .find(|a| a.amendment_id == r.governance_amendment_id)?;
-    let release = release_height(&a.chain_id, &a.genesis_hash)?;
-    (r.authorized_height >= release && !a.paused).then_some((r, a))
+        .find_map(|record| {
+            if !matches!(
+                record.profile_hash.as_str(),
+                PROFILE_HASH | TESTNET_PROFILE_HASH
+            ) {
+                return None;
+            }
+            let a = governance
+                .amendments
+                .iter()
+                .find(|a| a.amendment_id == record.governance_amendment_id)?;
+            let route = custody(&a.chain_id);
+            let release = release_height(&a.chain_id, &a.genesis_hash)?;
+            if record.profile_hash != route.profile_hash
+                || record.authorized_height < release
+                || a.paused
+            {
+                return None;
+            }
+            let r = governance
+                .authorized_vault_bridge_route_profile(route.family, route.profile_hash)
+                .ok()?;
+            Some((r, a))
+        })
 }
 
 pub fn active(
