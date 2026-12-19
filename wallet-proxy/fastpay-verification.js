@@ -126,6 +126,10 @@ async function verifyTransfer(cert, committee) {
     ...sorted.flatMap(v => [text(v.validator_id), text(v.signature_hex)]),
   ]));
   const orderDigest = digest('postfiat.fastpay.transfer-order.v3', bytes);
+  return transferProof(dsa, keys, { certificateDigest, orderDigest, domain: d, recovery: r });
+}
+
+function transferProof(dsa, keys, { certificateDigest, orderDigest, recovery: r, domain: d }) {
   return {
     certificateDigest, orderDigest,
     validAck(a) {
@@ -140,4 +144,4 @@ async function verifyTransfer(cert, committee) {
   };
 }
 
-module.exports = { verifyTransfer, voteVerifier, ackBytes, signingBytes, transferContext, ackContext };
+module.exports = { verifyTransfer, transferProof, voteVerifier, ackBytes, signingBytes, transferContext, ackContext };
