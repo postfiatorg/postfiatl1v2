@@ -6068,7 +6068,10 @@ fn nft_transaction_finality_is_a_validator_loop_submit() {
     let submit = parse_loop_submit(&request, &dir)
         .expect("a loop submit")
         .expect("parsed");
-    assert_eq!(submit.tx_id, postfiat_execution::nft_transaction_tx_id(&signed));
+    assert_eq!(
+        submit.tx_id,
+        postfiat_execution::nft_transaction_tx_id(&signed)
+    );
     assert_eq!(
         submit.schema,
         "postfiat-rpc-mempool-submit-signed-nft-transaction-finality-v1"
@@ -6085,7 +6088,10 @@ fn nft_transaction_finality_is_a_validator_loop_submit() {
         match parse_loop_submit(&request, &dir) {
             Some(Err((code, message))) => {
                 assert_eq!(code, "rpc_protocol_error", "{params}");
-                assert_eq!(message, "missing or empty signed_nft_transaction_json", "{params}");
+                assert_eq!(
+                    message, "missing or empty signed_nft_transaction_json",
+                    "{params}"
+                );
             }
             _ => panic!("{params}: a request without a transaction is refused by name"),
         }

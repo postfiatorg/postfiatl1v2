@@ -584,6 +584,7 @@ wss } = runtime;
         'mempool_submit_fastlane_primary_finality',
         'mempool_submit_signed_escrow_transaction_finality',
         'mempool_submit_signed_offer_transaction_finality',
+        'mempool_submit_signed_nft_transaction_finality',
     ]);
     const PLAIN_MEMPOOL_SUBMIT_METHODS = new Set([
         'consensus_v2_timeout_vote',

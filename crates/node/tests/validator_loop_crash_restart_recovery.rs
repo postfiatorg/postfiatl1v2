@@ -44,8 +44,7 @@ use postfiat_types::{
     ConsensusV2Signature, ConsensusV2Vote, FastPayOrderRecoveryV1, NftMintOperation,
     NftTransactionOperation, OwnedCertificateDomain, OwnedObjectRef, OwnedOutputSpec,
     OwnedTransferOrderV3, SignedNftTransaction, SignedTransfer, UnsignedNftTransaction,
-    UnsignedTransfer,
-    ADDRESS_NAMESPACE, CONSENSUS_V2_DOMAIN_SCHEMA, CONSENSUS_V2_VOTE_SCHEMA,
+    UnsignedTransfer, ADDRESS_NAMESPACE, CONSENSUS_V2_DOMAIN_SCHEMA, CONSENSUS_V2_VOTE_SCHEMA,
     FASTPAY_ORDER_RECOVERY_SCHEMA_V1, OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3,
     TRANSFER_TRANSACTION_KIND,
 };
@@ -842,7 +841,12 @@ impl CrashCluster {
     /// drives consensus without blocking the test thread.
     fn submit_transfer_async(&mut self, rpc_index: usize, label: &str) -> String {
         let recipient = format!("pf{}", "2".repeat(40));
-        self.submit_transfer_to(rpc_index, label, &recipient, "mempool_submit_signed_transfer")
+        self.submit_transfer_to(
+            rpc_index,
+            label,
+            &recipient,
+            "mempool_submit_signed_transfer",
+        )
     }
 
     /// One faucet transfer to `recipient` through `method`: the plain submit
@@ -2717,7 +2721,10 @@ fn nft_mint_is_finalized_through_the_finality_submit_method() {
     // The finality method is served: with no transaction it says exactly what is missing.
     // A client can ask this to learn, without submitting anything, that NFT submits are on.
     let empty = raw("mempool_submit_signed_nft_transaction_finality", json!({}));
-    let empty_error = empty.error.as_ref().expect("an error for a missing transaction");
+    let empty_error = empty
+        .error
+        .as_ref()
+        .expect("an error for a missing transaction");
     assert_eq!(empty_error.code, "rpc_protocol_error", "{empty:?}");
     assert_eq!(
         empty_error.message, "missing or empty signed_nft_transaction_json",
@@ -2823,8 +2830,15 @@ fn nft_mint_is_finalized_through_the_finality_submit_method() {
         assert_eq!(nft["owner"], owner.as_str(), "validator {index}");
         assert_eq!(nft["issuer"], issuer.as_str(), "validator {index}");
         assert_eq!(nft["serial"].as_u64(), Some(serial), "validator {index}");
-        assert_eq!(nft["metadata_hash"], "ab".repeat(48).as_str(), "validator {index}");
-        assert_eq!(nft["metadata_uri"], "ipfs://bafkreitestmetadata", "validator {index}");
+        assert_eq!(
+            nft["metadata_hash"],
+            "ab".repeat(48).as_str(),
+            "validator {index}"
+        );
+        assert_eq!(
+            nft["metadata_uri"], "ipfs://bafkreitestmetadata",
+            "validator {index}"
+        );
     }
 
     // Sending the same transaction again answers with the same finality and mints nothing new.
