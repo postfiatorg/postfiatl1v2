@@ -2728,6 +2728,7 @@ fn is_mempool_submit_signed_method(method: &str) -> bool {
             | "mempool_submit_signed_escrow_transaction"
             | "mempool_submit_signed_escrow_transaction_finality"
             | "mempool_submit_signed_nft_transaction"
+            | "mempool_submit_signed_nft_transaction_finality"
             | "mempool_submit_signed_offer_transaction"
             | "mempool_submit_signed_offer_transaction_finality"
             | "shield_batch_finality"
@@ -2745,6 +2746,7 @@ fn is_mempool_submit_signed_transfer_finality_method(method: &str) -> bool {
             | "mempool_submit_signed_atomic_swap_transaction_finality"
             | "mempool_submit_fastlane_primary_finality"
             | "mempool_submit_signed_escrow_transaction_finality"
+            | "mempool_submit_signed_nft_transaction_finality"
             | "mempool_submit_signed_offer_transaction_finality"
             | "shield_batch_finality"
     )
@@ -6197,7 +6199,11 @@ fn rpc_serve_error_class(method: &str, response: &RpcResponse) -> Option<String>
                 | "mempool_submit_signed_escrow_transaction_finality"
         ) {
             Some("invalid_signed_escrow_transaction".to_string())
-        } else if method == "mempool_submit_signed_nft_transaction" {
+        } else if matches!(
+            method,
+            "mempool_submit_signed_nft_transaction"
+                | "mempool_submit_signed_nft_transaction_finality"
+        ) {
             Some("invalid_signed_nft_transaction".to_string())
         } else {
             Some("invalid_signed_transfer".to_string())
@@ -7096,6 +7102,7 @@ mod transfer_fee_quote_arm_tests {
 }
 
 include!("b23_facility_offer_rpc.rs");
+include!("nft_finality_rpc.rs");
 
 #[cfg(test)]
 mod rpc_catch_up_window_tests {

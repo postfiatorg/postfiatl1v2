@@ -975,6 +975,7 @@ const FINALITY_METHODS = new Set([
     'mempool_submit_signed_asset_transaction_finality',
     'mempool_submit_signed_offer_transaction_finality',
     'mempool_submit_signed_escrow_transaction_finality',
+    'mempool_submit_signed_nft_transaction_finality',
     'mempool_submit_fastlane_primary_finality',
     atomicNavswapModule.ATOMIC_FINALITY_METHOD,
 ]);
