@@ -1,0 +1,12 @@
+[Unit]
+Description=BMNRC weekday reserve reading and five-minute retries
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 01:05/5:00 UTC
+OnCalendar=Mon..Fri *-*-* 02..23:00/5:00 UTC
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+
+[Install]
+WantedBy=timers.target
