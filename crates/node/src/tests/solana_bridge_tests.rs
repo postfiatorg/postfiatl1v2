@@ -772,3 +772,67 @@ fn signed_solana_exclusion_enters_the_voted_exit_root_without_arc_recovery() {
     assert_eq!(root, Some(expected.commitment().unwrap()));
     assert!(ledger.vault_bridge_receipts.is_empty());
 }
+
+#[test]
+fn account_tx_solana_credits_only_settled_receipts_on_root_chains() {
+    let key = ml_dsa_65_keygen().unwrap();
+    let (genesis, _, ledger) = initial(&key);
+    let mut tx = signed_proof(&genesis, &ledger, &profile(), &key, SOLANA_DEPOSIT_PROOF, 1);
+    // Synthetic archived payload. Two credits for one recipient and a held
+    // deposit for another, all under one transaction ID.
+    let AssetTransactionOperation::SolanaBridgeProof(op) = &mut tx.unsigned.operation else {
+        unreachable!()
+    };
+    let mut journal = vec![0; 235];
+    journal[..8].copy_from_slice(b"PFSOLDP3");
+    journal[227..231].copy_from_slice(&3u32.to_le_bytes());
+    journal[231..235].copy_from_slice(&3u32.to_le_bytes());
+    for (id, recipient, amount) in [(1, 11, 100u64), (2, 22, 200), (3, 11, 300)] {
+        journal.extend([id; 32]);
+        journal.extend([0; 32]);
+        journal.extend([recipient; 32]);
+        journal.extend(amount.to_le_bytes());
+        journal.extend([0; 64]);
+    }
+    op.public_values = journal;
+    let id = asset_transaction_tx_id(&tx);
+    let mut block = crate::tests::consensus_history::dummy_block_record(7);
+    block.receipt_ids.push(id.clone());
+    block.header.receipt_count = 1;
+    let batch = TransactionBatch::new_with_asset_transactions("batch-7", vec![], vec![], vec![tx]);
+    let archive = BatchArchiveEntry {
+        batch_kind: block.header.batch_kind.clone(),
+        batch_id: batch.batch_id.clone(),
+        payload_hash: String::new(),
+        payload_json: serde_json::to_string(&batch).unwrap(),
+    };
+    let rows = |root, receipt: Option<&Receipt>| {
+        let receipts = receipt.into_iter().map(|r| (id.as_str(), r)).collect();
+        account_tx_rows_for_transparent_batch(root, &block, &archive, &receipts).unwrap()
+    };
+    let mut accepted = Receipt::accepted(&id, "accepted");
+    accepted.bridge_hold_events.push(postfiat_types::AssetBridgeHoldReceiptEventV1 {
+        hold_key: String::new(),
+        asset_id: String::new(),
+        recipient: format!("pf{}", "16".repeat(32)),
+        amount: 200,
+        source_reference: format!("solana_deposit:{}", "02".repeat(32)),
+        reason_code: "held".into(),
+    });
+    let result = rows(true, Some(&accepted));
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0].transaction_kind, "solana_bridge_proof_v1");
+    assert_eq!(result[0].from_address, address_from_public_key(&key.public_key));
+    let accounts = account_tx_rows_by_account(&result);
+    let credits = &accounts[&format!("pf{}", "0b".repeat(32))];
+    assert_eq!(credits.len(), 2);
+    for (row, index, amount) in [(&credits[0], 0, 100), (&credits[1], 2, 300)] {
+        assert_eq!(row.transaction_kind, "solana_deposit");
+        assert_eq!(row.tx_id, id);
+        assert_eq!(row.fill_index, Some(index));
+        assert_eq!((row.amount, row.fee, row.sequence), (amount, 0, 0));
+    }
+    assert_eq!(rows(false, Some(&accepted)), result[..1]);
+    assert_eq!(rows(true, None).len(), 1);
+    assert_eq!(rows(true, Some(&Receipt::rejected(&id, "duplicate", ""))).len(), 1);
+}

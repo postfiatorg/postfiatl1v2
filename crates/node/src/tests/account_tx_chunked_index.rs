@@ -442,7 +442,7 @@ fn an_older_schema_index_is_reported_and_not_read_until_rebuilt() {
     let rebuilt = build(&data_dir);
     assert!(rebuilt.index_usable && rebuilt.disk_index_usable, "{rebuilt:?}");
     let meta = json(&fs::read(data_dir.join(ACCOUNT_TX_DISK_INDEX_FILE)).expect("meta"));
-    assert_eq!(meta["schema"], "postfiat-account-tx-disk-index-v6");
+    assert_eq!(meta["schema"], "postfiat-account-tx-disk-index-v7");
     assert!(index_files(&data_dir).keys().all(|path| !path.ends_with(".json")
         || !path.starts_with(ACCOUNT_TX_ACCOUNT_SHARDS_DIR)
         || path.matches('/').count() == 2));
