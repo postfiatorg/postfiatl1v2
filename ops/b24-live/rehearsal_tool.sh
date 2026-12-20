@@ -50,4 +50,4 @@ sha=$(cut -d' ' -f1 "$dest/SHA256SUMS")
 echo "Installed $dest/postfiat-b23-nav-canary ($sha), source $source_text."
 echo "Add this line to ops/b24-live/known-releases.txt (replace an older line for $name):"
 echo "$name ${full:0:9} $node $sha"
-echo "Then copy it to validator-0 as /tmp/b23-tee-nav-canary-${sha:0:16} and run: python3 ops/b24-live/daily.py --check"
+echo "For testnet-1, keep the tool local and rerun ops/b24-live/check_release_pins.py after reviewing the row."

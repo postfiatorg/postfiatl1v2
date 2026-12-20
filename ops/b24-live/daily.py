@@ -20,9 +20,9 @@ if __name__ == "__main__":
     if marker.is_file():
         if marker.read_text().strip() != "postfiat-testnet-1":
             raise SystemExit("Invalid NAV network selection")
-        modes = {"--check": "check", "--execute": "execute", "--bootstrap": "bootstrap"}
+        modes = {"--check": "check", "--execute": "execute", "--bootstrap": "bootstrap", "--now": "now"}
         if len(sys.argv) != 2 or sys.argv[1] not in modes:
-            raise SystemExit("Testnet B24 requires --check, --bootstrap or --execute")
+            raise SystemExit("Testnet B24 requires --check, --bootstrap, --now or --execute")
         os.execv(sys.executable, [sys.executable, "-B", str(Path(__file__).with_name("r14_daily.py")),
                                   modes[sys.argv[1]]])
 

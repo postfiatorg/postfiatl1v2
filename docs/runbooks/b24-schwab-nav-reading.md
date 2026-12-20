@@ -25,7 +25,7 @@ python3 -m venv ~/repos/postfiatl1v2-live/.venv-ops
 ~/repos/postfiatl1v2-live/.venv-ops/bin/pip install -r ops/requirements-ops.txt
 ```
 
-## Testnet-1 r14
+## Testnet-1 NAV jobs
 
 Use this section on the testnet operator. The rest of this page describes the legacy route job.
 The testnet job requires the six local validator RPC tunnels. It never opens a validator
@@ -43,8 +43,20 @@ Build the verifier from this branch using
 `cargo build --locked --release -p postfiat-execution --example nav_empty_overlay`.
 Install it as `bin/nav_empty_overlay` in the operator's `pq-testnet-1-navcoins/r14` state
 directory. Set `capture-root` there to the absolute path of a private build directory.
-Set `B23_BUILD_ROOT` to a dedicated scratch directory when building the r14 rehearsal
+Set `B23_BUILD_ROOT` to a dedicated scratch directory when building the validator release rehearsal
 tool. Verify its digest against the release file. The testnet path needs only the local copy.
+
+After each validator roll run `ops/b24-live/check_release_pins.py` from the live checkout.
+It reads the six RPCs and checks the shared B24 and BMNRC release table and local tool.
+PFUSDC checks the chain, profile and signer separately. Exit 1 indicates a pin or tool
+problem. Exit 2 means there is no verified fleet to pin. Resolve a split rollout first.
+
+For a new release, check the staged `evidence/source-revision` and `evidence/binary.sha256`.
+Run the printed build command once. If the live checkout lacks the source commit, set
+`r14/rehearsal-repo` in the private state directory to the absolute path of the operator
+checkout containing that commit and the reviewed tool lock. Compare the generated row
+with the staged release, update the shared table and rerun the check. Keep the r14 reader,
+guest and journal in place across validator rolls.
 
 Select this job by placing the single line `postfiat-testnet-1` in `r14/enabled`.
 From the live checkout use the ops interpreter for these commands.
@@ -58,6 +70,9 @@ From the live checkout use the ops interpreter for these commands.
   seed and skips a day already observed. The observation is bound near 18:15 UTC.
   A proof must land within ten blocks. Increasing the profile epoch gap to 4,320 blocks
   does not extend that deadline or the 100-block price-use window.
+- After a missed window and explicit authorization for a paid observation, use
+  `ops/b24-live/daily.py --now`. This takes a fresh reading at the actual time.
+  It requires a finalized seed and refuses a second attempt or pending submission.
 - Each GPU attempt reserves $5 against $40. A fresh instance key and a separate
   destruction timer are installed before proving. The AWS caps remain $9 per run,
   $250 per month and $250 cumulative. Reservations stay charged on failure.
