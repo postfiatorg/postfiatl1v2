@@ -4553,6 +4553,7 @@ pub(super) fn verify_governance_action_authorizations(
                 governance,
                 amendment,
                 proposal_slot,
+                batch.profile_approval.is_some(),
             )
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         }
@@ -4748,16 +4749,22 @@ pub(super) fn verify_governance_action_authorizations(
         }
         if amendment
             .kind
-            .ends_with(postfiat_types::solana_exit::PROFILE_HASH)
-            && activation.profile == postfiat_types::solana_exit::descriptor()
+            .ends_with(postfiat_types::solana_exit::custody(&genesis.chain_id).profile_hash)
+            && activation.profile
+                == postfiat_types::solana_exit::custody(&genesis.chain_id).descriptor()
             && postfiat_types::solana_exit::release_height(
                 &genesis.chain_id,
                 &genesis_hash(genesis),
             )
             .is_some_and(|release| proposal_slot >= release)
         {
-            crate::solana_exit_governance::require_unanimity(amendment, &validators)
-                .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
+            crate::solana_exit_governance::require_registration(
+                genesis,
+                amendment,
+                &validators,
+                batch.profile_approval.is_some(),
+            )
+            .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
         }
         require_bft(
             "vault bridge route profile activation",

@@ -117,7 +117,7 @@ pub fn pfusdc_egress_witness(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "withdrawal bucket is absent"))?;
     let route_profile = if redemption.withdrawal_packet.source_chain_id
         == postfiat_types::SOLANA_EGRESS_PACKET_CHAIN
-        && postfiat_types::solana_exit::matches_bucket(
+        && postfiat_types::solana_exit::custody(&genesis.chain_id).matches(
             bucket,
             postfiat_types::solana_exit::second_release_active(
                 &genesis.chain_id,
@@ -729,6 +729,30 @@ fn pfusdc_committee_at_height(
     if genesis.compact_votes_at(height) {
         let (names, registry) =
             consensus_artifacts::committee_for_vote_height(store, genesis, height)?;
+        if genesis.validator_profile.is_some() {
+            let (set, epoch) = consensus_artifacts::validator_set_for_height(
+                genesis, governance, &registry, &names, height, 1,
+            )?;
+            if epoch != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "egress requires genesis roster",
+                ));
+            }
+            let entries = names
+                .iter()
+                .map(|id| {
+                    let record = validator_registry_record(&registry, id)?;
+                    Ok(ValidatorRegistryEntry {
+                        node_id: id.clone(),
+                        public_key_hex: record.public_key_hex.clone(),
+                        algorithm_id: record.algorithm_id.clone(),
+                        active: true,
+                    })
+                })
+                .collect::<io::Result<_>>()?;
+            return Ok((set, entries));
+        }
         let (mut set, entries) = pfusdc_consensus_committee(&registry, &names)?;
         set.compact_vote_activation_height = genesis.compact_vote_activation_height;
         return Ok((set, entries));
