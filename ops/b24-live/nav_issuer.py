@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -22,7 +23,6 @@ CHAIN = "postfiat-testnet-1"
 GENESIS = (
     "ded9fc1113e6ca7325091d51277fd6a9b79ceb92a20c6aef633f5b86cce45db5bae4079ca309df20efa3691f5e55d5f1"
 )
-RELEASE = "pq-testnet-1-r14"
 UNIT = "usd_1e6"
 UNIT_ID = hashlib.sha3_384(b"postfiat.nav_reserve_valuation_unit_id.v1\0" + UNIT.encode()).hexdigest()
 PF_PROFILE = (
@@ -74,15 +74,13 @@ def query(method, params=None, node=0):
         time.sleep(2)
 
 
-def fleet():
+def fleet_statuses():
     statuses = six(lambda i: identity(query("status", node=i)))
     for i, s in enumerate(statuses):
         require(
             s["validator_count"] == 6 and s["deployment_validator_id"] == f"validator-{i}",
             "unexpected validator identity",
         )
-    chosen = release_pin.release(release_pin.fleet(dict(zip(release_pin.VALIDATORS, statuses))), COORD)
-    require(chosen["name"] == RELEASE, "r14 required")
     heights = [s["block_height"] for s in statuses]
     require(max(heights) - min(heights) <= 1, "validators diverged")
     for h in set(heights):
@@ -94,6 +92,20 @@ def fleet():
         all(0 <= time.time() - s["block_tip_time_ms"] / 1000 < 300 for s in statuses),
         "stale validator tip",
     )
+    return statuses
+
+
+def pinned_release(found):
+    chosen = release_pin.release(found, COORD)
+    # Only reviewed testnet releases with the current NAV overlay qualify.
+    match = re.fullmatch(r"pq-testnet-1-r([1-9][0-9]*)", chosen["name"])
+    require(match and int(match[1]) >= 14, "testnet-1 r14 or later required")
+    return chosen
+
+
+def fleet():
+    statuses = fleet_statuses()
+    pinned_release(release_pin.fleet(dict(zip(release_pin.VALIDATORS, statuses))))
     return statuses
 
 

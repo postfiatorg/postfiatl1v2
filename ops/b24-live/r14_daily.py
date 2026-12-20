@@ -306,10 +306,10 @@ def run(mode):
         print("collector inputs OK, no rental, capture or chain write", flush=True)
     row = coin.check()
     if mode == "check":
-        print("r14 confirmed on six, B24", row, "prior cutoff", previous(coin, row))
+        print("release confirmed on six, B24", row, "prior cutoff", previous(coin, row))
         return
     scheduled = mode == "execute"
-    if scheduled:
+    if mode in ("execute", "now"):
         require(row and row["finalized_epoch"] > 0, "first run requires explicit bootstrap")
         if previous(coin, row) >= int(
             now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000
@@ -326,13 +326,13 @@ def run(mode):
         # A failed launch must not prevent a future scheduled day. No automatic
         # retry during the same day or for an outstanding issuer transaction.
         require(
-            not scheduled
+            mode == "bootstrap"
             or directory.stat().st_mtime
             < now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp(),
             "already attempted today",
         )
         directory.rename(coin.path / (directory.name + "-failed-" + str(time.time_ns())))
-    if not scheduled:
+    if mode == "bootstrap":
         require(len(list(coin.path.glob("epoch-1*/reservation.json"))) < 2, "bootstrap capture limit")
     plan, manifest, template = prepare(coin, now, epoch, scheduled)
     require(previous(coin, row) < manifest["cutoff_unix_ms"], "cutoff replay")
@@ -344,7 +344,7 @@ def run(mode):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("check", "bootstrap", "execute"))
+    parser.add_argument("mode", choices=("check", "bootstrap", "execute", "now"))
     args = parser.parse_args()
 
     def stop(sig, frame):

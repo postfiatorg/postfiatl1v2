@@ -81,6 +81,23 @@ class LimitTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "first run requires"):
                 daily.run("execute")
 
+    def test_now_keeps_daily_spend_and_replay_guards(self):
+        with patch.object(nav, "Issuer") as issuer, patch.object(daily, "prepare") as prepare:
+            coin = issuer.return_value
+            coin.path = self.root
+            coin.proof_status.return_value = {"packets": []}
+            coin.check.return_value = None
+            with self.assertRaisesRegex(ValueError, "first run"):
+                daily.run("now")
+            coin.check.return_value = {"finalized_epoch": 1}
+            with patch.object(daily, "previous", return_value=10**15):
+                daily.run("now")
+            (self.root / "epoch-2").mkdir()
+            with patch.object(daily, "previous", return_value=1):
+                with self.assertRaisesRegex(ValueError, "already attempted"):
+                    daily.run("now")
+            prepare.assert_not_called()
+
     def test_connections_may_retry_only_for_reads(self):
         with (
             patch.object(nav.rpc, "call", side_effect=[ConnectionResetError(), {"found": True}]) as call,
