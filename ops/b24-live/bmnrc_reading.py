@@ -225,7 +225,7 @@ def check_committee(policy):
         )
 
 
-def run(coin, policy, profile, public, scheduled, day):
+def preflight(coin, policy, profile):
     check_committee(policy)
     row = coin.check()
     nav.require(
@@ -234,6 +234,11 @@ def run(coin, policy, profile, public, scheduled, day):
         and nav.load(coin.path / "registration.json") == profile,
         "wrong active or local registration",
     )
+    return row
+
+
+def run(coin, policy, profile, public, scheduled, day):
+    row = preflight(coin, policy, profile)
     epoch = row["finalized_epoch"] + 1
     print("BMNRC next epoch", epoch, flush=True)
     if epoch > 1:
@@ -302,6 +307,8 @@ def main():
         policy, profile, public = inputs(coin)
         print("BMNRC profile", nav.offline(registration=profile)["profile_id"], flush=True)
         if args.mode == "check":
+            row = preflight(coin, policy, profile)
+            print("BMNRC registration and release confirmed on six, epoch", row["finalized_epoch"])
             return
         if args.mode == "price":
             return price_check(policy)

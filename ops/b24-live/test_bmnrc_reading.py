@@ -51,6 +51,16 @@ class ScheduledReading(unittest.TestCase):
     def attempt(self):
         return bm.run(self.coin, self.policy, {}, {}, True, self.day)
 
+    def test_check_uses_scheduled_release_gate_without_collecting(self):
+        self.coin.check.side_effect = nav.release_pin.Refusal("unknown fleet")
+        with (patch.object(sys, "argv", ["reader", "check"]),
+              patch.object(nav, "Issuer", return_value=self.coin),
+              patch.object(bm, "inputs", return_value=(self.policy, {}, {})),
+              self.assertRaisesRegex(nav.release_pin.Refusal, "unknown fleet")):
+            bm.main()
+        self.collect.assert_not_called()
+        self.prove.assert_not_called()
+
     def test_stale_felix_defers_before_collection_or_intent(self):
         self.policy["tokens"] = [{"symbol": "BMNRon"}]
         self.stub(bm.time, "time", return_value=2000)

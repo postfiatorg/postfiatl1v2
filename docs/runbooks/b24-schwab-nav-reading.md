@@ -64,7 +64,8 @@ From the live checkout use the ops interpreter for these commands.
 
 For BMNRC, set `RESERVE_PROOF_CLI` to the pinned reserve proof executable and make the
 reviewed tokenized equity adapter available on the Python path. Run
-`ops/b24-live/bmnrc_reading.py check` to verify the template, attestor commitments and guest,
+`ops/b24-live/bmnrc_reading.py check` after registration to verify the template, attestor commitments,
+guest, six-validator release, committee and local and active registrations,
 then `price` to check Felix freshness. The `register` command checks the active committee
 and binds the issuer profile. The `read` command requires explicit permission for public
 balance reads and the flag `--allow-public-balance-reads`. These are attested sources.
