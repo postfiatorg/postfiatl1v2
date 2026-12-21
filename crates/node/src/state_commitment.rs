@@ -837,7 +837,7 @@ pub(super) fn archived_wan_devnet_legacy_nav_asset_commitment_allowed(
     genesis: &Genesis,
     block: &BlockRecord,
 ) -> bool {
-    genesis.chain_id == "postfiat-wan-devnet" && block.header.height <= 9
+    crate::block_replay_wallet::is_historical_wan_devnet(genesis) && block.header.height <= 9
 }
 
 pub(super) fn replicated_state_root_with_nav_completeness(

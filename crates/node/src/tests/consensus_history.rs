@@ -201,11 +201,36 @@ fn tx_finality_hot_path_rejects_duplicate_receipts_and_block_links() {
     fs::remove_dir_all(data_dir).expect("cleanup");
 }
 
+fn historical_wan_genesis() -> Genesis {
+    serde_json::from_str(include_str!(
+        "../../testdata/wan-devnet-height-2-seed/genesis.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn wan_devnet_legacy_replay_requires_the_historical_genesis() {
+    let historical = historical_wan_genesis();
+    let mut other = historical.clone();
+    other.validator_count = 1;
+    let mut block = dummy_block_record(119);
+    assert!(archived_wan_devnet_legacy_nav_profile_id_allowed(
+        &historical,
+        &block
+    ));
+    assert!(!archived_wan_devnet_legacy_nav_profile_id_allowed(
+        &other, &block
+    ));
+    block.header.height = 120;
+    assert!(!archived_wan_devnet_legacy_nav_profile_id_allowed(
+        &historical,
+        &block
+    ));
+}
+
 #[test]
 fn archived_transparent_replay_accepts_wan_devnet_legacy_batch_id_only() {
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
-            .expect("wan genesis");
+    let genesis = historical_wan_genesis();
     let mut block = dummy_block_record(9);
     block.header.batch_id = "ff".repeat(48);
     block.header.receipt_count = 0;
@@ -225,6 +250,11 @@ fn archived_transparent_replay_accepts_wan_devnet_legacy_batch_id_only() {
     };
     verify_archived_payload(&genesis, &block, &archive_entry)
         .expect("WAN devnet legacy transparent self-id verifies");
+
+    let mut other = genesis.clone();
+    other.validator_count = 2;
+    verify_archived_payload(&other, &block, &archive_entry)
+        .expect_err("a chain name alone must not enable legacy transparent ids");
 
     let non_wan_genesis =
         Genesis::try_new_with_validator_count("postfiat-local".to_string(), 1)
@@ -337,9 +367,7 @@ fn wan_devnet_legacy_nav_profile_id_replays_optional_field_schema() {
         "75c10ab4aaa8ed3b2fb6400e4d525a1ae443d1762e779d938dc743e478bbe3d83168f7825b1cb290803d07125f6d3b22"
     );
 
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
-            .expect("wan genesis");
+    let genesis = historical_wan_genesis();
     let mut block = dummy_block_record(3);
     let mut ledger = LedgerState::new(Vec::new());
     ledger.nav_proof_profiles.push(current_profile.clone());
@@ -396,9 +424,7 @@ fn wan_devnet_legacy_receipt_replay_accepts_tx_id_drift_only() {
         "historical WAN reserve-submit fixture should not verify under the current preimage"
     );
 
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
-            .expect("wan genesis");
+    let genesis = historical_wan_genesis();
     let block = dummy_block_record(6);
     let replayed = Receipt::accepted(
         asset_transaction_tx_id(transaction),
