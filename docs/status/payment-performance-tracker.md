@@ -1,6 +1,6 @@
 # Payment performance tracker
 
-This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-18 11:55 UTC.
+This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-21 12:02 UTC.
 
 ## Targets
 
@@ -9,11 +9,11 @@ On 25 validators across three continents. Medians.
 | Payment | Target | main | With [#810](https://github.com/postfiatorg/postfiatl1v2/pull/810) | Source |
 |---|---|---|---|---|
 | Normal payment, client wait | 3.0 s | 15.9 s | 5.5 s | [gate report](payment-performance-gate-20261218.md) |
-| Normal payment, client wait on 25 separate machines | 3.0 s | 12.786 s | Not run | [First signed baseline](#independent-repeat-of-the-cause-test-18-december) |
+| Normal payment, client wait on 25 separate machines | 3.0 s | 13.772 s | 6.846 s | [50 per setting on 21 December](session-copies-25-validators-20261221.md) |
 | FastPay from a client 246 ms away, funds applied | under 1.0 s | 0 of 10 confirmed | 2.24 s | gate report |
 | FastPay with the client beside the proxy | under 1.0 s | 1.36 s | 1.36 s | gate report |
 
-The [gate report](payment-performance-gate-20261218.md) used 25 validators in six regions, four or five to a host, each held to two cores. The independent repeat used one validator per machine, as on [17 December](normal-payment-forwarding-20261217.md#25-validators).
+The [gate report](payment-performance-gate-20261218.md) used 25 validators in six regions, four or five to a host, each held to two cores. The [independent repeat](#independent-repeat-of-the-cause-test-18-december) and the 21 December runs used one validator per machine, as on [17 December](normal-payment-forwarding-20261217.md#25-validators).
 
 ## Where each piece stands
 
@@ -119,6 +119,10 @@ I ran [the test](link-signature-cause-test-20261218.md) on 25 rented machines in
 | Closing signed baseline | 49 / 50 | 13.959 s | 10.697 s | 101.63% |
 
 Both comparisons cleared the 50% threshold. The percentages exceed 100% because the median payment round with the signature off took 0.120 s less than an empty round. All 150 payments confirmed, one after a client timeout. I stopped at 20 of the requested 50 empty rounds to release the machines for FastPay.
+
+### Session copies on 25 separate machines, 21 December
+
+I ran [four series of 25 payments](session-copies-25-validators-20261221.md) on `78a043b69`, one payment at a time with the client beside the proxy. The median was 13.523 s with session copies off and 6.196 s with them on. In reverse order the medians were 7.316 s on and 14.536 s off. All 100 payments confirmed. With session copies on, the median across 50 payments missed the 3.0 s target by 3.846 s.
 
 ## Known limits of the rig branch
 
