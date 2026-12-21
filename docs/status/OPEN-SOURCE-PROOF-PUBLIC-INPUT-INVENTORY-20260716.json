@@ -7,7 +7,7 @@
     "crates/ordering_fast/src/consensus_v2.rs": "650b2292c43e471b555bfbe403c95c5a3af8c620e294401869931394fda5063b",
     "crates/privacy_orchard/src/asset_orchard.rs": "b64d8cb54cf31f453e81ebbce6e439c068acaf088694f96abc5bc90e9e807fc8",
     "crates/privacy_orchard/src/asset_orchard_circuit.rs": "bbbf37a4f84102597f36270fe226c4163585b62eea92719988f92b7b7cda14ba",
-    "crates/privacy_orchard/src/split_swap.rs": "ede1673bc1859f87ef345cc2ea928529aa145bd084ac18ed866d16b6b90cdd0b",
+    "crates/privacy_orchard/src/split_swap.rs": "4f5eabbaacd131ab8c640eb3c0157174ecc1c3ecd9f96977c7cdbe6e435d27d9",
     "crates/privacy_orchard/src/verify.rs": "218e886184cba7910c0f42f3a2764e5531276808fdbf47fb58888bd458fbc889",
     "crates/execution/src/nav_sp1_verifier.rs": "800f2f46119f5ca811a9ae454ba634d39ad7b1e4baf8ac5875620dbebf21ae0f",
     "crates/nav_reserve_protocol/src/lib.rs": "4eca2cc2c6bb8986f919bc1a2e3b25b95da9c83c1b684281b21aa228e0319cf2",

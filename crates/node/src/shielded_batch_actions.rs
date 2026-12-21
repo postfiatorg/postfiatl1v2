@@ -221,6 +221,12 @@ pub fn create_orchard_withdraw_action_batch(
     Ok(batch)
 }
 
+fn swap_fee_schedule(store: &NodeStore, genesis: &Genesis) -> io::Result<(bool, bool)> {
+    let governance = store.read_governance()?;
+    let height = next_block_height_from_chain_tip(store, genesis)?;
+    Ok(fee_schedule_v1::active_versions(genesis, &governance, height))
+}
+
 pub fn create_shielded_swap_action_batch(
     options: ShieldedSwapActionBatchOptions,
 ) -> io::Result<ShieldedActionBatch> {
@@ -228,14 +234,15 @@ pub fn create_shielded_swap_action_batch(
     let genesis = store.read_genesis()?;
     let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     let raw_swap_json = read_bounded_json_text_file(&options.swap_file, "shielded swap action")?;
-    if fee_schedule_next(&store, &genesis)? {
+    let (v1, v2) = swap_fee_schedule(&store, &genesis)?;
+    if v1 {
         // Preserve the exact swap_json bytes covered by the relayer signature.
         let signed: ShieldedAction = serde_json::from_str(&raw_swap_json)
             .map_err(|_| invalid_data("expected a signed shielded_swap_v1 envelope"))?;
         let ShieldedAction::ShieldedSwapV1(payload) = &signed else {
             return Err(invalid_data("expected shielded_swap_v1"));
         };
-        let Some((metrics, Some(fee))) = fee_schedule_v1::asset_metrics(&signed) else {
+        let Some((metrics, Some(fee))) = fee_schedule_v1::asset_metrics_for_schedule(&signed, v2) else {
             return Err(invalid_data("missing_relayer_fee"));
         };
         let floor = postfiat_execution::fee_schedule_v1::minimum_fee_v1(&metrics)
@@ -453,9 +460,10 @@ pub fn assemble_shielded_atomic_batch_for_height(
     let egress_id =
         postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(active);
     let mut budget = fee_schedule_v1::Budget::default();
+    let (v1, v2) = fee_schedule_v1::active_versions(genesis, governance, height);
     for action in &actions {
-        if fee_schedule_v1::active(genesis, governance, height) {
-            if let Some((metrics, fee)) = fee_schedule_v1::asset_metrics(action) {
+        if v1 {
+            if let Some((metrics, fee)) = fee_schedule_v1::asset_metrics_for_schedule(action, v2) {
                 let fee = fee.ok_or_else(|| invalid_data("missing_relayer_fee"))?;
                 let floor = postfiat_execution::fee_schedule_v1::minimum_fee_v1(&metrics)
                     .ok_or_else(|| invalid_data("fee_overflow"))?;
@@ -517,7 +525,9 @@ pub fn assemble_shielded_atomic_batch_for_height(
                 }
                 let header: SwapHeader =
                     serde_json::from_str(&swap.swap_json).map_err(invalid_data)?;
-                if header.schema != postfiat_privacy_orchard::SHIELDED_SWAP_ACTION_SCHEMA {
+                let split = active && v2
+                    && header.circuit_id == postfiat_privacy_orchard::asset_orchard_circuit::SPLIT_ID;
+                if !split && header.schema != postfiat_privacy_orchard::SHIELDED_SWAP_ACTION_SCHEMA {
                     require_orchard_circuit(
                         &header.circuit_id,
                         postfiat_privacy_orchard::active_asset_orchard_swap_circuit_id(active),
@@ -695,7 +705,10 @@ pub fn create_verified_asset_orchard_swap_action_batch_with_relayer(
     let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     let expected_circuit_id =
         postfiat_privacy_orchard::active_asset_orchard_swap_circuit_id(sound_circuits_active);
-    if action.circuit_id != expected_circuit_id {
+    let (v1, v2) = swap_fee_schedule(&store, &genesis)?;
+    let split = v2 && sound_circuits_active
+        && action.circuit_id == postfiat_privacy_orchard::asset_orchard_circuit::SPLIT_ID;
+    if !split && action.circuit_id != expected_circuit_id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -708,7 +721,7 @@ pub fn create_verified_asset_orchard_swap_action_batch_with_relayer(
         relayer: None,
         swap_json: serde_json::to_string(action).map_err(invalid_data)?,
     });
-    if fee_schedule_next(&store, &genesis)? {
+    if v1 {
         let path = relayer_key_file.ok_or_else(|| invalid_data("missing --relayer-key-file"))?;
         let key = read_transfer_key_file(&data_dir, Some(path))?;
         let ledger = store.read_ledger()?;
@@ -722,8 +735,8 @@ pub fn create_verified_asset_orchard_swap_action_batch_with_relayer(
             .and_then(|a| a.sequence.checked_add(1))
             .ok_or_else(|| invalid_data("relayer account or sequence unavailable"))?;
         let secret = Zeroizing::new(hex_to_bytes(&key.private_key_hex).map_err(invalid_data)?);
-        sign_orchard_relayer_fee_for_profile(
-            &genesis.chain_id, profile, &mut envelope, sequence, &public, &secret, None,
+        sign_orchard_relayer_fee_for_schedule(
+            &genesis.chain_id, profile, &mut envelope, sequence, &public, &secret, None, v2,
         )?;
         let Some((_, Some(fee))) = fee_schedule_v1::asset_metrics(&envelope) else {
             return Err(invalid_data("missing_relayer_fee"));

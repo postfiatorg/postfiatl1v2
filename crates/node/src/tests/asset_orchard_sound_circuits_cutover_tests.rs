@@ -3656,6 +3656,129 @@ fn orchard_native_output_ovk_survives_reopen() {
 }
 
 #[test]
+fn split_swap_fee_activation_replay() {
+    use crate::fee_schedule_v1::{execute, Budget};
+    let genesis = Genesis::for_new_chain("postfiat-local", 1);
+    let key = ml_dsa_65_keygen_from_seed(&[42; 32]);
+    let payer = address_from_public_key(&key.public_key);
+    let mut swap = cutover_swap_fixture(&genesis, ASSET_ORCHARD_CIRCUIT_ID_V5, true);
+    swap.circuit_id = postfiat_privacy_orchard::asset_orchard_circuit::SPLIT_ID.into();
+    let mut action = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        swap_json: serde_json::to_string(&swap).unwrap(),
+        relayer: None,
+    });
+    let amount = sign_orchard_relayer_fee(
+        &genesis.chain_id,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        None,
+    )
+    .unwrap();
+    let replay = |activation, height, action: &ShieldedAction| {
+        let mut governance = genesis.initial_governance();
+        set_governed_activation_height_for_test(
+            &genesis,
+            &mut governance,
+            postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
+            activation,
+        );
+        let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+        let mut ledger = LedgerState::new(vec![Account::new(&payer, 1_000_000, None)]);
+        let mut pool = OrchardPoolState::empty(&swap.pool_id);
+        pool.root_history.push(OrchardRootRecord {
+            root: swap.anchor.as_hex().into(),
+            output_count: 0,
+        });
+        let mut shielded = ShieldedState::empty();
+        shielded.orchard = Some(pool);
+        let mut budget = Budget::default();
+        let r = execute(
+            &genesis,
+            height,
+            rules,
+            &mut ledger,
+            &mut shielded,
+            action,
+            &mut budget,
+            false,
+            "split",
+            0,
+            |_, _, _| Ok(Receipt::rejected("split", "invalid_split_proof", "invalid")),
+        )
+        .unwrap();
+        (r, ledger, shielded, budget)
+    };
+    let (legacy, state, pool, _) = replay(None, 2, &action);
+    assert_eq!(legacy.fee_burned, amount);
+    let bytes = serde_json::to_vec(&(legacy, state, pool)).unwrap();
+    // Digest of the serialized replay on the pre-cutover implementation.
+    assert_eq!(
+        postfiat_crypto_provider::hash_hex("fee-replay", &bytes),
+        "7de1cc87c38029189dd2f3509afeb201a976a39ef8a6161a022fa97183a57cc7ecede630d6fb818a95ed4d5908f0a5ec"
+    );
+    let (before, state, pool, _) = replay(Some(3), 2, &action);
+    assert_eq!(bytes, serde_json::to_vec(&(before, state, pool)).unwrap());
+    let (r, state, _, budget) = replay(Some(2), 2, &action);
+    assert_eq!(state.account(&payer).unwrap().balance, 1_000_000);
+    assert_eq!(budget, Budget::default());
+    assert_eq!(r.code, "rejectedFeeTooLow");
+    assert_eq!(r.minimum_fee, amount + 42_000);
+    let paid = sign_orchard_relayer_fee_for_schedule(
+        &genesis.chain_id,
+        None,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(paid, amount + 42_000);
+    assert!(sign_orchard_relayer_fee_for_schedule(
+        &genesis.chain_id,
+        None,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        Some(paid - 1),
+        true,
+    )
+    .is_err());
+    let single_swap =
+        ShieldedAction::ShieldedSwapV1(cutover_swap_payload(&genesis, ASSET_ORCHARD_CIRCUIT_ID_V5));
+    let (metrics, _) =
+        crate::fee_schedule_v1::asset_metrics_for_schedule(&single_swap, true).unwrap();
+    assert_eq!(metrics.proof_count, 1);
+    let (charged, _, _, budget) = replay(Some(2), 2, &action);
+    assert_eq!(charged.code, "tec_invalid_proof");
+    assert_eq!(charged.fee_burned, paid);
+    let single = postfiat_execution::fee_schedule_v1::TxMetrics::new(
+        postfiat_execution::fee_schedule_v1::TxFamily::AssetOrchardSwap,
+        0,
+    );
+    assert_eq!(budget.next(&single), Err("rejectedDiscretionaryBudget"));
+    let mut governance = genesis.initial_governance();
+    set_governed_activation_height_for_test(
+        &genesis,
+        &mut governance,
+        postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
+        Some(2),
+    );
+    let err = assemble_shielded_atomic_batch_for_height(
+        &genesis,
+        &governance,
+        2,
+        vec![action.clone(), action],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("rejectedProofBudget"), "{err}");
+}
+
+#[test]
 fn fee_schedule_v1_relayer_authentication_burn_and_replay() {
     use crate::fee_schedule_v1::{execute, Budget};
     let genesis = Genesis::for_new_chain("postfiat-local", 1);

@@ -26,6 +26,7 @@ def canonicalVectors : List FeeVector :=
   , { label := "nav_mint", metrics := benchNavMint, expectedFee := 79, expectedProofUnits := 0 }
   , { label := "orchard_native", metrics := benchOrchardNative, expectedFee := 14053, expectedProofUnits := 325 }
   , { label := "asset_orchard_swap", metrics := benchAssetOrchardSwap, expectedFee := 42058, expectedProofUnits := 1050 }
+  , { label := "asset_orchard_split", metrics := { benchAssetOrchardSwap with proofCount := 2 }, expectedFee := 84058, expectedProofUnits := 2100 }
   , { label := "asset_orchard_egress", metrics := benchAssetOrchardEgress, expectedFee := 42034, expectedProofUnits := 1050 }
   , { label := "nft_mint", metrics := benchNftMint, expectedFee := 76, expectedProofUnits := 0 }
   , { label := "nft_offer", metrics := benchNftOffer, expectedFee := 42, expectedProofUnits := 0 }

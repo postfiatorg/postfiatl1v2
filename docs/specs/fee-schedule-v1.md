@@ -375,7 +375,7 @@ The equations below give the resource price in `FeeScheduleV1.minimumFee`.
    - Enforced for every bundle regardless of `value_balance`.
    - There is no `sig_fee` term (see Section 4.4 rule 7).
 8. **AssetOrchard swap and private egress (`assetOrchardSwap`, `assetOrchardPrivateEgress`):** `byte_fee + 42_000 × max(1, proof_count) + state_fee`
-   - `proof_count = 1` for `ShieldedSwapV1` and single-proof egress; `2` for egress with an association-tree proof.
+   - A `ShieldedSwapV1` counts as one proof before v2. From v2, circuit `asset_orchard.swap.split.v1` counts as two proofs (84,000 proof atoms and 2,100 proof units). Other swaps count as one. A single-proof egress counts as one and egress with an association-tree proof counts as two.
    - There is no `sig_fee` term, because the relayer-fee signature is restricted to ML-DSA-65 (Section 4.4 rule 2).
 9. **AssetOrchard private primary (`assetOrchardPrivatePrimary`):** `byte_fee + 42_000 × max(2, proof_count) + state_fee`
 10. **PQ Binius (`pqBiniusShielded`):** `scale_fee_bps(4_500, multiplier_bps) + byte_fee + state_fee + creation_reserve`

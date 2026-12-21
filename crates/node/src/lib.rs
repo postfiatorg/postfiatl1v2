@@ -559,7 +559,7 @@ mod execution_actions;
 mod fee_schedule_v1;
 pub use fee_schedule_v1::{
     orchard_relayer_signing_bytes, sign_fastlane_submission_fee, sign_orchard_relayer_fee,
-    sign_orchard_relayer_fee_for_profile,
+    sign_orchard_relayer_fee_for_profile, sign_orchard_relayer_fee_for_schedule,
 };
 #[cfg(test)]
 use storage_commit::build_signed_transfer_for_key;

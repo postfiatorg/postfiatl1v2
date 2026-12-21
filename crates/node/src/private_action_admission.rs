@@ -905,6 +905,7 @@ fn check_relayer_conflicts(
     store: &PrivateActionAdmissionStore,
     ledger: &LedgerState,
     action: &ShieldedAction,
+    v2: bool,
 ) -> io::Result<()> {
     fn keys(a: &ShieldedAction) -> io::Result<Vec<String>> {
         match a {
@@ -921,7 +922,7 @@ fn check_relayer_conflicts(
             _ => Ok(vec![]),
         }
     }
-    let Some((metrics, fee)) = fee_schedule_v1::asset_metrics(action) else {
+    let Some((metrics, fee)) = fee_schedule_v1::asset_metrics_for_schedule(action, v2) else {
         return Ok(());
     };
     let fee = fee.ok_or_else(|| refused("missing_relayer_fee", "missing relayer"))?;
@@ -1062,7 +1063,7 @@ pub fn private_action_submit_from_peer(
         ShieldedAction::PqPaymentV1(p) => Some(pq_reservation(p, domain)?),
         _ => None,
     };
-    let v1 = fee_schedule_v1::active(
+    let (v1, v2) = fee_schedule_v1::active_versions(
         &state.genesis,
         &state.governance,
         state.tip_height.saturating_add(1),
@@ -1106,7 +1107,7 @@ pub fn private_action_submit_from_peer(
             return Ok(existing);
         }
         if v1 {
-            check_relayer_conflicts(data_dir, &store, &state.ledger, &batch.actions[0])?;
+            check_relayer_conflicts(data_dir, &store, &state.ledger, &batch.actions[0], v2)?;
             fee_schedule_v1::ADMISSION
                 .lock()
                 .unwrap()
@@ -1187,7 +1188,7 @@ pub fn private_action_submit_from_peer(
         return Ok(existing);
     }
     if v1 {
-        check_relayer_conflicts(data_dir, &store, &state.ledger, &batch.actions[0])?;
+        check_relayer_conflicts(data_dir, &store, &state.ledger, &batch.actions[0], v2)?;
     }
     if reservation.is_some() || v1 {
         let disk = NodeStore::new(data_dir);
