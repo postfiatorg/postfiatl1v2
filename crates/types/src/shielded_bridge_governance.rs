@@ -58,6 +58,8 @@ pub const GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT: &str =
     "recipient_format_v2_activation_height";
 pub const GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT: &str =
     "fee_schedule_v1_activation_height";
+pub const GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT: &str =
+    "fee_schedule_v2_activation_height";
 /// Train A governance activation gates (latest committed amendment wins).
 pub const GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT: &str =
     "fastpay_fee_v1_activation_height";
@@ -2170,6 +2172,11 @@ impl GovernanceState {
         self.earliest_amendment_value(GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT)
     }
 
+    /// Optional corrections to v1 pricing. This does not enable v1 by itself.
+    pub fn fee_schedule_v2_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT)
+    }
+
     /// Execution gate for Train A FastPay fee & owned-object spam guard; one-way.
     pub fn fastpay_fee_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT)
@@ -3585,6 +3592,12 @@ mod shielded_bridge_governance_tests {
         g.fee_schedule_v1_activation_height = Some(60);
         assert_eq!(fee_schedule_v1_activation_height(&g, &gov), Some(40));
         assert_eq!(fee_schedule_v1_activation_height(&fresh, &gov), Some(1));
+        assert_eq!(gov.fee_schedule_v2_activation_height(), None);
+        for h in [0, 90, 60, 80] {
+            gov.apply(amendment(GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT, h));
+        }
+        assert_eq!(gov.fee_schedule_v2_activation_height(), Some(60));
+        assert_eq!(fee_schedule_v1_activation_height(&g, &gov), Some(40));
     }
 
     #[test]

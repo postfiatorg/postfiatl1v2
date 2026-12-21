@@ -94,6 +94,13 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
             },
         ),
         (
+            "asset_orchard_split",
+            TxMetrics {
+                proof_count: 2,
+                ..metrics(AssetOrchardSwap, 20_999)
+            },
+        ),
+        (
             "asset_orchard_egress",
             TxMetrics {
                 proof_count: 1,
@@ -172,7 +179,7 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         let units = tx_proof_units_v1(&m).unwrap();
         rows.push_str(&format!("{label}\t{fee}\t{units}\n"));
     }
-    assert_eq!(labels.len(), 23);
+    assert_eq!(labels.len(), 24);
     fs::write(&trace, &rows).unwrap();
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean/fee-schedule-v1");
     let executable = "fee_schedule_v1_check";
@@ -201,6 +208,10 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         String::from_utf8_lossy(&result.stderr)
     );
     for mutated in [
+        rows.replace(
+            "asset_orchard_split\t84058\t2100",
+            "asset_orchard_split\t42058\t1050",
+        ),
         rows.replace("fastlane_dual\t348", "fastlane_dual\t347"),
         rows.replace("nav_reserve\t35059", "nav_reserve\t35058"),
         rows.replace("fastpay_cert_pruned\t221", "fastpay_cert_pruned\t191"),
@@ -215,5 +226,5 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         fs::write(&trace, mutated).unwrap();
         assert_eq!(check().status.code(), Some(1));
     }
-    println!("fee-schedule-v1 differential oracle passed (23 vectors)");
+    println!("fee-schedule-v1 differential oracle passed (24 vectors)");
 }

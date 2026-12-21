@@ -455,6 +455,55 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         deposit_floor_v1(&root_tx),
         Some(bytes(&root_tx).div_ceil(512) + 129 + 10)
     );
+    let guarded = to_primary(FastLanePrimaryOperationV1::OwnedDeposit {
+        signed: owned.clone(),
+    });
+    let mut legacy_state = parent.clone();
+    let legacy = execute(&mut legacy_state, &guarded, 8, v1);
+    let bytes_before = serde_json::to_vec(&(&legacy, &legacy_state)).unwrap();
+    assert!(legacy.accepted, "{legacy:?}");
+    assert_eq!(legacy.minimum_fee, bytes(&guarded).div_ceil(512) + 10 + 10);
+    let mut before = parent.clone();
+    let receipt = execute(
+        &mut before,
+        &guarded,
+        8,
+        v1.with_fee_schedule_v2_activation_height(Some(9)),
+    );
+    assert_eq!(
+        bytes_before,
+        serde_json::to_vec(&(receipt, before)).unwrap()
+    );
+    let v2 = v1.with_fee_schedule_v2_activation_height(Some(8));
+    let corrected = execute(&mut parent.clone(), &guarded, 8, v2);
+    assert!(corrected.accepted, "{corrected:?}");
+    assert_eq!(
+        corrected.minimum_fee,
+        bytes(&guarded).div_ceil(512) + 129 + 10
+    );
+    let mut low = owned.clone();
+    low.deposit.fee_pft = 350;
+    let body = low.deposit.signing_bytes().unwrap();
+    low.signature = signature::sign(EVERYDAY, &day.private_key, &owned_ctx, &body).unwrap();
+    low.signature
+        .extend(signature::sign(ROOT, &root.private_key, &owned_ctx, &body).unwrap());
+    let low = to_primary(FastLanePrimaryOperationV1::OwnedDeposit { signed: low });
+    let low_floor = bytes(&low).div_ceil(512) + 129 + 10;
+    assert!(execute(&mut parent.clone(), &low, 8, v1).accepted);
+    let mut unchanged = parent.clone();
+    let refused = execute(&mut unchanged, &low, 8, v2);
+    assert_eq!(refused.code, "fee_too_low");
+    assert_eq!((refused.minimum_fee, refused.fee_burned), (low_floor, 0));
+    assert_eq!(unchanged, parent);
+    let single = to_primary(FastLanePrimaryOperationV1::OwnedDeposit {
+        signed: owned_everyday_only.clone(),
+    });
+    for tx in [single, root_tx, wrap(both.clone())] {
+        assert_eq!(
+            postfiat_execution::fastlane_primary::deposit_floor_for_schedule(&tx, true),
+            deposit_floor_v1(&tx)
+        );
+    }
     let mut wrong_owned = owned.clone();
     wrong_owned.deposit.amount_atoms += 1;
     let mut wrong_lane = both.clone();

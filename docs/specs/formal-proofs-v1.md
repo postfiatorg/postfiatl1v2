@@ -26,7 +26,7 @@ table and `scripts/generate-lean-inventory --check` to check it without writing.
 | `PFSH02` | 120 | 125 | 7 | [`lean_pfsh02_conformance`](../../tools/pft-binius-shielded-pq/rust-prover/tests/lean_pfsh02_conformance.rs) |
 | **7 suites** | **780** | **2,634** | **100** | |
 
-The fee comparison covers **23** canonical fee and proof-unit pairs.
+The fee comparison covers **24** canonical fee and proof-unit pairs.
 
 <!-- END generated Lean inventory -->
 

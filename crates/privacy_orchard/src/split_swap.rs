@@ -1,4 +1,4 @@
-pub(crate) const SPLIT_ID: &str = "asset_orchard.swap.split.v1";
+pub const SPLIT_ID: &str = "asset_orchard.swap.split.v1";
 const SPLIT_DOMAIN: &str = "postfiat.asset_orchard.split.values.v1";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

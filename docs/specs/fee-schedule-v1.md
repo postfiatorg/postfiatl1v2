@@ -183,6 +183,7 @@ Every value is a fixed consensus constant or a deterministic genesis/governance 
 |---|---|---|---|---|
 | `Genesis::fee_schedule_v1_activation_height` | `Option<u64>` | `Some(1)` | `None` | `Some(0)` **MUST** be rejected by `Genesis::validate` |
 | `GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT` (`"fee_schedule_v1_activation_height"`) | governance parameter | Optional | Optional | Earliest positive height wins (Section 4.8) |
+| `fee_schedule_v2_activation_height` | governance amendment | Unset | Unset | Earliest positive height wins. Must be strictly after the amendment block. Only modifies active v1 pricing. |
 | `Genesis::fastpay_compact_recovery_activation_height` | `Option<u64>` | `Some(1)` | `None` | Required for 25 validators and 64 FastPay inputs |
 | `Genesis::fastpay_pruning_v1_activation_height` | `Option<u64>` | `Some(1)` | `None` | Selects the prunable FastPay state tier |
 | `Genesis::orchard_resource_limits_v1` | `bool` | `true` | Unchanged | Ignored once v1 is active |
@@ -361,8 +362,10 @@ The equations below give the resource price in `FeeScheduleV1.minimumFee`.
 2. **FastPay v3 certificate and unwrap:**
    - Certificate (`fastPayCert`): `25 + byte_fee + 16 × quorum_votes + input_count + 1_000 × max(output_count − input_count, 0) + fastpay_state_fee`
    - Unwrap (`fastPayUnwrap`): `25 + byte_fee + 16 × quorum_votes + input_count + fastpay_state_fee`
+   - Before v2, the v1 floor applies at settlement, reveal, decision or fence replay height. From v2, a quorum certificate whose signed `valid_from_height` predates v1 retains its pre-v1 floor through these steps. New votes still require the current settlement floor. Pruning discounts continue to use the settlement height. Authority, validity windows and the signed burn are unchanged.
    - `fastpay_state_fee = 20` if the pruning flag is set, else `state_fee`. `byte_fee` covers the full certificate bytes.
 3. **FastPay deposit (`fastPayDeposit`):** `max(22, byte_fee + sig_fee + creation_reserve)`, with `creation_reserve = 10` for the created owned object. There is no `state_fee` term; the reserve prices the object.
+   - From v2, a guarded `OwnedDeposit` carrying an everyday signature followed by a root signature uses the dual-signature rate (129 atoms). Before v2, it uses the everyday rate (10 atoms). Single-signature deposits and tagged root witnesses keep their existing rates.
    - **FastLane primary certificates** use the separate `fastLaneCertificate` equation in Section 3.4. Its `sigScheme` denotes the issuer scheme when present and ML-DSA-65 otherwise.
 4. **FastSwap settlement (`fastSwapSettlement`):** `max(1_000, byte_fee + 16 × quorum_votes + 500 + state_fee)`
    - `declared_fee` is the sum of both parties' `fee_burn_pft`.
@@ -373,7 +376,7 @@ The equations below give the resource price in `FeeScheduleV1.minimumFee`.
    - Enforced for every bundle regardless of `value_balance`.
    - There is no `sig_fee` term (see Section 4.4 rule 7).
 8. **AssetOrchard swap and private egress (`assetOrchardSwap`, `assetOrchardPrivateEgress`):** `byte_fee + 42_000 × max(1, proof_count) + state_fee`
-   - `proof_count = 1` for `ShieldedSwapV1` and single-proof egress; `2` for egress with an association-tree proof.
+   - A `ShieldedSwapV1` counts as one proof before v2. From v2, circuit `asset_orchard.swap.split.v1` counts as two proofs (84,000 proof atoms and 2,100 proof units). Other swaps count as one. A single-proof egress counts as one and egress with an association-tree proof counts as two.
    - There is no `sig_fee` term, because the relayer-fee signature is restricted to ML-DSA-65 (Section 4.4 rule 2).
 9. **AssetOrchard private primary (`assetOrchardPrivatePrimary`):** `byte_fee + 42_000 × max(2, proof_count) + state_fee`
 10. **PQ Binius (`pqBiniusShielded`):** `scale_fee_bps(4_500, multiplier_bps) + byte_fee + state_fee + creation_reserve`

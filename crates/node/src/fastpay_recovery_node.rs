@@ -294,6 +294,8 @@ struct FastPayLedgerSnapshotSidecarV1<L = LedgerState> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fee_schedule_v1_activation_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    fee_schedule_v2_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fastpay_pruning_v1_activation_height: Option<u64>,
     base_pending_unanchored_count: usize,
 }
@@ -332,6 +334,7 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
         ledger,
         genesis: genesis.clone(),
         fastpay_fee_v1_activation_height: governance.fastpay_fee_v1_activation_height(),
+        fee_schedule_v2_activation_height: governance.fee_schedule_v2_activation_height(),
         fee_schedule_v1_activation_height: postfiat_types::fee_schedule_v1_activation_height(
             genesis, governance,
         ),
@@ -476,6 +479,7 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
                 snapshot.fastpay_fee_v1_activation_height,
                 postfiat_execution::FastPayFeeSchedule {
                     activation: snapshot.fee_schedule_v1_activation_height,
+                    corrections: snapshot.fee_schedule_v2_activation_height,
                     pruning: snapshot.fastpay_pruning_v1_activation_height,
                 },
                 sidecar.finalized_height.saturating_add(1),
@@ -677,6 +681,7 @@ pub fn prewarm_fastpay_ledger_cache_from_sidecar(data_dir: &std::path::Path) -> 
                 snapshot.fastpay_fee_v1_activation_height,
                 postfiat_execution::FastPayFeeSchedule {
                     activation: snapshot.fee_schedule_v1_activation_height,
+                    corrections: snapshot.fee_schedule_v2_activation_height,
                     pruning: snapshot.fastpay_pruning_v1_activation_height,
                 },
                 sidecar.finalized_height.saturating_add(1),
@@ -2871,6 +2876,7 @@ pub fn owned_sign_v3_typed(
             })?,
         };
         postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &governance)
+            .for_vote()
             .check_transfer(&certificate, settlement_height)
             .map_err(|error| {
                 io::Error::new(
@@ -3002,6 +3008,7 @@ pub fn owned_unwrap_sign_v3(
             })?,
         };
         postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &governance)
+            .for_vote()
             .check_unwrap(&certificate, settlement_height)
             .map_err(|error| {
                 io::Error::new(

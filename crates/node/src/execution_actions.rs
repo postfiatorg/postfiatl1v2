@@ -1020,6 +1020,7 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
         .with_fee_schedule_v1_activation_height(postfiat_types::fee_schedule_v1_activation_height(
             genesis, governance,
         ))
+        .with_fee_schedule_v2_activation_height(governance.fee_schedule_v2_activation_height())
         .with_fastpay_pruning_v1_activation_height(
             postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
         )
@@ -1116,6 +1117,7 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
         .with_fee_schedule_v1_activation_height(postfiat_types::fee_schedule_v1_activation_height(
             genesis, governance,
         ))
+        .with_fee_schedule_v2_activation_height(governance.fee_schedule_v2_activation_height())
         .with_fastpay_pruning_v1_activation_height(
             postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
         )
@@ -4201,6 +4203,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "fee-schedule-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
+            "invalid_fee_schedule_v2_activation_height",
+            "fee-schedule-v2",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
             "invalid_fastpay_fee_v1_activation_height",
             "fastpay-fee-v1",
@@ -4592,6 +4599,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
         }
         postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT => governance
             .fee_schedule_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT => governance
+            .fee_schedule_v2_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT => governance

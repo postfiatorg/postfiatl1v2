@@ -19,6 +19,15 @@ pub(super) fn active(g: &Genesis, gov: &GovernanceState, height: u64) -> bool {
     postfiat_types::fee_schedule_v1_activation_height(g, gov).is_some_and(|h| height >= h)
 }
 
+pub(super) fn active_versions(g: &Genesis, gov: &GovernanceState, height: u64) -> (bool, bool) {
+    let v1 = active(g, gov, height);
+    let v2 = v1
+        && gov
+            .fee_schedule_v2_activation_height()
+            .is_some_and(|h| height >= h);
+    (v1, v2)
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Budget {
     total: u64,
@@ -188,9 +197,32 @@ pub fn orchard_relayer_signing_bytes(chain: &str, action: &ShieldedAction) -> io
 pub(super) fn asset_metrics(
     action: &ShieldedAction,
 ) -> Option<(TxMetrics, Option<&OrchardRelayerFeeV1>)> {
+    asset_metrics_for_schedule(action, false)
+}
+
+pub(super) fn asset_metrics_for_schedule(
+    action: &ShieldedAction,
+    v2: bool,
+) -> Option<(TxMetrics, Option<&OrchardRelayerFeeV1>)> {
     use ShieldedAction::*;
     let (family, count, fee) = match action {
-        ShieldedSwapV1(p) => (TxFamily::AssetOrchardSwap, 1, &p.relayer),
+        ShieldedSwapV1(p) => {
+            // Use the same circuit discriminator as the verifier. Malformed
+            // actions still go through the ordinary precondition checks.
+            #[derive(serde::Deserialize)]
+            struct Header {
+                circuit_id: String,
+            }
+            let split = v2
+                && serde_json::from_str::<Header>(&p.swap_json).is_ok_and(|h| {
+                    h.circuit_id == postfiat_privacy_orchard::asset_orchard_circuit::SPLIT_ID
+                });
+            (
+                TxFamily::AssetOrchardSwap,
+                if split { 2 } else { 1 },
+                &p.relayer,
+            )
+        }
         AssetOrchardPrivateEgressV1(p) => (
             TxFamily::AssetOrchardPrivateEgress,
             1 + u64::from(p.association.is_some()),
@@ -237,6 +269,29 @@ pub fn sign_orchard_relayer_fee_for_profile(
     private_key: &[u8],
     declared: Option<u64>,
 ) -> io::Result<u64> {
+    sign_orchard_relayer_fee_for_schedule(
+        chain,
+        hash,
+        action,
+        sequence,
+        public_key,
+        private_key,
+        declared,
+        false,
+    )
+}
+
+/// Use the fee version of the candidate block when signing a split swap.
+pub fn sign_orchard_relayer_fee_for_schedule(
+    chain: &str,
+    hash: Option<postfiat_types::root_accounts::ChainHash>,
+    action: &mut ShieldedAction,
+    sequence: u64,
+    public_key: &[u8],
+    private_key: &[u8],
+    declared: Option<u64>,
+    v2: bool,
+) -> io::Result<u64> {
     let mut candidate = action.clone();
     *relayer_slot(&mut candidate).ok_or_else(|| invalid_data("not AssetOrchard"))? =
         Some(OrchardRelayerFeeV1 {
@@ -248,7 +303,8 @@ pub fn sign_orchard_relayer_fee_for_profile(
             signature_hex: "00".repeat(ML_DSA_65_SIGNATURE_BYTES),
         });
     loop {
-        let (m, _) = asset_metrics(&candidate).ok_or_else(|| invalid_data("invalid action"))?;
+        let (m, _) = asset_metrics_for_schedule(&candidate, v2)
+            .ok_or_else(|| invalid_data("invalid action"))?;
         let floor = minimum_fee_v1(&m).ok_or_else(|| invalid_data("fee_overflow"))?;
         let fee = relayer_slot(&mut candidate).unwrap().as_mut().unwrap();
         if fee.relayer_fee_pft >= floor {
@@ -764,7 +820,9 @@ pub(super) fn execute(
         };
         return Ok(r);
     }
-    let Some((metrics, Some(fee))) = asset_metrics(action) else {
+    let Some((metrics, Some(fee))) =
+        asset_metrics_for_schedule(action, rules.fee_schedule_v2_active(height))
+    else {
         return Ok(reject("missing_relayer_fee"));
     };
     if fee.algorithm_id != ML_DSA_65_ALGORITHM {
