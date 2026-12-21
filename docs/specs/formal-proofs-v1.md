@@ -8,18 +8,37 @@ does not prove that the model is a refinement of those bytes.
 
 ## Model inventory
 
-The six `formal/lean/<suite>/lean-check.toml` manifests pin **756 theorem
-statements, 2,460 definitions and 94 source entries**. Shared files count
-once per manifest. The last row uses the separate Mathlib job.
+Each `formal/lean/<suite>/lean-check.toml` pins theorem statements, definitions
+and source files. A shared file counts once per manifest. PFSH02 uses the
+separate Mathlib job. Run `scripts/generate-lean-inventory` to refresh this
+table and `scripts/generate-lean-inventory --check` to check it without writing.
 
-| Suite | Theorems | Definitions | Source pins | Example of the scope |
+<!-- BEGIN generated Lean inventory -->
+
+| Suite | Theorems | Definitions | Source pins | Rust comparison |
 | --- | ---: | ---: | ---: | --- |
-| `account-gov-v1` | 59 | 182 | 12 | `applyCheckEverydaySpend_ok` requires the next sequence and updates the meter. |
-| `bridge-finality` | 127 | 724 | 33 | `solana_no_duplicate_deposit_credit` concerns modeled deposit replay. |
-| `consensus-v2` | 191 | 452 | 10 | `timeout_blocks_signing` excludes fresh signing through the timeout mark. |
-| `fastpay-v3` | 150 | 615 | 14 | `permanent_redemption` assumes a live funded claim and inclusion. |
-| `navcoin-vault` | 109 | 362 | 18 | `strict_price_split_bound` bounds split payouts at one price. |
-| `PFSH02` | 120 | 125 | 7 | `draw_in_domain` bounds each decoded Round 34 index. |
+| `account-gov-v1` | 59 | 184 | 12 | [`lean_account_gov_v1_conformance`](../../crates/execution/tests/lean_account_gov_v1_conformance.rs) |
+| `bridge-finality` | 131 | 729 | 33 | [`lean_bridge_finality_conformance`](../../crates/execution/tests/lean_bridge_finality_conformance.rs) |
+| `consensus-v2` | 193 | 453 | 10 | [`lean_consensus_v2_conformance`](../../crates/node/tests/lean_consensus_v2_conformance.rs) |
+| `fastpay-v3` | 150 | 615 | 14 | [`lean_fastpay_v3_conformance`](../../crates/execution/tests/lean_fastpay_v3_conformance.rs) |
+| `fee-schedule-v1` | 18 | 166 | 6 | [`lean_fee_schedule_v1_conformance`](../../crates/execution/tests/lean_fee_schedule_v1_conformance.rs) |
+| `navcoin-vault` | 109 | 362 | 18 | [`lean_navcoin_vault_conformance`](../../crates/execution/tests/lean_navcoin_vault_conformance.rs) |
+| `PFSH02` | 120 | 125 | 7 | [`lean_pfsh02_conformance`](../../tools/pft-binius-shielded-pq/rust-prover/tests/lean_pfsh02_conformance.rs) |
+| **7 suites** | **780** | **2,634** | **100** | |
+
+The fee comparison covers **23** canonical fee and proof-unit pairs.
+
+<!-- END generated Lean inventory -->
+
+### What individual theorems cover
+
+- In account governance, `applyCheckEverydaySpend_ok` requires the next sequence and updates the meter.
+- In bridge finality, `solana_no_duplicate_deposit_credit` rules out duplicate credit for a modeled Solana deposit.
+- In consensus, `timeout_blocks_signing` excludes fresh signing through the timeout mark.
+- In FastPay, `permanent_redemption` assumes a live funded claim and inclusion.
+- In the fee schedule, `canonical_vectors_exact` checks the expected fees and proof units.
+- In NAVCoin, `strict_price_split_bound` bounds split payouts at one price.
+- In PFSH02, `draw_in_domain` bounds each decoded Round 34 index.
 
 Review changes in the referenced files against the modeled assumptions before
 updating a pin. A passing source check alone says nothing about kernel replay
@@ -27,7 +46,7 @@ or trace results.
 
 ## Reproducing and interpreting the checks
 
-Run from the repository root. The first command checks all six suites without
+Run from the repository root. The first command checks all suites without
 building Lean. For proof checks, use Lean 4.20.0 and the pinned checker from
 `formal/lean/lean4checker.sha256` via `LEAN4CHECKER` or `PATH`.
 
@@ -47,7 +66,7 @@ acceptance and examples. `check_pfsh02` has a separate Mathlib path. See
 definition cannot establish branch protection, successful execution or the
 results of an independent review.
 
-## Six executable comparisons
+## Executable comparisons
 
 ### Five state and transaction traces
 
@@ -126,9 +145,20 @@ cannot show what happens during a torn write. The tests never generate a new
 Lean schedule and drive Rust peers with it. Mutating output rows checks the
 comparator, without exploring new network schedules.
 
+### Fee schedule
+
+Rust computes the minimum fee and proof units for each distinct label.
+The Lean checker looks up the corresponding canonical vector and recomputes
+both values. The test also changes individual fees or proof units and requires
+the checker to reject each altered trace.
+
+```sh
+cargo test --locked -p postfiat-execution --test lean_fee_schedule_v1_conformance -- --nocapture
+```
+
 ### PFSH02 Round 34 sampler
 
-The sixth comparison runs in the Mathlib job. Rust supplies three SHA-512
+This comparison runs in the Mathlib job. Rust supplies three SHA-512
 outputs to the Lean decoder. The test compares the PFSH03 parameters, prefix
 decision and all 52 ordered draws for a winning nonce and a one-bit mutation.
 A failed prefix must return 52 zeros. The test leaves hash computation in Rust.

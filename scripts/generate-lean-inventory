@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Regenerate the model inventory in the formal proofs specification."""
+
+import argparse
+import re
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LEAN = ROOT / "formal/lean"
+SPEC = ROOT / "docs/specs/formal-proofs-v1.md"
+BEGIN = "<!-- BEGIN generated Lean inventory -->"
+END = "<!-- END generated Lean inventory -->"
+
+
+def fee_vector_count() -> int:
+    """Count canonical labels and check the Rust oracle's distinct-label assertion."""
+    lean = LEAN / "fee-schedule-v1/FeeScheduleV1/Conformance.lean"
+    rust = ROOT / "crates/execution/tests/lean_fee_schedule_v1_conformance.rs"
+    labels = re.findall(r'\{\s*label\s*:=\s*"([^"]+)"', lean.read_text())
+    expected = re.findall(r"assert_eq!\(labels\.len\(\),\s*(\d+)\)", rust.read_text())
+    if not labels or len(set(labels)) != len(labels) or expected != [str(len(labels))]:
+        raise SystemExit(
+            "Check canonical fee labels against the Rust distinct-label assertion"
+        )
+    return len(labels)
+
+
+def inventory() -> str:
+    manifests = sorted(
+        LEAN.glob("*/lean-check.toml"), key=lambda p: p.parent.name.lower()
+    )
+    if not manifests:
+        raise SystemExit("No Lean manifests found")
+    lines = [
+        "| Suite | Theorems | Definitions | Source pins | Rust comparison |",
+        "| --- | ---: | ---: | ---: | --- |",
+    ]
+    total_theorems = total_definitions = total_pins = 0
+    for path in manifests:
+        suite = path.parent.name
+        manifest = tomllib.loads(path.read_text())
+        theorems = len(manifest["theorems"])
+        definitions = len(manifest["definitions"])
+        pins = len(manifest.get("sources", {}))
+        total_theorems += theorems
+        total_definitions += definitions
+        total_pins += pins
+        target = f"lean_{suite.lower().replace('-', '_')}_conformance"
+        tests = [
+            *ROOT.glob(f"crates/*/tests/{target}.rs"),
+            *ROOT.glob(f"tools/*/*/tests/{target}.rs"),
+        ]
+        comparison = "—"
+        if tests:
+            (test,) = tests
+            comparison = f"[`{target}`](../../{test.relative_to(ROOT)})"
+        lines.append(
+            f"| `{suite}` | {theorems:,} | {definitions:,} | {pins:,} | {comparison} |"
+        )
+    lines.append(
+        f"| **{len(manifests)} suites** | **{total_theorems:,}** | "
+        f"**{total_definitions:,}** | **{total_pins:,}** | |"
+    )
+    lines.extend(
+        [
+            "",
+            f"The fee comparison covers **{fee_vector_count()}** canonical fee and proof-unit pairs.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check", action="store_true", help="Fail on stale output without writing"
+    )
+    args = parser.parse_args()
+    original = SPEC.read_text()
+    if (
+        original.count(BEGIN) != 1
+        or original.count(END) != 1
+        or original.index(BEGIN) >= original.index(END)
+    ):
+        raise SystemExit(f"Missing, repeated or reversed inventory markers in {SPEC}")
+    before, _, rest = original.partition(BEGIN)
+    _, _, after = rest.partition(END)
+    updated = f"{before}{BEGIN}\n\n{inventory()}\n\n{END}{after}"
+    if original == updated:
+        print("Lean inventory is current")
+    elif args.check:
+        raise SystemExit(
+            "Stale docs/specs/formal-proofs-v1.md. Run scripts/generate-lean-inventory"
+        )
+    else:
+        SPEC.write_text(updated)
+        print(f"Updated {SPEC.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    main()

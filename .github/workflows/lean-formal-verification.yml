@@ -1,7 +1,7 @@
 name: lean-models
 
 # Formal verification CI for Lean 4 suites under formal/lean/:
-#   - lean-models:         Mathlib-free packages and five Rust and Lean differential oracles
+#   - lean-models:         Mathlib-free packages and Rust and Lean differential oracles
 #                          (Gates 1-8 + Gate 10 allow=[] lock + Gate 12 drift warn + --self-test)
 #   - lean-pfsh02-mathlib: Cached Mathlib v4.20.0 job for formal/lean/PFSH02/ (Gate 9)
 #   - lean-source-drift:   Lightweight (<10s) Gate 10 + Gate 12 [sources] drift report
@@ -14,6 +14,8 @@ on:
     branches: [main]
     paths: &lean-paths
       - ".github/workflows/lean-formal-verification.yml"
+      # Include each manifest source literally so scripts/test-lean-workflow can check coverage.
+      - "benchmarks/fee-sizing/provisional-shapes-20261215.jsonl"
       - "docs/specs/fee-schedule-v1.md"
       - "crates/**/fee_schedule_v1.rs"
       - "crates/bridge/src/ethereum_beacon.rs"
@@ -29,6 +31,7 @@ on:
       - "crates/execution/src/ethereum_beacon/tests.rs"
       - "crates/execution/src/ethereum_beacon/tests/lean_trace.rs"
       - "crates/execution/src/fastlane_primary.rs"
+      - "crates/execution/src/fee_schedule_v1.rs"
       - "crates/execution/src/input_commitment.rs"
       - "crates/execution/src/issued_asset_ledger_helpers.rs"
       - "crates/execution/src/lib.rs"
@@ -51,9 +54,11 @@ on:
       - "crates/execution/tests/lean_*_conformance.rs"
       - "crates/execution/tests/lean_bridge_finality_conformance.rs"
       - "crates/execution/tests/lean_fastpay_v3_conformance.rs"
+      - "crates/execution/tests/lean_fee_schedule_v1_conformance.rs"
       - "crates/node/src/consensus_v2_finality.rs"
       - "crates/node/src/consensus_v2_store.rs"
       - "crates/node/src/execution_actions.rs"
+      - "crates/node/src/fee_schedule_v1.rs"
       - "crates/node/src/validator_signer.rs"
       - "crates/node/src/validator_signer_guard.rs"
       - "crates/node/tests/lean_consensus_v2_conformance.rs"
@@ -133,18 +138,19 @@ jobs:
           fetch-depth: 0
       - id: filter
         name: Determine which Lean jobs apply
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
             echo "models=true" >> "$GITHUB_OUTPUT"
             echo "pfsh02=true" >> "$GITHUB_OUTPUT"
             echo "drift=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          BASE_SHA="${{ github.event.pull_request.base.sha }}"
-          CHANGED="$(git diff --name-only "${BASE_SHA}...HEAD" || true)"
+          CHANGED="$(git diff --name-only --no-renames "${BASE_SHA}...HEAD")"
           echo "Changed files:"
           echo "$CHANGED"
 
@@ -161,7 +167,7 @@ jobs:
               formal/lean/PFSH02/*|formal/lean/PFSH02.lean|formal/lean/lakefile.toml|formal/lean/lake-manifest.json|formal/lean/lean-toolchain|crates/privacy_binius/*|crates/privacy_binius_wallet/*|docs/security/peel-binius-shielded-pq-payments.md|docs/specs/pq-private-payments-*.md|tools/pft-binius-shielded-pq/rust-prover/*)
                 pfsh02=true
                 ;;
-              crates/*|formal/lean/*|docs/*|programs/*|solana/*)
+              benchmarks/fee-sizing/*|crates/*|formal/lean/*|docs/*|programs/*|solana/*)
                 models=true
                 ;;
             esac
@@ -229,6 +235,11 @@ jobs:
           set -euo pipefail
           cargo test --locked -p postfiat-execution --test lean_bridge_finality_conformance -- --nocapture | tee "$RUNNER_TEMP/bridge-finality.log"
           grep -Fq 'bridge-finality differential oracle passed' "$RUNNER_TEMP/bridge-finality.log"
+      - name: Run fee-schedule-v1 Rust and Lean differential oracle
+        run: |
+          set -euo pipefail
+          cargo test --locked -p postfiat-execution --test lean_fee_schedule_v1_conformance -- --nocapture | tee "$RUNNER_TEMP/fee-schedule-v1.log"
+          grep -Fq 'fee-schedule-v1 differential oracle passed' "$RUNNER_TEMP/fee-schedule-v1.log"
       - name: Run navcoin-vault Rust and Lean differential oracle
         run: |
           set -euo pipefail
