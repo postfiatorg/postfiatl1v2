@@ -1988,8 +1988,8 @@ impl GovernanceState {
         }
         let mut latest = None::<&VaultBridgeRouteProfileRecordV1>;
         for record in &self.vault_bridge_route_profiles {
-            if record.profile_hash == solana_exit::PROFILE_HASH
-                && solana_exit::registered(self).is_some()
+            if matches!(record.profile_hash.as_str(), solana_exit::PROFILE_HASH | solana_exit::TESTNET_PROFILE_HASH)
+                && solana_exit::registered(self).is_some_and(|(exit, _)| exit.profile_hash == record.profile_hash)
             {
                 continue;
             }

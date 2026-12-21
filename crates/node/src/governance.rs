@@ -861,8 +861,8 @@ pub fn create_vault_bridge_route_profile_governance(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let domain = cobalt_domain(&genesis);
     let mut config = EssentialSubsetConfig::all_of(options.validators);
-    let is_solana_exit_registration = kind.ends_with(postfiat_types::solana_exit::PROFILE_HASH)
-        && profile == postfiat_types::solana_exit::descriptor();
+    let is_solana_exit_registration = kind.ends_with(postfiat_types::solana_exit::custody(&genesis.chain_id).profile_hash)
+        && profile == postfiat_types::solana_exit::custody(&genesis.chain_id).descriptor();
     if !is_solana_exit_registration {
         if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())?
         {

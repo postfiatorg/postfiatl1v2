@@ -608,8 +608,11 @@ pub(super) fn sign_transport_envelope_auth(
             }
             (
                 key.public_key_hex,
-                socket
-                    .sign(signer, context, &message)
+                {
+                    super::validator_loop::send_path::signature_may_start()?;
+                    socket
+                        .sign(signer, context, &message)
+                }
                     .map_err(|e| e.to_string())?,
             )
         } else {
@@ -619,7 +622,10 @@ pub(super) fn sign_transport_envelope_auth(
                     && key.algorithm_id
                         == postfiat_types::validator_profile::EMERGENCY.algorithm_id()
             })?;
-            (key.public_key_hex.clone(), key.sign(context, &message)?)
+            // Nothing but the signing call follows the check.
+            let public_key_hex = key.public_key_hex.clone();
+            super::validator_loop::send_path::signature_may_start()?;
+            (public_key_hex, key.sign(context, &message)?)
         };
         return Ok(TransportEnvelopeAuth {
             schema: TRANSPORT_AUTH_SCHEMA.into(),
@@ -669,6 +675,7 @@ pub(super) fn sign_transport_envelope_auth(
         None,
     )?);
     let message = transport_auth_message(topology, frame)?;
+    super::validator_loop::send_path::signature_may_start()?;
     let signature = ml_dsa_65_sign_with_context(&private_key, &message, TRANSPORT_AUTH_CONTEXT)
         .map_err(|error| format!("transport auth signing failed: {error}"))?;
     Ok(TransportEnvelopeAuth {
@@ -700,6 +707,7 @@ fn sign_transport_envelope_auth_with(
         ));
     }
     let message = transport_auth_message(topology, frame)?;
+    super::validator_loop::send_path::signature_may_start()?;
     let signature = validator_signer
         .sign(signer, TRANSPORT_AUTH_CONTEXT, &message)
         .map_err(|error| format!("transport auth signing failed: {error}"))?;

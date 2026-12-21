@@ -219,7 +219,12 @@ fn ordered_account_effects(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "FastPay height overflow"))?;
     let mut parent = ledger.clone();
-    crate::rollback_unanchored_fastpay_effects_for_certified_block(store, &mut parent, &local)?;
+    crate::rollback_unanchored_fastpay_effects_for_certified_block(
+        store,
+        genesis,
+        &mut parent,
+        &local,
+    )?;
     let versions = parent
         .owned_objects
         .iter()

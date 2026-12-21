@@ -19,6 +19,7 @@ export function check(condition, message) {
 function session(socket) {
   return new Promise((resolve, reject) => {
     const waiting = new Map();
+    const encoder = new TextEncoder();
     const timer = setTimeout(() => { socket.close(); reject(Error('connect')); }, 10_000);
     socket.onclose = socket.onerror = () => {
       clearTimeout(timer);
@@ -28,7 +29,7 @@ function session(socket) {
     socket.onmessage = ({ data }) => {
       try {
         const response = JSON.parse(data);
-        waiting.get(response.id)?.done(response);
+        waiting.get(response.id)?.done(response, data);
       } catch {
         socket.close();
       }
@@ -37,7 +38,7 @@ function session(socket) {
       clearTimeout(timer);
       resolve({
         close() { socket.close(); },
-        send(frame, timeout) {
+        send(frame, timeout, traffic) {
           return new Promise((ok, fail) => {
             if (socket.readyState !== 1) return fail(Error('closed'));
             const finish = callback => value => {
@@ -46,8 +47,23 @@ function session(socket) {
               callback(value);
             };
             const deadline = setTimeout(finish(fail), timeout);
-            waiting.set(frame.id, { done: finish(ok), fail: finish(fail) });
-            socket.send(JSON.stringify(frame));
+            waiting.set(frame.id, {
+              done(response, data) {
+                if (traffic) {
+                  traffic.download_bytes += encoder.encode(data).length;
+                  traffic.exchanges++;
+                }
+                finish(ok)(response);
+              },
+              fail: finish(fail),
+            });
+            const text = JSON.stringify(frame);
+            try {
+              socket.send(text);
+              if (traffic) traffic.upload_bytes += encoder.encode(text).length;
+            } catch (error) {
+              finish(fail)(error);
+            }
           });
         },
       });
@@ -83,8 +99,19 @@ async function browser(port) {
       objectId, functionDeclaration: fn, arguments: values.map(value => ({ value })), returnByValue: true,
     }, timeout);
     return {
-      async send(frame, timeout) {
-        return (await call('function(f,t){return this.send(f,t)}', [frame, timeout], timeout + 1000)).value;
+      async send(frame, timeout, traffic) {
+        // Count on the wallet socket before Chromium re-encodes the reply for CDP.
+        const { value } = await call(`async function(f,t,c) {
+          try { return { reply: await this.send(f,t,c), traffic: c }; }
+          catch { return { traffic: c }; }
+        }`, [frame, timeout, traffic && { upload_bytes: 0, download_bytes: 0, exchanges: 0 }], timeout + 1000);
+        if (traffic) {
+          traffic.upload_bytes += value.traffic.upload_bytes;
+          traffic.download_bytes += value.traffic.download_bytes;
+          traffic.exchanges += value.traffic.exchanges;
+        }
+        if (!value.reply) throw Error('connection');
+        return value.reply;
       },
       async close() {
         try { await call('function(){this.close()}', [], 2000); } finally { control.close(); }
@@ -134,7 +161,7 @@ export async function connect({ proxy, port, trace, dryRun = false }) {
       if (timing) timing.start_ms = row.start_ms;
       let reply;
       try {
-        reply = await socket.send({ version: VERSION, id, method, params }, write ? SUBMIT_MS : READ_MS);
+        reply = await socket.send({ version: VERSION, id, method, params }, write ? SUBMIT_MS : READ_MS, timing?.traffic);
       } catch {
         throw new Failure(method + ' lost its reply');
       } finally {
