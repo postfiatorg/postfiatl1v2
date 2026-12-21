@@ -4,12 +4,11 @@ The source repository is public. The current network posture remains a
 controlled-testnet implementation; publication does not promote the software to
 mainnet or authorize real-value custody.
 
-The devnet's Solana route holds real USDC in a capped vault on Solana
-mainnet, and since 23 November 2026 pfUSDC can be withdrawn back to Solana. This is a
-controlled devnet with small caps; there is no public announcement of Solana
-withdrawals ([handoff of 25 November](../status/handoff-2026-11-25.md)). Since
-26 November Solana deposits and both withdrawal paths are open only during a
-daily proving session ([handoff of 26 November](../status/handoff-2026-11-26.md)).
+The [testnet-1 bridge](../status/network-status.md#usdc-bridges) uses real
+USDC on Solana mainnet. One deposit and withdrawal through Task Node were
+observed on 20 December 2026. The new vault and verifier require route
+renewal each Solana epoch. The old devnet's daily proving schedule and
+withdrawal limits do not establish current availability.
 
 ## Controlled-Testnet Facts
 
@@ -31,8 +30,8 @@ Public launch adds:
 - custodian/exchange workflows;
 - public benchmark packets for throughput claims.
 
-Transactional indexed storage is implemented and active on the controlled
-devnet; its G5 offline packet is bound to the October 21 binary, and G6 was
+Transactional indexed storage was active on the earlier controlled
+devnet. Its G5 offline packet is bound to the October 21 binary, and G6 was
 then open ([State And Storage](../architecture/state-and-storage.md)). Whether
 either was repeated for the releases of 21 to 24 November is not recorded here.
 A separate software signer process with a durable double-sign guard is

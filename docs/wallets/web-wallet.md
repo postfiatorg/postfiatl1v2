@@ -10,6 +10,20 @@ wallet behavior. The implementation details below are sourced from
 `docs/specs/web-wallet.md`, `wallet-web/RPC_ROOT_CAUSE.md`, the live memo
 blocker evidence file, and the code under `wallet-web/src/`.
 
+## Task Node NFT minting on testnet-1
+
+**Blocked as of 21 December 2026.** The `r14` release added
+`mempool_submit_signed_nft_transaction_finality` ([#831](https://github.com/postfiatorg/postfiatl1v2/pull/831)).
+Live minting remains untested. The [operator report](https://github.com/postfiatorg/postfiatl1v2/pull/841)
+lists two blockers from the 20 December review.
+
+- **Finding 01.** An earlier queued mint from the same sender can make a
+  later submission look like a failure while it waits.
+- **Finding 02.** A report write can fail after the mint succeeded.
+
+Keep live minting disabled pending both fixes. Check the transaction and
+receipt before retrying an ambiguous submission.
+
 ## NFT migration boundary (2026-11-30)
 
 Reported in the owner's handoff: Task Node's Profile → Portraits screen
@@ -74,8 +88,8 @@ The optional HTTPS dev cert paths are controlled by:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `VITE_HTTPS_KEY` | `/tmp/vite-key.pem` | HTTPS private key for Vite dev. |
-| `VITE_HTTPS_CERT` | `/tmp/vite-cert.pem` | HTTPS certificate for Vite dev. |
+| `VITE_HTTPS_KEY` | Unset | HTTPS private key for Vite dev. |
+| `VITE_HTTPS_CERT` | Unset | HTTPS certificate for Vite dev. |
 
 `wallet-proxy/server.js` accepts these environment variables:
 

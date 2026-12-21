@@ -5,12 +5,12 @@ deposits and withdrawals on Post Fiat L1. It covers transparent (non-shielded)
 accounts only. It describes what the code does today and lists the gaps that
 must close before a real-value integration.
 
-!!! warning "Devnet only"
+!!! warning "Controlled testnet"
 
-    The only running network is the controlled devnet `postfiat-wan-devnet-2`,
-    run by six Foundation-administered validators. It is not a production
-    mainnet, no public testnet is open, and the software has not been
-    externally audited. Do not hold customer funds on it. Current facts are on
+    Six validators run `r15` on `postfiat-testnet-1` as of 21 December 2026.
+    The network restarted from block 0 on 16 December. Verify the full
+    genesis hash before reconciling history. Do not hold customer funds
+    on this unaudited test network. See
     [Network Status](../status/network-status.md).
 
 For the full integration plan written for Coinbase, with roadmap, audit plan and
@@ -36,7 +36,11 @@ comparisons, see the
 ## Running a node
 
 An exchange would normally run its own node and never trust a third-party RPC
-for crediting. **Access update, 2026-11-30:**
+for crediting. On testnet-1, verify the [account history index](../runbooks/account-tx-index.md#testnet-1-read-replicas)
+on every read replica before reconciling deposits.
+
+**Devnet-2 history, 2026-11-30.** These snapshot and access details apply
+only to that network.
 
 - The controlled devnet `postfiat-wan-devnet-2` remains closed to outside
   voting validators; public reads do not grant voting admission
@@ -405,8 +409,7 @@ atoms, and the last 10 atoms of an account cannot be withdrawn.
 These are recorded limits, not hidden ones. Each must be closed or accepted
 before real customer funds are involved.
 
-1. **No production network.** Only a controlled devnet exists, run by one
-   organization's six validators. Gate Zero (Z1–Z3) is open
+1. **No production network.** Testnet-1 is a controlled test network. Gate Zero (Z1–Z3) is open
    ([Testnet Path](../status/testnet-path.md)).
 2. **No external audit.** 16 of 21 release gates were open in the 2026-09-01 inventory, including validator
    key custody, specialist review and launch authority

@@ -116,12 +116,10 @@ postpone a height that has not been reached.
 
 ## pfUSDC From Ethereum And Solana
 
-USDC locked in the Ethereum or the Solana vault is credited as pfUSDC on
-`postfiat-wan-devnet-2`; each source mints its own pfUSDC series with its own
-backing ([Glossary](../start/glossary.md#pfusdc)). Both routes are part of the
-controlled devnet. Solana deposits and withdrawals run with small caps and
-have not been announced publicly; the limits are on
-[Network Status](../status/network-status.md#usdc-bridges).
+On `postfiat-testnet-1`, only the Solana route supports deposits and
+withdrawals. It uses a new vault and verifier and needs renewal each Solana
+epoch. Treat each source series and backing bucket separately. The Ethereum
+path below describes code only. See [Network Status](../status/network-status.md#usdc-bridges).
 
 - **Solana deposit.** A proof of the Solana vault deposit is applied with the
   `solana_bridge_proof_v1` operation and credits the Solana series
@@ -132,8 +130,7 @@ have not been announced publicly; the limits are on
   (`crates/execution/src/nav_vault_asset_execution.rs`).
 - **Withdrawal.** The holder signs `vault_bridge_burn_to_redeem` (owner, asset,
   bucket, amount, destination); a payout service pays on the source chain and
-  the validators settle it. Since block 1890 each validator reviews a Solana
-  settlement itself before it signs. One withdrawal spends one deposit batch
+  the validators settle it. One withdrawal spends one deposit batch
   (bucket).
 - **Reads.** `vault_bridge_status` (buckets, deposits, redemptions) and
   `vault_bridge_route` ([RPC Method Coverage](../rpc/method-coverage.md)).

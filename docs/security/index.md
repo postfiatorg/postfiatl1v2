@@ -14,30 +14,20 @@ infrastructure." The whitepaper uses the same boundary: its "demonstrated"
 results are records the project produced itself, and it states: "Neither word
 means independently audited" ([Whitepaper](../whitepaper.md)).
 
-The only running network is a controlled devnet run by six
-Foundation-administered validators
-([Network Status](../status/network-status.md)). On 30 November 2026 all six
-answered at height 2059 with one state root and tip, build `9f04bf2a`.
-The binary hash matches `v0.5.0-devnet2`, built from a commit on `main`
-([Current State](../status/chain-state-current.md)).
+On 21 December 2026, six validators ran `r15` on the controlled network
+`postfiat-testnet-1` ([Network Status](../status/network-status.md)).
+The [30 November fleet read](../status/chain-state-current.md#devnet-2-history)
+covered the earlier devnet-2 deployment.
 The [release notes](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2)
 disclose that one person holds all three release keys: two signatures do
 not prove independent approval. Agreement and a verified deployment manifest
 are not an external audit or a fresh full-state verification.
 
-Since 23 November 2026 the devnet also carries USDC between Solana mainnet and
-pfUSDC in both directions, under small caps: one withdrawal burns from one backing
-bucket (one pfUSDC series), withdrawals below 0.30 USDC are refused, and on 24 November the vault
-accepted 25 USDC more (same handoff). Since 26 November deposits and withdrawals are
-proved, and so open, only during a daily proving session
-([Network Status](../status/network-status.md#usdc-bridges)). No live cancel-and-refund run is recorded in the cited 26 November handoff;
-this status/server_info-only pass did not test one. No external audit of the Solana vault, deposit
-programs or exit verifier is recorded in this repository; the
-[Bridge Audit Map](../status/bridge-audit-map.md) records what public source
-reproduces. The [handoff of 23 November](../status/handoff-2026-11-23.md)
-reported public shielded submission disabled. On 30 November this pass did
-not re-read that setting; the rollout script includes private-action admission
-flags, which are not evidence that every shielded submission path is enabled.
+On 20 December, a [Solana USDC deposit and withdrawal](../status/network-status.md#usdc-bridges)
+were observed through Task Node. The [November audit map](../status/bridge-audit-map.md)
+covers the old programs. No external audit of the new vault or verifier is
+recorded here. [Privacy and private swaps](../privacy/overview.md) remain
+unverified following the 16 December restart.
 
 ## Planned and requested reviews
 

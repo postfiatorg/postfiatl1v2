@@ -1,5 +1,12 @@
 # Bridge audit map
 
+!!! warning "Historical programs only"
+
+    The November addresses, hashes and reproduction results below belong to
+    devnet-2. Testnet-1 uses a new Solana vault and exit verifier. This audit
+    does not cover those deployments. See [current bridge status](network-status.md#usdc-bridges)
+    for deposits, withdrawals and per-epoch renewal.
+
 !!! note "2026-11-30: dated updates since this audit"
 
     This page is the audit of 21 November 2026 (Post Fiat height 1739); its tables are unchanged.

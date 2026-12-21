@@ -1,14 +1,33 @@
 # PostFiat L1 Current State
 
-The fleet row records the direct read of 30 November 2026. Earlier observations
-below retain their own timestamps, roots and binary hashes; they are history,
-not claims about the current deployment.
+## Testnet-1 on 21 December 2026
+
+The [21 December operator report](https://github.com/postfiatorg/postfiatl1v2/pull/841)
+records six validators on `r15` at height **4,376** with one state root at
+01:31 UTC. The release corresponds to public source
+[`d288ff67`](https://github.com/postfiatorg/postfiatl1v2/commit/d288ff67cc8d593c1287bb7af4970915d140f8b9).
+This summary uses that report. It includes no new binary comparison or RPC probe.
+
+| Date (UTC) | Event on `postfiat-testnet-1` |
+| --- | --- |
+| 16 December | The network restarted from block 0. Earlier heights and asset registrations belong to a different history. |
+| 18 December | Block production resumed after the FastPay rollback fix ([#824](https://github.com/postfiatorg/postfiatl1v2/pull/824)). |
+| 19 December | Operators completed the interrupted bootstrap. The asset, bridge and Solana amendments were filed at 2,478 and NAV safety at 2,484. They restored pfUSDC, B24 and BMNRC, FastSwap at 2,501 and the Solana route at 2,562. A Solana deposit was credited at 2,570. |
+| 20 December | Solana exit registration spanned blocks 3,006 and 3,013. The Task Node round trip included a withdrawal settled at 4,069. Two FastPay rewards were confirmed on a validator. |
+
+The first B24 reading was reported at blocks 2,505–2,506. The BMNRC service
+log reported finalization for 21 December. See [NAVCoins](../navcoins/index.md#today)
+for the evidence and price limits and [Network Status](network-status.md) for
+bridge renewal, replica requirements and outstanding blockers.
+
+Each row below is specific to its chain and date. The devnet-2 Cobalt
+observation cannot establish testnet-1 authority.
 
 <!-- component-observations -->
 
 | Component and evidence | Chain / height | Last observed | Result |
 | --- | --- | --- | --- |
-| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 2059 | 2026-11-30 04:23:40–04:24:51 UTC | Six validators on v0.5.0-devnet2, one tip and state root |
+| [Validator release](https://github.com/postfiatorg/postfiatl1v2/pull/841) | postfiat-testnet-1 / 4376 | 2026-12-21 01:31 UTC | Six validators on r15, one state root |
 | [Validator-trust authority](https://github.com/postfiatorg/postfiatl1v2/blob/003af00011c6af086f14f4d4017e450a11eaf45f/docs/governance/cobalt.md#current-controlled-devnet-state) | postfiat-wan-devnet-2 / 924 | 2026-08-26 06:35:50 UTC | Cobalt last verified active for validator trust |
 | [Lane-export proof identity](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45938002025) | Source build / n/a | 2026-11-27T04:22:33Z | Unverified (workflow failure, comparison failure) |
 
@@ -16,7 +35,9 @@ not claims about the current deployment.
 
 <!-- /component-observations -->
 
-Updated: `2026-11-30T04:24:51Z` (read-only `status` and `server_info` on all six validators).
+## Devnet-2 history
+
+The last direct fleet read in this archive was at `2026-11-30T04:24:51Z` (read-only `status` and `server_info` on all six validators).
 
 Latest deployment receipt on this
 page: `2026-10-30T11:21:09Z`, release `vote-records-20261030`, tip 1168; none is
@@ -24,8 +45,6 @@ recorded here for the releases of 19 to 26 November. The dated rollout records
 below retain their original observations. Their links into `release/*`
 branches on GitHub no longer resolve: those branches were archived and deleted
 on 21 November ([Master State](master-state.md#the-archive)).
-
-Status: **canonical operational-state reference**
 
 !!! note "2026-11-30: fleet read at height 2059, release `v0.5.0-devnet2`"
 
@@ -1521,7 +1540,7 @@ at block 26094220.
 | 28703 | `eth.drpc.org` | Unit `navcoin-ethereum-archive-rpc-20260907.service` on all six | HTTP 200, non-empty code |
 
 - On validators 0 and 2–5, the hand-started 28701 and 28702 processes run
-  `/tmp/a666-https-jsonrpc-loopback-proxy.py` inside root login-session scopes.
+  the temporary `a666-https-jsonrpc-loopback-proxy.py` script inside root login-session scopes.
   That file no longer exists, so these relays do not survive a reboot.
 - 28703 is the only relay that answers archive reads.
 - At this observation, `scripts/a666-mainnet-return-import.sh` and
@@ -1619,7 +1638,7 @@ blocks 1104–1115 over read-only RPC on validator-1 (`blocks`, `tx`,
 At 09:41–09:45Z the loopback relays `127.0.0.1:28701` (publicnode) and
 `127.0.0.1:28702` (drpc) on validators 0, 2, 3, 4 and 5 were moved from
 hand-started python3 processes, which ran from the deleted
-`/tmp/a666-https-jsonrpc-loopback-proxy.py` and would not survive a reboot, to the
+the temporary `a666-https-jsonrpc-loopback-proxy.py` script and would not survive a reboot, to the
 enabled units `navcoin-ethereum-rpc-28701.service` and
 `navcoin-ethereum-rpc-28702.service` in `/etc/systemd/system` (`Restart=always`,
 `/opt/postfiat/route-tools/navcoin-20260907/https-jsonrpc-loopback-proxy.py
