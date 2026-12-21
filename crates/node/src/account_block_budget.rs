@@ -189,6 +189,13 @@ pub(super) fn block_effects(
     bounded_block_effects(store, genesis, ledger, shielded, batch, supplied, certified)
 }
 
+/// The effects the one-at-a-time tries of one proposal may check in all. Each
+/// try checks every effect kept so far again, so without this bound a declined
+/// offer costs the square of its length and the proposer misses its round. An
+/// effect the bound leaves out stays carried over for a later block.
+const MAX_CARRIED_OVER_RETRY_CHECKS: usize =
+    2 * postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK;
+
 /// A proposer adds carried-over effects to its local selection only while the
 /// list passes the check every peer runs on the proposal. Peers never demand
 /// these effects, so a step that fails is left out and the others are still
@@ -240,12 +247,18 @@ fn offer_carried_over_effects(
     }
     let (mut kept, mut kept_ledger) = (local, local_ledger);
     if let Some(parent) = parent {
+        let mut checked = 0;
         for step in carried.iter().take(max) {
             if kept.len() >= max {
                 break;
             }
+            let tried = with_offered(&kept, [step]);
+            checked += tried.len();
+            if checked > MAX_CARRIED_OVER_RETRY_CHECKS {
+                break;
+            }
             let mut candidate = parent.clone();
-            if let Some(effects) = offer(&with_offered(&kept, [step]), &mut candidate) {
+            if let Some(effects) = offer(&tried, &mut candidate) {
                 (kept, kept_ledger) = (effects, candidate);
             }
         }

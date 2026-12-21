@@ -536,6 +536,84 @@ fn a_failing_carried_over_fastpay_step_does_not_keep_a_valid_one_out() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Twenty transfers and an unwrap of the last transfer's input missed a block,
+/// so the whole offer fails late, at whichever of that pair comes second. Each
+/// one-at-a-time try checks every step kept so far again: 15 tries check
+/// 1 + 2 + ... + 15 = 120 steps, and a 16th would pass the bound of 128. So
+/// the proposal carries the first 15 steps (without the bound it made 21 tries
+/// and carried 20), every validator accepts it, and the others wait for a later
+/// block.
+#[test]
+fn a_declined_carried_over_offer_checks_a_bounded_number_of_steps() {
+    const TRANSFERS: usize = 20;
+    const BOUNDED_TRIES: usize = 15;
+    let ids = (0..TRANSFERS)
+        .map(|index| format!("{ACTIVE_INPUT_ID}-{index:02}"))
+        .collect::<Vec<_>>();
+    let (root, dirs, owner) = active_fastpay_fixture_with_inputs(
+        unique_test_dir("postfiat-fastpay-bounded-retries"),
+        0,
+        ACTIVE_INPUT,
+        &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        true,
+    );
+    let mut transfers = ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let mut order = active_fastpay_order(&dirs, ACTIVE_INPUT);
+            order.inputs[0].id = id.clone();
+            // Another nonce per step, so no two steps create the same output.
+            order.nonce += index as u64;
+            let transfer = active_fastpay_transfer_of_order(&dirs, &owner, order);
+            take_fastpay_step(&dirs[..1], &transfer);
+            transfer
+        })
+        .collect::<Vec<_>>();
+    transfers.sort_by_key(|transfer| transfer.order.recovery.lock_id.clone());
+    let last = transfers.last().unwrap();
+    let unwrap = active_fastpay_unwrap(&dirs, &owner, last);
+    NextBlock::certify(&root, &dirs, 5, "omitting-transfers").commit(&dirs);
+    owned_unwrap_apply_v3(
+        NodeOptions {
+            data_dir: dirs[0].clone(),
+        },
+        &serde_json::to_string(&unwrap).unwrap(),
+        "validator-0",
+    )
+    .unwrap();
+    NextBlock::certify(&root, &dirs, 5, "omitting-unwrap").commit(&dirs);
+    let unwrap_lock = unwrap.order.recovery.lock_id.clone();
+    let mut offered = transfers
+        .iter()
+        .map(|transfer| transfer.order.recovery.lock_id.clone())
+        .chain([unwrap_lock.clone()])
+        .collect::<Vec<_>>();
+    offered.sort();
+    assert_eq!(carried_over_locks(&dirs[0]), offered);
+
+    let offering = NextBlock::certify(&root, &dirs, 0, "offering");
+    let (kept, waiting) = offered.split_at(BOUNDED_TRIES);
+    assert_eq!(offering.locks(), kept);
+    for dir in &dirs {
+        offering
+            .vote_check(dir)
+            .expect("every validator accepts the bounded offer");
+    }
+    offering.commit(&dirs);
+    // A kept unwrap spends the last transfer's input, so that transfer is gone.
+    let spent = kept
+        .contains(&unwrap_lock)
+        .then(|| last.order.recovery.lock_id.clone());
+    let still_carried = waiting
+        .iter()
+        .filter(|lock| Some(*lock) != spent.as_ref())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(carried_over_locks(&dirs[0]), still_carried);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A step that missed a block and a step taken at the current tip go into one
 /// block, in lock order, and every validator accepts it.
 #[test]
