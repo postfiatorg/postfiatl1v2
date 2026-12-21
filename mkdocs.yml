@@ -44,6 +44,7 @@ exclude_docs: |
   !status/live-network-performance-20261215.md
   !status/normal-payment-forwarding-20261217.md
   !status/link-signature-cause-test-20261218.md
+  !status/session-copies-25-validators-20261221.md
   !status/feature-payments-20261216.md
   !status/feature-payments-20261217.md
   !status/payment-performance-plan-20261217.md
@@ -331,6 +332,7 @@ nav:
       - Live Network Performance: status/live-network-performance-20261215.md
       - Normal Payment Forwarding: status/normal-payment-forwarding-20261217.md
       - Link Signature Cause Test: status/link-signature-cause-test-20261218.md
+      - Session Copies on 25 Validators: status/session-copies-25-validators-20261221.md
       - Payment Confirmation Times: status/feature-payments-20261216.md
       - Payment Times on 17 December: status/feature-payments-20261217.md
       - Payment Performance Plan: status/payment-performance-plan-20261217.md

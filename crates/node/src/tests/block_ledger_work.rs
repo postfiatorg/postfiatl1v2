@@ -43,6 +43,20 @@ fn select_transfer(dir: &Path, expected: &Path) {
     assert_eq!(selected, read_batch_file(expected).unwrap());
 }
 
+// The measured child hands its reads from one request to the next only while
+// no other file of its database is closed after writing. This process keeps
+// the database it closed last open for its own next request, and any test
+// running beside this one closes it at an unknown moment by opening a store,
+// which costs the child one cold read. Opening a scratch store here closes it
+// before the child starts.
+fn release_idle_reads(store: &NodeStore, root: &Path) {
+    drop(
+        store
+            .open_transactional_store_at(root.join("idle-reads-release"))
+            .unwrap(),
+    );
+}
+
 /// Start each measured role in a fresh validator process. In particular the
 /// voter cannot inherit the proposer's execution result or a redb handle.
 #[test]
@@ -122,6 +136,7 @@ fn block_work_is_constant_as_the_ledger_grows() {
         for (role, dir) in [("voter", &dirs[1]), ("proposer", source)] {
             let parent = NodeStore::new(dir);
             let before = parent.read_block_ledger().unwrap();
+            release_idle_reads(&parent, &root);
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--ignored",

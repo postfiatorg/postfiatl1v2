@@ -51,6 +51,14 @@ The [25-machine results](results/2026-12-18/spread-25-link-signature/) follow th
 - Each row in `sends.jsonl` groups the admitting validator's first attempt per peer, its repeat attempts and other validators' sends under `first`, `repeat` and `other`. Each attempt is `[ok, key_lookup_ms, sign_ms, connect_ms, write_ms, answer_ms]`. Pool attempts before taking the median.
 - `empty-rounds.jsonl` has the 20 scheduled empty rounds. Both this file and the payment timelines give `round_ms` through return and `phase_split` through logging. Use the former for the gap calculation.
 
+## Session copies on 21 December 2026
+
+The [25-machine results](https://github.com/postfiatorg/postfiatl1v2/tree/main/benchmarks/feature-payments/results/2026-12-21/spread-25-session-copies) follow the [report](../../docs/status/session-copies-25-validators-20261221.md) in run order. The `note` in `measurements.jsonl` identifies each series (`OFF1`, `ON1`, `E`, `ON2`, `OFF2`). Pool the two series for each setting by individual payment time and use nearest rank for the median and percentiles.
+
+- Join `samples.jsonl`, `timeline.jsonl` and `sends.jsonl` by payment number `id` (1–100). Add `clock_offset_ms` to the client start time in milliseconds to compare it with proposer timestamps.
+- In `sends.jsonl`, `first`, `repeat` and `other` group attempts as on 18 December. Each attempt is `[ok, key_lookup_ms, sign_ms, connect_ms, write_ms, answer_ms, path, attempt, queue_wait_ms, gate_wait_ms, total_ms, sent, received]`. The last two flags indicate matching send and receive logs.
+- `empty-rounds.jsonl` contains the 20 scheduled heartbeats. For both empty and payment rounds, `round_ms` ends at return and `phase_split` ends at logging.
+
 ## Durable FastPay clock
 
 Add `--cert` for transfers on a proxy with `FASTPAY_CERTIFY_ENABLED=true`.
