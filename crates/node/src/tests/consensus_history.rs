@@ -4161,8 +4161,8 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
     assert!(verified.verified);
     assert_eq!(verified.block_count, 1);
 
-    // Also verify archived payload receipt count for a storage-commitment activation batch
-    // (1 authorization amendment + 1 activation record -> 1 receipt, not 2).
+    // Genesis already sets ordered history v2 at height 1. Replay must reject
+    // another activation even when the binding and receipt count are correct.
     let mut activation = postfiat_types::StorageCommitmentActivationRecordV1 {
         schema: postfiat_types::STORAGE_COMMITMENT_ACTIVATION_SCHEMA_V1.to_string(),
         feature_id: postfiat_types::STORAGE_COMMITMENT_FEATURE_ID_V1.to_string(),
@@ -4187,8 +4187,25 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
     activation.activation_id = activation.expected_activation_id().unwrap();
     let act_amendment = sign_amendment("storage-act", activation.authorization_kind(), 5, 2);
     activation.authorization_amendment_id = act_amendment.amendment_id.clone();
-    let act_batch =
-        build_storage_commitment_activation_batch(&genesis, act_amendment, activation).unwrap();
+    let mut act_batch = GovernanceActionBatch::with_storage_commitment_activation(
+        String::new(),
+        act_amendment,
+        activation,
+    );
+    act_batch.batch_id =
+        consensus_artifacts::storage_commitment_action_batch_id(&genesis, &act_batch).unwrap();
+    for result in [
+        verify_governance_action_batch_id(&genesis, &act_batch),
+        verify_archived_governance_action_batch_id(&genesis, &act_batch),
+    ] {
+        let error = result.expect_err("activation conflicts with genesis");
+        assert!(
+            error
+                .to_string()
+                .contains("storage_activation_genesis_conflict"),
+            "{error}"
+        );
+    }
     let act_payload_json = serde_json::to_string(&act_batch).unwrap();
     let act_entry = BatchArchiveEntry {
         batch_kind: BATCH_KIND_GOVERNANCE.to_string(),
@@ -4206,13 +4223,12 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
     act_block.header.batch_kind = BATCH_KIND_GOVERNANCE.to_string();
     act_block.header.batch_id = act_batch.batch_id.clone();
     act_block.header.receipt_count = 1;
-    verify_archived_payload(&genesis, &act_block, &act_entry)
-        .expect("storage-commitment activation archived payload verifies with receipt_count=1");
-    act_block.header.receipt_count = 2;
     let error = verify_archived_payload(&genesis, &act_block, &act_entry)
-        .expect_err("double-counted activation receipt_count=2 must be refused");
+        .expect_err("archive must enforce the genesis activation");
     assert!(
-        error.to_string().contains("does not match receipt count"),
+        error
+            .to_string()
+            .contains("storage_activation_genesis_conflict"),
         "{error}"
     );
 
