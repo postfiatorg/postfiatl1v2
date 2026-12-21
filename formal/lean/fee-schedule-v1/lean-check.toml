@@ -1,7 +1,7 @@
 # Refresh: scripts/check-lean-formal-proofs --print-theorems formal/lean/fee-schedule-v1
 allow = []
 executables = ["fee_schedule_v1_check"]
-spec_sha256 = "346b882675d1944f386af3bf78d8f4e9706698a7b0a0f80c281cbd1ee9629115"
+spec_sha256 = "3a4da09a2e8b9eaec1316c64a8f6718c8fd3337d2d8c5384db53d05f19646710"
 
 [sources]
 "benchmarks/fee-sizing/provisional-shapes-20261215.jsonl" = "843a934a15e3d5c4f060e035c228a8f61258392f5ab0ccc5bf1124d50c028f91"
@@ -9,7 +9,7 @@ spec_sha256 = "346b882675d1944f386af3bf78d8f4e9706698a7b0a0f80c281cbd1ee9629115"
 "crates/execution/tests/lean_fee_schedule_v1_conformance.rs" = "ed51e17e123e86dfee44dff5b15795a5baa514ac8529bea09e2eba23dd03005c"
 "crates/node/src/fee_schedule_v1.rs" = "9459ab3f05791f32498ed5a09779ddf7427cef0ddaad0a2c07f5c3ceb22d920e"
 "crates/types/src/core_chain.rs" = "0779beb81c591415ce814d8030a06e3dee73f05a6cc8edae26bcc1d661a1e4c9"
-"docs/specs/fee-schedule-v1.md" = "346b882675d1944f386af3bf78d8f4e9706698a7b0a0f80c281cbd1ee9629115"
+"docs/specs/fee-schedule-v1.md" = "3a4da09a2e8b9eaec1316c64a8f6718c8fd3337d2d8c5384db53d05f19646710"
 
 [theorems]
 "FeeScheduleV1.admitBlockTx_preserves_budgets" = "d5c307e06f46807d5c26ad65bea137f045615751b516b6999fc741e59704e1bb"

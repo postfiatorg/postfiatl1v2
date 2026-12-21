@@ -447,6 +447,7 @@ where
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FastPayFeeSchedule {
     pub activation: Option<u64>,
+    pub corrections: Option<u64>,
     pub pruning: Option<u64>,
 }
 
@@ -454,6 +455,7 @@ impl FastPayFeeSchedule {
     pub fn resolve(genesis: &Genesis, governance: &postfiat_types::GovernanceState) -> Self {
         Self {
             activation: postfiat_types::fee_schedule_v1_activation_height(genesis, governance),
+            corrections: governance.fee_schedule_v2_activation_height(),
             pruning: postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
         }
     }
@@ -461,6 +463,7 @@ impl FastPayFeeSchedule {
     fn from_rules(rules: AssetExecutionCompatibility) -> Self {
         Self {
             activation: rules.fee_schedule_v1_activation_height,
+            corrections: rules.fee_schedule_v2_activation_height,
             pruning: rules.fastpay_pruning_v1_activation_height,
         }
     }
@@ -469,12 +472,24 @@ impl FastPayFeeSchedule {
         self.activation.is_some_and(|a| a > 0 && height >= a)
     }
 
+    /// New votes must cover the settlement floor even if the proposed order
+    /// starts earlier. Only an already signed quorum can use the migration.
+    pub fn for_vote(self) -> Self {
+        Self { corrections: None, ..self }
+    }
+
+    fn requires_floor(self, height: u64, valid_from: u64) -> bool {
+        self.active(height)
+            && (!self.corrections.is_some_and(|h| h > 0 && height >= h)
+                || self.active(valid_from))
+    }
+
     pub fn check_transfer(
         self,
         cert: &postfiat_types::OwnedTransferCertificateV3,
         height: u64,
     ) -> Result<u64, OwnedTransferError> {
-        if !self.active(height) {
+        if !self.requires_floor(height, cert.order.recovery.valid_from_height) {
             return Ok(0);
         }
         self.check(
@@ -499,7 +514,7 @@ impl FastPayFeeSchedule {
         cert: &postfiat_types::OwnedUnwrapCertificateV3,
         height: u64,
     ) -> Result<u64, OwnedTransferError> {
-        if !self.active(height) {
+        if !self.requires_floor(height, cert.order.recovery.valid_from_height) {
             return Ok(0);
         }
         self.check(

@@ -896,10 +896,11 @@ mod tests {
         };
         order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
         let signing_bytes = crate::owned_transfer_v3_signing_bytes(&order);
-        let owner_signature = ml_dsa_65_sign_with_context(
+        let owner_signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context_seed(
             &owner.private_key,
             &signing_bytes,
             crate::OWNED_TRANSFER_CONTEXT_V3,
+            &[1; 32],
         )
         .expect("owner signature");
         let signed = SignedOwnedTransferOrderV3 {
@@ -912,10 +913,11 @@ mod tests {
             .map(|(validator_id, keypair)| OwnedTransferVote {
                 validator_id: validator_id.clone(),
                 signature_hex: bytes_to_hex(
-                    &ml_dsa_65_sign_with_context(
+                    &postfiat_crypto_provider::ml_dsa_65_sign_with_context_seed(
                         &keypair.private_key,
                         &signing_bytes,
                         crate::OWNED_TRANSFER_CONTEXT_V3,
+                        &[2; 32],
                     )
                     .expect("validator signature"),
                 ),
@@ -948,10 +950,66 @@ mod tests {
     }
 
     #[test]
+    fn fastpay_fee_activation_replay() {
+        let (initial, certificate, signed) = fastpay_ordered_recovery_fixture("fee-replay");
+        let reveal = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+                certificate: FastPayCertificateV1::Transfer(certificate),
+            },
+        };
+        let decide = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+                request: FastPayRecoveryDecisionRequestV1 {
+                    schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                    submitted_at_height: 110,
+                    signed_order: FastPaySignedOrderV1::Transfer(signed),
+                    cancel_attestations: vec![],
+                },
+            },
+        };
+        let replay = |activation, corrections: Option<u64>| {
+            let rules = crate::AssetExecutionCompatibility::strict()
+                .with_fee_schedule_v1_activation_height(Some(activation))
+                .with_fee_schedule_v2_activation_height(corrections);
+            let mut ledger = initial.clone();
+            let mut run = |tx, height| {
+                execute_fastlane_primary_transaction_with_compatibility(
+                    &mut ledger,
+                    tx,
+                    height,
+                    rules,
+                )
+            };
+            let first = run(&reveal, 106);
+            let last = run(&decide, 110);
+            (first, last, ledger)
+        };
+        let legacy = replay(107, None);
+        assert!(legacy.0.accepted);
+        assert_eq!(legacy.1.code, "fee_too_low");
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        // Digest of the serialized replay on the pre-cutover implementation.
+        assert_eq!(
+            postfiat_crypto_provider::hash_hex("fee-replay", &bytes),
+            "0dfa624b905c6d7325514ed9d6e2a4a824a4bf398daa2faa451904991721a030d5c2e855651fe95074ce0f0f62ec7561"
+        );
+        assert_eq!(bytes, serde_json::to_vec(&replay(107, Some(111))).unwrap());
+        for (activation, cutover) in [(101, 101), (107, 110), (110, 101)] {
+            let (first, last, ledger) = replay(activation, Some(cutover));
+            assert!(first.accepted, "{first:?}");
+            assert!(last.accepted, "{last:?}");
+            assert_eq!((last.fee_burned, last.minimum_fee), (1, 0));
+            assert_eq!(ledger.fastpay_version_fences.len(), 1);
+        }
+        assert_eq!(replay(100, Some(101)).0.code, "fee_too_low");
+    }
+
+    #[test]
     fn fee_schedule_v1_fastpay_canonical_certificate_and_pruning() {
         let (mut ledger, mut cert, _) = fastpay_ordered_recovery_fixture("fee-cutover");
         let schedule = crate::FastPayFeeSchedule {
             activation: Some(100),
+            corrections: None,
             pruning: Some(101),
         };
         assert_eq!(schedule.check_transfer(&cert, 99), Ok(0));
@@ -1000,6 +1058,17 @@ mod tests {
         assert_eq!(schedule.check_unwrap(&unwrap, 99), Ok(0));
         assert_eq!(schedule.check_unwrap(&unwrap, 100), Ok(base + 162));
         assert_eq!(schedule.check_unwrap(&unwrap, 101), Ok(base + 20));
+        let migrated = crate::FastPayFeeSchedule {
+            activation: Some(101),
+            corrections: Some(102),
+            ..schedule
+        };
+        assert_eq!(migrated.check_unwrap(&unwrap, 101), Ok(base + 20));
+        assert_eq!(migrated.check_unwrap(&unwrap, 102), Ok(0));
+        assert_eq!(
+            migrated.for_vote().check_unwrap(&unwrap, 102),
+            Ok(base + 20)
+        );
     }
 
     #[test]

@@ -938,6 +938,7 @@ pub struct AssetExecutionRules<'g> {
     pub external_lane_export_root_activation_height: Option<u64>,
     /// Train A governance activation heights (`activation_height.is_some_and(|a| a > 0 && h >= a)`).
     pub fee_schedule_v1_activation_height: Option<u64>,
+    pub fee_schedule_v2_activation_height: Option<u64>,
     pub fastpay_pruning_v1_activation_height: Option<u64>,
     pub fastpay_fee_v1_activation_height: Option<u64>,
     pub nft_scaling_v1_activation_height: Option<u64>,
@@ -1128,6 +1129,7 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
             fee_schedule_v1_activation_height: None,
+            fee_schedule_v2_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
@@ -1189,6 +1191,7 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
             fee_schedule_v1_activation_height: None,
+            fee_schedule_v2_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
@@ -1250,6 +1253,7 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
             fee_schedule_v1_activation_height: None,
+            fee_schedule_v2_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
@@ -1311,6 +1315,7 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
             fee_schedule_v1_activation_height: None,
+            fee_schedule_v2_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
@@ -1372,6 +1377,7 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
             fee_schedule_v1_activation_height: None,
+            fee_schedule_v2_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
@@ -1568,6 +1574,19 @@ impl<'g> AssetExecutionRules<'g> {
     ) -> Self {
         self.fee_schedule_v1_activation_height = activation_height;
         self
+    }
+
+    pub const fn with_fee_schedule_v2_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fee_schedule_v2_activation_height = activation_height;
+        self
+    }
+
+    pub fn fee_schedule_v2_active(&self, height: u64) -> bool {
+        self.fee_schedule_v1_active(height)
+            && self.fee_schedule_v2_activation_height.is_some_and(|h| h > 0 && height >= h)
     }
 
     fn with_fee_schedule_v1_genesis(mut self, genesis: &Genesis) -> Self {

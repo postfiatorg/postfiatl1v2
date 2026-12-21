@@ -246,6 +246,45 @@ fn dex_limit_price_signed_schedule_keeps_genesis_and_reaches_both_execution_path
     }
 }
 
+#[test]
+fn fee_schedule_v2_signed_cutover_requires_v1_and_a_future_height() {
+    let c = chain("fee-schedule", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT;
+    let (batch_file, slot) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule").unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    assert!(slot < 10);
+    assert_eq!(
+        governance_amendment_lifecycle_rejection(&batch.amendments[0], 10).unwrap().0,
+        "invalid_fee_schedule_v2_activation_height"
+    );
+    let before = c.store.read_governance().unwrap();
+    assert_eq!(before.fee_schedule_v2_activation_height(), None);
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(c.store.read_genesis().unwrap(), c.genesis);
+    let governance = c.store.read_governance().unwrap();
+    for rules in [
+        asset_execution_compatibility_for_genesis_and_governance(&c.genesis, &governance),
+        asset_execution_compatibility_with_chain_activation(
+            AssetExecutionCompatibility::strict(),
+            &c.genesis,
+            &governance,
+        ),
+    ] {
+        assert!(!rules
+            .with_fee_schedule_v1_activation_height(None)
+            .fee_schedule_v2_active(10));
+        let active = rules.with_fee_schedule_v1_activation_height(Some(1));
+        assert!(!active.fee_schedule_v2_active(9));
+        assert!(active.fee_schedule_v2_active(10));
+    }
+}
+
 /// Every plain amendment kind the Cobalt validation accepts, in its order, by
 /// constant name (for the source comparison) and by value.
 macro_rules! plain_kind_table {
@@ -275,6 +314,7 @@ plain_kind_table!(
     GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
