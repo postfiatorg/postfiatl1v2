@@ -21,7 +21,7 @@ export CC="$root/scripts/zig-cc"
 export AR="$root/scripts/zig-ar"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$root/scripts/zig-cc"
 
-cargo fmt --all -- --check >"$output_dir/fmt.log" 2>&1
+scripts/check-rustfmt >"$output_dir/fmt.log" 2>&1
 cargo test -p postfiat-node --lib cobalt_shadow --locked -- --nocapture     >"$output_dir/rust-tests.log" 2>&1
 cargo clippy -p postfiat-node --lib --bin postfiat-cobalt-shadow --locked --     -D warnings >"$output_dir/clippy.log" 2>&1
 PYTHONPATH=python python3 -m unittest python.tests.test_cobalt python.tests.test_cobalt_ui -v     >"$output_dir/python-tests.log" 2>&1

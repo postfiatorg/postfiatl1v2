@@ -90,8 +90,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
+      - name: Check Rust formatting including include! targets
+        run: scripts/check-rustfmt
       - name: cargo check
         run: cargo check --workspace --all-targets --locked
       - name: Check keyed ledger projection and journal
