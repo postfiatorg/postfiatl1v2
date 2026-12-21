@@ -1,0 +1,66 @@
+id = "ledger-transitions"
+title = "Ledger transition language"
+kind = "tooling"
+layer = "consensus"
+stage = "spec"
+core = false
+visibility = "community"
+summary = "A proposed typed language for ledger updates. A one-instruction prototype emits Rust for a standalone benchmark and tests when two balance checks can replace a scan."
+depends_on = ["execution-and-state", "ledger-state", "formal-proofs"]
+tasks = ["task_9b59abee63f1c9243a0cb041f9dd2073"]
+proof_not_applicable = "The typed language is a proposal. The benchmark translator runs outside the ledger. The standalone Lean example proves an abstract rule only. A release proof requires a binding to executable semantics."
+
+[spec]
+path = "docs/specs/ledger-transitions-v1.md"
+
+[code]
+paths = ["benchmarks/ledger-transitions"]
+
+[assurance]
+required = ["spec-fact-check"]
+
+[[docs]]
+path = "benchmarks/ledger-transitions/README.md"
+
+[[verification]]
+kind = "Synthetic validation timings and controls"
+path = "benchmarks/ledger-transitions/run.py"
+
+[[verification]]
+kind = "Illustrative Lean rules for unchanged ledger structure"
+path = "benchmarks/ledger-transitions/Effect.lean"
+
+[[research]]
+title = "Rootbit 2.2 comparison methodology"
+url = "https://github.com/SrMessiSOL/rootbit/blob/v2.2.0/compare/README.md"
+kind = "report"
+
+[[research]]
+title = "Existing execution on keyed ledger rows"
+url = "https://github.com/postfiatorg/postfiatl1v2/blob/78a043b6970813dc95d2fddc7556e5e291b92f8c/benchmarks/ledger-engine/README.md"
+kind = "report"
+
+[[research]]
+title = "Payment performance gate report"
+url = "https://github.com/postfiatorg/postfiatl1v2/blob/78a043b6970813dc95d2fddc7556e5e291b92f8c/docs/status/payment-performance-gate-20261218.md"
+kind = "report"
+
+[[research]]
+title = "EIP-2930 optional access lists"
+url = "https://eips.ethereum.org/EIPS/eip-2930"
+kind = "standard"
+
+[[verification]]
+kind = "Nested trustline traversal in the signed handler"
+path = "benchmarks/ledger-transitions/loop_probe.py"
+
+[[verification]]
+kind = "Matched trustline pairs in both validation orders"
+path = "benchmarks/ledger-transitions/order_probe.py"
+
+[[verification]]
+kind = "Ten transfers compiled into a standalone Rust example"
+path = "benchmarks/ledger-transitions/batch_probe.py"
+
+[[docs]]
+path = "docs/plans/active/MILESTONE-ledger-transitions.md"

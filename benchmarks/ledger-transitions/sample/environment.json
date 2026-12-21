@@ -1,0 +1,74 @@
+{
+  "arch": "x86_64",
+  "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+  "commands": {
+    "default": [
+      "cargo",
+      "run",
+      "--release",
+      "--locked",
+      "-j6",
+      "-p",
+      "postfiat-types",
+      "--example",
+      "delta_probe"
+    ],
+    "keyed": [
+      "cargo",
+      "run",
+      "--release",
+      "--locked",
+      "-j6",
+      "-p",
+      "postfiat-types",
+      "--example",
+      "delta_probe",
+      "--features",
+      "keyed-ledger"
+    ],
+    "lines": [
+      "cargo",
+      "run",
+      "--release",
+      "--locked",
+      "-j6",
+      "-p",
+      "postfiat-types",
+      "--example",
+      "line_probe",
+      "--features",
+      "keyed-ledger"
+    ],
+    "signed": [
+      "cargo",
+      "run",
+      "--release",
+      "--locked",
+      "-j6",
+      "-p",
+      "postfiat-execution",
+      "--features",
+      "keyed-ledger",
+      "--example",
+      "signed"
+    ]
+  },
+  "cpu": "AMD EPYC Processor",
+  "jobs": 6,
+  "kernel": "6.8.0-55-generic",
+  "lock_sha256": "e6c1d2647889c4c2fa7d23e4581f03d97ac4c596f0918f146d82f976fa46c482",
+  "os": "Linux",
+  "revision": "78a043b6970813dc95d2fddc7556e5e291b92f8c",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.95.0\nLLVM version: 22.1.2",
+  "rustflags": "",
+  "sha256": {
+    "default.csv": "f1f33767a3faf98d6ff17c0093b285892c92fdbdb8b503131665137655518a53",
+    "delta_probe.rs": "2003eb71eccbcdb8fb411ab4d5291fd53607b10be2e378b7328d5629be882e84",
+    "instrument.py": "572cb3972542acf9987608eee9f046116ca889818dc79dac154e1795cc6dc239",
+    "keyed.csv": "2071c7155954c270e29a9f86925fb22467daa32384574ced4e287fbd213ce1e4",
+    "line_probe.rs": "db6e2044dc3c8fb93088b6989d3148f5c6b89e9ce4539923b7c977e1bb5d0489",
+    "lines.csv": "8840d217ec1de26e24240204aa31638b7616ab70a09b67df99be641d59584ea5",
+    "signed.csv": "f925ff769a764be4e2aa0d7546e0a303cc3492e5e4fe3646565669d7ddb22f4b",
+    "signed.rs": "f430d110e29852a50660d6370594a8e231d74f9753d530accccda458ad2d0d29"
+  }
+}
