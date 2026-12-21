@@ -88,111 +88,140 @@ fn atomic_swap_tx_id_covers_every_envelope_and_authorization_field() {
 
     assert_hash_changes!("chain_id", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
-        .chain_id += "-other");
+        .chain_id +=
+        "-other");
     assert_hash_changes!("genesis_hash", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
-        .genesis_hash.replace_range(0..2, "ab"));
-    assert_hash_changes!("protocol_version", |tx: &mut SignedAtomicSwapTransaction| tx
-        .unsigned
-        .protocol_version += 1);
-    assert_hash_changes!("address_namespace", |tx: &mut SignedAtomicSwapTransaction| tx
-        .unsigned
-        .address_namespace += ".other");
-    assert_hash_changes!("signature_algorithm_id", |tx: &mut SignedAtomicSwapTransaction| tx
-        .unsigned
-        .signature_algorithm_id += "-other");
+        .genesis_hash
+        .replace_range(0..2, "ab"));
+    assert_hash_changes!(
+        "protocol_version",
+        |tx: &mut SignedAtomicSwapTransaction| tx.unsigned.protocol_version += 1
+    );
+    assert_hash_changes!(
+        "address_namespace",
+        |tx: &mut SignedAtomicSwapTransaction| tx.unsigned.address_namespace += ".other"
+    );
+    assert_hash_changes!(
+        "signature_algorithm_id",
+        |tx: &mut SignedAtomicSwapTransaction| tx.unsigned.signature_algorithm_id += "-other"
+    );
     assert_hash_changes!("rfq_hash", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
-        .rfq_hash.replace_range(0..2, "bc"));
-    assert_hash_changes!("market_envelope_hash", |tx: &mut SignedAtomicSwapTransaction| tx
-        .unsigned
-        .market_envelope_hash.replace_range(0..2, "cd"));
+        .rfq_hash
+        .replace_range(0..2, "bc"));
+    assert_hash_changes!(
+        "market_envelope_hash",
+        |tx: &mut SignedAtomicSwapTransaction| tx
+            .unsigned
+            .market_envelope_hash
+            .replace_range(0..2, "cd")
+    );
     assert_hash_changes!("nav_epoch", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
-        .nav_epoch += 1);
-    assert_hash_changes!("expires_at_height", |tx: &mut SignedAtomicSwapTransaction| tx
-        .unsigned
-        .expires_at_height += 1);
+        .nav_epoch +=
+        1);
+    assert_hash_changes!(
+        "expires_at_height",
+        |tx: &mut SignedAtomicSwapTransaction| tx.unsigned.expires_at_height += 1
+    );
     assert_hash_changes!("swap_nonce", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
-        .swap_nonce.replace_range(0..2, "de"));
+        .swap_nonce
+        .replace_range(0..2, "de"));
 
     assert_hash_changes!("leg_0.owner", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_0
-        .owner.replace_range(2..4, "05"));
+        .owner
+        .replace_range(2..4, "05"));
     assert_hash_changes!("leg_0.recipient", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_0
-        .recipient.replace_range(2..4, "05"));
+        .recipient
+        .replace_range(2..4, "05"));
     assert_hash_changes!("leg_0.issuer", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_0
-        .issuer.replace_range(2..4, "05"));
+        .issuer
+        .replace_range(2..4, "05"));
     assert_hash_changes!("leg_0.asset_id", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_0
-        .asset_id.replace_range(0..2, "11"));
+        .asset_id
+        .replace_range(0..2, "11"));
     assert_hash_changes!("leg_0.amount", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_0
-        .amount += 1);
-    assert_hash_changes!("leg_0.sequence", |tx: &mut SignedAtomicSwapTransaction| tx
-        .unsigned
-        .leg_0
-        .sequence += 1);
+        .amount +=
+        1);
+    assert_hash_changes!("leg_0.sequence", |tx: &mut SignedAtomicSwapTransaction| {
+        tx.unsigned.leg_0.sequence += 1
+    });
     assert_hash_changes!("leg_0.fee", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_0
-        .fee += 1);
+        .fee +=
+        1);
 
     assert_hash_changes!("leg_1.owner", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_1
-        .owner.replace_range(2..4, "06"));
+        .owner
+        .replace_range(2..4, "06"));
     assert_hash_changes!("leg_1.recipient", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_1
-        .recipient.replace_range(2..4, "06"));
+        .recipient
+        .replace_range(2..4, "06"));
     assert_hash_changes!("leg_1.issuer", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_1
-        .issuer.replace_range(2..4, "06"));
+        .issuer
+        .replace_range(2..4, "06"));
     assert_hash_changes!("leg_1.asset_id", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_1
-        .asset_id.replace_range(0..2, "21"));
+        .asset_id
+        .replace_range(0..2, "21"));
     assert_hash_changes!("leg_1.amount", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_1
-        .amount += 1);
-    assert_hash_changes!("leg_1.sequence", |tx: &mut SignedAtomicSwapTransaction| tx
-        .unsigned
-        .leg_1
-        .sequence += 1);
+        .amount +=
+        1);
+    assert_hash_changes!("leg_1.sequence", |tx: &mut SignedAtomicSwapTransaction| {
+        tx.unsigned.leg_1.sequence += 1
+    });
     assert_hash_changes!("leg_1.fee", |tx: &mut SignedAtomicSwapTransaction| tx
         .unsigned
         .leg_1
-        .fee += 1);
+        .fee +=
+        1);
 
-    assert_hash_changes!("authorization_0.algorithm_id", |tx: &mut SignedAtomicSwapTransaction| tx
-        .authorization_0
-        .algorithm_id += "-other");
-    assert_hash_changes!("authorization_0.public_key_hex", |tx: &mut SignedAtomicSwapTransaction| tx
-        .authorization_0
-        .public_key_hex = "ab".to_string());
-    assert_hash_changes!("authorization_0.signature_hex", |tx: &mut SignedAtomicSwapTransaction| tx
-        .authorization_0
-        .signature_hex = "bc".to_string());
-    assert_hash_changes!("authorization_1.algorithm_id", |tx: &mut SignedAtomicSwapTransaction| tx
-        .authorization_1
-        .algorithm_id += "-other");
-    assert_hash_changes!("authorization_1.public_key_hex", |tx: &mut SignedAtomicSwapTransaction| tx
-        .authorization_1
-        .public_key_hex = "cd".to_string());
-    assert_hash_changes!("authorization_1.signature_hex", |tx: &mut SignedAtomicSwapTransaction| tx
-        .authorization_1
-        .signature_hex = "de".to_string());
+    assert_hash_changes!(
+        "authorization_0.algorithm_id",
+        |tx: &mut SignedAtomicSwapTransaction| tx.authorization_0.algorithm_id += "-other"
+    );
+    assert_hash_changes!(
+        "authorization_0.public_key_hex",
+        |tx: &mut SignedAtomicSwapTransaction| tx.authorization_0.public_key_hex = "ab".to_string()
+    );
+    assert_hash_changes!(
+        "authorization_0.signature_hex",
+        |tx: &mut SignedAtomicSwapTransaction| tx.authorization_0.signature_hex = "bc".to_string()
+    );
+    assert_hash_changes!(
+        "authorization_1.algorithm_id",
+        |tx: &mut SignedAtomicSwapTransaction| tx.authorization_1.algorithm_id += "-other"
+    );
+    assert_hash_changes!(
+        "authorization_1.public_key_hex",
+        |tx: &mut SignedAtomicSwapTransaction| tx.authorization_1.public_key_hex = "cd".to_string()
+    );
+    assert_hash_changes!(
+        "authorization_1.signature_hex",
+        |tx: &mut SignedAtomicSwapTransaction| tx.authorization_1.signature_hex = "de".to_string()
+    );
 
     let mut owner_only = base.clone();
     owner_only.authorization_0.owner = owner_only.unsigned.leg_1.owner.clone();

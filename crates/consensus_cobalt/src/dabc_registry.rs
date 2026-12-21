@@ -367,12 +367,7 @@ pub fn validate_dabc_full_knowledge_checkpoint_signed(
     graph: &TrustGraph,
     checkpoint: &DabcFullKnowledgeCheckpoint,
 ) -> Result<(), String> {
-    validate_dabc_full_knowledge_checkpoint_internal(
-        domain,
-        Some(committee),
-        graph,
-        checkpoint,
-    )
+    validate_dabc_full_knowledge_checkpoint_internal(domain, Some(committee), graph, checkpoint)
 }
 
 fn validate_dabc_full_knowledge_checkpoint_internal(
@@ -416,9 +411,7 @@ fn validate_dabc_full_knowledge_checkpoint_internal(
     let mut support_by_height: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for check in &checkpoint.checks {
         match committee {
-            Some(committee) => {
-                validate_dabc_full_knowledge_check_signed(domain, committee, check)?
-            }
+            Some(committee) => validate_dabc_full_knowledge_check_signed(domain, committee, check)?,
             None => validate_dabc_full_knowledge_check_schema(domain, check)?,
         }
         if check.trust_graph_root != checkpoint.trust_graph_root {
@@ -553,14 +546,15 @@ fn validate_dabc_activation_with_full_knowledge_internal(
         .collect();
     for check in &checkpoint.checks {
         for pair in &check.pending_pairs {
-            let expected_candidate_id = ratified_candidates
-                .get(&pair.amendment_slot)
-                .ok_or_else(|| {
-                    format!(
-                        "DABC full-knowledge pending slot {} is not ratified",
-                        pair.amendment_slot
-                    )
-                })?;
+            let expected_candidate_id =
+                ratified_candidates
+                    .get(&pair.amendment_slot)
+                    .ok_or_else(|| {
+                        format!(
+                            "DABC full-knowledge pending slot {} is not ratified",
+                            pair.amendment_slot
+                        )
+                    })?;
             if pair.output_candidate_id != *expected_candidate_id {
                 return Err(format!(
                     "DABC full-knowledge pending candidate mismatch at slot {}",

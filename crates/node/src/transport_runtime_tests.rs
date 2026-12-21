@@ -3848,10 +3848,10 @@ mod validator_session_serve_tests {
             !pooled_transport_stream_closed(&stream),
             "listener closed the session after the hello"
         );
-        REQUEST_ERRORS
-            .lock()
-            .unwrap()
-            .insert(fleet.dialer.with_file_name("validator-1"), "refused in test");
+        REQUEST_ERRORS.lock().unwrap().insert(
+            fleet.dialer.with_file_name("validator-1"),
+            "refused in test",
+        );
         let request = serde_json::json!({
             "schema": "postfiat-transport-block-vote-request-v1",
         })
@@ -4206,8 +4206,7 @@ mod link_key_cache_tests {
         let path = fleet.dialer.join("validator_link_keys.json");
         transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
         assert!(cached(&path));
-        let mut keys: ValidatorKeyFile =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut keys: ValidatorKeyFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let record = keys
             .validators
             .iter_mut()
@@ -4350,7 +4349,11 @@ mod validator_session_refusal_tests {
         assert!(busy.contains("storage_writer_busy"), "{busy}");
         let after = send(&fleet, &refused_request()).unwrap();
         assert!(after.contains("block_vote_request"), "{after}");
-        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1, "session was reopened");
+        assert_eq!(
+            fleet.hellos.load(Ordering::SeqCst),
+            1,
+            "session was reopened"
+        );
     }
 
     #[test]
@@ -4544,7 +4547,9 @@ mod validator_session_refusal_tests {
         let sealed = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
         writeln!(stream, "{sealed}").unwrap();
         let mut line = String::new();
-        std::io::BufReader::new(&stream).read_line(&mut line).unwrap();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
         let reply = channel.open(line.trim_end(), 1 << 20).unwrap();
         // Refused before the handler, not as a vote request.
         assert!(reply.contains(r#""kind":"connection""#), "{reply}");
@@ -5002,7 +5007,11 @@ mod attendance_relay_session_tests {
             })
             .count();
         assert_eq!(skipped, 3, "{results:?}");
-        assert_eq!(dials.load(Ordering::SeqCst), 1, "more than one relay dialled");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "more than one relay dialled"
+        );
     }
 
     #[test]
@@ -5115,8 +5124,7 @@ mod attendance_relay_session_tests {
     #[test]
     fn the_session_relay_setting_needs_registered_profile_links() {
         let fleet = production("relay-setting-chain");
-        transport_session::TEST_HELLO_MODE
-            .with(|m| m.set(Some(transport_session::HelloMode::V2)));
+        transport_session::TEST_HELLO_MODE.with(|m| m.set(Some(transport_session::HelloMode::V2)));
         check_attendance_relay_fits_chain(
             AttendanceRelayMode::Session,
             &fleet.listener,

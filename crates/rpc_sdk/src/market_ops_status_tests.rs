@@ -1,6 +1,6 @@
 mod market_ops_status {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     fn asset_id() -> String {
         "ab".repeat(48)
@@ -130,12 +130,16 @@ mod market_ops_status {
                 epoch: Some(0),
             },
         );
-        assert!(validate_request(&zero_epoch, None, Some(RpcRequestKind::MarketOpsStatus)).is_err());
+        assert!(
+            validate_request(&zero_epoch, None, Some(RpcRequestKind::MarketOpsStatus)).is_err()
+        );
 
         let string_epoch = RpcRequest::empty("market-ops-status-7", METHOD_MARKET_OPS_STATUS)
             .with_param_value("asset_id", string_value(asset_id()))
             .with_param_value("epoch", string_value("7"));
-        assert!(validate_request(&string_epoch, None, Some(RpcRequestKind::MarketOpsStatus)).is_err());
+        assert!(
+            validate_request(&string_epoch, None, Some(RpcRequestKind::MarketOpsStatus)).is_err()
+        );
 
         let extra = market_ops_status_request(
             "market-ops-status-8",
@@ -183,7 +187,11 @@ mod market_ops_status {
         // the node could not have serialized it, so the SDK fails closed.
         let raw = r#"{"nav_floor_usd_e8": 18446744073709551616}"#;
         let oversized: Value = serde_json::from_str(raw).expect("parse oversized literal");
-        let report = with(fixture(), "/nav_floor_usd_e8", oversized["nav_floor_usd_e8"].clone());
+        let report = with(
+            fixture(),
+            "/nav_floor_usd_e8",
+            oversized["nav_floor_usd_e8"].clone(),
+        );
         assert_eq!(rejected_field(report), "nav_floor_usd_e8");
         assert!(matches!(
             validate(&with(
@@ -198,7 +206,11 @@ mod market_ops_status {
 
     #[test]
     fn rejects_wrong_schema() {
-        let report = with(fixture(), "/schema", json!("postfiat-market-ops-public-status-v2"));
+        let report = with(
+            fixture(),
+            "/schema",
+            json!("postfiat-market-ops-public-status-v2"),
+        );
         assert_eq!(rejected_field(report), "schema");
     }
 
@@ -229,7 +241,11 @@ mod market_ops_status {
     fn rejects_figures_that_are_not_unsigned_integers() {
         let report = with(fixture(), "/funded_alignment_reserve_usd_e8", json!(-1));
         assert_eq!(rejected_field(report), "funded_alignment_reserve_usd_e8");
-        let report = with(fixture(), "/required_alignment_reserve_usd_e8", json!("200"));
+        let report = with(
+            fixture(),
+            "/required_alignment_reserve_usd_e8",
+            json!("200"),
+        );
         assert_eq!(rejected_field(report), "required_alignment_reserve_usd_e8");
         let report = with(fixture(), "/packet_expires_at", json!(1.5));
         assert_eq!(rejected_field(report), "packet_expires_at");
@@ -247,7 +263,11 @@ mod market_ops_status {
     fn rejects_nonzero_caps_unless_active() {
         let report = with(fixture(), "/market_operations_status", json!("paused"));
         assert_eq!(rejected_field(report), "current_reserve_deploy_cap_usd_e8");
-        let report = with(inactive_fixture("stale"), "/current_mint_cap_atoms", json!(1));
+        let report = with(
+            inactive_fixture("stale"),
+            "/current_mint_cap_atoms",
+            json!(1),
+        );
         assert_eq!(rejected_field(report), "current_mint_cap_atoms");
     }
 
@@ -301,8 +321,16 @@ mod market_ops_status {
         // `underfunded` additionally requiring funded < required.
         for (status, pointer, value) in [
             ("stale", "/reserve_packet_fresh", json!(true)),
-            ("missing_source_packet", "/reserve_packet_fresh", json!(true)),
-            ("underfunded", "/funded_alignment_reserve_usd_e8", json!(200_000_000_000_u64)),
+            (
+                "missing_source_packet",
+                "/reserve_packet_fresh",
+                json!(true),
+            ),
+            (
+                "underfunded",
+                "/funded_alignment_reserve_usd_e8",
+                json!(200_000_000_000_u64),
+            ),
             ("underfunded", "/reserve_packet_fresh", json!(false)),
             ("underfunded", "/supply_packet_fresh", json!(false)),
             ("expired", "/reserve_packet_fresh", json!(false)),
@@ -320,16 +348,28 @@ mod market_ops_status {
     #[test]
     fn accepts_inactive_statuses_the_builder_can_emit() {
         // `paused` takes precedence over every other input.
-        let report = with(inactive_fixture("paused"), "/reserve_packet_fresh", json!(false));
+        let report = with(
+            inactive_fixture("paused"),
+            "/reserve_packet_fresh",
+            json!(false),
+        );
         let report = with(report, "/supply_packet_fresh", json!(false));
         let report = with(report, "/funded_alignment_reserve_usd_e8", json!(0));
         validate(&report).expect("paused with stale, underfunded inputs");
         // `stale` with only the supply packet stale.
-        let report = with(inactive_fixture("stale"), "/reserve_packet_fresh", json!(true));
+        let report = with(
+            inactive_fixture("stale"),
+            "/reserve_packet_fresh",
+            json!(true),
+        );
         let report = with(report, "/supply_packet_fresh", json!(false));
         validate(&report).expect("stale supply packet");
         // `expired` is decided before the funding check.
-        let report = with(inactive_fixture("expired"), "/funded_alignment_reserve_usd_e8", json!(0));
+        let report = with(
+            inactive_fixture("expired"),
+            "/funded_alignment_reserve_usd_e8",
+            json!(0),
+        );
         validate(&report).expect("expired and underfunded");
         // `missing_source_packet` with no nav asset: both flags false.
         let report = with(

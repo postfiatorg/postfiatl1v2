@@ -219,9 +219,13 @@ fn sign_cobalt_payload(
     payload: &[u8],
     context: &[u8],
 ) -> Result<String, String> {
-    let scheme = SignatureScheme::ALL.into_iter().find(|scheme|
-        scheme.private_key_len() == private_key.len() && postfiat_types::validator_profile::signer_scheme(scheme.algorithm_id()).is_ok()
-    ).ok_or("invalid Cobalt signing key width")?;
+    let scheme = SignatureScheme::ALL
+        .into_iter()
+        .find(|scheme| {
+            scheme.private_key_len() == private_key.len()
+                && postfiat_types::validator_profile::signer_scheme(scheme.algorithm_id()).is_ok()
+        })
+        .ok_or("invalid Cobalt signing key width")?;
     sign_cobalt_bytes(scheme, private_key, payload, context)
         .map(|signature| postfiat_crypto_provider::bytes_to_hex(&signature))
         .map_err(|error| format!("failed to sign Cobalt message: {error}"))

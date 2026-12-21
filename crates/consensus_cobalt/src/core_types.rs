@@ -1,31 +1,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use postfiat_crypto_provider::{
-    hash_hex, hex_to_bytes, signature::{self, SignatureScheme}, ML_DSA_65_ALGORITHM,
+    hash_hex, hex_to_bytes,
+    signature::{self, SignatureScheme},
+    ML_DSA_65_ALGORITHM,
 };
 use postfiat_types::{
     GovernanceAmendment, GovernanceVote, ValidatorRegistryEntry, ValidatorRegistryUpdateRecord,
+    FASTPAY_RECOVERY_GOVERNANCE_KIND_PREFIX_V1, FASTPAY_RECOVERY_GOVERNANCE_VERSION_V1,
+    FASTSWAP_GOVERNANCE_BOOTSTRAP_KIND_PREFIX_V1, FASTSWAP_SCHEMA_VERSION_V1,
     GOVERNANCE_AUTHORITY_MODE_COBALT_RATIFIED, GOVERNANCE_AUTHORITY_MODE_FOUNDATION,
-    GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT, GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE,
-    GOVERNANCE_KIND_AUTHORITY_MODE, GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT,
-    GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT, GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH,
-    GOVERNANCE_KIND_CRYPTO_POLICY,
-    GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
-    GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT,
-    GOVERNANCE_KIND_ORCHARD_POOL_PAUSE,
-    GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT,
-    GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
-    GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT,
-    GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT,
-    GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS,
-    GOVERNANCE_KIND_STORAGE_COMMITMENT_ACTIVATION,
-    GOVERNANCE_KIND_STORAGE_COMMITMENT_CANCELLATION, GOVERNANCE_KIND_VALIDATOR_SET,
-    GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
-    GOVERNANCE_VAULT_BRIDGE_ROUTE_KIND_PREFIX_V1, FASTPAY_RECOVERY_GOVERNANCE_KIND_PREFIX_V1,
-    FASTPAY_RECOVERY_GOVERNANCE_VERSION_V1, FASTSWAP_GOVERNANCE_BOOTSTRAP_KIND_PREFIX_V1,
-    FASTSWAP_SCHEMA_VERSION_V1,
+    GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT, GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE,
+    GOVERNANCE_KIND_AUTHORITY_MODE, GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT, GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH,
+    GOVERNANCE_KIND_CRYPTO_POLICY, GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ORCHARD_POOL_PAUSE, GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_STORAGE_COMMITMENT_ACTIVATION, GOVERNANCE_KIND_STORAGE_COMMITMENT_CANCELLATION,
+    GOVERNANCE_KIND_VALIDATOR_SET, GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+    GOVERNANCE_VAULT_BRIDGE_ROUTE_KIND_PREFIX_V1,
 };
 use serde::{Deserialize, Serialize};
 
@@ -435,19 +434,28 @@ pub struct CobaltSignatureCommittee {
 }
 
 impl Default for CobaltSignatureCommittee {
-    fn default() -> Self { Self { scheme: SignatureScheme::MlDsa65, public_keys: BTreeMap::new() } }
+    fn default() -> Self {
+        Self {
+            scheme: SignatureScheme::MlDsa65,
+            public_keys: BTreeMap::new(),
+        }
+    }
 }
 
 impl CobaltSignatureCommittee {
     pub fn for_algorithm(algorithm: &str) -> Result<Self, String> {
         let scheme = postfiat_types::validator_profile::signer_scheme(algorithm)?;
-        Ok(Self {scheme, public_keys: BTreeMap::new()})
+        Ok(Self {
+            scheme,
+            public_keys: BTreeMap::new(),
+        })
     }
 
     /// Build a committee that treats every validator in `view.derived_unl` (plus the
     /// view's own validator) as a committee member whose public key is `public_key`.
     pub fn uniform_from_trust_view(view: &TrustView, public_key: &[u8]) -> Result<Self, String> {
-        signature::validate_public_key(SignatureScheme::MlDsa65, public_key).map_err(|e| e.to_string())?;
+        signature::validate_public_key(SignatureScheme::MlDsa65, public_key)
+            .map_err(|e| e.to_string())?;
         let mut committee = Self::default();
         committee
             .public_keys
@@ -531,14 +539,33 @@ fn cobalt_context(scheme: SignatureScheme, context: &[u8]) -> std::borrow::Cow<'
     tagged.into()
 }
 
-pub fn sign_cobalt_bytes(scheme: SignatureScheme, key: &[u8], message: &[u8], context: &[u8]) -> Result<Vec<u8>, String> {
+pub fn sign_cobalt_bytes(
+    scheme: SignatureScheme,
+    key: &[u8],
+    message: &[u8],
+    context: &[u8],
+) -> Result<Vec<u8>, String> {
     postfiat_types::validator_profile::signer_scheme(scheme.algorithm_id())?;
-    signature::sign(scheme,key,&cobalt_context(scheme,context),message).map_err(|e| e.to_string())
+    signature::sign(scheme, key, &cobalt_context(scheme, context), message)
+        .map_err(|e| e.to_string())
 }
 
-pub fn verify_cobalt_bytes(scheme: SignatureScheme, key: &[u8], message: &[u8], signed: &[u8], context: &[u8]) -> bool {
+pub fn verify_cobalt_bytes(
+    scheme: SignatureScheme,
+    key: &[u8],
+    message: &[u8],
+    signed: &[u8],
+    context: &[u8],
+) -> bool {
     postfiat_types::validator_profile::signer_scheme(scheme.algorithm_id()).is_ok()
-        && signature::verify(scheme,key,&cobalt_context(scheme,context),message,signed).is_ok()
+        && signature::verify(
+            scheme,
+            key,
+            &cobalt_context(scheme, context),
+            message,
+            signed,
+        )
+        .is_ok()
 }
 
 /// Verify a Cobalt protocol message signature against the sender's registered

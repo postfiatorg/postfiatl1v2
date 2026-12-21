@@ -66,8 +66,12 @@ mod tests {
             None
         );
         assert_eq!(
-            VaultBridgeRouteReport::select_beacon_anchor(std::slice::from_ref(&state), &"ff".repeat(48), 11)
-                .unwrap(),
+            VaultBridgeRouteReport::select_beacon_anchor(
+                std::slice::from_ref(&state),
+                &"ff".repeat(48),
+                11
+            )
+            .unwrap(),
             None
         );
         for states in [vec![old.clone(), state.clone()], vec![state.clone(), old]] {

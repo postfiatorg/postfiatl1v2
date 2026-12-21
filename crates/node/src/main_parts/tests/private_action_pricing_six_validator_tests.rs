@@ -68,7 +68,10 @@ mod private_action_pricing_six_validator_tests {
             overwrite: true,
         })
         .expect("swap proof");
-        eprintln!("s6 {label} swap proof built in {:.1}s", started.elapsed().as_secs_f64());
+        eprintln!(
+            "s6 {label} swap proof built in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
         serde_json::to_string(&ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
             relayer: None,
             swap_json: std::fs::read_to_string(&action_file).unwrap(),
@@ -110,7 +113,13 @@ mod private_action_pricing_six_validator_tests {
         assert_eq!(fleet.height(), 9);
 
         // Four real swap proofs, each violating exactly one rule.
-        let mode = swap_proof(&fleet, &fleet.data_dirs[0], [51, 52], &claim(&base, &quote, "at_nav"), "mode");
+        let mode = swap_proof(
+            &fleet,
+            &fleet.data_dirs[0],
+            [51, 52],
+            &claim(&base, &quote, "at_nav"),
+            "mode",
+        );
         let pair = swap_proof(
             &fleet,
             &fleet.data_dirs[0],
@@ -140,7 +149,13 @@ mod private_action_pricing_six_validator_tests {
             .output_commitments
             .push(unsent["output_commitment"].as_str().unwrap().to_string());
         fork_store.write_shielded(&shielded).unwrap();
-        let anchor = swap_proof(&fleet, &fork, [51, 52], &claim(&base, &quote, "at_nav_with_band"), "anchor");
+        let anchor = swap_proof(
+            &fleet,
+            &fork,
+            [51, 52],
+            &claim(&base, &quote, "at_nav_with_band"),
+            "anchor",
+        );
 
         // Fresh NAV at the inclusion height 9: each case stops at its own rule.
         assert!(fleet.height() < NAV_LIVE_THROUGH);
@@ -159,7 +174,10 @@ mod private_action_pricing_six_validator_tests {
             fleet.transparent_round();
         }
         let code = assert_refused_everywhere(&fleet, &stale);
-        eprintln!("s6 refused with `{code}` at inclusion height {}", fleet.height() + 1);
+        eprintln!(
+            "s6 refused with `{code}` at inclusion height {}",
+            fleet.height() + 1
+        );
         assert_eq!(code, "asset_orchard_pricing_nav_stale");
 
         eprintln!(

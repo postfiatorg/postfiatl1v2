@@ -36,9 +36,9 @@ pub fn extract_cobalt_safety_cover(
         "cover extraction found inactive or conflicting subset"
     } else if total_cover_subsets > profile.max_cover_subsets {
         "essential subset cover exceeds profile limit"
-    } else if weakest_subset_t.is_some_and(|max_active_byzantine| {
-        profile.byzantine_budget > max_active_byzantine
-    }) {
+    } else if weakest_subset_t
+        .is_some_and(|max_active_byzantine| profile.byzantine_budget > max_active_byzantine)
+    {
         "byzantine budget exceeds weakest covered subset"
     } else {
         "cover extraction complete"

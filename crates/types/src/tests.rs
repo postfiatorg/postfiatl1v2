@@ -64,7 +64,10 @@ fn genesis_bridge_verification_activation_height_is_backward_compatible() {
         .expect("serialize Orchard-aware claim activation genesis");
     assert!(json.contains("\"orchard_aware_bridge_claim_activation_height\": 901"));
     let parsed = Genesis::from_json(&json).expect("parse Orchard-aware activation genesis");
-    assert_eq!(parsed.orchard_aware_bridge_claim_activation_height, Some(901));
+    assert_eq!(
+        parsed.orchard_aware_bridge_claim_activation_height,
+        Some(901)
+    );
 
     let mut source_series = Genesis::new("postfiat-local");
     source_series.pfusdc_source_series_activation_height = Some(904);
@@ -166,8 +169,8 @@ fn genesis_validation_rejects_malformed_domain_fields() {
     zero_native_supply.native_supply_atoms = Some(0);
     assert!(zero_native_supply.validate().is_err());
 
-    let mainnet_supply =
-        Genesis::new("postfiat-mainnet").with_native_supply_atoms(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
+    let mainnet_supply = Genesis::new("postfiat-mainnet")
+        .with_native_supply_atoms(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
     mainnet_supply
         .validate()
         .expect("100B PFT genesis native supply validates");
@@ -258,9 +261,13 @@ fn status_report_to_json_uses_strict_json_escaping() {
     assert_eq!(parsed["node_id"], "validator-\u{0008}-0");
     assert_eq!(parsed["status"], "running\u{000c}ready");
     assert!(parsed.get("orchard_delivery_hash").is_none());
-    assert!(parsed.get("orchard_deposit_binding_v1_activation_height").is_none());
+    assert!(parsed
+        .get("orchard_deposit_binding_v1_activation_height")
+        .is_none());
     assert!(parsed.get("orchard_deposit_binding_v1_active").is_none());
-    assert!(parsed.get("orchard_ingress_binding_v1_activation_height").is_none());
+    assert!(parsed
+        .get("orchard_ingress_binding_v1_activation_height")
+        .is_none());
     assert!(parsed.get("orchard_ingress_binding_v1_active").is_none());
 }
 
@@ -639,15 +646,24 @@ fn escrow_security_v2_genesis_preserves_legacy_bytes_and_enables_new_chains() {
     let legacy = "{\n  \"chain_id\": \"postfiat-wan-devnet\",\n  \"protocol_version\": 1,\n  \"validator_count\": 6\n}\n";
     let parsed = Genesis::from_json(legacy).unwrap();
     assert_eq!(parsed.escrow_security_v2_activation_height, None);
-    assert_eq!(parsed.solana_epoch_history_bounds_v1_activation_height, None);
+    assert_eq!(
+        parsed.solana_epoch_history_bounds_v1_activation_height,
+        None
+    );
     assert_eq!(parsed.navcoin_valuation_scale_v1_activation_height, None);
     assert_eq!(parsed.to_json().unwrap(), legacy);
 
     let fresh = Genesis::for_new_chain("postfiat-local", 4);
     assert_eq!(fresh.escrow_security_v2_activation_height, Some(1));
-    assert_eq!(fresh.solana_epoch_history_bounds_v1_activation_height, Some(1));
+    assert_eq!(
+        fresh.solana_epoch_history_bounds_v1_activation_height,
+        Some(1)
+    );
     assert_eq!(fresh.navcoin_valuation_scale_v1_activation_height, Some(1));
-    assert_eq!(Genesis::from_json(&fresh.to_json().unwrap()).unwrap(), fresh);
+    assert_eq!(
+        Genesis::from_json(&fresh.to_json().unwrap()).unwrap(),
+        fresh
+    );
 }
 
 #[test]
@@ -1095,7 +1111,10 @@ fn transfer_hex_caps_track_allowed_schemes_and_preserve_default() {
     assert!(transfer.validate().is_err());
     assert!(transfer.validate_with_allowed_schemes(&allow_87).is_ok());
     transfer.unsigned.from = format!("pf{}", "a".repeat(64));
-    assert_eq!(transfer.validate().is_ok(), cfg!(feature = "new-devnet-accounts"));
+    assert_eq!(
+        transfer.validate().is_ok(),
+        cfg!(feature = "new-devnet-accounts")
+    );
 
     transfer.public_key_hex = "a".repeat(5_186);
     assert!(transfer.validate_with_allowed_schemes(&allow_87).is_err());
@@ -1946,7 +1965,9 @@ fn nav_reserve_profile_identity_and_signing_bind_every_successor_field() {
         max_observation_span_blocks: baseline.max_observation_span_blocks,
         allow_controlled_sources: baseline.allow_controlled_sources,
     };
-    operation.validate().expect("reserve registration operation");
+    operation
+        .validate()
+        .expect("reserve registration operation");
     assert_eq!(
         operation.to_profile().expect("derive registered profile"),
         baseline,
@@ -2729,25 +2750,55 @@ fn ethereum_route_backing_is_route_indexed_and_six_replica_deterministic() {
     };
     evidence.deposit_id = vault_bridge_deposit_id(&evidence).expect("deposit id");
     let evidence_root = vault_bridge_deposit_evidence_root(&evidence).expect("evidence root");
-    assert!(VaultBridgeDepositRecord::new(
-        asset_id.clone(), evidence_root.clone(), evidence.clone(), policy_hash.clone(),
-        SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1, "88".repeat(48), "99".repeat(48),
-        "proposer", 10, 1_000,
-    ).is_err(), "Ethereum proof records must persist the authenticated nullifier");
+    assert!(
+        VaultBridgeDepositRecord::new(
+            asset_id.clone(),
+            evidence_root.clone(),
+            evidence.clone(),
+            policy_hash.clone(),
+            SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1,
+            "88".repeat(48),
+            "99".repeat(48),
+            "proposer",
+            10,
+            1_000,
+        )
+        .is_err(),
+        "Ethereum proof records must persist the authenticated nullifier"
+    );
     let mut record = VaultBridgeDepositRecord::new_with_source_nullifier(
-        asset_id.clone(), evidence_root, evidence.clone(), policy_hash.clone(),
-        SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1, "88".repeat(48), "99".repeat(48),
-        "aa".repeat(32), "proposer", 10, 1_000,
-    ).expect("deposit record");
+        asset_id.clone(),
+        evidence_root,
+        evidence.clone(),
+        policy_hash.clone(),
+        SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1,
+        "88".repeat(48),
+        "99".repeat(48),
+        "aa".repeat(32),
+        "proposer",
+        10,
+        1_000,
+    )
+    .expect("deposit record");
     record.status = VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED.to_string();
     record.finalized_at_height = 11;
     record.validate().expect("finalized record");
     let mut receipt = VaultBridgeReceipt::new(
-        "pftl-test", asset_id.clone(), evidence.source_domain(), evidence.source_asset_ref(),
-        VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT, evidence.amount_atoms,
-        evidence.source_tx_or_attestation(), evidence.finality_ref(), evidence.vault_id(),
-        policy_hash, 10, 1_000, Some(evidence),
-    ).expect("receipt");
+        "pftl-test",
+        asset_id.clone(),
+        evidence.source_domain(),
+        evidence.source_asset_ref(),
+        VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT,
+        evidence.amount_atoms,
+        evidence.source_tx_or_attestation(),
+        evidence.finality_ref(),
+        evidence.vault_id(),
+        policy_hash,
+        10,
+        1_000,
+        Some(evidence),
+    )
+    .expect("receipt");
     receipt.status = VAULT_BRIDGE_RECEIPT_STATUS_COUNTED.to_string();
     receipt.counted_value_atoms = 2_000_000;
     receipt.allocated_value_atoms = 1_250_000;
@@ -2757,15 +2808,28 @@ fn ethereum_route_backing_is_route_indexed_and_six_replica_deterministic() {
     let mut ledger = LedgerState::empty();
     ledger.vault_bridge_deposits.push(record);
     ledger.vault_bridge_receipts.push(receipt);
-    let expected = ledger.vault_bridge_route_backing(&asset_id).expect("route backing");
+    let expected = ledger
+        .vault_bridge_route_backing(&asset_id)
+        .expect("route backing");
     assert_eq!(expected.len(), 1);
-    assert_eq!(expected[0].route_id, VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1);
+    assert_eq!(
+        expected[0].route_id,
+        VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1
+    );
     assert_eq!(expected[0].deposits_verified, 2_000_000);
     assert_eq!(expected[0].claims_minted, 1_250_000);
-    assert_eq!(expected[0].finalized_unclaimed().expect("unclaimed"), 750_000);
+    assert_eq!(
+        expected[0].finalized_unclaimed().expect("unclaimed"),
+        750_000
+    );
     assert_eq!(expected[0].finalized_unspent().expect("unspent"), 2_000_000);
     for replica in std::iter::repeat_with(|| ledger.clone()).take(6) {
-        assert_eq!(replica.vault_bridge_route_backing(&asset_id).expect("replica"), expected);
+        assert_eq!(
+            replica
+                .vault_bridge_route_backing(&asset_id)
+                .expect("replica"),
+            expected
+        );
     }
     let mut overclaimed = expected[0].clone();
     overclaimed.claims_minted = overclaimed.deposits_verified + 1;
@@ -2802,8 +2866,7 @@ fn arbitrum_confirmed_and_bonded_backing_share_one_route_across_six_replicas() {
             log_index: index,
         };
         evidence.deposit_id = vault_bridge_deposit_id(&evidence).expect("deposit id");
-        let evidence_root =
-            vault_bridge_deposit_evidence_root(&evidence).expect("evidence root");
+        let evidence_root = vault_bridge_deposit_evidence_root(&evidence).expect("evidence root");
         let mut record = VaultBridgeDepositRecord::new(
             asset_id.clone(),
             evidence_root,
@@ -2847,17 +2910,43 @@ fn proof_bounded_nav_cap_checkpoint_is_route_and_evidence_bound() {
     let asset = "aa".repeat(48);
     let evidence = "bb".repeat(48);
     let baseline = proof_bounded_nav_cap_checkpoint_hash(
-        &asset, VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1, &evidence, 10, 20,
-    ).expect("checkpoint");
-    assert_ne!(baseline, proof_bounded_nav_cap_checkpoint_hash(
-        &asset, VAULT_BRIDGE_ROUTE_ARBITRUM_ONE_USDC_V1, &evidence, 10, 20,
-    ).expect("route mutation"));
-    assert_ne!(baseline, proof_bounded_nav_cap_checkpoint_hash(
-        &asset, VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1, &"bc".repeat(48), 10, 20,
-    ).expect("evidence mutation"));
+        &asset,
+        VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1,
+        &evidence,
+        10,
+        20,
+    )
+    .expect("checkpoint");
+    assert_ne!(
+        baseline,
+        proof_bounded_nav_cap_checkpoint_hash(
+            &asset,
+            VAULT_BRIDGE_ROUTE_ARBITRUM_ONE_USDC_V1,
+            &evidence,
+            10,
+            20,
+        )
+        .expect("route mutation")
+    );
+    assert_ne!(
+        baseline,
+        proof_bounded_nav_cap_checkpoint_hash(
+            &asset,
+            VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1,
+            &"bc".repeat(48),
+            10,
+            20,
+        )
+        .expect("evidence mutation")
+    );
     assert!(proof_bounded_nav_cap_checkpoint_hash(
-        &asset, VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1, &evidence, 20, 20,
-    ).is_err());
+        &asset,
+        VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1,
+        &evidence,
+        20,
+        20,
+    )
+    .is_err());
 }
 
 #[test]
@@ -2870,12 +2959,10 @@ fn ethereum_sepolia_p0_route_profile_binds_manifest_program_and_domain() {
         source_chain_id: ETHEREUM_SEPOLIA_CHAIN_ID,
         vault_address: "0x12f2e6ed1fd447c0eec77ca5890ec7edcb973d22".to_string(),
         vault_runtime_code_hash:
-            "0x9d627d3fc54ebdcbe1f5d48b21fbf231eac08a48a204734756342b2ba88245ed"
-                .to_string(),
+            "0x9d627d3fc54ebdcbe1f5d48b21fbf231eac08a48a204734756342b2ba88245ed".to_string(),
         token_address: "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238".to_string(),
         token_runtime_code_hash:
-            "0xcd3f29e2ea9c61dadd48bfeaf8b2884b6de9dfee7bf45329452c4c33d0868ceb"
-                .to_string(),
+            "0xcd3f29e2ea9c61dadd48bfeaf8b2884b6de9dfee7bf45329452c4c33d0868ceb".to_string(),
         route_epoch: 1,
         verifier_kind: NAV_PROFILE_VERIFIER_SP1_GROTH16.to_string(),
         evidence_tier: VAULT_BRIDGE_EVIDENCE_TIER_RECEIPT_PROVEN.to_string(),
@@ -2903,10 +2990,16 @@ fn ethereum_sepolia_p0_route_profile_binds_manifest_program_and_domain() {
     let mut cross_domain = profile.clone();
     cross_domain.source_chain_id = ETHEREUM_MAINNET_CHAIN_ID;
     cross_domain.route_id = VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1.to_string();
-    assert_ne!(baseline, cross_domain.profile_hash().expect("cross-domain hash"));
+    assert_ne!(
+        baseline,
+        cross_domain.profile_hash().expect("cross-domain hash")
+    );
     let mut cross_vkey = profile;
     cross_vkey.verifier_program_vkey = format!("0x{}", "55".repeat(32));
-    assert_ne!(baseline, cross_vkey.profile_hash().expect("cross-vkey hash"));
+    assert_ne!(
+        baseline,
+        cross_vkey.profile_hash().expect("cross-vkey hash")
+    );
 }
 
 #[test]
@@ -2991,7 +3084,9 @@ fn ethereum_ingress_public_values_are_canonical_and_source_kind_is_proof_native(
     };
     // Evidence-root mismatch is checked separately during execution; type
     // validation proves the new kind is classified as proof-native.
-    operation.validate().expect("proof-native Ethereum operation");
+    operation
+        .validate()
+        .expect("proof-native Ethereum operation");
     let mut missing = operation;
     missing.source_proof_bytes.clear();
     assert!(missing.validate().is_err());
@@ -3175,8 +3270,7 @@ fn pftl_uniswap_receipt_merkle_proof_is_bounded_and_tamper_evident() {
         .map(|receipt| receipt.receipt_hash.clone())
         .collect::<Vec<_>>();
     for target in &hashes {
-        let proof =
-            pftl_uniswap_consensus_receipt_merkle_proof(&hashes, target).expect("proof");
+        let proof = pftl_uniswap_consensus_receipt_merkle_proof(&hashes, target).expect("proof");
         assert!(proof.steps.len() <= 3);
         verify_pftl_uniswap_consensus_receipt_merkle_proof(&root, target, &proof)
             .expect("valid proof");
@@ -3445,8 +3539,8 @@ fn pfusdc_ingress_public_values_round_trip_is_canonical_and_strict() {
     let bytes = values
         .canonical_bytes_without_commitment()
         .expect("canonical ingress bytes");
-    let decoded = PfUsdcIngressPublicValuesV3::from_canonical_bytes(&bytes)
-        .expect("strict ingress decode");
+    let decoded =
+        PfUsdcIngressPublicValuesV3::from_canonical_bytes(&bytes).expect("strict ingress decode");
     assert_eq!(decoded, values);
 
     let mut trailing = bytes.clone();
@@ -3454,9 +3548,7 @@ fn pfusdc_ingress_public_values_round_trip_is_canonical_and_strict() {
     assert!(PfUsdcIngressPublicValuesV3::from_canonical_bytes(&trailing).is_err());
 
     let mut wrong_tag = bytes.clone();
-    let first_tag = b"PFTL-PFUSDC-TIER4".len()
-        + 4
-        + PFUSDC_INGRESS_PUBLIC_VALUES_SCHEMA_V3.len();
+    let first_tag = b"PFTL-PFUSDC-TIER4".len() + 4 + PFUSDC_INGRESS_PUBLIC_VALUES_SCHEMA_V3.len();
     wrong_tag[first_tag + 1] = 2;
     assert!(PfUsdcIngressPublicValuesV3::from_canonical_bytes(&wrong_tag).is_err());
 }
@@ -3523,9 +3615,7 @@ fn pfusdc_ingress_commitment_changes_for_each_field_class() {
 fn pfusdc_finality_state_requires_retained_ancestry_and_monotonic_advance() {
     let values = pfusdc_ingress_public_values_fixture();
     let initial = EthereumArbitrumCheckpointV1 {
-        ethereum_finalized_beacon_root: values
-            .prior_ethereum_finalized_beacon_root
-            .clone(),
+        ethereum_finalized_beacon_root: values.prior_ethereum_finalized_beacon_root.clone(),
         ethereum_finalized_slot: values.prior_ethereum_finalized_slot,
         arbitrum_assertion_hash: "20".repeat(32),
         assertion_l2_block_hash: "21".repeat(32),
@@ -3542,9 +3632,7 @@ fn pfusdc_finality_state_requires_retained_ancestry_and_monotonic_advance() {
             "0x{}",
             values.arbitrum_rollup_runtime_code_hash
         ),
-        rollup_latest_confirmed_storage_slot: values
-            .rollup_latest_confirmed_storage_slot
-            .clone(),
+        rollup_latest_confirmed_storage_slot: values.rollup_latest_confirmed_storage_slot.clone(),
         vault_address: values.vault_address.clone(),
         vault_runtime_code_hash: format!("0x{}", values.vault_runtime_code_hash),
         token_address: values.token_address.clone(),
@@ -3564,7 +3652,10 @@ fn pfusdc_finality_state_requires_retained_ancestry_and_monotonic_advance() {
     state
         .verify_and_advance(&values)
         .expect("valid finality advance");
-    assert_eq!(state.latest.ethereum_finalized_slot, values.ethereum_finalized_slot);
+    assert_eq!(
+        state.latest.ethereum_finalized_slot,
+        values.ethereum_finalized_slot
+    );
     assert_ne!(
         state
             .state_commitment_bytes()
@@ -3624,15 +3715,13 @@ fn fastswap_hash48_newtypes_round_trip_json_and_cbor() {
 
     let json = serde_json::to_vec(&root).expect("encode hash48 JSON");
     assert_eq!(
-        serde_json::from_slice::<FastSwapCommitteeRootV1>(&json)
-            .expect("decode hash48 JSON"),
+        serde_json::from_slice::<FastSwapCommitteeRootV1>(&json).expect("decode hash48 JSON"),
         root
     );
 
     let cbor = serde_cbor::to_vec(&root).expect("encode hash48 CBOR");
     assert_eq!(
-        serde_cbor::from_slice::<FastSwapCommitteeRootV1>(&cbor)
-            .expect("decode hash48 CBOR bytes"),
+        serde_cbor::from_slice::<FastSwapCommitteeRootV1>(&cbor).expect("decode hash48 CBOR bytes"),
         root
     );
 }
@@ -3644,17 +3733,26 @@ fn pftl_source_selections_are_signed() {
         "ethereum_recipient":"0x1111111111111111111111111111111111111111",
         "route_epoch":1,"policy_epoch":1,"policy_hash":"22".repeat(48),
         "mint_amount_atoms":1000000,"max_settlement_value_atoms":1005000,"expires_at_height":100
-    })).unwrap();
-    let legacy=reserve.signing_bytes();
-    let mut source=reserve.clone();
-    source.settlement_source_asset_id=Some("33".repeat(48));
+    }))
+    .unwrap();
+    let legacy = reserve.signing_bytes();
+    let mut source = reserve.clone();
+    source.settlement_source_asset_id = Some("33".repeat(48));
     source.validate().unwrap();
     assert!(source.signing_bytes().starts_with(&legacy));
-    assert_ne!(source.signing_bytes(),legacy);
-    source.settlement_source_asset_id=Some("44".repeat(48));
-    assert_ne!(source.signing_bytes(),{ let mut r=reserve.clone();r.settlement_source_asset_id=Some("33".repeat(48));r.signing_bytes() });
-    assert!(!serde_json::to_value(&reserve).unwrap().as_object().unwrap().contains_key("settlement_source_asset_id"));
-    source.settlement_source_asset_id=Some("bad\nsource=other".to_string());
+    assert_ne!(source.signing_bytes(), legacy);
+    source.settlement_source_asset_id = Some("44".repeat(48));
+    assert_ne!(source.signing_bytes(), {
+        let mut r = reserve.clone();
+        r.settlement_source_asset_id = Some("33".repeat(48));
+        r.signing_bytes()
+    });
+    assert!(!serde_json::to_value(&reserve)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .contains_key("settlement_source_asset_id"));
+    source.settlement_source_asset_id = Some("bad\nsource=other".to_string());
     assert!(source.validate().is_err());
 
     let mut redeem: PftlUniswapPrimaryRedeemOperation=serde_json::from_value(serde_json::json!({
@@ -3662,28 +3760,40 @@ fn pftl_source_selections_are_signed() {
         "nav_amount_atoms":1000000,"min_settlement_value_atoms":999500,"route_epoch":1,"policy_epoch":1,
         "policy_hash":"22".repeat(48),"pricing_nav_epoch":1,"pricing_reserve_packet_hash":"66".repeat(48),"expires_at_height":100
     })).unwrap();
-    let legacy=redeem.signing_bytes();
-    redeem.settlement_source_asset_id=Some("33".repeat(48));
+    let legacy = redeem.signing_bytes();
+    redeem.settlement_source_asset_id = Some("33".repeat(48));
     redeem.validate().unwrap();
     assert!(redeem.signing_bytes().starts_with(&legacy));
-    assert_ne!(redeem.signing_bytes(),legacy);
+    assert_ne!(redeem.signing_bytes(), legacy);
 }
 
 #[test]
 fn pftl_source_governance_signs_unchanged_disabled_and_selected_states() {
     let mut policy = PftlUniswapPrimaryMarketPolicyV2 {
         spread_recipient: None,
-        policy_hash: String::new(), policy_epoch: 2, issue_multiplier_bps: 10050,
-        redeem_multiplier_bps: 9995, issue_capacity_atoms: 100000000,
-        redeem_capacity_atoms: 100000000, max_order_atoms: 10000000, min_order_atoms: 1,
-        valid_from_height: 1, expires_at_height: 100, max_nav_age_blocks: 100,
-        pricing_nav_epoch: 1, pricing_reserve_packet_hash: "11".repeat(48),
+        policy_hash: String::new(),
+        policy_epoch: 2,
+        issue_multiplier_bps: 10050,
+        redeem_multiplier_bps: 9995,
+        issue_capacity_atoms: 100000000,
+        redeem_capacity_atoms: 100000000,
+        max_order_atoms: 10000000,
+        min_order_atoms: 1,
+        valid_from_height: 1,
+        expires_at_height: 100,
+        max_nav_age_blocks: 100,
+        pricing_nav_epoch: 1,
+        pricing_reserve_packet_hash: "11".repeat(48),
     };
     policy.policy_hash = policy.computed_hash();
     let mut op = PftlUniswapRouteEpochAdvanceOperation {
-        settlement_source_asset_ids: None, operator: "pfissuer".to_string(),
-        route_id: "route".to_string(), prior_route_epoch: 1, next_route_epoch: 2,
-        next_route_config_digest: "22".repeat(48), live_value_enabled: true,
+        settlement_source_asset_ids: None,
+        operator: "pfissuer".to_string(),
+        route_id: "route".to_string(),
+        prior_route_epoch: 1,
+        next_route_epoch: 2,
+        next_route_config_digest: "22".repeat(48),
+        live_value_enabled: true,
         next_primary_market_policy: policy,
     };
     op.validate().unwrap();
@@ -3742,7 +3852,10 @@ fn pftl_uniswap_route_bridge_policy_update_json_and_preimage_are_canonical() {
         ("authority_epoch", serde_json::json!(1)),
         ("committee_root", serde_json::json!("AB".repeat(48))),
         ("minimum_confirmations", serde_json::json!(0)),
-        ("wrapped_navcoin_code_hash", serde_json::json!("00".repeat(32))),
+        (
+            "wrapped_navcoin_code_hash",
+            serde_json::json!("00".repeat(32)),
+        ),
     ] {
         let mut bad = wire.clone();
         bad[field] = value;
@@ -3756,7 +3869,10 @@ fn pftl_uniswap_route_bridge_policy_update_json_and_preimage_are_canonical() {
 /// chain never compared those fields with anything, so a prover could begin from
 /// a store they invented -- their own sync committee -- and "prove" a deposit
 /// that never happened. These tests pin the comparison that closes it.
-fn beacon_anchor_fixture() -> (PfUsdcBeaconFinalityStateV1, PfUsdcEthereumIngressPublicValuesV1) {
+fn beacon_anchor_fixture() -> (
+    PfUsdcBeaconFinalityStateV1,
+    PfUsdcEthereumIngressPublicValuesV1,
+) {
     let state = PfUsdcBeaconFinalityStateV1 {
         schema: PFUSDC_BEACON_FINALITY_STATE_SCHEMA_V1.to_string(),
         route_profile_hash: "ab".repeat(48),
@@ -3819,8 +3935,14 @@ fn beacon_anchor_rejects_an_invented_starting_state() {
     let (mut state, mut values) = beacon_anchor_fixture();
     values.prior_finalized_beacon_root = "ff".repeat(32);
     let error = state.verify_and_advance(&values).expect_err("must reject");
-    assert!(error.contains("does not start from the pinned beacon finality anchor"), "{error}");
-    assert_eq!(state.finalized_slot, 100, "anchor must not move on rejection");
+    assert!(
+        error.contains("does not start from the pinned beacon finality anchor"),
+        "{error}"
+    );
+    assert_eq!(
+        state.finalized_slot, 100,
+        "anchor must not move on rejection"
+    );
 }
 
 #[test]
@@ -3828,8 +3950,14 @@ fn beacon_anchor_rejects_a_starting_slot_that_is_not_the_pinned_one() {
     let (mut state, mut values) = beacon_anchor_fixture();
     values.prior_finalized_slot = 99;
     let error = state.verify_and_advance(&values).expect_err("must reject");
-    assert!(error.contains("does not start from the pinned beacon finality anchor"), "{error}");
-    assert_eq!(state.finalized_slot, 100, "anchor must not move on rejection");
+    assert!(
+        error.contains("does not start from the pinned beacon finality anchor"),
+        "{error}"
+    );
+    assert_eq!(
+        state.finalized_slot, 100,
+        "anchor must not move on rejection"
+    );
 }
 
 #[test]
@@ -3841,19 +3969,26 @@ fn beacon_anchor_rejects_replayed_or_rewound_finality() {
     // correct rejection; what matters is that nothing is credited and the
     // anchor does not move.
     values.finalized_slot = 100; // equal to the anchor
-    let error = state.verify_and_advance(&values).expect_err("must reject equal");
+    let error = state
+        .verify_and_advance(&values)
+        .expect_err("must reject equal");
     assert!(
         error.contains("monotonically advance") || error.contains("must advance"),
         "{error}"
     );
 
     values.finalized_slot = 99; // below the anchor
-    let error = state.verify_and_advance(&values).expect_err("must reject below");
+    let error = state
+        .verify_and_advance(&values)
+        .expect_err("must reject below");
     assert!(
         error.contains("monotonically advance") || error.contains("must advance"),
         "{error}"
     );
-    assert_eq!(state.finalized_slot, 100, "anchor must not move on rejection");
+    assert_eq!(
+        state.finalized_slot, 100,
+        "anchor must not move on rejection"
+    );
 }
 
 #[test]
@@ -3861,7 +3996,10 @@ fn beacon_anchor_rejects_a_proof_for_another_route() {
     let (mut state, mut values) = beacon_anchor_fixture();
     values.vault_address = "0x9999999999999999999999999999999999999999".to_string();
     let error = state.verify_and_advance(&values).expect_err("must reject");
-    assert!(error.contains("does not match its pinned finality-state route"), "{error}");
+    assert!(
+        error.contains("does not match its pinned finality-state route"),
+        "{error}"
+    );
 }
 
 /// The export proof used to require the A666 multipliers exactly
@@ -3913,12 +4051,18 @@ fn primary_policy_rejects_an_extortionate_spread() {
     let error = spread_policy(10_000 + PFTL_UNISWAP_MAX_PRIMARY_SPREAD_BPS + 1, 10_000)
         .validate()
         .expect_err("issue spread beyond the guardrail must be refused");
-    assert!(error.contains("spread exceeds the protocol guardrail"), "{error}");
+    assert!(
+        error.contains("spread exceeds the protocol guardrail"),
+        "{error}"
+    );
 
     let error = spread_policy(10_000, 10_000 - PFTL_UNISWAP_MAX_PRIMARY_SPREAD_BPS - 1)
         .validate()
         .expect_err("redemption spread beyond the guardrail must be refused");
-    assert!(error.contains("spread exceeds the protocol guardrail"), "{error}");
+    assert!(
+        error.contains("spread exceeds the protocol guardrail"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3941,7 +4085,10 @@ fn changing_a_multiplier_changes_the_policy_hash() {
     // under another.
     let a = spread_policy(10_020, 10_000);
     let b = spread_policy(10_050, 10_000);
-    assert_ne!(a.policy_hash, b.policy_hash, "fee must be bound into policy_hash");
+    assert_ne!(
+        a.policy_hash, b.policy_hash,
+        "fee must be bound into policy_hash"
+    );
 }
 
 #[test]
@@ -3974,7 +4121,10 @@ fn a_pinned_beacon_anchor_is_covered_by_the_state_commitment() {
     let mut moved = state.clone();
     moved.finalized_slot += 1;
     let second = moved.state_commitment_bytes().expect("commitment");
-    assert_ne!(first, second, "advancing the anchor must change its commitment");
+    assert_ne!(
+        first, second,
+        "advancing the anchor must change its commitment"
+    );
 
     let mut other_root = state.clone();
     other_root.finalized_beacon_root = "ff".repeat(32);
@@ -4048,7 +4198,10 @@ fn solana_exit_covers_every_revision_bucket_of_the_shared_custody() {
     let bucket = |family: &str, domain: &str, policy: &str| {
         VaultBridgeBucketState::new(family, domain, policy, 1).unwrap()
     };
-    assert_eq!(bucket(FAMILY, SOLANA_EXIT_TEST_DOMAIN, POLICY).bucket_id, BUCKET);
+    assert_eq!(
+        bucket(FAMILY, SOLANA_EXIT_TEST_DOMAIN, POLICY).bucket_id,
+        BUCKET
+    );
     for policy in [POLICY.to_string(), "03".repeat(48), "09".repeat(48)] {
         assert!(
             matches_bucket(&bucket(FAMILY, SOLANA_EXIT_TEST_DOMAIN, &policy), true),
@@ -4064,7 +4217,11 @@ fn solana_exit_covers_every_revision_bucket_of_the_shared_custody() {
         "spl:45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0:{}:c6fa7af3bedbad3a3d65f36aabc97431b1bbe4c2d2f6e0e47ca60203452f5d61",
         "77".repeat(32)
     );
-    let ethereum = format!("erc20_bridge_vault:1:0x{}:0x{}", "e7".repeat(20), "a0".repeat(20));
+    let ethereum = format!(
+        "erc20_bridge_vault:1:0x{}:0x{}",
+        "e7".repeat(20),
+        "a0".repeat(20)
+    );
     let mut forged = bucket(FAMILY, SOLANA_EXIT_TEST_DOMAIN, &"09".repeat(48));
     forged.bucket_id = BUCKET.into();
     for outside in [
@@ -4081,7 +4238,11 @@ fn solana_exit_covers_every_revision_bucket_of_the_shared_custody() {
 /// Golden values recorded at a6cec1361, before the Solana exit covered every revision bucket.
 #[test]
 fn ethereum_redemption_packet_bytes_are_unchanged_by_the_solana_exit() {
-    let source = format!("erc20_bridge_vault:1:0x{}:0x{}", "e7".repeat(20), "a0".repeat(20));
+    let source = format!(
+        "erc20_bridge_vault:1:0x{}:0x{}",
+        "e7".repeat(20),
+        "a0".repeat(20)
+    );
     let redemption = VaultBridgeRedemption::new(
         "postfiat-wan-devnet-2",
         "holder",
@@ -4099,23 +4260,33 @@ fn ethereum_redemption_packet_bytes_are_unchanged_by_the_solana_exit() {
     )
     .unwrap();
     assert_eq!(redemption.withdrawal_packet_hash, "aa7de55e456d47da523aaa10f43e27399afae9728a7d591c94dc5c32cb283ceca815517951b7aa6f6df3b93c5c8a7fe6");
-    assert_eq!(redemption.withdrawal_packet_evm_digest, "368a1a48396a4c03c1c0f6b4bc0f1b4b250cd07835ab98d4e87f56849ad34543");
+    assert_eq!(
+        redemption.withdrawal_packet_evm_digest,
+        "368a1a48396a4c03c1c0f6b4bc0f1b4b250cd07835ab98d4e87f56849ad34543"
+    );
     #[cfg(feature = "new-devnet-accounts")]
     {
         let mut updated = redemption.clone();
-        let intent = root_accounts::AccountIntent { chain_hash: root_accounts::ChainHash::Sha3_384,
-            id: redemption.withdrawal_packet.burn_tx_id.clone() };
+        let intent = root_accounts::AccountIntent {
+            chain_hash: root_accounts::ChainHash::Sha3_384,
+            id: redemption.withdrawal_packet.burn_tx_id.clone(),
+        };
         let mut other = intent.clone();
         other.id = "31".repeat(48);
         assert!(updated.bind_creation_intent(other).is_err());
         assert_eq!(updated, redemption);
         updated.bind_creation_intent(intent).unwrap();
         assert_ne!(updated.redemption_id, redemption.redemption_id);
-        assert_eq!(updated.redemption_id, updated.withdrawal_packet.withdrawal_id);
-        assert_ne!(updated.withdrawal_packet_evm_digest, redemption.withdrawal_packet_evm_digest);
+        assert_eq!(
+            updated.redemption_id,
+            updated.withdrawal_packet.withdrawal_id
+        );
+        assert_ne!(
+            updated.withdrawal_packet_evm_digest,
+            redemption.withdrawal_packet_evm_digest
+        );
         updated.validate_for_chain("postfiat-wan-devnet-2").unwrap();
     }
-
 }
 
 #[test]
@@ -4184,10 +4355,17 @@ fn solana_exit_refund_is_a_second_release_decision_with_a_canonical_cancel_refer
     // Before the second release the kind is no Solana exit decision.
     assert!(!is_decision(&kind, false));
     assert!(is_decision(&kind, true));
-    assert_eq!(decision_quorum(&kind, 6, true), external_lane_amendment_threshold(6));
+    assert_eq!(
+        decision_quorum(&kind, 6, true),
+        external_lane_amendment_threshold(6)
+    );
     assert_eq!(
         refund_fields(&kind),
-        Ok(CancelledBurn { packet_hash: &packet, slot: 473_300_000, signature_hex: &signature })
+        Ok(CancelledBurn {
+            packet_hash: &packet,
+            slot: 473_300_000,
+            signature_hex: &signature
+        })
     );
     for bad in [
         format!("{REFUND}{packet}:0:{signature}"),
@@ -4207,23 +4385,73 @@ fn refunded_redemption_state_is_refused_while_the_second_release_is_unset() {
     let main_text = Err("vault_bridge_redemption.state must be pending or settled".to_string());
     crate::solana_exit::set_second_release_for_tests(None);
     // Unset, as in a build without the entry: no chain schedules the second release.
-    assert!(!crate::solana_exit::second_release_scheduled_on("postfiat-wan-devnet-2"));
-    assert!(!crate::solana_exit::second_release_scheduled_on("some-other-chain"));
+    assert!(!crate::solana_exit::second_release_scheduled_on(
+        "postfiat-wan-devnet-2"
+    ));
+    assert!(!crate::solana_exit::second_release_scheduled_on(
+        "some-other-chain"
+    ));
     // The context-free check is main's, always.
-    assert_eq!(validate_vault_bridge_redemption_state(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED), main_text);
-    assert_eq!(validate_vault_bridge_redemption_state(VAULT_BRIDGE_REDEMPTION_STATE_SETTLED), Ok(()));
+    assert_eq!(
+        validate_vault_bridge_redemption_state(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED),
+        main_text
+    );
+    assert_eq!(
+        validate_vault_bridge_redemption_state(VAULT_BRIDGE_REDEMPTION_STATE_SETTLED),
+        Ok(())
+    );
     // A chain's records accept "refunded" only where that chain schedules the second release.
-    assert_eq!(validate_redemption_state_for_chain(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED, 0, "postfiat-wan-devnet-2"), main_text);
+    assert_eq!(
+        validate_redemption_state_for_chain(
+            VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED,
+            0,
+            "postfiat-wan-devnet-2"
+        ),
+        main_text
+    );
     crate::solana_exit::set_second_release_for_tests(Some(2000));
-    assert_eq!(validate_redemption_state_for_chain(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED, 0, "postfiat-wan-devnet-2"), Ok(()));
-    assert!(validate_redemption_state_for_chain(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED, 1, "postfiat-wan-devnet-2").is_err());
-    assert_eq!(validate_vault_bridge_redemption_state(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED), main_text);
+    assert_eq!(
+        validate_redemption_state_for_chain(
+            VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED,
+            0,
+            "postfiat-wan-devnet-2"
+        ),
+        Ok(())
+    );
+    assert!(validate_redemption_state_for_chain(
+        VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED,
+        1,
+        "postfiat-wan-devnet-2"
+    )
+    .is_err());
+    assert_eq!(
+        validate_vault_bridge_redemption_state(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED),
+        main_text
+    );
     // The production table schedules it on the WAN chain only.
     crate::solana_exit::use_second_release_table_for_tests();
-    assert!(crate::solana_exit::second_release_scheduled_on("postfiat-wan-devnet-2"));
-    assert!(!crate::solana_exit::second_release_scheduled_on("some-other-chain"));
-    assert_eq!(validate_redemption_state_for_chain(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED, 0, "postfiat-wan-devnet-2"), Ok(()));
-    assert_eq!(validate_redemption_state_for_chain(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED, 0, "some-other-chain"), main_text);
+    assert!(crate::solana_exit::second_release_scheduled_on(
+        "postfiat-wan-devnet-2"
+    ));
+    assert!(!crate::solana_exit::second_release_scheduled_on(
+        "some-other-chain"
+    ));
+    assert_eq!(
+        validate_redemption_state_for_chain(
+            VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED,
+            0,
+            "postfiat-wan-devnet-2"
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_redemption_state_for_chain(
+            VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED,
+            0,
+            "some-other-chain"
+        ),
+        main_text
+    );
     crate::solana_exit::set_second_release_for_tests(None);
 }
 
@@ -4231,7 +4459,9 @@ fn refunded_redemption_state_is_refused_while_the_second_release_is_unset() {
 /// needs the WAN genesis, so a chain with the same id and another genesis never activates it.
 #[test]
 fn a_chain_with_the_wan_id_and_another_genesis_never_activates_the_second_release() {
-    use crate::solana_exit::{second_release_active, second_release_height, second_release_scheduled_on};
+    use crate::solana_exit::{
+        second_release_active, second_release_height, second_release_scheduled_on,
+    };
     let chain = "postfiat-wan-devnet-2";
     let wan = "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9";
     let other = "00".repeat(48);
@@ -4343,13 +4573,26 @@ mod solana_exit_first_release {
 #[test]
 fn solana_exit_first_release_predicates_equal_origin_main() {
     use crate::solana_exit::{
-        decision_quorum, is_decision, matches_bucket, required_quorum, signer_floor, CLOSE,
-        FAMILY, MIN_WITHDRAWAL, OPEN, PAID, POLICY, RETIRE,
+        decision_quorum, is_decision, matches_bucket, required_quorum, signer_floor, CLOSE, FAMILY,
+        MIN_WITHDRAWAL, OPEN, PAID, POLICY, RETIRE,
     };
     let paid = format!("{PAID}{}:12345:0:{}", "11".repeat(48), "ab".repeat(64));
     let minimum = format!("{MIN_WITHDRAWAL}300000");
-    for kind in [OPEN, CLOSE, RETIRE, &paid, &minimum, "validator_set", "", "solana_exit_r8"] {
-        assert_eq!(is_decision(kind, false), solana_exit_first_release::is_decision(kind), "{kind}");
+    for kind in [
+        OPEN,
+        CLOSE,
+        RETIRE,
+        &paid,
+        &minimum,
+        "validator_set",
+        "",
+        "solana_exit_r8",
+    ] {
+        assert_eq!(
+            is_decision(kind, false),
+            solana_exit_first_release::is_decision(kind),
+            "{kind}"
+        );
         for n in [4usize, 6, 7] {
             // The first release needs every validator: `require_unanimity`.
             assert_eq!(decision_quorum(kind, n, false), n);
@@ -4369,7 +4612,11 @@ fn solana_exit_first_release_predicates_equal_origin_main() {
         bucket(&"ab".repeat(48), SOLANA_EXIT_TEST_DOMAIN, POLICY),
         forged,
     ] {
-        assert_eq!(matches_bucket(&b, false), solana_exit_first_release::matches_bucket(&b), "{b:?}");
+        assert_eq!(
+            matches_bucket(&b, false),
+            solana_exit_first_release::matches_bucket(&b),
+            "{b:?}"
+        );
     }
 }
 
@@ -4441,9 +4688,17 @@ fn train_a_activation_heights_are_one_way() {
         assert_eq!(read(&governance), Some(500));
         // Certified at a block after 500: it cannot move the reached height.
         governance.apply(amendment(kind, 900));
-        assert_eq!(read(&governance), Some(500), "{kind} moved after activation");
+        assert_eq!(
+            read(&governance),
+            Some(500),
+            "{kind} moved after activation"
+        );
         governance.apply(amendment(kind, 0));
-        assert_eq!(read(&governance), Some(500), "{kind} unset after activation");
+        assert_eq!(
+            read(&governance),
+            Some(500),
+            "{kind} unset after activation"
+        );
     }
 }
 
@@ -4533,7 +4788,9 @@ fn consensus_v2_timeout_qc_merge_activation_height_sources() {
     assert!(!json.contains("consensus_v2_timeout_qc_merge_activation_height"));
     let mut set = genesis.clone();
     set.consensus_v2_timeout_qc_merge_activation_height = Some(1);
-    let json = set.to_json().expect("serialize genesis with merge activation");
+    let json = set
+        .to_json()
+        .expect("serialize genesis with merge activation");
     assert!(json.contains("\"consensus_v2_timeout_qc_merge_activation_height\": 1"));
     assert_eq!(Genesis::from_json(&json).expect("parse"), set);
     let mut zero = genesis.clone();
@@ -4566,7 +4823,10 @@ fn consensus_v2_timeout_qc_merge_activation_height_sources() {
         None
     );
     governance.apply(amendment(300, true));
-    assert_eq!(governance.consensus_v2_timeout_qc_merge_activation_height(), None);
+    assert_eq!(
+        governance.consensus_v2_timeout_qc_merge_activation_height(),
+        None
+    );
     governance.apply(amendment(500, false));
     governance.apply(amendment(900, false));
     assert_eq!(
@@ -4783,7 +5043,10 @@ fn solana_route_state_epoch_history_bounds_pruning_and_legacy_replay() {
 
     // Stale historical handoff (trying to backfill epoch 11 from retained anchor 10) is rejected.
     let stale_err = bounded_route
-        .apply_verified_handoff_with_bounds(&make_handoff_journal(anchor.epoch, anchor.epoch + 1), true)
+        .apply_verified_handoff_with_bounds(
+            &make_handoff_journal(anchor.epoch, anchor.epoch + 1),
+            true,
+        )
         .unwrap_err();
     assert!(
         stale_err.contains("MAX_EPOCH_LAG"),
@@ -4903,7 +5166,10 @@ fn orchard_deposit_binding_v1_activation_height_sources() {
     fresh.validate().expect("new-chain genesis validates");
     let reparsed: Genesis =
         serde_json::from_str(&fresh.to_json().expect("serialize new genesis")).expect("parse");
-    assert_eq!(reparsed.orchard_deposit_binding_v1_activation_height, Some(1));
+    assert_eq!(
+        reparsed.orchard_deposit_binding_v1_activation_height,
+        Some(1)
+    );
 
     let mut zero = genesis.clone();
     zero.orchard_deposit_binding_v1_activation_height = Some(0);
@@ -4942,7 +5208,10 @@ fn orchard_deposit_binding_v1_activation_height_sources() {
         Some(100)
     );
     governance.apply(amendment(200));
-    assert_eq!(governance.orchard_deposit_binding_v1_activation_height(), Some(200));
+    assert_eq!(
+        governance.orchard_deposit_binding_v1_activation_height(),
+        Some(200)
+    );
     assert_eq!(
         orchard_deposit_binding_v1_activation_height(&genesis, &governance),
         Some(200)
@@ -5008,23 +5277,37 @@ fn asset_orchard_account_delivery_matches_wallet_sha3_384_vectors() {
 #[test]
 fn pftl_refund_signed_height_group_preserves_legacy_bytes() {
     let mut op = PftlUniswapRefundSourceOperation {
-        operator: "issuer".into(), route_id: "nav".into(),
-        packet_hash: "ab".repeat(48), non_consumption_proof_hash: "cd".repeat(48),
-        external_event_proof: None, cancelled_height: None, finalized_height: None,
+        operator: "issuer".into(),
+        route_id: "nav".into(),
+        packet_hash: "ab".repeat(48),
+        non_consumption_proof_hash: "cd".repeat(48),
+        external_event_proof: None,
+        cancelled_height: None,
+        finalized_height: None,
         source_receipt_height: None,
     };
-    let legacy = format!("operator=issuer\nroute_id=nav\npacket_hash={}\nnon_consumption_proof_hash={}\n",
-        "ab".repeat(48), "cd".repeat(48));
+    let legacy = format!(
+        "operator=issuer\nroute_id=nav\npacket_hash={}\nnon_consumption_proof_hash={}\n",
+        "ab".repeat(48),
+        "cd".repeat(48)
+    );
     assert_eq!(op.signing_bytes().unwrap(), legacy.as_bytes());
     let json = serde_json::to_string(&op).unwrap();
     assert!(!json.contains("height"));
-    assert_eq!(serde_json::from_str::<PftlUniswapRefundSourceOperation>(&json).unwrap(), op);
+    assert_eq!(
+        serde_json::from_str::<PftlUniswapRefundSourceOperation>(&json).unwrap(),
+        op
+    );
     op.cancelled_height = Some(140);
     op.finalized_height = Some(152);
     op.source_receipt_height = Some(12);
     op.validate().unwrap();
     let complete = op.signing_bytes().unwrap();
-    assert_eq!(complete, format!("{legacy}cancelled_height=140\nfinalized_height=152\nsource_receipt_height=12\n").as_bytes());
+    assert_eq!(
+        complete,
+        format!("{legacy}cancelled_height=140\nfinalized_height=152\nsource_receipt_height=12\n")
+            .as_bytes()
+    );
     let mut rejected = std::collections::BTreeSet::new();
     for field in 0..3 {
         for change in [None, Some(0), Some(141)] {
@@ -5039,7 +5322,10 @@ fn pftl_refund_signed_height_group_preserves_legacy_bytes() {
                 assert_ne!(bad.signing_bytes().unwrap(), complete);
             } else {
                 assert!(bad.signing_bytes().is_err());
-                assert_eq!(bad.validate().unwrap_err(), "pftl_uniswap_cancel_heights_invalid");
+                assert_eq!(
+                    bad.validate().unwrap_err(),
+                    "pftl_uniswap_cancel_heights_invalid"
+                );
                 let bytes = AssetTransactionOperation::PftlUniswapRefundSource(bad).signing_bytes();
                 assert!(!bytes.is_empty() && rejected.insert(bytes));
             }
@@ -5051,8 +5337,14 @@ fn pftl_refund_signed_height_group_preserves_legacy_bytes() {
 fn orchard_new_genesis_and_legacy_round_trip() {
     let new = Genesis::for_new_chain("new", 4);
     let gov = new.initial_governance();
-    assert_eq!(orchard_ingress_binding_v1_activation_height(&new, &gov), Some(1));
-    assert_eq!(asset_orchard_sound_circuits_v1_activation_height(&new, &gov), Some(1));
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&new, &gov),
+        Some(1)
+    );
+    assert_eq!(
+        asset_orchard_sound_circuits_v1_activation_height(&new, &gov),
+        Some(1)
+    );
     assert!(new.orchard_resource_limits_v1);
     let old = Genesis::new("archive");
     let json = serde_json::to_string(&old).unwrap();
@@ -5060,14 +5352,21 @@ fn orchard_new_genesis_and_legacy_round_trip() {
     assert!(!json.contains("asset_orchard_sound_circuits"));
     let restored: Genesis = serde_json::from_str(&json).unwrap();
     assert_eq!(restored, old);
-    assert_eq!(asset_orchard_sound_circuits_v1_activation_height(&restored, &gov), None);
-    assert_eq!(orchard_ingress_binding_v1_activation_height(&restored, &gov), None);
+    assert_eq!(
+        asset_orchard_sound_circuits_v1_activation_height(&restored, &gov),
+        None
+    );
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&restored, &gov),
+        None
+    );
 }
 
 #[test]
 fn orchard_nullifier_index_preserves_wire_order_and_rebuilds() {
     let mut pool = OrchardPoolState::empty("orchard-v1");
-    pool.nullifiers.extend(["z".to_owned(), "a".to_owned(), "a".to_owned()]);
+    pool.nullifiers
+        .extend(["z".to_owned(), "a".to_owned(), "a".to_owned()]);
     let json = serde_json::to_string(&pool).unwrap();
     assert!(json.contains(r#""nullifiers":["z","a","a"]"#));
     let restored: OrchardPoolState = serde_json::from_str(&json).unwrap();

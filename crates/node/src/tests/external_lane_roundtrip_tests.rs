@@ -122,9 +122,8 @@ fn local_evm_lane_roundtrip() {
     let checkpoint = roundtrip_header(&chain, tip_height(&chain));
     // The lane's per-window release cap, which the lock's maxLockAmount must equal.
     let lane_policy = &chain.genesis.external_lanes()[0];
-    let lane_release_cap_atoms = u128::from(lane_policy.reserved_atoms)
-        * u128::from(lane_policy.release_cap_bps)
-        / 10_000;
+    let lane_release_cap_atoms =
+        u128::from(lane_policy.reserved_atoms) * u128::from(lane_policy.release_cap_bps) / 10_000;
     // The recipient's key, for `wallet-sign-asset-transaction`; it stays in the
     // generated data directory, which the script removes.
     let recipient_key = ml_dsa_65_keygen_from_seed(&[0x99; 32]);
@@ -200,7 +199,7 @@ fn local_evm_lane_roundtrip() {
         .unwrap()
         .address;
     build_external_lane_lock_proof(ExternalLaneLockProofOptions {
-            finality_file: None,
+        finality_file: None,
         data_dir: chain.data_dir.clone(),
         lane_id: "base-erc20".into(),
         base_rpc: url.into(),

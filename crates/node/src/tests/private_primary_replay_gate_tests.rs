@@ -95,7 +95,10 @@ fn ar10_private_primary_issue_replay_matches_live_execution_path() {
          path: live {live:?} vs replay {replay:?}"
     );
     assert_eq!(live.tx_id, replay.tx_id, "receipt ids must be identical");
-    assert!(!live.accepted, "the AR-10 probe payload is invalid by design");
+    assert!(
+        !live.accepted,
+        "the AR-10 probe payload is invalid by design"
+    );
 }
 
 #[test]
@@ -112,7 +115,10 @@ fn ar10_private_primary_redeem_replay_matches_live_execution_path() {
          path: live {live:?} vs replay {replay:?}"
     );
     assert_eq!(live.tx_id, replay.tx_id, "receipt ids must be identical");
-    assert!(!live.accepted, "the AR-10 probe payload is invalid by design");
+    assert!(
+        !live.accepted,
+        "the AR-10 probe payload is invalid by design"
+    );
 }
 
 #[test]
@@ -136,7 +142,12 @@ fn ar10_historical_private_primary_allowlist_stays_exact() {
         false
     ));
     assert!(
-        !archived_wan_devnet2_private_primary_execution_allowed(&genesis, 821, historical_batch, false),
+        !archived_wan_devnet2_private_primary_execution_allowed(
+            &genesis,
+            821,
+            historical_batch,
+            false
+        ),
         "new heights must not inherit historical allowances"
     );
 }

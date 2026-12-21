@@ -921,7 +921,8 @@ fn local_apply_test_fault(height: u64) -> Result<(), String> {
 }
 
 fn peer_retry_ms(base: u64, attempt: usize) -> u64 {
-    base.saturating_mul(1u64 << attempt.saturating_sub(1).min(16)).min(30_000.max(base))
+    base.saturating_mul(1u64 << attempt.saturating_sub(1).min(16))
+        .min(30_000.max(base))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -974,7 +975,10 @@ pub(super) fn transport_batch_send_with_retries(
                     ));
                 }
                 if retry_backoff_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(peer_retry_ms(retry_backoff_ms, attempt)));
+                    std::thread::sleep(Duration::from_millis(peer_retry_ms(
+                        retry_backoff_ms,
+                        attempt,
+                    )));
                 }
             }
         }
@@ -1403,7 +1407,11 @@ pub(super) fn transport_validator_serve_inner(
     let permits = |count| Arc::new((Mutex::new(count), Condvar::new()));
     let group_pools = [0, 1].map(|members| {
         let slots = transport_address_limits(members, topology.peers.len()).group_slots;
-        (permits(slots), permits(slots.min(max_connections)), [permits(2), permits(2)])
+        (
+            permits(slots),
+            permits(slots.min(max_connections)),
+            [permits(2), permits(2)],
+        )
     });
 
     // Set once this pass accepts no more: connections waiting for their next
@@ -2363,7 +2371,10 @@ static FAILED_REPLIES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 /// Test hook: as `FAILED_REPLIES`, set from outside this module.
 #[cfg(all(test, feature = "new-devnet-accounts"))]
 pub(super) fn fail_next_reply_for_test(data_dir: &Path) {
-    FAILED_REPLIES.lock().unwrap().insert(data_dir.to_path_buf());
+    FAILED_REPLIES
+        .lock()
+        .unwrap()
+        .insert(data_dir.to_path_buf());
 }
 
 fn transport_validator_request_limit(_data_dir: &Path) -> u64 {
@@ -2666,7 +2677,9 @@ fn handle_transport_validator_connection(
             )?
         };
         let Some(_request_slot) = acquire_transport_validator_in_flight_permit(
-            priority.map_or(&request_slots.slots, |lane| &request_slots.priority_slots[lane]),
+            priority.map_or(&request_slots.slots, |lane| {
+                &request_slots.priority_slots[lane]
+            }),
             &request_slots.shutting_down,
         )?
         else {
@@ -6129,8 +6142,13 @@ fn profile_session_exchange_classified(
         // refusal line in place of a session reply.
         let not_taken = std::cell::Cell::new(false);
         let channel = transport_session::initiate(dir, topology, local, peer, mode, |hello| {
-            match transport_vote_exchange_on_stream(&mut stream, hello, timeout, deadline, 96 * 1024)
-            {
+            match transport_vote_exchange_on_stream(
+                &mut stream,
+                hello,
+                timeout,
+                deadline,
+                96 * 1024,
+            ) {
                 Ok(answer) => {
                     not_taken.set(transport_refusal_reason(&answer.0).is_some());
                     Ok(answer.0)
@@ -7732,10 +7750,15 @@ pub(super) fn transport_peer_certified_batch_round(
         .as_mut()
         .map(receipt_path_timers::RoundMarks::proposal_built);
     if options.require_local_proposer {
-        crate::validator_loop::trace_hop(&options.data_dir, &local_status.node_id, "proposal_built", serde_json::json!({
-            "height": proposal.block_height, "view": proposal.view,
-            "batch_id": proposal.batch_id, "proposal_built_ms": proposal_built_unix_ms.unwrap_or_else(crate::validator_loop::unix_ms)
-        }));
+        crate::validator_loop::trace_hop(
+            &options.data_dir,
+            &local_status.node_id,
+            "proposal_built",
+            serde_json::json!({
+                "height": proposal.block_height, "view": proposal.view,
+                "batch_id": proposal.batch_id, "proposal_built_ms": proposal_built_unix_ms.unwrap_or_else(crate::validator_loop::unix_ms)
+            }),
+        );
     }
     let proposal_ms = monotonic_elapsed_ms(proposal_start);
 
@@ -8282,10 +8305,15 @@ pub(super) fn transport_peer_certified_batch_round(
         .as_mut()
         .map(|marks| marks.certified(round_start));
     if options.require_local_proposer {
-        crate::validator_loop::trace_hop(&options.data_dir, &local_status.node_id, "certified", serde_json::json!({
-            "height": proposal.block_height, "view": proposal.view,
-            "batch_id": proposal.batch_id, "certified_ms": certified_unix_ms.unwrap_or_else(crate::validator_loop::unix_ms)
-        }));
+        crate::validator_loop::trace_hop(
+            &options.data_dir,
+            &local_status.node_id,
+            "certified",
+            serde_json::json!({
+                "height": proposal.block_height, "view": proposal.view,
+                "batch_id": proposal.batch_id, "certified_ms": certified_unix_ms.unwrap_or_else(crate::validator_loop::unix_ms)
+            }),
+        );
     }
     let certification = BatchCertificateRoundReport {
         schema: "postfiat.batch_certificate_round.v1".to_string(),

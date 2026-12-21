@@ -89,7 +89,10 @@ fn external_lane_amendments_are_refused_at_ratification_with_a_typed_code() {
             amendment_file: amendment_file.clone(),
         })
         .expect_err("external lane amendment ratified");
-        assert!(error.to_string().starts_with(NOT_SUPPORTED), "{kind}: {error}");
+        assert!(
+            error.to_string().starts_with(NOT_SUPPORTED),
+            "{kind}: {error}"
+        );
         assert!(!amendment_file.exists(), "{kind}: amendment file written");
     }
     assert_eq!(store.read_governance().expect("governance"), before);
@@ -111,7 +114,10 @@ fn signed_external_lane_amendments_are_refused_before_their_signatures_are_read(
             let error =
                 verify_live_signed_governance_batch(&genesis, &governance, &registry, &batch, 1)
                     .expect_err("external lane amendment admitted");
-            assert!(error.to_string().starts_with(NOT_SUPPORTED), "{kind}: {error}");
+            assert!(
+                error.to_string().starts_with(NOT_SUPPORTED),
+                "{kind}: {error}"
+            );
 
             let (code, message) = governance_amendment_lifecycle_rejection(&amendment, 10)
                 .expect("external lane amendment applied");
@@ -132,7 +138,9 @@ fn only_the_lane_amendment_families_are_refused_as_not_supported() {
         let rejection =
             governance_amendment_lifecycle_rejection(&lane_amendment(&genesis, kind, true), 10);
         assert!(
-            rejection.as_ref().is_none_or(|(code, _)| *code != NOT_SUPPORTED),
+            rejection
+                .as_ref()
+                .is_none_or(|(code, _)| *code != NOT_SUPPORTED),
             "{kind}: {rejection:?}"
         );
     }
@@ -158,7 +166,10 @@ fn release_cap_amendment_ratifies_within_its_value_range() {
     let data_dir = lane_amendment_node("external-lane-cap-ratify");
     for value in [0, 200, 10_000] {
         let amendment = ratify_cap(&data_dir, CAP_KIND, value).expect("cap amendment ratified");
-        assert_eq!((amendment.kind.as_str(), amendment.value), (CAP_KIND, value));
+        assert_eq!(
+            (amendment.kind.as_str(), amendment.value),
+            (CAP_KIND, value)
+        );
     }
     for (kind, value) in [
         (CAP_KIND, 10_001),
@@ -169,7 +180,10 @@ fn release_cap_amendment_ratifies_within_its_value_range() {
         ("external_lane_release_cap_v1:base-erc20:extra", 100),
     ] {
         let error = ratify_cap(&data_dir, kind, value).expect_err("invalid cap ratified");
-        assert!(error.to_string().contains(INVALID_CAP), "{kind} {value}: {error}");
+        assert!(
+            error.to_string().contains(INVALID_CAP),
+            "{kind} {value}: {error}"
+        );
     }
     let _ = fs::remove_dir_all(data_dir);
 }
@@ -184,7 +198,10 @@ fn release_cap_amendment_passes_admission_and_execution_checks_within_range() {
         read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
     for value in [0, 10_000] {
         let amendment = lane_amendment_with_value(&genesis, CAP_KIND, value, false);
-        assert_eq!(governance_amendment_lifecycle_rejection(&amendment, 10), None);
+        assert_eq!(
+            governance_amendment_lifecycle_rejection(&amendment, 10),
+            None
+        );
         let batch = GovernanceActionBatch::new("lane-cap", vec![amendment]);
         if let Err(error) =
             verify_live_signed_governance_batch(&genesis, &governance, &registry, &batch, 1)
@@ -199,8 +216,9 @@ fn release_cap_amendment_passes_admission_and_execution_checks_within_range() {
     for signed in [false, true] {
         let amendment = lane_amendment_with_value(&genesis, CAP_KIND, 10_001, signed);
         let batch = GovernanceActionBatch::new("lane-cap", vec![amendment.clone()]);
-        let error = verify_live_signed_governance_batch(&genesis, &governance, &registry, &batch, 1)
-            .expect_err("out-of-range cap admitted");
+        let error =
+            verify_live_signed_governance_batch(&genesis, &governance, &registry, &batch, 1)
+                .expect_err("out-of-range cap admitted");
         assert!(error.to_string().contains(INVALID_CAP), "{error}");
         let (code, _) = governance_amendment_lifecycle_rejection(&amendment, 10)
             .expect("out-of-range cap applied");
@@ -224,7 +242,10 @@ fn release_cap_amendment_for_a_lane_genesis_does_not_configure_is_refused() {
     let kind = "external_lane_release_cap_v1:not-a-lane";
 
     let error = ratify_cap(&data_dir, kind, 0).expect_err("unknown lane ratified");
-    assert!(error.to_string().starts_with(LANE_NOT_CONFIGURED), "{error}");
+    assert!(
+        error.to_string().starts_with(LANE_NOT_CONFIGURED),
+        "{error}"
+    );
 
     let amendment = lane_amendment_with_value(&genesis, kind, 0, false);
     let batch = GovernanceActionBatch::new("lane-cap-unknown", vec![amendment]);
@@ -241,7 +262,9 @@ fn release_cap_amendment_for_a_lane_genesis_does_not_configure_is_refused() {
     );
     assert!(!receipts[0].accepted, "{receipts:?}");
     assert_eq!(receipts[0].code, LANE_NOT_CONFIGURED, "{receipts:?}");
-    assert!(governance.external_lane_release_cap_amendments("not-a-lane").is_empty());
+    assert!(governance
+        .external_lane_release_cap_amendments("not-a-lane")
+        .is_empty());
     let _ = fs::remove_dir_all(data_dir);
 }
 
@@ -328,15 +351,28 @@ fn certificate_replay_refuses_a_release_cap_amendment_for_an_unconfigured_lane()
 
     let mut live = governance.clone();
     let mut ledger = store.read_ledger().expect("ledger");
-    let receipts =
-        crate::execution_actions::execute_governance_batch(&mut live, Some(&mut ledger), Some(&genesis), &batch, 1);
+    let receipts = crate::execution_actions::execute_governance_batch(
+        &mut live,
+        Some(&mut ledger),
+        Some(&genesis),
+        &batch,
+        1,
+    );
     assert_eq!(receipts[0].code, LANE_NOT_CONFIGURED, "{receipts:?}");
 
     let mut replayed = governance;
     let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
-    update_governance_for_certificate_replay(&mut replayed, &registry, &genesis, &block, &archive_entry)
-        .expect("certificate replay");
-    assert!(replayed.external_lane_release_cap_amendments("not-a-lane").is_empty());
+    update_governance_for_certificate_replay(
+        &mut replayed,
+        &registry,
+        &genesis,
+        &block,
+        &archive_entry,
+    )
+    .expect("certificate replay");
+    assert!(replayed
+        .external_lane_release_cap_amendments("not-a-lane")
+        .is_empty());
     assert_eq!(replayed, live);
     let _ = fs::remove_dir_all(data_dir);
 }

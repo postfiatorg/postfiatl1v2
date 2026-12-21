@@ -1210,12 +1210,20 @@ fn fastpay_health_counts_only_active_validators_as_eligible_signers() {
         let signer = crate::fastpay_recovery_node::fastpay_local_signer_eligible_for_test(
             &c.dir, &committee, validator,
         );
-        assert_eq!(signer.is_ok_and(|eligible| eligible), index < 4, "{validator}");
+        assert_eq!(
+            signer.is_ok_and(|eligible| eligible),
+            index < 4,
+            "{validator}"
+        );
     }
     let health = fastpay_committee_check(&c.dir).unwrap();
     let active = health.active.unwrap();
     assert_eq!(
-        (active.eligible_signers, active.stalled, health.spare_signers),
+        (
+            active.eligible_signers,
+            active.stalled,
+            health.spare_signers
+        ),
         (4, true, 0),
         "only four active keys can sign, below the five-vote quorum"
     );
@@ -1229,7 +1237,11 @@ fn fastpay_health_counts_only_active_validators_as_eligible_signers() {
 /// admitted, then moved to the limit.
 fn chain_with_deposit_queued_at_the_fence_limit(
     label: &str,
-) -> (Chain, postfiat_types::FastLanePrimaryTransactionV1, crate::LedgerState) {
+) -> (
+    Chain,
+    postfiat_types::FastLanePrimaryTransactionV1,
+    crate::LedgerState,
+) {
     let mut chain = Chain::new(label, 4, 1000);
     chain.deposit(100);
     let fence = |n: usize| postfiat_types::FastPayVersionFenceV1 {
@@ -1239,22 +1251,32 @@ fn chain_with_deposit_queued_at_the_fence_limit(
         committee_epoch: 1,
         registry_root: "11".repeat(48),
         lock_id: format!("{n:096x}"),
-        inputs: vec![postfiat_types::OwnedObjectRef { id: format!("{n:064x}"), version: 1 }],
+        inputs: vec![postfiat_types::OwnedObjectRef {
+            id: format!("{n:064x}"),
+            version: 1,
+        }],
         decision: postfiat_types::FastPayRecoveryDecisionV1::Cancelled,
         certificate: None,
         decided_at_height: 1,
-        next_versions: vec![postfiat_types::OwnedObjectRef { id: format!("{n:064x}"), version: 2 }],
+        next_versions: vec![postfiat_types::OwnedObjectRef {
+            id: format!("{n:064x}"),
+            version: 2,
+        }],
     };
     let mut below = chain.store.read_ledger().unwrap();
     let pad = postfiat_types::MAX_FASTPAY_VERSION_FENCES - 1 - below.fastpay_version_fences.len();
     below.fastpay_version_fences.extend((0..pad).map(fence));
     chain.store.write_ledger(&below).unwrap();
     let admitted = chain.deposit_transaction(5);
-    admit_fastlane_primary_to_mempool(&chain.dir, admitted.clone()).expect("admitted below the limit");
+    admit_fastlane_primary_to_mempool(&chain.dir, admitted.clone())
+        .expect("admitted below the limit");
 
     let mut at = below.clone();
     at.fastpay_version_fences.push(fence(pad));
-    assert_eq!(at.fastpay_version_fences.len(), postfiat_types::MAX_FASTPAY_VERSION_FENCES);
+    assert_eq!(
+        at.fastpay_version_fences.len(),
+        postfiat_types::MAX_FASTPAY_VERSION_FENCES
+    );
     chain.store.write_ledger(&at).unwrap();
     (chain, admitted, at)
 }
@@ -1271,7 +1293,10 @@ fn fastpay_owned_deposit_refused_at_the_fence_limit() {
     let error = admit_fastlane_primary_to_mempool(&chain.dir, refused).unwrap_err();
     chain.sequence -= 1;
     let error = error.to_string();
-    assert!(error.contains("owned_deposit_fastpay_fence_limit"), "{error}");
+    assert!(
+        error.contains("owned_deposit_fastpay_fence_limit"),
+        "{error}"
+    );
     assert!(error.contains("FastPay fence limit is reached"), "{error}");
 
     // The deposit admitted below the limit was the only pending entry.
@@ -1281,7 +1306,10 @@ fn fastpay_owned_deposit_refused_at_the_fence_limit() {
         max_transactions: 8,
     })
     .unwrap_err();
-    assert!(error.to_string().contains("no valid pending transactions"), "{error}");
+    assert!(
+        error.to_string().contains("no valid pending transactions"),
+        "{error}"
+    );
 
     let height = chain.tip() + 1;
     let mut executed = at.clone();
@@ -1292,7 +1320,10 @@ fn fastpay_owned_deposit_refused_at_the_fence_limit() {
         height,
     );
     assert!(receipt.accepted, "{receipt:?}");
-    assert_eq!(receipt.code, postfiat_execution::fastlane_primary::OWNED_DEPOSIT_APPLIED);
+    assert_eq!(
+        receipt.code,
+        postfiat_execution::fastlane_primary::OWNED_DEPOSIT_APPLIED
+    );
     assert_ne!(executed, at);
 }
 
@@ -1304,7 +1335,14 @@ fn fastpay_owned_deposit_queued_at_the_fence_limit_is_dropped_without_receipt() 
     let (chain, admitted, _) = chain_with_deposit_queued_at_the_fence_limit("fence-limit-drop");
     let tx_id = bytes_to_hex(&admitted.tx_id().unwrap().0);
     let pending = |chain: &Chain| -> Vec<String> {
-        chain.store.read_mempool().unwrap().pending_fastlane_primary.into_iter().map(|e| e.tx_id).collect()
+        chain
+            .store
+            .read_mempool()
+            .unwrap()
+            .pending_fastlane_primary
+            .into_iter()
+            .map(|e| e.tx_id)
+            .collect()
     };
     assert_eq!(pending(&chain), vec![tx_id.clone()]);
     let receipts_before = chain.store.read_chain_tip().unwrap().receipt_count;
@@ -1314,9 +1352,15 @@ fn fastpay_owned_deposit_queued_at_the_fence_limit_is_dropped_without_receipt() 
         max_transactions: 8,
     })
     .unwrap_err();
-    assert!(error.to_string().contains("no valid pending transactions"), "{error}");
+    assert!(
+        error.to_string().contains("no valid pending transactions"),
+        "{error}"
+    );
     assert!(pending(&chain).is_empty(), "dropped from the mempool");
-    assert_eq!(chain.store.read_chain_tip().unwrap().receipt_count, receipts_before);
+    assert_eq!(
+        chain.store.read_chain_tip().unwrap().receipt_count,
+        receipts_before
+    );
     let receipts = chain.store.read_receipts().unwrap_or_default();
     assert!(receipts.iter().all(|r| r.tx_id != tx_id), "no receipt");
 }
@@ -1337,7 +1381,12 @@ fn fastpay_fresh_proposal_with_a_deposit_at_the_fence_limit_is_declined() {
         max_transactions: 8,
     })
     .unwrap();
-    assert_eq!(read_batch_file(&batch_file).unwrap().fastlane_primary_transactions, vec![admitted]);
+    assert_eq!(
+        read_batch_file(&batch_file)
+            .unwrap()
+            .fastlane_primary_transactions,
+        vec![admitted]
+    );
     let propose = |key_file: Option<PathBuf>| {
         propose_batch(BatchProposalOptions {
             data_dir: chain.dir.clone(),
@@ -1356,7 +1405,10 @@ fn fastpay_fresh_proposal_with_a_deposit_at_the_fence_limit_is_declined() {
     for key_file in [None, Some(chain.dir.join(VALIDATOR_KEYS_FILE))] {
         let error = propose(key_file).unwrap_err().to_string();
         assert!(error.contains("fresh proposal declined"), "{error}");
-        assert!(error.contains("owned_deposit_fastpay_fence_limit"), "{error}");
+        assert!(
+            error.contains("owned_deposit_fastpay_fence_limit"),
+            "{error}"
+        );
     }
     let store = NodeStore::new(&chain.dir);
     crate::mempool_proposals::build_ordered_batch_proposal_with_timings(

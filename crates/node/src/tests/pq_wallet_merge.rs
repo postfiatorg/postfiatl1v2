@@ -28,10 +28,18 @@ fn pq_inactive_snapshot_accepts_explicit_heights() {
     };
     snap.genesis.chain_id = "unrelated-chain".into();
     for height in [0, snap.tip.height + 2] {
-        let report = private_pool_snapshot_from(PrivatePoolSnapshotOptions {
-            data_dir:f.dir.clone(), pool_id:pq::POOL_ID.into(), address:None,
-            base_asset_id:None, quote_asset_id:None, inclusion_height:Some(height),
-        }, &snap).unwrap();
+        let report = private_pool_snapshot_from(
+            PrivatePoolSnapshotOptions {
+                data_dir: f.dir.clone(),
+                pool_id: pq::POOL_ID.into(),
+                address: None,
+                base_asset_id: None,
+                quote_asset_id: None,
+                inclusion_height: Some(height),
+            },
+            &snap,
+        )
+        .unwrap();
         assert_eq!(report.inclusion_height, height);
         assert!(report.pq_issued_fee.is_none());
     }
@@ -274,7 +282,12 @@ fn recover_both_assets_and_spend_across_rollover_from_python() {
                         .filter(|l| l.asset_id == f.child || l.asset_id == f.sibling)
                         .map(|l| l.balance)
                         .sum::<u64>();
-                    let collected = snap.ledger.collected_private_fees.get(&f.child).copied().unwrap_or(0);
+                    let collected = snap
+                        .ledger
+                        .collected_private_fees
+                        .get(&f.child)
+                        .copied()
+                        .unwrap_or(0);
                     assert_eq!(issued + custody + collected, 110);
                     let write_epoch = pool.pending.back().unwrap().epoch;
                     println!("certified block {h}, {asset} read epoch {read_epoch} output epoch {write_epoch}, PFT supply {}, pfUSDC family 110",f.starting_supply);

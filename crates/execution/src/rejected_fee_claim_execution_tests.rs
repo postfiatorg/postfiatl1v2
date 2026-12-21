@@ -20,7 +20,8 @@ fn transfer_in_block(
     block_height: u64,
     rules: AssetExecutionCompatibility,
 ) -> Receipt {
-    let receipt = execute_transfer_with_compatibility(genesis, ledger, transfer, block_height, rules);
+    let receipt =
+        execute_transfer_with_compatibility(genesis, ledger, transfer, block_height, rules);
     claim_rejected_transfer_fee(genesis, ledger, transfer, receipt, block_height, rules)
 }
 
@@ -215,7 +216,10 @@ fn post_activation_effect_rejection_claims_fee_burns_it_and_consumes_sequence() 
     assert_eq!(receipt.tx_id, transfer_tx_id(&transfer));
     assert_eq!(receipt.fee_charged, fee);
     assert_eq!(receipt.fee_burned, fee);
-    assert_eq!(receipt.minimum_fee, minimum_transfer_fee_for_ledger(&fixture.ledger, &transfer));
+    assert_eq!(
+        receipt.minimum_fee,
+        minimum_transfer_fee_for_ledger(&fixture.ledger, &transfer)
+    );
     assert_eq!(receipt.account_reserve, ACCOUNT_RESERVE);
     let sender = ledger.account(&fixture.sender).expect("sender");
     assert_eq!(sender.balance, 100 - fee);
@@ -224,7 +228,13 @@ fn post_activation_effect_rejection_claims_fee_burns_it_and_consumes_sequence() 
         sender.public_key_hex.as_deref(),
         Some(transfer.public_key_hex.as_str())
     );
-    assert_eq!(ledger.account(&fixture.recipient).expect("recipient").balance, 1_000);
+    assert_eq!(
+        ledger
+            .account(&fixture.recipient)
+            .expect("recipient")
+            .balance,
+        1_000
+    );
     let supply_after: u64 = ledger.accounts.iter().map(|account| account.balance).sum();
     assert_eq!(supply_before - supply_after, receipt.fee_burned);
     assert!(ledger.account(FEE_COLLECTOR_ADDRESS).is_none());
@@ -315,8 +325,13 @@ fn post_activation_authentication_sequence_and_fee_failures_are_never_charged() 
         (&malformed, "bad_transfer_envelope"),
     ] {
         let mut ledger = fixture.ledger.clone();
-        let receipt =
-            transfer_in_block(&fixture.genesis, &mut ledger, transfer, FEE_CLAIM_HEIGHT, rules);
+        let receipt = transfer_in_block(
+            &fixture.genesis,
+            &mut ledger,
+            transfer,
+            FEE_CLAIM_HEIGHT,
+            rules,
+        );
         assert_eq!(receipt.code, expected_code, "{receipt:?}");
         assert!(!receipt.is_fee_claimed());
         assert_eq!(receipt.fee_charged, 0);
@@ -327,11 +342,26 @@ fn post_activation_authentication_sequence_and_fee_failures_are_never_charged() 
     // A bound key that differs from the signing key is an authentication
     // failure, not an effect failure.
     let mut bound_ledger = fixture.ledger.clone();
-    bound_ledger.account_mut(&fixture.sender).expect("sender").public_key_hex =
-        Some(bytes_to_hex(&seeded_key(10).public_key));
+    bound_ledger
+        .account_mut(&fixture.sender)
+        .expect("sender")
+        .public_key_hex = Some(bytes_to_hex(&seeded_key(10).public_key));
     let before = bound_ledger.clone();
-    let receipt = transfer_in_block(&fixture.genesis, &mut bound_ledger, &valid, FEE_CLAIM_HEIGHT, rules);
-    assert_eq!(receipt.code, if root_fixture_enabled() { "sender_mismatch" } else { "sender_key_mismatch" });
+    let receipt = transfer_in_block(
+        &fixture.genesis,
+        &mut bound_ledger,
+        &valid,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
+    assert_eq!(
+        receipt.code,
+        if root_fixture_enabled() {
+            "sender_mismatch"
+        } else {
+            "sender_key_mismatch"
+        }
+    );
     assert_eq!(bound_ledger, before);
 
     // Fee affordability: the sender cannot pay the fee and keep the reserve.
@@ -362,14 +392,20 @@ macro_rules! check_single_signer_receipts {
         let mut tx = $valid.clone();
         tx.unsigned.signature_algorithm_id = "unknown".into();
         tx.algorithm_id = "unknown".into();
-        assert_receipt_reason(&execute(&mut ledger, &tx), "unsupported_signature_algorithm",
-            "unsupported algorithm `unknown`");
+        assert_receipt_reason(
+            &execute(&mut ledger, &tx),
+            "unsupported_signature_algorithm",
+            "unsupported algorithm `unknown`",
+        );
         assert_eq!(ledger, $original);
 
         let mut tx = $valid.clone();
         tx.signature_hex = "00".repeat(tx.signature_hex.len() / 2);
-        assert_receipt_reason(&execute(&mut ledger, &tx), "bad_signature",
-            "signature verification failed");
+        assert_receipt_reason(
+            &execute(&mut ledger, &tx),
+            "bad_signature",
+            "signature verification failed",
+        );
         assert_eq!(ledger, $original);
     }};
 }
@@ -393,10 +429,26 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
             amount: 5,
         }),
     );
-    check_single_signer_receipts!(missing_asset, fixture.ledger, |ledger: &mut LedgerState, tx: &SignedAssetTransaction| asset_in_block(&fixture.genesis, ledger, tx, FEE_CLAIM_HEIGHT, rules));
+    check_single_signer_receipts!(
+        missing_asset,
+        fixture.ledger,
+        |ledger: &mut LedgerState, tx: &SignedAssetTransaction| asset_in_block(
+            &fixture.genesis,
+            ledger,
+            tx,
+            FEE_CLAIM_HEIGHT,
+            rules
+        )
+    );
 
     let mut ledger = fixture.ledger.clone();
-    let receipt = asset_in_block(&fixture.genesis, &mut ledger, &missing_asset, FEE_CLAIM_HEIGHT, rules);
+    let receipt = asset_in_block(
+        &fixture.genesis,
+        &mut ledger,
+        &missing_asset,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
     assert!(receipt.is_fee_claimed(), "{receipt:?}");
     assert_eq!(receipt.fee_burned, missing_asset.unsigned.fee);
     let sender = ledger.account(&fixture.sender).expect("sender");
@@ -427,10 +479,24 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
             owner: fixture.sender.clone(),
         }),
     );
-    check_single_signer_receipts!(escrow_cancel, fixture.ledger, |ledger: &mut LedgerState, tx: &SignedEscrowTransaction| execute_escrow_transaction(&fixture.genesis, ledger, tx, FEE_CLAIM_HEIGHT));
+    check_single_signer_receipts!(
+        escrow_cancel,
+        fixture.ledger,
+        |ledger: &mut LedgerState, tx: &SignedEscrowTransaction| execute_escrow_transaction(
+            &fixture.genesis,
+            ledger,
+            tx,
+            FEE_CLAIM_HEIGHT
+        )
+    );
 
     let mut ledger = fixture.ledger.clone();
-    let receipt = execute_escrow_transaction(&fixture.genesis, &mut ledger, &escrow_cancel, FEE_CLAIM_HEIGHT);
+    let receipt = execute_escrow_transaction(
+        &fixture.genesis,
+        &mut ledger,
+        &escrow_cancel,
+        FEE_CLAIM_HEIGHT,
+    );
     let receipt = claim_rejected_escrow_transaction_fee(
         &fixture.genesis,
         &mut ledger,
@@ -457,7 +523,15 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
             issuer: String::new(),
         }),
     );
-    check_single_signer_receipts!(nft_burn, fixture.ledger, |ledger: &mut LedgerState, tx: &SignedNftTransaction| execute_nft_transaction(&fixture.genesis, ledger, tx));
+    check_single_signer_receipts!(
+        nft_burn,
+        fixture.ledger,
+        |ledger: &mut LedgerState, tx: &SignedNftTransaction| execute_nft_transaction(
+            &fixture.genesis,
+            ledger,
+            tx
+        )
+    );
 
     let mut ledger = fixture.ledger.clone();
     let receipt = execute_nft_transaction(&fixture.genesis, &mut ledger, &nft_burn);
@@ -484,11 +558,24 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
         }),
         FEE_CLAIM_HEIGHT,
     );
-    check_single_signer_receipts!(offer_cancel, fixture.ledger, |ledger: &mut LedgerState, tx: &SignedOfferTransaction| execute_offer_transaction(&fixture.genesis, ledger, tx, FEE_CLAIM_HEIGHT));
+    check_single_signer_receipts!(
+        offer_cancel,
+        fixture.ledger,
+        |ledger: &mut LedgerState, tx: &SignedOfferTransaction| execute_offer_transaction(
+            &fixture.genesis,
+            ledger,
+            tx,
+            FEE_CLAIM_HEIGHT
+        )
+    );
 
     let mut ledger = fixture.ledger.clone();
-    let receipt =
-        execute_offer_transaction(&fixture.genesis, &mut ledger, &offer_cancel, FEE_CLAIM_HEIGHT);
+    let receipt = execute_offer_transaction(
+        &fixture.genesis,
+        &mut ledger,
+        &offer_cancel,
+        FEE_CLAIM_HEIGHT,
+    );
     let receipt = claim_rejected_offer_transaction_fee(
         &fixture.genesis,
         &mut ledger,
@@ -512,10 +599,33 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
         auth.signature_hex = "00".repeat(auth.signature_hex.len() / 2);
         let mut ledger = atomic.ledger.clone();
         let refusal = execute_atomic_swap_transaction_with_compatibility(
-            &atomic.genesis, &mut ledger, &invalid, FEE_CLAIM_HEIGHT, rules);
-        assert_receipt_reason(&refusal, "bad_signature", &format!("atomic swap signature verification failed for `{owner}`"));
-        let effect = Receipt::rejected(atomic_swap_transaction_tx_id(&invalid), "insufficient_funds", "fixture");
-        assert_eq!(claim_rejected_atomic_swap_fee(&atomic.genesis, &mut ledger, &invalid, effect.clone(), FEE_CLAIM_HEIGHT, rules), effect);
+            &atomic.genesis,
+            &mut ledger,
+            &invalid,
+            FEE_CLAIM_HEIGHT,
+            rules,
+        );
+        assert_receipt_reason(
+            &refusal,
+            "bad_signature",
+            &format!("atomic swap signature verification failed for `{owner}`"),
+        );
+        let effect = Receipt::rejected(
+            atomic_swap_transaction_tx_id(&invalid),
+            "insufficient_funds",
+            "fixture",
+        );
+        assert_eq!(
+            claim_rejected_atomic_swap_fee(
+                &atomic.genesis,
+                &mut ledger,
+                &invalid,
+                effect.clone(),
+                FEE_CLAIM_HEIGHT,
+                rules
+            ),
+            effect
+        );
         assert_eq!(ledger, atomic.ledger);
     }
     let mut foreign = atomic.transaction.clone();
@@ -524,13 +634,26 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
     foreign.authorization_1.algorithm_id = "unknown".into();
     let mut ledger = atomic.ledger.clone();
     let refusal = execute_atomic_swap_transaction_with_compatibility(
-        &atomic.genesis, &mut ledger, &foreign, FEE_CLAIM_HEIGHT, rules);
-    assert_receipt_reason(&refusal, "unsupported_signature_algorithm", "unsupported algorithm `unknown`");
+        &atomic.genesis,
+        &mut ledger,
+        &foreign,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
+    assert_receipt_reason(
+        &refusal,
+        "unsupported_signature_algorithm",
+        "unsupported algorithm `unknown`",
+    );
     assert_eq!(ledger, atomic.ledger);
 
     let mut wrong_envelope = atomic.transaction.clone();
     wrong_envelope.unsigned.market_envelope_hash = "ff".repeat(48);
-    resign_atomic_swap(&mut wrong_envelope, &atomic.owner_0_key, &atomic.owner_1_key);
+    resign_atomic_swap(
+        &mut wrong_envelope,
+        &atomic.owner_0_key,
+        &atomic.owner_1_key,
+    );
     let swap_rules = rules;
     let mut ledger = atomic.ledger.clone();
     let receipt = execute_atomic_swap_transaction_with_compatibility(
@@ -635,10 +758,18 @@ fn account_set_sets_and_clears_require_memo_only_after_activation() {
     assert_eq!(sender.flags, flag);
     assert!(sender.requires_memo());
     assert_eq!(sender.sequence, 1);
-    assert!(serde_json::to_string(sender).unwrap().contains("\"flags\":1"));
+    assert!(serde_json::to_string(sender)
+        .unwrap()
+        .contains("\"flags\":1"));
 
     let clear = account_set(&fixture, &ledger, 2, 0, flag);
-    let receipt = asset_in_block(&fixture.genesis, &mut ledger, &clear, FEE_CLAIM_HEIGHT, rules);
+    let receipt = asset_in_block(
+        &fixture.genesis,
+        &mut ledger,
+        &clear,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
     assert!(receipt.accepted, "{receipt:?}");
     let sender = ledger.account(&fixture.sender).expect("sender");
     assert_eq!(sender.flags, 0);
@@ -651,7 +782,10 @@ fn account_set_sets_and_clears_require_memo_only_after_activation() {
             set_flags,
             clear_flags,
         };
-        assert!(operation.validate().is_err(), "{set_flags:#x}/{clear_flags:#x}");
+        assert!(
+            operation.validate().is_err(),
+            "{set_flags:#x}/{clear_flags:#x}"
+        );
     }
 
     // Another account cannot change the owner's flags.
@@ -669,7 +803,13 @@ fn account_set_sets_and_clears_require_memo_only_after_activation() {
         AssetTransactionOperation::AccountSet(other),
     );
     let before = ledger.clone();
-    let receipt = asset_in_block(&fixture.genesis, &mut ledger, &foreign, FEE_CLAIM_HEIGHT, rules);
+    let receipt = asset_in_block(
+        &fixture.genesis,
+        &mut ledger,
+        &foreign,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
     assert_eq!(receipt.code, "bad_asset_transaction_envelope");
     assert_eq!(ledger, before);
 }
@@ -691,10 +831,22 @@ fn require_memo_rejects_memo_less_payments_and_accepts_memo_payments() {
         Vec::new(),
     );
     let mut ledger = flagged.clone();
-    let receipt = payment_v2_in_block(&fixture.genesis, &mut ledger, &memo_less, FEE_CLAIM_HEIGHT, rules);
+    let receipt = payment_v2_in_block(
+        &fixture.genesis,
+        &mut ledger,
+        &memo_less,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
     assert_eq!(receipt.code, "tec_destination_memo_required");
     assert_eq!(receipt.fee_burned, memo_less.unsigned.fee);
-    assert_eq!(ledger.account(&fixture.recipient).expect("recipient").balance, 1_000);
+    assert_eq!(
+        ledger
+            .account(&fixture.recipient)
+            .expect("recipient")
+            .balance,
+        1_000
+    );
     assert_eq!(
         ledger.account(&fixture.sender).expect("sender").balance,
         1_000 - memo_less.unsigned.fee
@@ -723,9 +875,21 @@ fn require_memo_rejects_memo_less_payments_and_accepts_memo_payments() {
         vec![sample_memo()],
     );
     let mut ledger = flagged.clone();
-    let receipt = payment_v2_in_block(&fixture.genesis, &mut ledger, &with_memo, FEE_CLAIM_HEIGHT, rules);
+    let receipt = payment_v2_in_block(
+        &fixture.genesis,
+        &mut ledger,
+        &with_memo,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
     assert!(receipt.accepted, "{receipt:?}");
-    assert_eq!(ledger.account(&fixture.recipient).expect("recipient").balance, 1_025);
+    assert_eq!(
+        ledger
+            .account(&fixture.recipient)
+            .expect("recipient")
+            .balance,
+        1_025
+    );
 
     // transparent_transfer cannot carry a memo, so it cannot pay a flagged account.
     let transfer = signed_transfer_with_minimum_fee(
@@ -736,15 +900,45 @@ fn require_memo_rejects_memo_less_payments_and_accepts_memo_payments() {
         1,
     );
     let mut ledger = flagged.clone();
-    let receipt = transfer_in_block(&fixture.genesis, &mut ledger, &transfer, FEE_CLAIM_HEIGHT, rules);
+    let receipt = transfer_in_block(
+        &fixture.genesis,
+        &mut ledger,
+        &transfer,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
     assert_eq!(receipt.code, "tec_destination_memo_required");
-    assert_eq!(ledger.account(&fixture.recipient).expect("recipient").balance, 1_000);
+    assert_eq!(
+        ledger
+            .account(&fixture.recipient)
+            .expect("recipient")
+            .balance,
+        1_000
+    );
 
     // An unflagged recipient still accepts memo-less payments and transfers.
     let mut ledger = fixture.ledger.clone();
-    assert!(payment_v2_in_block(&fixture.genesis, &mut ledger, &memo_less, FEE_CLAIM_HEIGHT, rules).accepted);
+    assert!(
+        payment_v2_in_block(
+            &fixture.genesis,
+            &mut ledger,
+            &memo_less,
+            FEE_CLAIM_HEIGHT,
+            rules
+        )
+        .accepted
+    );
     let mut ledger = fixture.ledger.clone();
-    assert!(transfer_in_block(&fixture.genesis, &mut ledger, &transfer, FEE_CLAIM_HEIGHT, rules).accepted);
+    assert!(
+        transfer_in_block(
+            &fixture.genesis,
+            &mut ledger,
+            &transfer,
+            FEE_CLAIM_HEIGHT,
+            rules
+        )
+        .accepted
+    );
 }
 
 #[test]
@@ -777,7 +971,16 @@ fn require_memo_covers_issued_asset_payments_through_issued_payment_v2() {
             clawback_enabled: false,
         }),
     );
-    assert!(asset_in_block(&fixture.genesis, &mut ledger, &create, FEE_CLAIM_HEIGHT, rules).accepted);
+    assert!(
+        asset_in_block(
+            &fixture.genesis,
+            &mut ledger,
+            &create,
+            FEE_CLAIM_HEIGHT,
+            rules
+        )
+        .accepted
+    );
     let asset_id = ledger.asset_definitions[0].asset_id.clone();
     set_require_memo(&mut ledger, &fixture.recipient);
 
@@ -798,7 +1001,9 @@ fn require_memo_covers_issued_asset_payments_through_issued_payment_v2() {
     let mut scratch = ledger.clone();
     let receipt = asset_in_block(&fixture.genesis, &mut scratch, &v1, FEE_CLAIM_HEIGHT, rules);
     assert_eq!(receipt.code, "tec_destination_memo_required");
-    assert!(scratch.trustline_for_account_asset(&fixture.recipient, &asset_id).is_none());
+    assert!(scratch
+        .trustline_for_account_asset(&fixture.recipient, &asset_id)
+        .is_none());
 
     let v2 = |sequence: u64, memos: Vec<PaymentMemo>, ledger: &LedgerState| {
         signed_asset_transaction_with_minimum_fee(
@@ -819,11 +1024,23 @@ fn require_memo_covers_issued_asset_payments_through_issued_payment_v2() {
     };
     let memo_less_v2 = v2(2, Vec::new(), &ledger);
     let mut scratch = ledger.clone();
-    let receipt = asset_in_block(&fixture.genesis, &mut scratch, &memo_less_v2, FEE_CLAIM_HEIGHT, rules);
+    let receipt = asset_in_block(
+        &fixture.genesis,
+        &mut scratch,
+        &memo_less_v2,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
     assert_eq!(receipt.code, "tec_destination_memo_required");
 
     let with_memo = v2(2, vec![sample_memo()], &ledger);
-    let receipt = asset_in_block(&fixture.genesis, &mut ledger, &with_memo, FEE_CLAIM_HEIGHT, rules);
+    let receipt = asset_in_block(
+        &fixture.genesis,
+        &mut ledger,
+        &with_memo,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
     assert!(receipt.accepted, "{receipt:?}");
     assert_eq!(
         ledger
@@ -1026,25 +1243,53 @@ fn legacy_fee_claim_refuses_authenticated_ml_dsa_87_payment() {
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn native_guard_bounds_amount_and_fee_for_both_payment_carriers() {
-    if !root_fixture_enabled() { return; }
+    if !root_fixture_enabled() {
+        return;
+    }
     let mut fixture = fee_claim_fixture(100_000);
     initialize_appointment_index(&mut fixture.ledger);
     let sender = fixture.ledger.account_mut(&fixture.sender).unwrap();
     let auth = sender.root_authority.as_mut().unwrap();
     auth.epochs.last_mut().unwrap().guard = true;
-    let transfer = signed_transfer_with_minimum_fee(&fixture.genesis, &fixture.sender_key,
-        fixture.recipient.clone(), 39, 1);
-    let payment = signed_payment_v2_with_minimum_fee(&fixture.genesis, &fixture.sender_key,
-        fixture.recipient.clone(), 39, 1, vec![sample_memo()]);
+    let transfer = signed_transfer_with_minimum_fee(
+        &fixture.genesis,
+        &fixture.sender_key,
+        fixture.recipient.clone(),
+        39,
+        1,
+    );
+    let payment = signed_payment_v2_with_minimum_fee(
+        &fixture.genesis,
+        &fixture.sender_key,
+        fixture.recipient.clone(),
+        39,
+        1,
+        vec![sample_memo()],
+    );
     let rules = fee_claim_rules(Some(1));
     macro_rules! exercise {
         ($tx:expr, $execute:ident, $claim:ident, $id:ident) => {{
             let tx = &$tx;
             let total = tx.unsigned.amount + tx.unsigned.fee;
-            let meter = |state: &LedgerState| state.account(&fixture.sender).unwrap().root_authority.as_ref().unwrap().spending;
+            let meter = |state: &LedgerState| {
+                state
+                    .account(&fixture.sender)
+                    .unwrap()
+                    .root_authority
+                    .as_ref()
+                    .unwrap()
+                    .spending
+            };
             let with_limit = |limit| {
                 let mut state = fixture.ledger.clone();
-                state.account_mut(&fixture.sender).unwrap().root_authority.as_mut().unwrap().spending.limit = Some(limit);
+                state
+                    .account_mut(&fixture.sender)
+                    .unwrap()
+                    .root_authority
+                    .as_mut()
+                    .unwrap()
+                    .spending
+                    .limit = Some(limit);
                 state
             };
             let mut allowed = with_limit(total);
@@ -1059,22 +1304,45 @@ fn native_guard_bounds_amount_and_fee_for_both_payment_carriers() {
             assert_eq!(result.fee_charged, 0);
             assert_eq!(refused, before);
             let mut fees = with_limit(tx.unsigned.fee);
-            let rejection = Receipt::rejected(crate::$id(tx), "insufficient_funds", "insufficient asset balance");
-            let result = crate::$claim(&fixture.genesis, &mut fees, tx, rejection.clone(), 1, rules);
+            let rejection = Receipt::rejected(
+                crate::$id(tx),
+                "insufficient_funds",
+                "insufficient asset balance",
+            );
+            let result =
+                crate::$claim(&fixture.genesis, &mut fees, tx, rejection.clone(), 1, rules);
             assert_eq!(result.fee_charged, tx.unsigned.fee);
             assert_eq!(meter(&fees).used, u128::from(tx.unsigned.fee));
             let mut fees = with_limit(tx.unsigned.fee - 1);
             let prior = fees.clone();
-            assert_eq!(crate::$claim(&fixture.genesis, &mut fees, tx, rejection, 1, rules).fee_charged, 0);
+            assert_eq!(
+                crate::$claim(&fixture.genesis, &mut fees, tx, rejection, 1, rules).fee_charged,
+                0
+            );
             assert_eq!(fees, prior);
             if let Some(directory) = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES") {
-                let path = std::path::Path::new(&directory).join(format!("{}.json", tx.unsigned.transaction_kind));
-                serde_json::to_writer(std::fs::File::create(path).unwrap(), &(&fixture.genesis, &before, 1, tx, tx)).unwrap();
+                let path = std::path::Path::new(&directory)
+                    .join(format!("{}.json", tx.unsigned.transaction_kind));
+                serde_json::to_writer(
+                    std::fs::File::create(path).unwrap(),
+                    &(&fixture.genesis, &before, 1, tx, tx),
+                )
+                .unwrap();
             }
         }};
     }
-    exercise!(transfer, execute_transfer_with_compatibility, claim_rejected_transfer_fee, transfer_tx_id);
-    exercise!(payment, execute_payment_v2_with_compatibility, claim_rejected_payment_v2_fee, payment_v2_tx_id);
+    exercise!(
+        transfer,
+        execute_transfer_with_compatibility,
+        claim_rejected_transfer_fee,
+        transfer_tx_id
+    );
+    exercise!(
+        payment,
+        execute_payment_v2_with_compatibility,
+        claim_rejected_payment_v2_fee,
+        payment_v2_tx_id
+    );
 }
 
 #[test]

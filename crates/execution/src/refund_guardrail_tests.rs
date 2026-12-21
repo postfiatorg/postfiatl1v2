@@ -336,7 +336,9 @@ fn check_cancel_guardrails(
         let mut reload: LedgerState =
             serde_json::from_slice(&serde_json::to_vec(&replay_parent).unwrap()).unwrap();
         let at_debit = postfiat_bridge::source_receipt_commitment(
-            &reload.pftl_uniswap_receipts.root_at(19).unwrap(), &hash);
+            &reload.pftl_uniswap_receipts.root_at(19).unwrap(),
+            &hash,
+        );
         let mut replay_topics = topics;
         let mut replay_data = data.clone();
         if upgraded {

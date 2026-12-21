@@ -75,7 +75,9 @@ impl UnsignedTransfer {
             out.extend_from_slice(binding.as_bytes());
             out.push(b'\n');
         }
-        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
+        if let Some(intent) = self.everyday_intent {
+            intent.append_signed(&mut out);
+        }
         out
     }
 }
@@ -92,7 +94,8 @@ impl SignedTransfer {
     pub fn validate(&self) -> Result<(), String> {
         #[cfg(feature = "new-devnet-accounts")]
         if root_accounts::RootAddress::is_canonical(&self.unsigned.from) {
-            return self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id));
+            return self
+                .validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id));
         }
         self.validate_with_allowed_schemes(&postfiat_crypto_provider::AllowedSchemes::default())
     }
@@ -259,7 +262,9 @@ impl UnsignedPaymentV2 {
                 .as_bytes(),
             );
         }
-        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
+        if let Some(intent) = self.everyday_intent {
+            intent.append_signed(&mut out);
+        }
         out
     }
 }
@@ -277,7 +282,10 @@ impl SignedPaymentV2 {
         self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
     }
 
-    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
+    pub fn validate_with_allowed_schemes(
+        &self,
+        allowed: &postfiat_crypto_provider::AllowedSchemes,
+    ) -> Result<(), String> {
         self.unsigned.validate()?;
         validate_text_field("payment.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
@@ -699,9 +707,7 @@ impl AssetClawbackOperation {
         )
         .into_bytes();
         if !self.offer_ids.is_empty() {
-            bytes.extend_from_slice(
-                format!("offer_ids={}\n", self.offer_ids.join(",")).as_bytes(),
-            );
+            bytes.extend_from_slice(format!("offer_ids={}\n", self.offer_ids.join(",")).as_bytes());
         }
         if !self.escrow_ids.is_empty() {
             bytes.extend_from_slice(
@@ -712,7 +718,9 @@ impl AssetClawbackOperation {
             bytes.extend_from_slice(b"include_bridge_hold=true\n");
         }
         for input in &self.owned_inputs {
-            bytes.extend_from_slice(format!("owned_input={}:{}\n", input.id, input.version).as_bytes());
+            bytes.extend_from_slice(
+                format!("owned_input={}:{}\n", input.id, input.version).as_bytes(),
+            );
         }
         bytes
     }
@@ -1167,7 +1175,11 @@ impl FxFixReservationCreateOperationV1 {
         self.validate_for_signer("")
     }
     fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
-        validate_signer_address(algorithm, "fx_fix_reservation_create_v1.operator", &self.operator)?;
+        validate_signer_address(
+            algorithm,
+            "fx_fix_reservation_create_v1.operator",
+            &self.operator,
+        )?;
         validate_lower_hex_len(
             "fx_fix_reservation_create_v1.fix_packet_hash",
             &self.fix_packet_hash,
@@ -1241,7 +1253,11 @@ impl FxFixReservationReleaseOperationV1 {
         self.validate_for_signer("")
     }
     fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
-        validate_signer_address(algorithm, "fx_fix_reservation_release_v1.operator", &self.operator)?;
+        validate_signer_address(
+            algorithm,
+            "fx_fix_reservation_release_v1.operator",
+            &self.operator,
+        )?;
         validate_lower_hex_len(
             "fx_fix_reservation_release_v1.reservation_id",
             &self.reservation_id,
@@ -1502,13 +1518,12 @@ impl NavProfileRegisterOperation {
     /// execution path through a second implementation of the profile preimage.
     pub fn to_profile(&self) -> Result<NavProofProfile, String> {
         validate_text_field("nav_profile_register.registrant", &self.registrant)?;
-        let constructor_verifier_kind = if self.verifier_kind
-            == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
-        {
-            NAV_PROFILE_VERIFIER_SP1_GROTH16
-        } else {
-            self.verifier_kind.as_str()
-        };
+        let constructor_verifier_kind =
+            if self.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1 {
+                NAV_PROFILE_VERIFIER_SP1_GROTH16
+            } else {
+                self.verifier_kind.as_str()
+            };
         let mut profile = NavProofProfile::new_with_bridge_observer_min_confirmations(
             &self.registrant,
             constructor_verifier_kind,
@@ -1528,9 +1543,8 @@ impl NavProfileRegisterOperation {
             self.max_public_values_bytes,
         )?;
         if !self.vault_bridge_route_policy_hash.is_empty() {
-            profile = profile.with_vault_bridge_route_policy_hash(
-                self.vault_bridge_route_policy_hash.clone(),
-            )?;
+            profile = profile
+                .with_vault_bridge_route_policy_hash(self.vault_bridge_route_policy_hash.clone())?;
         }
         if !self.public_values_schema.is_empty()
             || !self.source_manifest_hash.is_empty()
@@ -1846,15 +1860,20 @@ impl VaultBridgeDepositProposeOperation {
                 | SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1
                 | NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1
         );
-        if proof_native && (self.source_proof_bytes.is_empty() || self.source_public_values.is_empty())
+        if proof_native
+            && (self.source_proof_bytes.is_empty() || self.source_public_values.is_empty())
         {
-            return Err("proof-native vault bridge deposit requires proof bytes and public values"
-                .to_string());
+            return Err(
+                "proof-native vault bridge deposit requires proof bytes and public values"
+                    .to_string(),
+            );
         }
-        if !proof_native && (!self.source_proof_bytes.is_empty() || !self.source_public_values.is_empty())
+        if !proof_native
+            && (!self.source_proof_bytes.is_empty() || !self.source_public_values.is_empty())
         {
-            return Err("proof bytes are only valid for the proof-native vault bridge verifier"
-                .to_string());
+            return Err(
+                "proof bytes are only valid for the proof-native vault bridge verifier".to_string(),
+            );
         }
         if self.expires_at_height == 0 {
             return Err(
@@ -1906,7 +1925,10 @@ impl ArcHeaderSyncOperation {
     fn validate(&self) -> Result<(), String> {
         validate_text_field("arc_header_sync.submitter", &self.submitter)?;
         validate_vault_bridge_policy_hash("arc_header_sync.policy_hash", &self.policy_hash)?;
-        if self.route_epoch == 0 || self.proof.is_empty() || self.proof.len() > DEFAULT_MAX_NAV_SP1_PROOF_BYTES as usize {
+        if self.route_epoch == 0
+            || self.proof.is_empty()
+            || self.proof.len() > DEFAULT_MAX_NAV_SP1_PROOF_BYTES as usize
+        {
             return Err("invalid Arc header sync epoch or proof size".into());
         }
         ArcHeaderSyncV1::decode(&self.public_values).map(|_| ())
@@ -1928,13 +1950,23 @@ pub struct ArcDepositCancelOperation {
 impl ArcDepositCancelOperation {
     fn validate(&self) -> Result<(), String> {
         validate_text_field("arc_deposit_cancel.submitter", &self.submitter)?;
-        validate_lower_hex_len("arc_deposit_cancel.asset_id", &self.asset_id, ISSUED_ASSET_ID_HEX_LEN)?;
+        validate_lower_hex_len(
+            "arc_deposit_cancel.asset_id",
+            &self.asset_id,
+            ISSUED_ASSET_ID_HEX_LEN,
+        )?;
         if let Some(evidence) = &self.unadmitted {
-            if evidence.route_binding.is_empty() || vault_bridge_deposit_evidence_root(evidence)? != self.evidence_root {
+            if evidence.route_binding.is_empty()
+                || vault_bridge_deposit_evidence_root(evidence)? != self.evidence_root
+            {
                 return Err("invalid Arc exclusion notice".into());
             }
         }
-        validate_lower_hex_len("arc_deposit_cancel.evidence_root", &self.evidence_root, VAULT_BRIDGE_HEX_HASH_LEN)
+        validate_lower_hex_len(
+            "arc_deposit_cancel.evidence_root",
+            &self.evidence_root,
+            VAULT_BRIDGE_HEX_HASH_LEN,
+        )
     }
 }
 
@@ -2107,8 +2139,7 @@ impl VaultBridgeFastIngressLifecycleOperation {
             || self.source_proof_bytes.is_empty()
             || self.source_public_values.is_empty()
             || self.source_proof_bytes.len() > DEFAULT_MAX_NAV_SP1_PROOF_BYTES as usize
-            || self.source_public_values.len()
-                > DEFAULT_MAX_NAV_SP1_PUBLIC_VALUES_BYTES as usize
+            || self.source_public_values.len() > DEFAULT_MAX_NAV_SP1_PUBLIC_VALUES_BYTES as usize
         {
             return Err("fast-ingress lifecycle requires a bounded bonded SP1 proof".to_string());
         }
@@ -2502,8 +2533,22 @@ pub struct VaultBridgeRedeemSettleOperation {
 
 impl VaultBridgeRedeemSettleOperation {
     pub fn account_observer_work(&self) -> u64 {
-        self.withdrawal_observations.iter().map(|a| a.account_grant.as_ref().map_or(if a.observer_scheme.is_some() { root_accounts::ROOT_VERIFY_FEE } else { 1 }, |g|
-            root_accounts::ROOT_VERIFY_FEE + root_accounts::approval_work(g.authority.everyday_approval.as_deref()))).sum()
+        self.withdrawal_observations
+            .iter()
+            .map(|a| {
+                a.account_grant.as_ref().map_or(
+                    if a.observer_scheme.is_some() {
+                        root_accounts::ROOT_VERIFY_FEE
+                    } else {
+                        1
+                    },
+                    |g| {
+                        root_accounts::ROOT_VERIFY_FEE
+                            + root_accounts::approval_work(g.authority.everyday_approval.as_deref())
+                    },
+                )
+            })
+            .sum()
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -2904,13 +2949,17 @@ impl PftlUniswapRouteInitOperation {
             bytes.extend_from_slice(
                 format!(
                     "ethereum_verification_policy_commitment={}\n",
-                    bytes_to_hex(&hash48(b"postfiat.ethereum.route-verification-policy.v1", &[
-                        policy.authority_epoch.to_be_bytes().as_slice(),
-                        policy.committee_root.0.as_slice(),
-                        policy.minimum_confirmations.to_be_bytes().as_slice(),
-                        policy.handoff_controller_code_hash.as_slice(),
-                        policy.wrapped_navcoin_code_hash.as_slice(),
-                    ].concat()))
+                    bytes_to_hex(&hash48(
+                        b"postfiat.ethereum.route-verification-policy.v1",
+                        &[
+                            policy.authority_epoch.to_be_bytes().as_slice(),
+                            policy.committee_root.0.as_slice(),
+                            policy.minimum_confirmations.to_be_bytes().as_slice(),
+                            policy.handoff_controller_code_hash.as_slice(),
+                            policy.wrapped_navcoin_code_hash.as_slice(),
+                        ]
+                        .concat()
+                    ))
                 )
                 .as_bytes(),
             );
@@ -3120,7 +3169,10 @@ impl PftlUniswapRouteInitV2Operation {
                     .authority_epoch
                     .to_be_bytes()
                     .as_slice(),
-                self.ethereum_verification_policy.committee_root.0.as_slice(),
+                self.ethereum_verification_policy
+                    .committee_root
+                    .0
+                    .as_slice(),
                 self.ethereum_verification_policy
                     .minimum_confirmations
                     .to_be_bytes()
@@ -3183,7 +3235,11 @@ pub struct PftlUniswapOrderReserveOperation {
 impl PftlUniswapOrderReserveOperation {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(asset) = &self.settlement_source_asset_id {
-            validate_lower_hex_len("settlement_source_asset_id", asset, VAULT_BRIDGE_HEX_HASH_LEN)?;
+            validate_lower_hex_len(
+                "settlement_source_asset_id",
+                asset,
+                VAULT_BRIDGE_HEX_HASH_LEN,
+            )?;
         }
         validate_text_field("pftl_uniswap_order_reserve.subscriber", &self.subscriber)?;
         validate_text_field("pftl_uniswap_order_reserve.route_id", &self.route_id)?;
@@ -3282,10 +3338,7 @@ impl PftlUniswapPrimarySubscribeV2Operation {
             "pftl_uniswap_primary_subscribe_v2.subscriber",
             &self.subscriber,
         )?;
-        validate_text_field(
-            "pftl_uniswap_primary_subscribe_v2.route_id",
-            &self.route_id,
-        )?;
+        validate_text_field("pftl_uniswap_primary_subscribe_v2.route_id", &self.route_id)?;
         validate_lower_hex_len(
             "pftl_uniswap_primary_subscribe_v2.reservation_id",
             &self.reservation_id,
@@ -3308,8 +3361,7 @@ impl PftlUniswapPrimarySubscribeV2Operation {
         )?;
         if self.settlement_value_atoms == 0 || self.pricing_nav_epoch == 0 {
             return Err(
-                "pftl_uniswap_primary_subscribe_v2 value and NAV epoch must be nonzero"
-                    .to_string(),
+                "pftl_uniswap_primary_subscribe_v2 value and NAV epoch must be nonzero".to_string(),
             );
         }
         Ok(())
@@ -3400,7 +3452,11 @@ pub struct PftlUniswapPrimaryRedeemOperation {
 impl PftlUniswapPrimaryRedeemOperation {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(asset) = &self.settlement_source_asset_id {
-            validate_lower_hex_len("settlement_source_asset_id", asset, VAULT_BRIDGE_HEX_HASH_LEN)?;
+            validate_lower_hex_len(
+                "settlement_source_asset_id",
+                asset,
+                VAULT_BRIDGE_HEX_HASH_LEN,
+            )?;
         }
         validate_text_field("pftl_uniswap_primary_redeem.owner", &self.owner)?;
         validate_text_field(
@@ -3478,21 +3534,23 @@ pub struct PftlUniswapRouteEpochAdvanceOperation {
 impl PftlUniswapRouteEpochAdvanceOperation {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(assets) = &self.settlement_source_asset_ids {
-            if assets.len() > MAX_PFTL_UNISWAP_ROUTE_ENTRIES { return Err("too many settlement sources".to_string()); }
+            if assets.len() > MAX_PFTL_UNISWAP_ROUTE_ENTRIES {
+                return Err("too many settlement sources".to_string());
+            }
             let mut unique = std::collections::BTreeSet::new();
             for asset in assets {
-                validate_lower_hex_len("settlement_source_asset_id", asset, VAULT_BRIDGE_HEX_HASH_LEN)?;
-                if !unique.insert(asset) { return Err("duplicate settlement source".to_string()); }
+                validate_lower_hex_len(
+                    "settlement_source_asset_id",
+                    asset,
+                    VAULT_BRIDGE_HEX_HASH_LEN,
+                )?;
+                if !unique.insert(asset) {
+                    return Err("duplicate settlement source".to_string());
+                }
             }
         }
-        validate_text_field(
-            "pftl_uniswap_route_epoch_advance.operator",
-            &self.operator,
-        )?;
-        validate_text_field(
-            "pftl_uniswap_route_epoch_advance.route_id",
-            &self.route_id,
-        )?;
+        validate_text_field("pftl_uniswap_route_epoch_advance.operator", &self.operator)?;
+        validate_text_field("pftl_uniswap_route_epoch_advance.route_id", &self.route_id)?;
         validate_lower_hex_len(
             "pftl_uniswap_route_epoch_advance.next_route_config_digest",
             &self.next_route_config_digest,
@@ -3523,8 +3581,12 @@ impl PftlUniswapRouteEpochAdvanceOperation {
         )
         .into_bytes();
         if let Some(assets) = &self.settlement_source_asset_ids {
-            bytes.extend_from_slice(format!("settlement_source_asset_count={}\n", assets.len()).as_bytes());
-            for asset in assets { bytes.extend_from_slice(format!("settlement_source_asset_id={asset}\n").as_bytes()); }
+            bytes.extend_from_slice(
+                format!("settlement_source_asset_count={}\n", assets.len()).as_bytes(),
+            );
+            for asset in assets {
+                bytes.extend_from_slice(format!("settlement_source_asset_id={asset}\n").as_bytes());
+            }
         }
         bytes
     }
@@ -3543,7 +3605,10 @@ pub struct PftlUniswapRouteBridgePolicyUpdateOperation {
 
 impl PftlUniswapRouteBridgePolicyUpdateOperation {
     pub fn validate(&self) -> Result<(), String> {
-        validate_text_field("pftl_uniswap_route_bridge_policy_update.issuer", &self.issuer)?;
+        validate_text_field(
+            "pftl_uniswap_route_bridge_policy_update.issuer",
+            &self.issuer,
+        )?;
         validate_text_field(
             "pftl_uniswap_route_bridge_policy_update.route_id",
             &self.route_id,
@@ -3565,7 +3630,9 @@ impl PftlUniswapRouteBridgePolicyUpdateOperation {
         )?;
         self.ethereum_verification_policy()?
             .validate()
-            .map_err(|error| format!("pftl_uniswap_route_bridge_policy_update policy: {error:?}"))?;
+            .map_err(|error| {
+                format!("pftl_uniswap_route_bridge_policy_update policy: {error:?}")
+            })?;
         // Epoch 1 is the route-creation epoch, so an update always targets 2+.
         if self.authority_epoch < 2 {
             return Err(
@@ -3583,7 +3650,9 @@ impl PftlUniswapRouteBridgePolicyUpdateOperation {
         fn fixed<const N: usize>(field: &str, value: &str) -> Result<[u8; N], String> {
             decode_lower_hex_exact(field, value, N)?
                 .try_into()
-                .map_err(|_| format!("pftl_uniswap_route_bridge_policy_update.{field} must be {N} bytes"))
+                .map_err(|_| {
+                    format!("pftl_uniswap_route_bridge_policy_update.{field} must be {N} bytes")
+                })
         }
         Ok(EthereumRouteVerificationPolicyV1 {
             authority_epoch: self.authority_epoch,
@@ -3685,7 +3754,10 @@ impl PftlUniswapExportDebitOperation {
                 64,
             )?;
         }
-        if self.ethereum_packet_schema_version.is_some_and(|version| version == 0) {
+        if self
+            .ethereum_packet_schema_version
+            .is_some_and(|version| version == 0)
+        {
             return Err(
                 "pftl_uniswap_export_debit.ethereum_packet_schema_version must be nonzero"
                     .to_string(),
@@ -3730,9 +3802,7 @@ impl PftlUniswapExportDebitOperation {
             bytes.extend_from_slice(format!("reservation_id={reservation_id}\n").as_bytes());
         }
         if let Some(packet_digest) = &self.ethereum_packet_digest {
-            bytes.extend_from_slice(
-                format!("ethereum_packet_digest={packet_digest}\n").as_bytes(),
-            );
+            bytes.extend_from_slice(format!("ethereum_packet_digest={packet_digest}\n").as_bytes());
         }
         if let Some(schema_version) = self.ethereum_packet_schema_version {
             bytes.extend_from_slice(
@@ -3814,7 +3884,11 @@ pub struct PftlUniswapRefundSourceOperation {
 
 impl PftlUniswapRefundSourceOperation {
     pub fn cancellation_heights(&self) -> Result<Option<(u64, u64, u64)>, &'static str> {
-        match (self.cancelled_height, self.finalized_height, self.source_receipt_height) {
+        match (
+            self.cancelled_height,
+            self.finalized_height,
+            self.source_receipt_height,
+        ) {
             (None, None, None) => Ok(None),
             (Some(c), Some(f), Some(h)) if c > 0 && f > 0 && h > 0 => Ok(Some((c, f, h))),
             _ => Err("pftl_uniswap_cancel_heights_invalid"),
@@ -3836,9 +3910,9 @@ impl PftlUniswapRefundSourceOperation {
             VAULT_BRIDGE_HEX_HASH_LEN,
         )?;
         if let Some(proof) = &self.external_event_proof {
-            proof.validate_bounds().map_err(|error| {
-                format!("pftl_uniswap_refund_source Ethereum proof: {error:?}")
-            })?;
+            proof
+                .validate_bounds()
+                .map_err(|error| format!("pftl_uniswap_refund_source Ethereum proof: {error:?}"))?;
         }
         Ok(())
     }
@@ -3923,9 +3997,9 @@ impl PftlUniswapReturnImportOperation {
             );
         }
         if let Some(proof) = &self.external_event_proof {
-            proof.validate_bounds().map_err(|error| {
-                format!("pftl_uniswap_return_import Ethereum proof: {error:?}")
-            })?;
+            proof
+                .validate_bounds()
+                .map_err(|error| format!("pftl_uniswap_return_import Ethereum proof: {error:?}"))?;
         }
         Ok(())
     }
@@ -4026,7 +4100,11 @@ impl ExternalLaneReleaseOperationV1 {
         self.validate_for_signer("")
     }
     fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
-        validate_signer_address(algorithm, "external_lane_release_v1.submitter", &self.submitter)?;
+        validate_signer_address(
+            algorithm,
+            "external_lane_release_v1.submitter",
+            &self.submitter,
+        )?;
         validate_external_lane_id(&self.lane_id)?;
         if !EXTERNAL_LANE_SOURCE_CHAIN_IDS.contains(&self.source_chain_id) {
             return Err(format!(
@@ -4042,7 +4120,11 @@ impl ExternalLaneReleaseOperationV1 {
         if self.amount_atoms == 0 {
             return Err("external_lane_release_v1.amount_atoms must be positive".to_string());
         }
-        validate_signer_address(algorithm, "external_lane_release_v1.recipient", &self.recipient)?;
+        validate_signer_address(
+            algorithm,
+            "external_lane_release_v1.recipient",
+            &self.recipient,
+        )?;
         self.proof
             .validate_bounds()
             .map_err(|error| format!("external_lane_release_v1 proof: {error:?}"))
@@ -4062,7 +4144,10 @@ impl ExternalLaneReleaseOperationV1 {
         .into_bytes();
         append_external_event_proof_commitment(&mut bytes, Some(&self.proof));
         if let Some(finality) = &self.finality {
-            bytes.extend(hash48(b"postfiat.base.finality.v1", &serde_json::to_vec(finality).unwrap()));
+            bytes.extend(hash48(
+                b"postfiat.base.finality.v1",
+                &serde_json::to_vec(finality).unwrap(),
+            ));
         }
         bytes
     }
@@ -4081,8 +4166,11 @@ fn append_external_event_proof_commitment(
             ))
         });
         bytes.extend_from_slice(
-            format!("external_event_proof_commitment={}\n", bytes_to_hex(&commitment.0))
-                .as_bytes(),
+            format!(
+                "external_event_proof_commitment={}\n",
+                bytes_to_hex(&commitment.0)
+            )
+            .as_bytes(),
         );
     }
 }
@@ -4103,35 +4191,72 @@ pub struct EverydayKeyAppointment {
     pub everyday_public_key_base64: String,
 }
 impl EverydayKeyAppointment {
-    pub fn rotation_bytes(&self, chain: &str, genesis: &str, protocol: u32, current: &str, next: &str) -> Vec<u8> {
-        serde_json::to_vec(&(self.consent_bytes(chain, genesis, protocol), current, next)).expect("rotation tuple")
+    pub fn rotation_bytes(
+        &self,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        current: &str,
+        next: &str,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&(self.consent_bytes(chain, genesis, protocol), current, next))
+            .expect("rotation tuple")
     }
 
     pub fn rotation_work(&self) -> u64 {
-        if self.rotation.is_some() { root_accounts::ROOT_VERIFY_FEE } else { 0 }
+        if self.rotation.is_some() {
+            root_accounts::ROOT_VERIFY_FEE
+        } else {
+            0
+        }
     }
 
     pub fn scheme(&self) -> Result<postfiat_crypto_provider::signature::SignatureScheme, String> {
         match self.everyday_scheme.as_deref() {
             None => Ok(root_accounts::EVERYDAY),
-            Some(id) if id == root_accounts::SUCCESSOR.algorithm_id() && root_accounts::SUCCESSOR.is_built() => Ok(root_accounts::SUCCESSOR),
+            Some(id)
+                if id == root_accounts::SUCCESSOR.algorithm_id()
+                    && root_accounts::SUCCESSOR.is_built() =>
+            {
+                Ok(root_accounts::SUCCESSOR)
+            }
             _ => Err("unknown everyday appointment scheme".into()),
         }
     }
 
     pub fn consent_bytes(&self, chain: &str, genesis: &str, protocol: u32) -> Vec<u8> {
         // Separate fields even if a caller supplies arbitrary domain strings.
-        serde_json::to_vec(&(chain, genesis, protocol, &self.account, self.epoch,
-            self.everyday_scheme.as_deref().unwrap_or(root_accounts::EVERYDAY.algorithm_id()), &self.everyday_public_key_base64)).expect("tuple of scalars")
+        serde_json::to_vec(&(
+            chain,
+            genesis,
+            protocol,
+            &self.account,
+            self.epoch,
+            self.everyday_scheme
+                .as_deref()
+                .unwrap_or(root_accounts::EVERYDAY.algorithm_id()),
+            &self.everyday_public_key_base64,
+        ))
+        .expect("tuple of scalars")
     }
 
     pub fn verify_consent(&self, chain: &str, genesis: &str, protocol: u32) -> Result<(), String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let len = self.scheme()?.signature_len();
-        if self.consent_signature_base64.len() != len.div_ceil(3) * 4 { return Err("invalid appointment consent width".into()); }
-        let signature = STANDARD.decode(&self.consent_signature_base64).map_err(|_| "invalid consent encoding")?;
-        postfiat_crypto_provider::signature::verify(self.scheme()?, &self.everyday_key()?, root_accounts::CONSENT_CONTEXT,
-            &self.consent_bytes(chain, genesis, protocol), &signature).map_err(|_| "invalid appointment consent".into())
+        if self.consent_signature_base64.len() != len.div_ceil(3) * 4 {
+            return Err("invalid appointment consent width".into());
+        }
+        let signature = STANDARD
+            .decode(&self.consent_signature_base64)
+            .map_err(|_| "invalid consent encoding")?;
+        postfiat_crypto_provider::signature::verify(
+            self.scheme()?,
+            &self.everyday_key()?,
+            root_accounts::CONSENT_CONTEXT,
+            &self.consent_bytes(chain, genesis, protocol),
+            &signature,
+        )
+        .map_err(|_| "invalid appointment consent".into())
     }
 
     pub fn everyday_key(&self) -> Result<Vec<u8>, String> {
@@ -4140,9 +4265,12 @@ impl EverydayKeyAppointment {
         if self.everyday_public_key_base64.len() != len.div_ceil(3) * 4 {
             return Err("invalid everyday key length".into());
         }
-        let key = STANDARD.decode(&self.everyday_public_key_base64)
+        let key = STANDARD
+            .decode(&self.everyday_public_key_base64)
             .map_err(|_| "invalid everyday key encoding".to_owned())?;
-        if key.len() != len { return Err("invalid everyday key length".into()); }
+        if key.len() != len {
+            return Err("invalid everyday key length".into());
+        }
         Ok(key)
     }
     fn validate(&self) -> Result<(), String> {
@@ -4150,8 +4278,10 @@ impl EverydayKeyAppointment {
             return Err("only first appointment can select a spending limit".into());
         }
         if let Some(r) = &self.rotation {
-            if self.epoch == 0 || r.next_root_hex.len() != 2 * root_accounts::ROOT.public_key_len()
-                || r.acceptance_base64.len() != root_accounts::ROOT.signature_len().div_ceil(3) * 4 {
+            if self.epoch == 0
+                || r.next_root_hex.len() != 2 * root_accounts::ROOT.public_key_len()
+                || r.acceptance_base64.len() != root_accounts::ROOT.signature_len().div_ceil(3) * 4
+            {
                 return Err("invalid root rotation epoch or width".into());
             }
         }
@@ -4162,8 +4292,17 @@ impl EverydayKeyAppointment {
         self.everyday_key().map(|_| ())
     }
     fn signing_bytes(&self) -> Vec<u8> {
-        let mut bytes = format!("account={}\nepoch={}\neveryday_public_key_base64={}\nconsent_signature_base64={}\n", self.account, self.epoch, self.everyday_public_key_base64, self.consent_signature_base64).into_bytes();
-        if let Some(limit) = self.initial_limit { bytes.extend_from_slice(&limit.to_be_bytes()); }
+        let mut bytes = format!(
+            "account={}\nepoch={}\neveryday_public_key_base64={}\nconsent_signature_base64={}\n",
+            self.account,
+            self.epoch,
+            self.everyday_public_key_base64,
+            self.consent_signature_base64
+        )
+        .into_bytes();
+        if let Some(limit) = self.initial_limit {
+            bytes.extend_from_slice(&limit.to_be_bytes());
+        }
         if let Some(scheme) = &self.everyday_scheme {
             bytes.extend_from_slice(&(scheme.len() as u32).to_be_bytes());
             bytes.extend_from_slice(scheme.as_bytes());
@@ -4191,9 +4330,28 @@ pub struct RootPayment {
 }
 
 impl RootPayment {
-    pub fn approval_bytes(&self, chain: &str, digest: &str, version: u32, sequence: u64, fee: u64) -> Vec<u8> {
-        let mut bytes = serde_json::to_vec(&(chain, digest, version, "root_native_payment", 2u8, &self.account,
-            self.epoch, sequence, fee, &self.recipient, self.amount)).expect("scalar payment fields");
+    pub fn approval_bytes(
+        &self,
+        chain: &str,
+        digest: &str,
+        version: u32,
+        sequence: u64,
+        fee: u64,
+    ) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&(
+            chain,
+            digest,
+            version,
+            "root_native_payment",
+            2u8,
+            &self.account,
+            self.epoch,
+            sequence,
+            fee,
+            &self.recipient,
+            self.amount,
+        ))
+        .expect("scalar payment fields");
         if !self.memos.is_empty() {
             bytes.extend(serde_json::to_vec(&self.memos).expect("payment memos"));
         }
@@ -4397,8 +4555,12 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
             };
         }
         match operation {
-            "yolo_target_register_v1" => decode_operation!(YoloTargetRegisterOperationV1, YoloTargetRegisterV1),
-            "yolo_target_submit_v1" => decode_operation!(YoloTargetSubmitOperationV1, YoloTargetSubmitV1),
+            "yolo_target_register_v1" => {
+                decode_operation!(YoloTargetRegisterOperationV1, YoloTargetRegisterV1)
+            }
+            "yolo_target_submit_v1" => {
+                decode_operation!(YoloTargetSubmitOperationV1, YoloTargetSubmitV1)
+            }
             "asset_create" => decode_operation!(AssetCreateOperation, AssetCreate),
             "trust_set" => decode_operation!(TrustSetOperation, TrustSet),
             "issued_payment" => decode_operation!(IssuedPaymentOperation, IssuedPayment),
@@ -4409,7 +4571,9 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
             "appoint_everyday_key" => decode_operation!(EverydayKeyAppointment, AppointEverydayKey),
             #[cfg(feature = "new-devnet-accounts")]
             #[cfg(feature = "new-devnet-accounts")]
-            "recover_owned_object_v1" if cfg!(feature = "new-devnet-accounts") => decode_operation!(RecoverOwnedObject, RecoverOwnedObject),
+            "recover_owned_object_v1" if cfg!(feature = "new-devnet-accounts") => {
+                decode_operation!(RecoverOwnedObject, RecoverOwnedObject)
+            }
             "root_native_payment" => decode_operation!(RootPayment, RootPayment),
             "set_fastpay_guard" => decode_operation!(FastPayGuardEdit, SetFastPayGuard),
             #[cfg(feature = "new-devnet-accounts")]
@@ -4441,10 +4605,9 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
                 decode_operation!(FxFixRegisterOperationV1, FxFixRegisterV1)
             }
             "fx_fix_pause_v1" => decode_operation!(FxFixPauseOperationV1, FxFixPauseV1),
-            "fx_fix_reservation_create_v1" => decode_operation!(
-                FxFixReservationCreateOperationV1,
-                FxFixReservationCreateV1
-            ),
+            "fx_fix_reservation_create_v1" => {
+                decode_operation!(FxFixReservationCreateOperationV1, FxFixReservationCreateV1)
+            }
             "fx_fix_reservation_release_v1" => decode_operation!(
                 FxFixReservationReleaseOperationV1,
                 FxFixReservationReleaseV1
@@ -4465,7 +4628,9 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
                 decode_operation!(NavAttestorRegisterOperation, NavAttestorRegister)
             }
             "arc_header_sync_v1" => decode_operation!(ArcHeaderSyncOperation, ArcHeaderSync),
-            "arc_deposit_cancel_v1" => decode_operation!(ArcDepositCancelOperation, ArcDepositCancel),
+            "arc_deposit_cancel_v1" => {
+                decode_operation!(ArcDepositCancelOperation, ArcDepositCancel)
+            }
             "vault_bridge_deposit_propose" => decode_operation!(
                 VaultBridgeDepositProposeOperation,
                 VaultBridgeDepositPropose
@@ -4536,10 +4701,9 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
                 PftlUniswapRedemptionFundOperation,
                 PftlUniswapRedemptionFund
             ),
-            "pftl_uniswap_primary_redeem" => decode_operation!(
-                PftlUniswapPrimaryRedeemOperation,
-                PftlUniswapPrimaryRedeem
-            ),
+            "pftl_uniswap_primary_redeem" => {
+                decode_operation!(PftlUniswapPrimaryRedeemOperation, PftlUniswapPrimaryRedeem)
+            }
             "pftl_uniswap_route_epoch_advance" => decode_operation!(
                 PftlUniswapRouteEpochAdvanceOperation,
                 PftlUniswapRouteEpochAdvance
@@ -4599,7 +4763,10 @@ impl AssetTransactionOperation {
     }
 
     pub fn is_key_edit(&self) -> bool {
-        matches!(self, Self::AppointEverydayKey(_) | Self::ReplaceEverydayKey(_) | Self::SetFastPayGuard(_))
+        matches!(
+            self,
+            Self::AppointEverydayKey(_) | Self::ReplaceEverydayKey(_) | Self::SetFastPayGuard(_)
+        )
     }
 
     pub fn is_root_control(&self) -> bool {
@@ -4607,12 +4774,16 @@ impl AssetTransactionOperation {
     }
 
     pub fn can_use_prepaid_edit(&self, source: &Account) -> bool {
-        let Some(auth) = &source.root_authority else { return false; };
+        let Some(auth) = &source.root_authority else {
+            return false;
+        };
         match self {
             Self::ReplaceEverydayKey(_) => true,
             Self::SetFastPayGuard(edit) if edit.enabled => {
                 !auth.epochs.last().is_some_and(|row| row.guard)
-                    || edit.spending_limit().is_some_and(|limit| auth.spending.limit.is_some_and(|old| limit < old))
+                    || edit
+                        .spending_limit()
+                        .is_some_and(|limit| auth.spending.limit.is_some_and(|old| limit < old))
             }
             _ => false,
         }
@@ -4626,7 +4797,12 @@ impl AssetTransactionOperation {
     /// A protective edit uses its ear-marked fees before the spendable balance.
     pub fn spendable_fee(&self, source: &Account, fee: u64) -> u64 {
         if self.can_use_prepaid_edit(source) {
-            fee.saturating_sub(source.root_authority.as_ref().map_or(0, |auth| auth.protection_fees))
+            fee.saturating_sub(
+                source
+                    .root_authority
+                    .as_ref()
+                    .map_or(0, |auth| auth.protection_fees),
+            )
         } else {
             fee
         }
@@ -4657,12 +4833,8 @@ impl AssetTransactionOperation {
             Self::MarketOpsFinalize(_) => MARKET_OPS_FINALIZE_TRANSACTION_KIND,
             Self::FxFixRegisterV1(_) => FX_FIX_REGISTER_TRANSACTION_KIND_V1,
             Self::FxFixPauseV1(_) => FX_FIX_PAUSE_TRANSACTION_KIND_V1,
-            Self::FxFixReservationCreateV1(_) => {
-                FX_FIX_RESERVATION_CREATE_TRANSACTION_KIND_V1
-            }
-            Self::FxFixReservationReleaseV1(_) => {
-                FX_FIX_RESERVATION_RELEASE_TRANSACTION_KIND_V1
-            }
+            Self::FxFixReservationCreateV1(_) => FX_FIX_RESERVATION_CREATE_TRANSACTION_KIND_V1,
+            Self::FxFixReservationReleaseV1(_) => FX_FIX_RESERVATION_RELEASE_TRANSACTION_KIND_V1,
             Self::NavMintAtNav(_) => NAV_MINT_AT_NAV_TRANSACTION_KIND,
             Self::NavRedeemAtNav(_) => NAV_REDEEM_AT_NAV_TRANSACTION_KIND,
             Self::NavHalt(_) => NAV_HALT_TRANSACTION_KIND,
@@ -4700,9 +4872,7 @@ impl AssetTransactionOperation {
             Self::PftlUniswapPrimarySubscribeV2(_) => {
                 PFTL_UNISWAP_PRIMARY_SUBSCRIBE_V2_TRANSACTION_KIND
             }
-            Self::PftlUniswapRedemptionFund(_) => {
-                PFTL_UNISWAP_REDEMPTION_FUND_TRANSACTION_KIND
-            }
+            Self::PftlUniswapRedemptionFund(_) => PFTL_UNISWAP_REDEMPTION_FUND_TRANSACTION_KIND,
             Self::PftlUniswapPrimaryRedeem(_) => PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
             Self::PftlUniswapRouteEpochAdvance(_) => {
                 PFTL_UNISWAP_ROUTE_EPOCH_ADVANCE_TRANSACTION_KIND
@@ -4738,23 +4908,41 @@ impl AssetTransactionOperation {
             Self::IssuedPaymentV2(operation) => operation.validate(),
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.validate(),
             Self::RecoverOwnedObject(op) => {
-                if !root_accounts::RootAddress::is_canonical(&op.account) || op.epoch == 0 || op.amount == 0 || op.input.version == 0 {
+                if !root_accounts::RootAddress::is_canonical(&op.account)
+                    || op.epoch == 0
+                    || op.amount == 0
+                    || op.input.version == 0
+                {
                     return Err("invalid object recovery terms".into());
                 }
-                if op.asset != "PFT" { validate_lower_hex_len("recover_owned_object.asset", &op.asset, ISSUED_ASSET_ID_HEX_LEN)?; }
+                if op.asset != "PFT" {
+                    validate_lower_hex_len(
+                        "recover_owned_object.asset",
+                        &op.asset,
+                        ISSUED_ASSET_ID_HEX_LEN,
+                    )?;
+                }
                 if let Some(encoded) = &op.rebind_descriptor {
-                    let bytes = postfiat_crypto_provider::hex_to_bytes(encoded).map_err(|_| "invalid replacement descriptor")?;
-                    let object = root_accounts::object_key::ObjectKey::decode(&bytes).ok_or("invalid replacement descriptor")?;
-                    if object.owner.to_string() != op.account || postfiat_crypto_provider::bytes_to_hex(&bytes) != *encoded {
+                    let bytes = postfiat_crypto_provider::hex_to_bytes(encoded)
+                        .map_err(|_| "invalid replacement descriptor")?;
+                    let object = root_accounts::object_key::ObjectKey::decode(&bytes)
+                        .ok_or("invalid replacement descriptor")?;
+                    if object.owner.to_string() != op.account
+                        || postfiat_crypto_provider::bytes_to_hex(&bytes) != *encoded
+                    {
                         return Err("replacement descriptor must name the recovery owner".into());
                     }
                 }
-                validate_lower_hex_len("recover_owned_object.input.id", &op.input.id,64)
+                validate_lower_hex_len("recover_owned_object.input.id", &op.input.id, 64)
             }
             Self::RootPayment(op) => {
                 if !root_accounts::RootAddress::is_canonical(&op.account)
-                    || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
-                    return Err("root payment requires canonical addresses and a positive amount".into());
+                    || !root_accounts::RootAddress::is_canonical(&op.recipient)
+                    || op.amount == 0
+                {
+                    return Err(
+                        "root payment requires canonical addresses and a positive amount".into(),
+                    );
                 }
                 validate_native_payment_memos(&op.memos)?;
                 if let Some(sig) = &op.everyday_approval {
@@ -4769,8 +4957,13 @@ impl AssetTransactionOperation {
                 validate_text_field("guard.account", &op.account)
             }
             Self::FundProtection(op) => {
-                if !root_accounts::RootAddress::is_canonical(&op.funder) || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
-                    return Err("fund_protection requires a root recipient and a positive amount".into());
+                if !root_accounts::RootAddress::is_canonical(&op.funder)
+                    || !root_accounts::RootAddress::is_canonical(&op.recipient)
+                    || op.amount == 0
+                {
+                    return Err(
+                        "fund_protection requires a root recipient and a positive amount".into(),
+                    );
                 }
                 Ok(())
             }
@@ -4928,21 +5121,29 @@ impl AssetTransactionOperation {
     fn signing_bytes(&self) -> Vec<u8> {
         let mut bytes = format!("operation={}\n", self.transaction_kind()).into_bytes();
         match self {
-            Self::YoloTargetRegisterV1(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
-            Self::YoloTargetSubmitV1(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
+            Self::YoloTargetRegisterV1(operation) => {
+                bytes.extend_from_slice(&operation.signing_bytes())
+            }
+            Self::YoloTargetSubmitV1(operation) => {
+                bytes.extend_from_slice(&operation.signing_bytes())
+            }
             Self::AssetCreate(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::TrustSet(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::IssuedPayment(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
-            Self::IssuedPaymentV2(operation) => {
-                bytes.extend_from_slice(&operation.signing_bytes())
-            }
+            Self::IssuedPaymentV2(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => {
                 bytes.extend(op.signing_bytes())
             }
-            Self::RecoverOwnedObject(op) => bytes.extend(serde_json::to_vec(op).expect("scalar object terms")),
-            Self::RootPayment(op) => bytes.extend(serde_json::to_vec(op).expect("scalar payment fields")),
+            Self::RecoverOwnedObject(op) => {
+                bytes.extend(serde_json::to_vec(op).expect("scalar object terms"))
+            }
+            Self::RootPayment(op) => {
+                bytes.extend(serde_json::to_vec(op).expect("scalar payment fields"))
+            }
             Self::SetFastPayGuard(op) => {
-                bytes.extend(serde_json::to_vec(&(&op.account, op.epoch, op.enabled)).expect("scalar tuple"));
+                bytes.extend(
+                    serde_json::to_vec(&(&op.account, op.epoch, op.enabled)).expect("scalar tuple"),
+                );
                 if let Some(limit) = op.limit {
                     bytes.extend(limit.to_be_bytes());
                 }
@@ -4975,12 +5176,8 @@ impl AssetTransactionOperation {
             Self::MarketOpsFinalize(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
-            Self::FxFixRegisterV1(operation) => {
-                bytes.extend_from_slice(&operation.signing_bytes())
-            }
-            Self::FxFixPauseV1(operation) => {
-                bytes.extend_from_slice(&operation.signing_bytes())
-            }
+            Self::FxFixRegisterV1(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
+            Self::FxFixPauseV1(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::FxFixReservationCreateV1(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
@@ -5000,8 +5197,12 @@ impl AssetTransactionOperation {
             Self::NavAttestorRegister(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
-            Self::ArcHeaderSync(op) => bytes.extend(serde_json::to_vec(op).expect("Arc transaction fields")),
-            Self::ArcDepositCancel(op) => bytes.extend(serde_json::to_vec(op).expect("Arc transaction fields")),
+            Self::ArcHeaderSync(op) => {
+                bytes.extend(serde_json::to_vec(op).expect("Arc transaction fields"))
+            }
+            Self::ArcDepositCancel(op) => {
+                bytes.extend(serde_json::to_vec(op).expect("Arc transaction fields"))
+            }
             Self::VaultBridgeDepositPropose(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
@@ -5014,7 +5215,9 @@ impl AssetTransactionOperation {
             Self::VaultBridgeDepositFinalize(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
-            Self::SolanaBridgeProof(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
+            Self::SolanaBridgeProof(operation) => {
+                bytes.extend_from_slice(&operation.signing_bytes())
+            }
             Self::VaultBridgeDepositClaim(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
@@ -5085,8 +5288,10 @@ impl AssetTransactionOperation {
                     Ok(payload) => bytes.extend_from_slice(&payload),
                     Err(_) => {
                         bytes.extend_from_slice(b"invalid_refund_heights_v1\n");
-                        bytes.extend_from_slice(&serde_json::to_vec(operation)
-                            .expect("refund fields have a canonical JSON encoding"));
+                        bytes.extend_from_slice(
+                            &serde_json::to_vec(operation)
+                                .expect("refund fields have a canonical JSON encoding"),
+                        );
                     }
                 }
             }
@@ -5102,9 +5307,7 @@ impl AssetTransactionOperation {
             Self::ExternalLaneExportV1(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
-            Self::BridgeHoldClaim(operation) => {
-                bytes.extend_from_slice(&operation.signing_bytes())
-            }
+            Self::BridgeHoldClaim(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::BridgeHoldReturn(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
@@ -5131,7 +5334,11 @@ impl RootBusinessAuthorization {
 
     fn append_mode(&self, body: &mut Vec<u8>) {
         body.extend_from_slice(b"postfiat.account.business.root.v1\0");
-        body.push(if self.everyday_approval.is_some() { 2 } else { 3 });
+        body.push(if self.everyday_approval.is_some() {
+            2
+        } else {
+            3
+        });
         body.extend_from_slice(&self.epoch.to_be_bytes());
     }
 
@@ -5143,8 +5350,10 @@ impl RootBusinessAuthorization {
     }
 
     fn validate(&self, scheme: &str, source: &str) -> Result<(), String> {
-        if !cfg!(feature = "new-devnet-accounts") || scheme != root_accounts::ROOT.algorithm_id()
-            || !root_accounts::RootAddress::is_canonical(source) {
+        if !cfg!(feature = "new-devnet-accounts")
+            || scheme != root_accounts::ROOT.algorithm_id()
+            || !root_accounts::RootAddress::is_canonical(source)
+        {
             return Err("business authorization requires a root account business operation".into());
         }
         if let Some(sig) = &self.everyday_approval {
@@ -5177,10 +5386,15 @@ pub struct UnsignedAssetTransaction {
 
 impl UnsignedAssetTransaction {
     pub fn root_epoch(&self) -> Option<u64> {
-        self.root_business.as_ref().map(|auth| auth.epoch).or_else(|| self.operation.root_control_epoch())
+        self.root_business
+            .as_ref()
+            .map(|auth| auth.epoch)
+            .or_else(|| self.operation.root_control_epoch())
     }
 
-    pub fn uses_root_authority(&self) -> bool { self.root_epoch().is_some() }
+    pub fn uses_root_authority(&self) -> bool {
+        self.root_epoch().is_some()
+    }
 
     pub fn business_approval_bytes(&self, epoch: u64) -> Vec<u8> {
         RootBusinessAuthorization::approval_bytes(self.business_signing_bytes(), epoch)
@@ -5194,13 +5408,22 @@ impl UnsignedAssetTransaction {
         &self,
         allow_legacy_vault_bridge_consume_supply_operator: bool,
     ) -> Result<(), String> {
-        self.validate_for_signer(allow_legacy_vault_bridge_consume_supply_operator, &self.signature_algorithm_id)
+        self.validate_for_signer(
+            allow_legacy_vault_bridge_consume_supply_operator,
+            &self.signature_algorithm_id,
+        )
     }
 
-    fn validate_for_signer(&self, allow_legacy_vault_bridge_consume_supply_operator: bool, algorithm: &str) -> Result<(), String> {
+    fn validate_for_signer(
+        &self,
+        allow_legacy_vault_bridge_consume_supply_operator: bool,
+        algorithm: &str,
+    ) -> Result<(), String> {
         if let Some(auth) = &self.root_business {
             if self.operation.is_root_control() {
-                return Err("business authorization requires a root account business operation".into());
+                return Err(
+                    "business authorization requires a root account business operation".into(),
+                );
             }
             auth.validate(&self.signature_algorithm_id, &self.source)?;
         }
@@ -5222,7 +5445,11 @@ impl UnsignedAssetTransaction {
             &self.signature_algorithm_id,
         )?;
         validate_text_field("asset_tx.source", &self.source)?;
-        let role_algorithm = if self.root_business.is_some() { root_accounts::EVERYDAY.algorithm_id() } else { algorithm };
+        let role_algorithm = if self.root_business.is_some() {
+            root_accounts::EVERYDAY.algorithm_id()
+        } else {
+            algorithm
+        };
         self.operation.validate_for_signer(role_algorithm)?;
         let source_matches = if allow_legacy_vault_bridge_consume_supply_operator {
             self.operation
@@ -5259,7 +5486,9 @@ impl UnsignedAssetTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
-        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
+        if let Some(intent) = self.everyday_intent {
+            intent.append_signed(&mut out);
+        }
         out
     }
 }
@@ -5274,16 +5503,33 @@ pub struct SignedAssetTransaction {
 
 impl SignedAssetTransaction {
     pub fn everyday_tx_id(&self) -> Option<String> {
-        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
+        if !cfg!(feature = "new-devnet-accounts")
+            || root_accounts::everyday_scheme(&self.algorithm_id).is_none()
+        {
+            return None;
+        }
         let mut unsigned = self.unsigned.clone();
         if let AssetTransactionOperation::VaultBridgeRedeemSettle(op) = &mut unsigned.operation {
             for attestation in &mut op.withdrawal_observations {
                 attestation.signature_hex.clear();
-                if let Some(day) = attestation.account_grant.as_mut().and_then(|g| g.authority.everyday_approval.as_mut()) { day.clear(); }
+                if let Some(day) = attestation
+                    .account_grant
+                    .as_mut()
+                    .and_then(|g| g.authority.everyday_approval.as_mut())
+                {
+                    day.clear();
+                }
             }
         }
-        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
-            &unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+        self.unsigned
+            .everyday_intent
+            .unwrap_or_default()
+            .id(
+                &self.unsigned.source,
+                &self.algorithm_id,
+                &unsigned.signing_bytes(),
+            )
+            .map(|id| bytes_to_hex(&id))
     }
 
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
@@ -5293,10 +5539,18 @@ impl SignedAssetTransaction {
         root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
             if let Some(mode) = &self.unsigned.root_business {
                 let mut unsigned = self.unsigned.clone();
-                if let AssetTransactionOperation::VaultBridgeRedeemSettle(settle) = &mut unsigned.operation {
+                if let AssetTransactionOperation::VaultBridgeRedeemSettle(settle) =
+                    &mut unsigned.operation
+                {
                     for a in &mut settle.withdrawal_observations {
                         a.signature_hex.clear();
-                        if let Some(day) = a.account_grant.as_mut().and_then(|g| g.authority.everyday_approval.as_mut()) { day.clear(); }
+                        if let Some(day) = a
+                            .account_grant
+                            .as_mut()
+                            .and_then(|g| g.authority.everyday_approval.as_mut())
+                        {
+                            day.clear();
+                        }
                     }
                 }
                 let mut body = unsigned.business_signing_bytes();
@@ -5308,8 +5562,10 @@ impl SignedAssetTransaction {
                 AssetTransactionOperation::AppointEverydayKey(key)
                 | AssetTransactionOperation::ReplaceEverydayKey(key) => {
                     key.consent_signature_base64.clear();
-                    if let Some(r) = &mut key.rotation { r.acceptance_base64.clear(); }
-                },
+                    if let Some(r) = &mut key.rotation {
+                        r.acceptance_base64.clear();
+                    }
+                }
                 AssetTransactionOperation::RootPayment(pay) => {
                     if let Some(witness) = &mut pay.everyday_approval {
                         witness.clear();
@@ -5329,11 +5585,21 @@ impl SignedAssetTransaction {
         &self,
         allow_legacy_vault_bridge_consume_supply_operator: bool,
     ) -> Result<(), String> {
-        self.validate_for_account_schemes(allow_legacy_vault_bridge_consume_supply_operator, &account_operation_schemes(&self.algorithm_id, self.unsigned.uses_root_authority()))
+        self.validate_for_account_schemes(
+            allow_legacy_vault_bridge_consume_supply_operator,
+            &account_operation_schemes(&self.algorithm_id, self.unsigned.uses_root_authority()),
+        )
     }
 
-    pub fn validate_for_account_schemes(&self, allow_legacy_vault_bridge_consume_supply_operator: bool, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
-        self.unsigned.validate_for_signer(allow_legacy_vault_bridge_consume_supply_operator, allowed.default_scheme().algorithm_id())?;
+    pub fn validate_for_account_schemes(
+        &self,
+        allow_legacy_vault_bridge_consume_supply_operator: bool,
+        allowed: &postfiat_crypto_provider::AllowedSchemes,
+    ) -> Result<(), String> {
+        self.unsigned.validate_for_signer(
+            allow_legacy_vault_bridge_consume_supply_operator,
+            allowed.default_scheme().algorithm_id(),
+        )?;
         validate_text_field("asset_tx.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
             "asset_tx.public_key_hex",
@@ -5371,7 +5637,9 @@ pub enum SwapRootAuthority {
 
 impl SwapRootAuthority {
     pub fn epoch(self) -> u64 {
-        match self { Self::Dual { epoch } | Self::Recovery { epoch } => epoch }
+        match self {
+            Self::Dual { epoch } | Self::Recovery { epoch } => epoch,
+        }
     }
 }
 
@@ -5394,8 +5662,13 @@ pub struct AtomicSwapLeg {
 
 impl AtomicSwapLeg {
     fn validate(&self, field: &str, algorithm: &str) -> Result<(), String> {
-        if self.root_authority.is_some() && (!cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(algorithm).is_none()) {
-            return Err(format!("{field} root authority requires an appointed-account swap"));
+        if self.root_authority.is_some()
+            && (!cfg!(feature = "new-devnet-accounts")
+                || root_accounts::everyday_scheme(algorithm).is_none())
+        {
+            return Err(format!(
+                "{field} root authority requires an appointed-account swap"
+            ));
         }
         validate_signer_address(algorithm, &format!("{field}.owner"), &self.owner)?;
         validate_signer_address(algorithm, &format!("{field}.recipient"), &self.recipient)?;
@@ -5428,10 +5701,15 @@ impl AtomicSwapLeg {
             self.fee
         )
         .into_bytes();
-        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut bytes); }
+        if let Some(intent) = self.everyday_intent {
+            intent.append_signed(&mut bytes);
+        }
         if let Some(role) = self.root_authority {
             bytes.extend_from_slice(b"swap-account-mode\0");
-            bytes.push(match role { SwapRootAuthority::Dual { .. } => 2, SwapRootAuthority::Recovery { .. } => 3 });
+            bytes.push(match role {
+                SwapRootAuthority::Dual { .. } => 2,
+                SwapRootAuthority::Recovery { .. } => 3,
+            });
             bytes.extend_from_slice(&role.epoch().to_be_bytes());
         }
         bytes
@@ -5535,8 +5813,16 @@ pub struct AtomicSwapAuthorization {
 }
 
 impl AtomicSwapAuthorization {
-    fn validate(&self, field: &str, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
-        validate_signer_address(allowed.default_scheme().algorithm_id(), &format!("{field}.owner"), &self.owner)?;
+    fn validate(
+        &self,
+        field: &str,
+        allowed: &postfiat_crypto_provider::AllowedSchemes,
+    ) -> Result<(), String> {
+        validate_signer_address(
+            allowed.default_scheme().algorithm_id(),
+            &format!("{field}.owner"),
+            &self.owner,
+        )?;
         validate_text_field(&format!("{field}.algorithm_id"), &self.algorithm_id)?;
         validate_lower_hex_max(
             &format!("{field}.public_key_hex"),
@@ -5551,7 +5837,10 @@ impl AtomicSwapAuthorization {
     }
 
     pub fn root_business(&self, leg: &AtomicSwapLeg) -> Option<RootBusinessAuthorization> {
-        leg.root_authority.map(|role| RootBusinessAuthorization { epoch: role.epoch(), everyday_approval: self.everyday_approval.clone() })
+        leg.root_authority.map(|role| RootBusinessAuthorization {
+            epoch: role.epoch(),
+            everyday_approval: self.everyday_approval.clone(),
+        })
     }
 
     fn append_tx_id_preimage_bytes(&self, bytes: &mut Vec<u8>) {
@@ -5579,44 +5868,85 @@ pub struct SignedAtomicSwapTransaction {
 impl SignedAtomicSwapTransaction {
     pub fn everyday_tx_id(&self) -> Option<String> {
         let leg = &self.unsigned.leg_0;
-        leg.everyday_intent.unwrap_or_default().id(&leg.owner, &self.authorization_0.algorithm_id,
-            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+        leg.everyday_intent
+            .unwrap_or_default()
+            .id(
+                &leg.owner,
+                &self.authorization_0.algorithm_id,
+                &self.unsigned.signing_bytes(),
+            )
+            .map(|id| bytes_to_hex(&id))
     }
 
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
-        [(&self.unsigned.leg_0,&self.authorization_0),(&self.unsigned.leg_1,&self.authorization_1)]
-            .into_iter().find_map(|(leg, auth)| {
-                leg.root_authority?;
-                root_accounts::AccountIntent::from_root(&leg.owner,&auth.public_key_hex,|| self.unsigned.signing_bytes())
+        [
+            (&self.unsigned.leg_0, &self.authorization_0),
+            (&self.unsigned.leg_1, &self.authorization_1),
+        ]
+        .into_iter()
+        .find_map(|(leg, auth)| {
+            leg.root_authority?;
+            root_accounts::AccountIntent::from_root(&leg.owner, &auth.public_key_hex, || {
+                self.unsigned.signing_bytes()
             })
+        })
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.unsigned.signature_algorithm_id))
+        self.validate_with_allowed_schemes(&account_envelope_schemes(
+            &self.unsigned.signature_algorithm_id,
+        ))
     }
 
-    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
-        self.unsigned.validate_for_signer(allowed.default_scheme().algorithm_id())?;
+    pub fn validate_with_allowed_schemes(
+        &self,
+        allowed: &postfiat_crypto_provider::AllowedSchemes,
+    ) -> Result<(), String> {
+        self.unsigned
+            .validate_for_signer(allowed.default_scheme().algorithm_id())?;
         for (field, leg, auth) in [
-            ("atomic_swap.authorization_0", &self.unsigned.leg_0, &self.authorization_0),
-            ("atomic_swap.authorization_1", &self.unsigned.leg_1, &self.authorization_1),
+            (
+                "atomic_swap.authorization_0",
+                &self.unsigned.leg_0,
+                &self.authorization_0,
+            ),
+            (
+                "atomic_swap.authorization_1",
+                &self.unsigned.leg_1,
+                &self.authorization_1,
+            ),
         ] {
             if auth.owner != leg.owner {
                 return Err(format!("{field} owner must match its leg owner"));
             }
             if let Some(mode) = leg.root_authority {
                 if auth.algorithm_id != root_accounts::ROOT.algorithm_id()
-                    || matches!(mode, SwapRootAuthority::Dual { .. }) != auth.everyday_approval.is_some() {
+                    || matches!(mode, SwapRootAuthority::Dual { .. })
+                        != auth.everyday_approval.is_some()
+                {
                     return Err(format!("{field} does not match signed root mode"));
                 }
                 let role = auth.root_business(leg).expect("signed root mode");
                 role.validate(&auth.algorithm_id, &leg.owner)?;
                 let root = account_operation_schemes(&auth.algorithm_id, true);
-                validate_lower_hex_len("swap root public key", &auth.public_key_hex, 2 * root.default_scheme().public_key_len())?;
-                validate_lower_hex_len("swap root signature", &auth.signature_hex, 2 * root.default_scheme().signature_len())?;
+                validate_lower_hex_len(
+                    "swap root public key",
+                    &auth.public_key_hex,
+                    2 * root.default_scheme().public_key_len(),
+                )?;
+                validate_lower_hex_len(
+                    "swap root signature",
+                    &auth.signature_hex,
+                    2 * root.default_scheme().signature_len(),
+                )?;
             } else {
-                if auth.algorithm_id != self.unsigned.signature_algorithm_id || auth.everyday_approval.is_some() {
-                    return Err("atomic_swap authorization algorithms must match signature_algorithm_id".into());
+                if auth.algorithm_id != self.unsigned.signature_algorithm_id
+                    || auth.everyday_approval.is_some()
+                {
+                    return Err(
+                        "atomic_swap authorization algorithms must match signature_algorithm_id"
+                            .into(),
+                    );
                 }
                 auth.validate(field, allowed)?;
             }
@@ -5877,7 +6207,9 @@ impl UnsignedEscrowTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
-        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
+        if let Some(intent) = self.everyday_intent {
+            intent.append_signed(&mut out);
+        }
         out
     }
 }
@@ -5892,9 +6224,20 @@ pub struct SignedEscrowTransaction {
 
 impl SignedEscrowTransaction {
     pub fn everyday_tx_id(&self) -> Option<String> {
-        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
-        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
-            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+        if !cfg!(feature = "new-devnet-accounts")
+            || root_accounts::everyday_scheme(&self.algorithm_id).is_none()
+        {
+            return None;
+        }
+        self.unsigned
+            .everyday_intent
+            .unwrap_or_default()
+            .id(
+                &self.unsigned.source,
+                &self.algorithm_id,
+                &self.unsigned.signing_bytes(),
+            )
+            .map(|id| bytes_to_hex(&id))
     }
 
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
@@ -5907,10 +6250,16 @@ impl SignedEscrowTransaction {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
+        self.validate_with_allowed_schemes(&account_operation_schemes(
+            &self.algorithm_id,
+            self.unsigned.root_business.is_some(),
+        ))
     }
 
-    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
+    pub fn validate_with_allowed_schemes(
+        &self,
+        allowed: &postfiat_crypto_provider::AllowedSchemes,
+    ) -> Result<(), String> {
         self.unsigned.validate()?;
         validate_text_field("escrow_tx.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
@@ -6087,10 +6436,22 @@ impl NftBurnOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NftOfferAction {
-    Create { sell: bool, price: u64, expires: u64 },
-    Cancel { id: String },
-    Accept { id: String },
-    Broker { bid: String, ask: String, fee: u64 },
+    Create {
+        sell: bool,
+        price: u64,
+        expires: u64,
+    },
+    Cancel {
+        id: String,
+    },
+    Accept {
+        id: String,
+    },
+    Broker {
+        bid: String,
+        ask: String,
+        fee: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6127,9 +6488,15 @@ impl NftTransactionOperation {
             Self::NftOffer(op) => {
                 validate_lower_hex_len("nft_id", &op.nft_id, NFT_ID_HEX_LEN)?;
                 match &op.action {
-                    NftOfferAction::Create { price, expires, .. } if *price == 0 || *expires == 0 => Err("zero price or expiry".into()),
+                    NftOfferAction::Create { price, expires, .. }
+                        if *price == 0 || *expires == 0 =>
+                    {
+                        Err("zero price or expiry".into())
+                    }
                     NftOfferAction::Create { .. } => Ok(()),
-                    NftOfferAction::Cancel { id } | NftOfferAction::Accept { id } => validate_lower_hex_len("offer.id", id, 96),
+                    NftOfferAction::Cancel { id } | NftOfferAction::Accept { id } => {
+                        validate_lower_hex_len("offer.id", id, 96)
+                    }
                     NftOfferAction::Broker { bid, ask, .. } => {
                         validate_lower_hex_len("offer.bid", bid, 96)?;
                         validate_lower_hex_len("offer.ask", ask, 96)
@@ -6246,7 +6613,9 @@ impl UnsignedNftTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
-        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
+        if let Some(intent) = self.everyday_intent {
+            intent.append_signed(&mut out);
+        }
         out
     }
 }
@@ -6261,9 +6630,20 @@ pub struct SignedNftTransaction {
 
 impl SignedNftTransaction {
     pub fn everyday_tx_id(&self) -> Option<String> {
-        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
-        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
-            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+        if !cfg!(feature = "new-devnet-accounts")
+            || root_accounts::everyday_scheme(&self.algorithm_id).is_none()
+        {
+            return None;
+        }
+        self.unsigned
+            .everyday_intent
+            .unwrap_or_default()
+            .id(
+                &self.unsigned.source,
+                &self.algorithm_id,
+                &self.unsigned.signing_bytes(),
+            )
+            .map(|id| bytes_to_hex(&id))
     }
 
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
@@ -6276,10 +6656,16 @@ impl SignedNftTransaction {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
+        self.validate_with_allowed_schemes(&account_operation_schemes(
+            &self.algorithm_id,
+            self.unsigned.root_business.is_some(),
+        ))
     }
 
-    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
+    pub fn validate_with_allowed_schemes(
+        &self,
+        allowed: &postfiat_crypto_provider::AllowedSchemes,
+    ) -> Result<(), String> {
         self.unsigned.validate()?;
         validate_text_field("nft_tx.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
@@ -6538,7 +6924,9 @@ impl UnsignedOfferTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
-        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
+        if let Some(intent) = self.everyday_intent {
+            intent.append_signed(&mut out);
+        }
         out
     }
 }
@@ -6553,9 +6941,20 @@ pub struct SignedOfferTransaction {
 
 impl SignedOfferTransaction {
     pub fn everyday_tx_id(&self) -> Option<String> {
-        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
-        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
-            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+        if !cfg!(feature = "new-devnet-accounts")
+            || root_accounts::everyday_scheme(&self.algorithm_id).is_none()
+        {
+            return None;
+        }
+        self.unsigned
+            .everyday_intent
+            .unwrap_or_default()
+            .id(
+                &self.unsigned.source,
+                &self.algorithm_id,
+                &self.unsigned.signing_bytes(),
+            )
+            .map(|id| bytes_to_hex(&id))
     }
 
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
@@ -6568,10 +6967,16 @@ impl SignedOfferTransaction {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
+        self.validate_with_allowed_schemes(&account_operation_schemes(
+            &self.algorithm_id,
+            self.unsigned.root_business.is_some(),
+        ))
     }
 
-    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
+    pub fn validate_with_allowed_schemes(
+        &self,
+        allowed: &postfiat_crypto_provider::AllowedSchemes,
+    ) -> Result<(), String> {
         self.unsigned.validate()?;
         validate_text_field("offer_tx.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
@@ -6978,7 +7383,12 @@ impl MempoolState {
     }
 
     pub fn ordinary_count(&self) -> usize {
-        self.len() - self.pending_asset_transactions.iter().filter(|entry| entry.transaction.unsigned.operation.is_key_edit()).count()
+        self.len()
+            - self
+                .pending_asset_transactions
+                .iter()
+                .filter(|entry| entry.transaction.unsigned.operation.is_key_edit())
+                .count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -6998,33 +7408,40 @@ impl MempoolState {
         }) || self.pending_payment_v2.iter().any(|entry| {
             entry.payment.unsigned.from == from && entry.payment.unsigned.sequence == sequence
         }) || self.pending_asset_transactions.iter().any(|entry| {
-            !entry.transaction.unsigned.uses_root_authority() && entry.transaction.unsigned.source == from
+            !entry.transaction.unsigned.uses_root_authority()
+                && entry.transaction.unsigned.source == from
                 && entry.transaction.unsigned.sequence == sequence
         }) || self.pending_atomic_swaps.iter().any(|entry| {
             (entry.transaction.unsigned.leg_0.owner == from
                 && entry.transaction.unsigned.leg_0.sequence == sequence)
                 || (entry.transaction.unsigned.leg_1.owner == from
                     && entry.transaction.unsigned.leg_1.sequence == sequence)
-        }) || self.pending_fastlane_primary.iter().any(|entry| {
-            match &entry.transaction.operation {
+        }) || self
+            .pending_fastlane_primary
+            .iter()
+            .any(|entry| match &entry.transaction.operation {
                 FastLanePrimaryOperationV1::Deposit { signed } => {
                     signed.deposit.source_address == from && signed.deposit.sequence == sequence
                 }
                 FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
                     signed.deposit.source_address == from && signed.deposit.sequence == sequence
                 }
-                op => op.submission_fee().is_some_and(|f| f.fee_payer == from && f.sequence == sequence),
-            }
-        }) || self.pending_escrow_transactions.iter().any(|entry| {
-            entry.transaction.unsigned.source == from
-                && entry.transaction.unsigned.sequence == sequence
-        }) || self.pending_nft_transactions.iter().any(|entry| {
-            entry.transaction.unsigned.source == from
-                && entry.transaction.unsigned.sequence == sequence
-        }) || self.pending_offer_transactions.iter().any(|entry| {
-            entry.transaction.unsigned.source == from
-                && entry.transaction.unsigned.sequence == sequence
-        })
+                op => op
+                    .submission_fee()
+                    .is_some_and(|f| f.fee_payer == from && f.sequence == sequence),
+            })
+            || self.pending_escrow_transactions.iter().any(|entry| {
+                entry.transaction.unsigned.source == from
+                    && entry.transaction.unsigned.sequence == sequence
+            })
+            || self.pending_nft_transactions.iter().any(|entry| {
+                entry.transaction.unsigned.source == from
+                    && entry.transaction.unsigned.sequence == sequence
+            })
+            || self.pending_offer_transactions.iter().any(|entry| {
+                entry.transaction.unsigned.source == from
+                    && entry.transaction.unsigned.sequence == sequence
+            })
     }
 }
 

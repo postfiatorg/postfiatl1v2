@@ -1,6 +1,6 @@
+mod empirical_fee_tests;
 #[path = "../../../benchmarks/fee-sizing/measure.rs"]
 pub(crate) mod fee_measure;
-mod empirical_fee_tests;
 include!("account_profile_tests.rs");
 include!("core_asset_execution_tests.rs");
 include!("fx_fix_execution_tests.rs");

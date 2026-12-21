@@ -64,7 +64,10 @@ fn apply(data_dir: &Path, batch_file: &Path) {
         certificate_file: None,
     })
     .expect("commit batch");
-    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
 }
 
 fn commit_transfer(data_dir: &Path, to: &str) {
@@ -280,7 +283,10 @@ fn write_durable_block(
     block.header.batch_id = archive_entry.batch_id.clone();
     block.header.receipt_count = receipts.len() as u64;
     block.header.block_hash = hash_hex("account-tx-commit-index.block", label.as_bytes());
-    block.receipt_ids = receipts.iter().map(|receipt| receipt.tx_id.clone()).collect();
+    block.receipt_ids = receipts
+        .iter()
+        .map(|receipt| receipt.tx_id.clone())
+        .collect();
     block.fastpay_pre_state_effects = Vec::new();
     for receipt in receipts {
         store.append_receipt(receipt).expect("append receipt");
@@ -339,7 +345,10 @@ fn repeated_governance_receipt_ids_keep_the_index_following() {
             append_after_commit(&data_dir, &block, &archive_entry, &receipts).expect("replay"),
             AccountTxIndexAppend::AlreadyCurrent
         );
-        assert_eq!(fs::read(account_tx_disk_index_path(&data_dir)).expect("meta"), meta);
+        assert_eq!(
+            fs::read(account_tx_disk_index_path(&data_dir)).expect("meta"),
+            meta
+        );
     }
     assert_eq!(
         store
@@ -391,10 +400,17 @@ fn repeated_governance_receipt_ids_keep_the_index_following() {
         None,
         "repeated-ordinary",
     );
-    let error = append_after_commit(&data_dir, &block, &archive_entry, &[payment.clone(), payment])
-        .expect_err("a repeated ordinary id is refused");
+    let error = append_after_commit(
+        &data_dir,
+        &block,
+        &archive_entry,
+        &[payment.clone(), payment],
+    )
+    .expect_err("a repeated ordinary id is refused");
     assert!(
-        error.to_string().contains("receipt log contains duplicate tx_id"),
+        error
+            .to_string()
+            .contains("receipt log contains duplicate tx_id"),
         "{error}"
     );
     assert_eq!(index_status(&data_dir).disk_index_lag_blocks, Some(1));
@@ -435,7 +451,10 @@ fn copy_dir(source: &Path, target: &Path) {
 #[test]
 fn the_index_append_changes_no_consensus_output() {
     for backend in [Backend::Legacy, Backend::Transactional] {
-        let with_index = chain(&format!("account-tx-commit-bytes-indexed-{backend:?}"), backend);
+        let with_index = chain(
+            &format!("account-tx-commit-bytes-indexed-{backend:?}"),
+            backend,
+        );
         commit_transfer(&with_index, RECIPIENT_A);
         build(&with_index);
         let without_index = unique_test_dir(&format!("account-tx-commit-bytes-plain-{backend:?}"));
@@ -513,7 +532,10 @@ fn status_reports_both_indexes_usable_while_following_and_the_lag_when_behind() 
         restore_disk_index(&data_dir, &saved_disk, false);
         restore_aggregate_index(&data_dir, &saved_aggregate);
         let behind = index_status(&data_dir);
-        assert!(!behind.index_usable && !behind.disk_index_usable, "{behind:?}");
+        assert!(
+            !behind.index_usable && !behind.disk_index_usable,
+            "{behind:?}"
+        );
         assert_eq!(behind.index_lag_blocks, Some(1));
         assert_eq!(behind.disk_index_lag_blocks, Some(1));
         assert_eq!(
@@ -535,7 +557,10 @@ fn status_reports_both_indexes_usable_while_following_and_the_lag_when_behind() 
         assert_eq!(split.disk_index_lag_blocks, Some(0));
         assert_served_from_index(&data_dir, RECIPIENT_D);
         let rebuilt = build(&data_dir);
-        assert!(rebuilt.index_usable && rebuilt.disk_index_usable, "{rebuilt:?}");
+        assert!(
+            rebuilt.index_usable && rebuilt.disk_index_usable,
+            "{rebuilt:?}"
+        );
         assert_eq!(index_status(&data_dir).index_lag_blocks, Some(0));
 
         fs::remove_dir_all(data_dir).expect("remove test data dir");

@@ -1,10 +1,10 @@
 #[cfg(test)]
 mod tests {
-    #[path = "../../tests/common/ports.rs"]
-    mod ports;
+    mod empirical_fee;
     #[path = "../../../../benchmarks/fee-sizing/measure.rs"]
     pub(crate) mod fee_measure;
-    mod empirical_fee;
+    #[path = "../../tests/common/ports.rs"]
+    mod ports;
     include!("tests/helpers_orchard_transfer_escrow.rs");
     include!("tests/asset_orchard_issued_tests.rs");
     include!("tests/asset_nft_offer_tests.rs");
@@ -65,9 +65,9 @@ mod tests {
     mod private_primary_replay_gate_tests;
     mod recipient_format_activation;
     mod rejected_fee_require_memo;
+    mod replicated_state_activation;
     #[cfg(feature = "new-devnet-accounts")]
     mod root_fee_schedule;
-    mod replicated_state_activation;
     mod rpc_read_summary_commit_tests;
     mod signer_committee_rotation_dry_run;
     mod signer_two_user_units;

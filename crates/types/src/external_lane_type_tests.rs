@@ -107,7 +107,10 @@ fn genesis_rejects_lanes_at_or_above_native_supply() {
     let half = GENESIS_NATIVE_SUPPLY_ATOMS / 2;
     let at_or_above = [
         // One lane, sum == supply.
-        vec![sample_external_lane("base-erc20", GENESIS_NATIVE_SUPPLY_ATOMS)],
+        vec![sample_external_lane(
+            "base-erc20",
+            GENESIS_NATIVE_SUPPLY_ATOMS,
+        )],
         // Two lanes, sum == supply.
         vec![
             sample_external_lane("a", half),
@@ -225,7 +228,9 @@ fn genesis_faucet_holds_supply_minus_lanes() {
 #[test]
 fn genesis_rejects_unknown_lane_fields() {
     let genesis = genesis_with_lanes(vec![sample_external_lane("base-erc20", 10_000)]);
-    genesis.validate().expect("the lane is valid apart from the unknown fields");
+    genesis
+        .validate()
+        .expect("the lane is valid apart from the unknown fields");
     let json = genesis.to_json().expect("serialize");
     let lane_extra = json.replacen(
         "\"release_cap_bps\": 200,",
@@ -330,7 +335,10 @@ fn genesis_external_lane_policy_requires_proof_policy_pins() {
         let error = serde_json::from_value::<GenesisExternalLanePolicy>(policy)
             .unwrap_err()
             .to_string();
-        assert!(error.contains(&format!("missing field `{field}`")), "{error}");
+        assert!(
+            error.contains(&format!("missing field `{field}`")),
+            "{error}"
+        );
     }
     let mut policy = lane_policy_json();
     policy["committee_signers"] = serde_json::json!(5);
@@ -369,7 +377,9 @@ fn genesis_external_lane_policy_requires_proof_policy_pins() {
     // chain_id is a parameter: Base Sepolia validates like Base mainnet.
     let mut sepolia = sample_external_lane("a", 10_000);
     sepolia.policy.chain_id = 84_532;
-    genesis_with_lanes(vec![sepolia]).validate().expect("Base Sepolia lane");
+    genesis_with_lanes(vec![sepolia])
+        .validate()
+        .expect("Base Sepolia lane");
 }
 
 #[test]
@@ -396,13 +406,21 @@ fn deployed_devnet_genesis_bytes_and_hash_are_unchanged() {
     let genesis = Genesis::from_json(deployed).expect("parse deployed devnet genesis");
     assert_eq!(genesis.chain_id, "postfiat-wan-devnet-2");
     assert_eq!(genesis.external_lanes, None);
-    genesis.validate().expect("deployed devnet genesis validates");
-    assert_eq!(genesis.to_json().expect("serialize devnet genesis"), deployed);
+    genesis
+        .validate()
+        .expect("deployed devnet genesis validates");
+    assert_eq!(
+        genesis.to_json().expect("serialize devnet genesis"),
+        deployed
+    );
     assert_eq!(
         genesis_json_hash(&genesis),
         "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9"
     );
-    assert_eq!(genesis.genesis_faucet_balance_atoms(), Ok(GENESIS_NATIVE_SUPPLY_ATOMS));
+    assert_eq!(
+        genesis.genesis_faucet_balance_atoms(),
+        Ok(GENESIS_NATIVE_SUPPLY_ATOMS)
+    );
 }
 
 fn sample_release(nonce: u64, amount_atoms: u64, height: u64) -> ExternalLaneReleaseRecord {
@@ -437,7 +455,10 @@ fn genesis_external_lane_source_must_be_base_mainnet_or_sepolia() {
         let mut lane = sample_external_lane("a", 10_000);
         lane.policy.chain_id = chain_id;
         let error = lane.validate().unwrap_err();
-        assert!(error.contains("must be Base mainnet 8453 or Base Sepolia 84532"), "{error}");
+        assert!(
+            error.contains("must be Base mainnet 8453 or Base Sepolia 84532"),
+            "{error}"
+        );
     }
 }
 
@@ -463,7 +484,9 @@ fn external_lane_release_credits_the_lane_record_once() {
     assert_eq!(state.remainder_atoms().expect("remainder"), 9_850);
     assert_eq!(state.released_lock_nonces, [0_u64].into_iter().collect());
     assert_eq!((state.window_index, state.window_released_atoms), (0, 150));
-    state.validate_against_genesis(&lane).expect("recorded release");
+    state
+        .validate_against_genesis(&lane)
+        .expect("recorded release");
 
     let before = state.clone();
     let (code, _) = state
@@ -513,7 +536,9 @@ fn external_lane_release_refuses_past_the_record_ceiling_without_mutation() {
     state
         .apply_release(&lane, sample_release(2, 10, 7))
         .expect("far below the ceiling");
-    state.validate_against_genesis(&lane).expect("three records");
+    state
+        .validate_against_genesis(&lane)
+        .expect("three records");
 }
 
 #[test]
@@ -563,28 +588,52 @@ fn external_lane_state_requires_release_fields_to_match_recorded_releases() {
         "recorded releases sum to 100",
     );
     // A nonce added to the set without a record, or a record dropped.
-    refuse(&|lane| {
-        lane.released_lock_nonces.insert(9);
-    }, "differ from its recorded releases");
-    refuse(&|lane| {
-        lane.releases.pop();
-    }, "differ from its recorded releases");
+    refuse(
+        &|lane| {
+            lane.released_lock_nonces.insert(9);
+        },
+        "differ from its recorded releases",
+    );
+    refuse(
+        &|lane| {
+            lane.releases.pop();
+        },
+        "differ from its recorded releases",
+    );
     // A record duplicated, an amount raised, a foreign source.
-    refuse(&|lane| {
-        let first = lane.releases[0].clone();
-        lane.releases.push(first);
-    }, "more than once");
-    refuse(&|lane| lane.releases[0].amount_atoms += 1, "recorded releases sum to 101");
-    refuse(&|lane| lane.releases[0].source_chain_id = 84_532, "source genesis did not configure");
+    refuse(
+        &|lane| {
+            let first = lane.releases[0].clone();
+            lane.releases.push(first);
+        },
+        "more than once",
+    );
+    refuse(
+        &|lane| lane.releases[0].amount_atoms += 1,
+        "recorded releases sum to 101",
+    );
+    refuse(
+        &|lane| lane.releases[0].source_chain_id = 84_532,
+        "source genesis did not configure",
+    );
     refuse(
         &|lane| lane.releases[1].lock_contract_address = format!("0x{}", "99".repeat(20)),
         "source genesis did not configure",
     );
     // Window fields that do not follow from the recorded heights.
-    refuse(&|lane| lane.window_released_atoms = 60, "recorded releases give window 0 with 100");
-    refuse(&|lane| lane.window_index = 1, "recorded releases give window 0 with 100");
+    refuse(
+        &|lane| lane.window_released_atoms = 60,
+        "recorded releases give window 0 with 100",
+    );
+    refuse(
+        &|lane| lane.window_index = 1,
+        "recorded releases give window 0 with 100",
+    );
     // Reserve changed against genesis.
-    refuse(&|lane| lane.reserved_atoms += 1, "but genesis reserves 10000");
+    refuse(
+        &|lane| lane.reserved_atoms += 1,
+        "but genesis reserves 10000",
+    );
 }
 
 #[test]
@@ -673,7 +722,10 @@ fn external_lane_release_operation_validates_its_lock_key() {
     let operation = sample_release_operation();
     operation.validate().expect("valid release operation");
     let wrapped = AssetTransactionOperation::ExternalLaneReleaseV1(operation.clone());
-    assert_eq!(wrapped.transaction_kind(), EXTERNAL_LANE_RELEASE_TRANSACTION_KIND_V1);
+    assert_eq!(
+        wrapped.transaction_kind(),
+        EXTERNAL_LANE_RELEASE_TRANSACTION_KIND_V1
+    );
     let json = serde_json::to_value(&wrapped).expect("encode");
     assert_eq!(json["operation"], "external_lane_release_v1");
     let decoded: AssetTransactionOperation = serde_json::from_value(json.clone()).expect("decode");
@@ -684,7 +736,10 @@ fn external_lane_release_operation_validates_its_lock_key() {
 
     let cases: [(OperationEdit, &str); 6] = [
         (|op| op.source_chain_id = 1, "source_chain_id"),
-        (|op| op.lock_contract_address = "1a".repeat(20), "lock_contract_address"),
+        (
+            |op| op.lock_contract_address = "1a".repeat(20),
+            "lock_contract_address",
+        ),
         (|op| op.amount_atoms = 0, "amount_atoms"),
         (|op| op.recipient = String::new(), "recipient"),
         (|op| op.lane_id = "Base".to_string(), "external lane id"),
@@ -702,14 +757,16 @@ fn external_lane_release_operation_validates_its_lock_key() {
 fn genesis_rejects_two_lanes_on_one_base_source() {
     let mut other = sample_external_lane("b", 100);
     let first = sample_external_lane("a", 100);
-    let error = validate_genesis_external_lanes(&[first.clone(), other.clone()], 1_000).unwrap_err();
+    let error =
+        validate_genesis_external_lanes(&[first.clone(), other.clone()], 1_000).unwrap_err();
     assert!(
         error.contains("genesis external lanes `a` and `b` both name Base source 8453"),
         "{error}"
     );
     // A different lock contract or chain is a different source.
     other.policy.lock_contract_address = format!("0x{}", "99".repeat(20));
-    validate_genesis_external_lanes(&[first.clone(), other.clone()], 1_000).expect("other contract");
+    validate_genesis_external_lanes(&[first.clone(), other.clone()], 1_000)
+        .expect("other contract");
     other.policy.lock_contract_address = first.policy.lock_contract_address.clone();
     other.policy.chain_id = 84_532;
     validate_genesis_external_lanes(&[first, other], 1_000).expect("other chain");
@@ -727,7 +784,10 @@ fn external_lane_release_below_the_recorded_window_is_refused() {
         .apply_release(&lane, sample_release(1, 200, 150))
         .unwrap_err();
     assert_eq!(code, EXTERNAL_LANE_WINDOW_REGRESSED, "{message}");
-    assert!(message.contains("release window 1 is below its recorded window 2"), "{message}");
+    assert!(
+        message.contains("release window 1 is below its recorded window 2"),
+        "{message}"
+    );
     assert_eq!(state, before);
 }
 
@@ -747,14 +807,21 @@ fn external_lane_commitment_is_independent_of_release_records() {
     let many = state.state_commitment_bytes().expect("commit many");
     // Only the design's fields grow: the nonce set, and the released and
     // window totals by their digits. No release record is in the bytes.
-    let nonce_growth = serde_json::to_vec(&state.released_lock_nonces).expect("nonces").len()
+    let nonce_growth = serde_json::to_vec(&state.released_lock_nonces)
+        .expect("nonces")
+        .len()
         - serde_json::to_vec(&[0_u64]).expect("one nonce").len();
     let total_digits = 2 * (state.released_atoms.to_string().len() - 1);
     assert_eq!(many.len() - one.len(), nonce_growth + total_digits);
     let mut without_records = state.clone();
     without_records.releases.clear();
-    assert_eq!(without_records.state_commitment_bytes().expect("commit"), many);
-    assert!(!String::from_utf8(many).expect("utf8").contains("pftl-recipient"));
+    assert_eq!(
+        without_records.state_commitment_bytes().expect("commit"),
+        many
+    );
+    assert!(!String::from_utf8(many)
+        .expect("utf8")
+        .contains("pftl-recipient"));
 }
 
 #[test]
@@ -770,13 +837,18 @@ fn external_lane_release_history_root_binds_every_record() {
     state
         .apply_release(&lane, sample_release(7, 60, 20))
         .expect("release");
-    assert_ne!(state.release_history_root.as_deref(), Some(first_root.as_str()));
+    assert_ne!(
+        state.release_history_root.as_deref(),
+        Some(first_root.as_str())
+    );
     state.validate_against_genesis(&lane).expect("consistent");
     // A record changed without changing the totals: only the root sees it.
     let mut tampered = state.clone();
     tampered.releases[1].recipient = "someone-else".to_string();
     assert_eq!(
-        tampered.state_commitment_bytes().expect("bounded commitment"),
+        tampered
+            .state_commitment_bytes()
+            .expect("bounded commitment"),
         state.state_commitment_bytes().expect("bounded commitment")
     );
     let error = tampered.validate_against_genesis(&lane).unwrap_err();
@@ -853,7 +925,10 @@ fn higher_release_cap_applies_seven_windows_after_it_commits() {
     );
     let applied = lane.release_cap_schedule_at(&raise, 950);
     assert_eq!(applied.active_cap_bps, 500);
-    assert_eq!(applied.active.map(|change| change.effective_height), Some(950));
+    assert_eq!(
+        applied.active.map(|change| change.effective_height),
+        Some(950)
+    );
     assert_eq!(applied.pending, None);
     // Before the amendment commits, nothing of it shows.
     assert_eq!(lane.release_cap_schedule_at(&raise, 249).pending, None);
@@ -883,12 +958,18 @@ fn latest_applied_release_cap_amendment_wins() {
 fn lower_release_cap_after_a_pending_raise_cancels_the_raise() {
     // The raise commits at 250 (effective 950); a zero cap commits at 400,
     // before the raise took effect, and holds past 950.
-    let amendments = [cap_amendment("raise", 500, 250), cap_amendment("halt", 0, 400)];
+    let amendments = [
+        cap_amendment("raise", 500, 250),
+        cap_amendment("halt", 0, 400),
+    ];
     assert_eq!(cap_at(&amendments, 399), 200);
     assert_eq!(cap_at(&amendments, 400), 0);
     assert_eq!(cap_at(&amendments, 950), 0);
     let schedule = release_test_lane().release_cap_schedule_at(&amendments, 950);
-    assert_eq!(schedule.active.map(|change| change.amendment_id), Some("halt".to_string()));
+    assert_eq!(
+        schedule.active.map(|change| change.amendment_id),
+        Some("halt".to_string())
+    );
     assert_eq!(schedule.pending, None);
     // A second raise while one is pending replaces it and restarts the delay.
     let two_raises = [cap_amendment("r1", 500, 250), cap_amendment("r2", 300, 400)];
@@ -904,12 +985,16 @@ fn lower_release_cap_after_a_pending_raise_cancels_the_raise() {
 #[test]
 fn release_cap_rule_matches_the_schedule_past_the_last_commit() {
     let lane = release_test_lane();
-    let amendments = [cap_amendment("lower", 50, 210), cap_amendment("raise", 400, 300)];
+    let amendments = [
+        cap_amendment("lower", 50, 210),
+        cap_amendment("raise", 400, 300),
+    ];
     let rule = lane.release_cap_rule(&amendments);
     for height in [300, 999, 1_000, 5_000] {
         assert_eq!(
             rule.cap_bps_at(height),
-            lane.release_cap_schedule_at(&amendments, height).active_cap_bps,
+            lane.release_cap_schedule_at(&amendments, height)
+                .active_cap_bps,
             "{height}"
         );
     }
@@ -922,14 +1007,22 @@ fn release_cap_rule_matches_the_schedule_past_the_last_commit() {
 fn genesis_refuses_more_external_lanes_than_the_cap_table_holds() {
     let lanes = |count: usize| {
         (0..count)
-            .map(|index| sample_external_lane_on(&format!("lane-{index}"), 1_000, &format!("{:02x}", 0x10 + index)))
+            .map(|index| {
+                sample_external_lane_on(
+                    &format!("lane-{index}"),
+                    1_000,
+                    &format!("{:02x}", 0x10 + index),
+                )
+            })
             .collect::<Vec<_>>()
     };
     validate_genesis_external_lanes(&lanes(EXTERNAL_LANE_MAX_LANES), GENESIS_NATIVE_SUPPLY_ATOMS)
         .expect("eight lanes");
-    let error =
-        validate_genesis_external_lanes(&lanes(EXTERNAL_LANE_MAX_LANES + 1), GENESIS_NATIVE_SUPPLY_ATOMS)
-            .unwrap_err();
+    let error = validate_genesis_external_lanes(
+        &lanes(EXTERNAL_LANE_MAX_LANES + 1),
+        GENESIS_NATIVE_SUPPLY_ATOMS,
+    )
+    .unwrap_err();
     assert!(error.contains("above the maximum 8"), "{error}");
 }
 
@@ -938,7 +1031,10 @@ fn recorded_windows_are_checked_against_the_cap_active_at_their_heights() {
     let lane = release_test_lane();
     // Lowered to 50 bps (50 atoms) at 120; raised to 400 bps (400 atoms) at
     // 300, effective at 1_000.
-    let amendments = [cap_amendment("lower", 50, 120), cap_amendment("raise", 400, 300)];
+    let amendments = [
+        cap_amendment("lower", 50, 120),
+        cap_amendment("raise", 400, 300),
+    ];
     let mut state = ExternalLaneState::genesis(&lane);
     state
         .apply_release_capped(&lane, sample_release(0, 150, 110), 200)
@@ -961,7 +1057,8 @@ fn recorded_windows_are_checked_against_the_cap_active_at_their_heights() {
     let mut over = ExternalLaneState::genesis(&lane);
     over.apply_release_capped(&lane, sample_release(0, 60, 130), 200)
         .expect("written past the lowered cap");
-    over.validate_against_genesis(&lane).expect("within the genesis cap");
+    over.validate_against_genesis(&lane)
+        .expect("within the genesis cap");
     let error = over
         .validate_against_genesis_with_caps(&lane, &amendments)
         .unwrap_err();
@@ -978,7 +1075,9 @@ fn recorded_windows_are_checked_against_the_cap_active_at_their_heights() {
     split
         .apply_release_capped(&lane, sample_release(1, 1, 150), 200)
         .expect("forged past the lowered cap");
-    assert!(split.validate_against_genesis_with_caps(&lane, &mid).is_err());
+    assert!(split
+        .validate_against_genesis_with_caps(&lane, &mid)
+        .is_err());
 }
 
 /// The lane of `release_test_lane` after one release per height, nonce `i`
@@ -994,15 +1093,18 @@ fn lane_after_releases(lane: &GenesisExternalLane, heights: &[u64]) -> ExternalL
 }
 
 fn unpruned_history_root(heights: &[u64]) -> Option<String> {
-    heights.iter().enumerate().fold(None, |root, (nonce, height)| {
-        Some(
-            external_lane_release_history_root(
-                root.as_deref(),
-                &sample_release(nonce as u64, 10, *height),
+    heights
+        .iter()
+        .enumerate()
+        .fold(None, |root, (nonce, height)| {
+            Some(
+                external_lane_release_history_root(
+                    root.as_deref(),
+                    &sample_release(nonce as u64, 10, *height),
+                )
+                .expect("root"),
             )
-            .expect("root"),
-        )
-    })
+        })
 }
 
 #[test]
@@ -1016,12 +1118,21 @@ fn external_lane_release_prunes_records_behind_the_finalized_height_at_the_bound
     assert_eq!(pruned.releases.len(), 1, "height 5 is at 105 - 100");
     assert_eq!(pruned.releases[0].lock_nonce, 1);
     // The root, the counters and the nonce set keep the pruned release.
-    assert_eq!(pruned.release_history_root, unpruned_history_root(&[5, 105]));
+    assert_eq!(
+        pruned.release_history_root,
+        unpruned_history_root(&[5, 105])
+    );
     assert_eq!(pruned.released_atoms, 20);
-    assert_eq!(pruned.released_lock_nonces, [0_u64, 1].into_iter().collect());
+    assert_eq!(
+        pruned.released_lock_nonces,
+        [0_u64, 1].into_iter().collect()
+    );
     assert_eq!(pruned.pruned_release_count, 1);
     assert_eq!(pruned.pruned_released_atoms, 10);
-    assert_eq!(pruned.pruned_release_history_root, unpruned_history_root(&[5]));
+    assert_eq!(
+        pruned.pruned_release_history_root,
+        unpruned_history_root(&[5])
+    );
     assert_eq!(pruned.release_count(), Some(2));
     pruned.validate_against_genesis(&lane).expect("pruned lane");
     kept.validate_against_genesis(&lane).expect("unpruned lane");
@@ -1043,7 +1154,11 @@ fn external_lane_release_keeps_the_open_window_records() {
     assert_eq!(state.releases.len(), 3);
     assert_eq!((state.window_index, state.window_released_atoms), (1, 30));
     let state = lane_after_releases(&lane, &[100, 150, 199, 298]);
-    assert_eq!(state.releases.len(), 2, "heights 100 and 150 are at or below 298 - 100");
+    assert_eq!(
+        state.releases.len(),
+        2,
+        "heights 100 and 150 are at or below 298 - 100"
+    );
     assert_eq!((state.window_index, state.window_released_atoms), (2, 10));
     state.validate_against_genesis(&lane).expect("pruned lane");
 }
@@ -1056,7 +1171,12 @@ fn external_lane_releases_past_the_record_ceiling_with_pruning_are_admitted() {
     let mut state = ExternalLaneState::genesis(&lane);
     for nonce in 0..20_u64 {
         state
-            .apply_release_within(&lane, sample_release(nonce, 10, 5 + nonce * 100), lane.window_cap_atoms(), 2)
+            .apply_release_within(
+                &lane,
+                sample_release(nonce, 10, 5 + nonce * 100),
+                lane.window_cap_atoms(),
+                2,
+            )
             .expect("pruning keeps the lane below the ceiling");
         assert!(state.releases.len() <= 2);
     }
@@ -1084,7 +1204,10 @@ fn external_lane_release_of_zero_atoms_is_refused_before_a_release_can_prune_it(
     assert!(error.contains("zero amount"), "{error}");
     let (code, _) = state.check_release(&lane, 2, 0, 106).unwrap_err();
     assert_eq!(code, EXTERNAL_LANE_PROOF_INVALID);
-    assert_eq!((state.release_count(), state.pruned_release_count), (Some(1), 0));
+    assert_eq!(
+        (state.release_count(), state.pruned_release_count),
+        (Some(1), 0)
+    );
     assert_eq!(state.released_lock_nonces, [1_u64].into_iter().collect());
 }
 
@@ -1128,8 +1251,14 @@ fn pruned_external_lane_refuses_forged_records_tampered_roots_and_removed_ids() 
         swapped.state_commitment_bytes().expect("commit"),
         state.state_commitment_bytes().expect("commit")
     );
-    refuse(&|lane| lane.pruned_released_atoms += 1, "recorded releases sum to 31");
-    refuse(&|lane| lane.pruned_release_count = 0, "inconsistent pruned release fields");
+    refuse(
+        &|lane| lane.pruned_released_atoms += 1,
+        "recorded releases sum to 31",
+    );
+    refuse(
+        &|lane| lane.pruned_release_count = 0,
+        "inconsistent pruned release fields",
+    );
     refuse(
         &|lane| {
             lane.releases.clear();
@@ -1143,8 +1272,12 @@ fn pruned_external_lane_refuses_forged_records_tampered_roots_and_removed_ids() 
 fn pruned_external_lane_commits_its_pruned_fields() {
     let lane = release_test_lane();
     let unpruned = lane_after_releases(&lane, &[5, 104]);
-    let bytes = String::from_utf8(unpruned.state_commitment_bytes().expect("commit")).expect("utf8");
-    assert!(!bytes.contains("pruned"), "an unpruned lane commits as before: {bytes}");
+    let bytes =
+        String::from_utf8(unpruned.state_commitment_bytes().expect("commit")).expect("utf8");
+    assert!(
+        !bytes.contains("pruned"),
+        "an unpruned lane commits as before: {bytes}"
+    );
     let pruned = lane_after_releases(&lane, &[5, 105]);
     let bytes = String::from_utf8(pruned.state_commitment_bytes().expect("commit")).expect("utf8");
     assert!(bytes.contains("\"pruned_release_count\":1"), "{bytes}");
@@ -1153,7 +1286,11 @@ fn pruned_external_lane_commits_its_pruned_fields() {
     assert_eq!(decoded, pruned);
 }
 
-fn committee_move_record(id: &str, epoch: u64, committed_height: u64) -> ExternalLaneCommitteeAmendment {
+fn committee_move_record(
+    id: &str,
+    epoch: u64,
+    committed_height: u64,
+) -> ExternalLaneCommitteeAmendment {
     ExternalLaneCommitteeAmendment {
         amendment_id: id.to_string(),
         committee_epoch: epoch,
@@ -1182,10 +1319,16 @@ fn committee_move_holds_from_the_block_after_it_commits() {
     );
     // The latest move in force wins; one committed at the same height as
     // another follows commit order.
-    let two = [committee_move_record("to-3", 3, 50), committee_move_record("to-4", 4, 80)];
+    let two = [
+        committee_move_record("to-3", 3, 50),
+        committee_move_record("to-4", 4, 80),
+    ];
     assert_eq!(lane.committee_schedule_at(&two, 80).committee_epoch, 3);
     assert_eq!(lane.committee_schedule_at(&two, 81).committee_epoch, 4);
-    let tie = [committee_move_record("to-3", 3, 50), committee_move_record("to-4", 4, 50)];
+    let tie = [
+        committee_move_record("to-3", 3, 50),
+        committee_move_record("to-4", 4, 50),
+    ];
     assert_eq!(lane.committee_schedule_at(&tie, 51).committee_epoch, 4);
 }
 
@@ -1193,12 +1336,22 @@ fn committee_move_holds_from_the_block_after_it_commits() {
 fn committee_rule_selects_the_committee_by_epoch_and_binding() {
     let lane = release_test_lane();
     let moves = [committee_move_record("to-3", 3, 50)];
-    let committees = ExternalLaneCommittees::from_amendments(std::slice::from_ref(&lane), |_| moves.to_vec());
-    assert_eq!(committees.selector_at(0, 50), ExternalLaneCommitteeSelector::Genesis);
+    let committees =
+        ExternalLaneCommittees::from_amendments(std::slice::from_ref(&lane), |_| moves.to_vec());
+    assert_eq!(
+        committees.selector_at(0, 50),
+        ExternalLaneCommitteeSelector::Genesis
+    );
     let moved = committees.selector_at(0, 51);
     assert_eq!(moved.recorded_epoch(), Some(3));
-    assert_eq!(ExternalLaneCommittees::genesis().selector_at(0, 51), ExternalLaneCommitteeSelector::Genesis);
-    assert_eq!(ExternalLaneCommitteeSelector::Genesis.recorded_epoch(), None);
+    assert_eq!(
+        ExternalLaneCommittees::genesis().selector_at(0, 51),
+        ExternalLaneCommitteeSelector::Genesis
+    );
+    assert_eq!(
+        ExternalLaneCommitteeSelector::Genesis.recorded_epoch(),
+        None
+    );
     let committee = |epoch: u64, root: [u8; 48]| {
         let mut committee = FastSwapCommitteeV1 {
             domain: FastSwapCommitteeDomainV1 {
@@ -1219,8 +1372,14 @@ fn committee_rule_selects_the_committee_by_epoch_and_binding() {
         committee
     };
     assert!(moved.matches(&lane, &committee(3, [3; 48])));
-    assert!(!moved.matches(&lane, &committee(3, [4; 48])), "another root");
-    assert!(!moved.matches(&lane, &committee(2, [3; 48])), "another epoch");
+    assert!(
+        !moved.matches(&lane, &committee(3, [4; 48])),
+        "another root"
+    );
+    assert!(
+        !moved.matches(&lane, &committee(2, [3; 48])),
+        "another epoch"
+    );
     assert!(ExternalLaneCommitteeSelector::Genesis.matches(&lane, &committee(2, [0x5e; 48])));
     assert!(!ExternalLaneCommitteeSelector::Genesis.matches(&lane, &committee(3, [3; 48])));
 }
@@ -1229,28 +1388,43 @@ fn committee_rule_selects_the_committee_by_epoch_and_binding() {
 fn recorded_releases_name_the_committee_active_at_their_heights() {
     let lane = release_test_lane();
     let moves = [committee_move_record("to-3", 3, 50)];
-    let release = |nonce: u64, height: u64, committee_epoch: Option<u64>| ExternalLaneReleaseRecord {
-        committee_epoch,
-        ..sample_release(nonce, 10, height)
-    };
+    let release =
+        |nonce: u64, height: u64, committee_epoch: Option<u64>| ExternalLaneReleaseRecord {
+            committee_epoch,
+            ..sample_release(nonce, 10, height)
+        };
     let mut state = ExternalLaneState::genesis(&lane);
-    state.apply_release(&lane, release(0, 50, None)).expect("genesis committee");
-    state.apply_release(&lane, release(1, 51, Some(3))).expect("moved committee");
+    state
+        .apply_release(&lane, release(0, 50, None))
+        .expect("genesis committee");
+    state
+        .apply_release(&lane, release(1, 51, Some(3)))
+        .expect("moved committee");
     state
         .validate_against_genesis_governed(&lane, &[], &moves)
         .expect("each release names the committee active at its height");
     // Without the move, the record of height 51 names a committee genesis never named.
-    let error = state.validate_against_genesis_governed(&lane, &[], &[]).unwrap_err();
+    let error = state
+        .validate_against_genesis_governed(&lane, &[], &[])
+        .unwrap_err();
     assert!(error.contains("committee epoch"), "{error}");
     // A record of the old committee after the move is refused.
     let mut stale = ExternalLaneState::genesis(&lane);
-    stale.apply_release(&lane, release(0, 51, None)).expect("forged under the old committee");
-    let error = stale.validate_against_genesis_governed(&lane, &[], &moves).unwrap_err();
+    stale
+        .apply_release(&lane, release(0, 51, None))
+        .expect("forged under the old committee");
+    let error = stale
+        .validate_against_genesis_governed(&lane, &[], &moves)
+        .unwrap_err();
     assert!(error.contains("committee epoch"), "{error}");
     // A record naming the moved epoch before the move took effect is refused.
     let mut early = ExternalLaneState::genesis(&lane);
-    early.apply_release(&lane, release(0, 50, Some(3))).expect("forged early");
-    assert!(early.validate_against_genesis_governed(&lane, &[], &moves).is_err());
+    early
+        .apply_release(&lane, release(0, 50, Some(3)))
+        .expect("forged early");
+    assert!(early
+        .validate_against_genesis_governed(&lane, &[], &moves)
+        .is_err());
 }
 
 #[test]
@@ -1266,13 +1440,29 @@ fn cap_table_halts_a_lane_it_cannot_hold() {
 #[should_panic(expected = "exceed the cap table")]
 fn cap_table_refuses_more_lanes_than_it_holds() {
     let lanes = (0..=EXTERNAL_LANE_MAX_LANES)
-        .map(|index| sample_external_lane_on(&format!("lane-{index}"), 1_000, &format!("{:02x}", 0x10 + index)))
+        .map(|index| {
+            sample_external_lane_on(
+                &format!("lane-{index}"),
+                1_000,
+                &format!("{:02x}", 0x10 + index),
+            )
+        })
         .collect::<Vec<_>>();
     let _ = ExternalLaneReleaseCaps::from_amendments(&lanes, |_| Vec::new());
 }
 
-fn cap_amendment_by(validators: &[&str], quorum: usize, support: &[&str], slot: u64) -> GovernanceAmendment {
-    let ids = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+fn cap_amendment_by(
+    validators: &[&str],
+    quorum: usize,
+    support: &[&str],
+    slot: u64,
+) -> GovernanceAmendment {
+    let ids = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
     GovernanceAmendment {
         amendment_id: "cap".to_string(),
         chain_id: "chain".to_string(),
@@ -1305,19 +1495,49 @@ fn cap_amendment_needs_the_registry_threshold_of_the_active_set() {
         external_lane_amendment_authority_refusal(amendment, Some(&active)).map(|(code, _)| code)
     };
     let authority = Some(EXTERNAL_LANE_RELEASE_CAP_AUTHORITY_INVALID);
-    assert_eq!(refusal(&cap_amendment_by(&six, 1, &six[..1], 9)), authority, "quorum 1");
-    assert_eq!(refusal(&cap_amendment_by(&six, 4, &six[..4], 9)), authority, "below the threshold");
-    assert_eq!(refusal(&cap_amendment_by(&six, 5, &six[..4], 9)), authority, "support below");
-    assert_eq!(refusal(&cap_amendment_by(&six[..5], 5, &six[..5], 9)), authority, "an active validator omitted");
-    assert_eq!(refusal(&cap_amendment_by(&six, 5, &six[..5], 9)), None, "the threshold");
-    assert_eq!(refusal(&cap_amendment_by(&six, 6, &six, 9)), None, "all six");
+    assert_eq!(
+        refusal(&cap_amendment_by(&six, 1, &six[..1], 9)),
+        authority,
+        "quorum 1"
+    );
+    assert_eq!(
+        refusal(&cap_amendment_by(&six, 4, &six[..4], 9)),
+        authority,
+        "below the threshold"
+    );
+    assert_eq!(
+        refusal(&cap_amendment_by(&six, 5, &six[..4], 9)),
+        authority,
+        "support below"
+    );
+    assert_eq!(
+        refusal(&cap_amendment_by(&six[..5], 5, &six[..5], 9)),
+        authority,
+        "an active validator omitted"
+    );
+    assert_eq!(
+        refusal(&cap_amendment_by(&six, 5, &six[..5], 9)),
+        None,
+        "the threshold"
+    );
+    assert_eq!(
+        refusal(&cap_amendment_by(&six, 6, &six, 9)),
+        None,
+        "all six"
+    );
     // Without a registry the declared set is the reference.
     let declared = cap_amendment_by(&six[..3], 3, &six[..3], 9);
-    assert_eq!(external_lane_amendment_authority_refusal(&declared, None), None);
+    assert_eq!(
+        external_lane_amendment_authority_refusal(&declared, None),
+        None
+    );
     let mut other = declared.clone();
     other.kind = "orchard_pool_pause".to_string();
     other.quorum = 1;
-    assert_eq!(external_lane_amendment_authority_refusal(&other, Some(&active)), None);
+    assert_eq!(
+        external_lane_amendment_authority_refusal(&other, Some(&active)),
+        None
+    );
 }
 
 #[test]
@@ -1333,19 +1553,51 @@ fn committee_move_needs_the_registry_threshold_and_its_proposal_slot() {
     };
     let invalid = Some(EXTERNAL_LANE_COMMITTEE_MOVE_AUTHORITY_INVALID);
     assert_eq!(authority(&by(&six, 1, &six[..1], 9)), invalid, "quorum 1");
-    assert_eq!(authority(&by(&six, 5, &six[..4], 9)), invalid, "support below");
-    assert_eq!(authority(&by(&six[..5], 5, &six[..5], 9)), invalid, "an active validator omitted");
+    assert_eq!(
+        authority(&by(&six, 5, &six[..4], 9)),
+        invalid,
+        "support below"
+    );
+    assert_eq!(
+        authority(&by(&six[..5], 5, &six[..5], 9)),
+        invalid,
+        "an active validator omitted"
+    );
     assert_eq!(authority(&by(&six, 5, &six[..5], 9)), None, "the threshold");
     let slot = |amendment: &GovernanceAmendment, at| {
         external_lane_amendment_slot_refusal(amendment, at).map(|(code, _)| code)
     };
     let invalid = Some(EXTERNAL_LANE_COMMITTEE_MOVE_SLOT_INVALID);
-    assert_eq!(slot(&by(&six, 5, &six[..5], 0), None), invalid, "immediate lifecycle");
-    assert_eq!(slot(&by(&six, 5, &six[..5], 8), Some(9)), invalid, "another slot");
+    assert_eq!(
+        slot(&by(&six, 5, &six[..5], 0), None),
+        invalid,
+        "immediate lifecycle"
+    );
+    assert_eq!(
+        slot(&by(&six, 5, &six[..5], 8), Some(9)),
+        invalid,
+        "another slot"
+    );
     assert_eq!(slot(&by(&six, 5, &six[..5], 9), Some(9)), None);
-    let lane = |kind: &str| external_lane_amendment_lane_refusal(kind, ["base-erc20"].into_iter()).map(|(code, _)| code);
-    assert_eq!(lane(&external_lane_committee_amendment_kind("not-a-lane", 3, &[3; 48])), Some(EXTERNAL_LANE_NOT_CONFIGURED));
-    assert_eq!(lane(&external_lane_committee_amendment_kind("base-erc20", 3, &[3; 48])), None);
+    let lane = |kind: &str| {
+        external_lane_amendment_lane_refusal(kind, ["base-erc20"].into_iter()).map(|(code, _)| code)
+    };
+    assert_eq!(
+        lane(&external_lane_committee_amendment_kind(
+            "not-a-lane",
+            3,
+            &[3; 48]
+        )),
+        Some(EXTERNAL_LANE_NOT_CONFIGURED)
+    );
+    assert_eq!(
+        lane(&external_lane_committee_amendment_kind(
+            "base-erc20",
+            3,
+            &[3; 48]
+        )),
+        None
+    );
 }
 
 #[test]
@@ -1355,10 +1607,24 @@ fn cap_amendment_names_its_proposal_slot() {
         external_lane_amendment_slot_refusal(amendment, slot).map(|(code, _)| code)
     };
     let invalid = Some(EXTERNAL_LANE_RELEASE_CAP_SLOT_INVALID);
-    assert_eq!(refusal(&cap_amendment_by(&six, 5, &six[..5], 9), Some(9)), None);
-    assert_eq!(refusal(&cap_amendment_by(&six, 5, &six[..5], 9), None), None);
-    assert_eq!(refusal(&cap_amendment_by(&six, 5, &six[..5], 0), None), invalid, "immediate lifecycle");
-    assert_eq!(refusal(&cap_amendment_by(&six, 5, &six[..5], 8), Some(9)), invalid, "another slot");
+    assert_eq!(
+        refusal(&cap_amendment_by(&six, 5, &six[..5], 9), Some(9)),
+        None
+    );
+    assert_eq!(
+        refusal(&cap_amendment_by(&six, 5, &six[..5], 9), None),
+        None
+    );
+    assert_eq!(
+        refusal(&cap_amendment_by(&six, 5, &six[..5], 0), None),
+        invalid,
+        "immediate lifecycle"
+    );
+    assert_eq!(
+        refusal(&cap_amendment_by(&six, 5, &six[..5], 8), Some(9)),
+        invalid,
+        "another slot"
+    );
     let mut paused = cap_amendment_by(&six, 5, &six[..5], 9);
     paused.paused = true;
     assert_eq!(refusal(&paused, Some(9)), invalid, "paused");
@@ -1367,12 +1633,17 @@ fn cap_amendment_names_its_proposal_slot() {
 #[test]
 fn cap_amendment_for_a_lane_genesis_does_not_configure_is_refused() {
     let lanes = ["base-erc20"];
-    let refusal = |kind: &str| external_lane_amendment_lane_refusal(kind, lanes.into_iter()).map(|(code, _)| code);
+    let refusal = |kind: &str| {
+        external_lane_amendment_lane_refusal(kind, lanes.into_iter()).map(|(code, _)| code)
+    };
     assert_eq!(
         refusal(&external_lane_release_cap_amendment_kind("not-a-lane")),
         Some(EXTERNAL_LANE_RELEASE_CAP_LANE_NOT_CONFIGURED)
     );
-    assert_eq!(refusal(&external_lane_release_cap_amendment_kind("base-erc20")), None);
+    assert_eq!(
+        refusal(&external_lane_release_cap_amendment_kind("base-erc20")),
+        None
+    );
     assert_eq!(refusal("orchard_pool_pause"), None);
 }
 
@@ -1385,8 +1656,13 @@ fn genesis_refuses_a_lane_whose_window_cap_rounds_to_zero() {
     lane.release_cap_bps = 100;
     assert_eq!(lane.window_cap_atoms(), 0);
     let mut state = ExternalLaneState::genesis(&lane);
-    let refused = state.apply_release(&lane, sample_release(0, 1, 5)).unwrap_err();
-    assert_eq!(refused.0, EXTERNAL_LANE_WINDOW_CAP_EXCEEDED, "a zero-cap lane releases nothing");
+    let refused = state
+        .apply_release(&lane, sample_release(0, 1, 5))
+        .unwrap_err();
+    assert_eq!(
+        refused.0, EXTERNAL_LANE_WINDOW_CAP_EXCEEDED,
+        "a zero-cap lane releases nothing"
+    );
     let error = lane.validate().unwrap_err();
     assert!(error.contains("rounds down to 0 atoms"), "{error}");
 }
@@ -1449,7 +1725,10 @@ fn external_lane_export_operation_validates_its_shape() {
     let operation = sample_export_operation();
     operation.validate().expect("valid export operation");
     let wrapped = AssetTransactionOperation::ExternalLaneExportV1(operation.clone());
-    assert_eq!(wrapped.transaction_kind(), EXTERNAL_LANE_EXPORT_TRANSACTION_KIND_V1);
+    assert_eq!(
+        wrapped.transaction_kind(),
+        EXTERNAL_LANE_EXPORT_TRANSACTION_KIND_V1
+    );
     let json = serde_json::to_value(&wrapped).expect("encode");
     assert_eq!(json["operation"], "external_lane_export_v1");
     let decoded: AssetTransactionOperation = serde_json::from_value(json.clone()).expect("decode");
@@ -1465,9 +1744,18 @@ fn external_lane_export_operation_validates_its_shape() {
         assert!(error.contains(expected), "{expected}: {error}");
     };
     refused(|op| op.amount_atoms = 0, "amount_atoms must be positive");
-    refused(|op| op.base_recipient = format!("0x{}", "00".repeat(20)), "zero address");
-    refused(|op| op.base_recipient = format!("0x{}", "2C".repeat(20)), "base_recipient");
-    refused(|op| op.base_recipient = "0x2c2c".to_string(), "base_recipient");
+    refused(
+        |op| op.base_recipient = format!("0x{}", "00".repeat(20)),
+        "zero address",
+    );
+    refused(
+        |op| op.base_recipient = format!("0x{}", "2C".repeat(20)),
+        "base_recipient",
+    );
+    refused(
+        |op| op.base_recipient = "0x2c2c".to_string(),
+        "base_recipient",
+    );
     refused(|op| op.base_recipient = "2c".repeat(21), "base_recipient");
     refused(|op| op.lane_id = "Base ERC20".to_string(), "lane");
     refused(|op| op.sender = "not-an-address".to_string(), "sender");

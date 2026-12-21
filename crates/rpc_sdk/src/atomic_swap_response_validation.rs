@@ -137,7 +137,10 @@ fn validated_atomic_swap_request_params<'a>(
     kind: RpcRequestKind,
     method: &str,
 ) -> Result<&'a Map<String, Value>, RpcResponseValidationError> {
-    let hash_witness = request.params.get("signed_atomic_swap_transaction_json").and_then(Value::as_str)
+    let hash_witness = request
+        .params
+        .get("signed_atomic_swap_transaction_json")
+        .and_then(Value::as_str)
         .and_then(|raw| signed_account_param_limit("signed_atomic_swap_transaction_json", raw))
         .is_some_and(|limit| limit > MAX_RPC_SIGNED_TRANSFER_JSON_BYTES);
     validate_request_for_profile(request, None, Some(kind), hash_witness)
@@ -544,21 +547,30 @@ fn validate_signed_atomic_swap_transaction_fields(
     signed
         .validate()
         .map_err(|error| invalid_result("transaction", error))?;
-    for (leg, slot) in [(&signed.unsigned.leg_0, "authorization_0"), (&signed.unsigned.leg_1, "authorization_1")] {
+    for (leg, slot) in [
+        (&signed.unsigned.leg_0, "authorization_0"),
+        (&signed.unsigned.leg_1, "authorization_1"),
+    ] {
         let authorization = field(transaction, slot)?;
         let owner = string_field(authorization, "owner")?;
         let root = postfiat_types::root_accounts::ROOT;
-        let expected = if cfg!(feature = "new-devnet-accounts") && leg.root_authority.is_some()
-            && postfiat_types::root_accounts::RootAddress::is_canonical(owner) {
+        let expected = if cfg!(feature = "new-devnet-accounts")
+            && leg.root_authority.is_some()
+            && postfiat_types::root_accounts::RootAddress::is_canonical(owner)
+        {
             root.algorithm_id()
         } else {
             response_account_algorithm(owner, "atomic_swap")
         };
         let successor = postfiat_types::root_accounts::SUCCESSOR;
         let expected = if expected == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
-            && authorization.get("algorithm_id").and_then(Value::as_str) == Some(successor.algorithm_id()) {
+            && authorization.get("algorithm_id").and_then(Value::as_str)
+                == Some(successor.algorithm_id())
+        {
             successor.algorithm_id()
-        } else { expected };
+        } else {
+            expected
+        };
         expect_string_eq(authorization, "algorithm_id", expected)?;
         for scheme in [postfiat_types::root_accounts::EVERYDAY, root, successor] {
             if expected == scheme.algorithm_id() {

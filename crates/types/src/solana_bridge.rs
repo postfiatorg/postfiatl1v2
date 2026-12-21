@@ -10,8 +10,10 @@ pub const SOLANA_ACTIVATION_HEIGHT: &str = "solana_bridge_activation_height";
 pub const MAX_EPOCH_LAG: u64 = 16;
 
 pub fn solana_source_series_id(chain_id: &str, asset: &str, bucket: &str) -> String {
-    hash_hex_domain("postfiat.pfusdc.solana.source_series.v1",
-        format!("{chain_id}\n{asset}\n{bucket}").as_bytes())
+    hash_hex_domain(
+        "postfiat.pfusdc.solana.source_series.v1",
+        format!("{chain_id}\n{asset}\n{bucket}").as_bytes(),
+    )
 }
 
 /// The anchor and epoch schedule are authenticated by the route amendment.
@@ -48,17 +50,20 @@ pub struct SolanaIngressSafety {
 
 impl SolanaIngressSafety {
     pub fn validate(&self) -> Result<(), String> {
-        if self.rolling_atoms == 0 || self.rolling_atoms > self.cumulative_atoms
-            || self.cumulative_atoms > 500_000_000 || self.window_blocks == 0
+        if self.rolling_atoms == 0
+            || self.rolling_atoms > self.cumulative_atoms
+            || self.cumulative_atoms > 500_000_000
+            || self.window_blocks == 0
         {
             return Err("invalid Solana issuance bounds".into());
         }
-        let (field, rows, width) = match (self.ranked_pop_hex.as_str(), self.ranked_keys_hex.as_str()) {
-            ("", "") => return Err("missing Solana ranked witness".into()),
-            (pop, "") => ("ranked_pop_hex", pop, 304),
-            ("", keys) => ("ranked_keys_hex", keys, 112),
-            _ => return Err("conflicting Solana ranked witnesses".into()),
-        };
+        let (field, rows, width) =
+            match (self.ranked_pop_hex.as_str(), self.ranked_keys_hex.as_str()) {
+                ("", "") => return Err("missing Solana ranked witness".into()),
+                (pop, "") => ("ranked_pop_hex", pop, 304),
+                ("", keys) => ("ranked_keys_hex", keys, 112),
+                _ => return Err("conflicting Solana ranked witnesses".into()),
+            };
         if rows.len() > 2000 * width || !rows.len().is_multiple_of(width) {
             return Err(format!("invalid Solana {field} witness size"));
         }
@@ -417,16 +422,24 @@ impl SolanaProofOperation {
 impl SolanaRouteState {
     /// A verifier rotation changes only the deposit key and revision coordinates.
     pub fn rotates_deposit_key(&self, next: &VaultBridgeRouteProfileV1) -> bool {
-        if next.verifier_program_vkey == self.profile.verifier_program_vkey { return false; }
+        if next.verifier_program_vkey == self.profile.verifier_program_vkey {
+            return false;
+        }
         let mut expected = self.profile.clone();
         expected.route_epoch = next.route_epoch;
         expected.activation_height = next.activation_height;
-        expected.verifier_program_vkey.clone_from(&next.verifier_program_vkey);
+        expected
+            .verifier_program_vkey
+            .clone_from(&next.verifier_program_vkey);
         &expected == next
     }
 
     pub fn client_at(&self, epoch: u64) -> Option<&SolanaLightClient> {
-        if self.client.epoch == epoch { Some(&self.client) } else { self.epoch_history.get(&epoch) }
+        if self.client.epoch == epoch {
+            Some(&self.client)
+        } else {
+            self.epoch_history.get(&epoch)
+        }
     }
 
     /// Prune `epoch_history` entries strictly older than
@@ -460,18 +473,35 @@ impl SolanaRouteState {
         journal: &[u8],
         enforce_epoch_lag_bounds: bool,
     ) -> Result<(), String> {
-        let epoch = u64::from_le_bytes(journal.get(59..67).ok_or("truncated Solana handoff")?.try_into().unwrap());
+        let epoch = u64::from_le_bytes(
+            journal
+                .get(59..67)
+                .ok_or("truncated Solana handoff")?
+                .try_into()
+                .unwrap(),
+        );
         if epoch < self.client.epoch {
             if enforce_epoch_lag_bounds && epoch < self.client.epoch.saturating_sub(MAX_EPOCH_LAG) {
                 return Err("historical Solana handoff epoch exceeds MAX_EPOCH_LAG".into());
             }
-            let prior = self.epoch_history.get(&epoch)
-                .or_else(|| epoch.checked_sub(1).and_then(|e| self.epoch_history.get(&e)))
+            let prior = self
+                .epoch_history
+                .get(&epoch)
+                .or_else(|| {
+                    epoch
+                        .checked_sub(1)
+                        .and_then(|e| self.epoch_history.get(&e))
+                })
                 .ok_or("missing authenticated historical predecessor")?;
             let next = self.successor_from(prior, journal)?;
-            if self.client_at(epoch + 1).and_then(|c| c.handoff.as_ref())
-                .is_some_and(|h| h.predecessor_set_hash != next.validator_set_hash
-                    || h.predecessor_key_table_hash != next.known_key_table_hash) {
+            if self
+                .client_at(epoch + 1)
+                .and_then(|c| c.handoff.as_ref())
+                .is_some_and(|h| {
+                    h.predecessor_set_hash != next.validator_set_hash
+                        || h.predecessor_key_table_hash != next.known_key_table_hash
+                })
+            {
                 return Err("historical handoff differs from the authenticated successor".into());
             }
             self.epoch_history.insert(epoch, next);
@@ -481,7 +511,8 @@ impl SolanaRouteState {
         } else {
             let next = self.handoff_successor(journal)?;
             if !self.epoch_history.is_empty() && next.epoch > self.client.epoch {
-                self.epoch_history.insert(self.client.epoch, self.client.clone());
+                self.epoch_history
+                    .insert(self.client.epoch, self.client.clone());
             }
             self.client = next;
             if enforce_epoch_lag_bounds {
@@ -495,14 +526,20 @@ impl SolanaRouteState {
         self.successor_from(&self.client, journal)
     }
 
-    fn successor_from(&self, client: &SolanaLightClient, journal: &[u8]) -> Result<SolanaLightClient, String> {
+    fn successor_from(
+        &self,
+        client: &SolanaLightClient,
+        journal: &[u8],
+    ) -> Result<SolanaLightClient, String> {
         let pins = self.profile.solana.as_ref().ok_or("missing Solana pins")?;
         let listed_stake = match journal.len() {
             179 if &journal[..8] == b"PFSOLHP3"
-                || (pins.safety.is_none() && &journal[..8] == b"PFSOLHP2") => {
+                || (pins.safety.is_none() && &journal[..8] == b"PFSOLHP2") =>
+            {
                 Some(u64::from_le_bytes(journal[139..147].try_into().unwrap()))
             }
-            171 if pins.safety.is_none() && &journal[..8] == b"PFSOLHP1"
+            171 if pins.safety.is_none()
+                && &journal[..8] == b"PFSOLHP1"
                 && client.handoff.is_none()
                 && pins.handoff_program_vkey != SOLANA_RELEASE_HANDOFF_VKEY =>
             {
@@ -525,7 +562,8 @@ impl SolanaRouteState {
             return Err("Solana handoff differs from its recorder or epoch schedule".into());
         }
         if epoch == client.epoch {
-            let prior = client.handoff
+            let prior = client
+                .handoff
                 .as_ref()
                 .ok_or("no predecessor for Solana replacement")?;
             if listed_stake.is_none_or(|stake| stake <= prior.listed_stake)
@@ -590,8 +628,11 @@ impl SolanaDepositExclusion {
         height: u64,
     ) -> Result<Self, String> {
         use sha2::{Digest, Sha256};
-        if address.len() != 32 || receipt.len() != 144 || &receipt[..8] != b"PFSOLRC2"
-            || bytes_to_lower_hex(&receipt[8..40]) != binding || receipt[72..80] == [0; 8]
+        if address.len() != 32
+            || receipt.len() != 144
+            || &receipt[..8] != b"PFSOLRC2"
+            || bytes_to_lower_hex(&receipt[8..40]) != binding
+            || receipt[72..80] == [0; 8]
         {
             return Err("invalid Solana receipt or route".into());
         }
@@ -627,7 +668,10 @@ impl SolanaDepositExclusion {
         data.extend(decode_lower_hex_exact("deposit", &self.deposit_id, 32)?);
         data.extend(self.expires_at_height.to_le_bytes());
         data.extend(self.excluded_at_height.to_le_bytes());
-        Ok(pfusdc_sha3_384_commitment("postfiat.solana.deposit_exclusion.v1", &data))
+        Ok(pfusdc_sha3_384_commitment(
+            "postfiat.solana.deposit_exclusion.v1",
+            &data,
+        ))
     }
 
     /// The caller supplies an independently finalized Post Fiat header and
@@ -647,7 +691,8 @@ impl SolanaDepositExclusion {
 
 impl LedgerState {
     pub fn solana_exclusions_at(&self, height: u64) -> Vec<&SolanaDepositExclusion> {
-        let mut leaves: Vec<_> = self.solana_clients()
+        let mut leaves: Vec<_> = self
+            .solana_clients()
             .flat_map(|r| r.exclusions.values())
             .filter(|leaf| leaf.excluded_at_height == height)
             .collect();

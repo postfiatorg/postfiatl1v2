@@ -2362,8 +2362,7 @@ pub struct BatchProposalTimingReport {
     pub verifier_setup_ms: f64,
     pub state_exec_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transactional_work:
-        Option<postfiat_storage::transactional::TransactionalWorkCounters>,
+    pub transactional_work: Option<postfiat_storage::transactional::TransactionalWorkCounters>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_work: Option<ApplyBatchStorageWorkReport>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -38,7 +38,10 @@ fn bridge_exit_leaf_is_canonical_and_every_money_field_is_bound() {
     changed!(withdrawal_id, "23".repeat(48));
     changed!(source_bucket_id, "34".repeat(48));
     changed!(amount_atoms, 1_000_001);
-    changed!(recipient, "0x4545454545454545454545454545454545454545".to_string());
+    changed!(
+        recipient,
+        "0x4545454545454545454545454545454545454545".to_string()
+    );
     changed!(destination_hash, "56".repeat(48));
     changed!(evidence_root, "67".repeat(48));
     changed!(finalized_height, 1214);
@@ -59,15 +62,19 @@ fn bridge_exit_merkle_root_is_ordered_bounded_and_has_fixed_empty_value() {
     assert_eq!(empty, bridge_exit_empty_root_v1());
     assert_eq!(empty.len(), 96);
 
-    let ordered = bridge_exit_merkle_root_v1(&[first.clone(), second.clone()])
-        .expect("ordered root");
+    let ordered =
+        bridge_exit_merkle_root_v1(&[first.clone(), second.clone()]).expect("ordered root");
     let reversed = bridge_exit_merkle_root_v1(&[second, first]).expect("reversed root");
     assert_ne!(ordered, reversed, "leaf order must be consensus-visible");
 }
 
 #[test]
 fn bridge_exit_merkle_proof_binds_leaf_position_and_every_sibling() {
-    let leaves = vec![tier4_exit_leaf(0xaa), tier4_exit_leaf(0xbb), tier4_exit_leaf(0xcc)];
+    let leaves = vec![
+        tier4_exit_leaf(0xaa),
+        tier4_exit_leaf(0xbb),
+        tier4_exit_leaf(0xcc),
+    ];
     let root = bridge_exit_merkle_root_v1(&leaves).expect("root");
     let proof = bridge_exit_merkle_proof_v1(&leaves, 2).expect("proof");
     verify_bridge_exit_merkle_proof_v1(&root, &proof).expect("valid proof");

@@ -20,12 +20,19 @@ fn read(data_dir: &Path, owner: &str, limit: Option<usize>) -> OwnedObjectsOptio
 }
 
 fn revision(report: &OwnedObjectsReport) -> (u64, u64) {
-    let revision = report.inventory_revision.as_ref().expect("inventory revision");
+    let revision = report
+        .inventory_revision
+        .as_ref()
+        .expect("inventory revision");
     (revision.finalized_height, revision.fastpay_sequence)
 }
 
 fn incarnation(report: &OwnedObjectsReport) -> &str {
-    let incarnation = &report.inventory_revision.as_ref().expect("inventory revision").incarnation;
+    let incarnation = &report
+        .inventory_revision
+        .as_ref()
+        .expect("inventory revision")
+        .incarnation;
     assert_eq!(incarnation.len(), 32, "{incarnation:?}");
     assert!(incarnation.bytes().all(|byte| byte.is_ascii_hexdigit()));
     incarnation
@@ -120,7 +127,10 @@ fn owned_inventory_revision_grows_at_one_height_and_drops_minority_only_at_a_new
 
     apply(&dirs[0], &certificate, "validator-0");
     let applied = owned_objects(read(&dirs[0], &owner_hex, None)).unwrap();
-    assert_eq!((applied.height, &applied.state_root), (before.height, &before.state_root));
+    assert_eq!(
+        (applied.height, &applied.state_root),
+        (before.height, &before.state_root)
+    );
     assert_ne!(applied.view_digest, before.view_digest);
     assert_eq!(revision(&applied), (before.height, revision(&before).1 + 1));
     assert!(revision(&applied) > revision(&before));
@@ -128,14 +138,21 @@ fn owned_inventory_revision_grows_at_one_height_and_drops_minority_only_at_a_new
 
     // Replaying the same certificate is no new effect.
     apply(&dirs[0], &certificate, "validator-0");
-    assert_eq!(owned_objects(read(&dirs[0], &owner_hex, None)).unwrap(), applied);
+    assert_eq!(
+        owned_objects(read(&dirs[0], &owner_hex, None)).unwrap(),
+        applied
+    );
 
     // (b) Restart: the revision is a function of durable state only.
     let restarted = root.join("restarted-validator-0");
     copy_dir(&dirs[0], &restarted);
     let after_restart = owned_objects(read(&restarted, &owner_hex, None)).unwrap();
     assert_eq!(
-        (revision(&after_restart), &after_restart.view_digest, &after_restart.node_id),
+        (
+            revision(&after_restart),
+            &after_restart.view_digest,
+            &after_restart.node_id
+        ),
         (revision(&applied), &applied.view_digest, &applied.node_id)
     );
     assert_eq!(incarnation(&after_restart), incarnation(&applied));
@@ -436,7 +453,9 @@ fn owned_objects_recovers_a_pending_ordered_journal_before_reading() {
 
     // The ledger-written prefix of an ordered commit.
     store.write_ordered_commit_journal(&journal).unwrap();
-    store.write_ledger(journal.ledger.as_ref().unwrap()).unwrap();
+    store
+        .write_ledger(journal.ledger.as_ref().unwrap())
+        .unwrap();
 
     let answer = owned_objects(read(&data_dir, &owner_hex, None)).unwrap();
     assert_eq!(answer.height, old_height + 1);

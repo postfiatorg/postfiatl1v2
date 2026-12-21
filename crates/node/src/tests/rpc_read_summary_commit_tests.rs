@@ -58,8 +58,12 @@ impl SummaryChain {
         let mut genesis = Genesis::try_new_with_validator_count(&chain_id, 4).expect("genesis");
         genesis.ordered_history_v2_activation_height = Some(1);
         genesis.validate().expect("valid genesis");
-        lifecycle_queries::init_with_genesis(dir.clone(), "validator-0".to_owned(), genesis.clone())
-            .expect("init");
+        lifecycle_queries::init_with_genesis(
+            dir.clone(),
+            "validator-0".to_owned(),
+            genesis.clone(),
+        )
+        .expect("init");
         let store = NodeStore::new(&dir);
         let keys = read_validator_key_file(&dir.join(VALIDATOR_KEYS_FILE)).expect("keys");
         let mut ledger = store.read_ledger().expect("ledger");
@@ -155,7 +159,10 @@ impl SummaryChain {
     /// One block with a faucet transfer, through the validator's commit path.
     pub(super) fn commit_block(&self) {
         let write = self.transfer_block_write();
-        let _lease = self.store.transactional_store_lease().expect("writer lease");
+        let _lease = self
+            .store
+            .transactional_store_lease()
+            .expect("writer lease");
         let lock = self.store.lock_ordered_commit().expect("commit lock");
         write_ordered_commit_with_journal_timed_locked(&self.store, &lock, write)
             .expect("commit block");
@@ -170,7 +177,10 @@ impl SummaryChain {
     fn commit_block_with_governance(&self, governance: GovernanceState) {
         let mut write = self.transfer_block_write_under(&governance);
         write.governance = Some(governance);
-        let _lease = self.store.transactional_store_lease().expect("writer lease");
+        let _lease = self
+            .store
+            .transactional_store_lease()
+            .expect("writer lease");
         let lock = self.store.lock_ordered_commit().expect("commit lock");
         write_ordered_commit_with_journal_timed_locked(&self.store, &lock, write)
             .expect("commit block");
@@ -189,9 +199,8 @@ impl SummaryChain {
     ) -> OrderedCommitWrite {
         let genesis = self.store.read_genesis().expect("genesis");
         let faucet = read_transfer_key_file(&self.dir, None).expect("faucet key");
-        let transfer =
-            build_signed_transfer(&genesis, &ledger, &self.dir, None, faucet.address, 1)
-                .expect("transfer");
+        let transfer = build_signed_transfer(&genesis, &ledger, &self.dir, None, faucet.address, 1)
+            .expect("transfer");
         let batch = postfiat_mempool_dag::build_transaction_batch(
             &mempool_batch_domain(&genesis),
             vec![transfer],
@@ -276,10 +285,12 @@ impl SummaryChain {
         previous: Option<ValidatorRegistryEntry>,
         new: Option<ValidatorRegistryEntry>,
     ) {
-        let registry =
-            read_validator_registry_file(&self.dir.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
+        let registry = read_validator_registry_file(&self.dir.join(VALIDATOR_REGISTRY_FILE))
+            .expect("registry");
         let mut updated = registry.clone();
-        updated.validators.retain(|record| record.node_id != subject);
+        updated
+            .validators
+            .retain(|record| record.node_id != subject);
         // A suspension's new record is inactive: the registry drops it.
         if let Some(entry) = new.as_ref().filter(|entry| entry.active) {
             updated
@@ -347,8 +358,8 @@ impl SummaryChain {
 
     /// `validator`'s active entry in the registry file.
     fn registry_entry(&self, validator: &str) -> ValidatorRegistryEntry {
-        let registry =
-            read_validator_registry_file(&self.dir.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
+        let registry = read_validator_registry_file(&self.dir.join(VALIDATOR_REGISTRY_FILE))
+            .expect("registry");
         let record = registry
             .validators
             .iter()
@@ -399,7 +410,13 @@ impl SummaryChain {
     fn remove(&mut self, validator: &str) {
         let entry = self.registry_entry(validator);
         let tag = format!("remove-{validator}-{}", self.tip());
-        self.registry_update(&tag, VALIDATOR_REGISTRY_OP_REMOVE, validator, Some(entry), None);
+        self.registry_update(
+            &tag,
+            VALIDATOR_REGISTRY_OP_REMOVE,
+            validator,
+            Some(entry),
+            None,
+        );
     }
 
     fn rotate_key(&mut self, validator: &str, seed: u8) {
@@ -426,7 +443,13 @@ impl SummaryChain {
             active: true,
         };
         let tag = format!("admit-{validator}-{}", self.tip());
-        self.registry_update(&tag, VALIDATOR_REGISTRY_OP_ADMIT, validator, None, Some(new));
+        self.registry_update(
+            &tag,
+            VALIDATOR_REGISTRY_OP_ADMIT,
+            validator,
+            None,
+            Some(new),
+        );
     }
 
     /// `status`, the `server_info` registry count and `fastpay_recovery_committee`
@@ -434,7 +457,9 @@ impl SummaryChain {
     /// store with the summary removed: equal except the work counters. Returns
     /// the store's status. Restores the summary.
     pub(super) fn assert_summary_equals_store(&self, case: &str) -> StatusReport {
-        let summary_path = self.dir.join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
+        let summary_path = self
+            .dir
+            .join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
         let summary_bytes = std::fs::read(&summary_path)
             .unwrap_or_else(|error| panic!("{case}: the commit wrote no summary: {error}"));
         let (from_summary, summary_count) = status_from_rpc_read_summary(&self.dir)
@@ -542,8 +567,7 @@ fn read_summary_is_answered_only_for_the_store_and_meta_it_was_written_from() {
         data_dir: chain.dir.clone(),
     })
     .expect("store status");
-    if let Some((from_summary, _)) =
-        status_from_rpc_read_summary(&chain.dir).expect("summary read")
+    if let Some((from_summary, _)) = status_from_rpc_read_summary(&chain.dir).expect("summary read")
     {
         assert_eq!(
             without_work_counters(&from_summary),
@@ -591,7 +615,10 @@ fn read_summary_commit_refuses_to_start_when_the_summary_cannot_be_removed() {
     let chain = SummaryChain::new("unlink");
     chain.commit_block();
     let write = chain.transfer_block_write();
-    let _lease = chain.store.transactional_store_lease().expect("writer lease");
+    let _lease = chain
+        .store
+        .transactional_store_lease()
+        .expect("writer lease");
     let lock = chain.store.lock_ordered_commit().expect("commit lock");
     let summary_path = chain
         .dir
@@ -658,7 +685,11 @@ fn commit_orchard_activation(chain: &SummaryChain, activation_height: Option<u64
 fn read_summary_reports_the_orchard_activation_as_the_store() {
     let chain = SummaryChain::new("orchard-activation");
     // (case, activation height from the committed block's height, expected).
-    type Case = (&'static str, Option<fn(u64) -> u64>, fn(u64) -> OrchardActivation);
+    type Case = (
+        &'static str,
+        Option<fn(u64) -> u64>,
+        fn(u64) -> OrchardActivation,
+    );
     let cases: [Case; 6] = [
         ("unset", None, |_| (None, None, None, true)),
         ("set to 0", Some(|_| 0), |_| (None, None, None, true)),
@@ -687,7 +718,11 @@ fn read_summary_reports_the_orchard_activation_as_the_store() {
             .expect("summary read")
             .unwrap_or_else(|| panic!("{case}: the summary does not name the tip"));
         let from_read_status = read_status(options()).expect("read_status");
-        assert_eq!(orchard_activation(&from_store), expected(tip), "{case}: store");
+        assert_eq!(
+            orchard_activation(&from_store),
+            expected(tip),
+            "{case}: store"
+        );
         assert_eq!(
             orchard_activation(&from_summary),
             orchard_activation(&from_store),
@@ -716,7 +751,9 @@ fn read_summary_without_the_sound_circuits_height_falls_back_to_the_store() {
     let chain = SummaryChain::new("orchard-activation-old");
     let tip = chain.tip() + 1;
     commit_orchard_activation(&chain, Some(tip));
-    let summary_path = chain.dir.join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
+    let summary_path = chain
+        .dir
+        .join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
     let mut summary: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&summary_path).expect("summary")).expect("json");
     summary
@@ -825,7 +862,10 @@ fn apply_transfer_block(chain: &SummaryChain) {
         certificate_file,
     })
     .expect("apply batch");
-    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
     assert_eq!(chain.tip(), height);
 }
 
@@ -891,7 +931,9 @@ fn read_summary_is_removed_by_a_storage_migration_publication() {
     for _ in 0..2 {
         apply_transfer_block(&chain);
     }
-    let summary_path = chain.dir.join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
+    let summary_path = chain
+        .dir
+        .join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
     assert!(summary_path.is_file(), "no summary before the migration");
     let tip = chain.store.read_chain_tip().expect("tip");
     postfiat_storage::transactional::release_inactive_shared_transactional_stores()
@@ -941,11 +983,12 @@ fn read_summary_answers_an_older_fastpay_committee_epoch_as_the_store() {
         )
         .expect("epoch 2"),
     );
-    let write = chain.transfer_block_write_on(
-        &chain.store.read_governance().expect("governance"),
-        ledger,
-    );
-    let _lease = chain.store.transactional_store_lease().expect("writer lease");
+    let write =
+        chain.transfer_block_write_on(&chain.store.read_governance().expect("governance"), ledger);
+    let _lease = chain
+        .store
+        .transactional_store_lease()
+        .expect("writer lease");
     let lock = chain.store.lock_ordered_commit().expect("commit lock");
     write_ordered_commit_with_journal_timed_locked(&chain.store, &lock, write)
         .expect("commit epoch 2");

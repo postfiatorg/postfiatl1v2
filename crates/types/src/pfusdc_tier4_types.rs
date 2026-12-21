@@ -1,17 +1,13 @@
-pub const PFUSDC_INGRESS_PUBLIC_VALUES_SCHEMA_V3: &str =
-    "postfiat.pfusdc.ingress_public_values.v3";
-pub const PFUSDC_EGRESS_PUBLIC_VALUES_SCHEMA_V1: &str =
-    "postfiat.pfusdc.egress_public_values.v1";
+pub const PFUSDC_INGRESS_PUBLIC_VALUES_SCHEMA_V3: &str = "postfiat.pfusdc.ingress_public_values.v3";
+pub const PFUSDC_EGRESS_PUBLIC_VALUES_SCHEMA_V1: &str = "postfiat.pfusdc.egress_public_values.v1";
 pub const PFUSDC_CHECKPOINT_PUBLIC_VALUES_SCHEMA_V1: &str =
     "postfiat.pfusdc.checkpoint_public_values.v1";
 pub const PFUSDC_ETHEREUM_INGRESS_PUBLIC_VALUES_SCHEMA_V1: &str =
     "postfiat.pfusdc.ethereum_ingress_public_values.v1";
 pub const PFUSDC_ARC_INGRESS_PUBLIC_VALUES_SCHEMA_V1: &str =
     "postfiat.pfusdc.arc_ingress_public_values.v1";
-pub const PFUSDC_ARC_FINALITY_STATE_SCHEMA_V1: &str =
-    "postfiat.pfusdc.arc_finality_state.v1";
-pub const PFUSDC_BEACON_FINALITY_STATE_SCHEMA_V1: &str =
-    "postfiat.pfusdc.beacon_finality_state.v1";
+pub const PFUSDC_ARC_FINALITY_STATE_SCHEMA_V1: &str = "postfiat.pfusdc.arc_finality_state.v1";
+pub const PFUSDC_BEACON_FINALITY_STATE_SCHEMA_V1: &str = "postfiat.pfusdc.beacon_finality_state.v1";
 pub const PFETH_ETHEREUM_INGRESS_PUBLIC_VALUES_SCHEMA_V1: &str =
     "postfiat.pfeth.ethereum_ingress_public_values.v1";
 pub const BRIDGE_EXIT_LEAF_SCHEMA_V1: &str = "postfiat.bridge_exit_leaf.v1";
@@ -19,8 +15,7 @@ pub const BRIDGE_EXIT_ACCEPTED_RECEIPT_CODE: &str = "accepted";
 
 const PFUSDC_INGRESS_COMMITMENT_DOMAIN_V3: &str =
     "postfiat.pfusdc.ingress_public_values.commitment.v3";
-const PFUSDC_INGRESS_PROOF_HASH_DOMAIN_V1: &str =
-    "postfiat.pfusdc.ingress_proof.hash.v1";
+const PFUSDC_INGRESS_PROOF_HASH_DOMAIN_V1: &str = "postfiat.pfusdc.ingress_proof.hash.v1";
 const PFUSDC_INGRESS_PUBLIC_VALUES_HASH_DOMAIN_V1: &str =
     "postfiat.pfusdc.ingress_public_values.hash.v1";
 const PFUSDC_EGRESS_COMMITMENT_DOMAIN_V1: &str =
@@ -28,8 +23,7 @@ const PFUSDC_EGRESS_COMMITMENT_DOMAIN_V1: &str =
 const PFUSDC_CHECKPOINT_COMMITMENT_DOMAIN_V1: &str =
     "postfiat.pfusdc.checkpoint_public_values.commitment.v1";
 const PFUSDC_EGRESS_NULLIFIER_DOMAIN_V1: &str = "postfiat.pfusdc.egress_proof.nullifier.v1";
-const BRIDGE_EXIT_LEAF_COMMITMENT_DOMAIN_V1: &str =
-    "postfiat.bridge_exit_leaf.commitment.v1";
+const BRIDGE_EXIT_LEAF_COMMITMENT_DOMAIN_V1: &str = "postfiat.bridge_exit_leaf.commitment.v1";
 const BRIDGE_EXIT_EMPTY_ROOT_DOMAIN_V1: &str = "postfiat.bridge_exit_tree.empty.v1";
 const BRIDGE_EXIT_NODE_DOMAIN_V1: &str = "postfiat.bridge_exit_tree.node.v1";
 const PFUSDC_TIER4_CANONICAL_MAGIC: &[u8] = b"PFTL-PFUSDC-TIER4";
@@ -82,11 +76,13 @@ pub type PfEthEthereumIngressPublicValuesV1 = PfUsdcEthereumIngressPublicValuesV
 
 impl PfUsdcEthereumIngressPublicValuesV1 {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let values: Self = serde_cbor::from_slice(bytes)
-            .map_err(|error| format!("Ethereum ingress public values CBOR decode failed: {error}"))?;
+        let values: Self = serde_cbor::from_slice(bytes).map_err(|error| {
+            format!("Ethereum ingress public values CBOR decode failed: {error}")
+        })?;
         values.validate()?;
-        let canonical = serde_cbor::to_vec(&values)
-            .map_err(|error| format!("Ethereum ingress public values CBOR encode failed: {error}"))?;
+        let canonical = serde_cbor::to_vec(&values).map_err(|error| {
+            format!("Ethereum ingress public values CBOR encode failed: {error}")
+        })?;
         if canonical != bytes {
             return Err("Ethereum ingress public values are not canonical CBOR".to_string());
         }
@@ -101,7 +97,11 @@ impl PfUsdcEthereumIngressPublicValuesV1 {
         ) {
             return Err("Ethereum ingress public values schema mismatch".to_string());
         }
-        if self.route_id.is_empty() || self.source_chain_id == 0 || self.amount_atoms == 0 || self.route_epoch == 0 {
+        if self.route_id.is_empty()
+            || self.source_chain_id == 0
+            || self.amount_atoms == 0
+            || self.route_epoch == 0
+        {
             return Err("Ethereum ingress route, chain, and amount must be nonzero".to_string());
         }
         if self.finalized_slot <= self.prior_finalized_slot
@@ -113,25 +113,69 @@ impl PfUsdcEthereumIngressPublicValuesV1 {
         validate_evm_address_text("ethereum_ingress.token_address", &self.token_address)?;
         validate_evm_address_text("ethereum_ingress.depositor", &self.depositor)?;
         pfusdc_validate_hex_fields(&[
-            ("ethereum_ingress.prior_finalized_beacon_root", &self.prior_finalized_beacon_root, 64),
-            ("ethereum_ingress.prior_sync_committee_root", &self.prior_sync_committee_root, 64),
-            ("ethereum_ingress.current_sync_committee_root", &self.current_sync_committee_root, 64),
-            ("ethereum_ingress.finalized_beacon_root", &self.finalized_beacon_root, 64),
-            ("ethereum_ingress.finalized_execution_block_hash", &self.finalized_execution_block_hash, 64),
-            ("ethereum_ingress.execution_state_root", &self.execution_state_root, 64),
-            ("ethereum_ingress.vault_runtime_code_hash", &self.vault_runtime_code_hash, 64),
-            ("ethereum_ingress.token_runtime_code_hash", &self.token_runtime_code_hash, 64),
-            ("ethereum_ingress.pftl_recipient_hash", &self.pftl_recipient_hash, 64),
+            (
+                "ethereum_ingress.prior_finalized_beacon_root",
+                &self.prior_finalized_beacon_root,
+                64,
+            ),
+            (
+                "ethereum_ingress.prior_sync_committee_root",
+                &self.prior_sync_committee_root,
+                64,
+            ),
+            (
+                "ethereum_ingress.current_sync_committee_root",
+                &self.current_sync_committee_root,
+                64,
+            ),
+            (
+                "ethereum_ingress.finalized_beacon_root",
+                &self.finalized_beacon_root,
+                64,
+            ),
+            (
+                "ethereum_ingress.finalized_execution_block_hash",
+                &self.finalized_execution_block_hash,
+                64,
+            ),
+            (
+                "ethereum_ingress.execution_state_root",
+                &self.execution_state_root,
+                64,
+            ),
+            (
+                "ethereum_ingress.vault_runtime_code_hash",
+                &self.vault_runtime_code_hash,
+                64,
+            ),
+            (
+                "ethereum_ingress.token_runtime_code_hash",
+                &self.token_runtime_code_hash,
+                64,
+            ),
+            (
+                "ethereum_ingress.pftl_recipient_hash",
+                &self.pftl_recipient_hash,
+                64,
+            ),
             ("ethereum_ingress.nonce", &self.nonce, 64),
             ("ethereum_ingress.route_binding", &self.route_binding, 64),
             ("ethereum_ingress.deposit_id", &self.deposit_id, 64),
             ("ethereum_ingress.evidence_root", &self.evidence_root, 96),
             ("ethereum_ingress.manifest_hash", &self.manifest_hash, 64),
-            ("ethereum_ingress.deposit_nullifier", &self.deposit_nullifier, 64),
+            (
+                "ethereum_ingress.deposit_nullifier",
+                &self.deposit_nullifier,
+                64,
+            ),
         ])?;
-        let obligations = self.total_obligations_atoms.parse::<u128>()
+        let obligations = self
+            .total_obligations_atoms
+            .parse::<u128>()
             .map_err(|_| "Ethereum ingress obligations are not an integer".to_string())?;
-        let balance = self.vault_token_balance_atoms.parse::<u128>()
+        let balance = self
+            .vault_token_balance_atoms
+            .parse::<u128>()
             .map_err(|_| "Ethereum ingress token balance is not an integer".to_string())?;
         if obligations < u128::from(self.amount_atoms) || balance < obligations {
             return Err("Ethereum ingress backing is insufficient".to_string());
@@ -210,7 +254,9 @@ impl PfUsdcArcIngressPublicValuesV1 {
             || self.arc_block_height == 0
             || self.amount_atoms == 0
         {
-            return Err("pfUSDC Arc ingress public values have invalid schema or scalars".to_string());
+            return Err(
+                "pfUSDC Arc ingress public values have invalid schema or scalars".to_string(),
+            );
         }
         validate_evm_address_text("pfusdc_arc_ingress.vault_address", &self.vault_address)?;
         validate_evm_address_text("pfusdc_arc_ingress.token_address", &self.token_address)?;
@@ -223,7 +269,11 @@ impl PfUsdcArcIngressPublicValuesV1 {
                 64,
             ),
             ("pfusdc_arc_ingress.deposit_nonce", &self.deposit_nonce, 64),
-            ("pfusdc_arc_ingress.arc_block_hash", &self.arc_block_hash, 64),
+            (
+                "pfusdc_arc_ingress.arc_block_hash",
+                &self.arc_block_hash,
+                64,
+            ),
             (
                 "pfusdc_arc_ingress.validator_set_commitment_in",
                 &self.validator_set_commitment_in,
@@ -413,7 +463,8 @@ pub struct ArcHeaderSyncV1 {
 
 impl ArcHeaderSyncV1 {
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let data = bytes.strip_prefix(b"PFTL-PFUSDC-ARC-HEADER-SYNC-V1")
+        let data = bytes
+            .strip_prefix(b"PFTL-PFUSDC-ARC-HEADER-SYNC-V1")
             .filter(|data| data.len() == 112)
             .ok_or("invalid Arc header sync public values")?;
         Ok(Self {
@@ -519,7 +570,9 @@ impl PfUsdcArcFinalityStateV1 {
             )])?;
         }
         if self.authenticated_rotations.len() > MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS {
-            return Err("pfUSDC Arc finality state exceeds authenticated rotation limit".to_string());
+            return Err(
+                "pfUSDC Arc finality state exceeds authenticated rotation limit".to_string(),
+            );
         }
         for (&height, hash) in &self.authenticated_headers {
             if self.validator_era_floor.is_none_or(|floor| height <= floor)
@@ -543,24 +596,33 @@ impl PfUsdcArcFinalityStateV1 {
         let mut previous_output = None;
         for rotation in &self.authenticated_rotations {
             rotation.validate()?;
-            if rotation.block_height <= prev_height || rotation.block_height > self.latest_block_height {
+            if rotation.block_height <= prev_height
+                || rotation.block_height > self.latest_block_height
+            {
                 return Err("pfUSDC Arc authenticated rotations must be strictly ordered and <= latest_block_height".to_string());
             }
-            if eras && previous_output.is_some_and(|out| out != &rotation.validator_set_commitment_in) {
+            if eras
+                && previous_output.is_some_and(|out| out != &rotation.validator_set_commitment_in)
+            {
                 return Err("disconnected Arc validator eras".into());
             }
             previous_output = Some(&rotation.validator_set_commitment_out);
             prev_height = rotation.block_height;
         }
         if let Some(floor) = self.validator_era_floor {
-            let terminal = self.authenticated_rotations.last()
+            let terminal = self
+                .authenticated_rotations
+                .last()
                 .filter(|r| r.block_height == self.latest_block_height);
             let expected_input = (floor < self.latest_block_height).then_some(
-                terminal.map_or(&self.validator_set_commitment, |r| &r.validator_set_commitment_in)
+                terminal.map_or(&self.validator_set_commitment, |r| {
+                    &r.validator_set_commitment_in
+                }),
             );
             if previous_output.is_some_and(|out| out != &self.validator_set_commitment)
                 || terminal.is_some_and(|r| r.block_hash != self.latest_block_hash)
-                || self.latest_block_validator_set_commitment_in.as_ref() != expected_input {
+                || self.latest_block_validator_set_commitment_in.as_ref() != expected_input
+            {
                 return Err("Arc validator eras conflict with pinned header".into());
             }
         }
@@ -572,8 +634,10 @@ impl PfUsdcArcFinalityStateV1 {
         if !liveness && self.validator_era_floor.is_some() {
             return Err("Arc validator eras require deposit liveness".into());
         }
-        if header.chain_id != self.arc_chain_id || header.height <= self.latest_block_height
-            || header.validators_in != self.validator_set_commitment {
+        if header.chain_id != self.arc_chain_id
+            || header.height <= self.latest_block_height
+            || header.validators_in != self.validator_set_commitment
+        {
             return Err("Arc header does not extend the pinned validator set".into());
         }
         // Before same-block admission, an arbitrary non-rotating sync could
@@ -583,17 +647,29 @@ impl PfUsdcArcFinalityStateV1 {
         }
         validate_lower_hex_len("arc_header.hash", &header.hash, 64)?;
         validate_lower_hex_len("arc_header.validators_out", &header.validators_out, 64)?;
-        self.advance_header(header.height, &header.hash, &header.validators_in, &header.validators_out, liveness);
+        self.advance_header(
+            header.height,
+            &header.hash,
+            &header.validators_in,
+            &header.validators_out,
+            liveness,
+        );
         Ok(())
     }
 
-    fn advance_header(&mut self, height: u64, hash: &str, input: &str, output: &str, liveness: bool) {
+    fn advance_header(
+        &mut self,
+        height: u64,
+        hash: &str,
+        input: &str,
+        output: &str,
+        liveness: bool,
+    ) {
         self.latest_block_height = height;
         self.latest_block_hash = hash.to_owned();
         self.validator_set_commitment = output.to_owned();
         if liveness {
-            self.latest_block_validator_set_commitment_in =
-                Some(input.to_owned());
+            self.latest_block_validator_set_commitment_in = Some(input.to_owned());
             if input != output {
                 if self.authenticated_rotations.len() >= MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS {
                     let evicted = self.authenticated_rotations.remove(0);
@@ -601,12 +677,13 @@ impl PfUsdcArcFinalityStateV1 {
                         self.validator_era_floor = Some(evicted.block_height);
                     }
                 }
-                self.authenticated_rotations.push(PfUsdcArcValidatorRotationV1 {
-                    block_height: height,
-                    block_hash: hash.to_owned(),
-                    validator_set_commitment_in: input.to_owned(),
-                    validator_set_commitment_out: output.to_owned(),
-                });
+                self.authenticated_rotations
+                    .push(PfUsdcArcValidatorRotationV1 {
+                        block_height: height,
+                        block_hash: hash.to_owned(),
+                        validator_set_commitment_in: input.to_owned(),
+                        validator_set_commitment_out: output.to_owned(),
+                    });
             }
         }
         if let Some(floor) = self.validator_era_floor {
@@ -698,8 +775,13 @@ impl PfUsdcArcFinalityStateV1 {
             if values.arc_block_height <= self.latest_block_height {
                 return Err("pfUSDC Arc proof does not monotonically advance finality".to_string());
             }
-            self.advance_header(values.arc_block_height, &values.arc_block_hash,
-                &values.validator_set_commitment_in, &values.validator_set_commitment_out, admit_settled_heights);
+            self.advance_header(
+                values.arc_block_height,
+                &values.arc_block_hash,
+                &values.validator_set_commitment_in,
+                &values.validator_set_commitment_out,
+                admit_settled_heights,
+            );
             return self.validate();
         }
         if values.arc_block_height == self.latest_block_height {
@@ -729,7 +811,9 @@ impl PfUsdcArcFinalityStateV1 {
         // Closed intervals are (previous end, end]. The first end >= H
         // selects the only possible era. Never fall back to today's set for
         // a height covered by an older era, even if a set later recurs.
-        let end = self.authenticated_rotations.iter()
+        let end = self
+            .authenticated_rotations
+            .iter()
             .find(|r| r.block_height >= values.arc_block_height);
         if let Some(rotation) = end.filter(|r| r.block_height == values.arc_block_height) {
             if values.arc_block_hash != rotation.block_hash
@@ -748,13 +832,18 @@ impl PfUsdcArcFinalityStateV1 {
         {
             return Err("Arc historical block was not pinned".into());
         }
-        let expected = end.filter(|_| self.validator_era_floor.is_some())
-            .map_or(&self.validator_set_commitment, |r| &r.validator_set_commitment_in);
+        let expected = end
+            .filter(|_| self.validator_era_floor.is_some())
+            .map_or(&self.validator_set_commitment, |r| {
+                &r.validator_set_commitment_in
+            });
         if &values.validator_set_commitment_in != expected {
             return Err("pfUSDC Arc proof does not match its pinned route state".into());
         }
         if &values.validator_set_commitment_out != expected {
-            return Err("pfUSDC Arc proof for a settled block must not rotate the validator set".into());
+            return Err(
+                "pfUSDC Arc proof for a settled block must not rotate the validator set".into(),
+            );
         }
         Ok(())
     }
@@ -1054,11 +1143,7 @@ impl PfUsdcIngressPublicValuesV3 {
         pfusdc_append_hex(&mut out, 6, &self.route_profile_hash)?;
         pfusdc_append_u64(&mut out, 7, self.route_epoch);
         pfusdc_append_u64(&mut out, 8, self.ethereum_chain_id);
-        pfusdc_append_hex(
-            &mut out,
-            9,
-            &self.prior_ethereum_finalized_beacon_root,
-        )?;
+        pfusdc_append_hex(&mut out, 9, &self.prior_ethereum_finalized_beacon_root)?;
         pfusdc_append_u64(&mut out, 10, self.prior_ethereum_finalized_slot);
         pfusdc_append_hex(&mut out, 11, &self.ethereum_finalized_beacon_root)?;
         pfusdc_append_u64(&mut out, 12, self.ethereum_finalized_slot);
@@ -1087,11 +1172,7 @@ impl PfUsdcIngressPublicValuesV3 {
         pfusdc_append_hex(&mut out, 35, &self.deposit_id)?;
         pfusdc_append_hex(&mut out, 36, &self.evidence_root)?;
         pfusdc_append_hex(&mut out, 37, &self.arbitrum_rollup_runtime_code_hash)?;
-        pfusdc_append_hex(
-            &mut out,
-            38,
-            &self.rollup_latest_confirmed_storage_slot,
-        )?;
+        pfusdc_append_hex(&mut out, 38, &self.rollup_latest_confirmed_storage_slot)?;
         pfusdc_append_hex(&mut out, 39, &self.assertion_l2_state_root)?;
         pfusdc_append_evm_address(&mut out, 40, &self.output_sender)?;
         pfusdc_append_hex(&mut out, 41, &self.ingress_anchor_runtime_code_hash)?;
@@ -1119,30 +1200,96 @@ impl PfUsdcIngressPublicValuesV3 {
             return Err("pfUSDC ingress public-values schema mismatch".to_string());
         }
         if self.proof_program_version != 3 || self.pftl_protocol_version == 0 {
-            return Err("pfUSDC ingress program version must be 3 and chain version nonzero".to_string());
+            return Err(
+                "pfUSDC ingress program version must be 3 and chain version nonzero".to_string(),
+            );
         }
         pfusdc_validate_text("pfusdc_ingress.pftl_chain_id", &self.pftl_chain_id)?;
         pfusdc_validate_hex_fields(&[
-            ("pfusdc_ingress.pftl_genesis_hash", &self.pftl_genesis_hash, 96),
-            ("pfusdc_ingress.route_profile_hash", &self.route_profile_hash, 96),
-            ("pfusdc_ingress.prior_ethereum_finalized_beacon_root", &self.prior_ethereum_finalized_beacon_root, 64),
-            ("pfusdc_ingress.ethereum_finalized_beacon_root", &self.ethereum_finalized_beacon_root, 64),
-            ("pfusdc_ingress.arbitrum_assertion_hash", &self.arbitrum_assertion_hash, 64),
-            ("pfusdc_ingress.assertion_l2_block_hash", &self.assertion_l2_block_hash, 64),
-            ("pfusdc_ingress.assertion_send_root", &self.assertion_send_root, 64),
-            ("pfusdc_ingress.output_item_hash", &self.output_item_hash, 64),
-            ("pfusdc_ingress.output_calldata_hash", &self.output_calldata_hash, 64),
-            ("pfusdc_ingress.vault_runtime_code_hash", &self.vault_runtime_code_hash, 64),
-            ("pfusdc_ingress.token_runtime_code_hash", &self.token_runtime_code_hash, 64),
-            ("pfusdc_ingress.pftl_recipient_hash", &self.pftl_recipient_hash, 64),
+            (
+                "pfusdc_ingress.pftl_genesis_hash",
+                &self.pftl_genesis_hash,
+                96,
+            ),
+            (
+                "pfusdc_ingress.route_profile_hash",
+                &self.route_profile_hash,
+                96,
+            ),
+            (
+                "pfusdc_ingress.prior_ethereum_finalized_beacon_root",
+                &self.prior_ethereum_finalized_beacon_root,
+                64,
+            ),
+            (
+                "pfusdc_ingress.ethereum_finalized_beacon_root",
+                &self.ethereum_finalized_beacon_root,
+                64,
+            ),
+            (
+                "pfusdc_ingress.arbitrum_assertion_hash",
+                &self.arbitrum_assertion_hash,
+                64,
+            ),
+            (
+                "pfusdc_ingress.assertion_l2_block_hash",
+                &self.assertion_l2_block_hash,
+                64,
+            ),
+            (
+                "pfusdc_ingress.assertion_send_root",
+                &self.assertion_send_root,
+                64,
+            ),
+            (
+                "pfusdc_ingress.output_item_hash",
+                &self.output_item_hash,
+                64,
+            ),
+            (
+                "pfusdc_ingress.output_calldata_hash",
+                &self.output_calldata_hash,
+                64,
+            ),
+            (
+                "pfusdc_ingress.vault_runtime_code_hash",
+                &self.vault_runtime_code_hash,
+                64,
+            ),
+            (
+                "pfusdc_ingress.token_runtime_code_hash",
+                &self.token_runtime_code_hash,
+                64,
+            ),
+            (
+                "pfusdc_ingress.pftl_recipient_hash",
+                &self.pftl_recipient_hash,
+                64,
+            ),
             ("pfusdc_ingress.nonce", &self.nonce, 64),
             ("pfusdc_ingress.route_binding", &self.route_binding, 64),
             ("pfusdc_ingress.deposit_id", &self.deposit_id, 64),
             ("pfusdc_ingress.evidence_root", &self.evidence_root, 96),
-            ("pfusdc_ingress.arbitrum_rollup_runtime_code_hash", &self.arbitrum_rollup_runtime_code_hash, 64),
-            ("pfusdc_ingress.rollup_latest_confirmed_storage_slot", &self.rollup_latest_confirmed_storage_slot, 64),
-            ("pfusdc_ingress.assertion_l2_state_root", &self.assertion_l2_state_root, 64),
-            ("pfusdc_ingress.ingress_anchor_runtime_code_hash", &self.ingress_anchor_runtime_code_hash, 64),
+            (
+                "pfusdc_ingress.arbitrum_rollup_runtime_code_hash",
+                &self.arbitrum_rollup_runtime_code_hash,
+                64,
+            ),
+            (
+                "pfusdc_ingress.rollup_latest_confirmed_storage_slot",
+                &self.rollup_latest_confirmed_storage_slot,
+                64,
+            ),
+            (
+                "pfusdc_ingress.assertion_l2_state_root",
+                &self.assertion_l2_state_root,
+                64,
+            ),
+            (
+                "pfusdc_ingress.ingress_anchor_runtime_code_hash",
+                &self.ingress_anchor_runtime_code_hash,
+                64,
+            ),
         ])?;
         if [
             &self.arbitrum_rollup_runtime_code_hash,
@@ -1168,14 +1315,19 @@ impl PfUsdcIngressPublicValuesV3 {
             return Err("pfUSDC ingress numeric/finality fields are invalid".to_string());
         }
         if self.ethereum_finalized_slot <= self.prior_ethereum_finalized_slot
-            || self.ethereum_finalized_beacon_root
-                == self.prior_ethereum_finalized_beacon_root
+            || self.ethereum_finalized_beacon_root == self.prior_ethereum_finalized_beacon_root
         {
             return Err("pfUSDC ingress finality checkpoint must strictly advance".to_string());
         }
-        validate_evm_address_text("pfusdc_ingress.arbitrum_rollup_address", &self.arbitrum_rollup_address)?;
+        validate_evm_address_text(
+            "pfusdc_ingress.arbitrum_rollup_address",
+            &self.arbitrum_rollup_address,
+        )?;
         validate_evm_address_text("pfusdc_ingress.output_sender", &self.output_sender)?;
-        validate_evm_address_text("pfusdc_ingress.output_destination", &self.output_destination)?;
+        validate_evm_address_text(
+            "pfusdc_ingress.output_destination",
+            &self.output_destination,
+        )?;
         validate_evm_address_text("pfusdc_ingress.vault_address", &self.vault_address)?;
         validate_evm_address_text("pfusdc_ingress.token_address", &self.token_address)?;
         validate_evm_address_text("pfusdc_ingress.depositor", &self.depositor)?;
@@ -1228,8 +1380,16 @@ impl EthereumArbitrumCheckpointV1 {
                 &self.arbitrum_assertion_hash,
                 64,
             ),
-            ("pfusdc_finality.assertion_l2_block_hash", &self.assertion_l2_block_hash, 64),
-            ("pfusdc_finality.assertion_send_root", &self.assertion_send_root, 64),
+            (
+                "pfusdc_finality.assertion_l2_block_hash",
+                &self.assertion_l2_block_hash,
+                64,
+            ),
+            (
+                "pfusdc_finality.assertion_send_root",
+                &self.assertion_send_root,
+                64,
+            ),
         ])?;
         if self.ethereum_finalized_slot == 0 {
             return Err("pfUSDC finality checkpoint slot must be nonzero".to_string());
@@ -1282,7 +1442,9 @@ impl EthereumArbitrumFinalityStateV2 {
             96,
         )?;
         if self.route_epoch == 0 || self.ethereum_chain_id == 0 || self.arbitrum_chain_id == 0 {
-            return Err("pfUSDC finality-state chain/route identifiers must be nonzero".to_string());
+            return Err(
+                "pfUSDC finality-state chain/route identifiers must be nonzero".to_string(),
+            );
         }
         validate_evm_address_text(
             "pfusdc_finality.arbitrum_rollup_address",
@@ -1342,12 +1504,16 @@ impl EthereumArbitrumFinalityStateV2 {
         for checkpoint in &self.retained {
             checkpoint.validate()?;
             if checkpoint.ethereum_finalized_slot <= previous_slot {
-                return Err("pfUSDC retained finality checkpoints must strictly advance".to_string());
+                return Err(
+                    "pfUSDC retained finality checkpoints must strictly advance".to_string()
+                );
             }
             previous_slot = checkpoint.ethereum_finalized_slot;
         }
         if self.retained.last() != Some(&self.latest) {
-            return Err("pfUSDC finality-state latest checkpoint must end retained window".to_string());
+            return Err(
+                "pfUSDC finality-state latest checkpoint must end retained window".to_string(),
+            );
         }
         Ok(())
     }
@@ -1416,7 +1582,9 @@ impl EthereumArbitrumFinalityStateV2 {
             checkpoint.ethereum_finalized_slot == resulting.ethereum_finalized_slot
         }) {
             if existing != &resulting {
-                return Err("pfUSDC proof conflicts with a retained finalized checkpoint".to_string());
+                return Err(
+                    "pfUSDC proof conflicts with a retained finalized checkpoint".to_string(),
+                );
             }
             return Ok(());
         }
@@ -1446,7 +1614,9 @@ impl EthereumArbitrumFinalityStateV2 {
             || values.arbitrum_chain_id != self.arbitrum_chain_id
             || values.arbitrum_rollup_address != self.arbitrum_rollup_address
             || values.arbitrum_rollup_runtime_code_hash
-                != self.arbitrum_rollup_runtime_code_hash.trim_start_matches("0x")
+                != self
+                    .arbitrum_rollup_runtime_code_hash
+                    .trim_start_matches("0x")
             || values.vault_address != self.vault_address
             || values.vault_runtime_code_hash
                 != self.vault_runtime_code_hash.trim_start_matches("0x")
@@ -1465,7 +1635,9 @@ impl EthereumArbitrumFinalityStateV2 {
             &values.prior_ethereum_finalized_beacon_root,
             values.prior_ethereum_finalized_slot,
         ) {
-            return Err("pfUSDC bonded proof does not start from a retained checkpoint".to_string());
+            return Err(
+                "pfUSDC bonded proof does not start from a retained checkpoint".to_string(),
+            );
         }
         let resulting = EthereumArbitrumCheckpointV1 {
             ethereum_finalized_beacon_root: values.ethereum_finalized_beacon_root.clone(),
@@ -1484,7 +1656,9 @@ impl EthereumArbitrumFinalityStateV2 {
             return Ok(());
         }
         if resulting.ethereum_finalized_slot <= self.latest.ethereum_finalized_slot {
-            return Err("pfUSDC bonded proof checkpoint does not monotonically advance".to_string());
+            return Err(
+                "pfUSDC bonded proof checkpoint does not monotonically advance".to_string(),
+            );
         }
         self.retained.push(resulting.clone());
         if self.retained.len() > MAX_RETAINED_ETHEREUM_ARBITRUM_CHECKPOINTS_V1 {
@@ -1510,7 +1684,9 @@ impl EthereumArbitrumFinalityStateV2 {
             || values.arbitrum_chain_id != self.arbitrum_chain_id
             || values.arbitrum_rollup_address != self.arbitrum_rollup_address
             || values.arbitrum_rollup_runtime_code_hash
-                != self.arbitrum_rollup_runtime_code_hash.trim_start_matches("0x")
+                != self
+                    .arbitrum_rollup_runtime_code_hash
+                    .trim_start_matches("0x")
             || values.manifest_hash != config.deployment_manifest_hash
             || values.verifier_policy_hash != config.verifier_policy_hash
         {
@@ -1520,8 +1696,9 @@ impl EthereumArbitrumFinalityStateV2 {
             &values.prior_ethereum_finalized_beacon_root,
             values.prior_ethereum_finalized_slot,
         ) {
-            return Err("pfUSDC bonded lifecycle proof does not start at a retained checkpoint"
-                .to_string());
+            return Err(
+                "pfUSDC bonded lifecycle proof does not start at a retained checkpoint".to_string(),
+            );
         }
         let resulting = EthereumArbitrumCheckpointV1 {
             ethereum_finalized_beacon_root: values.ethereum_finalized_beacon_root.clone(),
@@ -1532,8 +1709,9 @@ impl EthereumArbitrumFinalityStateV2 {
         };
         resulting.validate()?;
         if resulting.ethereum_finalized_slot <= self.latest.ethereum_finalized_slot {
-            return Err("pfUSDC bonded lifecycle checkpoint does not monotonically advance"
-                .to_string());
+            return Err(
+                "pfUSDC bonded lifecycle checkpoint does not monotonically advance".to_string(),
+            );
         }
         self.retained.push(resulting.clone());
         if self.retained.len() > MAX_RETAINED_ETHEREUM_ARBITRUM_CHECKPOINTS_V1 {
@@ -1569,11 +1747,7 @@ impl EthereumArbitrumFinalityStateV2 {
             .strip_prefix("0x")
             .unwrap_or(&self.arbitrum_rollup_runtime_code_hash);
         pfusdc_append_hex(&mut bytes, 7, code_hash)?;
-        pfusdc_append_hex(
-            &mut bytes,
-            8,
-            &self.rollup_latest_confirmed_storage_slot,
-        )?;
+        pfusdc_append_hex(&mut bytes, 8, &self.rollup_latest_confirmed_storage_slot)?;
         pfusdc_append_evm_address(&mut bytes, 9, &self.vault_address)?;
         pfusdc_append_hex(
             &mut bytes,
@@ -1590,11 +1764,7 @@ impl EthereumArbitrumFinalityStateV2 {
                 .strip_prefix("0x")
                 .unwrap_or(&self.token_runtime_code_hash),
         )?;
-        pfusdc_append_evm_address(
-            &mut bytes,
-            13,
-            &self.ethereum_ingress_anchor_address,
-        )?;
+        pfusdc_append_evm_address(&mut bytes, 13, &self.ethereum_ingress_anchor_address)?;
         pfusdc_append_hex(
             &mut bytes,
             14,
@@ -1665,8 +1835,7 @@ pub struct PfUsdcEgressPublicValuesV1 {
     pub public_values_commitment: String,
 }
 
-pub const PFUSDC_EGRESS_PROOF_WITNESS_SCHEMA_V1: &str =
-    "postfiat.pfusdc.egress_proof_witness.v1";
+pub const PFUSDC_EGRESS_PROOF_WITNESS_SCHEMA_V1: &str = "postfiat.pfusdc.egress_proof_witness.v1";
 pub const PFUSDC_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1: &str =
     "postfiat.pfusdc.checkpoint_proof_witness.v1";
 pub const PFUSDC_EGRESS_MAX_ANCESTRY_BLOCKS_V1: usize = 64;
@@ -1810,11 +1979,7 @@ impl PfUsdcEgressProofWitnessV1 {
             return Err("pfUSDC egress proof witness schema mismatch".to_string());
         }
         pfusdc_validate_text("pfusdc_egress_witness.chain_id", &self.chain_id)?;
-        validate_lower_hex_len(
-            "pfusdc_egress_witness.genesis_hash",
-            &self.genesis_hash,
-            96,
-        )?;
+        validate_lower_hex_len("pfusdc_egress_witness.genesis_hash", &self.genesis_hash, 96)?;
         validate_lower_hex_len(
             "pfusdc_egress_witness.prior_checkpoint_block_id",
             &self.prior_checkpoint_block_id,
@@ -1902,13 +2067,37 @@ impl PfUsdcCheckpointPublicValuesV1 {
         }
         pfusdc_validate_text("pfusdc_checkpoint.pftl_chain_id", &self.pftl_chain_id)?;
         pfusdc_validate_hex_fields(&[
-            ("pfusdc_checkpoint.pftl_genesis_hash", &self.pftl_genesis_hash, 96),
-            ("pfusdc_checkpoint.prior_checkpoint_block_id", &self.prior_checkpoint_block_id, 96),
-            ("pfusdc_checkpoint.resulting_checkpoint_block_id", &self.resulting_checkpoint_block_id, 96),
+            (
+                "pfusdc_checkpoint.pftl_genesis_hash",
+                &self.pftl_genesis_hash,
+                96,
+            ),
+            (
+                "pfusdc_checkpoint.prior_checkpoint_block_id",
+                &self.prior_checkpoint_block_id,
+                96,
+            ),
+            (
+                "pfusdc_checkpoint.resulting_checkpoint_block_id",
+                &self.resulting_checkpoint_block_id,
+                96,
+            ),
             ("pfusdc_checkpoint.committee_root", &self.committee_root, 96),
-            ("pfusdc_checkpoint.finalized_block_id", &self.finalized_block_id, 96),
-            ("pfusdc_checkpoint.finalized_parent_block_id", &self.finalized_parent_block_id, 96),
-            ("pfusdc_checkpoint.finalized_state_root", &self.finalized_state_root, 96),
+            (
+                "pfusdc_checkpoint.finalized_block_id",
+                &self.finalized_block_id,
+                96,
+            ),
+            (
+                "pfusdc_checkpoint.finalized_parent_block_id",
+                &self.finalized_parent_block_id,
+                96,
+            ),
+            (
+                "pfusdc_checkpoint.finalized_state_root",
+                &self.finalized_state_root,
+                96,
+            ),
         ])?;
         if !self.committee_transition_commitment.is_empty() {
             validate_lower_hex_len(
@@ -2031,27 +2220,79 @@ impl PfUsdcEgressPublicValuesV1 {
         }
         pfusdc_validate_text("pfusdc_egress.pftl_chain_id", &self.pftl_chain_id)?;
         pfusdc_validate_hex_fields(&[
-            ("pfusdc_egress.pftl_genesis_hash", &self.pftl_genesis_hash, 96),
-            ("pfusdc_egress.route_profile_hash", &self.route_profile_hash, 96),
-            ("pfusdc_egress.prior_checkpoint_block_id", &self.prior_checkpoint_block_id, 96),
-            ("pfusdc_egress.resulting_checkpoint_block_id", &self.resulting_checkpoint_block_id, 96),
+            (
+                "pfusdc_egress.pftl_genesis_hash",
+                &self.pftl_genesis_hash,
+                96,
+            ),
+            (
+                "pfusdc_egress.route_profile_hash",
+                &self.route_profile_hash,
+                96,
+            ),
+            (
+                "pfusdc_egress.prior_checkpoint_block_id",
+                &self.prior_checkpoint_block_id,
+                96,
+            ),
+            (
+                "pfusdc_egress.resulting_checkpoint_block_id",
+                &self.resulting_checkpoint_block_id,
+                96,
+            ),
             ("pfusdc_egress.committee_root", &self.committee_root, 96),
-            ("pfusdc_egress.finalized_block_id", &self.finalized_block_id, 96),
-            ("pfusdc_egress.finalized_parent_block_id", &self.finalized_parent_block_id, 96),
-            ("pfusdc_egress.finalized_state_root", &self.finalized_state_root, 96),
+            (
+                "pfusdc_egress.finalized_block_id",
+                &self.finalized_block_id,
+                96,
+            ),
+            (
+                "pfusdc_egress.finalized_parent_block_id",
+                &self.finalized_parent_block_id,
+                96,
+            ),
+            (
+                "pfusdc_egress.finalized_state_root",
+                &self.finalized_state_root,
+                96,
+            ),
             ("pfusdc_egress.bridge_exit_root", &self.bridge_exit_root, 96),
-            ("pfusdc_egress.exit_leaf_commitment", &self.exit_leaf_commitment, 96),
-            ("pfusdc_egress.accepted_receipt_id", &self.accepted_receipt_id, 96),
+            (
+                "pfusdc_egress.exit_leaf_commitment",
+                &self.exit_leaf_commitment,
+                96,
+            ),
+            (
+                "pfusdc_egress.accepted_receipt_id",
+                &self.accepted_receipt_id,
+                96,
+            ),
             ("pfusdc_egress.asset_id", &self.asset_id, 96),
             ("pfusdc_egress.burn_tx_id", &self.burn_tx_id, 96),
             ("pfusdc_egress.withdrawal_id", &self.withdrawal_id, 96),
             ("pfusdc_egress.source_bucket_id", &self.source_bucket_id, 96),
             ("pfusdc_egress.destination_hash", &self.destination_hash, 96),
             ("pfusdc_egress.evidence_root", &self.evidence_root, 96),
-            ("pfusdc_egress.vault_runtime_code_hash", &self.vault_runtime_code_hash, 64),
-            ("pfusdc_egress.token_runtime_code_hash", &self.token_runtime_code_hash, 64),
-            ("pfusdc_egress.withdrawal_packet_digest", &self.withdrawal_packet_digest, 64),
-            ("pfusdc_egress.withdrawal_packet_hash", &self.withdrawal_packet_hash, 96),
+            (
+                "pfusdc_egress.vault_runtime_code_hash",
+                &self.vault_runtime_code_hash,
+                64,
+            ),
+            (
+                "pfusdc_egress.token_runtime_code_hash",
+                &self.token_runtime_code_hash,
+                64,
+            ),
+            (
+                "pfusdc_egress.withdrawal_packet_digest",
+                &self.withdrawal_packet_digest,
+                64,
+            ),
+            (
+                "pfusdc_egress.withdrawal_packet_hash",
+                &self.withdrawal_packet_hash,
+                96,
+            ),
             ("pfusdc_egress.proof_nullifier", &self.proof_nullifier, 64),
         ])?;
         if !self.committee_transition_commitment.is_empty() {
@@ -2070,7 +2311,9 @@ impl PfUsdcEgressPublicValuesV1 {
             return Err("pfUSDC egress numeric/finality fields are invalid".to_string());
         }
         if self.resulting_checkpoint_block_id != self.finalized_block_id {
-            return Err("pfUSDC egress resulting checkpoint must equal finalized block".to_string());
+            return Err(
+                "pfUSDC egress resulting checkpoint must equal finalized block".to_string(),
+            );
         }
         if self.accepted_receipt_code != BRIDGE_EXIT_ACCEPTED_RECEIPT_CODE {
             return Err("pfUSDC egress requires literal accepted receipt code".to_string());
@@ -2101,7 +2344,10 @@ pub const ARC_EXCLUDED: &str = "arc_excluded";
 /// refund guest's fixed-size leaf. The actual deposit ID remains unchanged.
 pub fn arc_timeout_route(route_binding: &str) -> Result<String, String> {
     validate_lower_hex_len("arc_timeout_route", route_binding, 64)?;
-    Ok(pfusdc_keccak_commitment("PFTL-ARC-TIMEOUT-V1", &pfusdc_decode_hex(route_binding)?))
+    Ok(pfusdc_keccak_commitment(
+        "PFTL-ARC-TIMEOUT-V1",
+        &pfusdc_decode_hex(route_binding)?,
+    ))
 }
 
 /// A terminal rejection commits the governed profile and exact source deposit.
@@ -2115,7 +2361,11 @@ pub struct BridgeDepositRejectionLeafV1 {
 impl BridgeDepositRejectionLeafV1 {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, String> {
         let mut bytes = b"PFTL-ARC-REFUND-V1".to_vec();
-        for (value, width) in [(&self.policy_hash, 96), (&self.route_binding, 64), (&self.deposit_id, 64)] {
+        for (value, width) in [
+            (&self.policy_hash, 96),
+            (&self.route_binding, 64),
+            (&self.deposit_id, 64),
+        ] {
             validate_lower_hex_len("arc_rejection_leaf", value, width)?;
             bytes.extend(pfusdc_decode_hex(value)?);
         }
@@ -2123,7 +2373,10 @@ impl BridgeDepositRejectionLeafV1 {
     }
 
     pub fn commitment(&self) -> Result<String, String> {
-        Ok(pfusdc_sha3_384_commitment("postfiat.bridge_deposit_rejection_leaf.v1", &self.canonical_bytes()?))
+        Ok(pfusdc_sha3_384_commitment(
+            "postfiat.bridge_deposit_rejection_leaf.v1",
+            &self.canonical_bytes()?,
+        ))
     }
 }
 
@@ -2141,7 +2394,12 @@ pub fn bridge_exit_merkle_root_v1(leaves: &[BridgeExitLeafV1]) -> Result<String,
     if leaves.len() > BRIDGE_EXIT_MAX_LEAVES_PER_BLOCK_V1 {
         return Err("bridge exit tree exceeds the v1 per-block leaf limit".into());
     }
-    bridge_settlement_root_v1(&leaves.iter().map(BridgeExitLeafV1::commitment).collect::<Result<Vec<_>,_>>()?)
+    bridge_settlement_root_v1(
+        &leaves
+            .iter()
+            .map(BridgeExitLeafV1::commitment)
+            .collect::<Result<Vec<_>, _>>()?,
+    )
 }
 
 pub fn bridge_settlement_root_v1(leaves: &[String]) -> Result<String, String> {
@@ -2190,12 +2448,22 @@ pub fn bridge_exit_merkle_proof_v1(
     if leaves.is_empty() || leaves.len() > BRIDGE_EXIT_MAX_LEAVES_PER_BLOCK_V1 {
         return Err("bridge exit proof requires a nonempty bounded tree".into());
     }
-    let commitments = leaves.iter().map(BridgeExitLeafV1::commitment).collect::<Result<Vec<_>,_>>()?;
-    let leaf = leaves.get(leaf_index).ok_or("bridge exit proof index out of bounds")?.clone();
+    let commitments = leaves
+        .iter()
+        .map(BridgeExitLeafV1::commitment)
+        .collect::<Result<Vec<_>, _>>()?;
+    let leaf = leaves
+        .get(leaf_index)
+        .ok_or("bridge exit proof index out of bounds")?
+        .clone();
     bridge_settlement_proof_v1(&commitments, leaf_index, leaf)
 }
 
-pub fn bridge_settlement_proof_v1<L>(leaves: &[String], leaf_index: usize, leaf: L) -> Result<BridgeExitMerkleProofV1<L>, String> {
+pub fn bridge_settlement_proof_v1<L>(
+    leaves: &[String],
+    leaf_index: usize,
+    leaf: L,
+) -> Result<BridgeExitMerkleProofV1<L>, String> {
     if leaves.len() > BRIDGE_EXIT_MAX_LEAVES_PER_BLOCK_V1 || leaf_index >= leaves.len() {
         return Err("invalid bridge settlement tree or index".into());
     }
@@ -2254,7 +2522,9 @@ pub fn verify_bridge_rejection_proof_v1(
 }
 
 fn verify_bridge_settlement_path_v1<L>(
-    expected_root: &str, proof: &BridgeExitMerkleProofV1<L>, commitment: &str,
+    expected_root: &str,
+    proof: &BridgeExitMerkleProofV1<L>,
+    commitment: &str,
 ) -> Result<(), String> {
     validate_lower_hex_len("bridge_exit_proof.expected_root", expected_root, 96)?;
     if proof.leaf_count == 0
@@ -2329,7 +2599,8 @@ impl<'a> PfusdcCanonicalReader<'a> {
         let schema_end = prefix_len
             .checked_add(schema_len)
             .ok_or_else(|| "pfUSDC canonical schema length overflow".to_string())?;
-        if schema_end > bytes.len() || &bytes[prefix_len..schema_end] != expected_schema.as_bytes() {
+        if schema_end > bytes.len() || &bytes[prefix_len..schema_end] != expected_schema.as_bytes()
+        {
             return Err("pfUSDC canonical schema prefix mismatch".to_string());
         }
         Ok(Self {
@@ -2433,11 +2704,7 @@ fn pfusdc_append_hex(out: &mut Vec<u8>, tag: u16, value: &str) -> Result<(), Str
     pfusdc_append_field(out, tag, &pfusdc_decode_hex(value)?)
 }
 
-fn pfusdc_append_optional_hex(
-    out: &mut Vec<u8>,
-    tag: u16,
-    value: &str,
-) -> Result<(), String> {
+fn pfusdc_append_optional_hex(out: &mut Vec<u8>, tag: u16, value: &str) -> Result<(), String> {
     if value.is_empty() {
         pfusdc_append_field(out, tag, &[])
     } else {

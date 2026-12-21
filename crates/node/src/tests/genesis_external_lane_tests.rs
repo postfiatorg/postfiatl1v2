@@ -1,7 +1,7 @@
 use super::*;
 use postfiat_types::{
-    ExternalLaneReleaseRecord, ExternalLaneState, FastAssetIdV1, FastLaneReserveBalanceV1, GenesisExternalLane,
-    GenesisExternalLanePolicy, SnapshotManifest, GENESIS_NATIVE_SUPPLY_ATOMS,
+    ExternalLaneReleaseRecord, ExternalLaneState, FastAssetIdV1, FastLaneReserveBalanceV1,
+    GenesisExternalLane, GenesisExternalLanePolicy, SnapshotManifest, GENESIS_NATIVE_SUPPLY_ATOMS,
 };
 
 const LANE_RESERVED_ATOMS: u64 = 300_000_000;
@@ -70,8 +70,11 @@ fn released_lane(ledger: &LedgerState) -> ExternalLaneState {
     let genesis_lane = &genesis.external_lanes()[0];
     let mut lane = ledger.external_lanes[0].clone();
     for (nonce, amount) in [(3_u64, 4_u64), (7, 6)] {
-        lane.apply_release(genesis_lane, lane_release_record(nonce, amount, 2 * 86_400 + nonce))
-            .expect("recorded release");
+        lane.apply_release(
+            genesis_lane,
+            lane_release_record(nonce, amount, 2 * 86_400 + nonce),
+        )
+        .expect("recorded release");
     }
     lane
 }
@@ -89,7 +92,10 @@ fn genesis_init_funds_faucet_with_supply_minus_lanes() {
     let expected = GENESIS_NATIVE_SUPPLY_ATOMS - LANE_RESERVED_ATOMS;
     assert_eq!(faucet.balance, expected);
     assert_eq!(ledger.accounts, vec![faucet]);
-    assert_eq!(ledger.external_lanes, genesis.genesis_external_lane_states());
+    assert_eq!(
+        ledger.external_lanes,
+        genesis.genesis_external_lane_states()
+    );
     assert_eq!(ledger.external_lanes[0].released_atoms, 0);
     fs::remove_dir_all(data_dir).expect("cleanup");
 }
@@ -154,7 +160,9 @@ fn native_live_total_counts_external_lane_remainder() {
     released.external_lanes[0].released_atoms = LANE_RESERVED_ATOMS + 1;
     assert!(native_pft_live_total(&released, &shielded).is_err());
     let mut duplicate = after.clone();
-    duplicate.external_lanes.push(after.external_lanes[0].clone());
+    duplicate
+        .external_lanes
+        .push(after.external_lanes[0].clone());
     assert!(native_pft_live_total(&duplicate, &shielded)
         .unwrap_err()
         .to_string()
@@ -169,7 +177,10 @@ fn native_live_total_counts_external_lane_remainder() {
         data_dir: data_dir.clone(),
     })
     .expect_err("faucet holding the lane must fail genesis replay");
-    assert!(error.to_string().contains("genesis native supply"), "{error}");
+    assert!(
+        error.to_string().contains("genesis native supply"),
+        "{error}"
+    );
     fs::remove_dir_all(data_dir).expect("cleanup");
 }
 
@@ -198,7 +209,10 @@ fn prune_through(data_dir: &Path, from: u64, to: u64) -> io::Result<HistoryCheck
     let prune = history_prune(prune_options)?;
     assert!(prune.pruned && prune.verify_after_prune.verified);
     let store = NodeStore::new(data_dir);
-    assert!(!store.transactional_storage_active()?, "checkpoint is a file");
+    assert!(
+        !store.transactional_storage_active()?,
+        "checkpoint is a file"
+    );
     Ok(read_history_checkpoint_state_optional(&store)?.expect("checkpoint written"))
 }
 
@@ -266,7 +280,10 @@ fn external_lane_state_codec_and_commitment_cover_released_nonces() {
     let encoded = serde_json::to_vec(&released_checkpoint).expect("encode checkpoint");
     let decoded: HistoryCheckpointState =
         serde_json::from_slice(&encoded).expect("decode checkpoint");
-    assert_eq!(decoded.ledger.external_lanes, released_checkpoint.ledger.external_lanes);
+    assert_eq!(
+        decoded.ledger.external_lanes,
+        released_checkpoint.ledger.external_lanes
+    );
     assert_eq!(
         decoded.ledger.external_lanes[0].released_lock_nonces,
         [3_u64, 7].into_iter().collect()
@@ -275,29 +292,42 @@ fn external_lane_state_codec_and_commitment_cover_released_nonces() {
     // The state commitment covers the nonce set.
     let commit = |ledger: &LedgerState| {
         let mut bytes = Vec::new();
-        append_ledger_state(&mut bytes, ledger, true, true, false, false, true, false, false)
-            .expect("ledger commitment");
+        append_ledger_state(
+            &mut bytes, ledger, true, true, false, false, true, false, false,
+        )
+        .expect("ledger commitment");
         bytes
     };
     let mut other_nonce = released_checkpoint.ledger.clone();
     other_nonce.external_lanes[0].released_lock_nonces = [3_u64, 8].into_iter().collect();
     other_nonce.external_lanes[0].releases[1].lock_nonce = 8;
     assert_ne!(commit(&released_checkpoint.ledger), commit(&other_nonce));
-    assert_ne!(commit(&checkpoint.ledger), commit(&released_checkpoint.ledger));
+    assert_ne!(
+        commit(&checkpoint.ledger),
+        commit(&released_checkpoint.ledger)
+    );
 
     // The lane commitment is not gated by `commit_complete_nav_state`: the
     // fixture carries no NAV state, so the lane-bearing bytes are the same
     // with and without the gate, and still differ from the lane-less ledger's.
     let commit_without_nav = |ledger: &LedgerState| {
         let mut bytes = Vec::new();
-        append_ledger_state(&mut bytes, ledger, false, true, false, false, true, false, false)
-            .expect("ledger commitment without complete NAV state");
+        append_ledger_state(
+            &mut bytes, ledger, false, true, false, false, true, false, false,
+        )
+        .expect("ledger commitment without complete NAV state");
         bytes
     };
     let mut laneless = checkpoint.ledger.clone();
     laneless.external_lanes.clear();
-    assert_eq!(commit_without_nav(&checkpoint.ledger), commit(&checkpoint.ledger));
-    assert_ne!(commit_without_nav(&checkpoint.ledger), commit_without_nav(&laneless));
+    assert_eq!(
+        commit_without_nav(&checkpoint.ledger),
+        commit(&checkpoint.ledger)
+    );
+    assert_ne!(
+        commit_without_nav(&checkpoint.ledger),
+        commit_without_nav(&laneless)
+    );
     assert_ne!(commit(&checkpoint.ledger), commit(&laneless));
     fs::remove_dir_all(data_dir).expect("cleanup");
 }
@@ -306,17 +336,26 @@ fn external_lane_state_codec_and_commitment_cover_released_nonces() {
 fn checkpoint_snapshot_restore_preserves_unreleased_lane_records() {
     let (data_dir, checkpoint, receipt) = pruned_lane_node("checkpoint");
     let store = NodeStore::new(&data_dir);
-    let genesis_lanes = store.read_genesis().expect("genesis").genesis_external_lane_states();
+    let genesis_lanes = store
+        .read_genesis()
+        .expect("genesis")
+        .genesis_external_lane_states();
     assert_eq!(genesis_lanes.len(), 1);
     assert!(genesis_lanes[0].released_lock_nonces.is_empty());
-    assert_eq!(store.read_ledger().expect("ledger").external_lanes, genesis_lanes);
+    assert_eq!(
+        store.read_ledger().expect("ledger").external_lanes,
+        genesis_lanes
+    );
     assert_eq!(checkpoint.ledger.external_lanes, genesis_lanes);
     assert_eq!(
         native_pft_live_total(&checkpoint.ledger, &checkpoint.shielded).expect("live")
             + checkpoint.native_fee_burn_total.expect("burns"),
         u128::from(GENESIS_NATIVE_SUPPLY_ATOMS)
     );
-    assert_eq!(checkpoint.native_fee_burn_total, Some(u128::from(receipt.fee_burned)));
+    assert_eq!(
+        checkpoint.native_fee_burn_total,
+        Some(u128::from(receipt.fee_burned))
+    );
 
     // Snapshot and restore carry the lane and replay from the checkpoint.
     let source_status = status(NodeOptions {
@@ -340,7 +379,10 @@ fn checkpoint_snapshot_restore_preserves_unreleased_lane_records() {
     assert_eq!(restored.state_root, source_status.state_root);
     let restored_store = NodeStore::new(&restored_dir);
     assert_eq!(
-        restored_store.read_ledger().expect("restored ledger").external_lanes,
+        restored_store
+            .read_ledger()
+            .expect("restored ledger")
+            .external_lanes,
         genesis_lanes
     );
     let restored_checkpoint = read_history_checkpoint_state_optional(&restored_store)
@@ -369,7 +411,9 @@ fn checkpoint_without_lane_record_is_refused_by_checkpoint_conservation() {
     write_history_checkpoint_state_file(&checkpoint_path, &tampered).expect("write");
     let error = read_history_checkpoint_state_optional(&store).unwrap_err();
     assert!(
-        error.to_string().contains("history checkpoint hash mismatch"),
+        error
+            .to_string()
+            .contains("history checkpoint hash mismatch"),
         "{error}"
     );
 
@@ -384,9 +428,9 @@ fn checkpoint_without_lane_record_is_refused_by_checkpoint_conservation() {
         u128::from(GENESIS_NATIVE_SUPPLY_ATOMS)
     );
     assert!(
-        error
-            .to_string()
-            .contains(&format!("history checkpoint live native supply {shortfall}")),
+        error.to_string().contains(&format!(
+            "history checkpoint live native supply {shortfall}"
+        )),
         "{error}"
     );
     fs::remove_dir_all(data_dir).expect("cleanup");
@@ -464,7 +508,9 @@ fn faucet_raised_for_deleted_lane_is_refused_by_height_zero_replay() {
     let store = NodeStore::new(&data_dir);
     let mut ledger = store.read_ledger().expect("ledger");
     ledger.external_lanes.clear();
-    store.write_ledger(&ledger).expect("write ledger without lane");
+    store
+        .write_ledger(&ledger)
+        .expect("write ledger without lane");
     let faucet_path = data_dir.join(FAUCET_ACCOUNT_FILE);
     let mut faucet = read_faucet_account_file(&faucet_path).expect("faucet");
     faucet.balance += LANE_RESERVED_ATOMS;
@@ -502,8 +548,8 @@ fn lane_less_snapshot_with_short_faucet_is_refused_by_height_zero_replay() {
         snapshot_dir: snapshot_dir.clone(),
     })
     .expect("export snapshot");
-    let mut faucet = read_faucet_account_file(&snapshot_dir.join(FAUCET_ACCOUNT_FILE))
-        .expect("snapshot faucet");
+    let mut faucet =
+        read_faucet_account_file(&snapshot_dir.join(FAUCET_ACCOUNT_FILE)).expect("snapshot faucet");
     faucet.balance -= 1;
     // A short faucet passes the genesis-free bound of `validate_faucet_account`.
     validate_faucet_account(&faucet).expect("short faucet within the bound");
@@ -558,8 +604,8 @@ fn history_prune_with_checkpoint_refuses_short_faucet() {
 /// `replicated_state_root_commits_every_fastlane_ledger_field`: accounts, an
 /// asset definition and a FastLane reserve.
 fn populated_laneless_ledger(genesis: &Genesis) -> LedgerState {
-    let asset = AssetDefinition::new(&genesis.chain_id, "pfissuer0", "ROOTA", 1, 0)
-        .expect("root asset A");
+    let asset =
+        AssetDefinition::new(&genesis.chain_id, "pfissuer0", "ROOTA", 1, 0).expect("root asset A");
     let asset_id = FastAssetIdV1(
         hex_to_bytes(&asset.asset_id)
             .expect("asset id hex")
@@ -620,7 +666,10 @@ fn reread_tampered_checkpoint(
     data_dir: &Path,
     checkpoint: &HistoryCheckpointState,
     edit: impl FnOnce(&mut LedgerState),
-) -> (io::Result<Option<HistoryCheckpointState>>, HistoryCheckpointState) {
+) -> (
+    io::Result<Option<HistoryCheckpointState>>,
+    HistoryCheckpointState,
+) {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis().expect("genesis");
     let mut tampered = checkpoint.clone();
@@ -669,7 +718,9 @@ fn checkpoint_with_a_lane_genesis_never_configured_is_refused() {
     assert_aggregate_balances(&tampered);
     let error = result.unwrap_err().to_string();
     assert!(
-        error.contains("history checkpoint carries external lane `rogue-lane`, which genesis never configured"),
+        error.contains(
+            "history checkpoint carries external lane `rogue-lane`, which genesis never configured"
+        ),
         "{error}"
     );
 
@@ -715,7 +766,9 @@ fn checkpoint_with_a_forged_release_is_refused() {
 
     // The same state in the live ledger: replay starts from the checkpoint and refuses it.
     let store = NodeStore::new(&data_dir);
-    store.write_ledger(&tampered.ledger).expect("write forged ledger");
+    store
+        .write_ledger(&tampered.ledger)
+        .expect("write forged ledger");
     let error = verify_blocks(NodeOptions {
         data_dir: data_dir.clone(),
     })
@@ -792,7 +845,10 @@ fn init_refuses_genesis_with_duplicate_lane_ids() {
             .contains("duplicate genesis external lane id `base-erc20`"),
         "{error}"
     );
-    assert!(!data_dir.exists(), "nothing is written for an invalid genesis");
+    assert!(
+        !data_dir.exists(),
+        "nothing is written for an invalid genesis"
+    );
 }
 
 #[test]
@@ -812,10 +868,14 @@ fn init_refuses_genesis_with_two_lanes_on_one_base_source() {
         ),
         "{error}"
     );
-    assert!(!data_dir.exists(), "nothing is written for an invalid genesis");
+    assert!(
+        !data_dir.exists(),
+        "nothing is written for an invalid genesis"
+    );
 }
 
-const EXAMPLE_LANE_GENESIS: &str = include_str!("../../testdata/external-lane-genesis/genesis.json");
+const EXAMPLE_LANE_GENESIS: &str =
+    include_str!("../../testdata/external-lane-genesis/genesis.json");
 const EXAMPLE_LANE_GENESIS_HASH: &str =
     "03f36eb201cca42c932b04161ea058e3821fd1cb0948a775a2e4431d8cfd5960bf59c70ec3105f7e7dff502d1b1109b8";
 
@@ -852,7 +912,10 @@ fn init_from_lane_genesis_file_matches_the_in_code_lane_genesis() {
     assert_eq!(record["chain_id"].as_u64(), Some(policy.chain_id));
     assert_eq!(policy.lock_contract_address, pinned("lock"));
     assert_eq!(policy.token_address, pinned("token"));
-    assert_eq!(policy.lock_runtime_code_hash, pinned("lock_runtime_codehash"));
+    assert_eq!(
+        policy.lock_runtime_code_hash,
+        pinned("lock_runtime_codehash")
+    );
     assert_eq!(policy.token_runtime_code_hash, pinned("token_codehash"));
     assert_eq!(genesis.external_lanes()[0].release_cap_bps, 200);
 
@@ -869,11 +932,18 @@ fn init_from_lane_genesis_file_matches_the_in_code_lane_genesis() {
     assert_eq!(store.read_genesis().expect("genesis"), expected);
     let ledger = store.read_ledger().expect("ledger");
     let faucet = read_faucet_account_file(&data_dir.join(FAUCET_ACCOUNT_FILE)).expect("faucet");
-    assert_eq!(faucet.balance, GENESIS_NATIVE_SUPPLY_ATOMS - LANE_RESERVED_ATOMS);
+    assert_eq!(
+        faucet.balance,
+        GENESIS_NATIVE_SUPPLY_ATOMS - LANE_RESERVED_ATOMS
+    );
     let in_code = genesis_ledger_state(&expected, faucet).expect("in-code genesis ledger");
     assert_eq!(ledger, in_code);
-    assert_eq!(ledger.external_lanes, expected.genesis_external_lane_states());
-    validate_external_lanes_match_genesis(&expected, &ledger, &GovernanceState::new(4), "init").expect("lane set rule");
+    assert_eq!(
+        ledger.external_lanes,
+        expected.genesis_external_lane_states()
+    );
+    validate_external_lanes_match_genesis(&expected, &ledger, &GovernanceState::new(4), "init")
+        .expect("lane set rule");
     let root = replicated_state_root(
         &expected,
         &GovernanceState::new(expected.validator_count),
@@ -897,7 +967,11 @@ fn init_from_genesis_file_refuses_invalid_lanes_before_writing() {
     fs::create_dir_all(&file_dir).expect("file dir");
     // A second lane on the same Base source: with the same id, then another.
     let cases = [
-        ("duplicate-id", "base-erc20", "duplicate genesis external lane id `base-erc20`"),
+        (
+            "duplicate-id",
+            "base-erc20",
+            "duplicate genesis external lane id `base-erc20`",
+        ),
         (
             "shared-source",
             "base-erc20-b",
@@ -919,7 +993,11 @@ fn init_from_genesis_file_refuses_invalid_lanes_before_writing() {
             genesis_file,
         })
         .expect_err("init must refuse the lane genesis");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{label}: {error}");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidInput,
+            "{label}: {error}"
+        );
         assert!(error.to_string().contains(needle), "{label}: {error}");
         assert!(!data_dir.exists(), "{label}: nothing is written");
     }
@@ -943,7 +1021,9 @@ fn checkpoint_with_recorded_releases_is_accepted_and_tampering_them_is_refused()
     // Genesis reserve minus the recorded release: the checkpoint is accepted.
     let (result, accepted) = reread_tampered_checkpoint(&data_dir, &checkpoint, record_release);
     assert_aggregate_balances(&accepted);
-    let read = result.expect("recorded release passes").expect("checkpoint");
+    let read = result
+        .expect("recorded release passes")
+        .expect("checkpoint");
     assert_eq!(read.ledger.external_lanes[0].released_atoms, 5);
     assert_eq!(read.ledger.external_lanes[0].releases.len(), 1);
 
@@ -974,7 +1054,8 @@ fn checkpoint_with_recorded_releases_is_accepted_and_tampering_them_is_refused()
         assert_aggregate_balances(&tampered);
         let error = result.unwrap_err().to_string();
         assert!(
-            error.contains("history checkpoint external lane `base-erc20`") && error.contains(needle),
+            error.contains("history checkpoint external lane `base-erc20`")
+                && error.contains(needle),
             "{needle}: {error}"
         );
     }
@@ -988,7 +1069,10 @@ fn record_pruned_releases(ledger: &mut LedgerState) {
     let genesis = lane_genesis("postfiat-lane-recorded", 1);
     for (nonce, height) in [(90_u64, 1_u64), (91, 2), (92, 86_402)] {
         ledger.external_lanes[0]
-            .apply_release(&genesis.external_lanes()[0], lane_release_record(nonce, 5, height))
+            .apply_release(
+                &genesis.external_lanes()[0],
+                lane_release_record(nonce, 5, height),
+            )
             .expect("recorded release");
     }
     ledger.accounts[0].balance += 15;
@@ -1038,7 +1122,8 @@ fn checkpoint_with_a_pruned_lane_is_accepted_and_tampering_it_is_refused() {
         assert_aggregate_balances(&tampered);
         let error = result.unwrap_err().to_string();
         assert!(
-            error.contains("history checkpoint external lane `base-erc20`") && error.contains(needle),
+            error.contains("history checkpoint external lane `base-erc20`")
+                && error.contains(needle),
             "{needle}: {error}"
         );
     }
@@ -1069,7 +1154,9 @@ fn pruned_lane_record_round_trips_and_replays_to_the_same_state() {
     let restored: LedgerState = serde_json::from_slice(&bytes).expect("decode");
     assert_eq!(restored.external_lanes, ledger.external_lanes);
     assert_eq!(
-        restored.external_lanes[0].state_commitment_bytes().expect("commit"),
+        restored.external_lanes[0]
+            .state_commitment_bytes()
+            .expect("commit"),
         lane.state_commitment_bytes().expect("commit")
     );
     restored.external_lanes[0]
@@ -1088,9 +1175,10 @@ pub(super) mod release_path {
     use postfiat_types::{
         AssetTransactionOperation, EthereumCheckpointCertificateV1, EthereumCheckpointVoteV1,
         EthereumExternalEventProofV1, EthereumFinalizedCheckpointV1, EthereumReceiptProofV1,
-        ExternalLaneReleaseCapChange, ExternalLaneReleaseOperationV1, FastSwapChainDomainV1, FastSwapCommitteeDomainV1,
-        FastSwapCommitteeRootV1, FastSwapCommitteeV1, FastSwapOpaqueHashV1, FastSwapValidatorV1,
-        SignedAssetTransaction, UnsignedAssetTransaction, ETHEREUM_CHECKPOINT_SCHEMA_V1,
+        ExternalLaneReleaseCapChange, ExternalLaneReleaseOperationV1, FastSwapChainDomainV1,
+        FastSwapCommitteeDomainV1, FastSwapCommitteeRootV1, FastSwapCommitteeV1,
+        FastSwapOpaqueHashV1, FastSwapValidatorV1, SignedAssetTransaction,
+        UnsignedAssetTransaction, ETHEREUM_CHECKPOINT_SCHEMA_V1,
         ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1, EXTERNAL_LANE_RELEASE_TRANSACTION_KIND_V1,
         FASTSWAP_SCHEMA_VERSION_V1,
     };
@@ -1134,7 +1222,9 @@ pub(super) mod release_path {
     /// committee (validator ids `validator-0..3`, deterministic checkpoint
     /// keys). A signed FastSwap governance bootstrap registers it, so replay,
     /// prune and snapshots reproduce it.
-    mod l1 { include!("../../../execution/test_support/base_finality.rs"); }
+    mod l1 {
+        include!("../../../execution/test_support/base_finality.rs");
+    }
     fn lane_chain(label: &str) -> Chain {
         lane_chain_with_window(label, 86_400)
     }
@@ -1151,7 +1241,13 @@ pub(super) mod release_path {
         consensus_v2_activation_height: Option<u64>,
         validator_count: u32,
     ) -> Chain {
-        lane_chain_configured(label, release_window_blocks, consensus_v2_activation_height, validator_count, |_| {})
+        lane_chain_configured(
+            label,
+            release_window_blocks,
+            consensus_v2_activation_height,
+            validator_count,
+            |_| {},
+        )
     }
 
     /// [`lane_chain_with`] whose lane policy `edit_policy` changes before
@@ -1163,9 +1259,13 @@ pub(super) mod release_path {
         validator_count: u32,
         edit_policy: impl FnOnce(&mut GenesisExternalLanePolicy),
     ) -> Chain {
-        lane_chain_with_genesis(label, release_window_blocks, consensus_v2_activation_height, validator_count, |genesis| {
-            edit_policy(&mut genesis.external_lanes.as_mut().expect("lanes")[0].policy)
-        })
+        lane_chain_with_genesis(
+            label,
+            release_window_blocks,
+            consensus_v2_activation_height,
+            validator_count,
+            |genesis| edit_policy(&mut genesis.external_lanes.as_mut().expect("lanes")[0].policy),
+        )
     }
 
     /// [`lane_chain_with`] whose genesis `edit_genesis` changes, after the
@@ -1210,23 +1310,47 @@ pub(super) mod release_path {
         let policy = &mut genesis.external_lanes.as_mut().expect("lanes")[0].policy;
         policy.committee_epoch = 1;
         policy.committee_root = format!("0x{}", bytes_to_hex(&committee.domain.committee_root.0));
-        genesis.external_lanes.as_mut().unwrap()[0].policy.settlement = Some(l1::config(Vec::new()));
+        genesis.external_lanes.as_mut().unwrap()[0]
+            .policy
+            .settlement = Some(l1::config(Vec::new()));
         edit_genesis(&mut genesis);
         // Pin only the synthetic finalized L1 receipts used by these release and export fixtures.
-        let recipient=address_from_public_key(&ml_dsa_65_keygen_from_seed(&[0x99;32]).public_key);
-        let lane=&genesis.external_lanes()[0];
-        let mut cases=vec![(1,ACCOUNT_RESERVE+1000),(2,lane.window_cap_atoms()),(1,lane.window_cap_atoms()+1),
-            (1,lane.window_cap_atoms_for_bps(100)+1),(2,lane.window_cap_atoms_for_bps(200)),(2,ACCOUNT_RESERVE+100)];
+        let recipient =
+            address_from_public_key(&ml_dsa_65_keygen_from_seed(&[0x99; 32]).public_key);
+        let lane = &genesis.external_lanes()[0];
+        let mut cases = vec![
+            (1, ACCOUNT_RESERVE + 1000),
+            (2, lane.window_cap_atoms()),
+            (1, lane.window_cap_atoms() + 1),
+            (1, lane.window_cap_atoms_for_bps(100) + 1),
+            (2, lane.window_cap_atoms_for_bps(200)),
+            (2, ACCOUNT_RESERVE + 100),
+        ];
         cases.extend([
-            (1, 1_000_000), (1, ACCOUNT_RESERVE + 100_000), (1, ACCOUNT_RESERVE + 2_000_000),
-            (2, ACCOUNT_RESERVE + 1_000), (2, 1_000), (3, 1_000),
+            (1, 1_000_000),
+            (1, ACCOUNT_RESERVE + 100_000),
+            (1, ACCOUNT_RESERVE + 2_000_000),
+            (2, ACCOUNT_RESERVE + 1_000),
+            (2, 1_000),
+            (3, 1_000),
         ]);
-        cases.extend((1..=5).map(|i|(i,ACCOUNT_RESERVE+100*i)));
-        let roots=cases.into_iter().map(|(nonce,amount)| {
-            let root=unsigned_lock_proof(&genesis,&recipient,&committee,nonce,amount).checkpoint_certificate.checkpoint.receipts_root;
-            l1::seal(8453,1000+nonce,root,604800).l1_receipts_root
-        }).collect();
-        genesis.external_lanes.as_mut().unwrap()[0].policy.settlement.as_mut().unwrap().finalized_receipts_roots = roots;
+        cases.extend((1..=5).map(|i| (i, ACCOUNT_RESERVE + 100 * i)));
+        let roots = cases
+            .into_iter()
+            .map(|(nonce, amount)| {
+                let root = unsigned_lock_proof(&genesis, &recipient, &committee, nonce, amount)
+                    .checkpoint_certificate
+                    .checkpoint
+                    .receipts_root;
+                l1::seal(8453, 1000 + nonce, root, 604800).l1_receipts_root
+            })
+            .collect();
+        genesis.external_lanes.as_mut().unwrap()[0]
+            .policy
+            .settlement
+            .as_mut()
+            .unwrap()
+            .finalized_receipts_roots = roots;
         genesis.validate().expect("lane genesis");
         committee.domain.chain = FastSwapChainDomainV1 {
             chain_id: genesis.chain_id.clone(),
@@ -1268,8 +1392,11 @@ pub(super) mod release_path {
         let amendment_file = data_dir.join("fastswap-bootstrap-amendment.unsigned.json");
         let signed_amendment_file = data_dir.join("fastswap-bootstrap-amendment.signed.json");
         let batch_file = data_dir.join("fastswap-bootstrap-batch.json");
-        fs::write(&payload_file, serde_json::to_vec_pretty(&payload).expect("payload json"))
-            .expect("write payload");
+        fs::write(
+            &payload_file,
+            serde_json::to_vec_pretty(&payload).expect("payload json"),
+        )
+        .expect("write payload");
         let validators = local_validator_ids(validator_count).expect("validator ids");
         create_fastswap_governance_bootstrap(FastSwapGovernanceBootstrapOptions {
             data_dir: data_dir.to_path_buf(),
@@ -1332,7 +1459,10 @@ pub(super) mod release_path {
     /// `Locked(nonce, holder, keccak(recipient), recipient, amount)`.
     /// A `0x` lane policy field as bytes.
     fn lane_bytes<const N: usize>(value: &str) -> [u8; N] {
-        hex_to_bytes(&value[2..]).expect("lane hex").try_into().expect("lane field length")
+        hex_to_bytes(&value[2..])
+            .expect("lane hex")
+            .try_into()
+            .expect("lane field length")
     }
 
     fn lock_proof(chain: &Chain, nonce: u64, amount: u64) -> EthereumExternalEventProofV1 {
@@ -1347,7 +1477,8 @@ pub(super) mod release_path {
         nonce: u64,
         amount: u64,
     ) -> EthereumExternalEventProofV1 {
-        let mut proof = unsigned_lock_proof(&chain.genesis, &chain.recipient, committee, nonce, amount);
+        let mut proof =
+            unsigned_lock_proof(&chain.genesis, &chain.recipient, committee, nonce, amount);
         let checkpoint = &proof.checkpoint_certificate.checkpoint;
         proof.checkpoint_certificate.votes = keys
             .iter()
@@ -1372,7 +1503,11 @@ pub(super) mod release_path {
     }
 
     fn unsigned_lock_proof(
-        genesis: &Genesis, recipient: &str, committee: &FastSwapCommitteeV1, nonce: u64, amount: u64,
+        genesis: &Genesis,
+        recipient: &str,
+        committee: &FastSwapCommitteeV1,
+        nonce: u64,
+        amount: u64,
     ) -> EthereumExternalEventProofV1 {
         let lane = &genesis.external_lanes()[0];
         let lock_contract = lane_bytes(&lane.policy.lock_contract_address);
@@ -1392,13 +1527,27 @@ pub(super) mod release_path {
         let topic_items: Vec<u8> = topics.iter().flat_map(|topic| rlp(0x80, topic)).collect();
         let log = rlp(
             0xc0,
-            &[rlp(0x80, &lock_contract), rlp(0xc0, &topic_items), rlp(0x80, &data)].concat(),
+            &[
+                rlp(0x80, &lock_contract),
+                rlp(0xc0, &topic_items),
+                rlp(0x80, &data),
+            ]
+            .concat(),
         );
         let receipt = rlp(
             0xc0,
-            &[rlp(0x80, &[1]), rlp(0x80, &[1]), rlp(0x80, &[0; 256]), rlp(0xc0, &log)].concat(),
+            &[
+                rlp(0x80, &[1]),
+                rlp(0x80, &[1]),
+                rlp(0x80, &[0; 256]),
+                rlp(0xc0, &log),
+            ]
+            .concat(),
         );
-        let leaf = rlp(0xc0, &[rlp(0x80, &[0x20, 0x80]), rlp(0x80, &receipt)].concat());
+        let leaf = rlp(
+            0xc0,
+            &[rlp(0x80, &[0x20, 0x80]), rlp(0x80, &receipt)].concat(),
+        );
         let checkpoint = EthereumFinalizedCheckpointV1 {
             schema_version: ETHEREUM_CHECKPOINT_SCHEMA_V1,
             pftl_domain: committee.domain.chain.clone(),
@@ -1406,7 +1555,7 @@ pub(super) mod release_path {
             route_config_digest: FastSwapOpaqueHashV1(lane.route_config_digest().expect("digest")),
             ethereum_chain_id: lane.policy.chain_id,
             block_number: 1_000 + nonce,
-            block_hash: keccak(&l1::seal(8453,1000+nonce,keccak(&leaf),604800).output_header),
+            block_hash: keccak(&l1::seal(8453, 1000 + nonce, keccak(&leaf), 604800).output_header),
             receipts_root: keccak(&leaf),
             observed_head_number: 2_000 + nonce,
             minimum_confirmations: 64,
@@ -1419,7 +1568,10 @@ pub(super) mod release_path {
         };
         EthereumExternalEventProofV1 {
             inbound: None,
-            checkpoint_certificate: EthereumCheckpointCertificateV1 { checkpoint, votes: vec![] },
+            checkpoint_certificate: EthereumCheckpointCertificateV1 {
+                checkpoint,
+                votes: vec![],
+            },
             receipt_proof: EthereumReceiptProofV1 {
                 transaction_index: 0,
                 receipt_rlp: receipt,
@@ -1441,7 +1593,14 @@ pub(super) mod release_path {
         amount: u64,
         sequence: u64,
     ) -> SignedAssetTransaction {
-        release_tx_with(chain, lane_id, nonce, amount, sequence, lock_proof(chain, nonce, amount))
+        release_tx_with(
+            chain,
+            lane_id,
+            nonce,
+            amount,
+            sequence,
+            lock_proof(chain, nonce, amount),
+        )
     }
 
     fn release_tx_with(
@@ -1467,7 +1626,12 @@ pub(super) mod release_path {
             sequence,
             operation: AssetTransactionOperation::ExternalLaneReleaseV1(
                 ExternalLaneReleaseOperationV1 {
-                    finality: Some(l1::seal(8453,1000+nonce,proof.checkpoint_certificate.checkpoint.receipts_root,604800)),
+                    finality: Some(l1::seal(
+                        8453,
+                        1000 + nonce,
+                        proof.checkpoint_certificate.checkpoint.receipts_root,
+                        604800,
+                    )),
                     submitter: faucet.address.clone(),
                     lane_id: lane_id.to_string(),
                     source_chain_id: 8453,
@@ -1570,7 +1734,11 @@ pub(super) mod release_path {
     ) -> PathBuf {
         let data_dir = data_dir.to_path_buf();
         let key_file = key_file.to_path_buf();
-        let height = NodeStore::new(&data_dir).read_chain_tip().expect("tip").height + 1;
+        let height = NodeStore::new(&data_dir)
+            .read_chain_tip()
+            .expect("tip")
+            .height
+            + 1;
         let proposer = block_proposer(BlockProposerOptions {
             data_dir: data_dir.clone(),
             block_height: height,
@@ -1592,40 +1760,47 @@ pub(super) mod release_path {
         })
         .expect("proposal");
         let certificate_file = data_dir.join(format!("{label}.certificate.json"));
-        let profile = NodeStore::new(&data_dir).read_genesis().unwrap().validator_profile.is_some();
+        let profile = NodeStore::new(&data_dir)
+            .read_genesis()
+            .unwrap()
+            .validator_profile
+            .is_some();
         let legacy = (!profile).then(|| {
-        let validator_count = NodeStore::new(&data_dir).read_genesis().expect("genesis").validator_count;
-        let vote_files = local_validator_ids(validator_count)
-            .expect("validator ids")
-            .into_iter()
-            .map(|validator| {
-                let vote_file = data_dir.join(format!("{label}.{validator}.vote.json"));
-                create_block_vote(BlockVoteOptions {
-                    data_dir: data_dir.clone(),
-                    verify_block_log: false,
-                    key_file: key_file.clone(),
-                    validator_id: Some(validator),
-                    batch_file: Some(batch_file.to_path_buf()),
-                    proposal_file: Some(proposal_file.clone()),
-                    timeout_certificate_file: None,
-                    block_height: Some(proposal.block_height),
-                    vote_file: vote_file.clone(),
+            let validator_count = NodeStore::new(&data_dir)
+                .read_genesis()
+                .expect("genesis")
+                .validator_count;
+            let vote_files = local_validator_ids(validator_count)
+                .expect("validator ids")
+                .into_iter()
+                .map(|validator| {
+                    let vote_file = data_dir.join(format!("{label}.{validator}.vote.json"));
+                    create_block_vote(BlockVoteOptions {
+                        data_dir: data_dir.clone(),
+                        verify_block_log: false,
+                        key_file: key_file.clone(),
+                        validator_id: Some(validator),
+                        batch_file: Some(batch_file.to_path_buf()),
+                        proposal_file: Some(proposal_file.clone()),
+                        timeout_certificate_file: None,
+                        block_height: Some(proposal.block_height),
+                        vote_file: vote_file.clone(),
+                    })
+                    .expect("block vote");
+                    vote_file
                 })
-                .expect("block vote");
-                vote_file
+                .collect();
+            aggregate_block_certificate(BlockCertificateOptions {
+                data_dir: data_dir.clone(),
+                verify_block_log: false,
+                batch_file: Some(batch_file.to_path_buf()),
+                proposal_file: Some(proposal_file),
+                timeout_certificate_file: None,
+                block_height: Some(proposal.block_height),
+                vote_files,
+                certificate_file: certificate_file.clone(),
             })
-            .collect();
-        aggregate_block_certificate(BlockCertificateOptions {
-            data_dir: data_dir.clone(),
-            verify_block_log: false,
-            batch_file: Some(batch_file.to_path_buf()),
-            proposal_file: Some(proposal_file),
-            timeout_certificate_file: None,
-            block_height: Some(proposal.block_height),
-            vote_files,
-            certificate_file: certificate_file.clone(),
-        })
-        .expect("block certificate")
+            .expect("block certificate")
         });
         tamper(&mut proposal);
         let consensus_proposal =
@@ -1652,7 +1827,8 @@ pub(super) mod release_path {
                     };
                     vote.signature.signature_hex = bytes_to_hex(
                         &postfiat_crypto_provider::signature::sign(
-                            postfiat_types::validator_profile::signer_scheme(&key.algorithm_id).unwrap(),
+                            postfiat_types::validator_profile::signer_scheme(&key.algorithm_id)
+                                .unwrap(),
                             &hex_to_bytes(&key.private_key_hex).expect("key hex"),
                             postfiat_ordering_fast::CONSENSUS_V2_VOTE_CONTEXT,
                             &postfiat_ordering_fast::consensus_v2_vote_signing_bytes(&vote)
@@ -1676,12 +1852,23 @@ pub(super) mod release_path {
         };
         let prepare_qc = qc(postfiat_types::ConsensusV2Phase::Prepare);
         let precommit_qc = qc(postfiat_types::ConsensusV2Phase::Precommit);
-        let commit = assemble_consensus_v2_commit(&data_dir, &proposal, consensus_proposal, None, prepare_qc, precommit_qc).expect("consensus v2 commit");
+        let commit = assemble_consensus_v2_commit(
+            &data_dir,
+            &proposal,
+            consensus_proposal,
+            None,
+            prepare_qc,
+            precommit_qc,
+        )
+        .expect("consensus v2 commit");
         let certificate = if let Some(mut certificate) = legacy {
             certificate.consensus_v2_commit = Some(commit);
             certificate
         } else {
-            VerifiedBlockCertificateFile::from_profile_commit(&data_dir, &proposal, commit).expect("profile block certificate").as_block_certificate_file().clone()
+            VerifiedBlockCertificateFile::from_profile_commit(&data_dir, &proposal, commit)
+                .expect("profile block certificate")
+                .as_block_certificate_file()
+                .clone()
         };
         write_block_certificate_file(&certificate_file, &certificate).expect("write certificate");
         certificate_file
@@ -1699,7 +1886,10 @@ pub(super) mod release_path {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains(&format!("mempool admission rejected `{code}`")), "{error}");
+        assert!(
+            error.contains(&format!("mempool admission rejected `{code}`")),
+            "{error}"
+        );
         let tx_file = chain.data_dir.join(format!("{label}.tx.json"));
         fs::write(&tx_file, serde_json::to_vec(tx).expect("tx json")).expect("write tx");
         let error = create_signed_asset_transaction_batch(SignedAssetTransactionBatchOptions {
@@ -1710,12 +1900,17 @@ pub(super) mod release_path {
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("rejected in batch dry-run at height") && error.contains(&format!(": {code} (")),
+            error.contains("rejected in batch dry-run at height")
+                && error.contains(&format!(": {code} (")),
             "{error}"
         );
     }
 
-    fn lane_page(data_dir: &Path, cursor: Option<u64>, limit: Option<usize>) -> io::Result<ExternalLaneInfoRow> {
+    fn lane_page(
+        data_dir: &Path,
+        cursor: Option<u64>,
+        limit: Option<usize>,
+    ) -> io::Result<ExternalLaneInfoRow> {
         let report = external_lane_info(ExternalLaneInfoOptions {
             data_dir: data_dir.to_path_buf(),
             lane_id: Some("base-erc20".to_string()),
@@ -1730,7 +1925,10 @@ pub(super) mod release_path {
 
     fn lane_info(data_dir: &Path) -> ExternalLaneInfoRow {
         let row = lane_page(data_dir, None, None).expect("lane info");
-        assert!(row.state.releases.is_empty(), "records are paged, not in the state");
+        assert!(
+            row.state.releases.is_empty(),
+            "records are paged, not in the state"
+        );
         row
     }
 
@@ -1754,13 +1952,22 @@ pub(super) mod release_path {
         // The recipient is a destination address and the amount is counted.
         assert_eq!(
             asset_transaction_destination_addresses(&tx),
-            vec![("external_lane_release_v1.recipient", chain.recipient.as_str())]
+            vec![(
+                "external_lane_release_v1.recipient",
+                chain.recipient.as_str()
+            )]
         );
-        assert_eq!(crate::mempool_proposals::asset_transaction_amount(&tx), amount);
+        assert_eq!(
+            crate::mempool_proposals::asset_transaction_amount(&tx),
+            amount
+        );
         let receipt = admit_and_apply(&chain, &tx, "release");
         assert!(receipt.accepted, "{receipt:?}");
         let ledger = store.read_ledger().expect("ledger");
-        assert_eq!(ledger.account(&chain.recipient).expect("recipient").balance, amount);
+        assert_eq!(
+            ledger.account(&chain.recipient).expect("recipient").balance,
+            amount
+        );
         let info = lane_info(&chain.data_dir);
         assert_eq!(info.state.released_atoms, amount);
         assert_eq!(info.remainder_atoms, LANE_RESERVED_ATOMS - amount);
@@ -1776,9 +1983,18 @@ pub(super) mod release_path {
         // 2. The same Lock again, 3. a Lock above the window cap and 4. a
         // lane genesis never configured are refused without state change.
         let refusals = [
-            (release_tx(&chain, "base-erc20", 1, amount, 2), "external_lane_nonce_already_released"),
-            (release_tx(&chain, "base-erc20", 2, cap, 2), "external_lane_window_cap_exceeded"),
-            (release_tx(&chain, "other-lane", 3, amount, 2), "external_lane_not_configured"),
+            (
+                release_tx(&chain, "base-erc20", 1, amount, 2),
+                "external_lane_nonce_already_released",
+            ),
+            (
+                release_tx(&chain, "base-erc20", 2, cap, 2),
+                "external_lane_window_cap_exceeded",
+            ),
+            (
+                release_tx(&chain, "other-lane", 3, amount, 2),
+                "external_lane_not_configured",
+            ),
         ];
         for (index, (tx, code)) in refusals.iter().enumerate() {
             let lane_before = lane_info(&chain.data_dir).state;
@@ -1803,14 +2019,18 @@ pub(super) mod release_path {
     #[test]
     fn pruned_lane_survives_a_snapshot_round_trip_and_a_replay() {
         let chain = lane_chain_with_window("release-prune", 2);
-        let amounts: Vec<u64> = (1..=5_u64).map(|nonce| ACCOUNT_RESERVE + 100 * nonce).collect();
+        let amounts: Vec<u64> = (1..=5_u64)
+            .map(|nonce| ACCOUNT_RESERVE + 100 * nonce)
+            .collect();
         for (index, amount) in amounts.iter().enumerate() {
             let nonce = index as u64 + 1;
             let tx = release_tx(&chain, "base-erc20", nonce, *amount, nonce);
             let receipt = admit_and_apply(&chain, &tx, &format!("prune-{nonce}"));
             assert!(receipt.accepted, "{receipt:?}");
         }
-        let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
+        let ledger = NodeStore::new(&chain.data_dir)
+            .read_ledger()
+            .expect("ledger");
         let lane = ledger.external_lanes[0].clone();
         assert!(lane.pruned_release_count > 0, "{lane:?}");
         assert_eq!(lane.release_count(), Some(5));
@@ -1818,7 +2038,9 @@ pub(super) mod release_path {
         assert_eq!(lane.released_atoms, amounts.iter().sum::<u64>());
         assert_eq!(
             lane.pruned_released_atoms,
-            amounts[..lane.pruned_release_count as usize].iter().sum::<u64>()
+            amounts[..lane.pruned_release_count as usize]
+                .iter()
+                .sum::<u64>()
         );
         lane.validate_against_genesis(&chain.genesis.external_lanes()[0])
             .expect("pruned lane");
@@ -1883,11 +2105,19 @@ pub(super) mod release_path {
         // The committee bootstrap is block 1, the releases blocks 2 to 6.
         let chain = lane_chain_with("checkpoint-prune", 2, Some(6), 4);
         for nonce in 1..=5_u64 {
-            let tx = release_tx(&chain, "base-erc20", nonce, ACCOUNT_RESERVE + 100 * nonce, nonce);
+            let tx = release_tx(
+                &chain,
+                "base-erc20",
+                nonce,
+                ACCOUNT_RESERVE + 100 * nonce,
+                nonce,
+            );
             let receipt = admit_and_apply_with(&chain, &tx, &format!("prune-{nonce}"), nonce == 5);
             assert!(receipt.accepted, "{receipt:?}");
         }
-        let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
+        let ledger = NodeStore::new(&chain.data_dir)
+            .read_ledger()
+            .expect("ledger");
         let lane = ledger.external_lanes[0].clone();
         assert!(lane.pruned_release_count > 0, "{lane:?}");
         assert!(lane.pruned_release_history_root.is_some(), "{lane:?}");
@@ -1947,12 +2177,21 @@ pub(super) mod release_path {
     fn released_chain(label: &str) -> (Chain, u64) {
         let chain = lane_chain(label);
         for (sequence, nonce) in [(1_u64, 1_u64), (2, 2)] {
-            let tx = release_tx(&chain, "base-erc20", nonce, ACCOUNT_RESERVE + 100 * nonce, sequence);
+            let tx = release_tx(
+                &chain,
+                "base-erc20",
+                nonce,
+                ACCOUNT_RESERVE + 100 * nonce,
+                sequence,
+            );
             let receipt = admit_and_apply(&chain, &tx, &format!("release-{nonce}"));
             assert!(receipt.accepted, "{receipt:?}");
         }
         let info = lane_info(&chain.data_dir);
-        assert_eq!(info.state.released_lock_nonces, [1_u64, 2].into_iter().collect());
+        assert_eq!(
+            info.state.released_lock_nonces,
+            [1_u64, 2].into_iter().collect()
+        );
         assert_eq!(info.release_count, 2);
         let height = read_chain_tip_or_reconstruct_for_genesis(
             &NodeStore::new(&chain.data_dir),
@@ -2016,13 +2255,19 @@ pub(super) mod release_path {
         let first = lane_page(&chain.data_dir, None, Some(1)).expect("first page");
         assert_eq!(nonces(&first), vec![(1, 2)]);
         assert_eq!(first.next_release_cursor, Some(1));
-        let second = lane_page(&chain.data_dir, first.next_release_cursor, Some(1)).expect("second page");
+        let second =
+            lane_page(&chain.data_dir, first.next_release_cursor, Some(1)).expect("second page");
         assert_eq!(nonces(&second), vec![(0, 1)]);
         assert_eq!(second.next_release_cursor, None);
         assert_eq!(first.state, second.state);
         for limit in [0, EXTERNAL_LANE_RELEASE_PAGE_SIZE + 1] {
-            let error = lane_page(&chain.data_dir, None, Some(limit)).unwrap_err().to_string();
-            assert!(error.contains("release limit must be between 1 and"), "{error}");
+            let error = lane_page(&chain.data_dir, None, Some(limit))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("release limit must be between 1 and"),
+                "{error}"
+            );
         }
         let _ = fs::remove_dir_all(&chain.data_dir);
     }
@@ -2036,10 +2281,14 @@ pub(super) mod release_path {
         let checkpoint = prune_through(&chain.data_dir, 1, height).expect("prune");
         assert_eq!(checkpoint.ledger.external_lanes[0].releases.len(), 2);
         let restored = assert_snapshot_restores_lane(&chain.data_dir, "checkpoint");
-        let restored_checkpoint = read_history_checkpoint_state_optional(&NodeStore::new(&restored))
-            .expect("restored checkpoint")
-            .expect("snapshot carries the checkpoint");
-        assert_eq!(restored_checkpoint.ledger.external_lanes, checkpoint.ledger.external_lanes);
+        let restored_checkpoint =
+            read_history_checkpoint_state_optional(&NodeStore::new(&restored))
+                .expect("restored checkpoint")
+                .expect("snapshot carries the checkpoint");
+        assert_eq!(
+            restored_checkpoint.ledger.external_lanes,
+            checkpoint.ledger.external_lanes
+        );
         for dir in [chain.data_dir, full, restored] {
             let _ = fs::remove_dir_all(dir);
         }
@@ -2055,10 +2304,13 @@ pub(super) mod release_path {
                 ledger.external_lanes[0].releases[0].recipient =
                     "pfexternallane000000000000000000000009".to_string();
             }),
-            ("reserves 300000005 atoms, but genesis reserves 300000000", |ledger| {
-                ledger.external_lanes[0].reserved_atoms += 5;
-                ledger.accounts[0].balance -= 5;
-            }),
+            (
+                "reserves 300000005 atoms, but genesis reserves 300000000",
+                |ledger| {
+                    ledger.external_lanes[0].reserved_atoms += 5;
+                    ledger.accounts[0].balance -= 5;
+                },
+            ),
             ("but its recorded releases sum to", |ledger| {
                 let lane = &mut ledger.external_lanes[0];
                 lane.released_atoms += 5;
@@ -2123,7 +2375,8 @@ pub(super) mod release_path {
             .to_string();
             assert!(!restored_dir.exists());
             assert!(
-                error.contains("snapshot ledger external lane `base-erc20`") && error.contains(needle),
+                error.contains("snapshot ledger external lane `base-erc20`")
+                    && error.contains(needle),
                 "{needle}: {error}"
             );
         }
@@ -2142,7 +2395,9 @@ pub(super) mod release_path {
 
     fn faucet_sequence(chain: &Chain) -> u64 {
         let faucet = read_transfer_key_file(&chain.data_dir, None).expect("faucet key");
-        let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
+        let ledger = NodeStore::new(&chain.data_dir)
+            .read_ledger()
+            .expect("ledger");
         ledger.account(&faucet.address).expect("faucet").sequence + 1
     }
 
@@ -2191,7 +2446,8 @@ pub(super) mod release_path {
         )
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         fs::write(&amendment_file, serde_json::to_vec_pretty(&amendment)?)?;
-        let receipts = sign_and_apply_governance(chain, amendment_file, signers, &format!("cap-{tag}"))?;
+        let receipts =
+            sign_and_apply_governance(chain, amendment_file, signers, &format!("cap-{tag}"))?;
         Ok((amendment, receipts))
     }
 
@@ -2257,18 +2513,39 @@ pub(super) mod release_path {
         assert_eq!(threshold, 3, "⌊2 × 4 / 3⌋ + 1");
         let without_last = validators[..3].to_vec();
         for (label, declared, quorum, signers) in [
-            ("quorum 1, one signature", validators.clone(), 1, validators[..1].to_vec()),
-            ("quorum below the threshold", validators.clone(), 2, validators[..2].to_vec()),
-            ("a set without an active validator", without_last.clone(), 3, without_last.clone()),
+            (
+                "quorum 1, one signature",
+                validators.clone(),
+                1,
+                validators[..1].to_vec(),
+            ),
+            (
+                "quorum below the threshold",
+                validators.clone(),
+                2,
+                validators[..2].to_vec(),
+            ),
+            (
+                "a set without an active validator",
+                without_last.clone(),
+                3,
+                without_last.clone(),
+            ),
         ] {
             let outcome = try_govern_release_cap(&chain, 0, &declared, quorum, &signers);
             match &outcome {
                 Err(error) => assert!(
-                    error.to_string().contains("external_lane_release_cap_authority_invalid")
-                        || error.to_string().contains("does not match the old active registry"),
+                    error
+                        .to_string()
+                        .contains("external_lane_release_cap_authority_invalid")
+                        || error
+                            .to_string()
+                            .contains("does not match the old active registry"),
                     "{label}: {error}"
                 ),
-                Ok((_, receipts)) => panic!("{label}: cap amendment reached the block: {receipts:?}"),
+                Ok((_, receipts)) => {
+                    panic!("{label}: cap amendment reached the block: {receipts:?}")
+                }
             }
             let info = lane_info(&chain.data_dir);
             assert_eq!(info.release_cap.active_cap_bps, 200, "{label}: cap changed");
@@ -2298,17 +2575,30 @@ pub(super) mod release_path {
         let below = THRESHOLD - 1;
         match try_govern_release_cap(&chain, 100, &validators, below, &validators[..below]) {
             Err(error) => {
-                assert!(error.to_string().contains("external_lane_release_cap_authority_invalid"), "{error}")
+                assert!(
+                    error
+                        .to_string()
+                        .contains("external_lane_release_cap_authority_invalid"),
+                    "{error}"
+                )
             }
             Ok((_, receipts)) => panic!("quorum {below} reached the block: {receipts:?}"),
         }
         let info = lane_info(&chain.data_dir);
-        assert_eq!((info.release_cap.active_cap_bps, info.release_cap.active), (200, None));
+        assert_eq!(
+            (info.release_cap.active_cap_bps, info.release_cap.active),
+            (200, None)
+        );
 
         // Quorum 5, five signatures: accepted, the lower cap applies at once.
-        let (amendment, receipts) =
-            try_govern_release_cap(&chain, 100, &validators, THRESHOLD, &validators[..THRESHOLD])
-                .expect("five of six admitted");
+        let (amendment, receipts) = try_govern_release_cap(
+            &chain,
+            100,
+            &validators,
+            THRESHOLD,
+            &validators[..THRESHOLD],
+        )
+        .expect("five of six admitted");
         assert!(receipts[0].accepted, "{receipts:?}");
         assert_eq!((amendment.quorum, amendment.support.len()), (5, 5));
         let info = lane_info(&chain.data_dir);
@@ -2325,15 +2615,33 @@ pub(super) mod release_path {
         // Emergency halt by five of six, validator-0 offline: the next block
         // refuses a release, and the lane does not change.
         let (halt, receipts) =
-            try_govern_release_cap(&chain, 0, &validators, THRESHOLD, &validators[1..]).expect("halt admitted");
+            try_govern_release_cap(&chain, 0, &validators, THRESHOLD, &validators[1..])
+                .expect("halt admitted");
         assert!(receipts[0].accepted, "{receipts:?}");
         assert!(!halt.support.contains(&validators[0]));
         let info = lane_info(&chain.data_dir);
-        assert_eq!((info.release_cap.active_cap_bps, info.window_cap_atoms), (0, 0));
-        let release = release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 100, faucet_sequence(&chain));
-        refused_everywhere(&chain, &release, "external_lane_window_cap_exceeded", "six-halt");
+        assert_eq!(
+            (info.release_cap.active_cap_bps, info.window_cap_atoms),
+            (0, 0)
+        );
+        let release = release_tx(
+            &chain,
+            "base-erc20",
+            1,
+            ACCOUNT_RESERVE + 100,
+            faucet_sequence(&chain),
+        );
+        refused_everywhere(
+            &chain,
+            &release,
+            "external_lane_window_cap_exceeded",
+            "six-halt",
+        );
         assert_eq!(lane_info(&chain.data_dir).state, info.state);
-        assert_eq!(postfiat_types::external_lane_amendment_threshold(validators.len()), THRESHOLD);
+        assert_eq!(
+            postfiat_types::external_lane_amendment_threshold(validators.len()),
+            THRESHOLD
+        );
         let _ = fs::remove_dir_all(chain.data_dir);
     }
 
@@ -2348,7 +2656,13 @@ pub(super) mod release_path {
         let store = NodeStore::new(&chain.data_dir);
         let ledger = store.read_ledger().expect("ledger");
         let height = tip_height(&chain) + 1;
-        let over = release_tx(&chain, "base-erc20", 1, lane.window_cap_atoms() + 1, faucet_sequence(&chain));
+        let over = release_tx(
+            &chain,
+            "base-erc20",
+            1,
+            lane.window_cap_atoms() + 1,
+            faucet_sequence(&chain),
+        );
         let payer = over.unsigned.source.clone();
         let mut batch = TransactionBatch::new("release-cap-fee", Vec::new());
         batch.asset_transactions.push(over);
@@ -2365,8 +2679,10 @@ pub(super) mod release_path {
             (unactivated, "external_lane_window_cap_exceeded", 0),
             (activated, "tec_external_lane_window_cap_exceeded", 1_000),
         ] {
-            let compatibility =
-                asset_execution_compatibility_for_genesis_and_governance(&chain.genesis, &governance);
+            let compatibility = asset_execution_compatibility_for_genesis_and_governance(
+                &chain.genesis,
+                &governance,
+            );
             let mut after = ledger.clone();
             let receipts = execute_transparent_batch(
                 &chain.genesis,
@@ -2376,9 +2692,19 @@ pub(super) mod release_path {
                 height,
                 compatibility,
             );
-            assert_eq!((receipts[0].code.as_str(), receipts[0].fee_burned), (code, burned), "{receipts:?}");
-            assert_eq!(after.external_lanes, ledger.external_lanes, "{code}: lane or Lock nonce changed");
-            let (was, now) = (ledger.account(&payer).expect("payer"), after.account(&payer).expect("payer"));
+            assert_eq!(
+                (receipts[0].code.as_str(), receipts[0].fee_burned),
+                (code, burned),
+                "{receipts:?}"
+            );
+            assert_eq!(
+                after.external_lanes, ledger.external_lanes,
+                "{code}: lane or Lock nonce changed"
+            );
+            let (was, now) = (
+                ledger.account(&payer).expect("payer"),
+                after.account(&payer).expect("payer"),
+            );
             assert_eq!(now.balance, was.balance - burned, "{code}");
             assert_eq!(now.sequence, was.sequence + u64::from(burned > 0), "{code}");
         }
@@ -2394,7 +2720,10 @@ pub(super) mod release_path {
         let (restore_id, restore_height) = govern_release_cap(&chain, 200);
         let info = lane_info(&chain.data_dir);
         assert_eq!(info.release_cap.active_cap_bps, 0);
-        assert_eq!(info.release_cap.pending.map(|change| change.amendment_id), Some(restore_id));
+        assert_eq!(
+            info.release_cap.pending.map(|change| change.amendment_id),
+            Some(restore_id)
+        );
 
         // The same halt again, in a later slot: a new amendment.
         let (fresh_id, fresh_height) = govern_release_cap(&chain, 0);
@@ -2417,8 +2746,19 @@ pub(super) mod release_path {
             apply_one_transfer(&chain.data_dir, &format!("pfexternallanehalt{filler:020}"));
         }
         assert_eq!(lane_info(&chain.data_dir).release_cap.active_cap_bps, 0);
-        let release = release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 100, faucet_sequence(&chain));
-        refused_everywhere(&chain, &release, "external_lane_window_cap_exceeded", "halt-held");
+        let release = release_tx(
+            &chain,
+            "base-erc20",
+            1,
+            ACCOUNT_RESERVE + 100,
+            faucet_sequence(&chain),
+        );
+        refused_everywhere(
+            &chain,
+            &release,
+            "external_lane_window_cap_exceeded",
+            "halt-held",
+        );
         let _ = fs::remove_dir_all(chain.data_dir);
     }
 
@@ -2446,10 +2786,27 @@ pub(super) mod release_path {
         assert_eq!(info.release_cap.pending, None);
         assert_eq!(info.window_cap_atoms, lowered);
         let lane_before = info.state;
-        let over = release_tx(&chain, "base-erc20", 1, lowered + 1, faucet_sequence(&chain));
-        refused_everywhere(&chain, &over, "external_lane_window_cap_exceeded", "cap-over");
+        let over = release_tx(
+            &chain,
+            "base-erc20",
+            1,
+            lowered + 1,
+            faucet_sequence(&chain),
+        );
+        refused_everywhere(
+            &chain,
+            &over,
+            "external_lane_window_cap_exceeded",
+            "cap-over",
+        );
         assert_eq!(lane_info(&chain.data_dir).state, lane_before);
-        let below = release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 100, faucet_sequence(&chain));
+        let below = release_tx(
+            &chain,
+            "base-erc20",
+            1,
+            ACCOUNT_RESERVE + 100,
+            faucet_sequence(&chain),
+        );
         let receipt = admit_and_apply(&chain, &below, "cap-below");
         assert!(receipt.accepted, "{receipt:?}");
 
@@ -2458,7 +2815,13 @@ pub(super) mod release_path {
         let effective = raise_height + 7 * 4;
         let info = lane_info(&chain.data_dir);
         assert_eq!(info.release_cap.active_cap_bps, 100);
-        assert_eq!(info.release_cap.active.as_ref().map(|c| c.amendment_id.as_str()), Some(lower_id.as_str()));
+        assert_eq!(
+            info.release_cap
+                .active
+                .as_ref()
+                .map(|c| c.amendment_id.as_str()),
+            Some(lower_id.as_str())
+        );
         assert_eq!(
             info.release_cap.pending,
             Some(ExternalLaneReleaseCapChange {
@@ -2467,13 +2830,24 @@ pub(super) mod release_path {
                 effective_height: effective,
             })
         );
-        let at_raised = |chain: &Chain| release_tx(chain, "base-erc20", 2, raised, faucet_sequence(chain));
-        refused_everywhere(&chain, &at_raised(&chain), "external_lane_window_cap_exceeded", "cap-early");
+        let at_raised =
+            |chain: &Chain| release_tx(chain, "base-erc20", 2, raised, faucet_sequence(chain));
+        refused_everywhere(
+            &chain,
+            &at_raised(&chain),
+            "external_lane_window_cap_exceeded",
+            "cap-early",
+        );
         let mut filler = 0;
         while tip_height(&chain) + 1 < effective {
             if tip_height(&chain) + 2 == effective {
                 // The last block before the delay ends holds the lowered cap.
-                refused_everywhere(&chain, &at_raised(&chain), "external_lane_window_cap_exceeded", "cap-last");
+                refused_everywhere(
+                    &chain,
+                    &at_raised(&chain),
+                    "external_lane_window_cap_exceeded",
+                    "cap-last",
+                );
             }
             filler += 1;
             apply_one_transfer(&chain.data_dir, &format!("pfexternallanecap{filler:020}"));
@@ -2482,7 +2856,10 @@ pub(super) mod release_path {
         assert_eq!(tip_height(&chain) + 1, effective);
         let info = lane_info(&chain.data_dir);
         assert_eq!(info.release_cap.active_cap_bps, 200);
-        assert_eq!(info.release_cap.active.map(|c| c.amendment_id), Some(raise_id));
+        assert_eq!(
+            info.release_cap.active.map(|c| c.amendment_id),
+            Some(raise_id)
+        );
         assert_eq!(info.release_cap.pending, None);
         let receipt = admit_and_apply(&chain, &at_raised(&chain), "cap-after");
         assert!(receipt.accepted, "{receipt:?}");
@@ -2493,7 +2870,10 @@ pub(super) mod release_path {
         })
         .expect("replay from genesis through the amended caps");
         let restored = assert_snapshot_restores_lane(&chain.data_dir, "release-cap");
-        assert_eq!(lane_info(&restored).release_cap, lane_info(&chain.data_dir).release_cap);
+        assert_eq!(
+            lane_info(&restored).release_cap,
+            lane_info(&chain.data_dir).release_cap
+        );
 
         // The lane rule reads the amendments: without the raise, the last
         // window is above the lowered cap.
@@ -2502,12 +2882,17 @@ pub(super) mod release_path {
         let mut governance = store.read_governance().expect("governance");
         validate_external_lanes_match_genesis(&chain.genesis, &ledger, &governance, "governed")
             .expect("windows within the governed caps");
-        governance.amendments.retain(|amendment| amendment.value != 200);
+        governance
+            .amendments
+            .retain(|amendment| amendment.value != 200);
         let error =
             validate_external_lanes_match_genesis(&chain.genesis, &ledger, &governance, "unraised")
                 .unwrap_err()
                 .to_string();
-        assert!(error.contains(&format!("above the cap {lowered}")), "{error}");
+        assert!(
+            error.contains(&format!("above the cap {lowered}")),
+            "{error}"
+        );
         for dir in [chain.data_dir, restored] {
             let _ = fs::remove_dir_all(dir);
         }
@@ -2535,9 +2920,18 @@ pub(super) mod release_path {
         (committee, keys)
     }
 
-    fn committee_move(chain: &Chain, lane_id: &str, epoch: u64, root: &[u8; 48], value: u32) -> GovernanceAmendment {
+    fn committee_move(
+        chain: &Chain,
+        lane_id: &str,
+        epoch: u64,
+        root: &[u8; 48],
+        value: u32,
+    ) -> GovernanceAmendment {
         GovernanceAmendment {
-            amendment_id: format!("move-{lane_id}-{epoch}-{value}-{}", bytes_to_hex(&root[..4])),
+            amendment_id: format!(
+                "move-{lane_id}-{epoch}-{value}-{}",
+                bytes_to_hex(&root[..4])
+            ),
             chain_id: chain.genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&chain.genesis),
             protocol_version: chain.genesis.protocol_version,
@@ -2568,33 +2962,68 @@ pub(super) mod release_path {
         let (epoch2, _) = second_committee(&chain);
         let root1 = chain.committee.domain.committee_root.0;
         let root2 = epoch2.domain.committee_root.0;
-        let code = |governance: &GovernanceState, ledger: Option<&LedgerState>, amendment: &GovernanceAmendment| {
-            external_lane_committee_amendment_rejection(governance, ledger, Some(chain.genesis.external_lanes()), amendment)
-                .map(|(code, _)| code)
+        let code = |governance: &GovernanceState,
+                    ledger: Option<&LedgerState>,
+                    amendment: &GovernanceAmendment| {
+            external_lane_committee_amendment_rejection(
+                governance,
+                ledger,
+                Some(chain.genesis.external_lanes()),
+                amendment,
+            )
+            .map(|(code, _)| code)
         };
         let valid = committee_move(&chain, "base-erc20", 2, &root2, 2);
         // Before epoch 2 is registered, the move binds no committee.
-        assert_eq!(code(&governance, Some(&ledger), &valid), Some("external_lane_committee_binding_mismatch"));
+        assert_eq!(
+            code(&governance, Some(&ledger), &valid),
+            Some("external_lane_committee_binding_mismatch")
+        );
         ledger.fastswap_committees.push(epoch2.clone());
         assert_eq!(code(&governance, Some(&ledger), &valid), None);
         for (amendment, expected) in [
             // A forged root, or a value naming another epoch than the binding.
-            (committee_move(&chain, "base-erc20", 2, &[0x55; 48], 2), "external_lane_committee_binding_mismatch"),
-            (committee_move(&chain, "base-erc20", 2, &root2, 3), "external_lane_committee_binding_mismatch"),
-            (committee_move(&chain, "other-lane", 2, &root2, 2), "external_lane_not_configured"),
+            (
+                committee_move(&chain, "base-erc20", 2, &[0x55; 48], 2),
+                "external_lane_committee_binding_mismatch",
+            ),
+            (
+                committee_move(&chain, "base-erc20", 2, &root2, 3),
+                "external_lane_committee_binding_mismatch",
+            ),
+            (
+                committee_move(&chain, "other-lane", 2, &root2, 2),
+                "external_lane_not_configured",
+            ),
             // Epoch 1 is registered but no longer the newest committee.
-            (committee_move(&chain, "base-erc20", 1, &root1, 1), "external_lane_committee_not_current"),
+            (
+                committee_move(&chain, "base-erc20", 1, &root1, 1),
+                "external_lane_committee_not_current",
+            ),
         ] {
-            assert_eq!(code(&governance, Some(&ledger), &amendment), Some(expected), "{}", amendment.kind);
+            assert_eq!(
+                code(&governance, Some(&ledger), &amendment),
+                Some(expected),
+                "{}",
+                amendment.kind
+            );
         }
-        assert_eq!(code(&governance, None, &valid), Some("external_lane_committee_ledger_unavailable"));
+        assert_eq!(
+            code(&governance, None, &valid),
+            Some("external_lane_committee_ledger_unavailable")
+        );
         let mut fenced = ledger.clone();
-        fenced.fast_lane_prepare_fences.push(postfiat_types::FastLanePrepareFenceV1 {
-            committee_epoch: 2,
-            policy_epoch: 1,
-            finalized_primary_height: 1,
-        });
-        assert_eq!(code(&governance, Some(&fenced), &valid), Some("external_lane_committee_not_current"));
+        fenced
+            .fast_lane_prepare_fences
+            .push(postfiat_types::FastLanePrepareFenceV1 {
+                committee_epoch: 2,
+                policy_epoch: 1,
+                finalized_primary_height: 1,
+            });
+        assert_eq!(
+            code(&governance, Some(&fenced), &valid),
+            Some("external_lane_committee_not_current")
+        );
         // Block execution refuses a forged move with the same code.
         let forged = committee_move(&chain, "base-erc20", 2, &[0x55; 48], 2);
         let receipts = execute_governance_batch(
@@ -2604,7 +3033,10 @@ pub(super) mod release_path {
             &GovernanceActionBatch::new("forged-move", vec![forged]),
             5,
         );
-        assert_eq!(receipts[0].code, "external_lane_committee_binding_mismatch", "{receipts:?}");
+        assert_eq!(
+            receipts[0].code, "external_lane_committee_binding_mismatch",
+            "{receipts:?}"
+        );
         // A second move to the same epoch is refused.
         let receipts = execute_governance_batch(
             &mut governance,
@@ -2615,13 +3047,20 @@ pub(super) mod release_path {
         );
         assert!(receipts[0].accepted, "{receipts:?}");
         let again = committee_move(&chain, "base-erc20", 2, &root2, 2);
-        let again = GovernanceAmendment { amendment_id: "again".to_string(), ..again };
-        assert_eq!(code(&governance, Some(&ledger), &again), Some("external_lane_committee_epoch_not_advanced"));
+        let again = GovernanceAmendment {
+            amendment_id: "again".to_string(),
+            ..again
+        };
+        assert_eq!(
+            code(&governance, Some(&ledger), &again),
+            Some("external_lane_committee_epoch_not_advanced")
+        );
         let _ = fs::remove_dir_all(&chain.data_dir);
     }
 
     #[test]
-    fn committee_move_needs_the_active_set_its_slot_and_a_configured_lane_at_admission_and_execution() {
+    fn committee_move_needs_the_active_set_its_slot_and_a_configured_lane_at_admission_and_execution(
+    ) {
         let chain = lane_chain("committee-move-authority");
         let store = NodeStore::new(&chain.data_dir);
         let mut governance = store.read_governance().expect("governance");
@@ -2632,21 +3071,40 @@ pub(super) mod release_path {
         let active = local_validator_ids(4).expect("validators");
         let valid = committee_move(&chain, "base-erc20", 2, &root2, 2);
         let admit = |amendment: &GovernanceAmendment, slot: u64| {
-            verify_external_lane_amendment_admission(&chain.genesis, &governance, &active, amendment, slot)
-                .err()
-                .map(|error| error.to_string())
+            verify_external_lane_amendment_admission(
+                &chain.genesis,
+                &governance,
+                &active,
+                amendment,
+                slot,
+            )
+            .err()
+            .map(|error| error.to_string())
         };
-        let one_signer = GovernanceAmendment { quorum: 1, support: active[..1].to_vec(), ..valid.clone() };
+        let one_signer = GovernanceAmendment {
+            quorum: 1,
+            support: active[..1].to_vec(),
+            ..valid.clone()
+        };
         let three_of_three = GovernanceAmendment {
             validators: active[..3].to_vec(),
             support: active[..3].to_vec(),
             ..valid.clone()
         };
-        let other_slot = GovernanceAmendment { activation_height: 4, ..valid.clone() };
+        let other_slot = GovernanceAmendment {
+            activation_height: 4,
+            ..valid.clone()
+        };
         let other_lane = committee_move(&chain, "other-lane", 2, &root2, 2);
         for (amendment, expected) in [
-            (&one_signer, "external_lane_committee_move_authority_invalid"),
-            (&three_of_three, "external_lane_committee_move_authority_invalid"),
+            (
+                &one_signer,
+                "external_lane_committee_move_authority_invalid",
+            ),
+            (
+                &three_of_three,
+                "external_lane_committee_move_authority_invalid",
+            ),
             (&other_slot, "external_lane_committee_move_slot_invalid"),
             (&other_lane, "external_lane_not_configured"),
         ] {
@@ -2655,8 +3113,14 @@ pub(super) mod release_path {
         }
         assert_eq!(admit(&valid, 5), None);
         for (amendment, expected) in [
-            (&one_signer, "external_lane_committee_move_authority_invalid"),
-            (&three_of_three, "external_lane_committee_move_authority_invalid"),
+            (
+                &one_signer,
+                "external_lane_committee_move_authority_invalid",
+            ),
+            (
+                &three_of_three,
+                "external_lane_committee_move_authority_invalid",
+            ),
             (&other_slot, "external_lane_committee_move_slot_invalid"),
             (&other_lane, "external_lane_not_configured"),
         ] {
@@ -2701,20 +3165,48 @@ pub(super) mod release_path {
         let (epoch2, _) = second_committee(&chain);
         let root1 = chain.committee.domain.committee_root.0;
         for (kind, value, expected) in [
-            ("external_lane_committee_epoch_v1:base-erc20".to_string(), 2, "invalid_external_lane_committee_move"),
-            (postfiat_types::external_lane_committee_amendment_kind("base-erc20", 2, &epoch2.domain.committee_root.0), 2, "external_lane_committee_binding_mismatch"),
+            (
+                "external_lane_committee_epoch_v1:base-erc20".to_string(),
+                2,
+                "invalid_external_lane_committee_move",
+            ),
+            (
+                postfiat_types::external_lane_committee_amendment_kind(
+                    "base-erc20",
+                    2,
+                    &epoch2.domain.committee_root.0,
+                ),
+                2,
+                "external_lane_committee_binding_mismatch",
+            ),
             // The genesis policy already names epoch 1.
-            (postfiat_types::external_lane_committee_amendment_kind("base-erc20", 1, &root1), 1, "external_lane_committee_epoch_not_advanced"),
+            (
+                postfiat_types::external_lane_committee_amendment_kind("base-erc20", 1, &root1),
+                1,
+                "external_lane_committee_epoch_not_advanced",
+            ),
         ] {
-            let error = ratify_at(kind.clone(), value, slot).expect_err("move ratified").to_string();
+            let error = ratify_at(kind.clone(), value, slot)
+                .expect_err("move ratified")
+                .to_string();
             assert!(error.contains(expected), "{kind}: {error}");
         }
         // The immediate lifecycle names no proposal slot.
         activate_committee(&chain, &epoch2);
-        let kind = postfiat_types::external_lane_committee_amendment_kind("base-erc20", 2, &epoch2.domain.committee_root.0);
-        let error = ratify_at(kind.clone(), 2, 0).expect_err("immediate move ratified").to_string();
-        assert!(error.contains("external_lane_committee_move_slot_invalid"), "{error}");
-        let amendment = ratify_at(kind.clone(), 2, tip_height(&chain) + 1).expect("move at its slot");
+        let kind = postfiat_types::external_lane_committee_amendment_kind(
+            "base-erc20",
+            2,
+            &epoch2.domain.committee_root.0,
+        );
+        let error = ratify_at(kind.clone(), 2, 0)
+            .expect_err("immediate move ratified")
+            .to_string();
+        assert!(
+            error.contains("external_lane_committee_move_slot_invalid"),
+            "{error}"
+        );
+        let amendment =
+            ratify_at(kind.clone(), 2, tip_height(&chain) + 1).expect("move at its slot");
         assert_eq!(amendment.activation_height, tip_height(&chain) + 1);
         // The same move requested for a later slot is a new amendment.
         let later = ratify_at(kind, 2, tip_height(&chain) + 2).expect("move at a later slot");
@@ -2722,7 +3214,11 @@ pub(super) mod release_path {
         let _ = fs::remove_dir_all(&chain.data_dir);
     }
 
-    fn apply_fastlane_primary(chain: &Chain, operation: postfiat_types::FastLanePrimaryOperationV1, label: &str) {
+    fn apply_fastlane_primary(
+        chain: &Chain,
+        operation: postfiat_types::FastLanePrimaryOperationV1,
+        label: &str,
+    ) {
         crate::mempool_proposals::admit_fastlane_primary_to_mempool(
             &chain.data_dir,
             postfiat_types::FastLanePrimaryTransactionV1 { operation },
@@ -2741,14 +3237,19 @@ pub(super) mod release_path {
             certificate_file: None,
         })
         .expect("apply FastLane primary batch");
-        assert!(receipts.iter().all(|receipt| receipt.accepted), "{label}: {receipts:?}");
+        assert!(
+            receipts.iter().all(|receipt| receipt.accepted),
+            "{label}: {receipts:?}"
+        );
     }
 
     /// Registers `next` through the committee lifecycle in blocks: the
     /// epoch-1 committee's drained final FastLane checkpoint is anchored, then
     /// an ActivateCommittee control signed by epoch 1.
     fn activate_committee(chain: &Chain, next: &FastSwapCommitteeV1) {
-        let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
+        let ledger = NodeStore::new(&chain.data_dir)
+            .read_ledger()
+            .expect("ledger");
         let state = postfiat_types::FastLaneStateV1 {
             schema_version: 1,
             committee: chain.committee.domain.clone(),
@@ -2766,9 +3267,10 @@ pub(super) mod release_path {
             pending_fee_burns: Default::default(),
             anchored_checkpoints: Default::default(),
         };
-        let checkpoint =
-            postfiat_execution::fastswap_checkpoint::build_fastlane_checkpoint(&state, &ledger, None, 1)
-                .expect("final checkpoint");
+        let checkpoint = postfiat_execution::fastswap_checkpoint::build_fastlane_checkpoint(
+            &state, &ledger, None, 1,
+        )
+        .expect("final checkpoint");
         assert!(checkpoint.drain_ready, "{checkpoint:?}");
         let quorum = usize::from(chain.committee.domain.quorum);
         let final_checkpoint = postfiat_types::FastLaneCheckpointCertificateV1 {
@@ -2835,7 +3337,9 @@ pub(super) mod release_path {
             },
             "activate-committee",
         );
-        let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
+        let ledger = NodeStore::new(&chain.data_dir)
+            .read_ledger()
+            .expect("ledger");
         assert_eq!(ledger.fastswap_committees.last(), Some(next));
     }
 
@@ -2997,27 +3501,74 @@ pub(super) mod release_path {
         let validators = local_validator_ids(4).expect("validator ids");
         let without_last = validators[..3].to_vec();
         for (label, declared, quorum, signers, activation_height, expected) in [
-            ("quorum 1, one signature", validators.clone(), 1, validators[..1].to_vec(), None, "external_lane_committee_move_authority_invalid"),
-            ("quorum below the threshold", validators.clone(), 2, validators[..2].to_vec(), None, "external_lane_committee_move_authority_invalid"),
-            ("a set without an active validator", without_last.clone(), 3, without_last.clone(), None, "external_lane_committee_move_authority_invalid"),
-            ("the immediate lifecycle", validators.clone(), 3, validators[..3].to_vec(), Some(0), "external_lane_committee_move_slot_invalid"),
+            (
+                "quorum 1, one signature",
+                validators.clone(),
+                1,
+                validators[..1].to_vec(),
+                None,
+                "external_lane_committee_move_authority_invalid",
+            ),
+            (
+                "quorum below the threshold",
+                validators.clone(),
+                2,
+                validators[..2].to_vec(),
+                None,
+                "external_lane_committee_move_authority_invalid",
+            ),
+            (
+                "a set without an active validator",
+                without_last.clone(),
+                3,
+                without_last.clone(),
+                None,
+                "external_lane_committee_move_authority_invalid",
+            ),
+            (
+                "the immediate lifecycle",
+                validators.clone(),
+                3,
+                validators[..3].to_vec(),
+                Some(0),
+                "external_lane_committee_move_slot_invalid",
+            ),
         ] {
-            match try_govern_committee_move(&chain, &epoch2, &declared, quorum, &signers, activation_height) {
+            match try_govern_committee_move(
+                &chain,
+                &epoch2,
+                &declared,
+                quorum,
+                &signers,
+                activation_height,
+            ) {
                 Err(error) => assert!(
                     error.to_string().contains(expected)
-                        || error.to_string().contains("does not match the old active registry"),
+                        || error
+                            .to_string()
+                            .contains("does not match the old active registry"),
                     "{label}: {error}"
                 ),
-                Ok((_, receipts)) => panic!("{label}: committee move reached the block: {receipts:?}"),
+                Ok((_, receipts)) => {
+                    panic!("{label}: committee move reached the block: {receipts:?}")
+                }
             }
-            assert_eq!(lane_info(&chain.data_dir).committee.committee_epoch, 1, "{label}: lane moved");
+            assert_eq!(
+                lane_info(&chain.data_dir).committee.committee_epoch,
+                1,
+                "{label}: lane moved"
+            );
         }
         let (amendment, receipts) =
             try_govern_committee_move(&chain, &epoch2, &validators, 3, &validators[..3], None)
                 .expect("threshold admitted");
         assert!(receipts[0].accepted, "{receipts:?}");
         assert_eq!((amendment.quorum, amendment.support.len()), (3, 3));
-        assert_eq!(amendment.activation_height, tip_height(&chain), "the proposal slot");
+        assert_eq!(
+            amendment.activation_height,
+            tip_height(&chain),
+            "the proposal slot"
+        );
         assert_eq!(lane_info(&chain.data_dir).committee.committee_epoch, 2);
         let _ = fs::remove_dir_all(&chain.data_dir);
     }
@@ -3041,8 +3592,20 @@ pub(super) mod release_path {
             info.committee.committee_root,
             format!("0x{}", bytes_to_hex(&epoch2.domain.committee_root.0))
         );
-        assert_eq!(info.committee.active.as_ref().map(|change| change.amendment_id.as_str()), Some(move_id.as_str()));
-        assert_eq!(info.committee.active.as_ref().map(|change| change.effective_height), Some(move_height + 1));
+        assert_eq!(
+            info.committee
+                .active
+                .as_ref()
+                .map(|change| change.amendment_id.as_str()),
+            Some(move_id.as_str())
+        );
+        assert_eq!(
+            info.committee
+                .active
+                .as_ref()
+                .map(|change| change.effective_height),
+            Some(move_height + 1)
+        );
 
         // From the block after the move, the epoch-1 checkpoint is refused.
         let lane_before = info.state;
@@ -3058,11 +3621,15 @@ pub(super) mod release_path {
             faucet_sequence(&chain),
             lock_proof_by(&chain, &epoch2, &keys2, 2, amount),
         );
-        let ExternalLaneReleaseOperationV1 { proof: old_proof, .. } = match &old.unsigned.operation {
+        let ExternalLaneReleaseOperationV1 {
+            proof: old_proof, ..
+        } = match &old.unsigned.operation {
             AssetTransactionOperation::ExternalLaneReleaseV1(operation) => operation.clone(),
             _ => unreachable!(),
         };
-        let ExternalLaneReleaseOperationV1 { proof: new_proof, .. } = match &reproven.unsigned.operation {
+        let ExternalLaneReleaseOperationV1 {
+            proof: new_proof, ..
+        } = match &reproven.unsigned.operation {
             AssetTransactionOperation::ExternalLaneReleaseV1(operation) => operation.clone(),
             _ => unreachable!(),
         };
@@ -3073,7 +3640,10 @@ pub(super) mod release_path {
         let receipt = admit_and_apply(&chain, &reproven, "move-reproven");
         assert!(receipt.accepted, "{receipt:?}");
         let info = lane_info(&chain.data_dir);
-        assert_eq!(info.state.released_lock_nonces, [1_u64, 2].into_iter().collect());
+        assert_eq!(
+            info.state.released_lock_nonces,
+            [1_u64, 2].into_iter().collect()
+        );
         let page = lane_page(&chain.data_dir, None, None).expect("page");
         assert_eq!(page.releases[0].record.committee_epoch, Some(2));
         assert_eq!(page.releases[1].record.committee_epoch, None);
@@ -3084,7 +3654,10 @@ pub(super) mod release_path {
         })
         .expect("replay from genesis through the committee move");
         let restored = assert_snapshot_restores_lane(&chain.data_dir, "committee-move");
-        assert_eq!(lane_info(&restored).committee, lane_info(&chain.data_dir).committee);
+        assert_eq!(
+            lane_info(&restored).committee,
+            lane_info(&chain.data_dir).committee
+        );
 
         // The lane rule reads the move: without it, the epoch-2 record is refused.
         let store = NodeStore::new(&chain.data_dir);
@@ -3092,10 +3665,13 @@ pub(super) mod release_path {
         let mut governance = store.read_governance().expect("governance");
         validate_external_lanes_match_genesis(&chain.genesis, &ledger, &governance, "moved")
             .expect("records name the committees active at their heights");
-        governance.amendments.retain(|amendment| amendment.amendment_id != move_id);
-        let error = validate_external_lanes_match_genesis(&chain.genesis, &ledger, &governance, "unmoved")
-            .unwrap_err()
-            .to_string();
+        governance
+            .amendments
+            .retain(|amendment| amendment.amendment_id != move_id);
+        let error =
+            validate_external_lanes_match_genesis(&chain.genesis, &ledger, &governance, "unmoved")
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("committee epoch"), "{error}");
         for dir in [chain.data_dir, restored] {
             let _ = fs::remove_dir_all(dir);
@@ -3114,8 +3690,17 @@ pub(super) mod release_path {
         let ledger = store.read_ledger().expect("ledger");
         let root1 = chain.committee.domain.committee_root.0;
         assert_eq!(chain.genesis.external_lanes()[0].policy.committee_epoch, 1);
-        let batch = GovernanceActionBatch::new("genesis-move", vec![committee_move(&chain, "base-erc20", 1, &root1, 1)]);
-        let live = execute_governance_batch(&mut governance.clone(), Some(&mut ledger.clone()), Some(&chain.genesis), &batch, 5);
+        let batch = GovernanceActionBatch::new(
+            "genesis-move",
+            vec![committee_move(&chain, "base-erc20", 1, &root1, 1)],
+        );
+        let live = execute_governance_batch(
+            &mut governance.clone(),
+            Some(&mut ledger.clone()),
+            Some(&chain.genesis),
+            &batch,
+            5,
+        );
         let archived = crate::execution_actions::execute_archived_governance_batch(
             &mut governance.clone(),
             Some(&mut ledger.clone()),
@@ -3124,17 +3709,35 @@ pub(super) mod release_path {
             5,
         );
         for receipts in [live, archived] {
-            assert_eq!(receipts[0].code, "external_lane_committee_epoch_not_advanced", "{receipts:?}");
+            assert_eq!(
+                receipts[0].code, "external_lane_committee_epoch_not_advanced",
+                "{receipts:?}"
+            );
         }
         let validators = local_validator_ids(4).expect("validator ids");
-        match try_govern_committee_move(&chain, &chain.committee, &validators, 3, &validators[..3], None) {
+        match try_govern_committee_move(
+            &chain,
+            &chain.committee,
+            &validators,
+            3,
+            &validators[..3],
+            None,
+        ) {
             Err(error) => {
-                assert!(error.to_string().contains("external_lane_committee_epoch_not_advanced"), "{error}")
+                assert!(
+                    error
+                        .to_string()
+                        .contains("external_lane_committee_epoch_not_advanced"),
+                    "{error}"
+                )
             }
             Ok((_, receipts)) => panic!("genesis-epoch move reached the block: {receipts:?}"),
         }
         let info = lane_info(&chain.data_dir);
-        assert_eq!((info.committee.committee_epoch, info.committee.active), (1, None));
+        assert_eq!(
+            (info.committee.committee_epoch, info.committee.active),
+            (1, None)
+        );
         let _ = fs::remove_dir_all(&chain.data_dir);
     }
 
@@ -3148,8 +3751,15 @@ pub(super) mod release_path {
         let ledger = store.read_ledger().expect("ledger");
         let (epoch2, _) = second_committee(&chain);
         let valid = committee_move(&chain, "base-erc20", 2, &epoch2.domain.committee_root.0, 2);
-        for kind in ["external_lane_committee_epoch_v1:base-erc20", "external_lane_committee_epoch_v1"] {
-            let amendment = GovernanceAmendment { amendment_id: format!("malformed-{kind}"), kind: kind.to_string(), ..valid.clone() };
+        for kind in [
+            "external_lane_committee_epoch_v1:base-erc20",
+            "external_lane_committee_epoch_v1",
+        ] {
+            let amendment = GovernanceAmendment {
+                amendment_id: format!("malformed-{kind}"),
+                kind: kind.to_string(),
+                ..valid.clone()
+            };
             assert_eq!(
                 external_lane_committee_amendment_rejection(
                     &governance,
@@ -3162,7 +3772,13 @@ pub(super) mod release_path {
                 "{kind}"
             );
             let batch = GovernanceActionBatch::new("malformed-move", vec![amendment]);
-            let live = execute_governance_batch(&mut governance.clone(), Some(&mut ledger.clone()), Some(&chain.genesis), &batch, 5);
+            let live = execute_governance_batch(
+                &mut governance.clone(),
+                Some(&mut ledger.clone()),
+                Some(&chain.genesis),
+                &batch,
+                5,
+            );
             let archived = crate::execution_actions::execute_archived_governance_batch(
                 &mut governance.clone(),
                 Some(&mut ledger.clone()),
@@ -3171,7 +3787,10 @@ pub(super) mod release_path {
                 5,
             );
             for receipts in [live, archived] {
-                assert_eq!(receipts[0].code, "invalid_external_lane_committee_move", "{kind}: {receipts:?}");
+                assert_eq!(
+                    receipts[0].code, "invalid_external_lane_committee_move",
+                    "{kind}: {receipts:?}"
+                );
             }
         }
         let _ = fs::remove_dir_all(&chain.data_dir);
@@ -3201,24 +3820,48 @@ pub(super) mod release_path {
             })
         };
         let cap_kind = postfiat_types::external_lane_release_cap_amendment_kind("base-erc20");
-        let error = ratify(cap_kind.clone(), 0, validators[2..].to_vec()).expect_err("four of six").to_string();
-        assert!(error.contains("need 5"), "{error}");
-        let other = ratify(GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT.to_string(), 1_000, present.clone())
-            .expect_err("another kind with five of six")
+        let error = ratify(cap_kind.clone(), 0, validators[2..].to_vec())
+            .expect_err("four of six")
             .to_string();
+        assert!(error.contains("need 5"), "{error}");
+        let other = ratify(
+            GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT.to_string(),
+            1_000,
+            present.clone(),
+        )
+        .expect_err("another kind with five of six")
+        .to_string();
         assert!(other.contains("need 6"), "{other}");
         // The committee command passes the quorum step too and meets its ledger rule.
-        let genesis_move =
-            postfiat_types::external_lane_committee_amendment_kind("base-erc20", 1, &chain.committee.domain.committee_root.0);
-        let error = ratify(genesis_move, 1, present.clone()).expect_err("genesis-epoch move").to_string();
-        assert!(error.contains("external_lane_committee_epoch_not_advanced"), "{error}");
+        let genesis_move = postfiat_types::external_lane_committee_amendment_kind(
+            "base-erc20",
+            1,
+            &chain.committee.domain.committee_root.0,
+        );
+        let error = ratify(genesis_move, 1, present.clone())
+            .expect_err("genesis-epoch move")
+            .to_string();
+        assert!(
+            error.contains("external_lane_committee_epoch_not_advanced"),
+            "{error}"
+        );
         let amendment = ratify(cap_kind, 0, present.clone()).expect("five of six ratified");
-        assert_eq!((amendment.validators.len(), amendment.quorum, amendment.support.len()), (6, 5, 5));
-        let receipts =
-            sign_and_apply_governance(&chain, amendment_file, &present, "cap-cli-six").expect("five signatures admitted");
+        assert_eq!(
+            (
+                amendment.validators.len(),
+                amendment.quorum,
+                amendment.support.len()
+            ),
+            (6, 5, 5)
+        );
+        let receipts = sign_and_apply_governance(&chain, amendment_file, &present, "cap-cli-six")
+            .expect("five signatures admitted");
         assert!(receipts[0].accepted, "{receipts:?}");
         let info = lane_info(&chain.data_dir);
-        assert_eq!((info.release_cap.active_cap_bps, info.window_cap_atoms), (0, 0));
+        assert_eq!(
+            (info.release_cap.active_cap_bps, info.window_cap_atoms),
+            (0, 0)
+        );
         let _ = fs::remove_dir_all(&chain.data_dir);
     }
 
@@ -3235,7 +3878,13 @@ pub(super) mod release_path {
         let store = NodeStore::new(&chain.data_dir);
         let ledger = store.read_ledger().expect("ledger");
         let height = tip_height(&chain) + 1;
-        let old = release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 100, faucet_sequence(&chain));
+        let old = release_tx(
+            &chain,
+            "base-erc20",
+            1,
+            ACCOUNT_RESERVE + 100,
+            faucet_sequence(&chain),
+        );
         let payer = old.unsigned.source.clone();
         let mut batch = TransactionBatch::new("committee-inactive-fee", Vec::new());
         batch.asset_transactions.push(old);
@@ -3252,8 +3901,10 @@ pub(super) mod release_path {
             (unactivated, "external_lane_committee_inactive", 0),
             (activated, "tec_external_lane_committee_inactive", 1_000),
         ] {
-            let compatibility =
-                asset_execution_compatibility_for_genesis_and_governance(&chain.genesis, &governance);
+            let compatibility = asset_execution_compatibility_for_genesis_and_governance(
+                &chain.genesis,
+                &governance,
+            );
             let mut after = ledger.clone();
             let receipts = execute_transparent_batch(
                 &chain.genesis,
@@ -3263,9 +3914,19 @@ pub(super) mod release_path {
                 height,
                 compatibility,
             );
-            assert_eq!((receipts[0].code.as_str(), receipts[0].fee_burned), (code, burned), "{receipts:?}");
-            assert_eq!(after.external_lanes, ledger.external_lanes, "{code}: lane or Lock nonce changed");
-            let (was, now) = (ledger.account(&payer).expect("payer"), after.account(&payer).expect("payer"));
+            assert_eq!(
+                (receipts[0].code.as_str(), receipts[0].fee_burned),
+                (code, burned),
+                "{receipts:?}"
+            );
+            assert_eq!(
+                after.external_lanes, ledger.external_lanes,
+                "{code}: lane or Lock nonce changed"
+            );
+            let (was, now) = (
+                ledger.account(&payer).expect("payer"),
+                after.account(&payer).expect("payer"),
+            );
             assert_eq!(now.balance, was.balance - burned, "{code}");
             assert_eq!(now.sequence, was.sequence + u64::from(burned > 0), "{code}");
         }

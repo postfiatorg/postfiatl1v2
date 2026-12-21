@@ -183,21 +183,19 @@ fn require_transactional_or_unsafe_devnet_json_storage(
         ));
     }
     if !store.transactional_storage_configured().map_err(|error| {
-        format!(
-            "{service} cannot establish the configured storage generation: {error}"
-        )
+        format!("{service} cannot establish the configured storage generation: {error}")
     })? {
         return Err(format!(
             "{service} would use the bounded JSON/JSONL controlled-devnet store; long-running legacy operation requires the explicit --unsafe-devnet-json-storage acknowledgement"
         ));
     }
 
-    let transactional = store.transactional_store().map_err(|error| {
-        format!("{service} cannot open transactional storage: {error}")
-    })?;
-    let meta = transactional.meta().map_err(|error| {
-        format!("{service} cannot authenticate transactional storage: {error}")
-    })?;
+    let transactional = store
+        .transactional_store()
+        .map_err(|error| format!("{service} cannot open transactional storage: {error}"))?;
+    let meta = transactional
+        .meta()
+        .map_err(|error| format!("{service} cannot authenticate transactional storage: {error}"))?;
     let Some(activation_height) = meta.scheduled_activation_height else {
         return Err(format!(
             "{service} has a transactional generation but no storage activation; legacy operation requires the explicit --unsafe-devnet-json-storage acknowledgement"

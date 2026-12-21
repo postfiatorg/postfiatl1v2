@@ -163,7 +163,10 @@ fn genesis_sha256(data: &[u8]) -> [u8; 32] {
 
 /// `SHA-256(uint16_be(len(label)) || ASCII(label) || canonical_cbor)`.
 /// Returns an error if the domain label exceeds 65,535 bytes.
-pub fn genesis_domain_digest(label: &str, canonical_cbor: &[u8]) -> Result<[u8; 32], GenesisRegistryError> {
+pub fn genesis_domain_digest(
+    label: &str,
+    canonical_cbor: &[u8],
+) -> Result<[u8; 32], GenesisRegistryError> {
     let label_bytes = label.as_bytes();
     let label_len = u16::try_from(label_bytes.len())
         .map_err(|_| GenesisRegistryError::InvalidDomainLabelLength)?;
@@ -517,11 +520,19 @@ pub struct GenesisRoundRefV1 {
 
 impl GenesisRoundRefV1 {
     pub fn validate(&self) -> Result<(), GenesisRegistryError> {
-        genesis_validate_text(&self.fork_network, false, GenesisRegistryError::InvalidForkNetwork)?;
+        genesis_validate_text(
+            &self.fork_network,
+            false,
+            GenesisRegistryError::InvalidForkNetwork,
+        )?;
         if self.round_number == 0 || self.round_number > GENESIS_REGISTRY_MAX_ROUND_NUMBER {
             return Err(GenesisRegistryError::InvalidRoundNumber);
         }
-        genesis_validate_text(&self.bundle_cid, false, GenesisRegistryError::InvalidBundleCid)?;
+        genesis_validate_text(
+            &self.bundle_cid,
+            false,
+            GenesisRegistryError::InvalidBundleCid,
+        )?;
         Ok(())
     }
 
@@ -918,7 +929,8 @@ impl GenesisIdentityReceiptBodyV1 {
             false,
             GenesisRegistryError::InvalidGenesisRoundId,
         )?;
-        if self.deadline_ledger_seq == 0 || self.deadline_ledger_seq > GENESIS_REGISTRY_MAX_LEDGER_SEQ
+        if self.deadline_ledger_seq == 0
+            || self.deadline_ledger_seq > GENESIS_REGISTRY_MAX_LEDGER_SEQ
         {
             return Err(GenesisRegistryError::InvalidLedgerSeq);
         }
@@ -1009,10 +1021,7 @@ impl GenesisIdentityReceiptBodyV1 {
 
     /// `digest("L1V2_IDENTITY_RECEIPT_V1", body)`.
     pub fn receipt_hash(&self) -> Result<[u8; 32], GenesisRegistryError> {
-        genesis_domain_digest(
-            GENESIS_IDENTITY_RECEIPT_DOMAIN_V1,
-            &self.canonical_bytes()?,
-        )
+        genesis_domain_digest(GENESIS_IDENTITY_RECEIPT_DOMAIN_V1, &self.canonical_bytes()?)
     }
 }
 
@@ -1038,12 +1047,24 @@ impl GenesisEvidenceRecordV1 {
             return Err(GenesisRegistryError::UnknownVersion);
         }
         genesis_validate_master_key(&self.fork_master_key)?;
-        genesis_validate_text(&self.domain, true, GenesisRegistryError::InvalidTextEncoding)?;
+        genesis_validate_text(
+            &self.domain,
+            true,
+            GenesisRegistryError::InvalidTextEncoding,
+        )?;
         if self.domain_verified > 1 {
             return Err(GenesisRegistryError::InvalidDomainFlag);
         }
-        genesis_validate_text(&self.provider, true, GenesisRegistryError::InvalidTextEncoding)?;
-        genesis_validate_text(&self.country, true, GenesisRegistryError::InvalidTextEncoding)?;
+        genesis_validate_text(
+            &self.provider,
+            true,
+            GenesisRegistryError::InvalidTextEncoding,
+        )?;
+        genesis_validate_text(
+            &self.country,
+            true,
+            GenesisRegistryError::InvalidTextEncoding,
+        )?;
         Ok(())
     }
 
@@ -1068,9 +1089,6 @@ impl GenesisEvidenceRecordV1 {
 
     /// `digest("L1V2_GENESIS_EVIDENCE_RECORD_V1", record)`.
     pub fn evidence_digest(&self) -> Result<[u8; 32], GenesisRegistryError> {
-        genesis_domain_digest(
-            GENESIS_EVIDENCE_RECORD_DOMAIN_V1,
-            &self.canonical_bytes()?,
-        )
+        genesis_domain_digest(GENESIS_EVIDENCE_RECORD_DOMAIN_V1, &self.canonical_bytes()?)
     }
 }

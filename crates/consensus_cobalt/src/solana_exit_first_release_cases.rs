@@ -15,7 +15,10 @@ mod first_release_cases {
     /// kind afterwards where the first release could not ratify it.
     fn decision(signed_kind: &str, kind: &str, signers: usize) -> GovernanceAmendment {
         let validators: Vec<String> = (0..6).map(|i| format!("validator-{i}")).collect();
-        let config = EssentialSubsetConfig { validators: validators.clone(), quorum: signers };
+        let config = EssentialSubsetConfig {
+            validators: validators.clone(),
+            quorum: signers,
+        };
         let lifecycle = GovernanceAmendmentLifecycle {
             activation_height: 1900,
             ..GovernanceAmendmentLifecycle::immediate()

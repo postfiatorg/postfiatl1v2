@@ -12,15 +12,24 @@ fn rpc_owned_lane_enabled(flags: &[String]) -> Result<bool, String> {
     }
 }
 
-fn signing_appointment(flags: &[String]) -> Result<Option<(postfiat_types::root_accounts::RootAddress, u64)>, String> {
-    match (flag_value(flags, "--account"), flag_value(flags, "--key-epoch")) {
+fn signing_appointment(
+    flags: &[String],
+) -> Result<Option<(postfiat_types::root_accounts::RootAddress, u64)>, String> {
+    match (
+        flag_value(flags, "--account"),
+        flag_value(flags, "--key-epoch"),
+    ) {
         (None, None) => Ok(None),
         #[cfg(feature = "new-devnet-accounts")]
         (Some(account), Some(epoch)) => Ok(Some((
-            account.parse().map_err(|_| "invalid root account address")?,
+            account
+                .parse()
+                .map_err(|_| "invalid root account address")?,
             epoch.parse().map_err(|_| "invalid everyday key epoch")?,
         ))),
-        _ => Err("appointed signing requires the root-profile build, --account and --key-epoch".into()),
+        _ => Err(
+            "appointed signing requires the root-profile build, --account and --key-epoch".into(),
+        ),
     }
 }
 
@@ -98,9 +107,9 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .checked_add(1)
                 .ok_or_else(|| "automatic start-height overflow".to_string())?
             } else {
-                start_height_value.parse::<u64>().map_err(|_| {
-                    "--start-height must be a u64 or `auto`".to_string()
-                })?
+                start_height_value
+                    .parse::<u64>()
+                    .map_err(|_| "--start-height must be a u64 or `auto`".to_string())?
             };
             let poll_ms = flag_value(flags, "--poll-ms")
                 .unwrap_or("250")
@@ -145,7 +154,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             Ok(())
         }
         "transport-peer-certified-batch-loop" => {
-            require_transactional_or_unsafe_devnet_json_storage(flags, "peer-certified batch loop")?;
+            require_transactional_or_unsafe_devnet_json_storage(
+                flags,
+                "peer-certified batch loop",
+            )?;
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
             let topology_file = flag_value(flags, "--topology").ok_or("missing --topology")?;
@@ -223,7 +235,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             Ok(())
         }
         "transport-peer-certified-private-egress-loop" => {
-            require_transactional_or_unsafe_devnet_json_storage(flags, "peer-certified private egress loop")?;
+            require_transactional_or_unsafe_devnet_json_storage(
+                flags,
+                "peer-certified private egress loop",
+            )?;
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
             let topology_file = flag_value(flags, "--topology").ok_or("missing --topology")?;
@@ -316,7 +331,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .parse::<u64>()
                 .map_err(|_| "--timeout-ms must be a u64".to_string())?;
             let probe = rpc_probe(host, port, timeout_ms)?;
-            println!("height={} tip={} round_trip_ms={}", probe.height, probe.tip_prefix, probe.round_trip_ms);
+            println!(
+                "height={} tip={} round_trip_ms={}",
+                probe.height, probe.tip_prefix, probe.round_trip_ms
+            );
             Ok(())
         }
         "rpc-serve" => {
@@ -503,20 +521,15 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     .map(str::to_string)
                     .unwrap_or_else(|| DEFAULT_RPC_CHILD_DISPATCH_CONCURRENT.to_string())
                     .parse::<u64>()
-                    .map_err(|_| {
-                        "--max-child-dispatch-concurrent must be a u64".to_string()
-                    })?;
+                    .map_err(|_| "--max-child-dispatch-concurrent must be a u64".to_string())?;
             if max_child_dispatch_concurrent == 0 {
                 return Err("--max-child-dispatch-concurrent must be positive".to_string());
             }
-            let max_child_dispatch_per_peer =
-                flag_value(flags, "--max-child-dispatch-per-peer")
-                    .map(str::to_string)
-                    .unwrap_or_else(|| DEFAULT_RPC_CHILD_DISPATCH_PER_PEER.to_string())
-                    .parse::<u64>()
-                    .map_err(|_| {
-                        "--max-child-dispatch-per-peer must be a u64".to_string()
-                    })?;
+            let max_child_dispatch_per_peer = flag_value(flags, "--max-child-dispatch-per-peer")
+                .map(str::to_string)
+                .unwrap_or_else(|| DEFAULT_RPC_CHILD_DISPATCH_PER_PEER.to_string())
+                .parse::<u64>()
+                .map_err(|_| "--max-child-dispatch-per-peer must be a u64".to_string())?;
             if max_child_dispatch_per_peer == 0 {
                 return Err("--max-child-dispatch-per-peer must be positive".to_string());
             }
@@ -642,7 +655,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .unwrap_or(postfiat_node::VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS);
             postfiat_node::validator_signer_serve_with_roles(
                 postfiat_node::ValidatorSignerServeOptions {
-                    state_dir: flag_value(flags, "--state-dir").map(PathBuf::from)
+                    state_dir: flag_value(flags, "--state-dir")
+                        .map(PathBuf::from)
                         .ok_or_else(|| "validator-signer-serve requires --state-dir".to_string())?,
                     initialize_state: flag_present(flags, "--initialize-state"),
                     chain_id: flag_value(flags, "--chain-id").map(str::to_string),
@@ -651,9 +665,12 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                         .map(str::parse::<u64>)
                         .transpose()
                         .map_err(|_| "--min-height must be a u64".to_string())?,
-                    import_owned_locks: flag_value(flags, "--import-owned-locks").map(PathBuf::from),
-                    import_fastswap_state: flag_value(flags, "--import-fastswap-state").map(PathBuf::from),
-                    import_consensus_marks: flag_value(flags, "--import-consensus-marks").map(PathBuf::from),
+                    import_owned_locks: flag_value(flags, "--import-owned-locks")
+                        .map(PathBuf::from),
+                    import_fastswap_state: flag_value(flags, "--import-fastswap-state")
+                        .map(PathBuf::from),
+                    import_consensus_marks: flag_value(flags, "--import-consensus-marks")
+                        .map(PathBuf::from),
                     key_file,
                     proposal_key_file: flag_value(flags, "--proposal-key-file").map(PathBuf::from),
                     socket: socket.clone(),
@@ -909,17 +926,14 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         }
         "history-checkpoint-rebuild-from-archive" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
-            let backup_file = flag_value(flags, "--backup-file")
-                .ok_or("missing --backup-file")?;
+            let backup_file = flag_value(flags, "--backup-file").ok_or("missing --backup-file")?;
             let report = history_checkpoint_rebuild_from_archive(
                 HistoryCheckpointRebuildFromArchiveOptions {
                     data_dir: PathBuf::from(data_dir),
                     backup_file: PathBuf::from(backup_file),
                 },
             )
-            .map_err(|error| {
-                format!("history-checkpoint-rebuild-from-archive failed: {error}")
-            })?;
+            .map_err(|error| format!("history-checkpoint-rebuild-from-archive failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {
                 format!("history checkpoint rebuild serialization failed: {error}")
             })?;
@@ -1273,7 +1287,9 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 let quote = read_wallet_sign_transfer_quote_file(Path::new(quote_file))?;
                 if let Some((owner, _)) = signing_appointment(flags)? {
                     if owner.to_string() != quote.from {
-                        return Err("transfer quote sender does not match the signing account".into());
+                        return Err(
+                            "transfer quote sender does not match the signing account".into()
+                        );
                     }
                 }
                 WalletSignTransferOptions {
@@ -1320,10 +1336,12 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let signed = match signing_appointment(flags)? {
                 #[cfg(feature = "new-devnet-accounts")]
-                Some((owner, epoch)) => postfiat_node::wallet_sign_transfer_appointed(sign_options, owner, epoch),
+                Some((owner, epoch)) => {
+                    postfiat_node::wallet_sign_transfer_appointed(sign_options, owner, epoch)
+                }
                 _ => wallet_sign_transfer(sign_options),
             }
-                .map_err(|error| format!("wallet-sign-transfer failed: {error}"))?;
+            .map_err(|error| format!("wallet-sign-transfer failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed)
                 .map_err(|error| format!("wallet-sign-transfer serialization failed: {error}"))?;
             println!("{json}");
@@ -1392,10 +1410,14 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let signed = match signing_appointment(flags)? {
                 #[cfg(feature = "new-devnet-accounts")]
-                Some((owner, epoch)) => postfiat_node::wallet_sign_asset_transaction_appointed(sign_options, owner, epoch),
+                Some((owner, epoch)) => postfiat_node::wallet_sign_asset_transaction_appointed(
+                    sign_options,
+                    owner,
+                    epoch,
+                ),
                 _ => wallet_sign_asset_transaction(sign_options),
             }
-                .map_err(|error| format!("wallet-sign-asset-transaction failed: {error}"))?;
+            .map_err(|error| format!("wallet-sign-asset-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-asset-transaction serialization failed: {error}")
             })?;
@@ -1465,10 +1487,14 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let signed = match signing_appointment(flags)? {
                 #[cfg(feature = "new-devnet-accounts")]
-                Some((owner, epoch)) => postfiat_node::wallet_sign_escrow_transaction_appointed(sign_options, owner, epoch),
+                Some((owner, epoch)) => postfiat_node::wallet_sign_escrow_transaction_appointed(
+                    sign_options,
+                    owner,
+                    epoch,
+                ),
                 _ => wallet_sign_escrow_transaction(sign_options),
             }
-                .map_err(|error| format!("wallet-sign-escrow-transaction failed: {error}"))?;
+            .map_err(|error| format!("wallet-sign-escrow-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-escrow-transaction serialization failed: {error}")
             })?;
@@ -1538,10 +1564,14 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let signed = match signing_appointment(flags)? {
                 #[cfg(feature = "new-devnet-accounts")]
-                Some((owner, epoch)) => postfiat_node::wallet_sign_offer_transaction_appointed(sign_options, owner, epoch),
+                Some((owner, epoch)) => postfiat_node::wallet_sign_offer_transaction_appointed(
+                    sign_options,
+                    owner,
+                    epoch,
+                ),
                 _ => wallet_sign_offer_transaction(sign_options),
             }
-                .map_err(|error| format!("wallet-sign-offer-transaction failed: {error}"))?;
+            .map_err(|error| format!("wallet-sign-offer-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-offer-transaction serialization failed: {error}")
             })?;
@@ -1950,7 +1980,12 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
-        "ratify-solana-exit-open" | "ratify-solana-exit-retire" | "ratify-solana-exit-close" | "ratify-solana-exit-paid" | "ratify-solana-exit-min-withdrawal" | "ratify-solana-exit-refund" => {
+        "ratify-solana-exit-open"
+        | "ratify-solana-exit-retire"
+        | "ratify-solana-exit-close"
+        | "ratify-solana-exit-paid"
+        | "ratify-solana-exit-min-withdrawal"
+        | "ratify-solana-exit-refund" => {
             let validators =
                 split_csv(flag_value(flags, "--validators").ok_or("missing --validators")?);
             let height = flag_value(flags, "--height")
@@ -1973,8 +2008,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 let slot = flag_value(flags, "--solana-slot").ok_or("missing --solana-slot")?;
                 let signature =
                     flag_value(flags, "--signature-hex").ok_or("missing --signature-hex")?;
-                let kind =
-                    format!("{}{packet}:{slot}:{signature}", postfiat_types::solana_exit::REFUND);
+                let kind = format!(
+                    "{}{packet}:{slot}:{signature}",
+                    postfiat_types::solana_exit::REFUND
+                );
                 postfiat_types::solana_exit::refund_fields(&kind)?;
                 kind
             } else {
@@ -2576,7 +2613,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .ok_or("missing --committee-epoch")?
                 .parse::<u32>()
                 .map_err(|_| "--committee-epoch must be a u32".to_string())?;
-            let root_hex = flag_value(flags, "--committee-root").ok_or("missing --committee-root")?;
+            let root_hex =
+                flag_value(flags, "--committee-root").ok_or("missing --committee-root")?;
             let root: [u8; 48] = hex_to_bytes(root_hex.trim_start_matches("0x"))
                 .map_err(|error| format!("--committee-root hex invalid: {error}"))?
                 .try_into()
@@ -2613,7 +2651,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .ok_or("missing --committee-epoch")?
                 .parse::<u32>()
                 .map_err(|_| "--committee-epoch must be a u32".to_string())?;
-            let root_hex = flag_value(flags, "--committee-root").ok_or("missing --committee-root")?;
+            let root_hex =
+                flag_value(flags, "--committee-root").ok_or("missing --committee-root")?;
             let root: [u8; 48] = hex_to_bytes(root_hex.trim_start_matches("0x"))
                 .map_err(|error| format!("--committee-root hex invalid: {error}"))?
                 .try_into()
@@ -2838,16 +2877,22 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             let block_number = flag_value(flags, "--block-number")
                 .map(|value| value.parse::<u64>().map_err(|_| "invalid --block-number"))
                 .transpose()?;
-            let checkpoint = observe_external_lane_checkpoint(ExternalLaneCheckpointObserveOptions {
-                data_dir: PathBuf::from(data_dir),
-                lane_id: flag_value(flags, "--lane-id").ok_or("missing --lane-id")?.to_string(),
-                base_rpc: flag_value(flags, "--base-rpc").ok_or("missing --base-rpc")?.to_string(),
-                block_number,
-                checkpoint_file: PathBuf::from(
-                    flag_value(flags, "--checkpoint-file").ok_or("missing --checkpoint-file")?,
-                ),
-            })
-            .map_err(|error| format!("{command} failed: {error}"))?;
+            let checkpoint =
+                observe_external_lane_checkpoint(ExternalLaneCheckpointObserveOptions {
+                    data_dir: PathBuf::from(data_dir),
+                    lane_id: flag_value(flags, "--lane-id")
+                        .ok_or("missing --lane-id")?
+                        .to_string(),
+                    base_rpc: flag_value(flags, "--base-rpc")
+                        .ok_or("missing --base-rpc")?
+                        .to_string(),
+                    block_number,
+                    checkpoint_file: PathBuf::from(
+                        flag_value(flags, "--checkpoint-file")
+                            .ok_or("missing --checkpoint-file")?,
+                    ),
+                })
+                .map_err(|error| format!("{command} failed: {error}"))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&checkpoint)
@@ -2862,8 +2907,12 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 checkpoint_file: PathBuf::from(
                     flag_value(flags, "--checkpoint-file").ok_or("missing --checkpoint-file")?,
                 ),
-                base_rpc: flag_value(flags, "--base-rpc").ok_or("missing --base-rpc")?.to_string(),
-                validator: flag_value(flags, "--validator").ok_or("missing --validator")?.to_string(),
+                base_rpc: flag_value(flags, "--base-rpc")
+                    .ok_or("missing --base-rpc")?
+                    .to_string(),
+                validator: flag_value(flags, "--validator")
+                    .ok_or("missing --validator")?
+                    .to_string(),
                 validator_key_file: PathBuf::from(
                     flag_value(flags, "--validator-key-file")
                         .ok_or("missing --validator-key-file")?,
@@ -2887,19 +2936,21 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     .into_iter()
                     .map(PathBuf::from)
                     .collect::<Vec<_>>();
-            let certificate =
-                assemble_external_lane_checkpoint_certificate(ExternalLaneCheckpointAssembleOptions {
+            let certificate = assemble_external_lane_checkpoint_certificate(
+                ExternalLaneCheckpointAssembleOptions {
                     data_dir: PathBuf::from(data_dir),
                     checkpoint_file: PathBuf::from(
-                        flag_value(flags, "--checkpoint-file").ok_or("missing --checkpoint-file")?,
+                        flag_value(flags, "--checkpoint-file")
+                            .ok_or("missing --checkpoint-file")?,
                     ),
                     vote_files,
                     certificate_file: PathBuf::from(
                         flag_value(flags, "--certificate-file")
                             .ok_or("missing --certificate-file")?,
                     ),
-                })
-                .map_err(|error| format!("{command} failed: {error}"))?;
+                },
+            )
+            .map_err(|error| format!("{command} failed: {error}"))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&certificate)
@@ -2915,15 +2966,21 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             let operation = build_external_lane_lock_proof(ExternalLaneLockProofOptions {
                 finality_file: flag_value(flags, "--finality-file").map(PathBuf::from),
                 data_dir: PathBuf::from(data_dir),
-                lane_id: flag_value(flags, "--lane-id").ok_or("missing --lane-id")?.to_string(),
-                base_rpc: flag_value(flags, "--base-rpc").ok_or("missing --base-rpc")?.to_string(),
+                lane_id: flag_value(flags, "--lane-id")
+                    .ok_or("missing --lane-id")?
+                    .to_string(),
+                base_rpc: flag_value(flags, "--base-rpc")
+                    .ok_or("missing --base-rpc")?
+                    .to_string(),
                 transaction_hash: flag_value(flags, "--transaction-hash")
                     .ok_or("missing --transaction-hash")?
                     .to_string(),
                 certificate_file: PathBuf::from(
                     flag_value(flags, "--certificate-file").ok_or("missing --certificate-file")?,
                 ),
-                submitter: flag_value(flags, "--submitter").ok_or("missing --submitter")?.to_string(),
+                submitter: flag_value(flags, "--submitter")
+                    .ok_or("missing --submitter")?
+                    .to_string(),
                 log_index,
                 operation_file: PathBuf::from(
                     flag_value(flags, "--operation-file").ok_or("missing --operation-file")?,
@@ -2941,13 +2998,18 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let report = external_lane_export(ExternalLaneExportOptions {
                 data_dir: PathBuf::from(data_dir),
-                key_file: match (flag_value(flags, "--key-file"), flag_present(flags, "--dry-run")) {
+                key_file: match (
+                    flag_value(flags, "--key-file"),
+                    flag_present(flags, "--dry-run"),
+                ) {
                     (Some(key_file), _) => PathBuf::from(key_file),
                     (None, true) => PathBuf::new(),
                     (None, false) => return Err("missing --key-file".to_string()),
                 },
                 sender: flag_value(flags, "--sender").map(str::to_string),
-                lane_id: flag_value(flags, "--lane-id").ok_or("missing --lane-id")?.to_string(),
+                lane_id: flag_value(flags, "--lane-id")
+                    .ok_or("missing --lane-id")?
+                    .to_string(),
                 amount_atoms: parse_export_amount_atoms(
                     flag_value(flags, "--amount-atoms").ok_or("missing --amount-atoms")?,
                 )?,
@@ -2970,7 +3032,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         }
         "external-lane-export-status" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
-            let selector = match (flag_value(flags, "--tx-id"), flag_value(flags, "--export-nonce")) {
+            let selector = match (
+                flag_value(flags, "--tx-id"),
+                flag_value(flags, "--export-nonce"),
+            ) {
                 (Some(tx_id), None) => ExternalLaneExportSelector::TxId(tx_id.to_string()),
                 (None, Some(nonce)) => ExternalLaneExportSelector::Nonce(
                     nonce
@@ -2981,7 +3046,9 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let report = external_lane_export_status(ExternalLaneExportStatusOptions {
                 data_dir: PathBuf::from(data_dir),
-                lane_id: flag_value(flags, "--lane-id").ok_or("missing --lane-id")?.to_string(),
+                lane_id: flag_value(flags, "--lane-id")
+                    .ok_or("missing --lane-id")?
+                    .to_string(),
                 selector,
                 audit: flag_present(flags, "--audit"),
                 sender: flag_value(flags, "--sender").map(str::to_string),
@@ -3005,24 +3072,27 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("{flag} must be a u64"))
             };
             let kind = match flag_value(flags, "--kind").ok_or("missing --kind")? {
-                "activate-committee" => postfiat_node::FastSwapControlPrepareKind::ActivateCommittee {
-                    committee_epoch: epoch_flag("--epoch")?,
-                    committee_root_hex: flag_value(flags, "--committee-root")
-                        .ok_or("missing --committee-root")?
-                        .to_string(),
-                },
+                "activate-committee" => {
+                    postfiat_node::FastSwapControlPrepareKind::ActivateCommittee {
+                        committee_epoch: epoch_flag("--epoch")?,
+                        committee_root_hex: flag_value(flags, "--committee-root")
+                            .ok_or("missing --committee-root")?
+                            .to_string(),
+                    }
+                }
                 "stop-prepare" => postfiat_node::FastSwapControlPrepareKind::StopPrepare {
                     policy_epoch: epoch_flag("--policy-epoch")?,
                 },
                 _ => return Err("--kind must be activate-committee or stop-prepare".to_string()),
             };
-            let summary =
-                postfiat_node::fastswap_control_prepare(postfiat_node::FastSwapControlPrepareOptions {
+            let summary = postfiat_node::fastswap_control_prepare(
+                postfiat_node::FastSwapControlPrepareOptions {
                     data_dir: PathBuf::from(data_dir),
                     kind,
                     control_file: PathBuf::from(control_file),
-                })
-                .map_err(|error| format!("fastswap-control-prepare refused: {error}"))?;
+                },
+            )
+            .map_err(|error| format!("fastswap-control-prepare refused: {error}"))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&summary)
@@ -3041,7 +3111,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     data_dir: PathBuf::from(data_dir),
                     control_file: PathBuf::from(control_file),
                     validator: validator.to_string(),
-                    validator_key_file: flag_value(flags, "--validator-key-file").map(PathBuf::from),
+                    validator_key_file: flag_value(flags, "--validator-key-file")
+                        .map(PathBuf::from),
                     signer_socket: flag_value(flags, "--signer-socket").map(PathBuf::from),
                     vote_file: PathBuf::from(vote_file),
                 },
@@ -3061,7 +3132,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         "fastlane-submission-fee-sign" => {
             let input = flag_value(flags, "--fastlane-primary-file")
                 .ok_or("missing --fastlane-primary-file")?;
-            let key = flag_value(flags, "--sponsor-key-file").ok_or("missing --sponsor-key-file")?;
+            let key =
+                flag_value(flags, "--sponsor-key-file").ok_or("missing --sponsor-key-file")?;
             let output = flag_value(flags, "--output-file").ok_or("missing --output-file")?;
             let fee = postfiat_node::fastlane_submission_fee_sign(
                 Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR)),
@@ -3070,12 +3142,15 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 Path::new(output),
             )
             .map_err(|error| format!("fastlane-submission-fee-sign failed: {error}"))?;
-            println!("{}", serde_json::json!({
-                "fee_payer": fee.fee_payer,
-                "sequence": fee.sequence,
-                "fee_pft": fee.fee_pft,
-                "output_file": output,
-            }));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "fee_payer": fee.fee_payer,
+                    "sequence": fee.sequence,
+                    "fee_pft": fee.fee_pft,
+                    "output_file": output,
+                })
+            );
             Ok(())
         }
         "fastswap-control-assemble" => {

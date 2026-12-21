@@ -131,7 +131,10 @@ impl SignedGovernanceHarness {
         })
     }
 
-    fn verify_replay_bundle(&self, name: &str) -> io::Result<GovernanceAmendmentReplayVerifyReport> {
+    fn verify_replay_bundle(
+        &self,
+        name: &str,
+    ) -> io::Result<GovernanceAmendmentReplayVerifyReport> {
         let governance = self.store.read_governance()?;
         let bundle = GovernanceAmendmentReplayBundle {
             schema: "postfiat-cobalt-amendment-replay-bundle-v0".to_string(),
@@ -243,7 +246,10 @@ fn governance_group_a_second_amendment_verifies_governance_and_blocks() {
             if let Err(error) = verify_blocks(NodeOptions {
                 data_dir: harness.data_dir.clone(),
             }) {
-                failures.push(format!("{kind} step {} ({tag}) verify_blocks: {error}", step + 1));
+                failures.push(format!(
+                    "{kind} step {} ({tag}) verify_blocks: {error}",
+                    step + 1
+                ));
             }
             if let Err(error) = verify_governance(NodeOptions {
                 data_dir: harness.data_dir.clone(),
@@ -262,7 +268,10 @@ fn governance_group_a_second_amendment_verifies_governance_and_blocks() {
         }
         let governance = harness.store.read_governance().expect("governance");
         assert_eq!(governance.amendment_supersession_records.len(), 1);
-        assert_eq!(governance.amendment_supersession_records[0].previous_value, 500);
+        assert_eq!(
+            governance.amendment_supersession_records[0].previous_value,
+            500
+        );
         assert_eq!(governance.amendment_supersession_records[0].new_value, 300);
         assert_eq!(governance_amendment_current_value(&governance, kind), 300);
     }
@@ -297,7 +306,10 @@ fn governance_group_a_third_amendment_after_non_improving_and_rollback_verify() 
             if let Err(error) = verify_blocks(NodeOptions {
                 data_dir: harness.data_dir.clone(),
             }) {
-                failures.push(format!("{kind} 500->600->300 step {} ({tag}) verify_blocks: {error}", step + 1));
+                failures.push(format!(
+                    "{kind} 500->600->300 step {} ({tag}) verify_blocks: {error}",
+                    step + 1
+                ));
             }
             if let Err(error) = verify_governance(NodeOptions {
                 data_dir: harness.data_dir.clone(),
@@ -316,8 +328,14 @@ fn governance_group_a_third_amendment_after_non_improving_and_rollback_verify() 
         }
         let governance = harness.store.read_governance().expect("governance");
         assert_eq!(governance.amendment_supersession_records.len(), 2);
-        assert_eq!(governance.amendment_supersession_records[0].previous_value, 500);
-        assert_eq!(governance.amendment_supersession_records[1].previous_value, 500);
+        assert_eq!(
+            governance.amendment_supersession_records[0].previous_value,
+            500
+        );
+        assert_eq!(
+            governance.amendment_supersession_records[1].previous_value,
+            500
+        );
         assert_eq!(governance_amendment_current_value(&governance, kind), 300);
 
         // Rollback after non-improving 2nd: 500 -> 600 -> 500 (activation_height=1 for distinct id)
@@ -340,7 +358,10 @@ fn governance_group_a_third_amendment_after_non_improving_and_rollback_verify() 
             if let Err(error) = verify_blocks(NodeOptions {
                 data_dir: rb.data_dir.clone(),
             }) {
-                failures.push(format!("{kind} 500->600->500 step {} ({tag}) verify_blocks: {error}", step + 1));
+                failures.push(format!(
+                    "{kind} 500->600->500 step {} ({tag}) verify_blocks: {error}",
+                    step + 1
+                ));
             }
             if let Err(error) = verify_governance(NodeOptions {
                 data_dir: rb.data_dir.clone(),
@@ -393,7 +414,10 @@ fn governance_group_b_third_amendment_after_non_improving_and_rollback_verify() 
             if let Err(error) = verify_blocks(NodeOptions {
                 data_dir: harness.data_dir.clone(),
             }) {
-                failures.push(format!("{kind} 500->600->300 step {} ({tag}) verify_blocks: {error}", step + 1));
+                failures.push(format!(
+                    "{kind} 500->600->300 step {} ({tag}) verify_blocks: {error}",
+                    step + 1
+                ));
             }
             if let Err(error) = verify_governance(NodeOptions {
                 data_dir: harness.data_dir.clone(),
@@ -412,8 +436,14 @@ fn governance_group_b_third_amendment_after_non_improving_and_rollback_verify() 
         }
         let governance = harness.store.read_governance().expect("governance");
         assert_eq!(governance.amendment_supersession_records.len(), 2);
-        assert_eq!(governance.amendment_supersession_records[0].previous_value, 500);
-        assert_eq!(governance.amendment_supersession_records[1].previous_value, 500);
+        assert_eq!(
+            governance.amendment_supersession_records[0].previous_value,
+            500
+        );
+        assert_eq!(
+            governance.amendment_supersession_records[1].previous_value,
+            500
+        );
         assert_eq!(governance_amendment_current_value(&governance, kind), 300);
 
         // Rollback after non-improving 2nd: 500 -> 600 -> 500 (activation_height=1 for distinct id)
@@ -436,7 +466,10 @@ fn governance_group_b_third_amendment_after_non_improving_and_rollback_verify() 
             if let Err(error) = verify_blocks(NodeOptions {
                 data_dir: rb.data_dir.clone(),
             }) {
-                failures.push(format!("{kind} 500->600->500 step {} ({tag}) verify_blocks: {error}", step + 1));
+                failures.push(format!(
+                    "{kind} 500->600->500 step {} ({tag}) verify_blocks: {error}",
+                    step + 1
+                ));
             }
             if let Err(error) = verify_governance(NodeOptions {
                 data_dir: rb.data_dir.clone(),
@@ -459,7 +492,9 @@ fn governance_group_b_third_amendment_after_non_improving_and_rollback_verify() 
         assert_eq!(rb_gov.amendment_rollback_records[0].restored_value, 500);
         // Also check rollback verifier directly (separate from supersession verifier).
         if let Err(error) = verify_governance_amendment_rollback_records(&rb.genesis, &rb_gov) {
-            failures.push(format!("{kind} 500->600->500 direct rollback verify: {error}"));
+            failures.push(format!(
+                "{kind} 500->600->500 direct rollback verify: {error}"
+            ));
         }
     }
     assert!(
@@ -473,7 +508,11 @@ fn governance_group_b_third_amendment_after_non_improving_and_rollback_verify() 
 fn governance_extension_earliest_kinds_record_zero_previous_and_verify() {
     for kind in GROUP_D_EXTENSION_EARLIEST_KINDS {
         let harness = SignedGovernanceHarness::new(&format!("gov-replay-d-3rd-{kind}"), None);
-        for (tag, value) in [("first-500", 500u32), ("second-600", 600u32), ("third-300", 300u32)] {
+        for (tag, value) in [
+            ("first-500", 500u32),
+            ("second-600", 600u32),
+            ("third-300", 300u32),
+        ] {
             let receipts = harness
                 .apply_signed_amendment(tag, kind, value, 0)
                 .unwrap_or_else(|error| panic!("{kind} {tag} apply failed: {error}"));
@@ -552,9 +591,18 @@ fn governance_extension_earliest_kinds_record_zero_previous_and_verify() {
 #[test]
 fn governance_last_wins_kinds_preserve_latest_previous_value() {
     let cases: &[(&str, [u32; 3])] = &[
-        (GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT, [500, 600, 300]),
-        (GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT, [500, 600, 300]),
-        (GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT, [500, 600, 300]),
+        (
+            GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
+            [500, 600, 300],
+        ),
+        (
+            GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+            [500, 600, 300],
+        ),
+        (
+            GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
+            [500, 600, 300],
+        ),
         (GOVERNANCE_KIND_CRYPTO_POLICY, [2, 4, 3]),
     ];
     for &(kind, [v1, v2, v3]) in cases {
@@ -578,18 +626,32 @@ fn governance_last_wins_kinds_preserve_latest_previous_value() {
                 .expect("verify_governance")
                 .verified
             );
-            assert!(harness.verify_replay_bundle(tag).expect("replay bundle").verified);
+            assert!(
+                harness
+                    .verify_replay_bundle(tag)
+                    .expect("replay bundle")
+                    .verified
+            );
         }
         let governance = harness.store.read_governance().expect("governance");
         assert_eq!(governance.amendment_supersession_records.len(), 2);
-        assert_eq!(governance.amendment_supersession_records[0].previous_value, v1);
-        assert_eq!(governance.amendment_supersession_records[1].previous_value, v2);
+        assert_eq!(
+            governance.amendment_supersession_records[0].previous_value,
+            v1
+        );
+        assert_eq!(
+            governance.amendment_supersession_records[1].previous_value,
+            v2
+        );
         assert_eq!(governance_amendment_current_value(&governance, kind), v3);
 
         // Rollback v1 -> v2 -> v1 with distinct amendment id.
         let rb = SignedGovernanceHarness::new(&format!("gov-replay-lw-rb-{kind}"), None);
-        for (tag, value, act) in [("first", v1, 0u64), ("second", v2, 0u64), ("third-rb", v1, 1u64)]
-        {
+        for (tag, value, act) in [
+            ("first", v1, 0u64),
+            ("second", v2, 0u64),
+            ("third-rb", v1, 1u64),
+        ] {
             let receipts = rb
                 .apply_signed_amendment(tag, kind, value, act)
                 .unwrap_or_else(|error| panic!("{kind} {tag} apply failed: {error}"));
@@ -608,7 +670,11 @@ fn governance_last_wins_kinds_preserve_latest_previous_value() {
                 .expect("verify_governance")
                 .verified
             );
-            assert!(rb.verify_replay_bundle(tag).expect("replay bundle").verified);
+            assert!(
+                rb.verify_replay_bundle(tag)
+                    .expect("replay bundle")
+                    .verified
+            );
         }
         let rb_gov = rb.store.read_governance().expect("governance");
         assert_eq!(rb_gov.amendment_rollback_records.len(), 1);
@@ -870,8 +936,14 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
                     );
                 }
                 assert_eq!(state.amendment_supersession_records.len(), 2, "{kind}");
-                assert_eq!(state.amendment_supersession_records[0].previous_value, 500, "{kind}");
-                assert_eq!(state.amendment_supersession_records[1].previous_value, 500, "{kind}");
+                assert_eq!(
+                    state.amendment_supersession_records[0].previous_value, 500,
+                    "{kind}"
+                );
+                assert_eq!(
+                    state.amendment_supersession_records[1].previous_value, 500,
+                    "{kind}"
+                );
                 verify_governance_amendment_activation_records(&genesis, &state)
                     .unwrap_or_else(|e| panic!("{kind} activation verify: {e}"));
                 verify_governance_amendment_supersession_records(&genesis, &state)
@@ -887,8 +959,13 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
                         &bad_zero.amendment_supersession_records[0],
                     );
                 let err = verify_governance_amendment_supersession_records(&genesis, &bad_zero)
-                    .expect_err("zero previous_value must fail for materialized earliest-wins kind");
-                assert!(err.to_string().contains("previous value mismatch"), "{kind}: {err}");
+                    .expect_err(
+                        "zero previous_value must fail for materialized earliest-wins kind",
+                    );
+                assert!(
+                    err.to_string().contains("previous value mismatch"),
+                    "{kind}: {err}"
+                );
 
                 // Tampering 2nd supersession previous_value to 600 (Group B bug) must fail.
                 let mut bad_last = state;
@@ -899,7 +976,10 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
                     );
                 let err = verify_governance_amendment_supersession_records(&genesis, &bad_last)
                     .expect_err("non-minimum previous_value must fail for earliest-wins kind");
-                assert!(err.to_string().contains("previous value mismatch"), "{kind}: {err}");
+                assert!(
+                    err.to_string().contains("previous value mismatch"),
+                    "{kind}: {err}"
+                );
 
                 // Rollback after non-improving 2nd: 500 -> 600 -> 500.
                 let mut rb = GovernanceState::new(genesis.validator_count);
@@ -912,7 +992,10 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
                     );
                 }
                 assert_eq!(rb.amendment_rollback_records.len(), 1, "{kind}");
-                assert_eq!(rb.amendment_rollback_records[0].previous_value, 500, "{kind}");
+                assert_eq!(
+                    rb.amendment_rollback_records[0].previous_value, 500,
+                    "{kind}"
+                );
                 verify_governance_amendment_activation_records(&genesis, &rb)
                     .unwrap_or_else(|e| panic!("{kind} rb activation verify: {e}"));
                 verify_governance_amendment_supersession_records(&genesis, &rb)
@@ -925,8 +1008,13 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
                 bad_rb.amendment_rollback_records[0].rollback_record_id =
                     governance_amendment_rollback_record_id(&bad_rb.amendment_rollback_records[0]);
                 let err = verify_governance_amendment_rollback_records(&genesis, &bad_rb)
-                    .expect_err("non-minimum rollback previous_value must fail for earliest-wins kind");
-                assert!(err.to_string().contains("previous value mismatch"), "{kind}: {err}");
+                    .expect_err(
+                        "non-minimum rollback previous_value must fail for earliest-wins kind",
+                    );
+                assert!(
+                    err.to_string().contains("previous value mismatch"),
+                    "{kind}: {err}"
+                );
             }
             KindSemantics::LastWins => {
                 let mut state = GovernanceState::new(genesis.validator_count);
@@ -938,8 +1026,14 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
                         h,
                     );
                 }
-                assert_eq!(state.amendment_supersession_records[0].previous_value, 500, "{kind}");
-                assert_eq!(state.amendment_supersession_records[1].previous_value, 600, "{kind}");
+                assert_eq!(
+                    state.amendment_supersession_records[0].previous_value, 500,
+                    "{kind}"
+                );
+                assert_eq!(
+                    state.amendment_supersession_records[1].previous_value, 600,
+                    "{kind}"
+                );
                 verify_governance_amendment_activation_records(&genesis, &state)
                     .unwrap_or_else(|e| panic!("{kind} lw activation verify: {e}"));
                 verify_governance_amendment_supersession_records(&genesis, &state)
@@ -953,7 +1047,10 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
                     );
                 let err = verify_governance_amendment_supersession_records(&genesis, &bad_lw)
                     .expect_err("non-latest previous_value must fail for last-wins kind");
-                assert!(err.to_string().contains("previous value mismatch"), "{kind}: {err}");
+                assert!(
+                    err.to_string().contains("previous value mismatch"),
+                    "{kind}: {err}"
+                );
 
                 let mut rb = GovernanceState::new(genesis.validator_count);
                 for (h, v) in [(1u64, 500u32), (2, 600), (3, 500)] {
@@ -965,7 +1062,10 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
                     );
                 }
                 assert_eq!(rb.amendment_rollback_records.len(), 1, "{kind}");
-                assert_eq!(rb.amendment_rollback_records[0].previous_value, 600, "{kind}");
+                assert_eq!(
+                    rb.amendment_rollback_records[0].previous_value, 600,
+                    "{kind}"
+                );
                 verify_governance_amendment_rollback_records(&genesis, &rb)
                     .unwrap_or_else(|e| panic!("{kind} lw rollback verify: {e}"));
             }
@@ -980,8 +1080,14 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
                     );
                 }
                 assert_eq!(rb.amendment_supersession_records.len(), 2, "{kind}");
-                assert_eq!(rb.amendment_supersession_records[0].previous_value, 1, "{kind}");
-                assert_eq!(rb.amendment_supersession_records[1].previous_value, 0, "{kind}");
+                assert_eq!(
+                    rb.amendment_supersession_records[0].previous_value, 1,
+                    "{kind}"
+                );
+                assert_eq!(
+                    rb.amendment_supersession_records[1].previous_value, 0,
+                    "{kind}"
+                );
                 assert_eq!(rb.amendment_rollback_records.len(), 1, "{kind}");
                 assert_eq!(rb.amendment_rollback_records[0].previous_value, 0, "{kind}");
                 verify_governance_amendment_activation_records(&genesis, &rb)
@@ -1042,7 +1148,10 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             governance_amendment_supersession_record_id(&bad_ext.amendment_supersession_records[0]);
         let err = verify_governance_amendment_supersession_records(&genesis, &bad_ext)
             .expect_err("nonzero previous_value must fail for extension kind");
-        assert!(err.to_string().contains("previous value mismatch"), "{kind}: {err}");
+        assert!(
+            err.to_string().contains("previous value mismatch"),
+            "{kind}: {err}"
+        );
     }
 }
 

@@ -111,7 +111,10 @@ fn fastpay_committee_prepare_and_certificate_threshold_at_each_size() {
             epoch_one_keys,
         );
         if size > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP {
-            assert_eq!(epoch_one.unwrap_err(), "FastPay text quorum exceeds launch cap");
+            assert_eq!(
+                epoch_one.unwrap_err(),
+                "FastPay text quorum exceeds launch cap"
+            );
             continue;
         }
         ledger.fastpay_recovery_committees.push(epoch_one.unwrap());
@@ -366,7 +369,10 @@ fn fastpay_committee_prepare_and_status_check_from_data_dir_at_each_size() {
             epoch_one_keys,
         );
         if size > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP {
-            assert_eq!(epoch_one.unwrap_err(), "FastPay text quorum exceeds launch cap");
+            assert_eq!(
+                epoch_one.unwrap_err(),
+                "FastPay text quorum exceeds launch cap"
+            );
             std::fs::remove_dir_all(root).unwrap();
             continue;
         }
@@ -858,7 +864,9 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
         .unwrap()
         .owned_objects
         .into_iter()
-        .filter(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 99 + CERT_FEE)
+        .filter(|object| {
+            object.owner_pubkey_hex == owner_pubkey_hex && object.value == 99 + CERT_FEE
+        })
         .collect();
     assert_eq!(inputs.len(), size);
     step(

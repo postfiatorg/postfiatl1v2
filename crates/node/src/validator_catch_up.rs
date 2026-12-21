@@ -327,7 +327,12 @@ impl TransportCatchUpSession {
                 if used < CATCH_UP_REQUESTS_PER_CONNECTION
                     && !crate::transport_runtime::pooled_transport_stream_closed(&stream)
                 {
-                    match self.exchange_on(transport_frame_limit(data_dir), &mut stream, &request, timeout_ms) {
+                    match self.exchange_on(
+                        transport_frame_limit(data_dir),
+                        &mut stream,
+                        &request,
+                        timeout_ms,
+                    ) {
                         Ok(line) => answer = Some((line, stream, used + 1)),
                         Err(error) if self.stop.load(Ordering::Acquire) => return Err(error),
                         Err(_) => request = self.signed_request(data_dir, method, &params)?,
@@ -344,7 +349,12 @@ impl TransportCatchUpSession {
                     )?;
                     self.connections_opened.fetch_add(1, Ordering::Relaxed);
                     (
-                        self.exchange_on(transport_frame_limit(data_dir), &mut stream, &request, timeout_ms)?,
+                        self.exchange_on(
+                            transport_frame_limit(data_dir),
+                            &mut stream,
+                            &request,
+                            timeout_ms,
+                        )?,
                         stream,
                         1,
                     )
@@ -752,7 +762,8 @@ pub(super) fn transport_catch_up_read_answer(
             // The store is held only while the answer is built.
             postfiat_node::hold_transactional_store(data_dir).and_then(|lease| {
                 #[cfg(feature = "keyed-ledger")]
-                postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
+                postfiat_node::keyed_ledger::check_service_publication(data_dir)
+                    .map_err(|e| e.to_string())?;
                 let answer = serve_transport_catch_up_read(
                     data_dir,
                     &local_status.node_id,
@@ -2164,11 +2175,15 @@ mod rejection_reply_tests {
         assert!(is_store_busy(
             "transactional store lease failed: storage_writer_busy: transactional database `/data/validator-4/postfiat-state-v1.redb` is held by another process; writer lease deadline exhausted"
         ));
-        assert!(is_store_busy("storage_writer_busy: engine restart recovery is pending"));
+        assert!(is_store_busy(
+            "storage_writer_busy: engine restart recovery is pending"
+        ));
         assert!(!is_store_busy(
             "transactional store lease failed: storage_integrity_failure: bad mac"
         ));
-        assert!(!is_store_busy("catch-up read failed after storage_writer_busy"));
+        assert!(!is_store_busy(
+            "catch-up read failed after storage_writer_busy"
+        ));
     }
 
     #[test]

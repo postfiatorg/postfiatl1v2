@@ -44,8 +44,8 @@ fn init_chain_none_refuses_before_creating_data_dir() {
     );
 
     let genesis_path = work_dir.join("genesis-input.json");
-    let genesis = Genesis::try_new_with_validator_count("postfiat-e2-file", 1)
-        .expect("construct genesis");
+    let genesis =
+        Genesis::try_new_with_validator_count("postfiat-e2-file", 1).expect("construct genesis");
     std::fs::write(
         &genesis_path,
         serde_json::to_string_pretty(&genesis).expect("serialize genesis"),

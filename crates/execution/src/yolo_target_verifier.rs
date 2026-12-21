@@ -25,10 +25,15 @@ fn verify_yolo_target_with_code(
         || submission.submitter != registration.submitter
         || submission.replay_id_sha256 != registration.replay_id_sha256
     {
-        return Err(invalid("target submission registration/submitter/replay binding differs".to_string()));
+        return Err(invalid(
+            "target submission registration/submitter/replay binding differs".to_string(),
+        ));
     }
-    let values = YoloTargetPublicValuesV1::decode(&submission.sp1_public_values).map_err(invalid)?;
-    registration.validate_public_values(&values).map_err(invalid)?;
+    let values =
+        YoloTargetPublicValuesV1::decode(&submission.sp1_public_values).map_err(invalid)?;
+    registration
+        .validate_public_values(&values)
+        .map_err(invalid)?;
     verify_bounded_sp1_groth16_with_config(
         YOLO_TARGET_SP1_GROTH16_VERIFIER_V1,
         YOLO_TARGET_SP1_GROTH16_VERIFIER_V1,

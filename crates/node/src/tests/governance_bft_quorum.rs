@@ -220,7 +220,9 @@ fn dex_limit_price_signed_schedule_keeps_genesis_and_reaches_both_execution_path
     let batch = read_governance_action_batch_file(&batch_file).unwrap();
     assert!(slot < 10);
     assert_eq!(
-        governance_amendment_lifecycle_rejection(&batch.amendments[0], 10).unwrap().0,
+        governance_amendment_lifecycle_rejection(&batch.amendments[0], 10)
+            .unwrap()
+            .0,
         "invalid_dex_limit_price_v1_activation_height"
     );
     let before = c.store.read_governance().unwrap();
@@ -335,11 +337,19 @@ fn governance_bft_kind_list_matches_the_cobalt_whitelist() {
     let names = plain_kind_names();
     let arm_set: std::collections::BTreeSet<&str> = arms.iter().copied().collect();
     let name_set: std::collections::BTreeSet<&str> = names.iter().copied().collect();
-    assert_eq!(arm_set.len(), arms.len(), "duplicate arm in the Cobalt match");
+    assert_eq!(
+        arm_set.len(),
+        arms.len(),
+        "duplicate arm in the Cobalt match"
+    );
     assert_eq!(name_set.len(), names.len(), "duplicate kind in plain_kinds");
     assert_eq!(arm_set, name_set);
     let values: std::collections::BTreeSet<&str> = plain_kinds().into_iter().collect();
-    assert_eq!(values.len(), names.len(), "two kind constants share a value");
+    assert_eq!(
+        values.len(),
+        names.len(),
+        "two kind constants share a value"
+    );
 }
 
 /// For every plain kind: without the rule a quorum of 4 of 6 passes the
@@ -1109,7 +1119,9 @@ fn governance_bft_init_from_genesis_file_enforces_gate_at_block_one() {
     })
     .unwrap_err();
     assert!(
-        assemble_err.to_string().contains("governance_bft_quorum_v1"),
+        assemble_err
+            .to_string()
+            .contains("governance_bft_quorum_v1"),
         "{assemble_err}"
     );
 
@@ -1282,10 +1294,12 @@ fn fastpay_signing_and_committee_prepare_follow_governed_membership() {
         .is_err(),
         "removed validator-5 must not sign"
     );
-    assert!(
-        crate::fastpay_recovery_node::fastpay_local_signer_eligible(&c.dir, &epoch1, "validator-0")
-            .unwrap()
-    );
+    assert!(crate::fastpay_recovery_node::fastpay_local_signer_eligible(
+        &c.dir,
+        &epoch1,
+        "validator-0"
+    )
+    .unwrap());
 
     // Block 2: admit validator-6 (signed by the 5 active validators at slot 2).
     let v6_key = ml_dsa_65_keygen_from_seed(&[66; 32]);
@@ -1379,8 +1393,12 @@ fn fastpay_signing_and_committee_prepare_follow_governed_membership() {
     // Against epoch-1 (validator-0..5): admitted validator-6 is an eligible
     // holder (false), not unknown and not a signer; removed validator-5 fails closed.
     assert!(
-        !crate::fastpay_recovery_node::fastpay_local_signer_eligible(&c.dir, &epoch1, "validator-6")
-            .unwrap()
+        !crate::fastpay_recovery_node::fastpay_local_signer_eligible(
+            &c.dir,
+            &epoch1,
+            "validator-6"
+        )
+        .unwrap()
     );
     assert!(
         crate::fastpay_recovery_node::local_fastpay_signer_public_key(
@@ -1390,14 +1408,18 @@ fn fastpay_signing_and_committee_prepare_follow_governed_membership() {
         )
         .is_err()
     );
-    assert!(
-        crate::fastpay_recovery_node::fastpay_local_signer_eligible(&c.dir, &epoch1, "validator-5")
-            .is_err()
-    );
-    assert!(
-        crate::fastpay_recovery_node::fastpay_local_signer_eligible(&c.dir, &epoch1, "validator-0")
-            .unwrap()
-    );
+    assert!(crate::fastpay_recovery_node::fastpay_local_signer_eligible(
+        &c.dir,
+        &epoch1,
+        "validator-5"
+    )
+    .is_err());
+    assert!(crate::fastpay_recovery_node::fastpay_local_signer_eligible(
+        &c.dir,
+        &epoch1,
+        "validator-0"
+    )
+    .unwrap());
 
     // Install epoch-1 FastPay recovery state and prepare epoch-2 over the
     // governed active set (validator-0..4 + validator-6).
@@ -1432,10 +1454,12 @@ fn fastpay_signing_and_committee_prepare_follow_governed_membership() {
         .map(|record| (record.node_id.clone(), record.public_key_hex.clone()))
         .collect();
     assert_eq!(epoch2.validator_public_keys(), expected_epoch2_keys);
-    assert!(
-        crate::fastpay_recovery_node::fastpay_local_signer_eligible(&c.dir, &epoch2, "validator-6")
-            .unwrap()
-    );
+    assert!(crate::fastpay_recovery_node::fastpay_local_signer_eligible(
+        &c.dir,
+        &epoch2,
+        "validator-6"
+    )
+    .unwrap());
     assert_eq!(
         crate::fastpay_recovery_node::local_fastpay_signer_public_key(
             &c.dir,
@@ -1445,10 +1469,12 @@ fn fastpay_signing_and_committee_prepare_follow_governed_membership() {
         .unwrap(),
         v6_key.public_key
     );
-    assert!(
-        crate::fastpay_recovery_node::fastpay_local_signer_eligible(&c.dir, &epoch2, "validator-5")
-            .is_err()
-    );
+    assert!(crate::fastpay_recovery_node::fastpay_local_signer_eligible(
+        &c.dir,
+        &epoch2,
+        "validator-5"
+    )
+    .is_err());
 }
 
 /// `validator_registry_for_committed_block` rolls back only updates whose
@@ -1783,9 +1809,11 @@ fn governance_bft_refuses_two_registry_updates_in_one_batch() {
     let first = signed_rotation_batch(&c, 4, 5, &[0, 1, 2, 3, 4], "batch-4").unwrap();
     let second = signed_rotation_batch(&c, 5, 5, &[0, 1, 2, 3, 4], "batch-5").unwrap();
     let mut batch = read_governance_action_batch_file(&first).unwrap();
-    batch
-        .validator_registry_updates
-        .extend(read_governance_action_batch_file(&second).unwrap().validator_registry_updates);
+    batch.validator_registry_updates.extend(
+        read_governance_action_batch_file(&second)
+            .unwrap()
+            .validator_registry_updates,
+    );
     let slot = tip(&c) + 1;
 
     let error = verify(&c, &batch, slot, true).unwrap_err().to_string();
@@ -1805,10 +1833,7 @@ fn governance_bft_refuses_two_registry_updates_in_one_batch() {
         slot,
     );
     let codes: Vec<_> = receipts.iter().map(|r| r.code.as_str()).collect();
-    assert_eq!(
-        codes,
-        ["accepted", "validator_registry_update_pending"]
-    );
+    assert_eq!(codes, ["accepted", "validator_registry_update_pending"]);
     assert_eq!(gated.validator_registry_updates.len(), 1);
 
     let mut legacy = c.store.read_governance().unwrap();
@@ -1859,15 +1884,26 @@ fn governance_bft_refuses_a_registry_update_whose_root_does_not_follow() {
     let error = signed_rotation_batch_to_root(&c, 4, 3, &[0, 1, 2, 3, 4], "bad-draft", bad_root)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("new validator registry root mismatch"), "{error}");
+    assert!(
+        error.contains("new validator registry root mismatch"),
+        "{error}"
+    );
     let error = apply_batch_file(&c, bad.clone()).unwrap_err().to_string();
-    assert!(error.contains("new validator registry root mismatch"), "{error}");
+    assert!(
+        error.contains("new validator registry root mismatch"),
+        "{error}"
+    );
     assert_eq!(tip(&c), 0);
     // Execution refuses it too, should it arrive unverified.
     let mut governance = c.store.read_governance().unwrap();
     let receipts = execute_with_registry(&c, &mut governance, &bad, 1);
-    assert_eq!(receipts[0].code, "validator_registry_update_cannot_activate");
-    assert!(receipts[0].message.contains("new validator registry root mismatch"));
+    assert_eq!(
+        receipts[0].code,
+        "validator_registry_update_cannot_activate"
+    );
+    assert!(receipts[0]
+        .message
+        .contains("new validator registry root mismatch"));
     assert!(governance.validator_registry_updates.is_empty());
     assert!(c
         .store
@@ -1909,7 +1945,10 @@ fn governance_bft_refuses_a_registry_update_beyond_the_horizon() {
     assert!(error.contains("blocks ahead"), "{error}");
     let mut governance = c.store.read_governance().unwrap();
     let receipts = execute_with_registry(&c, &mut governance, &far, 1);
-    assert_eq!(receipts[0].code, "validator_registry_update_cannot_activate");
+    assert_eq!(
+        receipts[0].code,
+        "validator_registry_update_cannot_activate"
+    );
     assert!(governance.validator_registry_updates.is_empty());
     let error = signed_rotation_batch(&c, 4, 2 + 100_000, &[0, 1, 2, 3, 4], "past-horizon")
         .unwrap_err()

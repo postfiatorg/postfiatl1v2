@@ -308,7 +308,9 @@ fn validate_state_verification_result(result: &Value) -> Result<(), RpcResponseV
 }
 
 /// `verify_blocks` returns the same report `verify_state` nests as `block_log`.
-fn validate_block_log_verification_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+fn validate_block_log_verification_result(
+    result: &Value,
+) -> Result<(), RpcResponseValidationError> {
     validate_block_log_verification_section(result, "")
 }
 
@@ -538,7 +540,9 @@ fn validate_account_result(result: &Value) -> Result<(), RpcResponseValidationEr
 /// yields `index_present: false`, zero counts, no heights and an empty
 /// `tip_hash`; `index_usable` is exactly "no reason") and the Python client's
 /// refusal to accept a leaked filesystem path.
-fn validate_account_tx_index_status_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+fn validate_account_tx_index_status_result(
+    result: &Value,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", ACCOUNT_TX_INDEX_STATUS_SCHEMA)?;
     clean_string_field(result, "chain_id")?;
     lower_hex_field(result, "genesis_hash", 96)?;
@@ -647,7 +651,10 @@ fn validate_account_tx_index_status_result(result: &Value) -> Result<(), RpcResp
 /// filesystem path leaked into the public read.
 fn validate_index_file_name(value: &str, field: &str) -> Result<(), RpcResponseValidationError> {
     if value.contains('/') || value.contains('\\') {
-        return Err(invalid_result(field, "expected a bare file name, not a path"));
+        return Err(invalid_result(
+            field,
+            "expected a bare file name, not a path",
+        ));
     }
     Ok(())
 }
@@ -754,8 +761,14 @@ fn validate_account_tx_row(
             }
         }
         "shielded" if row_kind == "pq_payment_v1" => {
-            if !matches!(row.get("tx_role").and_then(Value::as_str), Some("shielded_withdrawal" | "shielded_deposit" | "shielded_fee")) {
-                return Err(invalid_result("tx_role", "expected a public PQ payment role"));
+            if !matches!(
+                row.get("tx_role").and_then(Value::as_str),
+                Some("shielded_withdrawal" | "shielded_deposit" | "shielded_fee")
+            ) {
+                return Err(invalid_result(
+                    "tx_role",
+                    "expected a public PQ payment role",
+                ));
             }
         }
         "shielded" => {
@@ -863,9 +876,7 @@ fn validate_account_tx_row(
     }
     if row.get("trustline_authorized").is_some() {
         optional_bool_result_field(row, "trustline_authorized")?;
-        if row.get("transaction_kind").and_then(Value::as_str)
-            != Some(TRUST_SET_TRANSACTION_KIND)
-        {
+        if row.get("transaction_kind").and_then(Value::as_str) != Some(TRUST_SET_TRANSACTION_KIND) {
             return Err(invalid_result(
                 "trustline_authorized",
                 "unexpected trustline_authorized on non-trust_set account_tx row",
@@ -874,9 +885,7 @@ fn validate_account_tx_row(
     }
     if row.get("trustline_frozen").is_some() {
         optional_bool_result_field(row, "trustline_frozen")?;
-        if row.get("transaction_kind").and_then(Value::as_str)
-            != Some(TRUST_SET_TRANSACTION_KIND)
-        {
+        if row.get("transaction_kind").and_then(Value::as_str) != Some(TRUST_SET_TRANSACTION_KIND) {
             return Err(invalid_result(
                 "trustline_frozen",
                 "unexpected trustline_frozen on non-trust_set account_tx row",
@@ -908,8 +917,7 @@ fn validate_account_tx_row(
         }
     }
     if row.get("nft_collection_flags").is_some() {
-        let Some(collection_flags) = optional_u64_field_value(row, "nft_collection_flags")?
-        else {
+        let Some(collection_flags) = optional_u64_field_value(row, "nft_collection_flags")? else {
             return Err(invalid_result(
                 "nft_collection_flags",
                 "expected non-null collection flags when present",
@@ -921,9 +929,7 @@ fn validate_account_tx_row(
                 "expected u32-compatible collection flags",
             ));
         }
-        if row.get("transaction_kind").and_then(Value::as_str)
-            != Some(NFT_MINT_TRANSACTION_KIND)
-        {
+        if row.get("transaction_kind").and_then(Value::as_str) != Some(NFT_MINT_TRANSACTION_KIND) {
             return Err(invalid_result(
                 "nft_collection_flags",
                 "unexpected nft_collection_flags on non-nft-mint account_tx row",
@@ -1014,11 +1020,7 @@ fn validate_account_tx_row(
         }
     }
     if row.get("condition_hash").is_some() {
-        optional_lower_hex_len_field_value(
-            row,
-            "condition_hash",
-            ESCROW_CONDITION_HASH_HEX_LEN,
-        )?;
+        optional_lower_hex_len_field_value(row, "condition_hash", ESCROW_CONDITION_HASH_HEX_LEN)?;
         if row.get("transaction_kind").and_then(Value::as_str)
             != Some(ESCROW_CREATE_TRANSACTION_KIND)
         {
@@ -1042,7 +1044,10 @@ fn validate_account_tx_row_memos(
     let Some(memos) = row.get("memos") else {
         return Ok(());
     };
-    if !matches!(transaction_kind, PAYMENT_V2_TRANSACTION_KIND | postfiat_types::ISSUED_PAYMENT_V2_TRANSACTION_KIND) {
+    if !matches!(
+        transaction_kind,
+        PAYMENT_V2_TRANSACTION_KIND | postfiat_types::ISSUED_PAYMENT_V2_TRANSACTION_KIND
+    ) {
         return Err(invalid_result(
             "memos",
             "unexpected memos on a payment without memo support",
@@ -1176,7 +1181,10 @@ fn validate_asset_fee_quote_result(result: &Value) -> Result<(), RpcResponseVali
     u64_field(result, "mempool_pending_for_sender")?;
     nonzero_u64_field(result, "base_asset_fee")?;
     u64_field(result, "state_expansion_fee")?;
-    if matches!(transaction_kind, "replace_everyday_key" | "set_fastpay_guard") {
+    if matches!(
+        transaction_kind,
+        "replace_everyday_key" | "set_fastpay_guard"
+    ) {
         u64_field(result, "minimum_fee")?;
     } else {
         nonzero_u64_field(result, "minimum_fee")?;
@@ -1187,8 +1195,11 @@ fn validate_asset_fee_quote_result(result: &Value) -> Result<(), RpcResponseVali
     nonzero_u64_field(result, "asset_weight_bytes")?;
     optional_u64_result_field(result, "sender_balance_after_fee")?;
     bool_field(result, "sender_meets_reserve_after_fee")?;
-    validate_asset_operation_fields(field(result, "operation")?, transaction_kind,
-        response_account_algorithm(string_field(result, "source")?, transaction_kind))?;
+    validate_asset_operation_fields(
+        field(result, "operation")?,
+        transaction_kind,
+        response_account_algorithm(string_field(result, "source")?, transaction_kind),
+    )?;
     Ok(())
 }
 
@@ -1676,7 +1687,9 @@ fn dex_asset_id_result_field<'a>(
 /// registered NAV proof profile (when the asset exists and its profile id is
 /// registered) plus that asset's reserve packets, newest first by
 /// (epoch, submitted_at_height, packet_id) and bounded to the latest sixteen.
-fn validate_nav_reserve_proof_status_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+fn validate_nav_reserve_proof_status_result(
+    result: &Value,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", NAV_RESERVE_PROOF_STATUS_SCHEMA)?;
     clean_string_field(result, "chain_id")?;
     lower_hex_field(result, "genesis_hash", 96)?;
@@ -1806,7 +1819,10 @@ fn validate_nav_reserve_trust_counts(
         .and_then(|total| total.checked_add(controlled))
         .is_none()
     {
-        return Err(invalid_result(path, "expected trust counts to fit a u32 total"));
+        return Err(invalid_result(
+            path,
+            "expected trust counts to fit a u32 total",
+        ));
     }
     Ok(())
 }
@@ -1819,7 +1835,10 @@ fn u32_range_field(value: &Value, path: &str) -> Result<u32, RpcResponseValidati
 fn optional_hex96_field(value: &Value, path: &str) -> Result<(), RpcResponseValidationError> {
     let found = clean_string_field_allow_empty(value, path)?;
     if !found.is_empty() && !is_lower_hex_len(found, 96) {
-        return Err(invalid_result(path, "expected empty or 96 lowercase hex characters"));
+        return Err(invalid_result(
+            path,
+            "expected empty or 96 lowercase hex characters",
+        ));
     }
     Ok(())
 }
@@ -1839,21 +1858,30 @@ fn validate_solana_exit_backing_bucket(
     backing: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     use postfiat_types::solana_exit;
-    let route = solana_exit::custody(result.get("chain_id").and_then(Value::as_str).unwrap_or_default());
+    let route = solana_exit::custody(
+        result
+            .get("chain_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
     let Some(covered) = result.get("covered_bucket_ids") else {
         if route.profile_hash == solana_exit::TESTNET_PROFILE_HASH {
-            return Err(invalid_result("covered_bucket_ids", "expected testnet custody coverage"));
+            return Err(invalid_result(
+                "covered_bucket_ids",
+                "expected testnet custody coverage",
+            ));
         }
         expect_string_eq(backing, "bucket_id", solana_exit::BUCKET)?;
         return expect_string_eq(backing, "policy_hash", solana_exit::POLICY);
     };
     let policy = clean_string_field(backing, "policy_hash")?;
-    let bucket = postfiat_types::vault_bridge_bucket_id(
-        route.family,
-        route.domain,
-        policy,
-    )
-    .map_err(|_| invalid_result("source_backing.policy_hash", "expected a 48-byte policy hash"))?;
+    let bucket = postfiat_types::vault_bridge_bucket_id(route.family, route.domain, policy)
+        .map_err(|_| {
+            invalid_result(
+                "source_backing.policy_hash",
+                "expected a 48-byte policy hash",
+            )
+        })?;
     expect_string_eq(backing, "bucket_id", &bucket)?;
     let listed = covered
         .as_array()
@@ -1927,7 +1955,8 @@ fn validate_vault_bridge_route_result(result: &Value) -> Result<(), RpcResponseV
     if !profile.is_object() {
         return Err(invalid_result("profile", "expected object value"));
     }
-    let (route_epoch, activation_height, evidence_tier) = validate_vault_bridge_route_profile(profile)?;
+    let (route_epoch, activation_height, evidence_tier) =
+        validate_vault_bridge_route_profile(profile)?;
     let expires_at_height = u64_field(profile, "expires_at_height")?;
     if activation_height > current_height {
         return Err(invalid_result(
@@ -1942,10 +1971,17 @@ fn validate_vault_bridge_route_result(result: &Value) -> Result<(), RpcResponseV
         ));
     }
 
-    lower_hex_field(result, "profile_hash", postfiat_types::VAULT_BRIDGE_HEX_HASH_LEN)?;
-    let decoded: postfiat_types::VaultBridgeRouteProfileV1 = serde_json::from_value(profile.clone())
-        .map_err(|error| invalid_result("profile", error.to_string()))?;
-    let profile_hash = decoded.profile_hash().map_err(|error| invalid_result("profile", error))?;
+    lower_hex_field(
+        result,
+        "profile_hash",
+        postfiat_types::VAULT_BRIDGE_HEX_HASH_LEN,
+    )?;
+    let decoded: postfiat_types::VaultBridgeRouteProfileV1 =
+        serde_json::from_value(profile.clone())
+            .map_err(|error| invalid_result("profile", error.to_string()))?;
+    let profile_hash = decoded
+        .profile_hash()
+        .map_err(|error| invalid_result("profile", error))?;
     expect_string_eq(result, "profile_hash", &profile_hash)?;
     let expected_binding = postfiat_types::vault_bridge_route_binding(&profile_hash, route_epoch)
         .map_err(|error| invalid_result("route_binding", error))?;
@@ -1969,17 +2005,24 @@ fn validate_vault_bridge_route_result(result: &Value) -> Result<(), RpcResponseV
 
     use postfiat_types::solana_exit;
     let route = solana_exit::custody(clean_string_field(result, "chain_id")?);
-    let is_solana_exit = profile_hash == solana_exit::PROFILE_HASH || profile_hash == solana_exit::TESTNET_PROFILE_HASH;
+    let is_solana_exit = profile_hash == solana_exit::PROFILE_HASH
+        || profile_hash == solana_exit::TESTNET_PROFILE_HASH;
     let (policy_hash, expected_trust_class) = if is_solana_exit {
         if decoded != route.descriptor()
-            || (profile_hash == solana_exit::TESTNET_PROFILE_HASH &&
-                clean_string_field(result, "genesis_hash")? != solana_exit::TESTNET_GENESIS)
+            || (profile_hash == solana_exit::TESTNET_PROFILE_HASH
+                && clean_string_field(result, "genesis_hash")? != solana_exit::TESTNET_GENESIS)
         {
-            return Err(invalid_result("profile", "expected the pinned Solana exit descriptor"));
+            return Err(invalid_result(
+                "profile",
+                "expected the pinned Solana exit descriptor",
+            ));
         }
         let backing = field(result, "source_backing")?;
         if u64_field(backing, "revision")? != u64::from(route_epoch) {
-            return Err(invalid_result("source_backing.revision", "expected the source revision"));
+            return Err(invalid_result(
+                "source_backing.revision",
+                "expected the source revision",
+            ));
         }
         u64_field(backing, "series_supply_atoms")?;
         u64_field(backing, "outstanding_vault_bridge_atoms")?;
@@ -1989,21 +2032,32 @@ fn validate_vault_bridge_route_result(result: &Value) -> Result<(), RpcResponseV
         clean_string_field(family, "id")?;
         clean_string_field_allow_empty(family, "source_class")?;
         clean_string_field(family, "verifier_kind")?;
-        (clean_string_field_allow_empty(family, "policy_hash")?, solana_exit::SETTLEMENT_TRUST_CLASS)
+        (
+            clean_string_field_allow_empty(family, "policy_hash")?,
+            solana_exit::SETTLEMENT_TRUST_CLASS,
+        )
     } else {
         clean_string_field(result, "nav_profile_id")?;
         clean_string_field_allow_empty(result, "nav_profile_source_class")?;
         clean_string_field(result, "nav_profile_verifier_kind")?;
-        let trust_class = if evidence_tier == postfiat_types::VAULT_BRIDGE_EVIDENCE_TIER_RECEIPT_PROVEN {
-            postfiat_types::VAULT_BRIDGE_ROUTE_TRUST_CLASS_TRUSTLESS_FINALITY
-        } else {
-            postfiat_types::VAULT_BRIDGE_ROUTE_TRUST_CLASS_CONTROLLED
-        };
-        (clean_string_field_allow_empty(result, "nav_profile_policy_hash")?, trust_class)
+        let trust_class =
+            if evidence_tier == postfiat_types::VAULT_BRIDGE_EVIDENCE_TIER_RECEIPT_PROVEN {
+                postfiat_types::VAULT_BRIDGE_ROUTE_TRUST_CLASS_TRUSTLESS_FINALITY
+            } else {
+                postfiat_types::VAULT_BRIDGE_ROUTE_TRUST_CLASS_CONTROLLED
+            };
+        (
+            clean_string_field_allow_empty(result, "nav_profile_policy_hash")?,
+            trust_class,
+        )
     };
     if !policy_hash.is_empty() && !is_lower_hex(policy_hash) {
         return Err(invalid_result(
-            if is_solana_exit { "family_nav_profile.policy_hash" } else { "nav_profile_policy_hash" },
+            if is_solana_exit {
+                "family_nav_profile.policy_hash"
+            } else {
+                "nav_profile_policy_hash"
+            },
             "expected empty or lowercase hex characters",
         ));
     }
@@ -2018,12 +2072,16 @@ fn validate_vault_bridge_route_result(result: &Value) -> Result<(), RpcResponseV
 fn validate_vault_bridge_route_profile(
     profile: &Value,
 ) -> Result<(u32, u64, String), RpcResponseValidationError> {
-    expect_string_eq(profile, "schema", postfiat_types::VAULT_BRIDGE_ROUTE_PROFILE_SCHEMA_V1)?;
+    expect_string_eq(
+        profile,
+        "schema",
+        postfiat_types::VAULT_BRIDGE_ROUTE_PROFILE_SCHEMA_V1,
+    )?;
     let route_id = clean_string_field(profile, "route_id")?;
     if route_id.len() > 64
-        || !route_id
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-'))
+        || !route_id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
     {
         return Err(invalid_result(
             "profile.route_id",
@@ -2035,7 +2093,10 @@ fn validate_vault_bridge_route_profile(
     validate_nonzero_evm_address_field(profile, "vault_address")?;
     validate_nonzero_evm_address_field(profile, "token_address")?;
     if string_field(profile, "vault_address")? == postfiat_types::RETIRED_VAULT_BRIDGE_ADDRESS {
-        return Err(invalid_result("profile.vault_address", "expected a vault that is not retired"));
+        return Err(invalid_result(
+            "profile.vault_address",
+            "expected a vault that is not retired",
+        ));
     }
     validate_prefixed_hash_field(profile, "vault_runtime_code_hash", 64)?;
     validate_prefixed_hash_field(profile, "token_runtime_code_hash", 64)?;
@@ -2046,7 +2107,8 @@ fn validate_vault_bridge_route_profile(
     let minimum_confirmations = u64_field(profile, "minimum_confirmations")?;
     let verifier_policy_hash = clean_string_field_allow_empty(profile, "verifier_policy_hash")?;
     let verifier_program_vkey = clean_string_field_allow_empty(profile, "verifier_program_vkey")?;
-    let verifier_proof_encoding = clean_string_field_allow_empty(profile, "verifier_proof_encoding")?;
+    let verifier_proof_encoding =
+        clean_string_field_allow_empty(profile, "verifier_proof_encoding")?;
     let max_proof_bytes = u64_field(profile, "max_proof_bytes")?;
     let max_public_values_bytes = u64_field(profile, "max_public_values_bytes")?;
     let expected_tier = match verifier_kind {
@@ -2080,7 +2142,10 @@ fn validate_vault_bridge_route_profile(
                     "expected no observer thresholds on a receipt-proven route",
                 ));
             }
-            if !is_lower_hex_len(verifier_policy_hash, postfiat_types::NAV_SP1_POLICY_HASH_HEX_LEN) {
+            if !is_lower_hex_len(
+                verifier_policy_hash,
+                postfiat_types::NAV_SP1_POLICY_HASH_HEX_LEN,
+            ) {
                 return Err(invalid_result(
                     "profile.verifier_policy_hash",
                     "expected a lowercase 32-byte hex policy hash",
@@ -2088,7 +2153,9 @@ fn validate_vault_bridge_route_profile(
             }
             if verifier_program_vkey.len() != postfiat_types::NAV_SP1_PROGRAM_VKEY_HEX_LEN
                 || !verifier_program_vkey.starts_with("0x")
-                || !verifier_program_vkey[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !verifier_program_vkey[2..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
             {
                 return Err(invalid_result(
                     "profile.verifier_program_vkey",
@@ -2104,7 +2171,10 @@ fn validate_vault_bridge_route_profile(
             postfiat_types::VAULT_BRIDGE_EVIDENCE_TIER_RECEIPT_PROVEN
         }
         _ => {
-            return Err(invalid_result("profile.verifier_kind", "expected a supported verifier kind"));
+            return Err(invalid_result(
+                "profile.verifier_kind",
+                "expected a supported verifier kind",
+            ));
         }
     };
     if evidence_tier != expected_tier {
@@ -2139,10 +2209,16 @@ fn validate_nonzero_evm_address_field(
     let address = string_field(value, path)?;
     let hex = &address[2..];
     if hex.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        return Err(invalid_result(format!("profile.{path}"), "expected a lowercase EVM address"));
+        return Err(invalid_result(
+            format!("profile.{path}"),
+            "expected a lowercase EVM address",
+        ));
     }
     if hex.bytes().all(|byte| byte == b'0') {
-        return Err(invalid_result(format!("profile.{path}"), "expected a non-zero EVM address"));
+        return Err(invalid_result(
+            format!("profile.{path}"),
+            "expected a non-zero EVM address",
+        ));
     }
     Ok(())
 }
@@ -2155,10 +2231,16 @@ fn validate_prefixed_hash_field(
 ) -> Result<(), RpcResponseValidationError> {
     let hash = string_field(value, path)?;
     let Some(hex) = hash.strip_prefix("0x") else {
-        return Err(invalid_result(path, "expected a 0x-prefixed lowercase hash"));
+        return Err(invalid_result(
+            path,
+            "expected a 0x-prefixed lowercase hash",
+        ));
     };
     if !is_lower_hex_len(hex, hex_len) {
-        return Err(invalid_result(path, "expected a 0x-prefixed lowercase hash"));
+        return Err(invalid_result(
+            path,
+            "expected a 0x-prefixed lowercase hash",
+        ));
     }
     if hex.bytes().all(|byte| byte == b'0') {
         return Err(invalid_result(path, "expected a non-zero hash"));
@@ -3802,7 +3884,13 @@ fn validate_mempool_batch_result(result: &Value) -> Result<(), RpcResponseValida
 fn response_account_algorithm(owner: &str, kind: &str) -> &'static str {
     use postfiat_types::root_accounts::{RootAddress, EVERYDAY, ROOT};
     if cfg!(feature = "new-devnet-accounts") && RootAddress::is_canonical(owner) {
-        if matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "set_fastpay_guard" | "root_native_payment") {
+        if matches!(
+            kind,
+            "appoint_everyday_key"
+                | "replace_everyday_key"
+                | "set_fastpay_guard"
+                | "root_native_payment"
+        ) {
             ROOT.algorithm_id()
         } else {
             EVERYDAY.algorithm_id()
@@ -3819,14 +3907,24 @@ fn validate_account_algorithm(unsigned: &Value) -> Result<(), RpcResponseValidat
         _ => "source",
     };
     let owner = string_field(unsigned, owner_field)?;
-    let expected = if cfg!(feature = "new-devnet-accounts") && postfiat_types::root_accounts::RootAddress::is_canonical(owner)
-        && (is_supported_asset_transaction_kind(kind) || is_supported_escrow_transaction_kind(kind)
-            || is_supported_offer_transaction_kind(kind) || is_supported_nft_transaction_kind(kind))
-        && unsigned.get("root_business").is_some_and(Value::is_object) {
+    let expected = if cfg!(feature = "new-devnet-accounts")
+        && postfiat_types::root_accounts::RootAddress::is_canonical(owner)
+        && (is_supported_asset_transaction_kind(kind)
+            || is_supported_escrow_transaction_kind(kind)
+            || is_supported_offer_transaction_kind(kind)
+            || is_supported_nft_transaction_kind(kind))
+        && unsigned.get("root_business").is_some_and(Value::is_object)
+    {
         postfiat_types::root_accounts::ROOT.algorithm_id()
-    } else { response_account_algorithm(owner, kind) };
+    } else {
+        response_account_algorithm(owner, kind)
+    };
     if expected == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
-        && unsigned.get("signature_algorithm_id").and_then(Value::as_str) == Some(postfiat_types::root_accounts::SUCCESSOR.algorithm_id()) {
+        && unsigned
+            .get("signature_algorithm_id")
+            .and_then(Value::as_str)
+            == Some(postfiat_types::root_accounts::SUCCESSOR.algorithm_id())
+    {
         return Ok(());
     }
     expect_string_eq(unsigned, "signature_algorithm_id", expected)
@@ -3836,7 +3934,11 @@ fn validate_account_envelope_key(envelope: &Value) -> Result<(), RpcResponseVali
     let unsigned = field(envelope, "unsigned")?;
     let algorithm = string_field(unsigned, "signature_algorithm_id")?;
     expect_string_eq(envelope, "algorithm_id", algorithm)?;
-    for scheme in [postfiat_types::root_accounts::EVERYDAY, postfiat_types::root_accounts::ROOT, postfiat_types::root_accounts::SUCCESSOR] {
+    for scheme in [
+        postfiat_types::root_accounts::EVERYDAY,
+        postfiat_types::root_accounts::ROOT,
+        postfiat_types::root_accounts::SUCCESSOR,
+    ] {
         if algorithm == scheme.algorithm_id() {
             lower_hex_field(envelope, "public_key_hex", scheme.public_key_len() * 2)?;
             lower_hex_field(envelope, "signature_hex", scheme.signature_len() * 2)?;
@@ -3945,7 +4047,10 @@ fn validate_unsigned_asset_transaction_fields(
     }
     validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
-    if matches!(transaction_kind, "replace_everyday_key" | "set_fastpay_guard") {
+    if matches!(
+        transaction_kind,
+        "replace_everyday_key" | "set_fastpay_guard"
+    ) {
         u64_field(unsigned, "fee")?;
     } else {
         nonzero_u64_field(unsigned, "fee")?;
@@ -3953,14 +4058,22 @@ fn validate_unsigned_asset_transaction_fields(
     u64_field(unsigned, "sequence")?;
     // Decode the complete flattened envelope so its common fields are consumed
     // before an operation with deny_unknown_fields checks its own payload.
-    let transaction: postfiat_types::UnsignedAssetTransaction = serde_json::from_value(unsigned.clone())
-        .map_err(|_| invalid_result("operation", "expected valid asset transaction"))?;
+    let transaction: postfiat_types::UnsignedAssetTransaction =
+        serde_json::from_value(unsigned.clone())
+            .map_err(|_| invalid_result("operation", "expected valid asset transaction"))?;
     if transaction.root_business.is_some() {
-        transaction.validate().map_err(|_| invalid_result("operation", "expected valid root business authorization"))?;
+        transaction.validate().map_err(|_| {
+            invalid_result("operation", "expected valid root business authorization")
+        })?;
     }
     validate_typed_asset_operation_fields(
-        unsigned, transaction_kind,
-        if transaction.root_business.is_some() { postfiat_types::root_accounts::EVERYDAY.algorithm_id() } else { &transaction.signature_algorithm_id },
+        unsigned,
+        transaction_kind,
+        if transaction.root_business.is_some() {
+            postfiat_types::root_accounts::EVERYDAY.algorithm_id()
+        } else {
+            &transaction.signature_algorithm_id
+        },
         &transaction.operation,
     )?;
     Ok(())
@@ -4095,14 +4208,25 @@ fn validate_typed_asset_operation_fields(
         ));
     }
     match operation {
-        "appoint_everyday_key" | "replace_everyday_key" | "set_fastpay_guard" | "root_native_payment" if cfg!(feature = "new-devnet-accounts") => {
+        "appoint_everyday_key"
+        | "replace_everyday_key"
+        | "set_fastpay_guard"
+        | "root_native_payment"
+            if cfg!(feature = "new-devnet-accounts") =>
+        {
             if algorithm != postfiat_types::root_accounts::ROOT.algorithm_id() {
-                return Err(invalid_result("algorithm_id", "expected root control signature"));
+                return Err(invalid_result(
+                    "algorithm_id",
+                    "expected root control signature",
+                ));
             }
         }
         "fund_protection" if cfg!(feature = "new-devnet-accounts") => {
             if algorithm != postfiat_types::root_accounts::EVERYDAY.algorithm_id() {
-                return Err(invalid_result("algorithm_id", "expected everyday signature"));
+                return Err(invalid_result(
+                    "algorithm_id",
+                    "expected everyday signature",
+                ));
             }
         }
         ASSET_CREATE_TRANSACTION_KIND => {
@@ -4253,7 +4377,9 @@ fn validate_typed_asset_operation_fields(
         | FX_FIX_PAUSE_TRANSACTION_KIND_V1
         | FX_FIX_RESERVATION_CREATE_TRANSACTION_KIND_V1
         | FX_FIX_RESERVATION_RELEASE_TRANSACTION_KIND_V1
-        | ARC_HEADER_SYNC_V1 | ARC_DEPOSIT_CANCEL_V1 | VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND
+        | ARC_HEADER_SYNC_V1
+        | ARC_DEPOSIT_CANCEL_V1
+        | VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND
         | VAULT_BRIDGE_DEPOSIT_CHALLENGE_TRANSACTION_KIND
         | VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND
         | VAULT_BRIDGE_DEPOSIT_FINALIZE_TRANSACTION_KIND
@@ -4352,7 +4478,8 @@ fn validate_typed_asset_operation_fields(
         }
         // Each root-profile operation was decoded and validated against its
         // strongly typed Rust variant above, including proof-carrying variants.
-        _ if cfg!(feature = "new-devnet-accounts") && algorithm == postfiat_types::root_accounts::EVERYDAY.algorithm_id() => {}
+        _ if cfg!(feature = "new-devnet-accounts")
+            && algorithm == postfiat_types::root_accounts::EVERYDAY.algorithm_id() => {}
         _ => {
             return Err(invalid_result(
                 "operation",
@@ -4451,7 +4578,8 @@ fn validate_nft_operation_fields(
         "nft_offer" => {
             serde_json::from_value::<postfiat_types::NftTransactionOperation>(value.clone())
                 .map_err(|_| invalid_result("operation", "invalid NFT offer"))?
-                .validate().map_err(|_| invalid_result("operation", "invalid NFT offer fields"))?;
+                .validate()
+                .map_err(|_| invalid_result("operation", "invalid NFT offer fields"))?;
         }
         NFT_BURN_TRANSACTION_KIND => {
             lower_hex_field(value, "nft_id", NFT_ID_HEX_LEN)?;
@@ -4504,7 +4632,16 @@ fn validate_offer_operation_fields(
 }
 
 fn is_supported_asset_transaction_kind(kind: &str) -> bool {
-    if cfg!(feature = "new-devnet-accounts") && matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "fund_protection" | "set_fastpay_guard" | "root_native_payment") {
+    if cfg!(feature = "new-devnet-accounts")
+        && matches!(
+            kind,
+            "appoint_everyday_key"
+                | "replace_everyday_key"
+                | "fund_protection"
+                | "set_fastpay_guard"
+                | "root_native_payment"
+        )
+    {
         return true;
     }
     matches!(
@@ -4533,7 +4670,9 @@ fn is_supported_asset_transaction_kind(kind: &str) -> bool {
             | NAV_REDEEM_SETTLE_TRANSACTION_KIND
             | NAV_RESERVE_ATTEST_TRANSACTION_KIND
             | NAV_ATTESTOR_REGISTER_TRANSACTION_KIND
-            | ARC_HEADER_SYNC_V1 | ARC_DEPOSIT_CANCEL_V1 | VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND
+            | ARC_HEADER_SYNC_V1
+            | ARC_DEPOSIT_CANCEL_V1
+            | VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND
             | VAULT_BRIDGE_DEPOSIT_CHALLENGE_TRANSACTION_KIND
             | VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND
             | VAULT_BRIDGE_DEPOSIT_FINALIZE_TRANSACTION_KIND
@@ -4578,7 +4717,10 @@ fn is_supported_escrow_transaction_kind(kind: &str) -> bool {
 fn is_supported_nft_transaction_kind(kind: &str) -> bool {
     matches!(
         kind,
-        NFT_MINT_TRANSACTION_KIND | NFT_TRANSFER_TRANSACTION_KIND | NFT_BURN_TRANSACTION_KIND | "nft_offer"
+        NFT_MINT_TRANSACTION_KIND
+            | NFT_TRANSFER_TRANSACTION_KIND
+            | NFT_BURN_TRANSACTION_KIND
+            | "nft_offer"
     )
 }
 
@@ -4784,11 +4926,9 @@ fn validate_shielded_swap_action_payload(
             "ShieldedSwap action payload contains private key material fields",
         ));
     }
-    if parsed
-        .as_object()
-        .is_some_and(|object| object.contains_key("pool_domain")
-            || object.contains_key("randomized_verification_keys"))
-    {
+    if parsed.as_object().is_some_and(|object| {
+        object.contains_key("pool_domain") || object.contains_key("randomized_verification_keys")
+    }) {
         return validate_asset_orchard_swap_action_payload(&parsed, circuit_policy);
     }
     validate_legacy_shielded_swap_action_payload(&parsed)
@@ -4823,11 +4963,7 @@ fn validate_asset_orchard_swap_action_payload(
     }
     expect_string_eq(parsed, "schema", ASSET_ORCHARD_SWAP_ACTION_SCHEMA_V1)?;
     expect_string_eq(parsed, "pool_id", ASSET_ORCHARD_POOL_ID_V1)?;
-    expect_string_eq(
-        parsed,
-        "proof_system_id",
-        ASSET_ORCHARD_PROOF_SYSTEM_ID_V1,
-    )?;
+    expect_string_eq(parsed, "proof_system_id", ASSET_ORCHARD_PROOF_SYSTEM_ID_V1)?;
     let circuit_id = string_field(parsed, "circuit_id")?;
     match circuit_policy {
         AssetOrchardSwapResponseCircuitPolicy::ArchiveHistoricalOrCurrent => {
@@ -4848,8 +4984,7 @@ fn validate_asset_orchard_swap_action_payload(
         AssetOrchardSwapResponseCircuitPolicy::LiveAnyCutoverGeneration => {
             if !matches!(
                 circuit_id,
-                ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
-                    | ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+                ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER | ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
             ) {
                 return Err(invalid_result(
                     "circuit_id",
@@ -4884,18 +5019,32 @@ fn validate_asset_orchard_swap_action_payload(
         || u64_field(pricing, "ratio_numerator")? == 0
         || u64_field(pricing, "ratio_denominator")? == 0
     {
-        return Err(invalid_result("pricing_claim", "epoch and ratio terms must be nonzero"));
+        return Err(invalid_result(
+            "pricing_claim",
+            "epoch and ratio terms must be nonzero",
+        ));
     }
     lower_hex_field(pricing, "reserve_packet_hash", 96)?;
-    for tag in ["base_asset_tag_lo", "base_asset_tag_hi", "quote_asset_tag_lo", "quote_asset_tag_hi"] {
+    for tag in [
+        "base_asset_tag_lo",
+        "base_asset_tag_hi",
+        "quote_asset_tag_lo",
+        "quote_asset_tag_hi",
+    ] {
         lower_hex_field(pricing, tag, 32)?;
     }
     let mode = nonempty_string_field(pricing, "mode")?;
     if !matches!(mode, "at_nav" | "at_nav_with_band" | "negotiated") {
-        return Err(invalid_result("pricing_claim.mode", "unsupported pricing mode"));
+        return Err(invalid_result(
+            "pricing_claim.mode",
+            "unsupported pricing mode",
+        ));
     }
     if u64_field(pricing, "band_bps")? > 10_000 {
-        return Err(invalid_result("pricing_claim.band_bps", "must not exceed 10000"));
+        return Err(invalid_result(
+            "pricing_claim.band_bps",
+            "must not exceed 10000",
+        ));
     }
     lower_hex_field(parsed, "swap_binding_hash", 128)?;
     if u64_field(parsed, "fee")? != 0 {
@@ -5272,9 +5421,10 @@ fn validate_navcoin_bridge_claims_result(result: &Value) -> Result<(), RpcRespon
     let return_claim_count = u64_field(result, "return_claim_count")?;
     let exports = array_field(result, "exports")?;
     let returns = array_field(result, "returns")?;
-    let returned_rows = exports.len().checked_add(returns.len()).ok_or_else(|| {
-        invalid_result("claims", "returned claims row count overflowed")
-    })?;
+    let returned_rows = exports
+        .len()
+        .checked_add(returns.len())
+        .ok_or_else(|| invalid_result("claims", "returned claims row count overflowed"))?;
     if returned_rows as u64 > limit {
         return Err(invalid_result(
             "claims",
@@ -5775,9 +5925,7 @@ fn validate_navcoin_bridge_export_packet_row(
     Ok(())
 }
 
-fn validate_navcoin_bridge_return_burn_row(
-    burn: &Value,
-) -> Result<(), RpcResponseValidationError> {
+fn validate_navcoin_bridge_return_burn_row(burn: &Value) -> Result<(), RpcResponseValidationError> {
     lower_hex_field(burn, "burn_event_hash", 64)?;
     nonzero_u64_field(burn, "ethereum_chain_id")?;
     validate_evm_address_field(burn, "bridge_controller")?;
@@ -6366,7 +6514,8 @@ fn is_key_material_field(key: &str) -> bool {
         key,
         "private_key_hex"
             | "public_key_hex"
-            | "master_seed_hex" | "child_seed"
+            | "master_seed_hex"
+            | "child_seed"
             | "spending_key_hex"
             | "full_viewing_key_hex"
             | "rseed"
@@ -6377,7 +6526,8 @@ fn is_private_key_material_field(key: &str) -> bool {
     matches!(
         key,
         "private_key_hex"
-            | "master_seed_hex" | "child_seed"
+            | "master_seed_hex"
+            | "child_seed"
             | "spending_key_hex"
             | "full_viewing_key_hex"
             | "rseed"
@@ -6431,7 +6581,10 @@ fn u128_field(value: &Value, path: &str) -> Result<u128, RpcResponseValidationEr
 fn nonzero_u128_field(value: &Value, path: &str) -> Result<u128, RpcResponseValidationError> {
     let parsed = u128_field(value, path)?;
     if parsed == 0 {
-        return Err(invalid_result(path, "expected nonzero unsigned integer value"));
+        return Err(invalid_result(
+            path,
+            "expected nonzero unsigned integer value",
+        ));
     }
     Ok(parsed)
 }
@@ -6487,7 +6640,8 @@ fn validate_market_ops_status_result(result: &Value) -> Result<(), RpcResponseVa
     let funded_alignment_reserve_usd_e8 = u128_field(result, "funded_alignment_reserve_usd_e8")?;
     let required_alignment_reserve_usd_e8 =
         u128_field(result, "required_alignment_reserve_usd_e8")?;
-    let current_reserve_deploy_cap_usd_e8 = u128_field(result, "current_reserve_deploy_cap_usd_e8")?;
+    let current_reserve_deploy_cap_usd_e8 =
+        u128_field(result, "current_reserve_deploy_cap_usd_e8")?;
     let current_mint_cap_atoms = u128_field(result, "current_mint_cap_atoms")?;
     let market_operations_status = clean_string_field(result, "market_operations_status")?;
     if !MARKET_OPS_STATUS_VALUES.contains(&market_operations_status) {
@@ -6614,9 +6768,9 @@ pub fn validate_market_ops_status_response_for_request(
         ));
     }
     if let Some(epoch) = request.params.get("epoch") {
-        let requested_epoch = epoch.as_u64().ok_or_else(|| {
-            invalid_result("request.params.epoch", "expected unsigned integer")
-        })?;
+        let requested_epoch = epoch
+            .as_u64()
+            .ok_or_else(|| invalid_result("request.params.epoch", "expected unsigned integer"))?;
         if u64_field(result, "envelope_epoch")? != requested_epoch {
             return Err(invalid_result(
                 "envelope_epoch",
@@ -6626,7 +6780,6 @@ pub fn validate_market_ops_status_response_for_request(
     }
     Ok(())
 }
-
 
 const OWNED_OBJECTS_RESULT_SCHEMA: &str = "postfiat-owned-objects-v1";
 /// Hex length of the 32-byte owned object id (`OwnedObject::id`).
@@ -6720,10 +6873,7 @@ fn validate_owned_objects_result(result: &Value) -> Result<(), RpcResponseValida
     // the page's finalized `height`, with the data directory's
     // `incarnation`) or the reason it is unavailable, and the answering
     // `node_id`.
-    let revision_present = !matches!(
-        result.get("inventory_revision"),
-        None | Some(Value::Null)
-    );
+    let revision_present = !matches!(result.get("inventory_revision"), None | Some(Value::Null));
     if !matches!(
         result.get("inventory_revision_unavailable"),
         None | Some(Value::Null)
@@ -6809,9 +6959,9 @@ fn validate_owned_objects_result(result: &Value) -> Result<(), RpcResponseValida
             ));
         }
         previous = Some(key);
-        returned_value_sum = returned_value_sum.checked_add(value).ok_or_else(|| {
-            invalid_result("total_value", "returned object values overflowed")
-        })?;
+        returned_value_sum = returned_value_sum
+            .checked_add(value)
+            .ok_or_else(|| invalid_result("total_value", "returned object values overflowed"))?;
     }
     if truncated || continued {
         if total_value < returned_value_sum {
@@ -6845,9 +6995,7 @@ const OWNED_RECOVERY_STATUS_VALUES: [&str; 4] = [
 /// the node derives: `confirmed` / `cancelled` from the fence decision when
 /// a fence exists, otherwise `certificate_revealed` when `reveal_count > 0`
 /// and `open_or_unknown` when it is zero.
-fn validate_owned_recovery_status_result(
-    result: &Value,
-) -> Result<(), RpcResponseValidationError> {
+fn validate_owned_recovery_status_result(result: &Value) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", OWNED_RECOVERY_STATUS_RESULT_SCHEMA)?;
     lower_hex_field(result, "lock_id", OWNED_RECOVERY_LOCK_ID_HEX_LEN)?;
     let lock_id = string_field(result, "lock_id")?;
@@ -6901,9 +7049,12 @@ fn nested_u64_field(
     prefix: &str,
     name: &str,
 ) -> Result<u64, RpcResponseValidationError> {
-    field(value, name)?
-        .as_u64()
-        .ok_or_else(|| invalid_result(format!("{prefix}.{name}"), "expected unsigned integer value"))
+    field(value, name)?.as_u64().ok_or_else(|| {
+        invalid_result(
+            format!("{prefix}.{name}"),
+            "expected unsigned integer value",
+        )
+    })
 }
 
 fn nested_string_field<'a>(
@@ -6950,7 +7101,10 @@ fn validate_owned_recovery_capabilities_result(
         .trim()
         .is_empty()
     {
-        return Err(invalid_result("domain.chain_id", "expected nonempty string value"));
+        return Err(invalid_result(
+            "domain.chain_id",
+            "expected nonempty string value",
+        ));
     }
     if !is_lower_hex_len(nested_string_field(domain, "domain", "genesis_hash")?, 96) {
         return Err(invalid_result(
@@ -6969,7 +7123,10 @@ fn validate_owned_recovery_capabilities_result(
         .trim()
         .is_empty()
     {
-        return Err(invalid_result("domain.registry_id", "expected nonempty string value"));
+        return Err(invalid_result(
+            "domain.registry_id",
+            "expected nonempty string value",
+        ));
     }
 
     nonzero_u64_field(result, "committee_epoch")?;
@@ -6978,9 +7135,8 @@ fn validate_owned_recovery_capabilities_result(
     let quorum = nonzero_u64_field(result, "quorum")?;
     // The node reports its active committee, and committee validation pins
     // quorum to expected_quorum(validator count) = n - (n - 1) / 3.
-    let validator_count_usize = usize::try_from(validator_count).map_err(|_| {
-        invalid_result("validator_count", "validator_count does not fit in usize")
-    })?;
+    let validator_count_usize = usize::try_from(validator_count)
+        .map_err(|_| invalid_result("validator_count", "validator_count does not fit in usize"))?;
     let expected_quorum =
         postfiat_types::FastPayRecoveryCommitteeV1::expected_quorum(validator_count_usize)
             .ok_or_else(|| invalid_result("validator_count", "expected nonzero validator_count"))?;
@@ -6999,7 +7155,10 @@ fn validate_owned_recovery_capabilities_result(
     {
         return Err(invalid_result(
             "policy.schema",
-            format!("expected {}", postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1),
+            format!(
+                "expected {}",
+                postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1
+            ),
         ));
     }
     if nested_u64_field(policy, "policy", "activation_height")? == 0 {
@@ -7009,8 +7168,7 @@ fn validate_owned_recovery_capabilities_result(
         ));
     }
     let max_validity_blocks = nested_u64_field(policy, "policy", "max_validity_blocks")?;
-    if max_validity_blocks == 0
-        || max_validity_blocks > postfiat_types::MAX_FASTPAY_VALIDITY_BLOCKS
+    if max_validity_blocks == 0 || max_validity_blocks > postfiat_types::MAX_FASTPAY_VALIDITY_BLOCKS
     {
         return Err(invalid_result(
             "policy.max_validity_blocks",
@@ -7021,8 +7179,7 @@ fn validate_owned_recovery_capabilities_result(
         ));
     }
     let max_recovery_blocks = nested_u64_field(policy, "policy", "max_recovery_blocks")?;
-    if max_recovery_blocks == 0
-        || max_recovery_blocks > postfiat_types::MAX_FASTPAY_RECOVERY_BLOCKS
+    if max_recovery_blocks == 0 || max_recovery_blocks > postfiat_types::MAX_FASTPAY_RECOVERY_BLOCKS
     {
         return Err(invalid_result(
             "policy.max_recovery_blocks",
@@ -7071,7 +7228,10 @@ fn validate_owned_certificate_result(result: &Value) -> Result<(), RpcResponseVa
     {
         return Err(invalid_result(
             "certificate.order.domain.schema",
-            format!("expected {}", postfiat_types::OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3),
+            format!(
+                "expected {}",
+                postfiat_types::OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3
+            ),
         ));
     }
     if nested_string_field(domain, "certificate.order.domain", "chain_id")?
@@ -7092,7 +7252,8 @@ fn validate_owned_certificate_result(result: &Value) -> Result<(), RpcResponseVa
             "expected 96 lowercase hex characters",
         ));
     }
-    let protocol_version = nested_u64_field(domain, "certificate.order.domain", "protocol_version")?;
+    let protocol_version =
+        nested_u64_field(domain, "certificate.order.domain", "protocol_version")?;
     if protocol_version == 0 || protocol_version > u64::from(u32::MAX) {
         return Err(invalid_result(
             "certificate.order.domain.protocol_version",
@@ -7116,7 +7277,10 @@ fn validate_owned_certificate_result(result: &Value) -> Result<(), RpcResponseVa
     {
         return Err(invalid_result(
             "certificate.order.recovery.schema",
-            format!("expected {}", postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1),
+            format!(
+                "expected {}",
+                postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1
+            ),
         ));
     }
     if nested_u64_field(recovery, "certificate.order.recovery", "committee_epoch")? == 0 {
@@ -7270,14 +7434,12 @@ fn validate_vault_bridge_status_result(result: &Value) -> Result<(), RpcResponse
         } else {
             &mut expected_impaired_atoms
         };
-        *total = total
-            .checked_add(summary.allocated_atoms)
-            .ok_or_else(|| {
-                invalid_result(
-                    format!("buckets[{index}]"),
-                    "bucket allocation sum overflowed",
-                )
-            })?;
+        *total = total.checked_add(summary.allocated_atoms).ok_or_else(|| {
+            invalid_result(
+                format!("buckets[{index}]"),
+                "bucket allocation sum overflowed",
+            )
+        })?;
     }
     if healthy_allocated_atoms != expected_healthy_atoms {
         return Err(invalid_result(
@@ -7407,12 +7569,14 @@ fn validate_vault_bridge_status_bucket_row<'a>(
         })?;
     let active = status == VAULT_BRIDGE_STATUS_BUCKET_ACTIVE;
     let expected_unallocated = if active {
-        counted_value_atoms.checked_sub(allocated_atoms).ok_or_else(|| {
-            invalid_result(
-                row_path("unallocated_counted_capacity_atoms"),
-                "active bucket allocated atoms exceed counted value",
-            )
-        })?
+        counted_value_atoms
+            .checked_sub(allocated_atoms)
+            .ok_or_else(|| {
+                invalid_result(
+                    row_path("unallocated_counted_capacity_atoms"),
+                    "active bucket allocated atoms exceed counted value",
+                )
+            })?
     } else {
         0
     };
@@ -7608,7 +7772,10 @@ fn validate_vault_bridge_status_redemption_row(
     if clean_string_field(row, "state")? == postfiat_types::VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED
         && row.get("settled_atoms").and_then(Value::as_u64) != Some(0)
     {
-        return Err(invalid_result("state", "refunded redemption with a settled amount"));
+        return Err(invalid_result(
+            "state",
+            "refunded redemption with a settled amount",
+        ));
     }
     u64_field(row, "created_at_height")?;
     clean_string_field_allow_empty(row, "settlement_receipt_hash")?;

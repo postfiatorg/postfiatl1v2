@@ -144,7 +144,10 @@ fn rpc_replica_audit_refusal(data_dir: &Path, now_unix: u64) -> Option<RpcReplic
                 record.reason.unwrap_or_default()
             ),
         }),
-        "running" if now_unix.saturating_sub(record.started_unix) <= RPC_REPLICA_AUDIT_MAX_RUNNING_SECS => {
+        "running"
+            if now_unix.saturating_sub(record.started_unix)
+                <= RPC_REPLICA_AUDIT_MAX_RUNNING_SECS =>
+        {
             Some(RpcReplicaAuditRefusal {
                 running: true,
                 reason: "a full state audit is running".to_string(),
@@ -154,7 +157,10 @@ fn rpc_replica_audit_refusal(data_dir: &Path, now_unix: u64) -> Option<RpcReplic
     }
 }
 
-fn write_rpc_replica_audit_record(data_dir: &Path, record: &RpcReplicaAuditRecord) -> Result<(), String> {
+fn write_rpc_replica_audit_record(
+    data_dir: &Path,
+    record: &RpcReplicaAuditRecord,
+) -> Result<(), String> {
     let path = data_dir.join(RPC_REPLICA_AUDIT_FILE);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -163,7 +169,8 @@ fn write_rpc_replica_audit_record(data_dir: &Path, record: &RpcReplicaAuditRecor
     let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec(record)
         .map_err(|error| format!("replica audit record serialization failed: {error}"))?;
-    fs::write(&tmp, bytes).map_err(|error| format!("replica audit record write failed: {error}"))?;
+    fs::write(&tmp, bytes)
+        .map_err(|error| format!("replica audit record write failed: {error}"))?;
     fs::rename(&tmp, &path).map_err(|error| format!("replica audit record rename failed: {error}"))
 }
 
@@ -265,14 +272,17 @@ fn rpc_replica_lag_refusal(
             &format!("replica is not serving: {}", refusal.reason),
         ));
     }
-    let read_status = if rpc_serve_method_accepts_proxy_parent_wait(method) || is_mempool_submit_signed_method(method) {
+    let read_status = if rpc_serve_method_accepts_proxy_parent_wait(method)
+        || is_mempool_submit_signed_method(method)
+    {
         postfiat_node::read_admission_status
     } else {
         postfiat_node::read_status
     };
-    let local_height = rpc_serve_cached_status_with(&context.data_dir, &context.health_cache, read_status)
-        .ok()
-        .map(|(report, _)| report.block_height)?;
+    let local_height =
+        rpc_serve_cached_status_with(&context.data_dir, &context.health_cache, read_status)
+            .ok()
+            .map(|(report, _)| report.block_height)?;
     match rpc_replica_lag(
         &context.data_dir,
         local_height,
@@ -447,7 +457,12 @@ fn merge_rpc_replica_status_fields(
         .get("block_height")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let lag = rpc_replica_lag(data_dir, local_height, max_replica_lag_blocks, unix_now_secs());
+    let lag = rpc_replica_lag(
+        data_dir,
+        local_height,
+        max_replica_lag_blocks,
+        unix_now_secs(),
+    );
     if let Some(obj) = value.as_object_mut() {
         let (ready, lag_blocks, reason) = match lag {
             RpcReplicaLag::Within { lag_blocks } => (true, Some(lag_blocks), None),
@@ -457,8 +472,14 @@ fn merge_rpc_replica_status_fields(
             RpcReplicaLag::Unknown { reason } => (false, None, Some(reason)),
         };
         obj.insert("replica_ready".to_string(), serde_json::json!(ready));
-        obj.insert("replica_lag_blocks".to_string(), serde_json::json!(lag_blocks));
-        obj.insert("replica_unready_reason".to_string(), serde_json::json!(reason));
+        obj.insert(
+            "replica_lag_blocks".to_string(),
+            serde_json::json!(lag_blocks),
+        );
+        obj.insert(
+            "replica_unready_reason".to_string(),
+            serde_json::json!(reason),
+        );
         obj.insert("node_role".to_string(), serde_json::json!("rpc_follower"));
         obj.insert("voting_enabled".to_string(), serde_json::json!(false));
         obj.insert(
@@ -568,8 +589,7 @@ fn is_height_pure_read(request: &RpcRequest) -> bool {
     !matches!(
         request.method.as_str(),
         "metrics" | "receipts" | "block_vote_records" | "account_tx_index_status"
-    )
-        && is_in_process_standard_read_method(request)
+    ) && is_in_process_standard_read_method(request)
 }
 
 fn rpc_param_str<'a>(
@@ -1003,7 +1023,9 @@ fn rpc_read_cache_single_file_fingerprint(dep_path: &Path) -> Option<String> {
                     meta.ctime_nsec(),
                 ))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some("missing".to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some("missing".to_string())
+            }
             Err(_) => None,
         }
     }
@@ -1017,15 +1039,17 @@ fn rpc_read_cache_single_file_fingerprint(dep_path: &Path) -> Option<String> {
 fn rpc_read_cache_file_dependency_tag(data_dir: &Path, method: &str) -> Option<String> {
     match method {
         "validators" => {
-            let genesis_fp =
-                rpc_read_cache_single_file_fingerprint(&data_dir.join(postfiat_storage::GENESIS_FILE))?;
+            let genesis_fp = rpc_read_cache_single_file_fingerprint(
+                &data_dir.join(postfiat_storage::GENESIS_FILE),
+            )?;
             let registry_fp =
                 rpc_read_cache_single_file_fingerprint(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
             Some(format!("|genesis:{genesis_fp}|registry:{registry_fp}"))
         }
         "manifests" => {
-            let bundle_fp =
-                rpc_read_cache_single_file_fingerprint(&data_dir.join("governance-genesis-bundle.json"))?;
+            let bundle_fp = rpc_read_cache_single_file_fingerprint(
+                &data_dir.join("governance-genesis-bundle.json"),
+            )?;
             Some(format!("|bundle:{bundle_fp}"))
         }
         _ => Some(String::new()),
@@ -1123,7 +1147,11 @@ fn run_rpc_serve_in_process_read(
                 && manifests_presence_consistent
                 && rpc_read_cache_file_dependency_tag(&context.data_dir, &request.method)
                     == file_dep_before;
-            if file_dep_stable && response.ok && height_before.is_some() && height_before == height_after {
+            if file_dep_stable
+                && response.ok
+                && height_before.is_some()
+                && height_before == height_after
+            {
                 if let (Some(height), Ok(mut cache)) = (height_after, context.read_cache.lock()) {
                     cache.insert(height, &request.method, &cache_params, response.clone());
                 }
@@ -1201,7 +1229,8 @@ mod rpc_read_cache_tests {
         let err = check(private, &[], "127.0.0.1", false, true, &empty)
             .expect_err("private replica admits nothing");
         assert!(err.contains("rpc_replica_write_forbidden"), "{err}");
-        check(public, &[], "127.0.0.1", false, true, &empty).expect("public replica with admission");
+        check(public, &[], "127.0.0.1", false, true, &empty)
+            .expect("public replica with admission");
         check(private, &[], "127.0.0.1", false, false, &empty).expect("private replica");
 
         // No flag is given, but the default key file is there: still refused.
@@ -1211,8 +1240,15 @@ mod rpc_read_cache_tests {
             .expect_err("key material in the data directory must be refused");
         assert!(err.contains("rpc_replica_key_material_present"), "{err}");
         // The standard profile is untouched by all of this.
-        check(RpcServeProfile::Standard, &["--finality-key-file", "/tmp/x"], "0.0.0.0", true, true, &with_key)
-            .expect("standard profile is not a replica");
+        check(
+            RpcServeProfile::Standard,
+            &["--finality-key-file", "/tmp/x"],
+            "0.0.0.0",
+            true,
+            true,
+            &with_key,
+        )
+        .expect("standard profile is not a replica");
         let _ = fs::remove_dir_all(empty);
         let _ = fs::remove_dir_all(with_key);
     }
@@ -1232,8 +1268,14 @@ mod rpc_read_cache_tests {
             .map(|method| method["method"].as_str().expect("method name").to_string())
             .collect();
         expected.sort();
-        let listed: Vec<String> = RPC_REPLICA_READ_METHODS.iter().map(|m| (*m).to_string()).collect();
-        assert_eq!(listed, expected, "RPC_REPLICA_READ_METHODS must equal the inventory, sorted");
+        let listed: Vec<String> = RPC_REPLICA_READ_METHODS
+            .iter()
+            .map(|m| (*m).to_string())
+            .collect();
+        assert_eq!(
+            listed, expected,
+            "RPC_REPLICA_READ_METHODS must equal the inventory, sorted"
+        );
 
         let public = RpcServeProfile::PublicReplica;
         let private = RpcServeProfile::PrivateReplica;
@@ -1241,16 +1283,43 @@ mod rpc_read_cache_tests {
             let name = method["method"].as_str().expect("method name");
             let posture = method["posture"].as_str().expect("posture");
             let read = posture == "read_only_public";
-            assert_eq!(rpc_replica_profile_serves(private, name, false), read, "{name}");
-            assert_eq!(rpc_replica_profile_serves(public, name, false), read, "{name}");
+            assert_eq!(
+                rpc_replica_profile_serves(private, name, false),
+                read,
+                "{name}"
+            );
+            assert_eq!(
+                rpc_replica_profile_serves(public, name, false),
+                read,
+                "{name}"
+            );
             if posture != "read_only_public" && posture != "private_action_gated" {
-                assert!(!rpc_replica_profile_serves(public, name, true), "{name} ({posture})");
+                assert!(
+                    !rpc_replica_profile_serves(public, name, true),
+                    "{name} ({posture})"
+                );
             }
-            assert!(rpc_replica_profile_serves(RpcServeProfile::Standard, name, false));
+            assert!(rpc_replica_profile_serves(
+                RpcServeProfile::Standard,
+                name,
+                false
+            ));
         }
-        assert!(rpc_replica_profile_serves(public, "private_action_submit", true));
-        assert!(!rpc_replica_profile_serves(private, "private_action_submit", true));
-        assert!(!rpc_replica_profile_serves(public, "a_method_nobody_listed", true));
+        assert!(rpc_replica_profile_serves(
+            public,
+            "private_action_submit",
+            true
+        ));
+        assert!(!rpc_replica_profile_serves(
+            private,
+            "private_action_submit",
+            true
+        ));
+        assert!(!rpc_replica_profile_serves(
+            public,
+            "a_method_nobody_listed",
+            true
+        ));
     }
 
     #[test]
@@ -1272,21 +1341,39 @@ mod rpc_read_cache_tests {
             )
             .expect("write");
         };
-        assert!(matches!(rpc_replica_lag(&dir, 100, 5, now), RpcReplicaLag::Unknown { .. }));
+        assert!(matches!(
+            rpc_replica_lag(&dir, 100, 5, now),
+            RpcReplicaLag::Unknown { .. }
+        ));
         write(105, now);
-        assert_eq!(rpc_replica_lag(&dir, 100, 5, now), RpcReplicaLag::Within { lag_blocks: 5 });
+        assert_eq!(
+            rpc_replica_lag(&dir, 100, 5, now),
+            RpcReplicaLag::Within { lag_blocks: 5 }
+        );
         write(106, now);
         assert_eq!(
             rpc_replica_lag(&dir, 100, 5, now),
-            RpcReplicaLag::Lagging { lag_blocks: 6, local_height: 100 }
+            RpcReplicaLag::Lagging {
+                lag_blocks: 6,
+                local_height: 100
+            }
         );
         // A replica ahead of the last record is not behind.
-        assert_eq!(rpc_replica_lag(&dir, 200, 5, now), RpcReplicaLag::Within { lag_blocks: 0 });
+        assert_eq!(
+            rpc_replica_lag(&dir, 200, 5, now),
+            RpcReplicaLag::Within { lag_blocks: 0 }
+        );
         // The catch-up job stopped: the replica no longer knows.
         write(100, now - RPC_REPLICA_SOURCE_TIP_MAX_AGE_SECS - 1);
-        assert!(matches!(rpc_replica_lag(&dir, 100, 5, now), RpcReplicaLag::Unknown { .. }));
+        assert!(matches!(
+            rpc_replica_lag(&dir, 100, 5, now),
+            RpcReplicaLag::Unknown { .. }
+        ));
         fs::write(&tip, b"not json").expect("write");
-        assert!(matches!(rpc_replica_lag(&dir, 100, 5, now), RpcReplicaLag::Unknown { .. }));
+        assert!(matches!(
+            rpc_replica_lag(&dir, 100, 5, now),
+            RpcReplicaLag::Unknown { .. }
+        ));
         // The record `rpc-catch-up --source-tip-file` writes is the one read here.
         write_rpc_replica_source_tip(&tip, 103, 100).expect("write record");
         assert_eq!(
@@ -1315,15 +1402,26 @@ mod rpc_read_cache_tests {
             Ok(())
         })
         .expect("audit");
-        assert!(seen_during.borrow().as_ref().is_some_and(|refusal| refusal.running));
+        assert!(seen_during
+            .borrow()
+            .as_ref()
+            .is_some_and(|refusal| refusal.running));
         assert_eq!(passed.status, "passed");
-        assert_eq!(rpc_replica_audit_refusal(&dir, unix_now_secs()), None, "a passed audit holds nothing back");
+        assert_eq!(
+            rpc_replica_audit_refusal(&dir, unix_now_secs()),
+            None,
+            "a passed audit holds nothing back"
+        );
 
         // A failed audit keeps the replica from serving until one passes.
-        let failed = run_rpc_replica_audit(&dir, |_| Err("state root mismatch".to_string())).expect("audit");
+        let failed =
+            run_rpc_replica_audit(&dir, |_| Err("state root mismatch".to_string())).expect("audit");
         assert_eq!(failed.status, "failed");
         let refusal = rpc_replica_audit_refusal(&dir, unix_now_secs()).expect("refusal");
-        assert!(!refusal.running && refusal.reason.contains("state root mismatch"), "{refusal:?}");
+        assert!(
+            !refusal.running && refusal.reason.contains("state root mismatch"),
+            "{refusal:?}"
+        );
         run_rpc_replica_audit(&dir, |_| Ok(())).expect("audit");
         assert_eq!(rpc_replica_audit_refusal(&dir, unix_now_secs()), None);
 
@@ -1349,62 +1447,143 @@ mod rpc_read_cache_tests {
 
     #[test]
     fn cache_serves_a_read_only_at_the_height_it_was_read_at() {
-        let request = |method: &str, params: serde_json::Value| RpcRequest::new("id", method, params);
+        let request =
+            |method: &str, params: serde_json::Value| RpcRequest::new("id", method, params);
         for method in [
-            "validators", "manifests", "vault_bridge_route", "blocks", "account", "account_assets",
-            "account_lines", "account_tx", "fee", "ledger", "tx", "bridge_status", "vault_bridge_status",
+            "validators",
+            "manifests",
+            "vault_bridge_route",
+            "blocks",
+            "account",
+            "account_assets",
+            "account_lines",
+            "account_tx",
+            "fee",
+            "ledger",
+            "tx",
+            "bridge_status",
+            "vault_bridge_status",
         ] {
-            assert!(is_height_pure_read(&request(method, serde_json::json!({}))), "{method}");
+            assert!(
+                is_height_pure_read(&request(method, serde_json::json!({}))),
+                "{method}"
+            );
         }
         // The clock and the server's own counters; a read with its own lease; a full-history audit;
         // and anything that is not a read of this path.
-        assert!(!is_height_pure_read(&request("metrics", serde_json::json!({}))));
-        assert!(!is_height_pure_read(&request("receipts", serde_json::json!({}))));
+        assert!(!is_height_pure_read(&request(
+            "metrics",
+            serde_json::json!({})
+        )));
+        assert!(!is_height_pure_read(&request(
+            "receipts",
+            serde_json::json!({})
+        )));
         // Files beside the blocks and a local index: they change without the height moving.
-        assert!(!is_height_pure_read(&request("block_vote_records", serde_json::json!({}))));
-        assert!(!is_height_pure_read(&request("account_tx_index_status", serde_json::json!({}))));
-        assert!(!is_height_pure_read(&request("tx", serde_json::json!({"audit_block_log": true}))));
-        assert!(!is_height_pure_read(&request("mempool_submit_signed_payment_v2", serde_json::json!({}))));
+        assert!(!is_height_pure_read(&request(
+            "block_vote_records",
+            serde_json::json!({})
+        )));
+        assert!(!is_height_pure_read(&request(
+            "account_tx_index_status",
+            serde_json::json!({})
+        )));
+        assert!(!is_height_pure_read(&request(
+            "tx",
+            serde_json::json!({"audit_block_log": true})
+        )));
+        assert!(!is_height_pure_read(&request(
+            "mempool_submit_signed_payment_v2",
+            serde_json::json!({})
+        )));
 
         let mut cache = RpcServeReadCache::default();
-        let response = success_response("first", &serde_json::json!({"v": 1}), Vec::new()).expect("response");
+        let response =
+            success_response("first", &serde_json::json!({"v": 1}), Vec::new()).expect("response");
         cache.insert(7, "validators", "{}", response);
-        let hit = cache.get_at_height(7, "validators", "{}", "second").expect("hit at the same height");
+        let hit = cache
+            .get_at_height(7, "validators", "{}", "second")
+            .expect("hit at the same height");
         assert_eq!(hit.id, "second");
         // The cached answer names the height it was read at.
         let event = hit.events.last().expect("cache event");
-        assert_eq!((event.event_type.as_str(), event.subject.as_str()), ("read_cache", "7"));
-        assert!(cache.get_at_height(8, "validators", "{}", "x").is_none(), "the height moved");
-        assert!(cache.get_at_height(6, "validators", "{}", "x").is_none(), "an earlier height");
-        assert!(cache.get_at_height(7, "validators", "{\"a\":1}", "x").is_none(), "other params");
+        assert_eq!(
+            (event.event_type.as_str(), event.subject.as_str()),
+            ("read_cache", "7")
+        );
+        assert!(
+            cache.get_at_height(8, "validators", "{}", "x").is_none(),
+            "the height moved"
+        );
+        assert!(
+            cache.get_at_height(6, "validators", "{}", "x").is_none(),
+            "an earlier height"
+        );
+        assert!(
+            cache
+                .get_at_height(7, "validators", "{\"a\":1}", "x")
+                .is_none(),
+            "other params"
+        );
     }
 
     #[test]
     fn only_a_replica_profile_reads_in_process() {
         let request = RpcRequest::new("id", "account", serde_json::json!({"address": "x"}));
         assert!(is_in_process_standard_read_method(&request));
-        assert!(!rpc_serve_reads_in_process(RpcServeProfile::Standard, &request));
-        assert!(rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &request));
-        assert!(rpc_serve_reads_in_process(RpcServeProfile::PrivateReplica, &request));
+        assert!(!rpc_serve_reads_in_process(
+            RpcServeProfile::Standard,
+            &request
+        ));
+        assert!(rpc_serve_reads_in_process(
+            RpcServeProfile::PublicReplica,
+            &request
+        ));
+        assert!(rpc_serve_reads_in_process(
+            RpcServeProfile::PrivateReplica,
+            &request
+        ));
         let validators_req = RpcRequest::new("id", "validators", serde_json::json!({}));
         assert!(
             rpc_serve_reads_in_process(RpcServeProfile::Standard, &validators_req),
             "standard profile should serve bounded `validators` metadata read in-process"
         );
-        assert!(rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &validators_req));
-        assert!(rpc_serve_reads_in_process(RpcServeProfile::PrivateReplica, &validators_req));
+        assert!(rpc_serve_reads_in_process(
+            RpcServeProfile::PublicReplica,
+            &validators_req
+        ));
+        assert!(rpc_serve_reads_in_process(
+            RpcServeProfile::PrivateReplica,
+            &validators_req
+        ));
         for method in ["manifests", "fee"] {
             let worker_req = RpcRequest::new("id", method, serde_json::json!({}));
             assert!(
                 !rpc_serve_reads_in_process(RpcServeProfile::Standard, &worker_req),
                 "standard profile keeps `{method}` on the isolated worker path"
             );
-            assert!(rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &worker_req));
-            assert!(rpc_serve_reads_in_process(RpcServeProfile::PrivateReplica, &worker_req));
+            assert!(rpc_serve_reads_in_process(
+                RpcServeProfile::PublicReplica,
+                &worker_req
+            ));
+            assert!(rpc_serve_reads_in_process(
+                RpcServeProfile::PrivateReplica,
+                &worker_req
+            ));
         }
-        let submit = RpcRequest::new("id", "mempool_submit_signed_payment_v2", serde_json::json!({}));
-        assert!(!rpc_serve_reads_in_process(RpcServeProfile::Standard, &submit));
-        assert!(!rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &submit));
+        let submit = RpcRequest::new(
+            "id",
+            "mempool_submit_signed_payment_v2",
+            serde_json::json!({}),
+        );
+        assert!(!rpc_serve_reads_in_process(
+            RpcServeProfile::Standard,
+            &submit
+        ));
+        assert!(!rpc_serve_reads_in_process(
+            RpcServeProfile::PublicReplica,
+            &submit
+        ));
     }
 
     #[test]
@@ -1473,7 +1652,10 @@ mod rpc_read_cache_tests {
         let (second, hit2) = run_rpc_serve_in_process_read(&manifests_req, &context);
         assert!(second.ok);
         if cfg!(unix) {
-            assert!(hit2, "unchanged absent bundle should hit cache at same height");
+            assert!(
+                hit2,
+                "unchanged absent bundle should hit cache at same height"
+            );
         } else {
             assert!(!hit2, "file-backed cache hits are disabled on non-Unix");
         }
@@ -1501,7 +1683,10 @@ mod rpc_read_cache_tests {
         let (v2, vhit2) = run_rpc_serve_in_process_read(&validators_req, &context);
         assert!(v2.ok);
         if cfg!(unix) {
-            assert!(vhit2, "unchanged validators should hit cache at same height");
+            assert!(
+                vhit2,
+                "unchanged validators should hit cache at same height"
+            );
         } else {
             assert!(!vhit2, "file-backed cache hits are disabled on non-Unix");
         }
@@ -1511,7 +1696,10 @@ mod rpc_read_cache_tests {
             postfiat_storage::atomic_write(&registry_path, b"corrupt-registry")
                 .expect("tamper registry");
             let (v3, vhit3) = run_rpc_serve_in_process_read(&validators_req, &context);
-            assert!(!vhit3, "modified validator registry at same height must miss cache");
+            assert!(
+                !vhit3,
+                "modified validator registry at same height must miss cache"
+            );
             assert!(!v3.ok);
             postfiat_storage::atomic_write(&registry_path, orig).expect("restore registry");
         }

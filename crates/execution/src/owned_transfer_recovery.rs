@@ -1477,7 +1477,12 @@ fn check_reveal_commitment(
         postfiat_types::FastPayCertificateV1::Unwrap(c) => &c.order.memos,
     };
     validate_owned_memos(memos)?;
-    input_commitment::check(ledger, certificate.inputs(), memos, rules.requires_input_commitment())
+    input_commitment::check(
+        ledger,
+        certificate.inputs(),
+        memos,
+        rules.requires_input_commitment(),
+    )
 }
 
 fn ensure_current_fastpay_reveal_inputs(
@@ -2390,9 +2395,13 @@ pub fn fastpay_redemption_cancel_committee(
     ledger: &LedgerState,
     height: u64,
 ) -> Result<&postfiat_types::FastPayRecoveryCommitteeV1, OwnedTransferError> {
-    let mut started = ledger.fastpay_recovery_committees.iter()
+    let mut started = ledger
+        .fastpay_recovery_committees
+        .iter()
         .filter(|cm| cm.valid_from_height <= height);
-    let latest = started.clone().max_by_key(|cm| cm.valid_from_height)
+    let latest = started
+        .clone()
+        .max_by_key(|cm| cm.valid_from_height)
         .ok_or(OwnedTransferError::InvalidRecovery)?;
     if started.any(|cm| cm.validators != latest.validators || cm.quorum != latest.quorum) {
         return Err(OwnedTransferError::InvalidRecovery);
@@ -2423,7 +2432,8 @@ fn verify_fastpay_cancel_attestations_v1(
             policy,
             current_height,
             request.cancel_attestations.is_empty(),
-        )? else {
+        )?
+        else {
             return Ok(());
         };
         committee
@@ -2656,9 +2666,11 @@ pub(crate) fn redeem_fastpay_certificate(
     }
     ensure_current_fastpay_reveal_inputs(ledger, certificate.inputs())?;
     let digest = fastpay_certificate_order_digest(certificate);
-    if ledger.fastpay_recovery_reveals.iter().any(|r| {
-        r.lock_id == recovery.lock_id && r.order_digest != digest
-    }) {
+    if ledger
+        .fastpay_recovery_reveals
+        .iter()
+        .any(|r| r.lock_id == recovery.lock_id && r.order_digest != digest)
+    {
         return Err(OwnedTransferError::InvalidRecovery);
     }
     settle_fastpay_recovery_certificate(ledger, certificate, context, height, fee_v1)
@@ -2681,7 +2693,13 @@ pub fn execute_fastpay_recovery_decision_v2(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayVersionFenceV1, OwnedTransferError> {
-    execute_fastpay_decision_with_rules(ledger, request, context, current_height, AssetExecutionCompatibility::strict())
+    execute_fastpay_decision_with_rules(
+        ledger,
+        request,
+        context,
+        current_height,
+        AssetExecutionCompatibility::strict(),
+    )
 }
 
 pub(crate) fn execute_fastpay_decision_with_rules(
@@ -2694,7 +2712,13 @@ pub(crate) fn execute_fastpay_decision_with_rules(
     audit_ledger_fixture!(
         ledger,
         "execute_fastpay_recovery_decision_v2",
-        execute_fastpay_decision_with_rules(ledger, request, context, current_height, compatibility)
+        execute_fastpay_decision_with_rules(
+            ledger,
+            request,
+            context,
+            current_height,
+            compatibility
+        )
     );
     let permanent = compatibility.fastpay_redemption_v1_active(current_height);
     request
@@ -2749,7 +2773,12 @@ pub(crate) fn execute_fastpay_decision_with_rules(
     if let Some(selected) = fastpay_selected_reveal(ledger, &request.signed_order, true)? {
         let certificate = selected.clone();
         settle_fastpay_recovery_certificate(
-            ledger, &certificate, context, current_height, permanent && compatibility.fastpay_fee_v1_active(certificate.recovery().valid_from_height),
+            ledger,
+            &certificate,
+            context,
+            current_height,
+            permanent
+                && compatibility.fastpay_fee_v1_active(certificate.recovery().valid_from_height),
         )?;
         return ledger
             .fastpay_version_fences
@@ -2791,7 +2820,13 @@ pub(crate) fn execute_fastpay_decision_with_rules(
             )?;
         }
     }
-    verify_fastpay_cancel_attestations_v1(ledger, request, context.policy, current_height, permanent)?;
+    verify_fastpay_cancel_attestations_v1(
+        ledger,
+        request,
+        context.policy,
+        current_height,
+        permanent,
+    )?;
     let next_versions = next_fastpay_versions(inputs)?;
     let fence = postfiat_types::FastPayVersionFenceV1 {
         schema: postfiat_types::FASTPAY_VERSION_FENCE_SCHEMA_V1.to_string(),

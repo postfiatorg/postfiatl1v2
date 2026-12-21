@@ -188,4 +188,3 @@ fn signed_block_record(
         fastpay_pre_state_effects: Vec::new(),
     }
 }
-

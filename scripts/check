@@ -6,7 +6,7 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 127
 fi
 
-cargo fmt --all -- --check
+scripts/check-rustfmt
 cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 

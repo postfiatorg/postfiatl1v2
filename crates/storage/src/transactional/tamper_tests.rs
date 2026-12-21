@@ -187,12 +187,9 @@ fn generation_pointer_is_bound_to_the_verified_database_manifest() {
         .open_transactional_store_at(&generation_dir.0)
         .expect("open pointer target");
     let tip = genesis_tip();
-    let commitment = OrderedHistoryCommitment::genesis(
-        &tip.chain_id,
-        &tip.genesis_hash,
-        tip.protocol_version,
-    )
-    .expect("pointer genesis commitment");
+    let commitment =
+        OrderedHistoryCommitment::genesis(&tip.chain_id, &tip.genesis_hash, tip.protocol_version)
+            .expect("pointer genesis commitment");
     target
         .initialize(&tip, &commitment, CurrentStateUpdate::default())
         .expect("initialize pointer target");
@@ -248,8 +245,8 @@ fn generation_pointer_is_bound_to_the_verified_database_manifest() {
 }
 
 #[test]
-fn canonical_jsonl_export_rejects_missing_corrupted_and_substituted_files_without_database_mutation()
-{
+fn canonical_jsonl_export_rejects_missing_corrupted_and_substituted_files_without_database_mutation(
+) {
     let (target_dir, target_store) = committed_two_blocks("canonical-export-target");
     let target_export = target_dir.0.join("canonical-history.jsonl");
     let expected = target_store
@@ -278,7 +275,9 @@ fn canonical_jsonl_export_rejects_missing_corrupted_and_substituted_files_withou
         .verify_canonical_jsonl_export(&target_export)
         .expect_err("missing canonical export must reject");
     assert!(
-        missing.to_string().contains("storage_canonical_export_missing"),
+        missing
+            .to_string()
+            .contains("storage_canonical_export_missing"),
         "{missing}"
     );
     assert_eq!(
@@ -489,9 +488,9 @@ fn assert_damaged_database_rejects_or_recovers_old_tip(dir: &TestDir) {
                 ),
                 "{error}"
             ),
-            Ok(report) => panic!(
-                "raw page damage must reject instead of opening a logical tip: {report:?}"
-            ),
+            Ok(report) => {
+                panic!("raw page damage must reject instead of opening a logical tip: {report:?}")
+            }
         },
     }
 }
@@ -504,13 +503,19 @@ fn missing_transactional_data_page_rejects_without_logical_state() {
     let database_path = dir.0.join(TRANSACTIONAL_DATABASE_FILE);
     let mut bytes = fs::read(&database_path).expect("read database before page removal");
     let positions = raw_marker_positions(&bytes, &marker);
-    assert!(positions.len() >= 4, "expected marker across logical tables");
+    assert!(
+        positions.len() >= 4,
+        "expected marker across logical tables"
+    );
     let removal_start = positions
         .iter()
         .map(|position| position / PAGE_BYTES * PAGE_BYTES)
         .max()
         .expect("find marker page");
-    assert!(removal_start > PAGE_BYTES, "refuse to truncate the database header");
+    assert!(
+        removal_start > PAGE_BYTES,
+        "refuse to truncate the database header"
+    );
     bytes.truncate(removal_start);
     fs::write(&database_path, bytes).expect("remove transactional data page");
     assert_damaged_database_rejects_or_recovers_old_tip(&dir);
@@ -545,8 +550,7 @@ fn substituted_transactional_data_page_rejects_without_logical_state() {
         &donor_bytes[donor_start..donor_end],
         "foreign page unexpectedly matches target page"
     );
-    target_bytes[target_start..target_end]
-        .copy_from_slice(&donor_bytes[donor_start..donor_end]);
+    target_bytes[target_start..target_end].copy_from_slice(&donor_bytes[donor_start..donor_end]);
     fs::write(&target_path, target_bytes).expect("substitute transactional data page");
     assert_damaged_database_rejects_or_recovers_old_tip(&target);
 }

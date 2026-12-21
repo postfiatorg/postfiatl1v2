@@ -79,7 +79,10 @@ mod rpc_serve_request_tests {
         let root = env::temp_dir().join(format!(
             "postfiat-node-serving-{suffix}-{}-{}",
             process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
         ));
         init_consensus_v2(InitConsensusV2Options {
             data_dir: root.clone(),
@@ -106,12 +109,19 @@ mod rpc_serve_request_tests {
     fn rpc_serve_health_stamp_property_requires_each_preflight_file() {
         let root = node_serving_read_only_root("health-stamp-property");
         rpc_serve_health_stamp(&root, true).expect("complete preflight stamp");
-        for name in [postfiat_storage::MEMPOOL_FILE, postfiat_storage::CHAIN_TIP_FILE,
-            postfiat_storage::NODE_STATE_FILE, postfiat_storage::GOVERNANCE_FILE] {
+        for name in [
+            postfiat_storage::MEMPOOL_FILE,
+            postfiat_storage::CHAIN_TIP_FILE,
+            postfiat_storage::NODE_STATE_FILE,
+            postfiat_storage::GOVERNANCE_FILE,
+        ] {
             let source = root.join(name);
             let backup = root.join(format!("{name}.saved"));
             fs::rename(&source, &backup).expect("remove stamp input");
-            assert!(rpc_serve_health_stamp(&root, true).is_err(), "missing {name} must reject");
+            assert!(
+                rpc_serve_health_stamp(&root, true).is_err(),
+                "missing {name} must reject"
+            );
             fs::rename(&backup, &source).expect("restore stamp input");
             rpc_serve_health_stamp(&root, true).expect("restored preflight stamp");
         }
@@ -126,31 +136,53 @@ mod rpc_serve_request_tests {
         let ready_file = options.ready_file.clone();
         let server = std::thread::spawn(move || rpc_serve(options));
         for _ in 0..100 {
-            if ready_file.is_file() { break; }
+            if ready_file.is_file() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(ready_file.is_file(), "RPC server must be ready");
         let mut writer = TcpStream::connect(("127.0.0.1", port)).expect("connect RPC");
-        writer.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
+        writer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
         let mut reader = BufReader::new(writer.try_clone().expect("clone RPC stream"));
-        for id in ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"] {
+        for id in [
+            "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+        ] {
             let mut line = serde_json::to_vec(&RpcRequest::empty(id, "status"))
                 .expect("serialize status request");
             line.push(b'\n');
             writer.write_all(&line).expect("send status request");
             let mut reply = String::new();
             reader.read_line(&mut reply).expect("read status response");
-            let response: RpcResponse = serde_json::from_str(&reply).expect("parse status response");
+            let response: RpcResponse =
+                serde_json::from_str(&reply).expect("parse status response");
             assert!(response.ok, "{id}: {:?}", response.error);
         }
-        writer.shutdown(std::net::Shutdown::Write).expect("close request stream");
-        let report = server.join().expect("join RPC server").expect("serve eight requests");
+        writer
+            .shutdown(std::net::Shutdown::Write)
+            .expect("close request stream");
+        let report = server
+            .join()
+            .expect("join RPC server")
+            .expect("serve eight requests");
         assert_eq!(report.request_count, 8);
         assert_eq!(report.ok_count, 8);
-        assert_eq!(report.requests.iter().map(|event| event.id.as_str()).collect::<Vec<_>>(),
-            vec!["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"]);
+        assert_eq!(
+            report
+                .requests
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"]
+        );
         let events = fs::read_to_string(root.join("rpc-events.jsonl")).expect("read RPC events");
-        assert_eq!(events.lines().count(), 8, "each served request must be logged");
+        assert_eq!(
+            events.lines().count(),
+            8,
+            "each served request must be logged"
+        );
         fs::remove_dir_all(root).expect("cleanup keep-alive fixture");
     }
 
@@ -163,12 +195,16 @@ mod rpc_serve_request_tests {
         let ready_file = options.ready_file.clone();
         let server = std::thread::spawn(move || rpc_serve(options));
         for _ in 0..100 {
-            if ready_file.is_file() { break; }
+            if ready_file.is_file() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(ready_file.is_file(), "RPC server must be ready");
         let mut writer = TcpStream::connect(("127.0.0.1", port)).expect("connect RPC");
-        writer.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
+        writer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
         let mut reader = BufReader::new(writer.try_clone().expect("clone RPC stream"));
         let mut line = serde_json::to_vec(&RpcRequest::empty("first", "status"))
             .expect("serialize status request");
@@ -176,7 +212,11 @@ mod rpc_serve_request_tests {
         writer.write_all(&line).expect("send first request");
         let mut reply = String::new();
         reader.read_line(&mut reply).expect("read first response");
-        assert!(serde_json::from_str::<RpcResponse>(&reply).expect("parse response").ok);
+        assert!(
+            serde_json::from_str::<RpcResponse>(&reply)
+                .expect("parse response")
+                .ok
+        );
         let event_path = root.join("rpc-events.jsonl");
         let mut first_event_logged = false;
         for _ in 0..100 {
@@ -186,13 +226,27 @@ mod rpc_serve_request_tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(first_event_logged, "completed request must log before socket closes or another connection arrives");
+        assert!(
+            first_event_logged,
+            "completed request must log before socket closes or another connection arrives"
+        );
         let second = send_loopback_rpc(port, &RpcRequest::empty("second", "status"));
         assert!(second.ok, "{:?}", second.error);
-        writer.shutdown(std::net::Shutdown::Write).expect("close first write side");
-        let report = server.join().expect("join RPC server").expect("serve both clients");
+        writer
+            .shutdown(std::net::Shutdown::Write)
+            .expect("close first write side");
+        let report = server
+            .join()
+            .expect("join RPC server")
+            .expect("serve both clients");
         assert_eq!(report.request_count, 2);
-        assert_eq!(fs::read_to_string(&event_path).expect("read events").lines().count(), 2);
+        assert_eq!(
+            fs::read_to_string(&event_path)
+                .expect("read events")
+                .lines()
+                .count(),
+            2
+        );
         fs::remove_dir_all(root).expect("cleanup open keep-alive fixture");
     }
 
@@ -218,8 +272,9 @@ mod rpc_serve_request_tests {
         let mut reader = BufReader::new(writer.try_clone().expect("clone RPC stream"));
         let started = Instant::now();
         for index in 0..RPC_SERVE_MAX_REQUESTS_PER_CONNECTION {
-            let mut line = serde_json::to_vec(&RpcRequest::empty(format!("status-{index}"), "status"))
-                .expect("serialize request");
+            let mut line =
+                serde_json::to_vec(&RpcRequest::empty(format!("status-{index}"), "status"))
+                    .expect("serialize request");
             line.push(b'\n');
             writer.write_all(&line).expect("send status request");
             let mut reply = String::new();
@@ -227,11 +282,26 @@ mod rpc_serve_request_tests {
             let response: RpcResponse = serde_json::from_str(&reply).expect("parse reply");
             assert!(response.ok, "{:?}", response.error);
         }
-        let report = server.join().expect("join RPC server").expect("bounded serve");
-        assert!(started.elapsed() < Duration::from_secs(5), "limit must close before the ten-second idle timeout");
+        let report = server
+            .join()
+            .expect("join RPC server")
+            .expect("bounded serve");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "limit must close before the ten-second idle timeout"
+        );
         assert_eq!(report.request_count, RPC_SERVE_MAX_REQUESTS_PER_CONNECTION);
-        assert_eq!(report.requests.len() as u64, RPC_SERVE_MAX_REQUESTS_PER_CONNECTION);
-        assert_eq!(fs::read_to_string(root.join("rpc-events.jsonl")).expect("read events").lines().count() as u64, RPC_SERVE_MAX_REQUESTS_PER_CONNECTION);
+        assert_eq!(
+            report.requests.len() as u64,
+            RPC_SERVE_MAX_REQUESTS_PER_CONNECTION
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("rpc-events.jsonl"))
+                .expect("read events")
+                .lines()
+                .count() as u64,
+            RPC_SERVE_MAX_REQUESTS_PER_CONNECTION
+        );
         fs::remove_dir_all(root).expect("cleanup keep-alive-limit fixture");
     }
 
@@ -245,42 +315,64 @@ mod rpc_serve_request_tests {
         let ready_file = options.ready_file.clone();
         let server = std::thread::spawn(move || rpc_serve(options));
         for _ in 0..100 {
-            if ready_file.is_file() { break; }
+            if ready_file.is_file() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(ready_file.is_file(), "RPC server must be ready");
 
         // A socket that sends no first byte must release its worker slot.
         let idle = TcpStream::connect(("127.0.0.1", port)).expect("connect idle socket");
-        idle.set_read_timeout(Some(Duration::from_secs(2))).expect("set client timeout");
+        idle.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set client timeout");
         let started = Instant::now();
         let mut reader = BufReader::new(idle);
         let mut line = String::new();
-        reader.read_line(&mut line).expect("read idle timeout response");
+        reader
+            .read_line(&mut line)
+            .expect("read idle timeout response");
         line.clear();
         assert_eq!(reader.read_line(&mut line).expect("read idle EOF"), 0);
-        assert!(started.elapsed() < Duration::from_secs(1), "idle socket must close promptly");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "idle socket must close promptly"
+        );
 
         // A completed keep-alive request must also expire when no next frame arrives.
         let mut keep_alive = TcpStream::connect(("127.0.0.1", port)).expect("connect keep-alive");
-        keep_alive.set_read_timeout(Some(Duration::from_secs(2))).expect("set client timeout");
+        keep_alive
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set client timeout");
         let mut reader = BufReader::new(keep_alive.try_clone().expect("clone socket"));
-        let mut request = serde_json::to_vec(&RpcRequest::empty("first", "status"))
-            .expect("serialize status");
+        let mut request =
+            serde_json::to_vec(&RpcRequest::empty("first", "status")).expect("serialize status");
         request.push(b'\n');
         keep_alive.write_all(&request).expect("send status");
         line.clear();
         reader.read_line(&mut line).expect("read status response");
-        assert!(serde_json::from_str::<RpcResponse>(&line).expect("parse status").ok);
+        assert!(
+            serde_json::from_str::<RpcResponse>(&line)
+                .expect("parse status")
+                .ok
+        );
         let healthy = send_loopback_rpc(port, &RpcRequest::empty("third", "status"));
         assert!(healthy.ok, "{:?}", healthy.error);
         line.clear();
-        reader.read_line(&mut line).expect("read keep-alive idle timeout");
+        reader
+            .read_line(&mut line)
+            .expect("read keep-alive idle timeout");
         line.clear();
         assert_eq!(reader.read_line(&mut line).expect("read keep-alive EOF"), 0);
-        let report = server.join().expect("join server").expect("serve connections");
+        let report = server
+            .join()
+            .expect("join server")
+            .expect("serve connections");
         assert_eq!(report.request_count, 3);
-        assert!(report.requests.iter().any(|event| event.id == "third" && event.ok));
+        assert!(report
+            .requests
+            .iter()
+            .any(|event| event.id == "third" && event.ok));
         fs::remove_dir_all(root).expect("cleanup fixture");
     }
 
@@ -296,7 +388,10 @@ mod rpc_serve_request_tests {
         let ready_file = options.ready_file.clone();
         let error = rpc_serve(options).expect_err("missing health stamp must fail startup");
         assert!(error.contains("health stamp"), "{error}");
-        assert!(!ready_file.exists(), "startup failure must not publish readiness");
+        assert!(
+            !ready_file.exists(),
+            "startup failure must not publish readiness"
+        );
         fs::remove_dir_all(root).expect("cleanup health-preflight fixture");
     }
 
@@ -306,7 +401,9 @@ mod rpc_serve_request_tests {
         let port = listener.local_addr().expect("listener address").port();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept one probe");
-            stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line).expect("read status request");
@@ -322,7 +419,10 @@ mod rpc_serve_request_tests {
             });
             let mut response_line = serde_json::to_vec(&response).expect("serialize response");
             response_line.push(b'\n');
-            reader.get_mut().write_all(&response_line).expect("reply to probe");
+            reader
+                .get_mut()
+                .write_all(&response_line)
+                .expect("reply to probe");
         });
         let probe = rpc_probe("127.0.0.1", port, 2_000).expect("probe success");
         assert_eq!(probe.height, 42);
@@ -340,10 +440,17 @@ mod rpc_serve_request_tests {
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line).expect("read status request");
-            assert_eq!(serde_json::from_str::<RpcRequest>(&line).expect("parse request").method, "status");
+            assert_eq!(
+                serde_json::from_str::<RpcRequest>(&line)
+                    .expect("parse request")
+                    .method,
+                "status"
+            );
             std::thread::sleep(Duration::from_millis(250));
         });
-        let error = rpc_probe("127.0.0.1", port, 80).err().expect("probe must time out");
+        let error = rpc_probe("127.0.0.1", port, 80)
+            .err()
+            .expect("probe must time out");
         assert_eq!(error, "no response within timeout");
         server.join().expect("join probe fixture");
     }
@@ -373,20 +480,31 @@ mod rpc_serve_request_tests {
         options.max_requests = 1;
         let ready_file = options.ready_file.clone();
         let server = std::thread::spawn(move || {
-            let mut probe = ListenerProbe { port, bytes: Vec::new(), bound_during_write: false };
+            let mut probe = ListenerProbe {
+                port,
+                bytes: Vec::new(),
+                bound_during_write: false,
+            };
             rpc_serve_with_report(options, &mut probe).map(|()| probe)
         });
         for _ in 0..100 {
-            if ready_file.is_file() { break; }
+            if ready_file.is_file() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(ready_file.is_file(), "RPC server must be ready");
         // The only budgeted connection is accepted, then its request arrives
         // after the accept loop has stopped: it is in flight during the drain.
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect RPC");
-        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
         std::thread::sleep(Duration::from_millis(200));
-        assert!(!server.is_finished(), "drain must wait for the in-flight connection");
+        assert!(
+            !server.is_finished(),
+            "drain must wait for the in-flight connection"
+        );
         let mut line = serde_json::to_vec(&RpcRequest::empty("in-flight", "status"))
             .expect("serialize status request");
         line.push(b'\n');
@@ -397,15 +515,26 @@ mod rpc_serve_request_tests {
             .expect("read in-flight response");
         let response: RpcResponse = serde_json::from_str(&reply).expect("parse response");
         assert!(response.ok, "{:?}", response.error);
-        stream.shutdown(std::net::Shutdown::Write).expect("close request stream");
-        let probe = server.join().expect("join RPC server").expect("serve and report");
-        assert!(probe.bound_during_write, "report must be written before the listener closes");
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("close request stream");
+        let probe = server
+            .join()
+            .expect("join RPC server")
+            .expect("serve and report");
+        assert!(
+            probe.bound_during_write,
+            "report must be written before the listener closes"
+        );
         let report: serde_json::Value = serde_json::from_slice(&probe.bytes).expect("parse report");
         assert_eq!(report["schema"], "postfiat-rpc-serve-v1");
         assert_eq!(report["request_count"], 1);
         assert_eq!(report["max_requests"], 1);
         assert_eq!(report["requests"][0]["id"], "in-flight");
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "listener closes after the report");
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "listener closes after the report"
+        );
         fs::remove_dir_all(root).expect("cleanup fixture");
     }
 
@@ -512,7 +641,10 @@ mod rpc_serve_request_tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(ready_file.is_file(), "timeout vote RPC did not become ready");
+        assert!(
+            ready_file.is_file(),
+            "timeout vote RPC did not become ready"
+        );
 
         let response = send_loopback_rpc(
             rpc_port,
@@ -542,12 +674,10 @@ mod rpc_serve_request_tests {
                 .validator,
             "validator-0"
         );
-        server
-            .join()
-            .expect("join timeout vote RPC");
+        server.join().expect("join timeout vote RPC");
         let (domain, _) = live_consensus_v2_context(&root).expect("timeout domain");
-        let safety = read_consensus_v2_safety_state(&root, &domain, 1)
-            .expect("read timeout safety state");
+        let safety =
+            read_consensus_v2_safety_state(&root, &domain, 1).expect("read timeout safety state");
         assert_eq!(
             safety
                 .highest_timeout_round
@@ -625,7 +755,10 @@ mod rpc_serve_request_tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(ready_file.is_file(), "stalled client RPC did not become ready");
+        assert!(
+            ready_file.is_file(),
+            "stalled client RPC did not become ready"
+        );
 
         // One client stalls half-open mid-request: a partial frame, then
         // silence, with the socket left open (the validator-0 wedge shape).
@@ -677,7 +810,11 @@ mod rpc_serve_request_tests {
                     serde_json::from_str(&line).expect("parse dropped-connection error");
                 assert!(!response.ok, "{label} must receive a read error");
                 assert_eq!(
-                    response.error.as_ref().expect("dropped-connection error").code,
+                    response
+                        .error
+                        .as_ref()
+                        .expect("dropped-connection error")
+                        .code,
                     "rpc_read_error",
                     "{label} must be dropped as a read error"
                 );
@@ -907,9 +1044,7 @@ mod rpc_serve_request_tests {
                     port,
                     &RpcRequest::empty(format!("v3-sign-{validator_index}"), "owned_sign_v3")
                         .with_param("validator_id", &validator_id)
-                        .and_then(|request| {
-                            request.with_param("order_json", &signed_order_json)
-                        })
+                        .and_then(|request| request.with_param("order_json", &signed_order_json))
                         .expect("signed vote request"),
                 )
                 .result_as::<postfiat_types::OwnedTransferVote>()
@@ -1093,13 +1228,19 @@ mod rpc_serve_request_tests {
             "rpc_finality_view_spent"
         );
         assert_eq!(
-            code("mempool_submit_signed_transfer_finality failed: transport vote request timed out"),
+            code(
+                "mempool_submit_signed_transfer_finality failed: transport vote request timed out"
+            ),
             "rpc_finality_submit_failed"
         );
-        let other = rpc_serve_error_response("view-code", "rpc_protocol_error", "consensus v2 view spent")
-            .error
-            .expect("error response");
-        assert_eq!(other.code, "rpc_protocol_error", "only finality submit failures are reclassified");
+        let other =
+            rpc_serve_error_response("view-code", "rpc_protocol_error", "consensus v2 view spent")
+                .error
+                .expect("error response");
+        assert_eq!(
+            other.code, "rpc_protocol_error",
+            "only finality submit failures are reclassified"
+        );
     }
 
     #[test]
@@ -1107,7 +1248,10 @@ mod rpc_serve_request_tests {
         let root = env::temp_dir().join(format!(
             "postfiat-fastpay-committee-rpc-{}-{}",
             process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
         ));
         postfiat_node::init(postfiat_node::InitOptions {
             data_dir: root.clone(),
@@ -1186,7 +1330,9 @@ mod rpc_serve_request_tests {
                 request = request.with_param("epoch", &epoch).expect("epoch param");
             }
             let response = send_loopback_rpc(port, &request);
-            response.validate_protocol().expect("protocol-valid response");
+            response
+                .validate_protocol()
+                .expect("protocol-valid response");
             response
         };
         let active = read("active", None)
@@ -1212,7 +1358,10 @@ mod rpc_serve_request_tests {
             postfiat_node::FASTPAY_RECOVERY_COMMITTEE_UNKNOWN_EPOCH
         );
         let malformed = read("epoch-text", Some(serde_json::json!("two")));
-        assert_eq!(malformed.error.expect("malformed epoch").code, "invalid_params");
+        assert_eq!(
+            malformed.error.expect("malformed epoch").code,
+            "invalid_params"
+        );
         server.join().expect("committee RPC server");
 
         assert_eq!(
@@ -1239,10 +1388,7 @@ mod rpc_serve_request_tests {
     #[test]
     fn tx_not_found_is_a_typed_protocol_error_and_other_tx_errors_remain_generic() {
         let tx_id = "ab".repeat(48);
-        let root = env::temp_dir().join(format!(
-            "postfiat-rpc-typed-tx-absence-{}",
-            process::id()
-        ));
+        let root = env::temp_dir().join(format!("postfiat-rpc-typed-tx-absence-{}", process::id()));
         let _ = fs::remove_dir_all(&root);
         postfiat_node::init(postfiat_node::InitOptions {
             data_dir: root.clone(),
@@ -1297,8 +1443,7 @@ mod rpc_serve_request_tests {
             &local_fault
         ));
         let local_fault = rpc_dispatch::rpc_tx_finality_error(local_fault);
-        let (local_fault_code, _) =
-            rpc_dispatch::rpc_dispatch_error_response_parts(&local_fault);
+        let (local_fault_code, _) = rpc_dispatch::rpc_dispatch_error_response_parts(&local_fault);
         assert_eq!(local_fault_code, "rpc_error");
 
         let generic = rpc_dispatch::rpc_tx_finality_error(std::io::Error::new(
@@ -1517,7 +1662,11 @@ mod rpc_serve_request_tests {
             "local-1",
             "rpc_read_error",
             "rpc request read failed",
-            vec![RpcEvent::new("error", "rpc_read_error", "rpc request failed")],
+            vec![RpcEvent::new(
+                "error",
+                "rpc_read_error",
+                "rpc request failed",
+            )],
         );
         let restored = rpc_serve_child_response_with_request_id(fallback, "py-00000001");
         assert_eq!(restored.id, "py-00000001");
@@ -1531,7 +1680,10 @@ mod rpc_serve_request_tests {
             Some("rpc request read failed")
         );
         assert!(
-            restored.events.iter().any(|event| event.subject == "rpc_child_id_mismatch"),
+            restored
+                .events
+                .iter()
+                .any(|event| event.subject == "rpc_child_id_mismatch"),
             "{:?}",
             restored.events
         );
@@ -1565,7 +1717,9 @@ mod rpc_serve_request_tests {
                 "remote rpc request rejected",
             )]
         );
-        response.validate_protocol().expect("parent error is protocol valid");
+        response
+            .validate_protocol()
+            .expect("parent error is protocol valid");
     }
 
     #[test]
@@ -1578,7 +1732,9 @@ mod rpc_serve_request_tests {
             vec![RpcEvent::new("rpc", "account_info", "served")],
         )
         .expect("success response");
-        other.validate_protocol().expect("worker success is protocol valid");
+        other
+            .validate_protocol()
+            .expect("worker success is protocol valid");
         let response = rpc_serve_child_response_with_request_id(other, "py-00000004");
         assert_rpc_serve_child_mismatch_discarded(&response, "py-00000004");
 
@@ -1598,7 +1754,11 @@ mod rpc_serve_request_tests {
             "other-id",
             "rpc_read_error",
             "rpc request read failed",
-            vec![RpcEvent::new("error", "rpc_read_error", "rpc request failed")],
+            vec![RpcEvent::new(
+                "error",
+                "rpc_read_error",
+                "rpc request failed",
+            )],
         );
         let response = rpc_serve_child_response_with_request_id(other_error, "py-00000006");
         assert_rpc_serve_child_mismatch_discarded(&response, "py-00000006");
@@ -1631,7 +1791,11 @@ mod rpc_serve_request_tests {
             "local-1",
             "rpc_read_error",
             "rpc request read failed",
-            vec![RpcEvent::new("error", "rpc_read_error", "rpc request failed")],
+            vec![RpcEvent::new(
+                "error",
+                "rpc_read_error",
+                "rpc request failed",
+            )],
         );
         with_result.result = Some(serde_json::json!({"balance": "1"}));
         let response = rpc_serve_child_response_with_request_id(with_result, "py-00000009");
@@ -1713,7 +1877,10 @@ mod rpc_serve_request_tests {
         let root = env::temp_dir().join(format!(
             "postfiat-read-summary-{label}-{}-{}",
             process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
         init_consensus_v2(InitConsensusV2Options {
             data_dir: root.clone(),
@@ -1740,7 +1907,10 @@ mod rpc_serve_request_tests {
                 certificate_file: None,
             })
             .expect("commit transfer");
-            assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+            assert!(
+                receipts.iter().all(|receipt| receipt.accepted),
+                "{receipts:?}"
+            );
         }
         assert!(root.join("rpc_read_summary.v1").is_file());
         root
@@ -1754,7 +1924,10 @@ mod rpc_serve_request_tests {
                     if let Some(found) = find(&path) {
                         return Some(found);
                     }
-                } else if path.extension().is_some_and(|extension| extension == "redb") {
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "redb")
+                {
                     return Some(path);
                 }
             }
@@ -1777,7 +1950,8 @@ mod rpc_serve_request_tests {
             .write(true)
             .open(redb_file(&root))
             .expect("open database file");
-        held.try_lock().expect("hold the database as the validator does");
+        held.try_lock()
+            .expect("hold the database as the validator does");
         let started = Instant::now();
         let (status_answer, info_answer, committee_answer) =
             postfiat_storage::transactional::with_writer_lease_deadline(
@@ -1838,9 +2012,15 @@ mod rpc_serve_request_tests {
         let (summary, _) = postfiat_node::status_from_rpc_read_summary(&root)
             .expect("summary read")
             .expect("the sidecar binding accepts the old summary");
-        let store = status(NodeOptions { data_dir: root.clone() }).expect("store status");
+        let store = status(NodeOptions {
+            data_dir: root.clone(),
+        })
+        .expect("store status");
         let verified = |report: &StatusReport| {
-            report.storage.as_ref().and_then(|storage| storage.last_full_verification_height)
+            report
+                .storage
+                .as_ref()
+                .and_then(|storage| storage.last_full_verification_height)
         };
         assert_ne!(verified(&summary), verified(&store), "the condition");
 
@@ -1981,13 +2161,17 @@ mod rpc_serve_request_tests {
                     if let Some(found) = database_file(&path) {
                         return Some(found);
                     }
-                } else if path.extension().is_some_and(|extension| extension == "redb") {
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "redb")
+                {
                     return Some(path);
                 }
             }
             None
         }
-        let (before_commit, _) = rpc_serve_cached_status(&root, &cache).expect("report before commit");
+        let (before_commit, _) =
+            rpc_serve_cached_status(&root, &cache).expect("report before commit");
         // The committing process removes the read summary before its database
         // commit, so a read during the commit goes to the store.
         fs::remove_file(root.join("rpc_read_summary.v1")).expect("remove the read summary");
@@ -1998,7 +2182,8 @@ mod rpc_serve_request_tests {
             .write(true)
             .open(database_file(&root).expect("transactional database file"))
             .expect("open database file");
-        held.try_lock().expect("hold the database as the committing process does");
+        held.try_lock()
+            .expect("hold the database as the committing process does");
         let two_seconds_old = Instant::now() - Duration::from_secs(2);
         cache.lock().unwrap().status_checked_at = Some(two_seconds_old);
         let started = Instant::now();
@@ -2017,9 +2202,8 @@ mod rpc_serve_request_tests {
             "an answer during a commit must not make the earlier report fresh"
         );
         // Past the bound the earlier report is not used: the read fails closed as before.
-        cache.lock().unwrap().status_checked_at = Some(
-            Instant::now() - RPC_SERVE_STATUS_COMMIT_WINDOW_MAX_AGE - Duration::from_secs(1),
-        );
+        cache.lock().unwrap().status_checked_at =
+            Some(Instant::now() - RPC_SERVE_STATUS_COMMIT_WINDOW_MAX_AGE - Duration::from_secs(1));
         // With no earlier report at all the read fails closed too.
         let empty = Mutex::new(RpcServeHealthCache::default());
         let (refused, unprimed) = postfiat_storage::transactional::with_writer_lease_deadline(
@@ -2034,7 +2218,8 @@ mod rpc_serve_request_tests {
         assert!(refused.unwrap_err().contains("storage_writer_busy"));
         assert!(unprimed.unwrap_err().contains("storage_writer_busy"));
         drop(held);
-        let (after_commit, hit) = rpc_serve_cached_status(&root, &cache).expect("read after the commit");
+        let (after_commit, hit) =
+            rpc_serve_cached_status(&root, &cache).expect("read after the commit");
         assert!(!hit);
         assert_eq!(after_commit.block_height, before_commit.block_height);
         fs::remove_dir_all(root).expect("cleanup transactional RPC fixture");
@@ -2483,11 +2668,10 @@ mod rpc_serve_request_tests {
     #[test]
     fn rpc_owned_sign_accepts_bounded_gzip_transport_without_changing_payload() {
         let order_json = r#"{"order":{"inputs":[],"outputs":[]},"owner_pubkey_hex":"abcd","owner_signature_hex":"1234"}"#;
-        let mut encoder = flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        );
-        encoder.write_all(order_json.as_bytes()).expect("gzip write");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(order_json.as_bytes())
+            .expect("gzip write");
         let encoded = BASE64_STANDARD.encode(encoder.finish().expect("gzip finish"));
         let compressed = RpcRequest::empty("owned-compressed", "owned_sign")
             .with_param("order_json_gzip_base64", encoded)
@@ -2509,9 +2693,7 @@ mod rpc_serve_request_tests {
     /// Single-node fixture with one committed transfer and one conflicting
     /// (same sender sequence, different amount) signed transfer that was
     /// never committed.
-    fn committed_transfer_replay_fixture(
-        label: &str,
-    ) -> (PathBuf, String, String, String) {
+    fn committed_transfer_replay_fixture(label: &str) -> (PathBuf, String, String, String) {
         let root = env::temp_dir().join(format!(
             "postfiat-finality-replay-{label}-{}-{}",
             process::id(),
@@ -2527,12 +2709,9 @@ mod rpc_serve_request_tests {
             validator_count: 1,
         })
         .expect("init replay fixture");
-        let recipient_backup = postfiat_rpc_sdk::wallet_backup_from_master_seed(
-            "postfiat-local",
-            "5b".repeat(32),
-            0,
-        )
-        .expect("recipient wallet backup");
+        let recipient_backup =
+            postfiat_rpc_sdk::wallet_backup_from_master_seed("postfiat-local", "5b".repeat(32), 0)
+                .expect("recipient wallet backup");
         let recipient_key = postfiat_rpc_sdk::derive_wallet_key_pair(&recipient_backup)
             .expect("recipient wallet key");
         let recipient =
@@ -2630,8 +2809,7 @@ mod rpc_serve_request_tests {
 
     #[test]
     fn finality_submit_conflicting_duplicate_still_fails() {
-        let (root, _, conflicting_json, _) =
-            committed_transfer_replay_fixture("conflict");
+        let (root, _, conflicting_json, _) = committed_transfer_replay_fixture("conflict");
 
         // A conflicting transfer at the committed sequence is still rejected...
         let conflict_error =
@@ -2772,23 +2950,36 @@ mod rpc_serve_request_tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(ready_file.is_file(), "recipient format RPC did not become ready");
+        assert!(
+            ready_file.is_file(),
+            "recipient format RPC did not become ready"
+        );
 
         for (index, (method, to, expected_code)) in cases.iter().enumerate() {
             let response = send_loopback_rpc(
                 rpc_port,
                 &RpcRequest::empty(format!("recipient-format-{index}"), *method)
-                    .with_param("signed_transfer_json", recipient_format_rpc_signed_transfer_json(to))
+                    .with_param(
+                        "signed_transfer_json",
+                        recipient_format_rpc_signed_transfer_json(to),
+                    )
                     .expect("signed transfer param"),
             );
             assert!(!response.ok, "{method} {to}: {response:?}");
             let error = response.error.expect("typed RPC error");
-            assert_eq!(error.code, *expected_code, "{method} {to}: {}", error.message);
+            assert_eq!(
+                error.code, *expected_code,
+                "{method} {to}: {}",
+                error.message
+            );
             assert!(error.message.contains("transfer.to"), "{}", error.message);
         }
         server.join().expect("join recipient format RPC");
         let mempool = NodeStore::new(&root).read_mempool().expect("mempool");
-        assert!(mempool.pending.is_empty(), "rejected transfers must not be stored");
+        assert!(
+            mempool.pending.is_empty(),
+            "rejected transfers must not be stored"
+        );
 
         // The local CLI RPC path maps the admission error to the same codes.
         for (to, expected_code) in [
@@ -2813,11 +3004,8 @@ mod rpc_serve_request_tests {
 
     #[test]
     fn account_rpc_result_adds_checksummed_display_without_changing_fields() {
-        let account = postfiat_types::Account::new(
-            "pfb385030ad80e5f7a59ec93b71f11055e9ccb9230",
-            42,
-            None,
-        );
+        let account =
+            postfiat_types::Account::new("pfb385030ad80e5f7a59ec93b71f11055e9ccb9230", 42, None);
         let result = rpc_dispatch::account_rpc_result(&account).expect("account result");
         let legacy = serde_json::to_value(&account).expect("legacy account json");
         for (key, value) in legacy.as_object().expect("legacy object") {
@@ -2827,11 +3015,15 @@ mod rpc_serve_request_tests {
             result["address_checksummed"],
             "pfb385030Ad80e5F7a59EC93b71f11055E9cCb9230"
         );
-        assert_eq!(result.as_object().expect("object").len(), legacy.as_object().expect("object").len() + 1);
+        assert_eq!(
+            result.as_object().expect("object").len(),
+            legacy.as_object().expect("object").len() + 1
+        );
 
         for key in ["pfrecipient", "pfB385030Ad80e5F7a59EC93b71f11055E9cCb9230"] {
-            let result = rpc_dispatch::account_rpc_result(&postfiat_types::Account::new(key, 0, None))
-                .expect("account result");
+            let result =
+                rpc_dispatch::account_rpc_result(&postfiat_types::Account::new(key, 0, None))
+                    .expect("account result");
             assert!(result.get("address_checksummed").is_none(), "{key}");
         }
     }
@@ -2839,10 +3031,7 @@ mod rpc_serve_request_tests {
     /// A one-validator chain with three blocks of transfers and one validator
     /// registry update record, for the `server_info` comparison.
     fn server_info_fixture(label: &str) -> PathBuf {
-        let root = env::temp_dir().join(format!(
-            "postfiat-server-info-{label}-{}",
-            process::id()
-        ));
+        let root = env::temp_dir().join(format!("postfiat-server-info-{label}-{}", process::id()));
         let _ = fs::remove_dir_all(&root);
         postfiat_node::init(postfiat_node::InitOptions {
             data_dir: root.clone(),
@@ -2872,7 +3061,10 @@ mod rpc_serve_request_tests {
                 certificate_file: None,
             })
             .expect("apply batch");
-            assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+            assert!(
+                receipts.iter().all(|receipt| receipt.accepted),
+                "{receipts:?}"
+            );
         }
         let store = postfiat_storage::NodeStore::new(&root);
         let genesis = store.read_genesis().expect("genesis");
@@ -2900,7 +3092,9 @@ mod rpc_serve_request_tests {
             }))
             .expect("registry update record"),
         );
-        store.write_governance(&governance).expect("write governance");
+        store
+            .write_governance(&governance)
+            .expect("write governance");
         root
     }
 
@@ -3045,8 +3239,7 @@ mod rpc_serve_request_tests {
         assert_eq!(served, seeded);
 
         // server_info refreshes status and count together.
-        let (_, cache_hit) =
-            rpc_serve_server_info(&root, &health_cache).expect("server_info");
+        let (_, cache_hit) = rpc_serve_server_info(&root, &health_cache).expect("server_info");
         assert!(!cache_hit, "no count yet, so server_info refreshes");
         {
             let cache = health_cache.lock().expect("health cache");
@@ -3054,8 +3247,16 @@ mod rpc_serve_request_tests {
             assert_eq!(Some(count_at), cache.status_checked_at);
             assert_eq!(count, Ok(1));
         }
-        assert!(rpc_serve_server_info(&root, &health_cache).expect("server_info").1);
-        assert!(rpc_serve_cached_status(&root, &health_cache).expect("status").1);
+        assert!(
+            rpc_serve_server_info(&root, &health_cache)
+                .expect("server_info")
+                .1
+        );
+        assert!(
+            rpc_serve_cached_status(&root, &health_cache)
+                .expect("status")
+                .1
+        );
 
         // An expired status refreshed by `status` alone reads no count; the
         // next server_info then refreshes both again.
@@ -3069,8 +3270,7 @@ mod rpc_serve_request_tests {
             .registry_update_count
             .as_ref()
             .map(|(at, _)| *at);
-        let (_, cache_hit) =
-            rpc_serve_cached_status(&root, &health_cache).expect("status refresh");
+        let (_, cache_hit) = rpc_serve_cached_status(&root, &health_cache).expect("status refresh");
         assert!(!cache_hit);
         {
             let cache = health_cache.lock().expect("health cache");
@@ -3081,9 +3281,11 @@ mod rpc_serve_request_tests {
             );
             assert_ne!(cache.status_checked_at, previous_count_at);
         }
-        let (_, cache_hit) =
-            rpc_serve_server_info(&root, &health_cache).expect("server_info");
-        assert!(!cache_hit, "the count is not from the cached status's refresh");
+        let (_, cache_hit) = rpc_serve_server_info(&root, &health_cache).expect("server_info");
+        assert!(
+            !cache_hit,
+            "the count is not from the cached status's refresh"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

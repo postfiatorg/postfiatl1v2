@@ -431,7 +431,8 @@ fn validate_lower_hex_len(field: &str, value: &str, len: usize) -> Result<(), St
 }
 
 fn validate_signer_address(algorithm: &str, field: &str, value: &str) -> Result<(), String> {
-    if cfg!(feature = "new-devnet-accounts") && root_accounts::everyday_scheme(algorithm).is_some() {
+    if cfg!(feature = "new-devnet-accounts") && root_accounts::everyday_scheme(algorithm).is_some()
+    {
         return root_accounts::RootAddress::is_canonical(value)
             .then_some(())
             .ok_or_else(|| format!("{field} must be a canonical root account address"));
@@ -514,6 +515,8 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 fn validate_everyday_approval(field: &str, sig: &str) -> Result<(), String> {
     let len = if sig.len() == root_accounts::SUCCESSOR.signature_len() * 2 {
         root_accounts::SUCCESSOR.signature_len()
-    } else { root_accounts::EVERYDAY.signature_len() };
+    } else {
+        root_accounts::EVERYDAY.signature_len()
+    };
     validate_lower_hex_len(field, sig, 2 * len)
 }

@@ -87,7 +87,11 @@ fn funded_holder(ledger: &mut LedgerState, series: &str) -> (String, String, Str
 }
 
 /// The archive holder burns the governed minimum of the revision-8 series.
-fn funded_burn(g: &Genesis, gov: &GovernanceState, ledger: &mut LedgerState) -> SignedAssetTransaction {
+fn funded_burn(
+    g: &Genesis,
+    gov: &GovernanceState,
+    ledger: &mut LedgerState,
+) -> SignedAssetTransaction {
     let amount = solana_exit::min_withdrawal_atoms(gov);
     funded_burn_from(g, ledger, solana_exit::BUCKET, SERIES, amount)
 }
@@ -1192,8 +1196,8 @@ fn exit_review_close_drain_rotate_and_reopen() {
         assert!(receipts[0].accepted);
         Ok::<_, io::Error>(rotated)
     };
-    let error = rotation(&gov, &ledger)
-        .expect_err("open admission blocks rotation with an empty queue");
+    let error =
+        rotation(&gov, &ledger).expect_err("open admission blocks rotation with an empty queue");
     assert!(error.to_string().contains("burns are open"), "{error}");
     assert!(block_burn(&g, &gov, &mut ledger, &tx, H + 2).accepted);
     let packet = ledger
@@ -1204,8 +1208,7 @@ fn exit_review_close_drain_rotate_and_reopen() {
         .clone();
     decision(&mut gov, &mut ledger, "solana_exit_r8_close", H + 3).unwrap();
     assert_eq!(solana_exit::open_height(&gov), None);
-    let pending = rotation(&gov, &ledger)
-        .expect_err("closed pending queue blocks rotation");
+    let pending = rotation(&gov, &ledger).expect_err("closed pending queue blocks rotation");
     assert!(
         pending.to_string().contains("redemptions are pending"),
         "{pending}"
@@ -1218,8 +1221,7 @@ fn exit_review_close_drain_rotate_and_reopen() {
     );
     decision(&mut gov, &mut ledger, &payout, H + 4).unwrap();
     assert_eq!(bucket_amounts(&ledger).3, 1_610_000);
-    let error = rotation(&gov, &ledger)
-        .expect_err("outstanding holders still need an exit");
+    let error = rotation(&gov, &ledger).expect_err("outstanding holders still need an exit");
     assert!(error.to_string().contains("outstanding"), "{error}");
     decision(&mut gov, &mut ledger, OPEN, H + 5).unwrap();
     assert_eq!(solana_exit::open_height(&gov), Some(H + 5));
@@ -1433,7 +1435,11 @@ fn exit_review_registration_holds_rotation_until_open_or_retired() {
         .unwrap();
     bucket.outstanding_vault_bridge_atoms = 0;
     // Model a drained series before testing the remaining ingress obligation.
-    for line in ledger.trustlines.iter_mut().filter(|l| l.asset_id == SERIES) {
+    for line in ledger
+        .trustlines
+        .iter_mut()
+        .filter(|l| l.asset_id == SERIES)
+    {
         line.balance = 0;
     }
     assert!(
@@ -1483,8 +1489,18 @@ fn exit_review_registration_holds_rotation_until_open_or_retired() {
     if let Some(route) = ledger.solana_route.as_mut() {
         route.profile.expires_at_height = H;
     }
-    for key in ledger.additional_solana_routes.keys().cloned().collect::<Vec<_>>() {
-        ledger.additional_solana_routes.get_mut(&key).unwrap().profile.expires_at_height = H;
+    for key in ledger
+        .additional_solana_routes
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        ledger
+            .additional_solana_routes
+            .get_mut(&key)
+            .unwrap()
+            .profile
+            .expires_at_height = H;
     }
     for bucket in ledger
         .vault_bridge_bucket_states
@@ -1744,14 +1760,21 @@ fn exit_review4_export_root_genesis_schedule_is_incompatible() {
 #[test]
 fn solana_exit_decision_signers_follow_the_normal_quorum_for_close_and_settlement() {
     let active = (0..6).map(|i| format!("validator-{i}")).collect::<Vec<_>>();
-    let paid = format!("{}{}:12345:0:{}", solana_exit::PAID, "11".repeat(48), "ab".repeat(64));
+    let paid = format!(
+        "{}{}:12345:0:{}",
+        solana_exit::PAID,
+        "11".repeat(48),
+        "ab".repeat(64)
+    );
     let normal = postfiat_ordering_fast::bft_quorum_threshold(6).unwrap();
     assert_eq!(normal, 5);
     let minimum = format!("{}20000", solana_exit::MIN_WITHDRAWAL);
     for kind in [solana_exit::CLOSE, paid.as_str(), minimum.as_str()] {
         // One lost validator cannot block closing, settling or setting the minimum.
-        crate::solana_exit_governance::check_decision_signers(kind, &active, normal, normal, &active, false)
-            .unwrap();
+        crate::solana_exit_governance::check_decision_signers(
+            kind, &active, normal, normal, &active, false,
+        )
+        .unwrap();
         assert!(crate::solana_exit_governance::check_decision_signers(
             kind,
             &active,
@@ -1792,12 +1815,16 @@ fn solana_exit_one_lost_validator_can_close_and_reopen_but_not_open_first() {
     check_decision_signers(solana_exit::OPEN, &active, 5, 5, &active, true).unwrap();
     // The first opening stays unanimous.
     let first = check_decision_signers(solana_exit::OPEN, &active, 5, 5, &active, false);
-    assert!(first.unwrap_err().contains("first opening needs every active validator"));
+    assert!(first
+        .unwrap_err()
+        .contains("first opening needs every active validator"));
     check_decision_signers(solana_exit::OPEN, &active, 6, 6, &active, false).unwrap();
     // Retirement stays unanimous even after a close.
     assert!(check_decision_signers(solana_exit::RETIRE, &active, 5, 5, &active, true).is_err());
     // Without a registered descriptor nothing counts as a re-opening.
-    assert!(!solana_exit::closed_since_registration(&GovernanceState::new(6)));
+    assert!(!solana_exit::closed_since_registration(
+        &GovernanceState::new(6)
+    ));
 }
 
 /// Another revision's bucket of the shared custody burns and settles against
@@ -1837,13 +1864,20 @@ fn solana_exit_burns_and_settles_another_revision_bucket() {
         .expect("the copied ledger has a non-r8 custody series held by the archive holder");
     let amounts = |l: &LedgerState| {
         let b = l.vault_bridge_bucket(&bucket_id).unwrap();
-        (b.outstanding_vault_bridge_atoms, b.redemption_queue_atoms, b.counted_value_atoms)
+        (
+            b.outstanding_vault_bridge_atoms,
+            b.redemption_queue_atoms,
+            b.counted_value_atoms,
+        )
     };
     let (outstanding, queue, counted) = amounts(&ledger);
     let tx = funded_burn_from(&g, &mut ledger, &bucket_id, &series, ARCHIVE_BURN);
     let receipt = block_burn(&g, &gov, &mut ledger, &tx, H + 2);
     assert!(receipt.accepted, "{receipt:?}");
-    assert_eq!(amounts(&ledger), (outstanding - ARCHIVE_BURN, queue + ARCHIVE_BURN, counted));
+    assert_eq!(
+        amounts(&ledger),
+        (outstanding - ARCHIVE_BURN, queue + ARCHIVE_BURN, counted)
+    );
     let red = ledger.vault_bridge_redemptions.last().unwrap().clone();
     assert_eq!(red.bucket_id, bucket_id);
     assert_eq!(red.withdrawal_packet.source_bucket_id, bucket_id);
@@ -1864,12 +1898,18 @@ fn solana_exit_burns_and_settles_another_revision_bucket() {
         H + 3,
     );
     assert!(receipts[0].accepted, "{:?}", receipts[0]);
-    assert_eq!(amounts(&ledger), (outstanding - ARCHIVE_BURN, queue, counted - ARCHIVE_BURN));
+    assert_eq!(
+        amounts(&ledger),
+        (outstanding - ARCHIVE_BURN, queue, counted - ARCHIVE_BURN)
+    );
     ledger.validate_asset_state(&g.chain_id).unwrap();
     let settled = ledger.vault_bridge_redemptions.last().unwrap();
     assert_eq!(
         (settled.settled_atoms, settled.state.as_str()),
-        (ARCHIVE_BURN, postfiat_types::VAULT_BRIDGE_REDEMPTION_STATE_SETTLED)
+        (
+            ARCHIVE_BURN,
+            postfiat_types::VAULT_BRIDGE_REDEMPTION_STATE_SETTLED
+        )
     );
 }
 
@@ -2196,7 +2236,12 @@ fn solana_exit_decision_signers_follow_the_first_release_until_the_second() {
     let g = Genesis::new("postfiat-local");
     let gov = GovernanceState::new(6);
     let active = active_validator_ids(&gov).unwrap();
-    let paid = format!("{}{}:12345:0:{}", solana_exit::PAID, "11".repeat(48), "ab".repeat(64));
+    let paid = format!(
+        "{}{}:12345:0:{}",
+        solana_exit::PAID,
+        "11".repeat(48),
+        "ab".repeat(64)
+    );
     let signature = |validator: &str| postfiat_types::SignedGovernanceAuthorizationV2 {
         schema: postfiat_types::SIGNED_GOVERNANCE_AUTHORIZATION_SCHEMA_V2.into(),
         validator: validator.into(),
@@ -2228,10 +2273,17 @@ fn solana_exit_decision_signers_follow_the_first_release_until_the_second() {
         );
         // Set at 1901: still the first release at 1900.
         solana_exit::set_second_release_for_tests(Some(1901));
-        assert_eq!(check_signers(&g, &gov, &amendment, 1900), require_unanimity(&amendment, &active));
+        assert_eq!(
+            check_signers(&g, &gov, &amendment, 1900),
+            require_unanimity(&amendment, &active)
+        );
         // From the second release's height: five suffice for close and paid, not a first opening.
         solana_exit::set_second_release_for_tests(Some(1900));
-        assert_eq!(check_signers(&g, &gov, &amendment, 1900).is_ok(), kind != solana_exit::OPEN, "{kind}");
+        assert_eq!(
+            check_signers(&g, &gov, &amendment, 1900).is_ok(),
+            kind != solana_exit::OPEN,
+            "{kind}"
+        );
         solana_exit::set_second_release_for_tests(None);
     }
 }
@@ -2242,7 +2294,12 @@ fn solana_exit_refund_kind_needs_the_second_release_at_the_including_block() {
     let g = Genesis::new("postfiat-local");
     let gov = GovernanceState::new(6);
     let active = active_validator_ids(&gov).unwrap();
-    let kind = format!("{}{}:473300000:{}", solana_exit::REFUND, "ab".repeat(48), "cd".repeat(64));
+    let kind = format!(
+        "{}{}:473300000:{}",
+        solana_exit::REFUND,
+        "ab".repeat(48),
+        "cd".repeat(64)
+    );
     let amendment: GovernanceAmendment = serde_json::from_value(serde_json::json!({
         "amendment_id": "a", "chain_id": g.chain_id, "genesis_hash": genesis_hash(&g),
         "protocol_version": 1, "instance_id": "i", "proposal_id": "p",
@@ -2255,7 +2312,10 @@ fn solana_exit_refund_kind_needs_the_second_release_at_the_including_block() {
         refuse_unreleased_kind(&g, &amendment, height).map_err(|e| (e.kind(), e.to_string()))
     };
     solana_exit::set_second_release_for_tests(None);
-    assert_eq!(refused(2000), Err((io::ErrorKind::InvalidData, main_text.clone())));
+    assert_eq!(
+        refused(2000),
+        Err((io::ErrorKind::InvalidData, main_text.clone()))
+    );
     solana_exit::set_second_release_for_tests(Some(2000));
     assert_eq!(refused(1999), Err((io::ErrorKind::InvalidData, main_text)));
     assert!(refused(2000).is_ok());
@@ -2279,11 +2339,13 @@ fn solana_exit_minimum_kind_needs_the_second_release_at_the_including_block() {
     // The first release's text for this kind, as main's consensus check gives it.
     let main_text = format!("unsupported governance amendment kind `{kind}`");
     let refused = |height| {
-        refuse_unreleased_kind(&g, &amendment, height)
-            .map_err(|e| (e.kind(), e.to_string()))
+        refuse_unreleased_kind(&g, &amendment, height).map_err(|e| (e.kind(), e.to_string()))
     };
     solana_exit::set_second_release_for_tests(None);
-    assert_eq!(refused(2000), Err((io::ErrorKind::InvalidData, main_text.clone())));
+    assert_eq!(
+        refused(2000),
+        Err((io::ErrorKind::InvalidData, main_text.clone()))
+    );
     // Second release at 2000: an amendment activating at 2000 but included at 1999 is refused
     // as main refuses it; included at 2000 it passes this check.
     solana_exit::set_second_release_for_tests(Some(2000));
@@ -2301,7 +2363,9 @@ fn register_descriptor_for_tests(dir: &Path) {
     let store = NodeStore::new(dir);
     let g = store.read_genesis().unwrap();
     let mut gov = store.read_governance().unwrap();
-    let act = descriptor_batch().vault_bridge_route_profile_activations.remove(0);
+    let act = descriptor_batch()
+        .vault_bridge_route_profile_activations
+        .remove(0);
     let record = postfiat_types::VaultBridgeRouteProfileRecordV1::new_for_replay(
         &act,
         act.profile.activation_height,
@@ -2322,8 +2386,18 @@ fn register_descriptor_for_tests(dir: &Path) {
 
 fn five_of_six_kinds() -> [String; 2] {
     [
-        format!("{}{}:12345:0:{}", solana_exit::PAID, "11".repeat(48), "ab".repeat(64)),
-        format!("{}{}:473300000:{}", solana_exit::REFUND, "ab".repeat(48), "cd".repeat(64)),
+        format!(
+            "{}{}:12345:0:{}",
+            solana_exit::PAID,
+            "11".repeat(48),
+            "ab".repeat(64)
+        ),
+        format!(
+            "{}{}:473300000:{}",
+            solana_exit::REFUND,
+            "ab".repeat(48),
+            "cd".repeat(64)
+        ),
     ]
 }
 
@@ -2397,7 +2471,11 @@ fn five_of_six_assemble(kind: &str, missing: usize) -> io::Result<GovernanceAmen
     };
     let (first, second) = (fields(&draft), fields(&redraft));
     let changed: Vec<&String> = first.keys().filter(|k| first[*k] != second[*k]).collect();
-    assert_eq!(changed, ["amendment_id", "certificate_id", "support", "votes"], "{kind}");
+    assert_eq!(
+        changed,
+        ["amendment_id", "certificate_id", "support", "votes"],
+        "{kind}"
+    );
     let assembled = assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
         data_dir: dir.clone(),
         amendment_file: redraft,
@@ -2462,15 +2540,33 @@ fn solana_exit_draft_support_is_checked() {
     let named = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     for kind in [paid.as_str(), refund.as_str(), solana_exit::CLOSE] {
         let five = draft(kind, validators[1..].to_vec()).unwrap();
-        assert_eq!((five.quorum, five.support.len(), five.votes.len()), (5, 5, 5));
+        assert_eq!(
+            (five.quorum, five.support.len(), five.votes.len()),
+            (5, 5, 5)
+        );
         assert_eq!(draft(kind, validators.clone()).unwrap().support, validators);
-        let outsider = named(&["validator-1", "validator-2", "validator-3", "validator-4", "validator-9"]);
+        let outsider = named(&[
+            "validator-1",
+            "validator-2",
+            "validator-3",
+            "validator-4",
+            "validator-9",
+        ]);
         assert_eq!(
             draft(kind, outsider).unwrap_err(),
             "supporter validator-9 is not one of the declared validators"
         );
-        let twice = named(&["validator-1", "validator-2", "validator-3", "validator-4", "validator-4"]);
-        assert_eq!(draft(kind, twice).unwrap_err(), "supporter validator-4 is listed twice");
+        let twice = named(&[
+            "validator-1",
+            "validator-2",
+            "validator-3",
+            "validator-4",
+            "validator-4",
+        ]);
+        assert_eq!(
+            draft(kind, twice).unwrap_err(),
+            "supporter validator-4 is listed twice"
+        );
         assert_eq!(
             draft(kind, validators[2..].to_vec()).unwrap_err(),
             "4 supporters are fewer than this decision's quorum of 5"
@@ -2491,7 +2587,11 @@ fn solana_exit_testnet_requires_exact_domain_height_and_governance() {
     use postfiat_types::solana_exit::*;
     let h = TESTNET_HEIGHT;
     assert_eq!(release_height(TESTNET_CHAIN, TESTNET_GENESIS), Some(h));
-    assert!(!second_release_active(TESTNET_CHAIN, TESTNET_GENESIS, h - 1));
+    assert!(!second_release_active(
+        TESTNET_CHAIN,
+        TESTNET_GENESIS,
+        h - 1
+    ));
     assert!(second_release_active(TESTNET_CHAIN, TESTNET_GENESIS, h));
     assert_eq!(release_height(TESTNET_CHAIN, "wrong"), None);
     assert_eq!(release_height("other", TESTNET_GENESIS), None);
@@ -2506,9 +2606,12 @@ fn solana_exit_testnet_requires_exact_domain_height_and_governance() {
 
 #[test]
 fn solana_exit_testnet_custody_is_disjoint_and_series_is_derived() {
-    use postfiat_types::{solana_egress_packet_alias, solana_source_series_id, VaultBridgeBucketState};
     use postfiat_types::solana_exit::*;
-    let bucket = |r: &Custody| VaultBridgeBucketState::new(r.family, r.domain, r.policy, 1).unwrap();
+    use postfiat_types::{
+        solana_egress_packet_alias, solana_source_series_id, VaultBridgeBucketState,
+    };
+    let bucket =
+        |r: &Custody| VaultBridgeBucketState::new(r.family, r.domain, r.policy, 1).unwrap();
     let mut current = bucket(&TESTNET);
     let former = bucket(&WAN);
     assert_eq!(current.bucket_id, TESTNET.bucket);
@@ -2524,9 +2627,21 @@ fn solana_exit_testnet_custody_is_disjoint_and_series_is_derived() {
     assert_eq!(descriptor.activation_height, TESTNET_HEIGHT);
     assert_eq!(descriptor.profile_hash().unwrap(), TESTNET_PROFILE_HASH);
     assert_eq!(descriptor.asset_id, TESTNET.family);
-    assert_eq!(descriptor.source_chain_id, postfiat_types::SOLANA_EGRESS_PACKET_CHAIN);
+    assert_eq!(
+        descriptor.source_chain_id,
+        postfiat_types::SOLANA_EGRESS_PACKET_CHAIN
+    );
     let fields: Vec<_> = TESTNET.domain.split(':').collect();
-    assert_eq!(descriptor.vault_address, solana_egress_packet_alias(fields[2]).unwrap());
-    assert_eq!(descriptor.token_address, solana_egress_packet_alias(fields[3]).unwrap());
-    assert_ne!(descriptor.verifier_program_vkey, WAN.descriptor().verifier_program_vkey);
+    assert_eq!(
+        descriptor.vault_address,
+        solana_egress_packet_alias(fields[2]).unwrap()
+    );
+    assert_eq!(
+        descriptor.token_address,
+        solana_egress_packet_alias(fields[3]).unwrap()
+    );
+    assert_ne!(
+        descriptor.verifier_program_vkey,
+        WAN.descriptor().verifier_program_vkey
+    );
 }

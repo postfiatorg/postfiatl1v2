@@ -25,7 +25,10 @@ pub struct Account {
 pub struct RootAuthority {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_sequence: Option<u64>,
-    #[serde(default, skip_serializing_if = "root_accounts::SpendingMeter::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "root_accounts::SpendingMeter::is_empty"
+    )]
     pub spending: root_accounts::SpendingMeter,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub epochs: Vec<root_accounts::EverydayEpoch>,
@@ -45,7 +48,9 @@ impl RootAuthority {
 
     pub fn epoch_at_start(&self, epoch: u64, start: u64) -> Option<&root_accounts::EverydayEpoch> {
         let index = usize::try_from(epoch.checked_sub(1)?).ok()?;
-        self.epochs.get(index).filter(|row| row.epoch == epoch && row.contains(start))
+        self.epochs
+            .get(index)
+            .filter(|row| row.epoch == epoch && row.contains(start))
     }
 }
 
@@ -220,7 +225,9 @@ impl VaultBridgeRouteProfileV1 {
             pins.validate(self)?;
         } else {
             if self.source_chain_id == 0 {
-                return Err("vault bridge route profile source_chain_id must be nonzero".to_string());
+                return Err(
+                    "vault bridge route profile source_chain_id must be nonzero".to_string()
+                );
             }
             validate_evm_address_text(
                 "vault_bridge_route_profile.vault_address",
@@ -247,7 +254,8 @@ impl VaultBridgeRouteProfileV1 {
         }
         let expected_tier = match self.verifier_kind.as_str() {
             SOLANA_DEPOSIT_PROOF if self.solana.is_some() => {
-                if self.min_attestations != 0 || self.minimum_confirmations != 0
+                if self.min_attestations != 0
+                    || self.minimum_confirmations != 0
                     || self.verifier_proof_encoding != NAV_SP1_PROOF_ENCODING_GROTH16
                 {
                     return Err("Solana route requires Groth16 deposit proofs".into());
@@ -368,7 +376,10 @@ impl VaultBridgeRouteProfileV1 {
 
     pub fn source_domain(&self) -> String {
         if let Some(pins) = &self.solana {
-            return format!("spl:{}:{}:{}", pins.genesis_hash, self.vault_address, self.token_address);
+            return format!(
+                "spl:{}:{}:{}",
+                pins.genesis_hash, self.vault_address, self.token_address
+            );
         }
         format!(
             "erc20_bridge_vault:{}:{}:{}",
@@ -386,10 +397,21 @@ impl VaultBridgeRouteProfileV1 {
             return Err("vault bridge bucket source domain does not match governed route".into());
         }
         if self.solana.is_some() {
-            return Ok(solana_source_series_id(chain_id, &self.asset_id, &bucket.bucket_id));
+            return Ok(solana_source_series_id(
+                chain_id,
+                &self.asset_id,
+                &bucket.bucket_id,
+            ));
         }
-        pfusdc_source_series_id(chain_id, &self.asset_id, self.source_chain_id,
-            &self.vault_address, &self.token_address, self.route_epoch, &bucket.policy_hash)
+        pfusdc_source_series_id(
+            chain_id,
+            &self.asset_id,
+            self.source_chain_id,
+            &self.vault_address,
+            &self.token_address,
+            self.route_epoch,
+            &bucket.policy_hash,
+        )
     }
 
     /// A conservative public claim derived from the consensus verifier kind.
@@ -472,7 +494,10 @@ pub struct SignedOwnedUnwrapOrder {
 
 impl Account {
     pub fn spending_guard_enabled(&self) -> bool {
-        self.root_authority.as_ref().and_then(|a| a.epochs.last()).is_some_and(|e| e.guard)
+        self.root_authority
+            .as_ref()
+            .and_then(|a| a.epochs.last())
+            .is_some_and(|e| e.guard)
     }
 
     pub fn new(address: impl Into<String>, balance: u64, public_key_hex: Option<String>) -> Self {
@@ -594,9 +619,7 @@ impl AssetDefinition {
                 VAULT_BRIDGE_BUCKET_ID_HEX_LEN,
             )?;
             if self.asset_id != self.source_series_id {
-                return Err(
-                    "source-series asset_id must equal source_series_id".to_string(),
-                );
+                return Err("source-series asset_id must equal source_series_id".to_string());
             }
             if self.asset_family_id == self.asset_id {
                 return Err("source-series asset must differ from its family asset".to_string());
@@ -795,7 +818,9 @@ impl NftCollectionPolicyV1 {
             ));
         }
         if self.collection_flags & !NFT_COLLECTION_ALLOWED_FLAGS != 0 {
-            return Err("nft_collection_policy.collection_flags contains unsupported bits".to_string());
+            return Err(
+                "nft_collection_policy.collection_flags contains unsupported bits".to_string(),
+            );
         }
         Ok(())
     }
@@ -825,8 +850,16 @@ pub struct AssetBridgeHoldV1 {
 
 impl AssetBridgeHoldV1 {
     pub fn validate(&self) -> Result<(), String> {
-        validate_lower_hex_len("asset_bridge_hold.hold_key", &self.hold_key, ISSUED_ASSET_ID_HEX_LEN)?;
-        validate_lower_hex_len("asset_bridge_hold.asset_id", &self.asset_id, ISSUED_ASSET_ID_HEX_LEN)?;
+        validate_lower_hex_len(
+            "asset_bridge_hold.hold_key",
+            &self.hold_key,
+            ISSUED_ASSET_ID_HEX_LEN,
+        )?;
+        validate_lower_hex_len(
+            "asset_bridge_hold.asset_id",
+            &self.asset_id,
+            ISSUED_ASSET_ID_HEX_LEN,
+        )?;
         validate_text_field("asset_bridge_hold.issuer", &self.issuer)?;
         validate_text_field("asset_bridge_hold.recipient", &self.recipient)?;
         if self.recipient == self.issuer {
@@ -841,7 +874,9 @@ impl AssetBridgeHoldV1 {
         validate_text_field("asset_bridge_hold.last_reason_code", &self.last_reason_code)?;
         let expected_key = asset_bridge_hold_key(&self.asset_id, &self.recipient);
         if self.hold_key != expected_key {
-            return Err("asset_bridge_hold.hold_key does not match asset_id and recipient".to_string());
+            return Err(
+                "asset_bridge_hold.hold_key does not match asset_id and recipient".to_string(),
+            );
         }
         Ok(())
     }
@@ -1977,12 +2012,19 @@ impl VaultBridgeDepositRecord {
         }
         match self.status.as_str() {
             ARC_EXCLUSION_REQUESTED | ARC_EXCLUDED => {
-                if !self.source_proof_kind.is_empty() || self.evidence.route_binding.is_empty()
-                    || !self.challenger.is_empty() || !self.challenge_hash.is_empty()
-                    || self.challenge_bond != 0 || !self.attestations.is_empty()
-                    || self.submitted_at_height.checked_add(ARC_EXCLUSION_GRACE_BLOCKS) != Some(self.expires_at_height)
+                if !self.source_proof_kind.is_empty()
+                    || self.evidence.route_binding.is_empty()
+                    || !self.challenger.is_empty()
+                    || !self.challenge_hash.is_empty()
+                    || self.challenge_bond != 0
+                    || !self.attestations.is_empty()
+                    || self
+                        .submitted_at_height
+                        .checked_add(ARC_EXCLUSION_GRACE_BLOCKS)
+                        != Some(self.expires_at_height)
                     || (self.status == ARC_EXCLUSION_REQUESTED && self.finalized_at_height != 0)
-                    || (self.status == ARC_EXCLUDED && self.finalized_at_height < self.expires_at_height)
+                    || (self.status == ARC_EXCLUDED
+                        && self.finalized_at_height < self.expires_at_height)
                 {
                     return Err("invalid Arc non-admission record".into());
                 }
@@ -2019,7 +2061,9 @@ impl VaultBridgeDepositRecord {
                 )?;
             }
             VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => {
-                if self.status == VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED && self.source_proof_kind != NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1 {
+                if self.status == VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED
+                    && self.source_proof_kind != NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1
+                {
                     return Err("cancelled deposit requires authenticated Arc evidence".into());
                 }
                 if self.finalized_at_height == 0 {
@@ -2094,20 +2138,47 @@ impl VaultBridgeReceipt {
         expires_at_height: u64,
         bridge_deposit_evidence: Option<VaultBridgeDepositEvidence>,
     ) -> Result<Self, String> {
-        Self::with_evidence(chain_id, asset_id, source_domain, source_asset, claim_type, amount_atoms,
-            source_tx_or_attestation, finality_ref, vault_id, policy_hash, created_at_height,
-            expires_at_height, bridge_deposit_evidence, None)
+        Self::with_evidence(
+            chain_id,
+            asset_id,
+            source_domain,
+            source_asset,
+            claim_type,
+            amount_atoms,
+            source_tx_or_attestation,
+            finality_ref,
+            vault_id,
+            policy_hash,
+            created_at_height,
+            expires_at_height,
+            bridge_deposit_evidence,
+            None,
+        )
     }
 
-    pub fn from_solana(chain_id: &str, profile: &VaultBridgeRouteProfileV1, evidence: SolanaDepositEvidence,
-        height: u64) -> Result<Self, String> {
+    pub fn from_solana(
+        chain_id: &str,
+        profile: &VaultBridgeRouteProfileV1,
+        evidence: SolanaDepositEvidence,
+        height: u64,
+    ) -> Result<Self, String> {
         let pins = profile.solana.as_ref().ok_or("missing Solana profile")?;
-        Self::with_evidence(chain_id, profile.asset_id.clone(), profile.source_domain(),
+        Self::with_evidence(
+            chain_id,
+            profile.asset_id.clone(),
+            profile.source_domain(),
             format!("spl:{}:{}", pins.genesis_hash, profile.token_address),
-            VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT, evidence.amount_atoms,
-            format!("solana_deposit:{}", evidence.deposit_id), evidence.finality_ref(),
-            evidence.program_id.clone(), profile.profile_hash()?, height, profile.expires_at_height,
-            None, Some(evidence))
+            VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT,
+            evidence.amount_atoms,
+            format!("solana_deposit:{}", evidence.deposit_id),
+            evidence.finality_ref(),
+            evidence.program_id.clone(),
+            profile.profile_hash()?,
+            height,
+            profile.expires_at_height,
+            None,
+            Some(evidence),
+        )
     }
 
     fn with_evidence(
@@ -2184,9 +2255,12 @@ impl VaultBridgeReceipt {
         validate_text_field("vault_bridge_receipt.claim_type", &self.claim_type)?;
         if let Some(evidence) = &self.solana_deposit_evidence {
             evidence.validate()?;
-            if self.bridge_deposit_evidence.is_some() || self.claim_type != VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT
-                || self.amount_atoms != evidence.amount_atoms || self.vault_id != evidence.program_id
-                || self.source_tx_or_attestation != format!("solana_deposit:{}", evidence.deposit_id)
+            if self.bridge_deposit_evidence.is_some()
+                || self.claim_type != VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT
+                || self.amount_atoms != evidence.amount_atoms
+                || self.vault_id != evidence.program_id
+                || self.source_tx_or_attestation
+                    != format!("solana_deposit:{}", evidence.deposit_id)
                 || self.finality_ref != evidence.finality_ref()
             {
                 return Err("Solana receipt fields differ from deposit evidence".into());
@@ -2384,7 +2458,8 @@ pub struct VaultBridgeRouteBackingStateV1 {
 
 impl VaultBridgeRouteBackingStateV1 {
     pub fn finalized_unclaimed(&self) -> Result<u64, String> {
-        self.deposits_verified.checked_sub(self.claims_minted)
+        self.deposits_verified
+            .checked_sub(self.claims_minted)
             .ok_or_else(|| "route claims exceed verified deposits".to_string())
     }
 
@@ -2396,7 +2471,10 @@ impl VaultBridgeRouteBackingStateV1 {
 
     pub fn available_withdrawal_liquidity(&self) -> Result<u64, String> {
         self.finalized_unspent()?
-            .checked_sub(self.withdrawals_reserved.saturating_sub(self.withdrawals_paid))
+            .checked_sub(
+                self.withdrawals_reserved
+                    .saturating_sub(self.withdrawals_paid),
+            )
             .ok_or_else(|| "route withdrawal reservations exceed unspent backing".to_string())
     }
 
@@ -2894,24 +2972,52 @@ pub struct WithdrawalObserverGrant {
 }
 
 impl VaultBridgeWithdrawalExecutionAttestation {
-    pub fn grant_bytes(&self, chain: &str, digest: &str, version: u32, settlement: &VaultBridgeRedeemSettleOperation) -> Option<Vec<u8>> {
+    pub fn grant_bytes(
+        &self,
+        chain: &str,
+        digest: &str,
+        version: u32,
+        settlement: &VaultBridgeRedeemSettleOperation,
+    ) -> Option<Vec<u8>> {
         let grant = self.account_grant.as_ref()?;
-        Some(serde_json::to_vec(&("postfiat.vault.withdrawal.observer.v1", chain, digest, version,
-            &settlement.issuer_or_redemption_account, &settlement.asset_id, &settlement.redemption_id, settlement.settled_atoms, &self.attestor, &self.observation_root, grant.authority.epoch,
-            grant.expires_at_height, grant.authority.everyday_approval.is_some())).expect("scalar observer grant"))
+        Some(
+            serde_json::to_vec(&(
+                "postfiat.vault.withdrawal.observer.v1",
+                chain,
+                digest,
+                version,
+                &settlement.issuer_or_redemption_account,
+                &settlement.asset_id,
+                &settlement.redemption_id,
+                settlement.settled_atoms,
+                &self.attestor,
+                &self.observation_root,
+                grant.authority.epoch,
+                grant.expires_at_height,
+                grant.authority.everyday_approval.is_some(),
+            ))
+            .expect("scalar observer grant"),
+        )
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if let Some(scheme) = &self.observer_scheme {
-            if !cfg!(feature = "new-devnet-accounts") || scheme != root_accounts::SUCCESSOR.algorithm_id()
-                || self.account_grant.is_some() || !root_accounts::RootAddress::is_canonical(&self.attestor)
-                || self.signature_hex.len() != root_accounts::SUCCESSOR.signature_len() * 2 {
+            if !cfg!(feature = "new-devnet-accounts")
+                || scheme != root_accounts::SUCCESSOR.algorithm_id()
+                || self.account_grant.is_some()
+                || !root_accounts::RootAddress::is_canonical(&self.attestor)
+                || self.signature_hex.len() != root_accounts::SUCCESSOR.signature_len() * 2
+            {
                 return Err("invalid withdrawal observer successor witness".into());
             }
         }
         if let Some(grant) = &self.account_grant {
-            grant.authority.validate(root_accounts::ROOT.algorithm_id(), &self.attestor)?;
-            if grant.expires_at_height == 0 || self.signature_hex.len() != root_accounts::ROOT.signature_len() * 2 {
+            grant
+                .authority
+                .validate(root_accounts::ROOT.algorithm_id(), &self.attestor)?;
+            if grant.expires_at_height == 0
+                || self.signature_hex.len() != root_accounts::ROOT.signature_len() * 2
+            {
                 return Err("invalid withdrawal observer grant expiry or root witness".into());
             }
         }
@@ -2927,8 +3033,14 @@ impl VaultBridgeWithdrawalExecutionAttestation {
         validate_lower_hex_max(
             "vault_bridge_withdrawal_attestation.signature_hex",
             &self.signature_hex,
-            if cfg!(feature = "new-devnet-accounts") && root_accounts::RootAddress::is_canonical(&self.attestor) {
-                if self.account_grant.is_some() || self.observer_scheme.is_some() { root_accounts::ROOT.signature_len() * 2 } else { root_accounts::EVERYDAY.signature_len() * 2 }
+            if cfg!(feature = "new-devnet-accounts")
+                && root_accounts::RootAddress::is_canonical(&self.attestor)
+            {
+                if self.account_grant.is_some() || self.observer_scheme.is_some() {
+                    root_accounts::ROOT.signature_len() * 2
+                } else {
+                    root_accounts::EVERYDAY.signature_len() * 2
+                }
             } else {
                 MAX_TRANSFER_SIGNATURE_HEX_LEN
             },
@@ -2948,19 +3060,23 @@ impl VaultBridgeWithdrawalExecutionAttestation {
 #[test]
 fn standalone_withdrawal_attestation_uses_the_profile_signature_cap() {
     let observation = VaultBridgeWithdrawalExecutionObservation {
-        tx_exists: true, receipt_status: 1, source_chain_id: 1,
+        tx_exists: true,
+        receipt_status: 1,
+        source_chain_id: 1,
         vault_address: format!("0x{}", "11".repeat(20)),
         token_address: format!("0x{}", "22".repeat(20)),
-        recipient: format!("0x{}", "33".repeat(20)), amount_atoms: 1,
+        recipient: format!("0x{}", "33".repeat(20)),
+        amount_atoms: 1,
         withdrawal_id: "a".repeat(VAULT_BRIDGE_REDEMPTION_ID_HEX_LEN),
         withdrawal_packet_hash: "b".repeat(VAULT_BRIDGE_HEX_HASH_LEN),
         block_hash: "c".repeat(VAULT_BRIDGE_EVM_BYTES32_HEX_LEN),
         tx_hash: "d".repeat(VAULT_BRIDGE_EVM_BYTES32_HEX_LEN),
-        log_index: 0, confirmation_depth: 1,
+        log_index: 0,
+        confirmation_depth: 1,
     };
     let mut attestation = VaultBridgeWithdrawalExecutionAttestation {
         observer_scheme: None,
-                account_grant: None,
+        account_grant: None,
         attestor: root_accounts::RootAddress([4; 32]).to_string(),
         observation_root: vault_bridge_withdrawal_execution_observation_root(&observation).unwrap(),
         signature_hex: "ab".repeat(root_accounts::EVERYDAY.signature_len()),
@@ -2969,8 +3085,13 @@ fn standalone_withdrawal_attestation_uses_the_profile_signature_cap() {
     #[cfg(feature = "new-devnet-accounts")]
     attestation.validate().unwrap();
     #[cfg(not(feature = "new-devnet-accounts"))]
-    assert!(attestation.validate().unwrap_err().contains("signature_hex"));
-    attestation.signature_hex.truncate(MAX_TRANSFER_SIGNATURE_HEX_LEN);
+    assert!(attestation
+        .validate()
+        .unwrap_err()
+        .contains("signature_hex"));
+    attestation
+        .signature_hex
+        .truncate(MAX_TRANSFER_SIGNATURE_HEX_LEN);
     attestation.validate().unwrap();
 }
 
@@ -3591,7 +3712,10 @@ impl VaultBridgeRedemption {
         Ok(())
     }
 
-    pub fn bind_creation_intent(&mut self, intent: root_accounts::AccountIntent) -> Result<(), String> {
+    pub fn bind_creation_intent(
+        &mut self,
+        intent: root_accounts::AccountIntent,
+    ) -> Result<(), String> {
         if self.withdrawal_packet.burn_tx_id != intent.id {
             return Err("withdrawal packet must reference its creating intent".into());
         }
@@ -3611,9 +3735,16 @@ impl VaultBridgeRedemption {
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate_in(Some(chain_id))?;
         let expected = match &self.creation_intent {
-            Some(intent) if intent.id == self.withdrawal_packet.burn_tx_id => intent.object_id(b"postfiat.vault-bridge-redemption.v2")?,
+            Some(intent) if intent.id == self.withdrawal_packet.burn_tx_id => {
+                intent.object_id(b"postfiat.vault-bridge-redemption.v2")?
+            }
             Some(_) => return Err("vault withdrawal has an inconsistent creating intent".into()),
-            None => vault_bridge_redemption_id(chain_id, &self.owner, &self.asset_id, self.owner_sequence)?,
+            None => vault_bridge_redemption_id(
+                chain_id,
+                &self.owner,
+                &self.asset_id,
+                self.owner_sequence,
+            )?,
         };
         if self.redemption_id != expected {
             return Err(

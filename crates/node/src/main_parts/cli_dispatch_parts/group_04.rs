@@ -224,8 +224,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             let onboarding_challenge_id = flag_value(flags, "--onboarding-challenge-id")
                 .ok_or("missing --onboarding-challenge-id")?;
             let operator = flag_value(flags, "--operator").ok_or("missing --operator")?;
-            let observed_at =
-                flag_value(flags, "--observed-at").ok_or("missing --observed-at")?;
+            let observed_at = flag_value(flags, "--observed-at").ok_or("missing --observed-at")?;
             let kind = flag_value(flags, "--kind").ok_or("missing --kind")?;
             let body = match kind {
                 "provider" => OperatorControlAttestationBody::Provider {
@@ -323,11 +322,10 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                 .unwrap_or("3")
                 .parse::<usize>()
                 .map_err(|_| "--min-operator-groups must be a usize".to_string())?;
-            let min_infrastructure_domains =
-                flag_value(flags, "--min-infrastructure-domains")
-                    .unwrap_or("3")
-                    .parse::<usize>()
-                    .map_err(|_| "--min-infrastructure-domains must be a usize".to_string())?;
+            let min_infrastructure_domains = flag_value(flags, "--min-infrastructure-domains")
+                .unwrap_or("3")
+                .parse::<usize>()
+                .map_err(|_| "--min-infrastructure-domains must be a usize".to_string())?;
             let report = verify_operator_independence(OperatorIndependenceVerifyOptions {
                 data_dir: PathBuf::from(data_dir),
                 manifest_dir: PathBuf::from(manifest_dir),
@@ -844,16 +842,14 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                 .map_err(|_| "--expires-at-height must be a u64".to_string())?;
             let approval_file =
                 flag_value(flags, "--approval-file").ok_or("missing --approval-file")?;
-            let approval = sign_cobalt_authority_transition(
-                CobaltAuthorityTransitionSignOptions {
-                    data_dir: PathBuf::from(data_dir),
-                    transition_file: PathBuf::from(transition_file),
-                    validator: validator.to_string(),
-                    validator_key_file: PathBuf::from(validator_key_file),
-                    expires_at_height,
-                    approval_file: PathBuf::from(approval_file),
-                },
-            )
+            let approval = sign_cobalt_authority_transition(CobaltAuthorityTransitionSignOptions {
+                data_dir: PathBuf::from(data_dir),
+                transition_file: PathBuf::from(transition_file),
+                validator: validator.to_string(),
+                validator_key_file: PathBuf::from(validator_key_file),
+                expires_at_height,
+                approval_file: PathBuf::from(approval_file),
+            })
             .map_err(|error| format!("cobalt-authority-transition-sign failed: {error}"))?;
             let json = serde_json::to_string_pretty(&approval)
                 .map_err(|error| format!("Cobalt approval serialization failed: {error}"))?;
@@ -864,22 +860,20 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let transition_file =
                 flag_value(flags, "--transition-file").ok_or("missing --transition-file")?;
-            let approval_files = split_csv(
-                flag_value(flags, "--approval-files").ok_or("missing --approval-files")?,
-            )
-            .into_iter()
-            .map(PathBuf::from)
-            .collect::<Vec<_>>();
+            let approval_files =
+                split_csv(flag_value(flags, "--approval-files").ok_or("missing --approval-files")?)
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>();
             let output_file = flag_value(flags, "--output-file").ok_or("missing --output-file")?;
-            let transition = assemble_cobalt_authority_transition(
-                CobaltAuthorityTransitionAssembleOptions {
+            let transition =
+                assemble_cobalt_authority_transition(CobaltAuthorityTransitionAssembleOptions {
                     data_dir: PathBuf::from(data_dir),
                     transition_file: PathBuf::from(transition_file),
                     approval_files,
                     output_file: PathBuf::from(output_file),
-                },
-            )
-            .map_err(|error| format!("cobalt-authority-transition-assemble failed: {error}"))?;
+                })
+                .map_err(|error| format!("cobalt-authority-transition-assemble failed: {error}"))?;
             let json = serde_json::to_string_pretty(&transition)
                 .map_err(|error| format!("Cobalt transition serialization failed: {error}"))?;
             println!("{json}");
@@ -890,16 +884,16 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             let transition_file =
                 flag_value(flags, "--transition-file").ok_or("missing --transition-file")?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let batch = create_cobalt_authority_transition_batch(
-                CobaltAuthorityTransitionBatchOptions {
+            let batch =
+                create_cobalt_authority_transition_batch(CobaltAuthorityTransitionBatchOptions {
                     data_dir: PathBuf::from(data_dir),
                     transition_file: PathBuf::from(transition_file),
                     batch_file: PathBuf::from(batch_file),
-                },
-            )
-            .map_err(|error| format!("cobalt-authority-transition-batch failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&batch)
-                .map_err(|error| format!("Cobalt governance batch serialization failed: {error}"))?;
+                })
+                .map_err(|error| format!("cobalt-authority-transition-batch failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&batch).map_err(|error| {
+                format!("Cobalt governance batch serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
@@ -962,19 +956,17 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             let amendment_file =
                 flag_value(flags, "--amendment-file").ok_or("missing --amendment-file")?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let batch = create_fastswap_governance_bootstrap(
-                FastSwapGovernanceBootstrapOptions {
-                    data_dir: PathBuf::from(data_dir),
-                    validators,
-                    support,
-                    activation_height,
-                    veto_until_height,
-                    paused: flag_present(flags, "--paused"),
-                    payload_file: PathBuf::from(payload_file),
-                    amendment_file: PathBuf::from(amendment_file),
-                    batch_file: PathBuf::from(batch_file),
-                },
-            )
+            let batch = create_fastswap_governance_bootstrap(FastSwapGovernanceBootstrapOptions {
+                data_dir: PathBuf::from(data_dir),
+                validators,
+                support,
+                activation_height,
+                veto_until_height,
+                paused: flag_present(flags, "--paused"),
+                payload_file: PathBuf::from(payload_file),
+                amendment_file: PathBuf::from(amendment_file),
+                batch_file: PathBuf::from(batch_file),
+            })
             .map_err(|error| format!("fastswap-governance-bootstrap failed: {error}"))?;
             let json = serde_json::to_string_pretty(&batch)
                 .map_err(|error| format!("FastSwap bootstrap serialization failed: {error}"))?;
@@ -1001,9 +993,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     batch_file: PathBuf::from(batch_file),
                 },
             )
-            .map_err(|error| {
-                format!("fastswap-governance-bootstrap-assemble failed: {error}")
-            })?;
+            .map_err(|error| format!("fastswap-governance-bootstrap-assemble failed: {error}"))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&batch).map_err(|error| {
@@ -1042,9 +1032,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     batch_file: PathBuf::from(batch_file),
                 },
             )
-            .map_err(|error| {
-                format!("fastpay-recovery-governance-bootstrap failed: {error}")
-            })?;
+            .map_err(|error| format!("fastpay-recovery-governance-bootstrap failed: {error}"))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&batch).map_err(|error| {
@@ -1092,8 +1080,8 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     .transpose()
                     .map_err(|_| format!("{flag} must be a u64"))
             };
-            let prepared =
-                postfiat_node::fastpay_committee_prepare(postfiat_node::FastPayCommitteePrepareOptions {
+            let prepared = postfiat_node::fastpay_committee_prepare(
+                postfiat_node::FastPayCommitteePrepareOptions {
                     data_dir: PathBuf::from(data_dir),
                     registry_file: flag_value(flags, "--registry-file").map(PathBuf::from),
                     valid_from_height: optional_height("--valid-from")?,
@@ -1105,8 +1093,9 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                         .map(|value| value.parse::<u32>())
                         .transpose()
                         .map_err(|_| "--commitment-version must be 1 or 2".to_string())?,
-                })
-                .map_err(|error| format!("fastpay-committee-prepare refused: {error}"))?;
+                },
+            )
+            .map_err(|error| format!("fastpay-committee-prepare refused: {error}"))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&prepared).map_err(|error| {
@@ -1293,9 +1282,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     batch_file: PathBuf::from(batch_file),
                 },
             )
-            .map_err(|error| {
-                format!("vault-bridge-route-profile-governance failed: {error}")
-            })?;
+            .map_err(|error| format!("vault-bridge-route-profile-governance failed: {error}"))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&batch)
@@ -1691,7 +1678,9 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let input = external_lane_export_proof_input(ExternalLaneExportProofInputOptions {
                 data_dir: PathBuf::from(data_dir),
-                lane_id: flag_value(flags, "--lane-id").ok_or("missing --lane-id")?.to_string(),
+                lane_id: flag_value(flags, "--lane-id")
+                    .ok_or("missing --lane-id")?
+                    .to_string(),
                 export_nonce: flag_value(flags, "--export-nonce")
                     .map(|value| {
                         value
@@ -1751,9 +1740,8 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
         }
         "asset-orchard-action-status" | "asset_orchard_action_status" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
-            let required = |flag: &str| {
-                flag_value(flags, flag).ok_or_else(|| format!("missing {flag}"))
-            };
+            let required =
+                |flag: &str| flag_value(flags, flag).ok_or_else(|| format!("missing {flag}"));
             let report = asset_orchard_action_status(AssetOrchardActionStatusOptions {
                 data_dir: PathBuf::from(data_dir),
                 nullifiers: [
@@ -2054,12 +2042,13 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
         }
         "pfusdc-egress-witness" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
-            let withdrawal_id = flag_value(flags, "--withdrawal-id")
-                .ok_or("missing --withdrawal-id")?;
+            let withdrawal_id =
+                flag_value(flags, "--withdrawal-id").ok_or("missing --withdrawal-id")?;
             let witness = pfusdc_egress_witness(PfUsdcEgressWitnessOptions {
                 data_dir: PathBuf::from(data_dir),
                 withdrawal_id: withdrawal_id.to_string(),
-                prior_checkpoint_block_id: flag_value(flags, "--prior-checkpoint").map(str::to_string),
+                prior_checkpoint_block_id: flag_value(flags, "--prior-checkpoint")
+                    .map(str::to_string),
             })
             .map_err(|error| format!("pfusdc-egress-witness failed: {error}"))?;
             let json = serde_json::to_string_pretty(&witness)
@@ -2073,11 +2062,14 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                 flag_value(flags, "--prior-checkpoint").ok_or("missing --prior-checkpoint")?;
             let target_block_id =
                 flag_value(flags, "--target-block").ok_or("missing --target-block")?;
-            let witness = pfusdc_refund_witness(PfUsdcCheckpointWitnessOptions {
-                data_dir: PathBuf::from(data_dir),
-                prior_checkpoint_block_id: prior_checkpoint_block_id.to_string(),
-                target_block_id: target_block_id.to_string(),
-            }, flag_value(flags, "--deposit-id").ok_or("missing --deposit-id")?)
+            let witness = pfusdc_refund_witness(
+                PfUsdcCheckpointWitnessOptions {
+                    data_dir: PathBuf::from(data_dir),
+                    prior_checkpoint_block_id: prior_checkpoint_block_id.to_string(),
+                    target_block_id: target_block_id.to_string(),
+                },
+                flag_value(flags, "--deposit-id").ok_or("missing --deposit-id")?,
+            )
             .map_err(|error| format!("pfusdc-refund-witness failed: {error}"))?;
             let json = serde_json::to_string_pretty(&witness).map_err(|error| {
                 format!("pfUSDC checkpoint witness serialization failed: {error}")
@@ -2121,8 +2113,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             Ok(())
         }
         "pftl-uniswap-mint-packet-digest" => {
-            let packet_file =
-                flag_value(flags, "--packet-file").ok_or("missing --packet-file")?;
+            let packet_file = flag_value(flags, "--packet-file").ok_or("missing --packet-file")?;
             let packet_bytes = fs::read(packet_file)
                 .map_err(|error| format!("mint packet read failed: {error}"))?;
             let packet: PftlUniswapMintPacketV2 = serde_json::from_slice(&packet_bytes)

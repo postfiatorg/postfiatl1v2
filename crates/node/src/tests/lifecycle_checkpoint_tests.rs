@@ -149,10 +149,9 @@ fn lifecycle_checkpoint_roundtrip_restores_all_validators_and_reports() {
 fn lifecycle_checkpoint_import_rejects_tampered_manifest_with_failure_report() {
     let fixture = CheckpointFixture::new("tampered-manifest");
     let manifest_path = fixture.manifest_path();
-    let mut tampered: LifecycleCheckpointManifest = serde_json::from_slice(
-        &std::fs::read(&manifest_path).expect("read checkpoint manifest"),
-    )
-    .expect("parse checkpoint manifest");
+    let mut tampered: LifecycleCheckpointManifest =
+        serde_json::from_slice(&std::fs::read(&manifest_path).expect("read checkpoint manifest"))
+            .expect("parse checkpoint manifest");
     tampered.block_height += 1;
     atomic_write(
         &manifest_path,
@@ -182,10 +181,9 @@ fn lifecycle_checkpoint_import_rejects_tampered_manifest_with_failure_report() {
 fn lifecycle_checkpoint_import_rejects_schema_drift_and_unknown_fields() {
     let fixture = CheckpointFixture::new("schema-drift");
     let manifest_path = fixture.manifest_path();
-    let mut value: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(&manifest_path).expect("read checkpoint manifest"),
-    )
-    .expect("parse checkpoint manifest");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).expect("read checkpoint manifest"))
+            .expect("parse checkpoint manifest");
     value["unexpected_field"] = serde_json::Value::Bool(true);
     atomic_write(
         &manifest_path,
@@ -212,8 +210,11 @@ fn lifecycle_checkpoint_import_rejects_extra_entries_and_symlinks() {
 
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink("/etc/hostname", fixture.checkpoint_dir.join("validator-0-link"))
-            .expect("create symlink");
+        std::os::unix::fs::symlink(
+            "/etc/hostname",
+            fixture.checkpoint_dir.join("validator-0-link"),
+        )
+        .expect("create symlink");
         let error = import_lifecycle_checkpoint(fixture.import_options("symlink"))
             .expect_err("symlink inside checkpoint must fail");
         assert!(error.to_string().contains("symlink"), "{error}");
@@ -235,8 +236,8 @@ fn lifecycle_checkpoint_import_rejects_tampered_validator_snapshot() {
 
     let options = fixture.import_options("snapshot");
     let target_root = options.target_root.clone();
-    let error = import_lifecycle_checkpoint(options)
-        .expect_err("tampered validator snapshot must fail");
+    let error =
+        import_lifecycle_checkpoint(options).expect_err("tampered validator snapshot must fail");
     let message = error.to_string();
     assert!(
         message.contains("hash") || message.contains("ledger") || message.contains("parse"),
@@ -271,8 +272,8 @@ fn lifecycle_checkpoint_import_rejects_wrong_trusted_publisher() {
 
     let mut options = fixture.import_options("wrong-publisher");
     options.trusted_publisher_key_file = wrong_public;
-    let error = import_lifecycle_checkpoint(options)
-        .expect_err("wrong trusted publisher must fail");
+    let error =
+        import_lifecycle_checkpoint(options).expect_err("wrong trusted publisher must fail");
     assert!(
         error
             .to_string()

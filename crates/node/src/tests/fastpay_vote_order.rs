@@ -253,12 +253,26 @@ fn fixture_with(transactional: bool) -> io::Result<Fixture> {
     }
     let parent = store.read_ledger()?;
     let height = store.read_chain_tip()?.height;
-    let reversed = reversed_votes(payment(&committee, &keys, &owner, &parent.owned_objects[0], height, 1));
+    let reversed = reversed_votes(payment(
+        &committee,
+        &keys,
+        &owner,
+        &parent.owned_objects[0],
+        height,
+        1,
+    ));
     let mut reversed_unwrap = unwrap(&reversed, &keys, &owner, &parent.owned_objects[0]);
     reversed_unwrap
         .votes
         .sort_by(|a, b| b.validator_id.cmp(&a.validator_id));
-    let other = payment(&committee, &keys, &owner, &parent.owned_objects[1], height, 3);
+    let other = payment(
+        &committee,
+        &keys,
+        &owner,
+        &parent.owned_objects[1],
+        height,
+        3,
+    );
     assert!(is_sorted(&other.votes));
     assert_eq!(store.transactional_storage_active()?, transactional);
     Ok(Fixture {
@@ -286,7 +300,9 @@ fn sorted_votes(mut certificate: OwnedTransferCertificateV3) -> OwnedTransferCer
 
 fn apply(dir: &Path, certificate: &OwnedTransferCertificateV3) -> io::Result<()> {
     owned_apply_v3_typed(
-        NodeOptions { data_dir: dir.to_path_buf() },
+        NodeOptions {
+            data_dir: dir.to_path_buf(),
+        },
         certificate.clone(),
         "validator-0",
     )?;
@@ -301,13 +317,13 @@ fn transfer_votes(fence: &mut FastPayVersionFenceV1) -> &mut Vec<OwnedTransferVo
 }
 
 fn is_sorted(votes: &[OwnedTransferVote]) -> bool {
-    votes.windows(2).all(|w| w[0].validator_id < w[1].validator_id)
+    votes
+        .windows(2)
+        .all(|w| w[0].validator_id < w[1].validator_id)
 }
 
 /// Local durable effect plus peer variants: other vote order, other vote set, other signature.
-fn local_and_variants(
-    fixture: &Fixture,
-) -> io::Result<(LedgerState, [FastPayVersionFenceV1; 4])> {
+fn local_and_variants(fixture: &Fixture) -> io::Result<(LedgerState, [FastPayVersionFenceV1; 4])> {
     apply(&fixture.dir, &fixture.reversed)?;
     let ledger = crate::fastpay_recovery_node::read_fastpay_ledger(&fixture.store)?;
     let local = ledger.fastpay_version_fences.last().unwrap().clone();
@@ -365,9 +381,10 @@ fn fastpay_proposal_check_forgives_only_vote_order() -> io::Result<()> {
     // The account-budget copy of the check (root-account genesis).
     let mut genesis = fixture.genesis.clone();
     genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
-    let batch = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), vec![])
-        .unwrap()
-        .batch;
+    let batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), vec![])
+            .unwrap()
+            .batch;
     let budget = |fence: &FastPayVersionFenceV1| {
         crate::account_block_budget::block_effects(
             &fixture.store,
@@ -397,7 +414,10 @@ fn fastpay_block_state_root_ignores_local_vote_order() -> io::Result<()> {
     let mut other = stored.clone();
     transfer_votes(other.fastpay_version_fences.last_mut().unwrap()).reverse();
     let shielded = fixture.store.read_shielded()?;
-    let (gov, bridge) = (fixture.store.read_governance()?, fixture.store.read_bridge()?);
+    let (gov, bridge) = (
+        fixture.store.read_governance()?,
+        fixture.store.read_bridge()?,
+    );
     let mut roots = Vec::new();
     for mut ledger in [stored, other] {
         crate::block_replay_wallet::reconcile_fastpay_pre_state_effects(
@@ -505,7 +525,11 @@ fn assert_same(left: &NodeBytes, right: &NodeBytes, label: &str) {
     }
     for (name, l, r) in [
         ("ledger", &left.ledger, &right.ledger),
-        ("fastpay_ledger", &left.fastpay_ledger, &right.fastpay_ledger),
+        (
+            "fastpay_ledger",
+            &left.fastpay_ledger,
+            &right.fastpay_ledger,
+        ),
         ("journal", &left.journal, &right.journal),
     ] {
         if l == r {
@@ -515,7 +539,10 @@ fn assert_same(left: &NodeBytes, right: &NodeBytes, label: &str) {
         let (l, r) = (parse(l), parse(r));
         for (key, value) in l.as_object().unwrap() {
             if r.get(key) != Some(value) {
-                panic!("{label}: {name}.{key}\n left: {value}\nright: {:?}", r.get(key));
+                panic!(
+                    "{label}: {name}.{key}\n left: {value}\nright: {:?}",
+                    r.get(key)
+                );
             }
         }
         panic!("{label}: {name} differs");
@@ -578,7 +605,11 @@ fn apply_block(
         batch_file: batch_file.to_path_buf(),
         certificate_file: certificate_file.map(Path::to_path_buf),
     };
-    let receipts = if bridge { apply_bridge_batch(options)? } else { apply_batch(options)? };
+    let receipts = if bridge {
+        apply_bridge_batch(options)?
+    } else {
+        apply_batch(options)?
+    };
     assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
     Ok(())
 }
@@ -605,7 +636,10 @@ fn holder_matches_a_fresh_peer(transactional: bool, bridge: bool) -> io::Result<
         dir
     };
     let (fresh, holder, minority) = (peer("fresh"), peer("holder"), peer("minority"));
-    let mut pair = [sorted_votes(fixture.reversed.clone()), fixture.other.clone()];
+    let mut pair = [
+        sorted_votes(fixture.reversed.clone()),
+        fixture.other.clone(),
+    ];
     pair.sort_by(|a, b| a.order.recovery.lock_id.cmp(&b.order.recovery.lock_id));
     for certificate in &pair {
         apply(&proposer, certificate)?;
@@ -614,18 +648,25 @@ fn holder_matches_a_fresh_peer(transactional: bool, bridge: bool) -> io::Result<
         apply(&holder, &reversed_votes(certificate.clone()))?;
     }
     owned_unwrap_apply_v3(
-        NodeOptions { data_dir: minority.clone() },
+        NodeOptions {
+            data_dir: minority.clone(),
+        },
         &serde_json::to_string(&fixture.reversed_unwrap)?,
         "validator-0",
     )?;
     let (batch_file, kind) = if bridge {
         (bridge_batch(&proposer, "vote-order")?, BATCH_KIND_BRIDGE)
     } else {
-        (transfer_batch(&proposer, "vote-order")?, BATCH_KIND_TRANSPARENT)
+        (
+            transfer_batch(&proposer, "vote-order")?,
+            BATCH_KIND_TRANSPARENT,
+        )
     };
     let (effects, certificate_file) = certify_block(&proposer, &batch_file, kind)?;
     assert_eq!(effects.len(), 2);
-    assert!(effects.iter().all(|e| is_sorted(transfer_votes(&mut e.clone()))));
+    assert!(effects
+        .iter()
+        .all(|e| is_sorted(transfer_votes(&mut e.clone()))));
     vote(&holder, &proposer, &batch_file, "validator-5")?;
     for dir in [&proposer, &holder, &fresh, &minority] {
         apply_block(dir, &batch_file, Some(&certificate_file), bridge)?;
@@ -652,7 +693,14 @@ fn holder_matches_a_fresh_peer(transactional: bool, bridge: bool) -> io::Result<
         assert_same(&node_bytes(&fresh, &fixture.genesis)?, &expected, "fresh");
     } else {
         let fresh = node_bytes(&fresh, &fixture.genesis)?;
-        assert_same(&NodeBytes { journal: expected.journal.clone(), ..fresh }, &expected, "fresh");
+        assert_same(
+            &NodeBytes {
+                journal: expected.journal.clone(),
+                ..fresh
+            },
+            &expected,
+            "fresh",
+        );
     }
     let ledger = NodeStore::new(&fresh).read_ledger()?;
     for effect in &effects {
@@ -662,13 +710,18 @@ fn holder_matches_a_fresh_peer(transactional: bool, bridge: bool) -> io::Result<
     // The minority keeps its rolled-back unwrap in the journal for recovery.
     let rolled_back = node_bytes(&minority, &fixture.genesis)?;
     assert_same(
-        &NodeBytes { journal: expected.journal.clone(), ..rolled_back },
+        &NodeBytes {
+            journal: expected.journal.clone(),
+            ..rolled_back
+        },
         &expected,
         "minority",
     );
     for dir in [&proposer, &holder, &fresh, &minority] {
         forget_parents(&[dir])?;
-        let options = NodeOptions { data_dir: dir.clone() };
+        let options = NodeOptions {
+            data_dir: dir.clone(),
+        };
         verify_blocks(options.clone())?;
         verify_state(options)?;
     }
@@ -690,8 +743,8 @@ fn fastpay_bridge_holder_in_another_vote_order_matches_a_fresh_peer() -> io::Res
 
 #[cfg(not(feature = "keyed-ledger"))]
 #[test]
-fn fastpay_bridge_holder_in_another_vote_order_matches_a_fresh_peer_legacy_json(
-) -> io::Result<()> {
+fn fastpay_bridge_holder_in_another_vote_order_matches_a_fresh_peer_legacy_json() -> io::Result<()>
+{
     holder_matches_a_fresh_peer(false, true)
 }
 
@@ -709,7 +762,9 @@ fn bridge_block_without_fastpay(transactional: bool) -> io::Result<()> {
     assert!(effects.is_empty());
     let ledger_file = proposer.join(LEDGER_FILE);
     let stamp = |path: &Path| {
-        std::fs::metadata(path).and_then(|m| Ok((m.len(), m.modified()?))).ok()
+        std::fs::metadata(path)
+            .and_then(|m| Ok((m.len(), m.modified()?)))
+            .ok()
     };
     let before = stamp(&ledger_file);
     for dir in [&proposer, &minority] {
@@ -721,7 +776,10 @@ fn bridge_block_without_fastpay(transactional: bool) -> io::Result<()> {
     }
     forget_parents(&[&minority])?;
     let store = NodeStore::new(&minority);
-    assert!(store.read_ledger()?.fastpay_fence(lock).is_none(), "rolled back");
+    assert!(
+        store.read_ledger()?.fastpay_fence(lock).is_none(),
+        "rolled back"
+    );
     assert!(crate::fastpay_recovery_node::read_fastpay_ledger(&store)?
         .fastpay_fence(lock)
         .is_none());
@@ -729,7 +787,9 @@ fn bridge_block_without_fastpay(transactional: bool) -> io::Result<()> {
         replicated_root(&store, &fixture.genesis)?,
         replicated_root(&fixture.store, &fixture.genesis)?
     );
-    verify_state(NodeOptions { data_dir: minority.clone() })?;
+    verify_state(NodeOptions {
+        data_dir: minority.clone(),
+    })?;
     forget_parents(&[&proposer, &minority])
 }
 
@@ -762,7 +822,10 @@ fn fastpay_retry_after_rollback_with_the_original_certificate() -> io::Result<()
     }
     let store = NodeStore::new(&node);
     let lock = fixture.reversed.order.recovery.lock_id.clone();
-    assert!(store.read_ledger()?.fastpay_fence(&lock).is_none(), "rolled back");
+    assert!(
+        store.read_ledger()?.fastpay_fence(&lock).is_none(),
+        "rolled back"
+    );
     apply(&node, &fixture.reversed)?;
     let ledger = crate::fastpay_recovery_node::read_fastpay_ledger(&store)?;
     let fence = ledger.fastpay_fence(&lock).expect("reapplied");
@@ -779,7 +842,9 @@ fn fastpay_retry_after_rollback_with_the_original_certificate() -> io::Result<()
 fn fastpay_unwrap_in_another_vote_order_is_stored_as_received() -> io::Result<()> {
     let fixture = fixture()?;
     owned_unwrap_apply_v3(
-        NodeOptions { data_dir: fixture.dir.clone() },
+        NodeOptions {
+            data_dir: fixture.dir.clone(),
+        },
         &serde_json::to_string(&fixture.reversed_unwrap)?,
         "validator-0",
     )?;
@@ -819,7 +884,10 @@ fn fastpay_replay_keeps_an_unsorted_block_fence_verbatim() -> io::Result<()> {
     let (mut effects, certificate_file) =
         certify_block(&proposer, &batch_file, BATCH_KIND_TRANSPARENT)?;
     let mut block_fence = effects.pop().expect("anchored fence");
-    assert!(!is_sorted(transfer_votes(&mut block_fence.clone())), "unsorted block");
+    assert!(
+        !is_sorted(transfer_votes(&mut block_fence.clone())),
+        "unsorted block"
+    );
     for dir in [&proposer, &fresh] {
         apply_block(dir, &batch_file, Some(&certificate_file), false)?;
     }
@@ -833,14 +901,23 @@ fn fastpay_replay_keeps_an_unsorted_block_fence_verbatim() -> io::Result<()> {
     let reopened = NodeStore::new(&fresh);
     let ledger = reopened.read_ledger()?;
     let stored = ledger.fastpay_fence(&block_fence.lock_id).expect("fence");
-    assert_eq!(serde_json::to_vec(stored)?, serde_json::to_vec(&block_fence)?);
+    assert_eq!(
+        serde_json::to_vec(stored)?,
+        serde_json::to_vec(&block_fence)?
+    );
     assert!(!is_sorted(transfer_votes(&mut block_fence)));
     let block = reopened.read_blocks()?.blocks.pop().unwrap();
     assert_eq!(block.fastpay_pre_state_effects, vec![stored.clone()]);
     assert_eq!(replicated_root(&reopened, &fixture.genesis)?, expected);
-    assert_eq!(reopened.read_chain_tip()?.state_root, fixture.store.read_chain_tip()?.state_root);
+    assert_eq!(
+        reopened.read_chain_tip()?.state_root,
+        fixture.store.read_chain_tip()?.state_root
+    );
     #[cfg(feature = "keyed-ledger")]
-    assert_eq!(format!("{:?}", crate::keyed_ledger::full_root(&ledger)?), proposer_full_root);
+    assert_eq!(
+        format!("{:?}", crate::keyed_ledger::full_root(&ledger)?),
+        proposer_full_root
+    );
     forget_parents(&[&fresh, &proposer])
 }
 
@@ -860,9 +937,15 @@ fn fastpay_vote_order_rollback_only_for_a_reordered_effect() -> io::Result<()> {
     let unanchored = [local.clone(), dropped];
     // Projection drop: the block holds exactly the kept effect.
     assert!(!only_reordered(&unanchored, std::slice::from_ref(&local)));
-    assert!(!only_reordered(std::slice::from_ref(&local), std::slice::from_ref(&local)));
+    assert!(!only_reordered(
+        std::slice::from_ref(&local),
+        std::slice::from_ref(&local)
+    ));
     assert!(!only_reordered(&unanchored, std::slice::from_ref(&fewer)));
-    assert!(only_reordered(&unanchored, std::slice::from_ref(&reordered)));
+    assert!(only_reordered(
+        &unanchored,
+        std::slice::from_ref(&reordered)
+    ));
     assert_eq!(ledger.fastpay_version_fences.len(), 1);
     forget_parents(&[&fixture.dir])
 }
@@ -888,13 +971,18 @@ fn fastpay_bridge_block_with_held_fastpay_keeps_the_ledger_legacy_json() -> io::
     }
     assert_eq!(stamp(&ledger_file)?, before, "ledger file rewritten");
     let store = NodeStore::new(&fresh);
-    assert_eq!(store.read_ledger()?.fastpay_fence(&effects[0].lock_id), Some(&effects[0]));
+    assert_eq!(
+        store.read_ledger()?.fastpay_fence(&effects[0].lock_id),
+        Some(&effects[0])
+    );
     assert_eq!(
         replicated_root(&store, &fixture.genesis)?,
         replicated_root(&fixture.store, &fixture.genesis)?
     );
     for dir in [&proposer, &fresh] {
-        verify_state(NodeOptions { data_dir: dir.clone() })?;
+        verify_state(NodeOptions {
+            data_dir: dir.clone(),
+        })?;
     }
     forget_parents(&[&proposer, &fresh])
 }
@@ -908,7 +996,10 @@ fn fastpay_vote_order_forwarded_rebuild_uses_the_requested_effects() -> io::Resu
     let requester = fixture.dir.clone();
     let proposer = fixture._tmp.path().join("proposer");
     super::fastpay_payment_safety::copy_fastpay_node_dir(&requester, &proposer);
-    let mut pair = [sorted_votes(fixture.reversed.clone()), fixture.other.clone()];
+    let mut pair = [
+        sorted_votes(fixture.reversed.clone()),
+        fixture.other.clone(),
+    ];
     pair.sort_by(|a, b| a.order.recovery.lock_id.cmp(&b.order.recovery.lock_id));
     for certificate in &pair {
         apply(&requester, certificate)?;
@@ -932,7 +1023,8 @@ fn fastpay_vote_order_forwarded_rebuild_uses_the_requested_effects() -> io::Resu
         key_file: None,
         validator_id: None,
     };
-    let expected = propose_batch_with_required_parent_with_timings(options(&requester), &parent)?.proposal;
+    let expected =
+        propose_batch_with_required_parent_with_timings(options(&requester), &parent)?.proposal;
     assert_eq!(expected.fastpay_pre_state_effects.len(), 2);
     let effects = expected.fastpay_pre_state_effects.clone();
     let rebuilt = propose_batch_with_required_parent_and_effects_with_timings(
@@ -943,7 +1035,8 @@ fn fastpay_vote_order_forwarded_rebuild_uses_the_requested_effects() -> io::Resu
     .proposal;
     assert_eq!(rebuilt, expected);
     // The old route rebuilt with the proposer's own vote order.
-    let local = propose_batch_with_required_parent_with_timings(options(&proposer), &parent)?.proposal;
+    let local =
+        propose_batch_with_required_parent_with_timings(options(&proposer), &parent)?.proposal;
     assert_ne!(local, expected);
     let mut resigned = effects.clone();
     let signature = &mut transfer_votes(&mut resigned[0])[0].signature_hex;
@@ -987,7 +1080,12 @@ fn fastpay_late_unwrap_through_governance_mempool_commit_and_replay() -> io::Res
         amendment_file: amendment_file.clone(),
     })?;
     let keys = read_validator_key_file(&dir.join(VALIDATOR_KEYS_FILE))?;
-    let signed = sign_amendment(dir, &keys, amendment_file, f.store.read_chain_tip()?.height + 1)?;
+    let signed = sign_amendment(
+        dir,
+        &keys,
+        amendment_file,
+        f.store.read_chain_tip()?.height + 1,
+    )?;
     let batch_file = dir.join("activate.json");
     create_governance_batch(GovernanceBatchOptions {
         data_dir: dir.clone(),
@@ -996,7 +1094,9 @@ fn fastpay_late_unwrap_through_governance_mempool_commit_and_replay() -> io::Res
         batch_file: batch_file.clone(),
     })?;
     let receipts = apply_governance_batch(ApplyBatchOptions {
-        data_dir: dir.clone(), batch_file, certificate_file: None,
+        data_dir: dir.clone(),
+        batch_file,
+        certificate_file: None,
     })?;
     assert!(receipts[0].accepted, "{receipts:?}");
     while f.store.read_chain_tip()?.height + 1 < close {
@@ -1012,19 +1112,32 @@ fn fastpay_late_unwrap_through_governance_mempool_commit_and_replay() -> io::Res
         owner_pubkey_hex: f.other.owner_pubkey_hex,
         owner_signature_hex: f.other.owner_signature_hex,
     });
-    let options = NodeOptions { data_dir: dir.clone() };
+    let options = NodeOptions {
+        data_dir: dir.clone(),
+    };
     let attestation = owned_cancel_attest_v3_typed(options.clone(), other, "validator-0")?;
     let key = &keys.validators[0].public_key_hex;
-    assert!(postfiat_execution::verify_fastpay_cancel_reservation(&attestation, key));
-    assert!(!postfiat_execution::verify_fastpay_cancel_attestation_v1(&attestation, key));
+    assert!(postfiat_execution::verify_fastpay_cancel_reservation(
+        &attestation,
+        key
+    ));
+    assert!(!postfiat_execution::verify_fastpay_cancel_attestation_v1(
+        &attestation,
+        key
+    ));
 
     let receipt = super::fastpay_payment_safety::commit_fastlane_primary_for_test(
-        dir, "late-unwrap", tx.clone(),
+        dir,
+        "late-unwrap",
+        tx.clone(),
     );
     assert_eq!(receipt.code, "fastpay_recovery_confirmed", "{receipt:?}");
     assert_eq!((receipt.fee_charged, receipt.fee_burned), (1, 1));
     assert!(fastlane_primary_receipt_is_success(&tx.operation, &receipt));
-    assert_eq!(f.store.read_ledger()?.account(&recipient).unwrap().balance, amount);
+    assert_eq!(
+        f.store.read_ledger()?.account(&recipient).unwrap().balance,
+        amount
+    );
     assert!(admit_fastlane_primary_to_mempool(dir, tx.clone()).is_err());
     apply_block(dir, &transfer_batch(dir, "prune")?, None, false)?;
     assert!(f.store.read_ledger()?.fastpay_version_fences.is_empty());

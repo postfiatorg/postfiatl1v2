@@ -291,16 +291,14 @@ impl AssetOrchardSwapVerifyingKey {
         match circuit_id {
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5 => Self::cached(),
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY => {
-                match ASSET_ORCHARD_SWAP_V4_REPLAY_VERIFYING_KEY
-                    .get_or_init(Self::build_v4_replay)
+                match ASSET_ORCHARD_SWAP_V4_REPLAY_VERIFYING_KEY.get_or_init(Self::build_v4_replay)
                 {
                     Ok(key) => Ok(key),
                     Err(error) => Err(error.clone()),
                 }
             }
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => {
-                match ASSET_ORCHARD_SWAP_V3_REPLAY_VERIFYING_KEY
-                    .get_or_init(Self::build_v3_replay)
+                match ASSET_ORCHARD_SWAP_V3_REPLAY_VERIFYING_KEY.get_or_init(Self::build_v3_replay)
                 {
                     Ok(key) => Ok(key),
                     Err(error) => Err(error.clone()),
@@ -544,9 +542,7 @@ impl AssetOrchardSwapProvingKey {
         ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.is_retired()
     }
 
-    pub fn cached_for_cutover(
-        sound_circuits_active: bool,
-    ) -> Result<Arc<Self>, AssetOrchardError> {
+    pub fn cached_for_cutover(sound_circuits_active: bool) -> Result<Arc<Self>, AssetOrchardError> {
         if sound_circuits_active {
             Self::cached_arc()
         } else {
@@ -584,10 +580,7 @@ impl AssetOrchardSwapProvingKey {
                 &mut transcript,
             )
             .map_err(|error| {
-                AssetOrchardError::new(
-                    "asset_orchard_swap_proof_create_failed",
-                    error.to_string(),
-                )
+                AssetOrchardError::new("asset_orchard_swap_proof_create_failed", error.to_string())
             })?;
         } else {
             create_proof(
@@ -599,10 +592,7 @@ impl AssetOrchardSwapProvingKey {
                 &mut transcript,
             )
             .map_err(|error| {
-                AssetOrchardError::new(
-                    "asset_orchard_swap_proof_create_failed",
-                    error.to_string(),
-                )
+                AssetOrchardError::new("asset_orchard_swap_proof_create_failed", error.to_string())
             })?;
         }
         Ok(transcript.finalize())
@@ -1125,9 +1115,7 @@ impl AssetOrchardPrivateEgressProvingKey {
         ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.is_retired()
     }
 
-    pub fn cached_for_cutover(
-        sound_circuits_active: bool,
-    ) -> Result<Arc<Self>, AssetOrchardError> {
+    pub fn cached_for_cutover(sound_circuits_active: bool) -> Result<Arc<Self>, AssetOrchardError> {
         if sound_circuits_active {
             Self::cached_arc()
         } else {
@@ -1705,8 +1693,7 @@ fn build_asset_orchard_private_primary_action(
     } else {
         settlement_tag
     };
-    if input_note.note.asset_tag_lo != input_tag.lo
-        || input_note.note.asset_tag_hi != input_tag.hi
+    if input_note.note.asset_tag_lo != input_tag.lo || input_note.note.asset_tag_hi != input_tag.hi
     {
         return Err(AssetOrchardError::new(
             "asset_orchard_private_primary_issue_settlement_tag_mismatch",
@@ -2060,7 +2047,15 @@ impl AssetOrchardSwapLeg {
                 "split custody requires the matching on-chain v2 input ciphertext",
             ));
         }
-        Self::prepare_local(chain, genesis, version, input, receive_asset, receive_amount, receive_seed)
+        Self::prepare_local(
+            chain,
+            genesis,
+            version,
+            input,
+            receive_asset,
+            receive_amount,
+            receive_seed,
+        )
     }
 
     fn prepare_local(
@@ -2880,7 +2875,11 @@ mod secret_lifetime_tests {
             ([short.clone(), valid.clone()], "undersized_hex"),
             ([valid.clone(), short.clone()], "undersized_hex"),
         ] {
-            let bad_seed = if seeds[0] == valid { &seeds[1] } else { &seeds[0] };
+            let bad_seed = if seeds[0] == valid {
+                &seeds[1]
+            } else {
+                &seeds[0]
+            };
             let direct = build_asset_orchard_wallet_note(
                 CHAIN_ID,
                 GENESIS_HASH,
@@ -2918,7 +2917,11 @@ mod secret_lifetime_tests {
         let mut base = AssetOrchardSecretValue::new(pallas::Base::from(7u64));
         let mut point = AssetOrchardSecretValue::new(pallas::Affine::generator());
         let kept = scalar.clone();
-        for render in [format!("{scalar:?}"), format!("{base:#?}"), format!("{point:?}")] {
+        for render in [
+            format!("{scalar:?}"),
+            format!("{base:#?}"),
+            format!("{point:?}"),
+        ] {
             assert_eq!(render, "AssetOrchardSecretValue([redacted])");
         }
         scalar.zeroize();
@@ -3007,9 +3010,13 @@ mod secret_lifetime_tests {
         assert_own_wiping_drop::<AssetNoteOpening>();
         assert_own_wiping_drop::<AssetOrchardSecretValue<pallas::Scalar>>();
         // The payloads are `Copy`, so only the owner's own `Drop` impl gives drop glue.
-        assert!(std::mem::needs_drop::<AssetOrchardSecretValue<pallas::Scalar>>());
+        assert!(std::mem::needs_drop::<
+            AssetOrchardSecretValue<pallas::Scalar>,
+        >());
         assert!(std::mem::needs_drop::<AssetOrchardSecretValue<pallas::Base>>());
-        assert!(std::mem::needs_drop::<AssetOrchardSecretValue<pallas::Affine>>());
+        assert!(std::mem::needs_drop::<
+            AssetOrchardSecretValue<pallas::Affine>,
+        >());
     }
 
     #[test]
@@ -3087,7 +3094,10 @@ mod secret_lifetime_tests {
         ];
         for render in &renders {
             for value in &forbidden {
-                assert!(!render.contains(value.as_str()), "Debug leaked {value}: {render}");
+                assert!(
+                    !render.contains(value.as_str()),
+                    "Debug leaked {value}: {render}"
+                );
             }
             assert!(render.contains("redacted"));
         }
@@ -3113,7 +3123,10 @@ mod secret_lifetime_tests {
         for (key, code) in [
             ("zz".repeat(32), "invalid_asset_orchard_hex"),
             ("ab".repeat(33), "invalid_asset_orchard_hex_len"),
-            ("ff".repeat(32), "invalid_asset_orchard_spend_auth_signing_key"),
+            (
+                "ff".repeat(32),
+                "invalid_asset_orchard_spend_auth_signing_key",
+            ),
         ] {
             let mut bad = note.clone();
             bad.spend_auth_signing_key = AssetOrchardSecret::new(key);

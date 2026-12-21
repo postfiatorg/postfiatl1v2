@@ -64,7 +64,8 @@ fn two_epoch_fixture(name: &str) -> (std::path::PathBuf, postfiat_types::LedgerS
         max_validity_blocks: 20,
         max_recovery_blocks: 20,
     });
-    ledger.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee(1, 10, 100, 1), committee(2, 101, 200, 11)]);
+    ledger.fastpay_recovery_committees =
+        postfiat_types::ledger_vec(vec![committee(1, 10, 100, 1), committee(2, 101, 200, 11)]);
     store.write_ledger(&ledger).expect("write ledger");
     (data_dir, ledger)
 }
@@ -238,7 +239,12 @@ fn fastpay_admission_export_round_trips_and_satisfies_the_wallet_core_rules() {
     .expect("write admission file");
     let text = std::fs::read_to_string(&path).expect("read admission file");
     let value: serde_json::Value = serde_json::from_str(&text).expect("admission value");
-    let mut top = value.as_object().expect("object").keys().cloned().collect::<Vec<_>>();
+    let mut top = value
+        .as_object()
+        .expect("object")
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
     top.sort();
     assert_eq!(top, vec!["committee", "policy"]);
     let parsed: FastPayAdmissionFile = serde_json::from_str(&text).expect("parse back");
@@ -246,8 +252,10 @@ fn fastpay_admission_export_round_trips_and_satisfies_the_wallet_core_rules() {
     assert_eq!(parsed.committee, read.committee);
     assert_eq!(parsed.policy, read.policy);
     // The wallet core parses each half with deny_unknown_fields.
-    serde_json::from_value::<postfiat_types::FastPayRecoveryCommitteeV1>(value["committee"].clone())
-        .expect("committee half");
+    serde_json::from_value::<postfiat_types::FastPayRecoveryCommitteeV1>(
+        value["committee"].clone(),
+    )
+    .expect("committee half");
     serde_json::from_value::<postfiat_types::FastPayRecoveryPolicyV1>(value["policy"].clone())
         .expect("policy half");
 
@@ -258,16 +266,31 @@ fn fastpay_admission_export_round_trips_and_satisfies_the_wallet_core_rules() {
         .expect("capabilities"),
     )
     .expect("capabilities json");
-    assert!(wallet_core_admits(&parsed, &caps, &read.chain_id, &read.genesis_hash));
+    assert!(wallet_core_admits(
+        &parsed,
+        &caps,
+        &read.chain_id,
+        &read.genesis_hash
+    ));
     let mut stale = parsed.clone();
     stale.committee = fastpay_recovery_committee(&data_dir, Some(1))
         .expect("epoch 1")
         .committee;
-    assert!(!wallet_core_admits(&stale, &caps, &read.chain_id, &read.genesis_hash));
+    assert!(!wallet_core_admits(
+        &stale,
+        &caps,
+        &read.chain_id,
+        &read.genesis_hash
+    ));
     let mut duplicate = parsed;
     duplicate.committee.validators[1].public_key_hex =
         duplicate.committee.validators[0].public_key_hex.clone();
-    assert!(!wallet_core_admits(&duplicate, &caps, &read.chain_id, &read.genesis_hash));
+    assert!(!wallet_core_admits(
+        &duplicate,
+        &caps,
+        &read.chain_id,
+        &read.genesis_hash
+    ));
     let _ = std::fs::remove_dir_all(data_dir);
 }
 

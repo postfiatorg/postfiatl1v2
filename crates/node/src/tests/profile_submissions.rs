@@ -70,7 +70,9 @@ fn with_rpc_server<T>(dir: &Path, requests: usize, call: impl FnOnce(u16) -> T) 
 fn rpc_response(dir: &Path, request: &postfiat_rpc_sdk::RpcRequest) -> serde_json::Value {
     with_rpc_server(dir, 1, |port| {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
         serde_json::to_writer(&mut stream, request).unwrap();
         stream.write_all(b"\n").unwrap();
         let mut line = String::new();

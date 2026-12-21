@@ -8,7 +8,7 @@ spec_sha256 = "9f339a551bf1cd592d4f367544fbc4a98675633b2c163fc15a5b906deb340388"
 "crates/execution/src/fee_schedule_v1.rs" = "59ea011ed6f750f30b4ab5f7e777c9be825f5d1eac0f2a4a417d0e4171fd8b6a"
 "crates/execution/tests/lean_fee_schedule_v1_conformance.rs" = "ed51e17e123e86dfee44dff5b15795a5baa514ac8529bea09e2eba23dd03005c"
 "crates/node/src/fee_schedule_v1.rs" = "9459ab3f05791f32498ed5a09779ddf7427cef0ddaad0a2c07f5c3ceb22d920e"
-"crates/types/src/core_chain.rs" = "0779beb81c591415ce814d8030a06e3dee73f05a6cc8edae26bcc1d661a1e4c9"
+"crates/types/src/core_chain.rs" = "ea7fa38c9c415b1117a8bc297cf98eb60c8cad49dd786b629306a581cd2af474"
 "docs/specs/fee-schedule-v1.md" = "9f339a551bf1cd592d4f367544fbc4a98675633b2c163fc15a5b906deb340388"
 
 [theorems]

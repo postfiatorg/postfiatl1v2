@@ -103,7 +103,9 @@ fn nav_reserve_proof_status_is_bounded_provider_neutral_and_trust_explicit() {
         packet.validate().expect("derived reserve packet");
         ledger.nav_reserve_packets.push(packet);
     }
-    store.write_ledger(&ledger).expect("write reserve status ledger");
+    store
+        .write_ledger(&ledger)
+        .expect("write reserve status ledger");
     assert_eq!(
         NodeStore::new(&data_dir)
             .read_ledger()

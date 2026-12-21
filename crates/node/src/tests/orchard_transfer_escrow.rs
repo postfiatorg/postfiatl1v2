@@ -21,8 +21,7 @@ fn escrow_create_applies_from_batch_and_replays() {
         .expect("faucet account")
         .balance;
     let escrow_id =
-        postfiat_types::escrow_id(&genesis.chain_id, &faucet_key.address, 1)
-            .expect("escrow id");
+        postfiat_types::escrow_id(&genesis.chain_id, &faucet_key.address, 1).expect("escrow id");
 
     let create = signed_escrow_transaction_for_test(
         &genesis,
@@ -126,7 +125,10 @@ fn escrow_create_applies_from_batch_and_replays() {
     assert_eq!(info_escrow.owner, faucet_key.address);
     assert_eq!(info_escrow.recipient, recipient);
     assert_eq!(info_escrow.amount, ACCOUNT_RESERVE + 25);
-    assert_eq!(info_escrow.condition_hash.as_deref(), Some(condition_hash.as_str()));
+    assert_eq!(
+        info_escrow.condition_hash.as_deref(),
+        Some(condition_hash.as_str())
+    );
     assert_eq!(info_escrow.state, ESCROW_STATE_OPEN);
 
     let missing_info = escrow_info(EscrowInfoOptions {
@@ -148,7 +150,10 @@ fn escrow_create_applies_from_batch_and_replays() {
     assert_eq!(owner_escrows.schema, "postfiat-account-escrows-v1");
     assert_eq!(owner_escrows.escrow_count, 1);
     assert_eq!(owner_escrows.escrows[0].escrow_id, escrow_id);
-    assert_eq!(owner_escrows.escrows[0].condition_hash.as_deref(), Some(condition_hash.as_str()));
+    assert_eq!(
+        owner_escrows.escrows[0].condition_hash.as_deref(),
+        Some(condition_hash.as_str())
+    );
 
     let recipient_escrows = account_escrows(AccountEscrowsOptions {
         data_dir: data_dir.clone(),
@@ -179,7 +184,10 @@ fn escrow_create_applies_from_batch_and_replays() {
         owner_history.rows[0].transaction_kind,
         ESCROW_CREATE_TRANSACTION_KIND
     );
-    assert_eq!(owner_history.rows[0].escrow_id.as_deref(), Some(escrow_id.as_str()));
+    assert_eq!(
+        owner_history.rows[0].escrow_id.as_deref(),
+        Some(escrow_id.as_str())
+    );
     assert_eq!(
         owner_history.rows[0].condition_hash.as_deref(),
         Some(condition_hash.as_str())
@@ -241,16 +249,15 @@ fn escrow_fee_quote_mempool_batch_and_replay_flow() {
         .expect("faucet account")
         .balance;
 
-    let create_operation =
-        EscrowTransactionOperation::EscrowCreate(EscrowCreateOperation {
-            owner: faucet_key.address.clone(),
-            recipient: recipient.clone(),
-            asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
-            amount: ACCOUNT_RESERVE + 30,
-            condition: postfiat_types::escrow_condition_hash("mempool-secret").unwrap(),
-            finish_after: 1,
-            cancel_after: 5,
-        });
+    let create_operation = EscrowTransactionOperation::EscrowCreate(EscrowCreateOperation {
+        owner: faucet_key.address.clone(),
+        recipient: recipient.clone(),
+        asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
+        amount: ACCOUNT_RESERVE + 30,
+        condition: postfiat_types::escrow_condition_hash("mempool-secret").unwrap(),
+        finish_after: 1,
+        cancel_after: 5,
+    });
     let create_quote = escrow_fee_quote(EscrowFeeQuoteOptions {
         data_dir: data_dir.clone(),
         source: faucet_key.address.clone(),
@@ -258,7 +265,10 @@ fn escrow_fee_quote_mempool_batch_and_replay_flow() {
         sequence: None,
     })
     .expect("escrow create fee quote");
-    assert_eq!(create_quote.transaction_kind, ESCROW_CREATE_TRANSACTION_KIND);
+    assert_eq!(
+        create_quote.transaction_kind,
+        ESCROW_CREATE_TRANSACTION_KIND
+    );
     assert_eq!(create_quote.sequence, 1);
     assert!(create_quote.state_expansion_fee >= postfiat_execution::ESCROW_STATE_EXPANSION_FEE);
     assert_eq!(create_quote.operation, create_operation);
@@ -303,7 +313,10 @@ fn escrow_fee_quote_mempool_batch_and_replay_flow() {
     .expect("create escrow mempool batch");
     assert_eq!(batch.transaction_count(), 1);
     assert_eq!(batch.escrow_transactions.len(), 1);
-    assert!(store.read_mempool().expect("mempool after batch").is_empty());
+    assert!(store
+        .read_mempool()
+        .expect("mempool after batch")
+        .is_empty());
 
     let receipts = apply_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
@@ -314,9 +327,12 @@ fn escrow_fee_quote_mempool_batch_and_replay_flow() {
     assert_eq!(receipts.len(), 1);
     assert!(receipts[0].accepted, "{receipts:?}");
 
-    let escrow_id =
-        postfiat_types::escrow_id(&genesis.chain_id, &faucet_key.address, create_quote.sequence)
-            .expect("escrow id");
+    let escrow_id = postfiat_types::escrow_id(
+        &genesis.chain_id,
+        &faucet_key.address,
+        create_quote.sequence,
+    )
+    .expect("escrow id");
     let ledger = store.read_ledger().expect("ledger after escrow mempool");
     assert!(ledger.escrow(&escrow_id).is_some());
     assert_eq!(
@@ -391,9 +407,8 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
     assert!(funding_receipts[0].accepted, "{funding_receipts:?}");
 
     let ledger = store.read_ledger().expect("funded ledger");
-    let first_escrow_id =
-        postfiat_types::escrow_id(&genesis.chain_id, &faucet_key.address, 2)
-            .expect("first escrow id");
+    let first_escrow_id = postfiat_types::escrow_id(&genesis.chain_id, &faucet_key.address, 2)
+        .expect("first escrow id");
     let first_create = signed_escrow_transaction_for_test(
         &genesis,
         &ledger,
@@ -432,7 +447,10 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
     })
     .expect("apply first escrow create batch");
     assert_eq!(first_create_receipts.len(), 1);
-    assert!(first_create_receipts[0].accepted, "{first_create_receipts:?}");
+    assert!(
+        first_create_receipts[0].accepted,
+        "{first_create_receipts:?}"
+    );
 
     let ledger_after_create = store.read_ledger().expect("ledger after first escrow");
     let owner_after_first_create = owner_start_balance
@@ -478,10 +496,15 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
     })
     .expect("apply double spend batch");
     assert_eq!(double_spend_receipts.len(), 1);
-    assert!(!double_spend_receipts[0].accepted, "{double_spend_receipts:?}");
+    assert!(
+        !double_spend_receipts[0].accepted,
+        "{double_spend_receipts:?}"
+    );
     assert_eq!(double_spend_receipts[0].code, "insufficient_funds");
     assert_eq!(
-        store.read_ledger().expect("ledger after rejected double spend"),
+        store
+            .read_ledger()
+            .expect("ledger after rejected double spend"),
         ledger_after_create
     );
 
@@ -571,16 +594,15 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
             owner: faucet_key.address.clone(),
         }),
     );
-    let cancel_finished_batch =
-        postfiat_mempool_dag::build_mixed_transaction_batch_with_escrows(
-            &mempool_batch_domain(&genesis),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![cancel_finished],
-        )
-        .expect("cancel finished batch")
-        .batch;
+    let cancel_finished_batch = postfiat_mempool_dag::build_mixed_transaction_batch_with_escrows(
+        &mempool_batch_domain(&genesis),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![cancel_finished],
+    )
+    .expect("cancel finished batch")
+    .batch;
     let cancel_finished_batch_file = data_dir.join("cancel-finished-escrow-batch.json");
     write_batch_file(&cancel_finished_batch_file, &cancel_finished_batch)
         .expect("write cancel finished batch");
@@ -591,7 +613,10 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
     })
     .expect("apply cancel finished batch");
     assert_eq!(cancel_finished_receipts.len(), 1);
-    assert!(!cancel_finished_receipts[0].accepted, "{cancel_finished_receipts:?}");
+    assert!(
+        !cancel_finished_receipts[0].accepted,
+        "{cancel_finished_receipts:?}"
+    );
     assert_eq!(cancel_finished_receipts[0].code, "escrow_not_open");
     assert_eq!(
         store
@@ -600,9 +625,8 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
         ledger_after_finish
     );
 
-    let second_escrow_id =
-        postfiat_types::escrow_id(&genesis.chain_id, &faucet_key.address, 3)
-            .expect("second escrow id");
+    let second_escrow_id = postfiat_types::escrow_id(&genesis.chain_id, &faucet_key.address, 3)
+        .expect("second escrow id");
     let second_create = signed_escrow_transaction_for_test(
         &genesis,
         &ledger_after_finish,
@@ -641,7 +665,10 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
     })
     .expect("apply second escrow create batch");
     assert_eq!(second_create_receipts.len(), 1);
-    assert!(second_create_receipts[0].accepted, "{second_create_receipts:?}");
+    assert!(
+        second_create_receipts[0].accepted,
+        "{second_create_receipts:?}"
+    );
     let ledger_after_second_create = store
         .read_ledger()
         .expect("ledger after second escrow create");
@@ -694,7 +721,10 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
     })
     .expect("apply early cancel batch");
     assert_eq!(early_cancel_receipts.len(), 1);
-    assert!(!early_cancel_receipts[0].accepted, "{early_cancel_receipts:?}");
+    assert!(
+        !early_cancel_receipts[0].accepted,
+        "{early_cancel_receipts:?}"
+    );
     assert_eq!(early_cancel_receipts[0].code, "escrow_cancel_too_early");
     assert_eq!(
         store.read_ledger().expect("ledger after early cancel"),
@@ -719,8 +749,8 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
         let mut unsigned = cancel_second.unsigned.clone();
         unsigned.fee += 1;
         let private_key = hex_to_bytes(&faucet_key.private_key_hex).expect("owner key bytes");
-        let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes())
-            .expect("sign retry cancel");
+        let signature =
+            ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign retry cancel");
         SignedEscrowTransaction {
             unsigned,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
@@ -748,7 +778,10 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
     })
     .expect("apply cancel second batch");
     assert_eq!(cancel_second_receipts.len(), 1);
-    assert!(cancel_second_receipts[0].accepted, "{cancel_second_receipts:?}");
+    assert!(
+        cancel_second_receipts[0].accepted,
+        "{cancel_second_receipts:?}"
+    );
     let ledger_after_cancel = store.read_ledger().expect("ledger after cancel");
     assert_eq!(
         ledger_after_cancel
@@ -780,16 +813,15 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
             fulfillment: String::new(),
         }),
     );
-    let finish_canceled_batch =
-        postfiat_mempool_dag::build_mixed_transaction_batch_with_escrows(
-            &mempool_batch_domain(&genesis),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![finish_canceled],
-        )
-        .expect("finish canceled batch")
-        .batch;
+    let finish_canceled_batch = postfiat_mempool_dag::build_mixed_transaction_batch_with_escrows(
+        &mempool_batch_domain(&genesis),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![finish_canceled],
+    )
+    .expect("finish canceled batch")
+    .batch;
     let finish_canceled_batch_file = data_dir.join("finish-canceled-escrow-batch.json");
     write_batch_file(&finish_canceled_batch_file, &finish_canceled_batch)
         .expect("write finish canceled batch");
@@ -800,7 +832,10 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
     })
     .expect("apply finish canceled batch");
     assert_eq!(finish_canceled_receipts.len(), 1);
-    assert!(!finish_canceled_receipts[0].accepted, "{finish_canceled_receipts:?}");
+    assert!(
+        !finish_canceled_receipts[0].accepted,
+        "{finish_canceled_receipts:?}"
+    );
     assert_eq!(finish_canceled_receipts[0].code, "escrow_not_open");
     assert_eq!(
         store.read_ledger().expect("ledger after finish canceled"),
@@ -829,7 +864,11 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
         .balance;
     assert_eq!(
         final_owner + final_recipient,
-        owner_start_balance - funding_fee - first_create_fee - finish_fee - second_create_fee
+        owner_start_balance
+            - funding_fee
+            - first_create_fee
+            - finish_fee
+            - second_create_fee
             - cancel_second_fee
     );
     let open_owner_escrows = account_escrows(AccountEscrowsOptions {

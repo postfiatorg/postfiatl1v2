@@ -152,7 +152,10 @@ mod private_action_proof_six_validator_tests {
             Some(claim) => claim,
             None => {
                 assert_eq!(
-                    claim_report.refusal.as_ref().map(|refusal| refusal.code.as_str()),
+                    claim_report
+                        .refusal
+                        .as_ref()
+                        .map(|refusal| refusal.code.as_str()),
                     Some("asset_orchard_pricing_before_nav_usd_e8_activation")
                 );
                 let base_tag = postfiat_privacy_orchard::AssetTag::derive(&base_asset).unwrap();
@@ -177,10 +180,16 @@ mod private_action_proof_six_validator_tests {
         // ONE real swap proof.
         let proof_started = Instant::now();
         let swap_file = fleet.root.join("swap-action.json");
-        let outputs = [fleet.root.join("swap-out-61.json"), fleet.root.join("swap-out-62.json")];
+        let outputs = [
+            fleet.root.join("swap-out-61.json"),
+            fleet.root.join("swap-out-62.json"),
+        ];
         create_asset_orchard_swap_action(AssetOrchardSwapCreateOptions {
             data_dir: fleet.data_dirs[0].clone(),
-            input_note_files: [fleet.root.join("note-51.json"), fleet.root.join("note-52.json")],
+            input_note_files: [
+                fleet.root.join("note-51.json"),
+                fleet.root.join("note-52.json"),
+            ],
             output_note_seed_hexes: [seed_hex(61), seed_hex(62)],
             pricing_claim_file: claim_file,
             action_file: swap_file.clone(),
@@ -188,18 +197,25 @@ mod private_action_proof_six_validator_tests {
             overwrite: false,
         })
         .expect("swap proof");
-        eprintln!("s6 swap proof built in {:.1}s", proof_started.elapsed().as_secs_f64());
-        let swap = serde_json::to_string(&ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
-            relayer: None,
-            swap_json: std::fs::read_to_string(&swap_file).unwrap(),
-        }))
-        .unwrap();
+        eprintln!(
+            "s6 swap proof built in {:.1}s",
+            proof_started.elapsed().as_secs_f64()
+        );
+        let swap =
+            serde_json::to_string(&ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                relayer: None,
+                swap_json: std::fs::read_to_string(&swap_file).unwrap(),
+            }))
+            .unwrap();
 
         // A second real egress proof over input note A, built before the swap
         // spends it: the same nullifier under a new intent.
         let proof_started = Instant::now();
         let replay = egress_action(&fleet, &fleet.root.join("note-51.json"), &holder, "replay");
-        eprintln!("s6 replay egress proof built in {:.1}s", proof_started.elapsed().as_secs_f64());
+        eprintln!(
+            "s6 replay egress proof built in {:.1}s",
+            proof_started.elapsed().as_secs_f64()
+        );
 
         // Invalid proof: one flipped proof byte.
         let invalid_code = assert_refused_everywhere(&fleet, &flip_hex_field(&swap, true, "proof"));
@@ -222,7 +238,10 @@ mod private_action_proof_six_validator_tests {
         // ONE real egress proof over the swap's first output (asset B).
         let proof_started = Instant::now();
         let egress = egress_action(&fleet, &outputs[0], &holder, "exit");
-        eprintln!("s6 egress proof built in {:.1}s", proof_started.elapsed().as_secs_f64());
+        eprintln!(
+            "s6 egress proof built in {:.1}s",
+            proof_started.elapsed().as_secs_f64()
+        );
 
         // Wrong recipient: the same proof with a different public destination.
         let mut wrong_recipient: serde_json::Value = serde_json::from_str(&egress).unwrap();
@@ -235,7 +254,11 @@ mod private_action_proof_six_validator_tests {
         admit_and_accept(&fleet, &egress);
         for (before, after) in before_egress.iter().zip(fleet.pool_fingerprint()) {
             assert_eq!(after.1, before.1 + 1);
-            assert_eq!(after.2[1].1, before.2[1].1 + 34, "public credit of the exited note");
+            assert_eq!(
+                after.2[1].1,
+                before.2[1].1 + 34,
+                "public credit of the exited note"
+            );
             assert_eq!(after.2[0].1, before.2[0].1);
         }
 

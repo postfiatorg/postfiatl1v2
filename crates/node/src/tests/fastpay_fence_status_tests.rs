@@ -1,7 +1,11 @@
 // `owned_fence_status`: a validator signs "anchored" or "cancelled" only from
 // certified-block state, and "not terminal at H" otherwise.
 
-fn fence_status_at(dir: &Path, index: usize, lock_id: &str) -> postfiat_types::FastPayFenceStatusV2 {
+fn fence_status_at(
+    dir: &Path,
+    index: usize,
+    lock_id: &str,
+) -> postfiat_types::FastPayFenceStatusV2 {
     owned_fence_status_v3(
         NodeOptions {
             data_dir: dir.to_path_buf(),
@@ -138,7 +142,11 @@ fn owned_fence_status_anchors_an_unwrap_only_at_its_certified_block_and_after_re
         })
         .unwrap();
     }
-    let committee = NodeStore::new(&dirs[0]).read_ledger().unwrap().fastpay_recovery_committees[0].clone();
+    let committee = NodeStore::new(&dirs[0])
+        .read_ledger()
+        .unwrap()
+        .fastpay_recovery_committees[0]
+        .clone();
     let statuses = dirs
         .iter()
         .take(5)
@@ -148,9 +156,15 @@ fn owned_fence_status_anchors_an_unwrap_only_at_its_certified_block_and_after_re
     for status in &statuses {
         assert_eq!(status.anchored_at_or_before_height, Some(2));
         assert_eq!(status.observed_height, 2);
-        assert_eq!(status.operation, Some(postfiat_types::FastPayOperationKindV1::Unwrap));
+        assert_eq!(
+            status.operation,
+            Some(postfiat_types::FastPayOperationKindV1::Unwrap)
+        );
         // The fence digest is the apply acknowledgement's terminal state.
-        assert_eq!(status.fence_digest.as_deref(), Some(acks[0].terminal_state_digest.as_str()));
+        assert_eq!(
+            status.fence_digest.as_deref(),
+            Some(acks[0].terminal_state_digest.as_str())
+        );
         assert!(matches!(
             status.decision,
             Some(postfiat_types::FastPayRecoveryDecisionV1::Confirmed { ref certificate_digest, .. })
@@ -164,7 +178,10 @@ fn owned_fence_status_anchors_an_unwrap_only_at_its_certified_block_and_after_re
         &lock_id,
     )
     .expect("a quorum of distinct members proves the anchored unwrap");
-    assert_eq!((proved.anchored_at_or_before_height, proved.signers.len()), (Some(2), 5));
+    assert_eq!(
+        (proved.anchored_at_or_before_height, proved.signers.len()),
+        (Some(2), 5)
+    );
     // A restart (no cached answer) gives the same answer at the same tip.
     clear_fastpay_fence_status_cache_for_data_dirs(&dirs);
     for (index, dir) in dirs.iter().take(5).enumerate() {
@@ -174,7 +191,10 @@ fn owned_fence_status_anchors_an_unwrap_only_at_its_certified_block_and_after_re
         );
     }
     // Repeated reads at one tip are served from the cache: no new signature.
-    assert_eq!(fence_status_at(&dirs[0], 0, &lock_id), fence_status_at(&dirs[0], 0, &lock_id));
+    assert_eq!(
+        fence_status_at(&dirs[0], 0, &lock_id),
+        fence_status_at(&dirs[0], 0, &lock_id)
+    );
     // A registered validator outside the committee (validator-5 here) gets a
     // typed refusal, not an unsigned answer; an unknown one fails closed.
     for (validator, code) in [

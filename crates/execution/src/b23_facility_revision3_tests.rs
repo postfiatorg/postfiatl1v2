@@ -358,8 +358,8 @@ fn signed_escrow_transaction(
         sequence,
         operation,
     };
-    let signature = fixture_sign(key_pair, &unsigned.signing_bytes())
-        .expect("sign escrow transaction");
+    let signature =
+        fixture_sign(key_pair, &unsigned.signing_bytes()).expect("sign escrow transaction");
     SignedEscrowTransaction {
         unsigned,
         algorithm_id: fixture_algorithm().into(),

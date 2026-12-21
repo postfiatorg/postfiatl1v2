@@ -350,7 +350,8 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
     .expect("bridge-accounting NAV asset");
     bridge_accounting_asset.finalized_epoch = 4;
     bridge_accounting_asset.circulating_supply = 80;
-    ledger.nav_proof_profiles = postfiat_types::ledger_vec(vec![price_nav_profile, bridge_accounting_profile]);
+    ledger.nav_proof_profiles =
+        postfiat_types::ledger_vec(vec![price_nav_profile, bridge_accounting_profile]);
     ledger.nav_assets = postfiat_types::ledger_vec(vec![price_nav_asset, bridge_accounting_asset]);
     let (market_policy, market_envelope) =
         atomic_node_finalized_market_envelope(&asset_0.asset_id, 59, 0x31);
@@ -438,8 +439,12 @@ pub(super) fn install_admission_swap_fixture(
     low_fee.unsigned.leg_1.fee = 1;
     resign_atomic_node_transaction(&fixture, &mut low_fee);
     let mut ledger = fixture.ledger;
-    ledger.accounts.extend(store.read_ledger().expect("funded accounts").accounts);
-    let asset = ledger.asset_definition(&swap.unsigned.leg_0.asset_id).expect("offered asset");
+    ledger
+        .accounts
+        .extend(store.read_ledger().expect("funded accounts").accounts);
+    let asset = ledger
+        .asset_definition(&swap.unsigned.leg_0.asset_id)
+        .expect("offered asset");
     let line = atomic_node_balance_row(offer_owner, asset, 0);
     ledger.trustlines.push(line);
     store.write_ledger(&ledger).expect("install swap assets");
@@ -998,29 +1003,27 @@ fn atomic_swap_quote_uses_consensus_market_binding_before_returning_a_quote() {
     let (data_dir, store) =
         active_atomic_node_store(&fixture, "postfiat-atomic-swap-quote-market-binding");
     let source = &fixture.transaction.unsigned;
-    let quote_options = |market_envelope_hash: String, nav_epoch: u64| {
-        AtomicSwapFeeQuoteOptions {
-            data_dir: data_dir.clone(),
-            rfq_hash: source.rfq_hash.clone(),
-            market_envelope_hash,
-            nav_epoch,
-            expires_at_height: source.expires_at_height,
-            swap_nonce: source.swap_nonce.clone(),
-            leg_0: AtomicSwapQuoteLegInput {
-                owner: source.leg_0.owner.clone(),
-                recipient: source.leg_0.recipient.clone(),
-                issuer: source.leg_0.issuer.clone(),
-                asset_id: source.leg_0.asset_id.clone(),
-                amount: source.leg_0.amount,
-            },
-            leg_1: AtomicSwapQuoteLegInput {
-                owner: source.leg_1.owner.clone(),
-                recipient: source.leg_1.recipient.clone(),
-                issuer: source.leg_1.issuer.clone(),
-                asset_id: source.leg_1.asset_id.clone(),
-                amount: source.leg_1.amount,
-            },
-        }
+    let quote_options = |market_envelope_hash: String, nav_epoch: u64| AtomicSwapFeeQuoteOptions {
+        data_dir: data_dir.clone(),
+        rfq_hash: source.rfq_hash.clone(),
+        market_envelope_hash,
+        nav_epoch,
+        expires_at_height: source.expires_at_height,
+        swap_nonce: source.swap_nonce.clone(),
+        leg_0: AtomicSwapQuoteLegInput {
+            owner: source.leg_0.owner.clone(),
+            recipient: source.leg_0.recipient.clone(),
+            issuer: source.leg_0.issuer.clone(),
+            asset_id: source.leg_0.asset_id.clone(),
+            amount: source.leg_0.amount,
+        },
+        leg_1: AtomicSwapQuoteLegInput {
+            owner: source.leg_1.owner.clone(),
+            recipient: source.leg_1.recipient.clone(),
+            issuer: source.leg_1.issuer.clone(),
+            asset_id: source.leg_1.asset_id.clone(),
+            amount: source.leg_1.amount,
+        },
     };
 
     let valid = atomic_swap_fee_quote(quote_options(
@@ -1045,9 +1048,8 @@ fn atomic_swap_quote_uses_consensus_market_binding_before_returning_a_quote() {
         "{wrong_epoch}"
     );
 
-    let wrong_envelope =
-        atomic_swap_fee_quote(quote_options("ff".repeat(48), source.nav_epoch))
-            .expect_err("price-NAV quote accepted the wrong market envelope");
+    let wrong_envelope = atomic_swap_fee_quote(quote_options("ff".repeat(48), source.nav_epoch))
+        .expect_err("price-NAV quote accepted the wrong market envelope");
     assert_eq!(wrong_envelope.kind(), io::ErrorKind::InvalidInput);
     assert!(
         wrong_envelope
@@ -1068,9 +1070,7 @@ fn atomic_swap_quote_uses_consensus_market_binding_before_returning_a_quote() {
     .expect_err("atomic quote accepted zero price-NAV legs");
     assert_eq!(zero_price.kind(), io::ErrorKind::InvalidInput);
     assert!(
-        zero_price
-            .to_string()
-            .starts_with("wrong_market_envelope:"),
+        zero_price.to_string().starts_with("wrong_market_envelope:"),
         "{zero_price}"
     );
 
@@ -1103,9 +1103,7 @@ fn atomic_swap_quote_uses_consensus_market_binding_before_returning_a_quote() {
     let (second_policy, second_envelope) =
         atomic_node_finalized_market_envelope(&source.leg_1.asset_id, 4, 0x51);
     dual_price_ledger.market_ops_policies.push(second_policy);
-    dual_price_ledger
-        .market_ops_envelopes
-        .push(second_envelope);
+    dual_price_ledger.market_ops_envelopes.push(second_envelope);
     store
         .write_ledger(&dual_price_ledger)
         .expect("write dual-price quote ledger");
@@ -1453,8 +1451,13 @@ fn atomic_swap_account_index_emits_two_plain_balance_rows_without_trustline_fiel
             payload_json: serde_json::to_string(&batch).expect("serialize atomic batch"),
         }],
     };
-    let receipt_map = receipt_by_tx_id(&receipts, &BlockLog { blocks: vec![block.clone()] })
-        .expect("receipt map");
+    let receipt_map = receipt_by_tx_id(
+        &receipts,
+        &BlockLog {
+            blocks: vec![block.clone()],
+        },
+    )
+    .expect("receipt map");
     let rows = account_tx_rows_for_block(false, None, &block, &archive, &receipt_map)
         .expect("atomic account rows");
     assert_eq!(rows.len(), 2);
@@ -1505,8 +1508,10 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         hex_to_bytes(include_str!("../../testdata/atomic-journal-nav/public-values.hex").trim())
             .unwrap();
     let values = NavReservePublicValuesV1::decode(&public_values).unwrap();
-    let genesis = Genesis::from_json(include_str!("../../testdata/atomic-journal-nav/genesis.json"))
-        .expect("authenticated journal genesis");
+    let genesis = Genesis::from_json(include_str!(
+        "../../testdata/atomic-journal-nav/genesis.json"
+    ))
+    .expect("authenticated journal genesis");
     assert_eq!(genesis.nav_authentication_height, Some(1));
     assert_eq!(genesis_hash(&genesis), values.pftl_genesis_hash);
     let route = genesis.nav_reserve_route(&values.nav_asset_id).unwrap();
@@ -1788,7 +1793,8 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         reserve_value: values.verified_net_assets,
         signatures: Vec::new(),
     };
-    let response = evidence.canonical_response(&source.account_commitment, &values.valuation_unit_id);
+    let response =
+        evidence.canonical_response(&source.account_commitment, &values.valuation_unit_id);
     evidence.response_context = evidence.disclose(response.as_bytes(), [78; 32]).unwrap();
     let digest = evidence.signing_digest(&faucet_key.address, &public_values, None);
     evidence.signatures.push(NavSourceSignatureV1 {
@@ -2030,10 +2036,9 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         fastpay_pre_state_effects: &[],
     })
     .expect("prepare production atomic swap commit");
-    let validator_registry = read_validator_registry_file(
-        &seed_data_dir.join(VALIDATOR_REGISTRY_FILE),
-    )
-    .expect("read setup validator registry");
+    let validator_registry =
+        read_validator_registry_file(&seed_data_dir.join(VALIDATOR_REGISTRY_FILE))
+            .expect("read setup validator registry");
     let journal = ordered_commit_delta_journal(OrderedCommitWrite {
         ledger: Some(post_ledger.clone()),
         governance: Some(governance.clone()),
@@ -2245,7 +2250,9 @@ fn asset_fee_quote_prices_on_the_asset_admission_prefix_after_the_asset_gate() {
     gate.kind = postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT.to_string();
     gate.amendment_id = "asset-gate-quote-prefix".to_string();
     governance.apply(gate);
-    store.write_governance(&governance).expect("write governance");
+    store
+        .write_governance(&governance)
+        .expect("write governance");
     let compatibility =
         asset_execution_compatibility_for_genesis_and_governance(&fixture.genesis, &governance);
     submit_signed_atomic_swap_transaction_json_to_mempool(

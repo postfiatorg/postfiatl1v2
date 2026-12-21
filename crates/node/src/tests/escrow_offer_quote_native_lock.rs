@@ -203,7 +203,10 @@ fn escrow_create_quote_and_admission_agree_at_exactly_the_reserve() {
     let (operation, quote) = sized_native_escrow_create(&devnet, &holder, &recipient.address, 0);
     assert_eq!(quote.sender_balance, FUNDING);
     assert!(quote.sender_meets_reserve_after_fee, "{quote:?}");
-    assert_eq!(quote.sender_balance_after_amount_and_fee, Some(ACCOUNT_RESERVE));
+    assert_eq!(
+        quote.sender_balance_after_amount_and_fee,
+        Some(ACCOUNT_RESERVE)
+    );
     let signed = sign_escrow(&devnet, &holder, quote.sequence, &operation);
     assert_eq!(signed.unsigned.fee, quote.minimum_fee);
 

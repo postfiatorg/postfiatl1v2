@@ -2,9 +2,7 @@ fn parse_genesis_faucet_key_target(flags: &[String]) -> Result<GenesisFaucetKeyT
     let key_output_present = flag_present(flags, "--faucet-key-output");
     let account_file_present = flag_present(flags, "--faucet-account-file");
     if key_output_present && account_file_present {
-        return Err(
-            "use at most one of --faucet-key-output or --faucet-account-file".to_string(),
-        );
+        return Err("use at most one of --faucet-key-output or --faucet-account-file".to_string());
     }
     if key_output_present {
         let path = flag_value(flags, "--faucet-key-output")
@@ -443,7 +441,10 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
         }
         "transport-block-vote-listen" => {
             require_unsafe_devnet_file_signer(flags, "transport block-vote listener")?;
-            require_transactional_or_unsafe_devnet_json_storage(flags, "transport block-vote listener")?;
+            require_transactional_or_unsafe_devnet_json_storage(
+                flags,
+                "transport block-vote listener",
+            )?;
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
             let topology_file = flag_value(flags, "--topology").ok_or("missing --topology")?;
@@ -491,7 +492,10 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
             } else {
                 require_unsafe_devnet_file_signer(flags, "transport validator service")?;
             }
-            require_transactional_or_unsafe_devnet_json_storage(flags, "transport validator service")?;
+            require_transactional_or_unsafe_devnet_json_storage(
+                flags,
+                "transport validator service",
+            )?;
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
             let topology_file = flag_value(flags, "--topology").ok_or("missing --topology")?;
@@ -636,8 +640,7 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
         "transport-peer-certified-batch-round" => {
             let signer_socket = flag_value(flags, "--finality-signer-socket").map(PathBuf::from);
             if signer_socket.is_some()
-                && (flag_present(flags, "--key-file")
-                    || flag_present(flags, "--proposal-key-file"))
+                && (flag_present(flags, "--key-file") || flag_present(flags, "--proposal-key-file"))
             {
                 return Err("validator_signer_flags_conflict: --finality-signer-socket replaces --key-file and --proposal-key-file".to_string());
             }
@@ -658,7 +661,9 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                             postfiat_node::validator_signer_client_deadline(),
                             postfiat_node::validator_signer_register_patience(),
                         )
-                        .map_err(|error| format!("transport batch round signer refused: {error}"))?,
+                        .map_err(|error| {
+                            format!("transport batch round signer refused: {error}")
+                        })?,
                     )
                 }
                 None => None,
@@ -796,13 +801,14 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                 .unwrap_or("100")
                 .parse::<usize>()
                 .map_err(|_| "--max-transactions must be a usize".to_string())?;
-            let signed_transfer_file = flag_value(flags, "--signed-transfer-file").map(PathBuf::from);
+            let signed_transfer_file =
+                flag_value(flags, "--signed-transfer-file").map(PathBuf::from);
             let signed_transfer_json =
                 flag_value(flags, "--signed-transfer-json").map(str::to_string);
-            let signed_asset_transaction_json = flag_value(flags, "--signed-asset-transaction-json")
-                .map(str::to_string);
-            let report =
-                transport_peer_certified_mempool_round(TransportPeerCertifiedMempoolRoundOptions {
+            let signed_asset_transaction_json =
+                flag_value(flags, "--signed-asset-transaction-json").map(str::to_string);
+            let report = transport_peer_certified_mempool_round(
+                TransportPeerCertifiedMempoolRoundOptions {
                     data_dir,
                     topology_file: PathBuf::from(topology_file),
                     key_file,
@@ -829,7 +835,8 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                     signed_atomic_swap_transaction_json: None,
                     signed_escrow_transaction_json: None,
                     required_parent: None,
-                })?;
+                },
+            )?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {
                 format!("transport peer certified mempool round serialization failed: {error}")
             })?;
@@ -846,7 +853,10 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
             let proposal_key_file = flag_value(flags, "--proposal-key-file").map(PathBuf::from);
             let artifact_dir =
                 PathBuf::from(flag_value(flags, "--artifact-dir").ok_or("missing --artifact-dir")?);
-            let ops_file = match (flag_value(flags, "--ops-file"), flag_value(flags, "--bundle")) {
+            let ops_file = match (
+                flag_value(flags, "--ops-file"),
+                flag_value(flags, "--bundle"),
+            ) {
                 (Some(_), Some(_)) => {
                     return Err("use only one of --ops-file or --bundle".to_string());
                 }
@@ -862,7 +872,8 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                             .map(PathBuf::from),
                         finalizer_key_file: flag_value(flags, "--finalizer-key-file")
                             .map(PathBuf::from),
-                        claimer_key_file: flag_value(flags, "--claimer-key-file").map(PathBuf::from),
+                        claimer_key_file: flag_value(flags, "--claimer-key-file")
+                            .map(PathBuf::from),
                         owner_key_file: flag_value(flags, "--owner-key-file").map(PathBuf::from),
                         include_deposit_claim: !flag_present(flags, "--skip-deposit-claim"),
                         overwrite: flag_present(flags, "--overwrite"),

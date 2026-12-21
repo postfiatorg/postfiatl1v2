@@ -1,6 +1,6 @@
 mod owned_objects {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     fn owner() -> String {
         "ab".repeat(1952)
@@ -107,16 +107,26 @@ mod owned_objects {
     #[cfg(feature = "new-devnet-accounts")]
     #[test]
     fn inventory_rpc_accepts_the_exact_everyday_public_key_width() {
-        let request = owned_objects_request("account-inventory", OwnedObjectsParams {
-            owner_public_key_hex: "ab".repeat(postfiat_types::root_accounts::EVERYDAY.public_key_len()),
-            asset: None, limit: None, cursor: None, omit_owner_keys: true,
-            include_inventory_revision: false,
-        });
+        let request = owned_objects_request(
+            "account-inventory",
+            OwnedObjectsParams {
+                owner_public_key_hex: "ab"
+                    .repeat(postfiat_types::root_accounts::EVERYDAY.public_key_len()),
+                asset: None,
+                limit: None,
+                cursor: None,
+                omit_owner_keys: true,
+                include_inventory_revision: false,
+            },
+        );
         validate_request(&request, None, Some(RpcRequestKind::OwnedObjects)).unwrap();
-        let successor = request.clone().with_param_value("owner_public_key_hex",
-            string_value("ab".repeat(postfiat_types::root_accounts::SUCCESSOR.public_key_len())));
+        let successor = request.clone().with_param_value(
+            "owner_public_key_hex",
+            string_value("ab".repeat(postfiat_types::root_accounts::SUCCESSOR.public_key_len())),
+        );
         validate_request(&successor, None, Some(RpcRequestKind::OwnedObjects)).unwrap();
-        let invalid = request.with_param_value("owner_public_key_hex", string_value("ab".repeat(2593)));
+        let invalid =
+            request.with_param_value("owner_public_key_hex", string_value("ab".repeat(2593)));
         assert!(validate_request(&invalid, None, Some(RpcRequestKind::OwnedObjects)).is_err());
     }
 
@@ -165,7 +175,12 @@ mod owned_objects {
 
     #[test]
     fn accepts_the_cursor_and_owner_key_omission_in_a_request() {
-        let cursor = format!("ooc2.{}.-.{}.505654.{}.1", "aa".repeat(16), "cc".repeat(32), "01".repeat(32));
+        let cursor = format!(
+            "ooc2.{}.-.{}.505654.{}.1",
+            "aa".repeat(16),
+            "cc".repeat(32),
+            "01".repeat(32)
+        );
         let raw = RpcRequest::empty("owned-objects-raw", METHOD_OWNED_OBJECTS)
             .with_param_value("owner_public_key_hex", string_value(owner()))
             .with_param_value("cursor", string_value(cursor.clone()))
@@ -189,7 +204,12 @@ mod owned_objects {
 
     #[test]
     fn builds_a_continuation_request_with_the_typed_params() {
-        let cursor = format!("ooc2.{}.-.{}.505654.{}.1", "aa".repeat(16), "cc".repeat(32), "01".repeat(32));
+        let cursor = format!(
+            "ooc2.{}.-.{}.505654.{}.1",
+            "aa".repeat(16),
+            "cc".repeat(32),
+            "01".repeat(32)
+        );
         let request = owned_objects_request(
             "owned-objects-next",
             OwnedObjectsParams {
@@ -203,7 +223,8 @@ mod owned_objects {
         );
         assert_eq!(request.params["cursor"], json!(cursor));
         assert_eq!(request.params["omit_owner_keys"], json!(true));
-        validate_request(&request, None, Some(RpcRequestKind::OwnedObjects)).expect("typed request");
+        validate_request(&request, None, Some(RpcRequestKind::OwnedObjects))
+            .expect("typed request");
         let first = owned_objects_request(
             "owned-objects-first",
             OwnedObjectsParams {
@@ -225,7 +246,11 @@ mod owned_objects {
         missing.as_object_mut().unwrap().remove("view_digest");
         assert_eq!(rejected_field(missing), "view_digest");
         assert_eq!(
-            rejected_field(with(paged_fixture(), "/view_digest", json!("CC".repeat(32)))),
+            rejected_field(with(
+                paged_fixture(),
+                "/view_digest",
+                json!("CC".repeat(32))
+            )),
             "view_digest"
         );
     }
@@ -313,9 +338,21 @@ mod owned_objects {
     #[test]
     fn accepts_mixed_case_identifiers() {
         let report = with(fixture(), "/owner_public_key_hex", json!("AB".repeat(1952)));
-        let report = with(report, "/objects/0/owner_pubkey_hex", json!("AB".repeat(1952)));
-        let report = with(report, "/objects/1/owner_pubkey_hex", json!("AB".repeat(1952)));
-        let report = with(report, "/objects/2/owner_pubkey_hex", json!("AB".repeat(1952)));
+        let report = with(
+            report,
+            "/objects/0/owner_pubkey_hex",
+            json!("AB".repeat(1952)),
+        );
+        let report = with(
+            report,
+            "/objects/1/owner_pubkey_hex",
+            json!("AB".repeat(1952)),
+        );
+        let report = with(
+            report,
+            "/objects/2/owner_pubkey_hex",
+            json!("AB".repeat(1952)),
+        );
         let report = with(report, "/objects/2/id", json!("0A".repeat(32)));
         validate(&report).expect("mixed-case hex");
     }
@@ -356,7 +393,11 @@ mod owned_objects {
 
     #[test]
     fn rejects_objects_owned_by_someone_else() {
-        let report = with(fixture(), "/objects/1/owner_pubkey_hex", json!("cd".repeat(1952)));
+        let report = with(
+            fixture(),
+            "/objects/1/owner_pubkey_hex",
+            json!("cd".repeat(1952)),
+        );
         assert_eq!(rejected_field(report), "objects[1].owner_pubkey_hex");
     }
 
@@ -410,7 +451,12 @@ mod owned_objects {
 
     // --- request binding (validate_owned_objects_response) ---
 
-    fn request_for(id: &str, owner: String, asset: Option<&str>, limit: Option<usize>) -> RpcRequest {
+    fn request_for(
+        id: &str,
+        owner: String,
+        asset: Option<&str>,
+        limit: Option<usize>,
+    ) -> RpcRequest {
         owned_objects_request(
             id,
             OwnedObjectsParams {
@@ -426,7 +472,12 @@ mod owned_objects {
 
     #[test]
     fn binds_a_continuation_to_its_cursor_and_key_omission() {
-        let cursor = format!("ooc2.{}.-.{}.505654.{}.1", "aa".repeat(16), "cc".repeat(32), "01".repeat(32));
+        let cursor = format!(
+            "ooc2.{}.-.{}.505654.{}.1",
+            "aa".repeat(16),
+            "cc".repeat(32),
+            "01".repeat(32)
+        );
         let request = |cursor: Option<&str>, omit: bool| {
             owned_objects_request(
                 "owned-objects-1",
@@ -442,8 +493,14 @@ mod owned_objects {
         };
         let page = with(paged_fixture(), "/cursor", json!(cursor));
         bind(&page, &request(Some(&cursor), false)).expect("the page answers its cursor");
-        assert_eq!(bind_rejected_field(&paged_fixture(), &request(Some(&cursor), false)), "cursor");
-        assert_eq!(bind_rejected_field(&page, &request(Some(&cursor), true)), "owner_keys_omitted");
+        assert_eq!(
+            bind_rejected_field(&paged_fixture(), &request(Some(&cursor), false)),
+            "cursor"
+        );
+        assert_eq!(
+            bind_rejected_field(&page, &request(Some(&cursor), true)),
+            "owner_keys_omitted"
+        );
     }
 
     fn bind(report: &Value, request: &RpcRequest) -> Result<(), RpcResponseValidationError> {
@@ -462,8 +519,11 @@ mod owned_objects {
 
     #[test]
     fn binds_reports_to_their_matching_requests() {
-        bind(&fixture(), &request_for("owned-objects-1", owner(), None, None))
-            .expect("no-filter request, node default limit");
+        bind(
+            &fixture(),
+            &request_for("owned-objects-1", owner(), None, None),
+        )
+        .expect("no-filter request, node default limit");
         bind(
             &fixture(),
             &request_for("owned-objects-1", owner(), None, Some(2048)),
@@ -480,7 +540,10 @@ mod owned_objects {
         )
         .expect("asset-filtered request");
         let mut absent_asset = fixture();
-        absent_asset.as_object_mut().expect("object").remove("asset");
+        absent_asset
+            .as_object_mut()
+            .expect("object")
+            .remove("asset");
         bind(
             &absent_asset,
             &request_for("owned-objects-1", owner(), None, None),
@@ -511,15 +574,24 @@ mod owned_objects {
         // Filtered USDX report against a PFT request.
         let request_pft = request_for("owned-objects-1", owner(), Some("PFT"), None);
         assert!(validate(&filtered_fixture()).is_ok());
-        assert_eq!(bind_rejected_field(&filtered_fixture(), &request_pft), "asset");
+        assert_eq!(
+            bind_rejected_field(&filtered_fixture(), &request_pft),
+            "asset"
+        );
         // Filtered report against a no-filter request.
         let request_none = request_for("owned-objects-1", owner(), None, None);
-        assert_eq!(bind_rejected_field(&filtered_fixture(), &request_none), "asset");
+        assert_eq!(
+            bind_rejected_field(&filtered_fixture(), &request_none),
+            "asset"
+        );
         // No-filter report (asset null, or absent) against a filtered request.
         let request_usdx = request_for("owned-objects-1", owner(), Some("USDX"), None);
         assert_eq!(bind_rejected_field(&fixture(), &request_usdx), "asset");
         let mut absent_asset = fixture();
-        absent_asset.as_object_mut().expect("object").remove("asset");
+        absent_asset
+            .as_object_mut()
+            .expect("object")
+            .remove("asset");
         assert_eq!(bind_rejected_field(&absent_asset, &request_usdx), "asset");
     }
 
@@ -666,7 +738,11 @@ mod owned_objects {
         assert!(validate(&no_incarnation).is_ok());
         for bad in [json!("0F".repeat(16)), json!("0f".repeat(15)), json!(7)] {
             assert_eq!(
-                rejected_field(with(revision_fixture(), "/inventory_revision/incarnation", bad)),
+                rejected_field(with(
+                    revision_fixture(),
+                    "/inventory_revision/incarnation",
+                    bad
+                )),
                 "inventory_revision.incarnation"
             );
         }
@@ -679,7 +755,11 @@ mod owned_objects {
         );
         assert!(validate(&unavailable).is_ok());
         assert_eq!(
-            rejected_field(with(unavailable.clone(), "/inventory_revision_unavailable", json!(""))),
+            rejected_field(with(
+                unavailable.clone(),
+                "/inventory_revision_unavailable",
+                json!("")
+            )),
             "inventory_revision_unavailable"
         );
         let mut both = revision_fixture();

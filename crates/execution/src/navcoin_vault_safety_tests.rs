@@ -450,10 +450,7 @@ fn split_redemption_never_pays_out_more_than_paid_in_sweep() {
 fn nav_valuation_scale_v1_strict_fixes_precision_bug_and_rejects_unknown_units() {
     // Direct unit checks on `valuation_unit_scale_strict`.
     assert_eq!(valuation_unit_scale_strict("usd_1e6").unwrap(), 1_000_000);
-    assert_eq!(
-        valuation_unit_scale_strict("USD_1E8").unwrap(),
-        100_000_000
-    );
+    assert_eq!(valuation_unit_scale_strict("USD_1E8").unwrap(), 100_000_000);
     assert_eq!(valuation_unit_scale_strict("usd_1e0").unwrap(), 1);
     assert_eq!(valuation_unit_scale_strict("usdc").unwrap(), 1_000_000);
     assert_eq!(valuation_unit_scale_strict("USDC").unwrap(), 1_000_000);
@@ -583,7 +580,8 @@ fn nav_valuation_scale_v1_strict_fixes_precision_bug_and_rejects_unknown_units()
         assert_eq!(err.0, "invalid_nav_valuation_unit");
 
         let overlay_err =
-            vault_bridge_atoms_to_nav_value_with_mode(1_000_000, nav_u, set_u, 6, true).unwrap_err();
+            vault_bridge_atoms_to_nav_value_with_mode(1_000_000, nav_u, set_u, 6, true)
+                .unwrap_err();
         assert_eq!(overlay_err.0, "invalid_nav_valuation_unit");
     }
 
@@ -645,22 +643,24 @@ fn nav_reserve_overlay_respects_navcoin_valuation_scale_v1_activation() {
     ledger.asset_definitions.push(settlement_def.clone());
     ledger.nav_assets.push(nav_asset.clone());
     ledger.nav_assets.push(settlement_nav);
-    ledger.vault_bridge_bucket_states.push(VaultBridgeBucketState {
-        bucket_id: bucket_id.clone(),
-        asset_id: settlement_def.asset_id.clone(),
-        source_domain: "solana:mainnet".to_string(),
-        policy_hash: "cc".repeat(48),
-        gross_receipt_atoms: 5_000_000,
-        counted_value_atoms: 5_000_000,
-        nav_subscription_allocations_atoms: 5_000_000,
-        redemption_queue_atoms: 0,
-        outstanding_vault_bridge_atoms: 0,
-        other_allocations_atoms: 0,
-        impairment_factor_bps: 10_000,
-        status: VAULT_BRIDGE_BUCKET_STATUS_ACTIVE.to_string(),
-        last_packet_epoch: 1,
-        last_updated_height: 1,
-    });
+    ledger
+        .vault_bridge_bucket_states
+        .push(VaultBridgeBucketState {
+            bucket_id: bucket_id.clone(),
+            asset_id: settlement_def.asset_id.clone(),
+            source_domain: "solana:mainnet".to_string(),
+            policy_hash: "cc".repeat(48),
+            gross_receipt_atoms: 5_000_000,
+            counted_value_atoms: 5_000_000,
+            nav_subscription_allocations_atoms: 5_000_000,
+            redemption_queue_atoms: 0,
+            outstanding_vault_bridge_atoms: 0,
+            other_allocations_atoms: 0,
+            impairment_factor_bps: 10_000,
+            status: VAULT_BRIDGE_BUCKET_STATUS_ACTIVE.to_string(),
+            last_packet_epoch: 1,
+            last_updated_height: 1,
+        });
     ledger.vault_bridge_receipts.push(VaultBridgeReceipt {
         receipt_id: receipt_id.clone(),
         asset_id: settlement_def.asset_id.clone(),

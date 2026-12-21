@@ -80,7 +80,10 @@ fn validate_governance_agent_implementation_work_item(
         "implementation authorization_plan_id",
         &work_item.authorization_plan_id,
     )?;
-    validate_governance_text_id("implementation queue_decision_id", &work_item.queue_decision_id)?;
+    validate_governance_text_id(
+        "implementation queue_decision_id",
+        &work_item.queue_decision_id,
+    )?;
     validate_governance_text_id("implementation scope", &work_item.scope)?;
     if work_item.work_item_id != GOVERNANCE_AGENT_DGA_200_WORK_ITEM_ID
         || work_item.work_package_id != GOVERNANCE_AGENT_DGA_200_WORK_PACKAGE_ID
@@ -109,8 +112,7 @@ fn validate_governance_agent_implementation_work_item(
         "implementation forbidden_actions",
         &work_item.forbidden_actions,
     )?;
-    let touched_surfaces_authorized =
-        governance_agent_touched_surfaces_authorized(work_item)?;
+    let touched_surfaces_authorized = governance_agent_touched_surfaces_authorized(work_item)?;
     let forbidden_actions_bound =
         governance_agent_required_forbidden_actions_bound(&work_item.forbidden_actions);
     let live_actions_forbidden =
@@ -160,12 +162,20 @@ fn governance_agent_touched_surfaces_authorized(
 ) -> io::Result<bool> {
     for pattern in &work_item.allowed_surfaces {
         if let Some((prefix, suffix)) = pattern.split_once('*') {
-            if prefix.is_empty() || !prefix.contains('/') || suffix.contains('*')
-                || pattern.contains('?') || pattern.contains('[') || pattern.contains(']')
-                || pattern.split('/').any(|part| matches!(part, "" | "." | ".."))
+            if prefix.is_empty()
+                || !prefix.contains('/')
+                || suffix.contains('*')
+                || pattern.contains('?')
+                || pattern.contains('[')
+                || pattern.contains(']')
+                || pattern
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".."))
             {
-                return Err(io::Error::new(io::ErrorKind::InvalidData,
-                    "implementation allowed surface has an unrestricted or ambiguous wildcard"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "implementation allowed surface has an unrestricted or ambiguous wildcard",
+                ));
             }
         }
     }
@@ -289,9 +299,7 @@ fn governance_agent_rollback_or_noop_fallback_defined(fallback: &str) -> bool {
         && fallback.contains("authority")
 }
 
-pub fn governance_agent_canonical_json_bytes(
-    value: &serde_json::Value,
-) -> io::Result<Vec<u8>> {
+pub fn governance_agent_canonical_json_bytes(value: &serde_json::Value) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     write_governance_agent_canonical_json(value, &mut output)?;
     Ok(output)
@@ -333,7 +341,9 @@ pub fn governance_agent_round_seed_input_from_optional_parts(
     }
 }
 
-fn build_governance_agent_model_request(agent_dir: &Path) -> io::Result<GovernanceAgentModelRequest> {
+fn build_governance_agent_model_request(
+    agent_dir: &Path,
+) -> io::Result<GovernanceAgentModelRequest> {
     build_governance_agent_model_request_with_seed(
         agent_dir,
         default_governance_agent_round_seed_input(),
@@ -369,12 +379,16 @@ fn build_governance_agent_model_request_with_seed(
     let valid_fixture_path = agent_dir.join("fixtures/valid_ruleset.json");
     let valid_fixture =
         read_governance_agent_json_value(&valid_fixture_path, "valid governance ruleset fixture")?;
-    let valid_fixture_hash = validation.valid_fixture.canonical_hash.clone().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "valid governance ruleset fixture did not produce a canonical hash",
-        )
-    })?;
+    let valid_fixture_hash = validation
+        .valid_fixture
+        .canonical_hash
+        .clone()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "valid governance ruleset fixture did not produce a canonical hash",
+            )
+        })?;
     let statements = governance_agent_request_statements(agent_dir, &validation.statement_hashes)?;
     let runtime_manifest = governance_agent_runtime_manifest();
     let output_contract = governance_agent_output_contract();
@@ -448,8 +462,11 @@ fn validate_governance_agent_source_bundle(
         "architecture_statement.md",
         "architecture_statement",
     )?;
-    let objective =
-        hash_governance_agent_statement(agent_dir, "objective_statement.md", "objective_statement")?;
+    let objective = hash_governance_agent_statement(
+        agent_dir,
+        "objective_statement.md",
+        "objective_statement",
+    )?;
     let constraints = hash_governance_agent_statement(
         agent_dir,
         "constitutional_constraints.md",
@@ -470,11 +487,8 @@ fn validate_governance_agent_source_bundle(
     )?;
 
     let valid_fixture_path = agent_dir.join("fixtures/valid_ruleset.json");
-    let valid_fixture = validate_governance_agent_fixture(
-        "valid_ruleset",
-        &valid_fixture_path,
-        true,
-    )?;
+    let valid_fixture =
+        validate_governance_agent_fixture("valid_ruleset", &valid_fixture_path, true)?;
     let valid_fixture_hash = valid_fixture.canonical_hash.clone().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -483,7 +497,10 @@ fn validate_governance_agent_source_bundle(
     })?;
 
     let invalid_fixture_paths = [
-        ("prose_only", agent_dir.join("fixtures/invalid/prose_only.txt")),
+        (
+            "prose_only",
+            agent_dir.join("fixtures/invalid/prose_only.txt"),
+        ),
         (
             "unknown_field",
             agent_dir.join("fixtures/invalid/unknown_field.json"),
@@ -577,7 +594,8 @@ fn governance_agent_request_statements(
 }
 
 fn governance_agent_validator_evidence_field_registry_path(agent_dir: &Path) -> PathBuf {
-    let repo_relative = PathBuf::from(DEFAULT_GOVERNANCE_AGENT_VALIDATOR_EVIDENCE_FIELD_REGISTRY_FILE);
+    let repo_relative =
+        PathBuf::from(DEFAULT_GOVERNANCE_AGENT_VALIDATOR_EVIDENCE_FIELD_REGISTRY_FILE);
     if repo_relative.exists() {
         return repo_relative;
     }
@@ -586,7 +604,8 @@ fn governance_agent_validator_evidence_field_registry_path(agent_dir: &Path) -> 
         .and_then(Path::parent)
         .and_then(Path::parent)
     {
-        let candidate = repo_root.join(DEFAULT_GOVERNANCE_AGENT_VALIDATOR_EVIDENCE_FIELD_REGISTRY_FILE);
+        let candidate =
+            repo_root.join(DEFAULT_GOVERNANCE_AGENT_VALIDATOR_EVIDENCE_FIELD_REGISTRY_FILE);
         if candidate.exists() {
             return candidate;
         }
@@ -748,10 +767,7 @@ fn validate_governance_agent_round_seed_input(
             "governance agent round seed schema is unsupported",
         ));
     }
-    validate_governance_agent_hash_hex(
-        "cobalt_certificate_hash",
-        &input.cobalt_certificate_hash,
-    )?;
+    validate_governance_agent_hash_hex("cobalt_certificate_hash", &input.cobalt_certificate_hash)?;
     validate_governance_text_id("round_id", &input.round_id)?;
     validate_governance_text_id("round_domain", &input.domain)?;
     Ok(())
@@ -1116,9 +1132,7 @@ fn validate_governance_agent_fixture(
     }
 }
 
-fn read_governance_ruleset_file(
-    path: &Path,
-) -> io::Result<(serde_json::Value, GovernanceRuleset)> {
+fn read_governance_ruleset_file(path: &Path) -> io::Result<(serde_json::Value, GovernanceRuleset)> {
     let raw = read_bounded_json_text_file(path, "governance ruleset")?;
     validate_governance_ruleset_text_with_ruleset(&raw)
 }
@@ -1656,9 +1670,17 @@ fn validate_governance_agent_guarded_apply_candidate(
             "guarded-apply candidate mutation_count mismatch",
         ));
     }
-    if candidate.previous_validators.iter().collect::<BTreeSet<_>>().len()
+    if candidate
+        .previous_validators
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .len()
         != candidate.previous_validators.len()
-        || candidate.new_validators.iter().collect::<BTreeSet<_>>().len()
+        || candidate
+            .new_validators
+            .iter()
+            .collect::<BTreeSet<_>>()
+            .len()
             != candidate.new_validators.len()
     {
         return Err(io::Error::new(
@@ -1727,7 +1749,8 @@ fn validate_governance_agent_guarded_apply_candidate(
             "guarded-apply candidate failed linkedness",
         ));
     }
-    if hard_caps.rollback_required && (!candidate.rollback_required || !candidate.rollback_drill_required)
+    if hard_caps.rollback_required
+        && (!candidate.rollback_required || !candidate.rollback_drill_required)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1785,10 +1808,12 @@ fn governance_agent_gate_9_5_rejection_checks(
     hard_caps: &GovernanceAgentGuardedApplyHardCaps,
 ) -> io::Result<Vec<GovernanceAgentGuardedApplyRejectionCheck>> {
     let mut more_than_one_add = valid.clone();
-    more_than_one_add.mutations.push(GovernanceAgentRegistryMutation {
-        operation: VALIDATOR_REGISTRY_OP_ADMIT.to_string(),
-        subject_node_id: "validator-4".to_string(),
-    });
+    more_than_one_add
+        .mutations
+        .push(GovernanceAgentRegistryMutation {
+            operation: VALIDATOR_REGISTRY_OP_ADMIT.to_string(),
+            subject_node_id: "validator-4".to_string(),
+        });
     more_than_one_add.mutation_count = more_than_one_add.mutations.len();
     more_than_one_add.candidate_hash =
         governance_agent_guarded_apply_candidate_hash(&more_than_one_add)?;
@@ -1820,11 +1845,7 @@ fn governance_agent_gate_9_5_rejection_checks(
             &more_than_one_add,
             hard_caps,
         ),
-        governance_agent_gate_9_5_rejection_check(
-            "routine_removal",
-            &routine_removal,
-            hard_caps,
-        ),
+        governance_agent_gate_9_5_rejection_check("routine_removal", &routine_removal, hard_caps),
         governance_agent_gate_9_5_rejection_check(
             "linkedness_failure",
             &linkedness_failure,

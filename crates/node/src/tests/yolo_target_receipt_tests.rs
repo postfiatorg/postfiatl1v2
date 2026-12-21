@@ -225,17 +225,26 @@ fn qualify_yolo_four_validator_chain(fixture_json: &str) {
         let validator = format!("validator-{i}");
         let authorization_file = primary.join(format!("{validator}.yolo-authorization.json"));
         sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
-            data_dir: primary.clone(), amendment_file: amendment.clone(), validator: validator.clone(),
+            data_dir: primary.clone(),
+            amendment_file: amendment.clone(),
+            validator: validator.clone(),
             validator_key_file: primary.join(format!("{validator}.validator_keys.json")),
-            proposal_slot: 1, expires_at_height: 20, authorization_file: authorization_file.clone(),
-        }).unwrap();
+            proposal_slot: 1,
+            expires_at_height: 20,
+            authorization_file: authorization_file.clone(),
+        })
+        .unwrap();
         authorizations.push(authorization_file);
     }
     let signed_amendment = primary.join("yolo-activation-signed.json");
     assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
-        data_dir: primary.clone(), amendment_file: amendment, authorization_files: authorizations,
-        proposal_slot: 1, output_file: signed_amendment.clone(),
-    }).unwrap();
+        data_dir: primary.clone(),
+        amendment_file: amendment,
+        authorization_files: authorizations,
+        proposal_slot: 1,
+        output_file: signed_amendment.clone(),
+    })
+    .unwrap();
     let governance_batch = primary.join("activation-batch.json");
     create_governance_batch(GovernanceBatchOptions {
         data_dir: primary.clone(),
@@ -343,7 +352,11 @@ fn qualify_yolo_four_validator_chain(fixture_json: &str) {
                 asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
             );
             assert!(!receipt.accepted);
-            let expected = if height == 3 { "yolo_run_inactive" } else { "duplicate_yolo_receipt" };
+            let expected = if height == 3 {
+                "yolo_run_inactive"
+            } else {
+                "duplicate_yolo_receipt"
+            };
             assert_eq!(receipt.code, expected);
         }
         if height == 4 {
@@ -364,7 +377,10 @@ fn qualify_yolo_four_validator_chain(fixture_json: &str) {
         // five certified rounds across activation and the duplicate attempt.
         if matches!(height, 3 | 5) {
             let error = certify(height, BATCH_KIND_TRANSPARENT, path.clone()).unwrap_err();
-            assert_eq!(error.to_string(), "cannot propose a rejected SP1 transaction");
+            assert_eq!(
+                error.to_string(),
+                "cannot propose a rejected SP1 transaction"
+            );
             assert_eq!(store.read_ledger().unwrap(), ledger);
             path = primary.join(format!("transfer-{height}.batch.json"));
             create_transfer_batch(BatchTransferOptions {
@@ -376,7 +392,10 @@ fn qualify_yolo_four_validator_chain(fixture_json: &str) {
             })
             .unwrap();
         }
-        assert_eq!(certify(height, BATCH_KIND_TRANSPARENT, path).unwrap(), vec![true]);
+        assert_eq!(
+            certify(height, BATCH_KIND_TRANSPARENT, path).unwrap(),
+            vec![true]
+        );
     }
     let expected = store.read_ledger().unwrap();
     assert_eq!(expected.yolo_target_receipts.len(), 1);

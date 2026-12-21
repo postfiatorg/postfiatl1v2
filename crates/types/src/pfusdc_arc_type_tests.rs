@@ -96,7 +96,10 @@ fn arc_finality_state_advances_once_and_rejects_replay_or_wrong_route() {
         .expect("live corrected proof advances the bootstrap");
     assert_eq!(state.latest_block_height, 59_335_780);
     assert_eq!(state.latest_block_hash, values.arc_block_hash);
-    assert!(state.verify_and_advance(&values).is_err(), "replay is stale");
+    assert!(
+        state.verify_and_advance(&values).is_err(),
+        "replay is stale"
+    );
 
     let mut wrong_route = corrected_arc_public_values();
     wrong_route.route_id = "00".repeat(32);
@@ -109,7 +112,9 @@ fn arc_finality_state_advances_once_and_rejects_replay_or_wrong_route() {
 fn arc_finality_admits_same_block_and_older_deposits_without_moving_backwards() {
     let first = corrected_arc_public_values();
     let mut state = corrected_arc_bootstrap();
-    state.verify_and_admit(&first).expect("a newer block advances finality");
+    state
+        .verify_and_admit(&first)
+        .expect("a newer block advances finality");
     assert_eq!(state.latest_block_height, first.arc_block_height);
     assert_eq!(state.latest_block_hash, first.arc_block_hash);
     let pinned = state.clone();
@@ -122,8 +127,13 @@ fn arc_finality_admits_same_block_and_older_deposits_without_moving_backwards() 
         state.clone().verify_and_advance(&same_block).is_err(),
         "the historical rule still refuses the pinned block"
     );
-    state.verify_and_admit(&same_block).expect("same-block deposit is admitted");
-    assert_eq!(state, pinned, "a settled block does not move the pinned state");
+    state
+        .verify_and_admit(&same_block)
+        .expect("same-block deposit is admitted");
+    assert_eq!(
+        state, pinned,
+        "a settled block does not move the pinned state"
+    );
 
     // An older deposit that arrives after the newer block.
     let mut older = first.clone();
@@ -132,7 +142,9 @@ fn arc_finality_admits_same_block_and_older_deposits_without_moving_backwards() 
     older.arc_block_height -= 7;
     older.arc_block_hash = "b3".repeat(32);
     assert!(state.clone().verify_and_advance(&older).is_err());
-    state.verify_and_admit(&older).expect("older deposit under the pinned validator set");
+    state
+        .verify_and_admit(&older)
+        .expect("older deposit under the pinned validator set");
     assert_eq!(state, pinned, "the pinned height never decreases");
 
     // A newer block still advances, and the height only grows.
@@ -142,7 +154,9 @@ fn arc_finality_admits_same_block_and_older_deposits_without_moving_backwards() 
     state.verify_and_admit(&newer).expect("newer block");
     assert_eq!(state.latest_block_height, first.arc_block_height + 3);
     assert_eq!(state.latest_block_hash, newer.arc_block_hash);
-    state.verify_and_admit(&first).expect("the earlier block is now a settled one");
+    state
+        .verify_and_admit(&first)
+        .expect("the earlier block is now a settled one");
     assert_eq!(state.latest_block_height, first.arc_block_height + 3);
 }
 
@@ -180,14 +194,19 @@ fn arc_finality_refuses_settled_blocks_outside_the_pinned_validator_set() {
     let mut wrong_route = first.clone();
     wrong_route.route_id = "00".repeat(32);
     assert!(state.verify_and_admit(&wrong_route).is_err());
-    assert_eq!(state, pinned, "a refused proof never changes the pinned state");
+    assert_eq!(
+        state, pinned,
+        "a refused proof never changes the pinned state"
+    );
 
     // After a rotation the old set no longer signs admissible blocks.
     let mut rotation = first.clone();
     rotation.arc_block_height += 1;
     rotation.arc_block_hash = "d6".repeat(32);
     rotation.validator_set_commitment_out = "d7".repeat(32);
-    state.verify_and_admit(&rotation).expect("a newer block may rotate the set");
+    state
+        .verify_and_admit(&rotation)
+        .expect("a newer block may rotate the set");
     assert_eq!(state.validator_set_commitment, "d7".repeat(32));
     assert!(
         state.verify_and_admit(&first).is_err(),
@@ -207,7 +226,9 @@ fn arc_finality_admits_every_deposit_of_a_block_that_rotates_the_validator_set()
     assert_eq!(first.validator_set_commitment_in, set_a);
     first.validator_set_commitment_out = set_b.clone();
     let mut state = bootstrap.clone();
-    state.verify_and_admit(&first).expect("deposit #1 advances and rotates");
+    state
+        .verify_and_admit(&first)
+        .expect("deposit #1 advances and rotates");
     assert_eq!(state.validator_set_commitment, set_b);
     assert_eq!(
         state.latest_block_validator_set_commitment_in.as_deref(),
@@ -220,7 +241,9 @@ fn arc_finality_admits_every_deposit_of_a_block_that_rotates_the_validator_set()
     second.deposit_id = "f2".repeat(32);
     second.deposit_nonce = "f3".repeat(32);
     assert!(state.clone().verify_and_advance(&second).is_err());
-    state.verify_and_admit(&second).expect("deposit #2 of the rotating block");
+    state
+        .verify_and_admit(&second)
+        .expect("deposit #2 of the rotating block");
     assert_eq!(state, pinned, "the pinned state does not move");
 
     // Only the pinned block's exact transition is admitted at its height.
@@ -250,7 +273,9 @@ fn arc_finality_admits_every_deposit_of_a_block_that_rotates_the_validator_set()
     next.arc_block_hash = "f7".repeat(32);
     next.validator_set_commitment_in = set_b.clone();
     next.validator_set_commitment_out = set_b.clone();
-    state.verify_and_admit(&next).expect("next block under the new set");
+    state
+        .verify_and_admit(&next)
+        .expect("next block under the new set");
     assert_eq!(
         state.latest_block_validator_set_commitment_in.as_deref(),
         Some(set_b.as_str())
@@ -300,7 +325,9 @@ fn arc_finality_input_set_record_leaves_historical_states_unchanged() {
 fn arc_finality_rechecks_only_the_route_of_a_previously_admitted_deposit() {
     let first = corrected_arc_public_values();
     let mut state = corrected_arc_bootstrap();
-    state.verify_and_admit(&first).expect("admitted under set A");
+    state
+        .verify_and_admit(&first)
+        .expect("admitted under set A");
 
     // A later block rotates the validator set A -> B.
     let mut rotation = first.clone();
@@ -331,7 +358,10 @@ fn arc_finality_rechecks_only_the_route_of_a_previously_admitted_deposit() {
 fn vault_bridge_deposit_liveness_gate_is_one_way_and_earliest_wins() {
     let kind = GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT;
     let mut governance = GovernanceState::new(1);
-    assert_eq!(governance.vault_bridge_deposit_liveness_v1_activation_height(), None);
+    assert_eq!(
+        governance.vault_bridge_deposit_liveness_v1_activation_height(),
+        None
+    );
     for (id, value) in [("first", 900_u32), ("later", 1_200), ("zero", 0)] {
         let mut amendment = arc_route_amendment(&corrected_arc_profile());
         amendment.amendment_id = id.to_string();
@@ -388,7 +418,11 @@ fn arc_route_activation_rejects_each_unsigned_bootstrap_trust_change() {
         arc_finality_bootstrap: Some(corrected_arc_bootstrap()),
     };
     activation.validate().expect("authorized bootstrap");
-    for field in ["validator_set_commitment", "latest_block_hash", "latest_block_height"] {
+    for field in [
+        "validator_set_commitment",
+        "latest_block_hash",
+        "latest_block_height",
+    ] {
         let mut changed = activation.clone();
         let state = changed.arc_finality_bootstrap.as_mut().unwrap();
         match field {
@@ -396,26 +430,36 @@ fn arc_route_activation_rejects_each_unsigned_bootstrap_trust_change() {
             "latest_block_hash" => state.latest_block_hash = "cd".repeat(32),
             _ => state.latest_block_height += 1,
         }
-        state.validate().expect("changed trust state is structurally valid");
+        state
+            .validate()
+            .expect("changed trust state is structurally valid");
         assert_eq!(activation.profile, changed.profile);
         assert_eq!(activation.amendment, changed.amendment);
         assert!(changed.validate().is_err(), "{field}");
         assert!(changed.validate_for_replay().is_err(), "v2 replay: {field}");
         changed.amendment.kind = vault_bridge_arc_route_amendment_kind_v2(
-            &changed.profile, changed.arc_finality_bootstrap.as_ref().unwrap(),
-        ).unwrap();
-        changed.validate().expect("new trust state needs a new signed amendment kind");
+            &changed.profile,
+            changed.arc_finality_bootstrap.as_ref().unwrap(),
+        )
+        .unwrap();
+        changed
+            .validate()
+            .expect("new trust state needs a new signed amendment kind");
     }
 
-    let record = VaultBridgeRouteProfileRecordV1::new(&activation, activation.profile.activation_height)
-        .expect("v2 record");
+    let record =
+        VaultBridgeRouteProfileRecordV1::new(&activation, activation.profile.activation_height)
+            .expect("v2 record");
     assert_eq!(record.amendment_kind().unwrap(), activation.amendment.kind);
     let mut governance = GovernanceState::new(1);
     governance.amendments.push(activation.amendment.clone());
     governance.vault_bridge_route_profiles.push(record);
-    governance.authorized_vault_bridge_route_profile(
-        &activation.profile.asset_id, &activation.profile.profile_hash().unwrap(),
-    ).expect("new route stays resolvable after installation");
+    governance
+        .authorized_vault_bridge_route_profile(
+            &activation.profile.asset_id,
+            &activation.profile.profile_hash().unwrap(),
+        )
+        .expect("new route stays resolvable after installation");
 }
 
 #[test]
@@ -432,12 +476,19 @@ fn arc_route_v1_authorization_is_replay_only_and_keeps_historical_record_bytes()
         arc_finality_bootstrap: Some(corrected_arc_bootstrap()),
     };
     assert!(activation.validate().is_err());
-    activation.validate_for_replay().expect("historical v1 validation");
+    activation
+        .validate_for_replay()
+        .expect("historical v1 validation");
     let record = VaultBridgeRouteProfileRecordV1::new_for_replay(
-        &activation, activation.profile.activation_height,
-    ).unwrap();
+        &activation,
+        activation.profile.activation_height,
+    )
+    .unwrap();
     assert_eq!(record.amendment_kind().unwrap(), activation.amendment.kind);
-    assert!(serde_json::to_value(&record).unwrap().get("arc_bootstrap_hash").is_none());
+    assert!(serde_json::to_value(&record)
+        .unwrap()
+        .get("arc_bootstrap_hash")
+        .is_none());
 }
 
 #[test]
@@ -447,8 +498,11 @@ fn arc_deposit_free_sync_advances_pin_and_retains_rotation_for_late_deposits() {
     let old = state.validator_set_commitment.clone();
     state.validator_set_commitment = "ab".repeat(32);
     let rotation = ArcHeaderSyncV1 {
-        chain_id: state.arc_chain_id, height: state.latest_block_height + 1,
-        hash: "cd".repeat(32), validators_in: state.validator_set_commitment.clone(), validators_out: old,
+        chain_id: state.arc_chain_id,
+        height: state.latest_block_height + 1,
+        hash: "cd".repeat(32),
+        validators_in: state.validator_set_commitment.clone(),
+        validators_out: old,
     };
     state.sync_header(&rotation, true).unwrap();
     let pinned = state.clone();

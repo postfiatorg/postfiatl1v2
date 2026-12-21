@@ -120,9 +120,8 @@ mod first_release_cases {
                 Ok(()) => "accepted".to_string(),
                 Err((code, message)) => format!("{code}: {message}"),
             };
-            let digest = postfiat_types::pfusdc_ingress_proof_hash_v1(
-                &serde_json::to_vec(&ledger).unwrap(),
-            );
+            let digest =
+                postfiat_types::pfusdc_ingress_proof_hash_v1(&serde_json::to_vec(&ledger).unwrap());
             out.push((name, verdict, digest));
         };
         run("r8_burn", revision_8(), 300_000, WALLET);

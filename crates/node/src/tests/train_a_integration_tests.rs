@@ -10,10 +10,10 @@ use postfiat_types::{
     FastPayOperationKindV1, FastPayOrderRecoveryV1, FastPayRecoveryCommitteeV1,
     FastPayRecoveryDecisionV1, FastPayVersionFenceV1, Genesis, GovernanceAmendment,
     GovernanceState, LedgerState, NftCollectionPolicyV1, NftDefinition, OwnedObject,
-    OwnedObjectRef, OwnedOutputSpec, OwnedTransferCertificateV3, OwnedTransferOrderV3,
-    PaymentMemo, ShieldedState, FASTPAY_ORDER_RECOVERY_SCHEMA_V1,
-    FASTPAY_VERSION_FENCE_SCHEMA_V1, GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
-    MAX_OWNED_OBJECTS_GLOBAL_V2, MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP,
+    OwnedObjectRef, OwnedOutputSpec, OwnedTransferCertificateV3, OwnedTransferOrderV3, PaymentMemo,
+    ShieldedState, FASTPAY_ORDER_RECOVERY_SCHEMA_V1, FASTPAY_VERSION_FENCE_SCHEMA_V1,
+    GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT, MAX_OWNED_OBJECTS_GLOBAL_V2,
+    MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP,
 };
 
 use super::super::*;
@@ -258,7 +258,9 @@ fn train_a_fastpay_fee_quote_and_bridge_hold_read_rpcs() {
         veto_until_height: 0,
         paused: false,
     });
-    store.write_governance(&governance).expect("write governance");
+    store
+        .write_governance(&governance)
+        .expect("write governance");
 
     let active_quote = fastpay_fee_quote(FastPayFeeQuoteOptions {
         data_dir: dir.clone(),
@@ -592,12 +594,15 @@ fn train_a_account_tx_v6_fastpay_rows_and_tx_order_hash_lookup() {
     drop(tx_store);
 
     // 1) Rebuild account_tx disk index (v6) and verify schema version!
-    let build_report =
-        rebuild_account_tx_index(AccountTxIndexOptions { data_dir: dir.clone() })
-            .expect("rebuild account_tx v6 index");
+    let build_report = rebuild_account_tx_index(AccountTxIndexOptions {
+        data_dir: dir.clone(),
+    })
+    .expect("rebuild account_tx v6 index");
     assert_eq!(build_report.indexed_row_count, 2);
-    let idx_status = account_tx_index_status(AccountTxIndexOptions { data_dir: dir.clone() })
-        .expect("account_tx_index_status");
+    let idx_status = account_tx_index_status(AccountTxIndexOptions {
+        data_dir: dir.clone(),
+    })
+    .expect("account_tx_index_status");
     assert_eq!(idx_status.indexed_row_count, 2);
 
     // 2) Recipient sees 1 row (fastpay_transfer, amount 2500, fee 1028, order_hash, memos!).
@@ -613,7 +618,10 @@ fn train_a_account_tx_v6_fastpay_rows_and_tx_order_hash_lookup() {
     let row = &recipient_history.rows[0];
     assert_eq!(row.tx_id, order_hash);
     assert_eq!(row.order_hash.as_deref(), Some(order_hash.as_str()));
-    assert_eq!(row.certificate_digest.as_deref(), Some(cert_digest.as_str()));
+    assert_eq!(
+        row.certificate_digest.as_deref(),
+        Some(cert_digest.as_str())
+    );
     assert_eq!(
         row.fastpay_lock_id.as_deref(),
         Some(order.recovery.lock_id.as_str())
@@ -644,7 +652,9 @@ fn train_a_account_tx_v6_fastpay_rows_and_tx_order_hash_lookup() {
     assert!(sender_history
         .rows
         .iter()
-        .any(|r| r.tx_role.as_deref() == Some("fastpay_self_transfer") && r.fill_index == Some(1) && r.fee == 0));
+        .any(|r| r.tx_role.as_deref() == Some("fastpay_self_transfer")
+            && r.fill_index == Some(1)
+            && r.fee == 0));
 
     // 4) `tx` lookup by canonical `order_hash` resolves via `fastpay_order_v1\0` index!
     let finality = tx_finality(TxFinalityQueryOptions {
@@ -698,15 +708,9 @@ fn train_a_state_commitment_commits_new_maps_only_when_non_empty() {
         clawback_enabled: true,
     });
 
-    let base_root = replicated_state_root(
-        &genesis,
-        &governance,
-        &base_ledger,
-        &[],
-        &shielded,
-        &bridge,
-    )
-    .expect("base root");
+    let base_root =
+        replicated_state_root(&genesis, &governance, &base_ledger, &[], &shielded, &bridge)
+            .expect("base root");
 
     // Adding a bridge hold MUST change the state root.
     let mut with_hold = base_ledger.clone();
@@ -752,8 +756,15 @@ fn train_a_state_commitment_commits_new_maps_only_when_non_empty() {
     with_tombstone.used_nft_serials.insert("aa".repeat(48), 10);
     assert_ne!(
         base_root,
-        replicated_state_root(&genesis, &governance, &with_tombstone, &[], &shielded, &bridge)
-            .expect("tombstone root")
+        replicated_state_root(
+            &genesis,
+            &governance,
+            &with_tombstone,
+            &[],
+            &shielded,
+            &bridge
+        )
+        .expect("tombstone root")
     );
 
     let mut with_revoked = base_ledger.clone();
@@ -762,7 +773,14 @@ fn train_a_state_commitment_commits_new_maps_only_when_non_empty() {
         .insert("bb".repeat(48), 10);
     assert_ne!(
         base_root,
-        replicated_state_root(&genesis, &governance, &with_revoked, &[], &shielded, &bridge)
-            .expect("revoked permit root")
+        replicated_state_root(
+            &genesis,
+            &governance,
+            &with_revoked,
+            &[],
+            &shielded,
+            &bridge
+        )
+        .expect("revoked permit root")
     );
 }

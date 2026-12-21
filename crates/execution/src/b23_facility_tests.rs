@@ -1,5 +1,8 @@
-use crate::tests::{fixture_address, fixture_algorithm, fixture_account, fixture_genesis, fixture_public, fixture_sign, execute_asset_transaction_with_unverified_pftl_uniswap_fixture};
 use super::*;
+use crate::tests::{
+    execute_asset_transaction_with_unverified_pftl_uniswap_fixture, fixture_account,
+    fixture_address, fixture_algorithm, fixture_genesis, fixture_public, fixture_sign,
+};
 use postfiat_crypto_provider::*;
 use postfiat_types::*;
 
@@ -233,8 +236,8 @@ pub(crate) fn signed_asset_transaction(
         sequence,
         operation,
     };
-    let signature = fixture_sign(key_pair, &unsigned.signing_bytes())
-        .expect("sign asset transaction");
+    let signature =
+        fixture_sign(key_pair, &unsigned.signing_bytes()).expect("sign asset transaction");
     SignedAssetTransaction {
         unsigned,
         algorithm_id: fixture_algorithm().into(),
@@ -293,8 +296,8 @@ fn signed_offer_transaction(
         sequence,
         operation,
     };
-    let signature = fixture_sign(key_pair, &unsigned.signing_bytes())
-        .expect("sign offer transaction");
+    let signature =
+        fixture_sign(key_pair, &unsigned.signing_bytes()).expect("sign offer transaction");
     SignedOfferTransaction {
         unsigned,
         algorithm_id: fixture_algorithm().into(),
