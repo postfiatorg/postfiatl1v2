@@ -1,12 +1,20 @@
 'use strict';
 
 const assert = require('assert');
+const fs = require('fs');
 const net = require('net');
+const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 
 delete process.env.RPC_FLEET;
 delete process.env.LISTEN_HOST;
+
+// Every proxy subprocess writes its own outbox; one file has one writer.
+const childOutboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proposer-routing-outbox-'));
+process.on('exit', () => fs.rmSync(childOutboxDir, { recursive: true, force: true }));
+let childOutboxCount = 0;
+const nextChildOutboxPath = () => path.join(childOutboxDir, `outbox-${childOutboxCount++}.json`);
 
 const serverExports = require('./server');
 const {
@@ -252,6 +260,7 @@ function runProxySubprocessScript(env, script) {
     NAVSWAP_IDEMPOTENCY_STORE_PATH: 'off',
     NAVSWAP_RUN_STORE_PATH: 'off',
     FASTPAY_ROUTE_WARMUP_ENABLED: 'false',
+    FASTPAY_CERTIFICATE_OUTBOX_PATH: nextChildOutboxPath(),
     ...env,
   });
   return new Promise((resolve, reject) => {
@@ -642,7 +651,7 @@ function testWalletFeedAndTcpCapEnvAreValidatedAtStartup() {
   const run = (env) => spawnSync(process.execPath, ['-e', probe], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: { ...process.env, FASTPAY_CERTIFICATE_OUTBOX_PATH: nextChildOutboxPath(), ...env },
   });
 
   const interval = run({ WALLET_SUBSCRIPTION_INTERVAL_MS: 'abc' });
@@ -749,7 +758,7 @@ function testRpcTcpRequestReusesKeepAliveConnectionWhenEnabled() {
     ['-e', script],
     {
       cwd: REPO_ROOT,
-      env: { ...process.env, ENABLE_UPSTREAM_KEEPALIVE: 'true' },
+      env: { ...process.env, FASTPAY_CERTIFICATE_OUTBOX_PATH: nextChildOutboxPath(), ENABLE_UPSTREAM_KEEPALIVE: 'true' },
       encoding: 'utf8',
     },
   );
@@ -761,7 +770,7 @@ function testBooleanEnvFlagsAreValidatedAtStartup() {
   const run = (env) => spawnSync(process.execPath, ['-e', probe], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: { ...process.env, FASTPAY_CERTIFICATE_OUTBOX_PATH: nextChildOutboxPath(), ...env },
   });
 
   for (const [name, value] of [
@@ -821,7 +830,7 @@ function testBooleanEnvFlagsAreValidatedAtStartup() {
     const result = spawnSync(process.execPath, ['-e', script], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      env: { ...process.env, ENABLE_UPSTREAM_KEEPALIVE: value },
+      env: { ...process.env, FASTPAY_CERTIFICATE_OUTBOX_PATH: nextChildOutboxPath(), ENABLE_UPSTREAM_KEEPALIVE: value },
     });
     assert.strictEqual(result.status, 0, result.stderr);
     return result.stdout;
@@ -837,7 +846,7 @@ function testRouteTimingEnvIsValidatedAtStartup() {
   const run = (env) => spawnSync(process.execPath, ['-e', probe], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: { ...process.env, FASTPAY_CERTIFICATE_OUTBOX_PATH: nextChildOutboxPath(), ...env },
   });
 
   const malformed = run({ FINALITY_TCP_TIMEOUT_MS: 'abc' });
@@ -881,7 +890,7 @@ function testRemainingIntegerEnvIsValidatedAtStartup() {
   const run = (env) => spawnSync(process.execPath, ['-e', probe], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
-    env: { ...process.env, FASTPAY_ROUTE_WARMUP_ENABLED: 'false', ...env },
+    env: { ...process.env, FASTPAY_CERTIFICATE_OUTBOX_PATH: nextChildOutboxPath(), FASTPAY_ROUTE_WARMUP_ENABLED: 'false', ...env },
   });
 
   for (const [name, value, bounds] of [

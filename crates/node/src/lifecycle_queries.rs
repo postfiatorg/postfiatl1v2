@@ -1,5 +1,5 @@
 use super::*;
-use crate::mempool_pending_view::{PendingExecution, PendingStage};
+use crate::mempool_pending_view::{pending_checkpoint, PendingExecution, PendingStage};
 use zeroize::Zeroize;
 
 pub const DEFAULT_FAUCET_BALANCE: u64 = postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS;
@@ -3158,17 +3158,41 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     } else {
         PendingStage::PaymentV2
     };
+    let execution = PendingExecution {
+        genesis: &genesis,
+        block_height,
+        compatibility: asset_execution_compatibility,
+        orchard_balances: &[],
+    };
+    let mut mempool_pending_for_sender = mempool.count(&options.from);
     let quote_ledger = mempool
-        .checkpoint(
-            &ledger,
-            &PendingExecution {
-                genesis: &genesis,
-                block_height,
-                compatibility: asset_execution_compatibility,
-                orchard_balances: &[],
-            },
-            stage,
-        )
+        .checkpoint(&ledger, &execution, stage)
+        .or_else(|stale| {
+            if stale.code != "bad_sequence" {
+                return Err(stale);
+            }
+            // A block can be visible before its payments leave the mempool.
+            // Retry on a private copy, skipping only sequences already used
+            // on the base ledger. Gaps and conflicts within the list still fail.
+            let mut pending = (*mempool.state).clone();
+            let mut keep = |from: &str, sequence: u64| {
+                let used = ledger.account(from).is_some_and(|a| sequence <= a.sequence);
+                if used && from == options.from {
+                    mempool_pending_for_sender -= 1;
+                }
+                !used
+            };
+            pending
+                .pending
+                .retain(|e| keep(&e.transfer.unsigned.from, e.transfer.unsigned.sequence));
+            pending
+                .pending_payment_v2
+                .retain(|e| keep(&e.payment.unsigned.from, e.payment.unsigned.sequence));
+            if pending.len() == mempool.len() {
+                return Err(stale);
+            }
+            pending_checkpoint(&ledger, &pending, &execution, stage)
+        })
         .map_err(|stale| stale.into_error("mempool dry-run"))?;
     let sender = quote_ledger.account(&options.from).ok_or_else(|| {
         io::Error::new(
@@ -3179,7 +3203,6 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool.count(&options.from);
     let quote_transaction_kind = if memos.is_empty() {
         TRANSFER_TRANSACTION_KIND
     } else {

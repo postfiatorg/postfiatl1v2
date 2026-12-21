@@ -2485,3 +2485,48 @@ fn solana_exit_draft_support_is_checked() {
     solana_exit::set_second_release_for_tests(None);
     solana_exit::set_first_release_for_tests(None);
 }
+
+#[test]
+fn solana_exit_testnet_requires_exact_domain_height_and_governance() {
+    use postfiat_types::solana_exit::*;
+    let h = TESTNET_HEIGHT;
+    assert_eq!(release_height(TESTNET_CHAIN, TESTNET_GENESIS), Some(h));
+    assert!(!second_release_active(TESTNET_CHAIN, TESTNET_GENESIS, h - 1));
+    assert!(second_release_active(TESTNET_CHAIN, TESTNET_GENESIS, h));
+    assert_eq!(release_height(TESTNET_CHAIN, "wrong"), None);
+    assert_eq!(release_height("other", TESTNET_GENESIS), None);
+    assert!(active(&GovernanceState::new(6), h).is_err());
+    let wan = "postfiat-wan-devnet-2";
+    let hash = "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9";
+    assert_eq!(release_height(wan, hash), Some(1841));
+    assert_eq!(second_release_height(wan, hash), Some(1890));
+    assert_eq!(release_height(TESTNET_CHAIN, hash), None);
+    assert_eq!(release_height(wan, TESTNET_GENESIS), None);
+}
+
+#[test]
+fn solana_exit_testnet_custody_is_disjoint_and_series_is_derived() {
+    use postfiat_types::{solana_egress_packet_alias, solana_source_series_id, VaultBridgeBucketState};
+    use postfiat_types::solana_exit::*;
+    let bucket = |r: &Custody| VaultBridgeBucketState::new(r.family, r.domain, r.policy, 1).unwrap();
+    let mut current = bucket(&TESTNET);
+    let former = bucket(&WAN);
+    assert_eq!(current.bucket_id, TESTNET.bucket);
+    assert_eq!(solana_source_series_id(TESTNET_CHAIN, TESTNET.family, &current.bucket_id),
+        "10a7fff42fb3f79dd62198423d9ebad5f1c37558ef45aa122ab6ab5a074e931dd58b1f8cd02cae8b9c18191ad18891f2");
+    assert!(TESTNET.matches(&current, true));
+    assert!(!TESTNET.matches(&current, false));
+    assert!(!TESTNET.matches(&former, true));
+    assert!(!WAN.matches(&current, true));
+    current.policy_hash = WAN.policy.into();
+    assert!(!TESTNET.matches(&current, true));
+    let descriptor = TESTNET.descriptor();
+    assert_eq!(descriptor.activation_height, TESTNET_HEIGHT);
+    assert_eq!(descriptor.profile_hash().unwrap(), TESTNET_PROFILE_HASH);
+    assert_eq!(descriptor.asset_id, TESTNET.family);
+    assert_eq!(descriptor.source_chain_id, postfiat_types::SOLANA_EGRESS_PACKET_CHAIN);
+    let fields: Vec<_> = TESTNET.domain.split(':').collect();
+    assert_eq!(descriptor.vault_address, solana_egress_packet_alias(fields[2]).unwrap());
+    assert_eq!(descriptor.token_address, solana_egress_packet_alias(fields[3]).unwrap());
+    assert_ne!(descriptor.verifier_program_vkey, WAN.descriptor().verifier_program_vkey);
+}

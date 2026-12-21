@@ -79,6 +79,7 @@ fn fastpay_recovery_governance_commands_reach_their_cli_handler() {
     assert_eq!(control, "--epoch must be a u64");
     for (command, missing) in [
         ("fastswap-control-vote-sign", "missing --control-file"),
+        ("fastlane-submission-fee-sign", "missing --fastlane-primary-file"),
         ("fastswap-control-assemble", "missing --control-file"),
     ] {
         assert_eq!(run_cli(vec![command.to_string()]).unwrap_err(), missing);

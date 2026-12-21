@@ -12,7 +12,7 @@ import test from 'node:test';
 import { appointmentId, transferId } from './ids.mjs';
 import { results, summary } from './results.mjs';
 import { connect } from './rpc.mjs';
-import { measure } from './measure.mjs';
+import { measure, paymentTraffic } from './measure.mjs';
 import { collectVotes, fast, deposit } from './wallet.mjs';
 import { fastSteps, normalSteps, recorder } from './timing.mjs';
 import * as wasm from '../../wallet-extension/wasm/postfiat_wallet_wasm.js';
@@ -118,6 +118,8 @@ test('count, one appointment, matching receipt only and idempotent rerun', async
   }
   assert.equal(f.rows().filter(row => row.setup).length, 1);
   assert.equal(f.rows('measurements')[0].confirmed, 3);
+  assert.deepEqual(f.rows().map(r => r.client_proxy.exchanges), [1, 2, 2, 2]);
+  assert.deepEqual(f.rows('measurements')[0].client_proxy.exchanges, { p50: 2, p95: 2 });
   assert.equal(f.rows('measurements')[0].substeps, undefined);
   assert.equal(f.log.filter(m => m === 'receipts').length, 3);
   assert.equal(f.log.filter(m => m.startsWith('mempool_')).length, 4);
@@ -146,6 +148,7 @@ for (const mode of ['drop', 'kill']) {
     else assert.equal(second.code, 0, second.stderr);
     assert.equal(f.log.filter(m => m.startsWith('mempool_')).length, 2);
     assert.equal(f.rows()[0].wait_ms, null);
+    assert.equal(f.rows()[0].client_proxy, null);
     assert.equal(f.rows('measurements')[0].confirmed, 2);
   });
 }
@@ -381,7 +384,10 @@ test('page route traces a late first signer without waiting for it to start appl
     assert.equal(method, 'Runtime.callFunctionOn');
     const frame = params.arguments[0]?.value;
     if (!frame) return answer({});
-    const reply = (result, proxy_route) => answer({ value: { id: frame.id, ok: true, result, proxy_route } });
+    const reply = (result, proxy_route) => answer({ value: {
+      reply: { id: frame.id, ok: true, result, proxy_route },
+      traffic: { upload_bytes: 30, download_bytes: 12, exchanges: 1 },
+    } });
     if (frame.method === 'owned_sign_v3') {
       const { validator_id } = frame.params;
       const sign = () => reply({ validator_id, signature_hex: 'omit' }, { convergence_wait_ms: validator_id });
@@ -398,10 +404,12 @@ test('page route traces a late first signer without waiting for it to start appl
   const rpc = await connect({ port: server.address().port, trace });
   try {
     const members = new Map(Array.from({ length: 6 }, (_, i) => [i + 1, null]));
-    const { first, deciding } = await collectVotes(rpc.call, 'owned_sign_v3', '{}', members, 5);
+    const meter = paymentTraffic(rpc.call);
+    const { first, deciding } = await collectVotes(meter.call, 'owned_sign_v3', '{}', members, 5);
     assert.equal(first.end_ms, undefined);
     const apply = {};
-    await rpc.call('owned_apply_v3', {}, apply);
+    await meter.call('owned_apply_v3', {}, apply);
+    assert.deepEqual(await meter.totals(), { upload_bytes: 210, download_bytes: 84, exchanges: 7 });
     assert.equal(deciding.slot, 6);
     assert.equal(fastSteps(first, deciding, apply).agreement_check, 6);
   } finally {
@@ -463,4 +471,37 @@ test('separate nearest-rank clocks and tails exclude refused samples', () => {
   const [short] = summary(rows.slice(0, 50), {});
   assert.equal(short.clocks_ms.CERT.p95, 48);
   assert.equal(short.clocks_ms.CERT.p99, undefined);
+});
+
+test('FastPay counts actual UTF-8 messages, including a refused vote and its retry', async t => {
+  const ws = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(ws, 'listening');
+  t.after(() => ws.close());
+  let upload = 0, download = 0, requests = 0;
+  ws.on('connection', socket => socket.on('message', data => {
+    const { id } = JSON.parse(data);
+    const response = ++requests === 1
+      ? { id, ok: false, error: { code: 'proxy_fastpay_vote_route_unavailable' } }
+      : { id, ok: true, result: { validator_id: 'v', signature_hex: 'ok' }, extra: '€' };
+    const text = JSON.stringify(response, null, 2);
+    upload += data.length;
+    download += Buffer.byteLength(text);
+    socket.send(text);
+  }));
+  const rpc = await connect({ proxy: 'ws://127.0.0.1:' + ws.address().port });
+  try {
+    const meter = paymentTraffic(rpc.call);
+    await collectVotes(meter.call, 'owned_sign_v3', '€', new Map([['v', null]]), 1);
+    assert.deepEqual(await meter.totals(), { upload_bytes: upload, download_bytes: download, exchanges: 2 });
+  } finally {
+    await rpc.close();
+  }
+});
+
+test('traffic percentiles exclude refusals and recovered payments', () => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ step: 'fast-payment', accepted: true,
+    client_proxy: { upload_bytes: i + 1, download_bytes: 200 - i, exchanges: 2 * (i + 1) } }));
+  const [report] = summary([...rows, { ...rows[0], client_proxy: null }, { ...rows[99], accepted: false }], {});
+  assert.deepEqual(report.client_proxy, { samples: 100, upload_bytes: { p50: 50, p95: 95 },
+    download_bytes: { p50: 150, p95: 195 }, exchanges: { p50: 100, p95: 190 } });
 });

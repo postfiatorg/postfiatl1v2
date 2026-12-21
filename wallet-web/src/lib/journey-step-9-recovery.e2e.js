@@ -348,7 +348,7 @@ async function reservePort() {
   return port;
 }
 
-function startProxy({ staticRoot, port, residentPort, rpcPort, token, controlledWallet }) {
+function startProxy({ staticRoot, port, residentPort, rpcPort, token, controlledWallet, outboxPath }) {
   const output = [];
   const child = spawn(process.execPath, ['server.js'], {
     cwd: PROXY_ROOT,
@@ -360,6 +360,7 @@ function startProxy({ staticRoot, port, residentPort, rpcPort, token, controlled
       WALLET_PROXY_API_TOKEN: token,
       WALLET_PROXY_LOCAL_SESSION_PRINCIPAL: 'default',
       WALLET_STATIC_DIR: staticRoot,
+      FASTPAY_CERTIFICATE_OUTBOX_PATH: outboxPath,
       FASTPAY_ROUTE_WARMUP_ENABLED: 'false',
       ENABLE_UPSTREAM_KEEPALIVE: 'false',
       ENABLE_PROPOSER_ROUTING: 'false',
@@ -516,6 +517,7 @@ test('isolated private-primary component resumes after proxy restart and browser
   const staticRoot = join(tempRoot, 'component-build');
   const profileDir = join(tempRoot, 'chromium-profile');
   const residentStorePath = join(tempRoot, 'resident-durable-jobs.json');
+  const outboxPath = join(tempRoot, 'fastpay-certificate-outbox.json');
   const acceptancePath = join(tempRoot, 'journey-step-9-acceptance.json');
   const token = randomBytes(32).toString('hex');
   const passphrase = randomBytes(24).toString('hex');
@@ -553,6 +555,7 @@ test('isolated private-primary component resumes after proxy restart and browser
       residentPort: residentAddress.port,
       rpcPort: rpcFixture.port,
       token,
+      outboxPath,
       controlledWallet: identity.walletAddress,
     });
     await waitForHttp(`${origin}/healthz`, bootstrapProxy.child, bootstrapProxy.output);
@@ -576,6 +579,7 @@ test('isolated private-primary component resumes after proxy restart and browser
       residentPort: residentAddress.port,
       rpcPort: rpcFixture.port,
       token,
+      outboxPath,
       controlledWallet: identity.walletAddress,
     });
     await waitForHttp(`${origin}/healthz`, firstProxy.child, firstProxy.output);
@@ -598,6 +602,7 @@ test('isolated private-primary component resumes after proxy restart and browser
       residentPort: residentAddress.port,
       rpcPort: rpcFixture.port,
       token,
+      outboxPath,
       controlledWallet: identity.walletAddress,
     });
     assert.notEqual(secondProxy.child.pid, firstProxy.child.pid, 'recovery uses a replacement proxy process');

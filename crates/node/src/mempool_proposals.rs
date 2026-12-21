@@ -582,8 +582,9 @@ fn admit_signed_asset_transaction_to_mempool(
     }
     // Explain the release gate at ingress while preserving historical block receipts.
     if let AssetTransactionOperation::VaultBridgeBurnToRedeem(op) = &signed.unsigned.operation {
-        if op.bucket_id == postfiat_types::solana_exit::BUCKET
-            && op.asset_id == postfiat_types::solana_exit::FAMILY
+        let route = postfiat_types::solana_exit::custody(&genesis.chain_id);
+        if op.bucket_id == route.bucket
+            && op.asset_id == route.family
             && op.destination_ref.starts_with("solana-spl:")
             && postfiat_types::solana_exit::release_height(
                 &genesis.chain_id,
@@ -7472,6 +7473,18 @@ mod mempool_batch_tests {
         let data_dir = init_single_node("retain-pending");
         let store = NodeStore::new(&data_dir);
         let alice = create_funded_key(&data_dir, "alice", 500_000);
+        let quote = |from: &str| {
+            transfer_fee_quote(TransferFeeQuoteOptions {
+                data_dir: data_dir.clone(),
+                from: from.to_string(),
+                to: SINK_RECIPIENT.to_string(),
+                amount: 1_000,
+                sequence: None,
+                memo_type: None,
+                memo_format: None,
+                memo_data: None,
+            })
+        };
         let alice_key_file = data_dir.join("alice.key.json");
 
         let tx1 = submit_transfer_to_mempool(TransferOptions {
@@ -7503,6 +7516,9 @@ mod mempool_batch_tests {
             .pending
             .push(MempoolEntry::new(invalid_tx_id.clone(), invalid_tx));
         store.write_mempool(&seeded).expect("write seeded mempool");
+
+        let gap = quote(&alice.address).expect_err("sequence 99 is still a gap");
+        assert!(gap.to_string().contains(&invalid_tx_id), "{gap}");
 
         let batch_file = data_dir.join("retained.batch.json");
         let batch = create_mempool_batch_with_max_bytes_retaining_pending(
@@ -7553,15 +7569,38 @@ mod mempool_batch_tests {
         assert_eq!(receipts.len(), 1);
         assert!(receipts[0].accepted);
 
+        // A quote can see the new ledger before the validator prunes tx1.
+        let alice_quote = quote(&alice.address).expect("quote with tx1 still listed");
+        assert_eq!(alice_quote.sender_sequence, 1);
+        assert_eq!(alice_quote.sequence, 3);
+        assert_eq!(alice_quote.mempool_pending_for_sender, 1);
+        let faucet = read_transfer_key_file(&data_dir, None).expect("faucet key");
+        let other_quote = quote(&faucet.address).expect("quote for an unrelated sender");
+
         let pruned = prune_unexecutable_mempool_entries(&data_dir).expect("post-commit prune");
         assert_eq!(pruned, 1, "post-commit prune must drop committed tx1");
         let after_prune = store.read_mempool().expect("mempool after prune");
         assert_eq!(after_prune.pending.len(), 1);
         assert_eq!(after_prune.pending[0].tx_id, tx2.tx_id);
+        assert_eq!(
+            alice_quote,
+            quote(&alice.address).expect("quote after prune")
+        );
+        assert_eq!(
+            other_quote,
+            quote(&faucet.address).expect("other quote after prune")
+        );
         verify_mempool(NodeOptions {
             data_dir: data_dir.clone(),
         })
         .expect("remaining mempool must verify cleanly");
+
+        // Even when tx1 is skipped, a later gap must still block the quote.
+        store
+            .write_mempool(&seeded)
+            .expect("restore tx1 and sequence 99");
+        let gap = quote(&alice.address).expect_err("gap after committed tx1");
+        assert!(gap.to_string().contains(&invalid_tx_id), "{gap}");
 
         let _ = fs::remove_dir_all(&data_dir);
     }

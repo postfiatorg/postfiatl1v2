@@ -273,7 +273,7 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
         public_key_hex: faucet.public_key_hex.clone(),
         signature_hex: bytes_to_hex(&signature),
     };
-    submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
+    let memo_entry = submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
         data_dir: data_dir.clone(),
         signed_payment_v2_json: serde_json::to_string(&payment).expect("payment json"),
     })
@@ -321,6 +321,13 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
         (quote.state_expansion_fee, quote.minimum_fee),
         "the plain transfer created the recipient, as quoted"
     );
+
+    // The same memo quote must work if cleanup trails the block.
+    let after_prune = memo_quote(&faucet.address);
+    let mut retained = MempoolState::empty();
+    retained.pending_payment_v2.push(memo_entry);
+    NodeStore::new(&data_dir).write_mempool(&retained).unwrap();
+    assert_eq!(memo_quote(&faucet.address), after_prune);
 
     fs::remove_dir_all(data_dir).expect("cleanup");
 }

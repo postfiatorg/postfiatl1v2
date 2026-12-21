@@ -34,7 +34,8 @@ postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
 postfiat-root-account object-receive RECOVERY_ADDRESS OBJECT_BACKUP DESCRIPTOR_FILE
 postfiat-root-account sign-object-order FAMILY OBJECT_BACKUP EPOCH DESCRIPTOR_FILE UNSIGNED_FILE SIGNED_FILE
-postfiat-root-account attach-issuer-control CONTROL_CERTIFICATE SIGNED_ISSUER_INSTRUCTION OUTPUT_FILE
+postfiat-root-account attach-issuer-control CONTROL_CERTIFICATE SIGNED_ISSUER_INSTRUCTION OUTPUT_FILE [--data-dir PATH --sponsor-key-file PATH]
+  Sponsorship uses postfiat-node beside this executable. Fund the sponsor's 32-byte fee address on root-profile chains.
 postfiat-root-account bind-holder-permit EXPECTED_OWNER_ADDRESS OWNER_PUBLIC_KEY_FILE PERMIT_JSON OUTPUT_JSON
 postfiat-root-account assemble-fastswap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
 postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
@@ -175,6 +176,41 @@ fn read_orchard_delivery(path: &str, hash: ChainHash) -> Result<OrchardIngressFi
         return Err("Orchard delivery differs from the burn intent".into());
     }
     Ok(file)
+}
+
+// The node owns both the local ledger reader and the fee signer. Only pass
+// the assembled public filing and paths to the node from this installation.
+fn sponsor_issuer_control(
+    filing: &[u8],
+    data_dir: &str,
+    key: &str,
+    output: &str,
+) -> Result<(), String> {
+    let node = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name(format!("postfiat-node{}", std::env::consts::EXE_SUFFIX));
+    let mut input = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    input.write_all(filing).map_err(|e| e.to_string())?;
+    let result = std::process::Command::new(&node)
+        .args([
+            "fastlane-submission-fee-sign",
+            "--data-dir",
+            data_dir,
+            "--fastlane-primary-file",
+        ])
+        .arg(input.path())
+        .args(["--sponsor-key-file", key, "--output-file", output])
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", node.display()))?;
+    if !result.status.success() {
+        let errors = String::from_utf8_lossy(&result.stderr);
+        return Err(errors
+            .lines()
+            .next()
+            .unwrap_or("sponsor signing failed")
+            .into());
+    }
+    Ok(())
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -511,7 +547,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 &serde_json::to_vec(&consent).map_err(|_| "cannot encode consent")?,
             )
         }
-        ["attach-issuer-control", cert, approval, output] => {
+        ["attach-issuer-control", cert, approval, output, options @ ..] => {
             use postfiat_types::{FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1};
             let certificate = serde_json::from_slice(&bounded_read(cert, 1024 * 1024)?)
                 .map_err(|e| e.to_string())?;
@@ -527,10 +563,15 @@ fn run(args: &[String]) -> Result<(), String> {
             transaction
                 .canonical_bytes()
                 .map_err(|e| format!("invalid issuer control: {e:?}"))?;
-            create_file(
-                output,
-                &serde_json::to_vec(&transaction).map_err(|e| e.to_string())?,
-            )
+            let filing = serde_json::to_vec(&transaction).map_err(|e| e.to_string())?;
+            match options {
+                [] => create_file(output, &filing),
+                ["--data-dir", dir, "--sponsor-key-file", key]
+                | ["--sponsor-key-file", key, "--data-dir", dir] => {
+                    sponsor_issuer_control(&filing, dir, key, output)
+                }
+                _ => Err(HELP.into()),
+            }
         }
         ["object-receive", owner, path, output] => {
             use postfiat_types::root_accounts::{object_key::ObjectKey, RootAddress};

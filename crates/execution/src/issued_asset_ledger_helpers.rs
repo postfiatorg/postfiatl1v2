@@ -7,8 +7,9 @@ pub fn solana_exit_series_bucket(
     asset_id: &str,
     second: bool,
 ) -> Option<String> {
-    use postfiat_types::solana_exit::{matches_bucket, BUCKET, FAMILY, SERIES};
-    if asset_id == SERIES {
+    use postfiat_types::solana_exit::{custody, BUCKET, SERIES};
+    let route = custody(chain_id);
+    if asset_id == SERIES && route.bucket == BUCKET {
         return Some(BUCKET.into());
     }
     if !second {
@@ -17,8 +18,8 @@ pub fn solana_exit_series_bucket(
     let asset = ledger.asset_definition(asset_id)?;
     let bucket = ledger
         .vault_bridge_bucket(&asset.source_bucket_id)
-        .filter(|b| matches_bucket(b, true))?;
-    (asset_id == postfiat_types::solana_source_series_id(chain_id, FAMILY, &bucket.bucket_id))
+        .filter(|b| route.matches(b, true))?;
+    (asset_id == postfiat_types::solana_source_series_id(chain_id, route.family, &bucket.bucket_id))
         .then(|| bucket.bucket_id.clone())
 }
 
@@ -65,26 +66,27 @@ impl SolanaExitAccounting {
         orchard: &[AssetOrchardAssetBalance],
         second: bool,
     ) -> Result<Self, (&'static str, String)> {
-        use postfiat_types::solana_exit::{matches_bucket, BUCKET, FAMILY, SERIES};
+        use postfiat_types::solana_exit::{custody, SERIES};
+        let route = custody(chain_id);
         let mut ids = if second {
             ledger
                 .vault_bridge_bucket_states
                 .iter()
-                .filter(|b| matches_bucket(b, true))
+                .filter(|b| route.matches(b, true))
                 .map(|b| b.bucket_id.clone())
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        if !ids.iter().any(|id| id == BUCKET) {
-            ids.push(BUCKET.into());
+        if !ids.iter().any(|id| id == route.bucket) {
+            ids.push(route.bucket.into());
         }
         ids.sort();
         ids.dedup();
         let mut buckets = Vec::with_capacity(ids.len());
         for bucket_id in ids {
             let series_id = if second {
-                postfiat_types::solana_source_series_id(chain_id, FAMILY, &bucket_id)
+                postfiat_types::solana_source_series_id(chain_id, route.family, &bucket_id)
             } else {
                 SERIES.to_string()
             };

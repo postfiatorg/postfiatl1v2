@@ -804,6 +804,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "external-lane-export-status"
         | "fastswap-control-prepare"
         | "fastswap-control-vote-sign"
+        | "fastlane-submission-fee-sign"
         | "fastswap-control-assemble"
         | "validator-registry-root"
         | "validator-registry-update"

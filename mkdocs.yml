@@ -42,7 +42,13 @@ exclude_docs: |
   !status/code-quality-baseline.md
   !status/empirical-fee-sizing-and-soak-20261215.md
   !status/live-network-performance-20261215.md
+  !status/normal-payment-forwarding-20261217.md
+  !status/link-signature-cause-test-20261218.md
   !status/feature-payments-20261216.md
+  !status/feature-payments-20261217.md
+  !status/payment-performance-plan-20261217.md
+  !status/payment-performance-tracker.md
+  !status/payment-performance-gate-20261218.md
   !status/demo-readiness-20261001.md
   !status/A666-PFUSDC-PRIVATE-SWAP-CURRENT-STATE-20260730.md
   ai-handoff.md
@@ -197,6 +203,7 @@ nav:
       - RPC And Resource Policy: privacy/rpc-and-resource-policy.md
   - NAVCoins:
       - Overview: navcoins/index.md
+      - Launch a NAV coin on Post Fiat: guides/launch-a-nav-coin.md
       - Create And Swap Specification: navcoins/navcoin-create-and-swap-spec.md
       - Specification Platform Review 2026-10-01: review/navcoin-spec-platform-review-20261001.md
       - BMNRC Protocol Enforcement Check 2026-10-02: review/bmnrc-protocol-enforcement-check-20261002.md
@@ -322,7 +329,13 @@ nav:
       - Code Quality Baseline: status/code-quality-baseline.md
       - Empirical Fee Sizing and Soak: status/empirical-fee-sizing-and-soak-20261215.md
       - Live Network Performance: status/live-network-performance-20261215.md
+      - Normal Payment Forwarding: status/normal-payment-forwarding-20261217.md
+      - Link Signature Cause Test: status/link-signature-cause-test-20261218.md
       - Payment Confirmation Times: status/feature-payments-20261216.md
+      - Payment Times on 17 December: status/feature-payments-20261217.md
+      - Payment Performance Plan: status/payment-performance-plan-20261217.md
+      - Payment Performance Tracker: status/payment-performance-tracker.md
+      - Payment Performance Gate Report: status/payment-performance-gate-20261218.md
 
 plugins:
   - search

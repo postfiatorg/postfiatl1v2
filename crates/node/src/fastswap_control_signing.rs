@@ -575,6 +575,88 @@ pub fn fastswap_control_assemble(
     Ok(certificate)
 }
 
+/// Sign only for the next block and only with the explicitly supplied fee key.
+pub fn fastlane_submission_fee_sign(
+    data_dir: &Path,
+    input: &Path,
+    sponsor_key_file: &Path,
+    output: &Path,
+) -> io::Result<postfiat_types::FastLaneSubmissionFeeV1> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let height = next_block_height_from_chain_tip(&store, &genesis)?;
+    if !fee_schedule_v1::active(&genesis, &store.read_governance()?, height) {
+        return Err(refused("fee schedule v1 is not active for the next block"));
+    }
+    let mut transaction: postfiat_types::FastLanePrimaryTransactionV1 =
+        read_json_file(input, "FastLane primary transaction")?;
+    if transaction.operation.submission_fee().is_some() {
+        return Err(refused("filing already has a submission fee"));
+    }
+    // The sponsor signs the certificate's domain, so check it against the
+    // ledger supplying the sequence before opening the key.
+    use postfiat_types::FastLanePrimaryOperationV1::*;
+    let chain = chain_domain(&genesis)?;
+    let local = match &transaction.operation {
+        Redeem { signed, .. } => signed.claim.committee.chain == chain,
+        AnchorCheckpoint { certificate, .. } => certificate
+            .votes
+            .iter()
+            .all(|vote| vote.checkpoint.committee.chain == chain),
+        Control { certificate, .. } | IssuerControl { certificate, .. } => certificate
+            .votes
+            .iter()
+            .all(|vote| vote.committee.chain == chain),
+        _ => return Err(refused("operation does not take a FastLane submission fee")),
+    };
+    if !local {
+        return Err(refused("FastLane filing belongs to a different chain"));
+    }
+    let key = read_key_file(sponsor_key_file)
+        .map_err(|error| invalid_data(format!("invalid sponsor key: {error}")))?;
+    let private_hex = Zeroizing::new(key.private_key_hex);
+    let public = hex_to_bytes(&key.public_key_hex).map_err(invalid_data)?;
+    let payer = postfiat_types::fee_payer_address_v1(genesis.root_account_hash, &public);
+    let ledger = store.read_ledger()?;
+    let account = ledger
+        .account(&payer)
+        .ok_or_else(|| refused(format!("sponsor account is unfunded: {payer}")))?;
+    let sequence = account
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| refused("sponsor sequence exhausted"))?;
+    let secret = Zeroizing::new(hex_to_bytes(&private_hex).map_err(invalid_data)?);
+    let amount =
+        sign_fastlane_submission_fee(&genesis, &mut transaction, sequence, &public, &secret)?;
+    let fee = transaction
+        .operation
+        .submission_fee()
+        .ok_or_else(|| invalid_data("missing signed submission fee"))?;
+    postfiat_execution::fee_schedule_v1::fee_payer_witness(
+        genesis.root_account_hash,
+        account,
+        &fee.public_key_hex,
+        &fee.signature_hex,
+    )
+    .map_err(|_| refused("sponsor key does not match an eligible fee account"))?;
+    if account
+        .balance
+        .checked_sub(amount)
+        .is_none_or(|left| left < postfiat_execution::required_account_reserve(&payer))
+    {
+        return Err(refused(
+            "insufficient sponsor balance for fee and account reserve",
+        ));
+    }
+    // Preserve compact JSON even for large certificates with nested votes.
+    let json = serde_json::value::to_raw_value(&transaction).map_err(invalid_data)?;
+    if json.get().len() >= postfiat_rpc_sdk::MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES {
+        return Err(refused("signed filing exceeds the FastLane RPC size limit"));
+    }
+    crate::storage_activation_cli::write_exclusive_json(output, &json, "signed FastLane filing")?;
+    Ok(fee.clone())
+}
+
 fn write_json_file(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let json = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
     atomic_write(path, format!("{json}\n"))
@@ -607,18 +689,20 @@ mod tests {
     }
 
     fn fixture(name: &str) -> Fixture {
+        fixture_with_genesis(
+            name,
+            Genesis::for_new_chain("postfiat-fastswap-control-test", 6),
+        )
+    }
+
+    fn fixture_with_genesis(name: &str, genesis: Genesis) -> Fixture {
         let root = std::env::temp_dir().join(format!(
             "postfiat-fastswap-control-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        init(InitOptions {
-            data_dir: root.clone(),
-            chain_id: "postfiat-fastswap-control-test".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 6,
-        })
-        .unwrap();
+        crate::lifecycle_queries::init_with_genesis(root.clone(), "validator-0".into(), genesis)
+            .unwrap();
         let store = NodeStore::new(&root);
         let genesis = store.read_genesis().unwrap();
         let pre_rotation_v5 = ml_dsa_65_keygen_from_seed(&[99; 32]).public_key;
@@ -776,21 +860,99 @@ mod tests {
 
     fn sponsor(fx: &Fixture, tx: &mut postfiat_types::FastLanePrimaryTransactionV1) -> u64 {
         let key = ml_dsa_65_keygen_from_seed(&[88; 32]);
-        let store = NodeStore::new(&fx.root);
-        let ledger = store.read_ledger().unwrap();
-        let sequence = ledger
-            .account(&address_from_public_key(&key.public_key))
-            .unwrap()
-            .sequence
-            + 1;
-        sign_fastlane_submission_fee(
-            &store.read_genesis().unwrap(),
-            tx,
-            sequence,
-            &key.public_key,
-            &key.private_key,
+        let address = address_from_public_key(&key.public_key);
+        let ledger = NodeStore::new(&fx.root).read_ledger().unwrap();
+        let sequence = ledger.account(&address).unwrap().sequence + 1;
+        let path = fx.root.join("sponsor.json");
+        write_key_file(
+            &path,
+            &DevKeyFile {
+                algorithm_id: ML_DSA_65_ALGORITHM.into(),
+                address,
+                public_key_hex: bytes_to_hex(&key.public_key),
+                private_key_hex: bytes_to_hex(&key.private_key),
+            },
         )
-        .unwrap()
+        .unwrap();
+        let input = fx.root.join("primary.json");
+        let output = fx.root.join(format!("signed-{sequence}.json"));
+        write_json_file(&input, tx).unwrap();
+        let fee = fastlane_submission_fee_sign(&fx.root, &input, &path, &output).unwrap();
+        *tx = read_json_file(&output, "signed filing").unwrap();
+        assert_eq!(tx.operation.submission_fee(), Some(&fee));
+        assert_eq!(fee.sequence, sequence);
+        fee.fee_pft
+    }
+
+    #[test]
+    fn fastlane_submission_fee_sign_refuses_invalid_sponsors_and_foreign_filings() {
+        let fx = fixture("sponsor-errors");
+        let store = NodeStore::new(&fx.root);
+        let input = fx.root.join("primary.json");
+        let output = fx.root.join("signed.json");
+        let path = fx.root.join("sponsor.json");
+        let filing = |chain: &Fixture| postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
+                certificate: drained_checkpoint_certificate(chain),
+            },
+        };
+        write_json_file(&input, &filing(&fx)).unwrap();
+        let key = create_dev_key_file().unwrap();
+        write_key_file(&path, &key).unwrap();
+        let check = |reason: &str| {
+            let err = fastlane_submission_fee_sign(&fx.root, &input, &path, &output).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert!(!output.exists());
+        };
+        check("unfunded");
+        let mut wrong = create_dev_key_file().unwrap();
+        wrong.private_key_hex.clone_from(&key.private_key_hex);
+        std::fs::write(&path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        check("key mismatch");
+        write_key_file(&path, &key).unwrap();
+        let mut ledger = store.read_ledger().unwrap();
+        ledger.ensure_account(&key.address).balance = 0;
+        store.write_ledger(&ledger).unwrap();
+        check("insufficient sponsor balance");
+        ledger.accounts[0].balance -= 1_000_000;
+        let account = ledger.ensure_account(&key.address);
+        account.balance = 1_000_000;
+        account.public_key_hex = Some(create_dev_key_file().unwrap().public_key_hex);
+        store.write_ledger(&ledger).unwrap();
+        check("sponsor key does not match");
+        let account = ledger.ensure_account(&key.address);
+        account.public_key_hex = None;
+        account.sequence = u64::MAX;
+        store.write_ledger(&ledger).unwrap();
+        check("sequence exhausted");
+
+        let other = fixture_with_genesis("other-chain", Genesis::for_new_chain("other", 6));
+        write_json_file(&input, &filing(&other)).unwrap();
+        check("different chain");
+    }
+
+    #[test]
+    fn fastlane_submission_fee_sign_leaves_pre_activation_filing_unchanged() {
+        let mut genesis = Genesis::for_new_chain("before-fees", 6);
+        genesis.fee_schedule_v1_activation_height = Some(2);
+        let fx = fixture_with_genesis("sponsor-before", genesis);
+        let dir = &fx.root;
+        let input = dir.join("primary.json");
+        let output = dir.join("signed.json");
+        let tx = postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
+                certificate: drained_checkpoint_certificate(&fx),
+            },
+        };
+        write_json_file(&input, &tx).unwrap();
+        let original = std::fs::read(&input).unwrap();
+        let err =
+            fastlane_submission_fee_sign(dir, &input, &dir.join("absent"), &output).unwrap_err();
+        assert!(err.to_string().contains("not active"), "{err}");
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+        assert!(!output.exists());
     }
 
     /// Executes `operation` as block execution does and asserts the RPC
@@ -804,6 +966,13 @@ mod tests {
         let store = NodeStore::new(&fx.root);
         let mut ledger = store.read_ledger().unwrap();
         let mut transaction = postfiat_types::FastLanePrimaryTransactionV1 { operation };
+        let unpaid = crate::execution_actions::execute_fastlane_primary_for_chain(
+            &store.read_genesis().unwrap(),
+            &mut ledger,
+            &transaction,
+            height,
+        );
+        assert_eq!(unpaid.code, "fee_too_low");
         let floor = sponsor(fx, &mut transaction);
         let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(
             &store.read_genesis().unwrap(),
