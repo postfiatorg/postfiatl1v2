@@ -1928,6 +1928,62 @@ fn vault_bridge_sp1_bridge_deposit_rejects_unsupported_chain_even_with_commitmen
     assert_eq!(ledger.vault_bridge_deposits[0], pending);
 }
 
+fn anchored_usdc_ingress_fixture(
+    profile: &NavProofProfile,
+    evidence: &VaultBridgeDepositEvidence,
+    evidence_root: &str,
+    route_id: &str,
+    route_epoch: u64,
+) -> (
+    postfiat_types::PfUsdcBeaconFinalityStateV1,
+    postfiat_types::PfUsdcEthereumIngressPublicValuesV1,
+) {
+    let values = postfiat_types::PfUsdcEthereumIngressPublicValuesV1 {
+        schema: postfiat_types::PFUSDC_ETHEREUM_INGRESS_PUBLIC_VALUES_SCHEMA_V1.to_string(),
+        route_id: route_id.to_string(),
+        source_chain_id: evidence.source_chain_id,
+        route_epoch,
+        prior_finalized_beacon_root: "01".repeat(32),
+        prior_finalized_slot: 100,
+        prior_sync_committee_root: "11".repeat(32),
+        finalized_beacon_root: "02".repeat(32),
+        finalized_slot: 132,
+        current_sync_committee_root: "11".repeat(32),
+        finalized_execution_block_hash: evidence.block_hash.clone(),
+        finalized_execution_block_number: 1_000,
+        execution_state_root: "03".repeat(32),
+        vault_address: evidence.vault_address.clone(),
+        vault_runtime_code_hash: "04".repeat(32),
+        token_address: evidence.token_address.clone(),
+        token_runtime_code_hash: "05".repeat(32),
+        depositor: evidence.depositor.clone(),
+        pftl_recipient: evidence.pftl_recipient.clone(),
+        pftl_recipient_hash: evidence.pftl_recipient_hash.clone(),
+        amount_atoms: evidence.amount_atoms,
+        nonce: evidence.nonce.clone(),
+        route_binding: evidence.route_binding.clone(),
+        deposit_id: evidence.deposit_id.clone(),
+        evidence_root: evidence_root.to_string(),
+        manifest_hash: profile.valuation_policy_hash.clone(),
+        deposit_nullifier: "06".repeat(32),
+        total_obligations_atoms: evidence.amount_atoms.to_string(),
+        vault_token_balance_atoms: evidence.amount_atoms.to_string(),
+    };
+    let anchor = postfiat_types::PfUsdcBeaconFinalityStateV1 {
+        schema: postfiat_types::PFUSDC_BEACON_FINALITY_STATE_SCHEMA_V1.into(),
+        route_profile_hash: profile.vault_bridge_route_policy_hash.clone(),
+        route_epoch: values.route_epoch,
+        source_chain_id: values.source_chain_id,
+        vault_address: values.vault_address.clone(),
+        token_address: values.token_address.clone(),
+        route_binding: values.route_binding.clone(),
+        finalized_beacon_root: values.prior_finalized_beacon_root.clone(),
+        finalized_slot: values.prior_finalized_slot,
+        current_sync_committee_root: values.prior_sync_committee_root.clone(),
+    };
+    (anchor, values)
+}
+
 #[test]
 fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutations() {
     let recipient = "pf-ethereum-ingress-consensus-test".to_string();
@@ -1969,37 +2025,13 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
     .expect("SP1 profile")
     .with_vault_bridge_route_policy_hash(route_policy_hash.clone())
     .expect("route-bound profile");
-    let values = postfiat_types::PfUsdcEthereumIngressPublicValuesV1 {
-        schema: postfiat_types::PFUSDC_ETHEREUM_INGRESS_PUBLIC_VALUES_SCHEMA_V1.to_string(),
-        route_id: VAULT_BRIDGE_ROUTE_ETHEREUM_SEPOLIA_USDC_V1.to_string(),
-        source_chain_id: evidence.source_chain_id,
-        route_epoch: 1,
-        prior_finalized_beacon_root: "01".repeat(32),
-        prior_finalized_slot: 100,
-        prior_sync_committee_root: "11".repeat(32),
-        finalized_beacon_root: "02".repeat(32),
-        finalized_slot: 132,
-        current_sync_committee_root: "11".repeat(32),
-        finalized_execution_block_hash: evidence.block_hash.clone(),
-        finalized_execution_block_number: 1_000,
-        execution_state_root: "03".repeat(32),
-        vault_address: evidence.vault_address.clone(),
-        vault_runtime_code_hash: "04".repeat(32),
-        token_address: evidence.token_address.clone(),
-        token_runtime_code_hash: "05".repeat(32),
-        depositor: evidence.depositor.clone(),
-        pftl_recipient: evidence.pftl_recipient.clone(),
-        pftl_recipient_hash: evidence.pftl_recipient_hash.clone(),
-        amount_atoms: evidence.amount_atoms,
-        nonce: evidence.nonce.clone(),
-        route_binding: evidence.route_binding.clone(),
-        deposit_id: evidence.deposit_id.clone(),
-        evidence_root: evidence_root.clone(),
-        manifest_hash: postfiat_types::SP1_ETHEREUM_FINALITY_SEPOLIA_P0_MANIFEST_HASH.to_string(),
-        deposit_nullifier: "06".repeat(32),
-        total_obligations_atoms: "10".to_string(),
-        vault_token_balance_atoms: "10".to_string(),
-    };
+    let (anchor, values) = anchored_usdc_ingress_fixture(
+        &profile,
+        &evidence,
+        &evidence_root,
+        VAULT_BRIDGE_ROUTE_ETHEREUM_SEPOLIA_USDC_V1,
+        1,
+    );
     values.validate().expect("public values");
     ensure_ethereum_ingress_public_values_match(
         &profile,
@@ -2009,18 +2041,6 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
         &values,
     )
     .expect("exact route binding");
-    let anchor = postfiat_types::PfUsdcBeaconFinalityStateV1 {
-        schema: postfiat_types::PFUSDC_BEACON_FINALITY_STATE_SCHEMA_V1.into(),
-        route_profile_hash: route_policy_hash.clone(),
-        route_epoch: values.route_epoch,
-        source_chain_id: values.source_chain_id,
-        vault_address: values.vault_address.clone(),
-        token_address: values.token_address.clone(),
-        route_binding: values.route_binding.clone(),
-        finalized_beacon_root: values.prior_finalized_beacon_root.clone(),
-        finalized_slot: values.prior_finalized_slot,
-        current_sync_committee_root: values.prior_sync_committee_root.clone(),
-    };
     let advanced = postfiat_types::PfUsdcBeaconFinalityStateV1::advance_for_deposit(
         &[anchor],
         &route_policy_hash,
@@ -3008,6 +3028,34 @@ fn ethereum_backed_claim_grows_cap_and_converges_across_six_replicas() {
         issuer.clone(),
     )
     .expect("NAV asset");
+    // Model the committed proposal at finalization. Only the proof commitment,
+    // journal commitment, nullifier and advanced beacon state survive admission.
+    let (anchor, values) = anchored_usdc_ingress_fixture(
+        &profile,
+        &evidence,
+        &evidence_root,
+        VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1,
+        6,
+    );
+    let journal = serde_cbor::to_vec(&values).expect("encode anchored Ethereum journal");
+    let values =
+        postfiat_types::PfUsdcEthereumIngressPublicValuesV1::from_canonical_bytes(&journal)
+            .expect("canonical anchored Ethereum journal");
+    ensure_ethereum_ingress_public_values_match(
+        &profile,
+        &evidence,
+        &evidence_root,
+        &route_policy_hash,
+        &values,
+    )
+    .expect("mainnet USDC route binding");
+    let advanced = postfiat_types::PfUsdcBeaconFinalityStateV1::advance_for_deposit(
+        &[anchor],
+        &route_policy_hash,
+        &values,
+    )
+    .expect("deposit advances the governed beacon anchor");
+    assert_eq!(advanced.finalized_slot, values.finalized_slot);
     let deposit = VaultBridgeDepositRecord::new_with_source_nullifier(
         asset.asset_id.clone(),
         evidence_root.clone(),
@@ -3015,8 +3063,8 @@ fn ethereum_backed_claim_grows_cap_and_converges_across_six_replicas() {
         route_policy_hash.clone(),
         SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1,
         "bb".repeat(48),
-        "cc".repeat(48),
-        "dd".repeat(32),
+        postfiat_types::pfusdc_ingress_public_values_hash_v1(&journal),
+        values.deposit_nullifier,
         "proof-proposer",
         10,
         10_000,
@@ -3043,6 +3091,7 @@ fn ethereum_backed_claim_grows_cap_and_converges_across_six_replicas() {
     .expect("existing supply trustline");
     existing_line.balance = transparent_supply_atoms;
     initial.trustlines.push(existing_line);
+    initial.beacon_finality_states.push(advanced);
     initial.vault_bridge_deposits.push(deposit);
     let challenge = VaultBridgeDepositChallengeOperation {
         challenger: recipient.clone(),

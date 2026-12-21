@@ -3538,6 +3538,7 @@ dependencies = [
  "postfiat-nav-reserve-protocol",
  "postfiat-state-engine",
  "postfiat-types",
+ "serde_cbor",
  "serde_json",
  "sp1-verifier",
  "tempfile",
