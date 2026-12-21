@@ -34,7 +34,7 @@ The [gate report](payment-performance-gate-20261218.md) used 25 validators in si
 | 14 | A validator that receives a payment copy sends it on to every peer | Track A | Cause found and fixed on branch `perf/no-reshare`; in review | not opened | Claude |
 | 15 | A2, release the receipt when the block is written | Track A | Not started. The gate shows every receipt takes the 750 ms busy-store sleep | | Claude |
 | 16 | A3, cheaper approval rounds | Track A | Not started | | Claude |
-| 13 | A FastPay step that never reaches a block when a block follows it within seconds on 25 validators | outside the plan | Observed twice on a local network; cause not found. See below | | open |
+| 13 | A FastPay step that never reaches a block when a block follows it within seconds on 25 validators | outside the plan | Cause found and shown in a test. Repair open, waits for a word. See below | [#815](https://github.com/postfiatorg/postfiatl1v2/pull/815) | DRavlic |
 
 ## Results so far
 
@@ -94,6 +94,10 @@ With copies off (`POSTFIAT_TEST_VALIDATOR_NO_TX_SHARE=1`, 5 of each, a later run
 Seen in the baseline local run on 25 validators, and reproduced once. A FastPay send was answered ok by all 25 validators (`owned_apply_v3`), and every validator's FastPay journal held the step. A block was made about 1.4 s and another about 6 s later, then an empty block every 60 s. For 18 minutes every validator answered `owned_fence_status` with `decision: null` and no `anchored_at_or_before_height`, so the benchmark could not spend the change and stopped with "FastPay applied but not yet observed in a block".
 
 It did not happen when the next block came a minute later (the same step was anchored at the next empty block), on six validators, or with the link signature skipped. The validators logged 128 `validator_signer_timeout: request deadline passed` lines in the run that showed it. The mechanism in the node has not been found. The rig now waits 8 s after a FastPay step before it makes a block, which avoided it in a run of three; the fault itself is still there.
+
+Cause, 18 December. A validator checks the next block against its pending FastPay steps once, when it votes, and it may still take a FastPay step after that vote. When enough validators vote for the next block before they write the step, that block is certified without it, and from then on every read of the FastPay journal treats the step as one a block left out on purpose and never offers it again, so its change cannot be spent. The test `fastpay_step_taken_by_every_signer_after_the_next_block_was_checked_is_anchored_later` shows it on six validators with no timers: the vote check passes before the step, refuses the same block after it, and the block is committed anyway. That a busy signer on 25 validators makes this order common fits the timeouts above, but it is not measured.
+
+State: repair open, waits for a word. A proposer now offers such a step in a later block while its order window is open and its inputs are unchanged; no validator refuses a block for leaving it out, and what a certified block may contain does not change.
 
 ### Fee quote between block application and pending list cleanup
 
