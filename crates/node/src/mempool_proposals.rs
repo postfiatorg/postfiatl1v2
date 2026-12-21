@@ -4403,6 +4403,22 @@ pub fn create_mempool_batch_with_max_bytes_retaining_pending(
     create_mempool_batch_with_max_bytes_inner(options, max_batch_bytes, false)
 }
 
+fn order_proof_senders(entries: &mut [MempoolAssetTransactionEntry]) {
+    // Sender sequences are already ordered. Use the first proof as the bid
+    // for the entire queue, including any prerequisites. Stable sorting keeps
+    // that sequence intact and leaves non-proof-only senders in arrival order.
+    let mut heads = BTreeMap::new();
+    for entry in entries.iter() {
+        if fee_schedule_v1::sp1(&entry.transaction) {
+            let tx = &entry.transaction.unsigned;
+            heads
+                .entry(tx.source.clone())
+                .or_insert_with(|| (std::cmp::Reverse(tx.fee), entry.tx_id.clone()));
+        }
+    }
+    entries.sort_by_key(|entry| heads.get(&entry.transaction.unsigned.source));
+}
+
 fn create_mempool_batch_with_max_bytes_inner(
     options: MempoolBatchOptions,
     max_batch_bytes: Option<usize>,
@@ -4685,24 +4701,7 @@ fn create_mempool_batch_with_max_bytes_inner(
     }
     let mut pending_asset_transactions = std::mem::take(&mut mempool.pending_asset_transactions);
     if v1 {
-        // Only SP1 transactions compete in this payload. All cost one SP1
-        // slot. Preserve sender order for dependent sequences.
-        let mut counts = BTreeMap::new();
-        for entry in &pending_asset_transactions {
-            *counts
-                .entry(entry.transaction.unsigned.source.clone())
-                .or_insert(0usize) += 1;
-        }
-        pending_asset_transactions.sort_by_key(|e| {
-            if fee_schedule_v1::sp1(&e.transaction) && counts[&e.transaction.unsigned.source] == 1 {
-                Some((
-                    std::cmp::Reverse(e.transaction.unsigned.fee),
-                    e.tx_id.clone(),
-                ))
-            } else {
-                None
-            }
-        });
+        order_proof_senders(&mut pending_asset_transactions);
     }
     let export_bound = external_lane_export_block_bound();
     let mut exports = 0_usize;
@@ -6604,6 +6603,54 @@ mod mempool_batch_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create test dir");
         dir
+    }
+
+    #[test]
+    fn proof_slots_rank_senders_by_head_fee_then_head_id() {
+        let proof = |source: &str, sequence, fee, id: &str| {
+            let operation =
+                AssetTransactionOperation::ArcHeaderSync(postfiat_types::ArcHeaderSyncOperation {
+                    submitter: source.into(),
+                    policy_hash: "00".repeat(48),
+                    route_epoch: 1,
+                    proof: vec![1],
+                    public_values: vec![1],
+                });
+            let tx = SignedAssetTransaction {
+                unsigned: postfiat_types::UnsignedAssetTransaction {
+                    everyday_intent: None,
+                    root_business: None,
+                    chain_id: String::new(),
+                    genesis_hash: String::new(),
+                    protocol_version: 1,
+                    address_namespace: String::new(),
+                    transaction_kind: String::new(),
+                    signature_algorithm_id: String::new(),
+                    source: source.into(),
+                    fee,
+                    sequence,
+                    operation,
+                },
+                algorithm_id: String::new(),
+                public_key_hex: String::new(),
+                signature_hex: String::new(),
+            };
+            MempoolAssetTransactionEntry::new(id.to_owned(), tx)
+        };
+        let mut entries = vec![
+            proof("low", 1, 10, "low-head"),
+            proof("high", 1, 50, "b"),
+            proof("low", 2, 1000, "expensive-tail"),
+            proof("tie", 1, 50, "a"),
+            proof("low", 3, 10, "third"),
+            proof("low", 4, 10, "fourth"),
+        ];
+        order_proof_senders(&mut entries);
+        let ids = entries.iter().map(|e| e.tx_id.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            ["a", "b", "low-head", "expensive-tail", "third", "fourth"]
+        );
     }
 
     fn init_single_node(label: &str) -> PathBuf {
