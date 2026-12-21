@@ -3644,14 +3644,14 @@ fn parse_loop_submit(
                     }),
                 })
             }
-            "mempool_submit_signed_nft_transaction_finality" => {
+            NFT_FINALITY_METHOD => {
                 let json = param(request, "signed_nft_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedNftTransaction = parsed(&json)?;
                 Ok(LoopSubmit {
                     form_refusal: None,
                     tx_id: postfiat_execution::nft_transaction_tx_id(&signed),
-                    schema: "postfiat-rpc-mempool-submit-signed-nft-transaction-finality-v1",
-                    event: "mempool_submit_signed_nft_transaction_finality",
+                    schema: NFT_FINALITY_SCHEMA,
+                    event: NFT_FINALITY_METHOD,
                     admit: Box::new(move |data_dir| {
                         postfiat_node::submit_signed_nft_transaction_json_to_mempool(
                             postfiat_node::SignedNftTransactionJsonSubmitOptions {
@@ -3936,8 +3936,12 @@ pub(crate) fn rpc_submit_via_validator_loop(
                             }),
                         );
                     }
-                    // Already pending here (a retry, or a peer pushed it first).
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    // NFT admission also returns AlreadyExists for a different
+                    // transaction occupying the same sender sequence.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::AlreadyExists
+                            && (submit.event != NFT_FINALITY_METHOD
+                                || nft_is_pending(&context.data_dir, &submit.tx_id)) => {}
                     Err(error) => {
                         match probe_confirmed_finality(&context.data_dir, &submit.tx_id) {
                             FinalityProbe::Confirmed(finality) => {
@@ -4157,6 +4161,11 @@ pub(crate) fn rpc_submit_via_validator_loop(
     })();
     Some(match result {
         Ok(response) => response,
+        Err((code, message))
+            if submit.event == NFT_FINALITY_METHOD && code == "rpc_finality_timeout" =>
+        {
+            nft_pending_response(&request.id, &submit.tx_id, &message)
+        }
         Err((code, message)) => rpc_serve_error_response(&request.id, &code, &message),
     })
 }
