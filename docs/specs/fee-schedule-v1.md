@@ -365,6 +365,7 @@ The equations below give the resource price in `FeeScheduleV1.minimumFee`.
    - Before v2, the v1 floor applies at settlement, reveal, decision or fence replay height. From v2, a quorum certificate whose signed `valid_from_height` predates v1 retains its pre-v1 floor through these steps. New votes still require the current settlement floor. Pruning discounts continue to use the settlement height. Authority, validity windows and the signed burn are unchanged.
    - `fastpay_state_fee = 20` if the pruning flag is set, else `state_fee`. `byte_fee` covers the full certificate bytes.
 3. **FastPay deposit (`fastPayDeposit`):** `max(22, byte_fee + sig_fee + creation_reserve)`, with `creation_reserve = 10` for the created owned object. There is no `state_fee` term; the reserve prices the object.
+   - From v2, a guarded `OwnedDeposit` carrying an everyday signature followed by a root signature uses the dual-signature rate (129 atoms). Before v2, it uses the everyday rate (10 atoms). Single-signature deposits and tagged root witnesses keep their existing rates.
    - **FastLane primary certificates** use the separate `fastLaneCertificate` equation in Section 3.4. Its `sigScheme` denotes the issuer scheme when present and ML-DSA-65 otherwise.
 4. **FastSwap settlement (`fastSwapSettlement`):** `max(1_000, byte_fee + 16 × quorum_votes + 500 + state_fee)`
    - `declared_fee` is the sum of both parties' `fee_burn_pft`.

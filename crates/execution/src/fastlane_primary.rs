@@ -107,7 +107,14 @@ pub fn execute_fastlane_primary_transaction(
 
 /// Quote both deposit forms from the complete signed primary transaction.
 pub fn deposit_floor_v1(transaction: &FastLanePrimaryTransactionV1) -> Option<u64> {
-    use postfiat_types::root_accounts::{deposit::DepositWitness, ROOT};
+    deposit_floor_for_schedule(transaction, false)
+}
+
+pub fn deposit_floor_for_schedule(
+    transaction: &FastLanePrimaryTransactionV1,
+    v2: bool,
+) -> Option<u64> {
+    use postfiat_types::root_accounts::{deposit::DepositWitness, EVERYDAY, ROOT};
 
     let (algorithm, signature) = match &transaction.operation {
         FastLanePrimaryOperationV1::Deposit { signed } => (&signed.algorithm_id, &signed.signature),
@@ -116,12 +123,25 @@ pub fn deposit_floor_v1(transaction: &FastLanePrimaryTransactionV1) -> Option<u6
         }
         _ => return None,
     };
-    let approval = algorithm == ROOT.algorithm_id()
-        && DepositWitness::decode(signature).is_ok_and(|witness| witness.everyday.is_some());
+    // Owned deposits encode a raw everyday signature followed by the root
+    // signature. FastLane deposits use the tagged root witness instead.
+    let guarded =
+        v2 && matches!(
+            &transaction.operation,
+            FastLanePrimaryOperationV1::OwnedDeposit { .. }
+        ) && algorithm == EVERYDAY.algorithm_id()
+            && signature.len() == EVERYDAY.signature_len() + ROOT.signature_len();
+    let approval = guarded
+        || (algorithm == ROOT.algorithm_id()
+            && DepositWitness::decode(signature).is_ok_and(|witness| witness.everyday.is_some()));
     crate::signed_fee_v1(
         serde_json::to_vec(transaction),
         crate::TxFamily::FastPayDeposit,
-        algorithm,
+        if guarded {
+            ROOT.algorithm_id()
+        } else {
+            algorithm
+        },
         approval,
         crate::TRANSFER_ACCOUNT_CREATION_FEE,
         false,
@@ -303,7 +323,10 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             _ => None,
         };
         if let Some(paid) = deposit {
-            let Some(floor) = deposit_floor_v1(transaction) else {
+            let Some(floor) = deposit_floor_for_schedule(
+                transaction,
+                compatibility.fee_schedule_v2_active(finalized_height),
+            ) else {
                 return Receipt::rejected(tx_id, "fee_overflow", "invalid deposit fee metrics");
             };
             if paid < floor {
