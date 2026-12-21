@@ -3,6 +3,10 @@
 Account history is exposed through server-side bounded `account_tx` reads and a
 disk-backed retained-history index.
 
+Wallet activity on `postfiat-testnet-1` requires that index on each read
+replica. After a restart, check [replica indexing](../runbooks/account-tx-index.md#testnet-1-read-replicas)
+before interpreting an empty history as an account with no activity.
+
 ## What It Solves
 
 Wallets, explorers, custodians, and operators need a way to ask:
@@ -229,9 +233,10 @@ postfiat-node account-tx-index-build --data-dir <validator-data>
 The build extends a current index from its tip, or rebuilds it from every
 retained block when it cannot be extended.
 
-Schema `postfiat-account-tx-index-v5` adds public PQ payment rows. It retains the
+At `d288ff67`, schema `postfiat-account-tx-index-v6` adds confirmed FastPay v3
+effects to the v5 public PQ payment rows. It retains the
 v3 chunk layout and the v4 attribution of `escrow_finish` to the recipient who
-signed it. After upgrading from v1–v4, run `account-tx-index-build` once to
+signed it. After upgrading from v1–v5, run `account-tx-index-build` once to
 rebuild from retained blocks. Until then,
 `account_tx_index_status` reports the index unusable with
 `unsupported account_tx index schema`, and `account_tx` answers from the
@@ -246,7 +251,7 @@ These transparent balance changes are not `account_tx` rows yet:
 - transparent debits into a shielded pool (`orchard_deposit_v1` funding
   transfers, `asset_orchard_ingress_*` burns);
 - FastLane primary deposits and redemptions;
-- FastPay owned-lane certificates. Their memos are returned with the order by
+- FastPay owned-lane certificates before their effects enter a block. Their memos are returned with the order by
   `owned_certificate`.
 
 ## Evidence

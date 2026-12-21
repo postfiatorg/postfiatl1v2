@@ -1,5 +1,11 @@
 # B24 Schwab NAV Reading
 
+For the [testnet-1 readings](../navcoins/index.md#today), check the job's
+allowed releases against the six validators after each rollout. The fleet
+moved to `r15` over 19–20 December 2026. A stale release list can stop the
+job before it submits a reading. The historical setup below predates the
+16 December reset.
+
 B24 is the NAVCoin backed by a Schwab brokerage account. Its NAV is updated on chain by a
 reading: the account value is read inside an AWS Nitro enclave, the enclave's signed result is
 proven with SP1, and three transactions record it on chain.

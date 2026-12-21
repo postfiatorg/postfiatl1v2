@@ -6,7 +6,12 @@ Operators start with the selector below. Release leads start at [Release qualifi
 
 ## Upgrade and recovery
 
-> **Testnet-1 r10 is on hold at this revision.** For r10, stop here until the [r10 runbook](https://github.com/postfiatorg/postfiatl1v2/blob/13a1affac19915333bf46854d352a5d45d9dff2f/ops/testnet-1/r10-rollout-runbook.md) prerequisites and maintenance authorization are satisfied. The rehearsal used disposable copies.
+The [21 December report](status/chain-state-current.md) records `r15` on all
+six testnet-1 validators. Include both read replicas in the rollout and
+verify [account history](runbooks/account-tx-index.md#testnet-1-read-replicas)
+after catch-up. Check that NAV reading jobs accept the new release.
+
+> **Historical r10 rehearsal.** For r10, stop here until the [r10 runbook](https://github.com/postfiatorg/postfiatl1v2/blob/13a1affac19915333bf46854d352a5d45d9dff2f/ops/testnet-1/r10-rollout-runbook.md) prerequisites and maintenance authorization are satisfied. The rehearsal used disposable copies.
 
 Choose one row. The command identifies the path. Run the common checks first, then follow the linked steps in order. For suspected compromise, go directly to [containment](#threat-model-and-compromise-revocation).
 

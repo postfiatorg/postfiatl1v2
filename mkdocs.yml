@@ -33,6 +33,7 @@ exclude_docs: |
   status/**
   !status/README.md
   !status/network-status.md
+  !status/component-observations.json
   !status/master-state.md
   !status/bridge-audit-map.md
   !status/chain-state-current.md

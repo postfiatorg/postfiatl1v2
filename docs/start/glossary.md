@@ -21,16 +21,20 @@ in different plans; those entries say so.
 - **postfiatd** is the validator daemon of the PFT Ledger fork. This
   repository's binary is `postfiat-node`.
 
+### postfiat-testnet-1
+
+The controlled testnet that restarted from block 0 on 16 December 2026.
+See [Network Status](../status/network-status.md).
+
 ### postfiat-wan-devnet-2
 
-The chain ID of the only running Post Fiat L1 network: a controlled devnet run
-by six Foundation-administered validators. See
-[Network Status](../status/network-status.md).
+The earlier devnet. Its genesis, block heights and asset history are
+separate from testnet-1.
 
 ### Controlled Testnet
 
 A project-operated engineering network used to prove protocol and operator
-behavior before public launch. `postfiat-wan-devnet-2` is the current one.
+behavior before public launch.
 
 ### PFT
 
@@ -71,8 +75,8 @@ other protocol object.
 
 PostFiat's validator-trust governance lane, from XRPL research. It ratifies
 validator-registry and trust-graph changes only. It does not order blocks,
-finalize transactions or authorize unrelated governance. It has been active on
-`postfiat-wan-devnet-2` since height 916 ([Cobalt](../governance/cobalt.md)).
+finalize transactions or authorize unrelated governance. It was active on
+`postfiat-wan-devnet-2` from height 916 ([Cobalt](../governance/cobalt.md)).
 
 ### Consensus v2
 
@@ -189,18 +193,16 @@ on Hyperliquid's `xyz:BMNR` perpetual, earning funding. It was created on
 Schwab-backed NAVCoins. A reading of the Schwab account's equity is taken in a
 Nitro enclave and proven with SP1 (B24's active proof profile has source class
 `b23-schwab-account-equity-nitro-sp1-v1`, read on 2026-11-25). B24 replaced the
-earlier B23 line (`ops/b24-replacement/`) and has been created and cashed in
-with real money on `postfiat-wan-devnet-2` since mid-November
+earlier B23 line (`ops/b24-replacement/`) and was created and cashed in
+on `postfiat-wan-devnet-2` in November
 ([17 November handoff](../handoffs/2026-11-17___dravlic__navcoin_checklist_first_pass_wallet_round_trip_and_one_code_line.md),
 [Current State](../status/chain-state-current.md)).
 
 ### pfUSDC
 
 A PFTL-side receipt for USDC locked in a source-chain vault under a named route,
-used as cash in NAVCoin settlement ([NAVCoins](../navcoins/index.md)). Ethereum
-and Solana deposits mint separate pfUSDC series with separate backing; Solana
-pfUSDC can be withdrawn to Solana since 2026-11-23; since 2026-11-26 deposits
-and withdrawals are open only during a daily proving session
+used as cash in NAVCoin settlement ([NAVCoins](../navcoins/index.md)). On testnet-1,
+the Solana route supports deposits and withdrawals. Ethereum is unavailable
 ([Network Status](../status/network-status.md#usdc-bridges)).
 
 ### pNOK

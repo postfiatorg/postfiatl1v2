@@ -1,12 +1,17 @@
 # Privacy Overview
 
+**Testnet-1, 21 December 2026.** Orchard pools, shielded funding, private
+payments and private swaps remain unverified after the 16 December restart.
+The [19 December bootstrap](../status/chain-state-current.md) restored
+FastSwap. It did not establish private swap readiness.
+
 PostFiat privacy is built around an Orchard/Halo2 shielded path using the
 upstream Rust/Zcash Orchard and Halo2 implementations. PostFiat implements the
 chain adapter and application circuits; it does not implement a new Halo2 proof
 system. The exact dependency and narrow local compatibility patch are described
 in [Halo2 Dependency And Local Patch Boundary](../security/halo2-dependency.md).
 
-Orchard uses classical proof assumptions. The separate PFSH02 rehearsal pool settles private PFT and one governed pfUSDC source series on a disposable six-validator genesis. It has a Rust validator verifier, an independent Go verifier, a Python wallet CLI and a local browser wallet. Its successor PFSH03 is on `main` since #280 and, by the 27 November handoff, active on the controlled devnet `postfiat-wan-devnet-2` from block 1910; no public network runs it. [Quantum-safe private payments](../quantum/private-payments.md).
+Orchard uses classical proof assumptions. The separate PFSH02 rehearsal pool settles private PFT and one governed pfUSDC source series on a disposable six-validator genesis. It has a Rust validator verifier, an independent Go verifier, a Python wallet CLI and a local browser wallet. Its successor PFSH03 was activated on the earlier devnet `postfiat-wan-devnet-2` at block 1910. [Quantum-safe private payments](../quantum/private-payments.md).
 
 In the M8 rehearsal the validators finalized both assets, then refused new PQ inclusion after a signed pause. An independently imported signed snapshot recovered notes for both assets and replayed the finalized history. The pre-activation M4 binary rejected the scheduling amendment during replay, so the upgrade compatibility gate remains open. [Rehearsal record](../evidence/pq-private-payments-m8/rehearsal-record.md).
 
@@ -52,7 +57,7 @@ and position changes.
 
 ## Status On The Live Devnet
 
-Evidence dates retained below; documentation reviewed on 30 November 2026.
+The network observations below cover devnet-2 through 30 November 2026.
 
 - The code listed above is on `main`.
 - The [handoff of 23 November](../status/handoff-2026-11-23.md) reported
@@ -66,8 +71,8 @@ Evidence dates retained below; documentation reviewed on 30 November 2026.
 - The RPC server admits user-proven private actions (`private_action_submit`)
   only when it is started with `rpc-serve --allow-private-action-admission`;
   the switch is off unless set (`crates/node/src/private_action_rpc.rs`).
-- Post-quantum private payments (PFSH03) are on `main` since #280 and run on
-  the devnet from block 1910 (27 November handoff; blocks 1912 to 1914 hold PQ
+- Post-quantum private payments (PFSH03) merged in #280 and ran on
+  devnet-2 from block 1910 (27 November handoff; blocks 1912 to 1914 hold PQ
   payments, read 27 November).
 - The assurance-receipt, predicate-registry, metadata, deanonymization,
   correlation, observer-inference, floor-calibration and longitudinal-linkage

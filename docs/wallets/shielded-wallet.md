@@ -1,9 +1,8 @@
 # Shielded Wallet
 
-Shielded wallet flows are Orchard/Halo2-based. Public submission of shielded
-actions is off on every validator of `postfiat-wan-devnet-2`
-([Network Status](../status/network-status.md)); the commands below run against
-a local devnet.
+The commands below exercise Orchard/Halo2 on a local devnet. Shielded
+funding and private swaps on `postfiat-testnet-1` remain unverified after
+the 16 December restart. See [Network Status](../status/network-status.md#privacy-and-nft-minting).
 
 The existing Orchard wallet and the PFSH02 rehearsal wallet use separate keys and scan different pools.
 
