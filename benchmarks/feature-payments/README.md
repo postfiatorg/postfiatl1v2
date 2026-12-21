@@ -24,6 +24,10 @@ Use a fresh output directory for a new run. Resume with the same directory, wall
 
 `measurements.jsonl` and standard output contain one `feature-measurement-v1` line per attempted step with a final result. Nearest-rank percentiles use confirmed, timed results. Setup is separate in `samples.jsonl`. A mixed fee or missing timing is null. `state.json` stores the cursor, gross total and any unresolved operation.
 
+Each sample's `client_proxy` counts UTF-8 bytes in the original WebSocket messages (`upload_bytes`, `download_bytes`) and matched request/reply pairs (`exchanges`). The summary gives the number of confirmed samples with counts and nearest-rank p50 and p95 for each field. Counts start at submission, including parallel votes, late vote replies, CERT if requested, apply, retries, error replies and receipt lookups. A sent request without a reply adds only upload bytes. Preparation, balance checks, later block monitoring, browser control traffic and WebSocket/TLS/network overhead are excluded. A resumed pending payment has null counts. Concurrent exchanges can share a network round trip. These totals cannot tell how many TCP round trips an upload took.
+
+For the other hop, start the proxy with `FASTPAY_TRAFFIC_LOG=1` (off by default). Sum `fastpay_traffic` log lines by `lock_id` matching the FastPay sample's `id`, after replication finishes. Each line counts one sign or apply attempt, including retries. JSON includes the newline, V2 includes the five-byte header before TLS. V2 codes 1, 2 and 3 mean sign, votes-only apply and full-order fallback. An unanswered write has zero exchanges. Keep logs private because the lock ID links requests. Background reads and convergence checks are outside these totals.
+
 The clock starts at submission and stops at a matching accepted receipt. FastPay starts at the first vote request and ends at a verified quorum of distinct signed apply acknowledgements. Balance visibility is checked afterwards. The proxy's later committee reports give an upper bound on the block height of inclusion. Before spending a FastPay output, the runner waits separately for a quorum to report it in a block. Run a block producer on private chains. Resume after a timeout with the same command. Recovery by later block inclusion carries no FastPay latency.
 
 ## Call timings
@@ -38,6 +42,14 @@ Where timings are available, samples include `substeps_ms` and summaries include
 ## Normal payment forwarding on 17 December 2026
 
 For [six validators](results/2026-12-17/spread-normal/) and [25 validators](results/2026-12-17/spread-25-normal/), match each sample to its timeline by transaction `id`. The `phase` identifies the switch settings in the [forwarding report](../../docs/status/normal-payment-forwarding-20261217.md). Both sets have 50 payments each with the switches `off` and `both-on`. Only the six-validator test includes refresh alone and forced forwarding. Its last six measurement rows time parts of the same 44 forwarded payments.
+
+## Link signature test on 18 December 2026
+
+The [25-machine results](results/2026-12-18/spread-25-link-signature/) follow the [report](../../docs/status/link-signature-cause-test-20261218.md) in run order. `measurements.jsonl` gives client waits for the two signed baselines (`B1`, `B2`) and the series with the link signature off (`U`). For empty rounds (`E`) it gives the proposer's time through return. The network label is `spread-25-20261218`.
+
+- Join `samples.jsonl`, `timeline.jsonl` and `sends.jsonl` by `id`, the payment number across all three series (1–150). Payment 147 confirmed without a client time and has no timeline. Add `clock_offset_ms` to the client start time in milliseconds to compare it with proposer timestamps.
+- Each row in `sends.jsonl` groups the admitting validator's first attempt per peer, its repeat attempts and other validators' sends under `first`, `repeat` and `other`. Each attempt is `[ok, key_lookup_ms, sign_ms, connect_ms, write_ms, answer_ms]`. Pool attempts before taking the median.
+- `empty-rounds.jsonl` has the 20 scheduled empty rounds. Both this file and the payment timelines give `round_ms` through return and `phase_split` through logging. Use the former for the gap calculation.
 
 ## Durable FastPay clock
 

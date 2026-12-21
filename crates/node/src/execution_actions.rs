@@ -2526,6 +2526,7 @@ fn apply_governance_amendments(
                     orchard_balances,
                     amendment,
                     block_height,
+                    batch.profile_approval.is_some(),
                 ) {
                     receipts.push(Receipt::rejected(
                         amendment.amendment_id.clone(),
@@ -3317,13 +3318,15 @@ fn execute_governance_actions(
                 return Err("vault bridge route profile already recorded".to_string());
             }
             if let Some(genesis) = genesis.filter(|g| {
-                profile_hash == postfiat_types::solana_exit::PROFILE_HASH
+                profile_hash == postfiat_types::solana_exit::custody(&g.chain_id).profile_hash
                     && postfiat_types::solana_exit::release_height(&g.chain_id, &genesis_hash(g))
                         .is_some_and(|height| block_height >= height)
             }) {
-                crate::solana_exit_governance::require_unanimity(
+                crate::solana_exit_governance::require_registration(
+                    genesis,
                     amendment,
                     &active_validator_ids(governance).map_err(|e| e.to_string())?,
+                    batch.profile_approval.is_some(),
                 )?;
                 if activation.beacon_finality_bootstrap.is_some()
                     || postfiat_types::solana_exit::registered(governance).is_some()
@@ -3355,8 +3358,12 @@ fn execute_governance_actions(
                 .vault_bridge_route_profiles
                 .iter()
                 .filter(|existing| {
-                    existing.profile_hash != postfiat_types::solana_exit::PROFILE_HASH
-                        || postfiat_types::solana_exit::registered(governance).is_none()
+                    !matches!(
+                        existing.profile_hash.as_str(),
+                        postfiat_types::solana_exit::PROFILE_HASH
+                            | postfiat_types::solana_exit::TESTNET_PROFILE_HASH
+                    ) || postfiat_types::solana_exit::registered(governance)
+                        .is_none_or(|(r, _)| r.profile_hash != existing.profile_hash)
                 })
                 .filter(|existing| {
                     existing.profile.asset_id == activation.profile.asset_id

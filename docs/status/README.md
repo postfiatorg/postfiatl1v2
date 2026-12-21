@@ -19,10 +19,12 @@
 | [Empirical Fee Sizing and Soak](empirical-fee-sizing-and-soak-20261215.md) | Local transaction costs, state growth and fee tiers for governance review, 15 December 2026 |
 | [Live Network Performance](live-network-performance-20261215.md) | Agreement across six validators, empty round timings and block intervals on 15 December 2026 |
 | [Normal Payment Forwarding](normal-payment-forwarding-20261217.md) | Forwarding on six rented validators and block timings on six and 25, 17 December 2026 |
+| [Link Signature Cause Test](link-signature-cause-test-20261218.md) | Normal payments with and without a signature on each copy, compared with empty rounds on 25 rented machines, 18 December 2026 |
 | [Payment Confirmation Times](feature-payments-20261216.md) | Normal and FastPay payments on the public test network and on one server, 16 December 2026 |
 | [Payment Times on 17 December](feature-payments-20261217.md) | Live payment times against the targets and FastPay on six and 25 rented validators, 17 December 2026 |
 | [Payment Performance Plan](payment-performance-plan-20261217.md) | Targets, the measuring step and the two tracks of fixes for payments on 25 validators, 17 December 2026 |
 | [Payment Performance Tracker](payment-performance-tracker.md) | Where each piece of the payment performance plan stands, with results so far |
+| [Payment Performance Gate Report](payment-performance-gate-20261218.md) | The cause of slow payments on 25 validators, the measured fix and the floor of the layout, 18 December 2026 |
 | [Dated handoffs](../handoffs/index.md) | Index reviewed 2026-11-30; this directory also retains the [26 November](handoff-2026-11-26.md), [25 November](handoff-2026-11-25.md), [24 November](handoff-2026-11-24.md) and [23 November](handoff-2026-11-23.md) operating records. Use the current pages above for the latest fleet read. |
 
 ## Everything else

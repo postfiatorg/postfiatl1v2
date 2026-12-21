@@ -1319,8 +1319,12 @@ pub(super) fn vault_bridge_route_at_height(
             postfiat_types::solana_exit::release_height(&genesis.chain_id, &genesis_hash(genesis));
         let (isolated, amendment) =
             postfiat_types::solana_exit::active(governance, height).map_err(|e| inactive(&e))?;
-        if released.is_none_or(|h| h > isolated.authorized_height)
-            || !bucket.is_some_and(|b| postfiat_types::solana_exit::matches_bucket(b, second))
+        if amendment.chain_id != genesis.chain_id
+            || amendment.genesis_hash != genesis_hash(genesis)
+            || released.is_none_or(|h| h > isolated.authorized_height)
+            || !bucket.is_some_and(|b| {
+                postfiat_types::solana_exit::custody(&genesis.chain_id).matches(b, second)
+            })
         {
             return Err(deny("Solana source bucket has no active exit route".into()));
         }
@@ -1486,12 +1490,14 @@ pub(super) fn vault_bridge_route_at_height(
             ledger
                 .vault_bridge_bucket_states
                 .iter()
-                .filter(|b| postfiat_types::solana_exit::matches_bucket(b, true))
+                .filter(|b| {
+                    postfiat_types::solana_exit::custody(&genesis.chain_id).matches(b, true)
+                })
                 .map(|b| b.bucket_id.clone())
                 .collect()
         }),
         decision_signatures: (is_solana && second)
-            .then(|| solana_exit_decision_signatures(governance))
+            .then(|| solana_exit_decision_signatures(genesis, governance))
             .transpose()?,
         schema: "postfiat.vault_bridge.route_report.v1".to_string(),
         chain_id: genesis.chain_id.clone(),
@@ -1513,6 +1519,7 @@ pub(super) fn vault_bridge_route_at_height(
 
 /// Signatures each Solana exit decision needs now under the second release.
 fn solana_exit_decision_signatures(
+    genesis: &Genesis,
     governance: &GovernanceState,
 ) -> io::Result<std::collections::BTreeMap<String, usize>> {
     use postfiat_types::solana_exit::{
@@ -1529,7 +1536,17 @@ fn solana_exit_decision_signatures(
         ("retire", RETIRE),
     ]
     .into_iter()
-    .map(|(name, kind)| (name.to_string(), required_quorum(kind, reopening, n, true)))
+    .map(|(name, kind)| {
+        let count = genesis
+            .validator_profile
+            .as_ref()
+            .filter(|_| genesis.chain_id == postfiat_types::solana_exit::TESTNET_CHAIN)
+            .map_or_else(
+                || required_quorum(kind, reopening, n, true),
+                |p| usize::from(p.governance_threshold),
+            );
+        (name.to_string(), count)
+    })
     .collect())
 }
 

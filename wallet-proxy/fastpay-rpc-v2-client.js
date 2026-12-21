@@ -1,5 +1,7 @@
 'use strict';
 
+const { observe } = require('./fastpay-traffic');
+
 // Mirrors crates/node/src/fastpay_rpc_v2.rs. Only the upstream hop changes.
 const fs = require('node:fs');
 const tls = require('node:tls');
@@ -161,12 +163,14 @@ class Lane {
     return socket;
   }
 
-  exchange(frame, timeout) {
+  exchange(frame, timeout, request, code) {
     return new Promise((resolve, reject) => {
       if (timeout <= 0) return reject(Error('FastPay deadline'));
       const socket = this.connect();
       const timer = setTimeout(() => socket.destroy(Error('FastPay deadline')), timeout);
+      let traffic;
       const finish = (error, data) => {
+        traffic?.finish(!error);
         clearTimeout(timer);
         this.busy = false;
         socket.removeListener('data', read);
@@ -179,6 +183,7 @@ class Lane {
       const header = Buffer.alloc(5);
       let buffer = header;
       function read(chunk) {
+        traffic?.read(chunk);
         while (chunk.length) {
           const n = Math.min(expected - size, chunk.length);
           chunk.copy(buffer, size, 0, n);
@@ -200,6 +205,7 @@ class Lane {
       socket.once('close', closed);
       socket.on('data', read);
       socket.write(frame);
+      traffic = observe(request, frame, code);
     });
   }
 }
@@ -244,7 +250,7 @@ function createClient(fleet, env = process.env, read = fs.readFileSync) {
         if (!lane) throw Error('FastPay v2 busy');
         const requestId = ++seq;
         const frame = encodeFrame(requestId, code, validator, data);
-        const response = await lane.exchange(frame, deadline - performance.now());
+        const response = await lane.exchange(frame, deadline - performance.now(), request, code);
         return decodeResponse(response, requestId, code, validator, data.owner_signature_hex.length / 2);
       }
       let reply = await send(sign ? 1 : 2);

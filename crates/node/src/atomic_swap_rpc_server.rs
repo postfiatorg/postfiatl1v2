@@ -51,7 +51,8 @@ fn rpc_serve_destination_address_rejection(
                 &postfiat_execution::escrow_transaction_destination_addresses(&signed),
             )
         }
-        "mempool_submit_signed_nft_transaction" => {
+        "mempool_submit_signed_nft_transaction"
+        | "mempool_submit_signed_nft_transaction_finality" => {
             let signed: postfiat_types::SignedNftTransaction =
                 parse(params, "signed_nft_transaction_json")?;
             reject(
@@ -135,6 +136,8 @@ fn run_serialized_rpc_mempool_submit(
             request,
             context,
         )
+    } else if method == "mempool_submit_signed_nft_transaction_finality" {
+        run_rpc_serve_mempool_submit_signed_nft_transaction_finality(request_index, request, context)
     } else if method == "mempool_submit_signed_offer_transaction_finality" {
         run_rpc_serve_mempool_submit_signed_offer_transaction_finality(request_index, request, context)
     } else if method == "mempool_submit_signed_transfer_finality" {

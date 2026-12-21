@@ -103,6 +103,17 @@ function clockSummary(rows) {
   return Object.keys(result).length ? result : undefined;
 }
 
+function trafficSummary(rows) {
+  const measured = rows.map(row => row.client_proxy).filter(Boolean);
+  if (!measured.length) return;
+  const result = { samples: measured.length };
+  for (const field of ['upload_bytes', 'download_bytes', 'exchanges']) {
+    const values = measured.map(row => row[field]).sort((a, b) => a - b);
+    result[field] = { p50: values[Math.ceil(values.length / 2) - 1], p95: values[Math.ceil(values.length * 0.95) - 1] };
+  }
+  return result;
+}
+
 export function summary(samples, meta) {
   const output = [];
   for (const [step, label] of Object.entries(labels)) {
@@ -119,7 +130,7 @@ export function summary(samples, meta) {
       schema: 'feature-measurement-v1', feature: step === 'normal-payment' ? 'execution-and-state' : 'fastpay',
       step, label, ...meta, measured_at: rows[0].measured_at, tries: rows.length, confirmed: good.length,
       refused: rows.length - good.length, wait_ms: percentiles(timed.map(r => r.wait_ms)),
-      clocks_ms: clockSummary(timed), substeps: substeps(timed),
+      clocks_ms: clockSummary(timed), substeps: substeps(timed), client_proxy: trafficSummary(good),
       fee_atoms: fees.size === 1 ? good[0].fee_atoms : null, note: notes.length ? notes.join('. ') + '.' : '',
     });
   }

@@ -32,8 +32,12 @@ async function main() {
     return open();
   };
   try {
-    new Outbox(file).enqueue(record('json'));
-    assert.equal(restart('enqueue').pending().length, 2);
+    const json = new Outbox(file);
+    json.enqueue(record('json'));
+    json.close();
+    const replayed = restart('enqueue');
+    assert.equal(replayed.pending().length, 2);
+    replayed.close();
     const box = restart('ack');
     assert.deepEqual(box.pendingRecord('cut').apply_acknowledgements, terminal.apply_acknowledgements);
     const failSync = operation => {
@@ -61,7 +65,8 @@ async function main() {
     box.enqueue(record('concurrent'));
     box.markAppliedBatch('concurrent', entries);
     await pending;
-    assert.equal(fs.readdirSync(dir).length, 1);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['outbox', 'outbox.lock']);
+    box.close();
     fs.appendFileSync(file, 'torn final record');
     const restarted = open();
     assert.equal(restarted.pendingRecord('concurrent').applied_validators.length, 5);
@@ -69,10 +74,12 @@ async function main() {
     assert.equal(restarted.pendingRecord('failed'), null);
     assert.equal(restarted.pendingRecord('json').applied_validators.length, 0);
     restarted.enqueue(record('rollback'));
+    restarted.close();
     const restored = new Outbox(file);
     assert.equal(restored.pending().length, 3);
     assert.equal(JSON.parse(fs.readFileSync(file)).schema, SCHEMA);
-    open();
+    restored.close();
+    open().close();
     fs.appendFileSync(file, 'corrupt complete record\n');
     assert.throws(open, /checksum/);
     console.log('PASS wal_crash_replay, concurrent_compaction, rollback, sync and corruption faults');

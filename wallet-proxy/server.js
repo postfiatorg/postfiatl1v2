@@ -50,8 +50,11 @@ function compactFastpayVoteRequest(request) {
     if (compressed.length >= Buffer.byteLength(orderJson, 'utf8')) return request;
     const params = { ...request.params, order_json_gzip_base64: compressed };
     delete params.order_json;
-    return { ...request,
- params };
+    const compact = { ...request, params };
+    if (process.env.FASTPAY_TRAFFIC_LOG === '1') {
+        compact[require('./fastpay-traffic').originalOrder] = orderJson;
+    }
+    return compact;
 }
 
 // On/off settings. The whole trimmed token must be true/false (any case) or
@@ -938,6 +941,10 @@ const FASTPAY_CERTIFICATE_OUTBOX_PATH = process.env.FASTPAY_CERTIFICATE_OUTBOX_P
 const fastpayCertificateOutbox = new FastpayCertificateOutbox(FASTPAY_CERTIFICATE_OUTBOX_PATH, {
     wal: parseBooleanEnv('FASTPAY_OUTBOX_WAL_ENABLED', false),
 });
+function closeFastpayCertificateOutbox() {
+    fastpayCertificateOutbox.close();
+}
+process.once('exit', closeFastpayCertificateOutbox);
 const WALLET_SUBSCRIPTION_INTERVAL_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_INTERVAL_MS', 1500, 3_600_000);
 const WALLET_SUBSCRIPTION_MIN_INTERVAL_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_MIN_INTERVAL_MS', 750, 3_600_000);
 const WALLET_SUBSCRIPTION_READ_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_READ_TIMEOUT_MS', 5000, 600_000);
@@ -968,6 +975,7 @@ const FINALITY_METHODS = new Set([
     'mempool_submit_signed_asset_transaction_finality',
     'mempool_submit_signed_offer_transaction_finality',
     'mempool_submit_signed_escrow_transaction_finality',
+    'mempool_submit_signed_nft_transaction_finality',
     'mempool_submit_fastlane_primary_finality',
     atomicNavswapModule.ATOMIC_FINALITY_METHOD,
 ]);
@@ -2516,6 +2524,7 @@ module.exports = {
     chooseOwnedVoteEndpoint,
     clearUnhealthyEndpoints,
     closeUpstreamRpcConnections,
+    closeFastpayCertificateOutbox,
     stopUpstreamRpc,
     clearFastpayCommitteeCache,
     clearFastpayFleetStatusCache,

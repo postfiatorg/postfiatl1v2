@@ -1,6 +1,7 @@
 'use strict';
 
 const { boundedRead, takeUpstreamPermit } = require('./admission');
+const { observe } = require('./fastpay-traffic');
 const { verifyTransfer } = require('./fastpay-verification');
 const { isIP } = require('net');
 const { rpcTransportError } = require('./rpc-transport-errors');
@@ -475,6 +476,7 @@ wss } = runtime;
             let settled = false;
             let tcpClosed = false;
             let wrote = false;
+            let traffic;
             const timer = setTimeout(() => {
                 if (!settled && !tcpClosed) {
                     settled = true;
@@ -486,9 +488,12 @@ wss } = runtime;
 
             tcp.on('connect', () => {
                 wrote = true;
-                tcp.write(stringifyJsonWithBigInts(request) + '\n');
+                const frame = stringifyJsonWithBigInts(request) + '\n';
+                tcp.write(frame);
+                traffic = observe(request, frame);
             });
             tcp.on('data', (chunk) => {
+                traffic?.read(chunk);
                 buffer += chunk.toString('utf8');
                 const idx = buffer.indexOf('\n');
                 if (idx < 0) return;
@@ -501,6 +506,8 @@ wss } = runtime;
                     reject(rpcTransportError('rpc_response_id_mismatch', `RPC response id mismatch from ${host}:${port}`));
                     return;
                 }
+                traffic?.finish(true);
+                traffic = null;
                 resolve(underRequestId(request, line));
             });
             tcp.on('error', (e) => {
@@ -511,6 +518,7 @@ wss } = runtime;
                 }
             });
             tcp.on('close', () => {
+                traffic?.finish(false);
                 tcpClosed = true;
                 if (!settled) {
                     settled = true;
@@ -576,6 +584,7 @@ wss } = runtime;
         'mempool_submit_fastlane_primary_finality',
         'mempool_submit_signed_escrow_transaction_finality',
         'mempool_submit_signed_offer_transaction_finality',
+        'mempool_submit_signed_nft_transaction_finality',
     ]);
     const PLAIN_MEMPOOL_SUBMIT_METHODS = new Set([
         'consensus_v2_timeout_vote',
@@ -705,13 +714,16 @@ wss } = runtime;
             this.current = item;
             item.timer = setTimeout(() => {
                 if (this.current === item) {
+                    item.traffic?.finish(false);
                     item.reject(rpcTransportError('rpc_timeout', `RPC timeout from ${this.host}:${this.port}`));
                     this.current = null;
                     this.close();
                 }
             }, item.timeoutMs);
             try {
-                this.socket.write(stringifyJsonWithBigInts(item.request) + '\n');
+                const frame = stringifyJsonWithBigInts(item.request) + '\n';
+                this.socket.write(frame);
+                item.traffic = observe(item.request, frame);
             } catch (error) {
                 clearTimeout(item.timer);
                 this.current = null;
@@ -748,6 +760,7 @@ wss } = runtime;
             });
             socket.on('data', (chunk) => {
                 if (this.socket !== socket) return;
+                this.current?.traffic?.read(chunk);
                 this.buffer += chunk.toString('utf8');
                 let idx;
                 while (this.socket === socket && (idx = this.buffer.indexOf('\n')) >= 0) {
@@ -762,7 +775,9 @@ wss } = runtime;
                     clearTimeout(item.timer);
                     this.current = null;
                     this.lastActivityMs = upstreamClockMs();
-                    if (responseIdMismatch(item.request, line)) {
+                    const mismatch = responseIdMismatch(item.request, line);
+                    item.traffic?.finish(!mismatch);
+                    if (mismatch) {
                         // The stream no longer pairs requests with responses:
                         // refuse this one and continue the queue on a new socket.
                         item.reject(rpcTransportError('rpc_response_id_mismatch', `RPC response id mismatch from ${this.host}:${this.port}`));
@@ -814,6 +829,7 @@ wss } = runtime;
         _rejectCurrentAndQueue(error, markQueuedBeforeWrite = false) {
             if (this.current) {
                 clearTimeout(this.current.timer);
+                this.current.traffic?.finish(false);
                 this.current.reject(error);
                 this.current = null;
             }

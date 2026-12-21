@@ -115,8 +115,28 @@ async function resumeVotes(ctx, pending) {
   return plan;
 }
 
+// Quorum may precede the last vote. Drain those requests after the clocks
+// stop so a late reply stays with its payment even when the next one starts.
+export function paymentTraffic(call) {
+  const traffic = { upload_bytes: 0, download_bytes: 0, exchanges: 0 };
+  const pending = new Set();
+  return {
+    async call(method, params, timing = {}) {
+      timing.traffic = traffic;
+      const request = call(method, params, timing);
+      pending.add(request);
+      try { return await request; } finally { pending.delete(request); }
+    },
+    async totals() {
+      await Promise.allSettled(pending);
+      return traffic;
+    },
+  };
+}
+
 async function settle(ctx, log, plan) {
   const p = log.state.pending;
+  const meter = paymentTraffic(ctx.call);
   const submission = {};
   let start;
   let outcome = p.outcome;
@@ -126,10 +146,10 @@ async function settle(ctx, log, plan) {
   if (plan) {
     start = performance.now();
     try {
-      outcome = plan.quorum ? await certify(ctx.call, plan, digest => {
+      outcome = plan.quorum ? await certify(meter.call, plan, digest => {
         p.certificate_digest = digest;
         log.save();
-      }, ctx.cert) : receipt(await ctx.call(plan.method, plan.params, submission), p.id);
+      }, ctx.cert) : receipt(await meter.call(plan.method, plan.params, submission), p.id);
     } catch (e) {
       error = e;
     }
@@ -137,7 +157,7 @@ async function settle(ctx, log, plan) {
   const direct = Boolean(outcome);
   if (!outcome) {
     try {
-      outcome = await poll(() => lookup(ctx, p));
+      outcome = await poll(() => lookup({ ...ctx, call: meter.call }, p));
     } catch (e) {
       error ??= e;
     }
@@ -164,7 +184,10 @@ async function settle(ctx, log, plan) {
     check(await poll(() => visible(ctx, p.expected)), 'Confirmed, waiting for matching balances. Resume this run.');
   }
   const { expected, nonce, valid_from_height, outcome: saved, ...row } = p;
-  log.finish({ ...row, ...saved, balance_visible_ms: !resumed && outcome.accepted ? elapsed(start) : null });
+  const balance_visible_ms = !resumed && outcome.accepted ? elapsed(start) : null;
+  // After a process restart the earlier frames cannot be reconstructed.
+  const client_proxy = resumed ? null : await meter.totals();
+  log.finish({ ...row, ...saved, balance_visible_ms, client_proxy });
   check(outcome.accepted, 'Payment refused by execution. Stopped.');
 }
 
