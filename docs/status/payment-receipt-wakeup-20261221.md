@@ -21,7 +21,9 @@ Rule 3 requires Alex's approval before merge.
    sync, even a rename can be lost on power failure. As before, an enqueue
    failure can fall back to a best-effort send and peer catch-up.
 3. Jobs precede local apply so a failed local write leaves a copy for peers.
-   Published jobs can be retried with the existing outbox resume command.
+   On the next proposal, `certified_delivery_quorum_check` can apply an
+   outstanding job above the local tip and resume peer delivery. The outbox
+   resume command can also retry published jobs.
    The transactional store commits the block, receipts and tip together.
    A crash before commit leaves the old tip. After commit, even if the
    sidecar is stale, the receipt survives. Startup reconciliation and the
@@ -35,17 +37,28 @@ Rule 3 requires Alex's approval before merge.
 ## Receipt invariant and failure tests
 
 The validator loop and `rpc-serve` normally run in separate processes.
-Linux filesystem events interrupt the wait for the atomic tip rename or
-a busy database close. These events are hints. Every answer still goes
-through the same transaction-ID lookup, confirmed block linkage and receipt
-acceptance checks. Duplicate payment receipts fail verification. A retry
-returns the committed receipt even if the original reply was lost.
-Polling remains bounded by the RPC wait budget if events are lost or
-unavailable.
+On Linux, `ReceiptWake` watches the data directory before sampling the tip.
+An atomic rename of `chain_tip_generation.v1` wakes the waiter. The validator
+may still own redb. After commit, `notify_after_commit_close` attaches a
+read-only directory descriptor to the store. Its last field, `OpenRecord`,
+drops after redb releases its lock. Closing the descriptor signals waiters
+even when the idle cache keeps the database file open. No new file or
+durable write is needed.
 
-- `receipt_wait_crash_recovery` kills the proposer before and during outbox
-  publication, before and during local commit, and after commit. Check all
-  four stores and retry the identical signed request.
+A same-process reader can share the live handle. A sibling tries the lease
+immediately and retries on directory close, with up to six 250 ms waits
+before falling back to the ordinary bounded probe. The 50 ms tip poll,
+5 s unchanged-tip probe and 750 ms transient-error fallback remain. A lost,
+unrelated or duplicated event can only change when RPC checks the store.
+Every answer still requires the same transaction-ID lookup, confirmed block
+linkage and accepted receipt. Duplicate payment receipts fail verification.
+A retry returns the committed receipt even if the original reply was lost.
+
+- `receipt_wait_crash_recovery` uses real process kills at 11 boundaries.
+  These cover the start of enqueue, the three staged files, staging sync,
+  renames, outbox sync, pre-commit, staged transaction, committed transaction
+  and tip publication. Check the certified block ID, all four stores and the
+  identical signed request on retry. This tests process loss, not power loss.
 - `receipt_wait_missed_notification` drops the wakeup and exercises polling.
 - `receipt_wait_wakes_on_tip_and_close` checks that publication and writer
   release interrupt the wait.

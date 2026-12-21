@@ -5998,7 +5998,7 @@ fn forwarded_transfer_admission_redb_opens() {
 #[test]
 fn mempool_wake_observes_atomic_replacement_before_poll() {
     let root = fresh_temp_dir("mempool-wake");
-    let mut wake = MempoolWake::open(&root).unwrap();
+    let mut wake = FileWake::replacement(&root, postfiat_storage::MEMPOOL_FILE).unwrap();
     // Both events may precede wait, as when admission races the loop tick.
     for target in ["unrelated.json", postfiat_storage::MEMPOOL_FILE] {
         let tmp = root.join("stage");

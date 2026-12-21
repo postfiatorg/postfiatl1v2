@@ -1062,3 +1062,43 @@ fn with_the_setting_on_a_busy_store_is_counted_with_its_sleep() {
     );
     assert!(wait["wait_ms"].as_f64().unwrap() >= busy_sleep_ms, "{wait}");
 }
+
+#[test]
+fn receipt_wait_missed_notification() {
+    let _setting = test_hooks::with_setting(true);
+    let chain = ReceiptChain::start("receipt-missed-wake");
+    let (tx_id, request) = chain.request();
+    let committer = chain.commit_after_admission(300);
+    let response = submit_with_receipt_wake(&request, &chain.context, |_| ReceiptWake::default())
+        .expect("live loop");
+    committer.join().unwrap();
+    let result = response.result.expect("receipt through poll fallback");
+    assert_eq!(result["tx_id"], tx_id);
+    assert_eq!(result["finality"]["receipt"]["accepted"], true);
+    let (_, events) = read_events(&chain.data_dir);
+    let wait = &event(&events, "receipt_confirmed")["receipt_wait"];
+    assert!(wait["polls"].as_u64().unwrap() > 1, "{wait}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn receipt_wait_wakes_on_tip_and_close() {
+    let chain = ReceiptChain::start("receipt-file-wake");
+    let mut wake = ReceiptWake::open(&chain.data_dir);
+    assert!(wake.tip.is_some());
+    // Queue a replacement before the wait, as when publication races a read.
+    let tip = chain.data_dir.join("chain_tip_generation.v1");
+    postfiat_storage::atomic_write_nosync(&tip, std::fs::read(&tip).unwrap()).unwrap();
+    let start = Instant::now();
+    wake.wait(Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let lease = NodeStore::new(&chain.data_dir)
+        .transactional_store_lease()
+        .unwrap()
+        .unwrap();
+    lease.notify_after_commit_close(&chain.data_dir);
+    drop(lease);
+    let start = Instant::now();
+    wake.wait(Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}

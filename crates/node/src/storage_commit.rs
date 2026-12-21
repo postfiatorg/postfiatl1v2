@@ -3034,6 +3034,8 @@ pub(super) fn apply_transactional_ordered_commit_delta(
         }
     })
     .map_err(io::Error::from)?;
+    #[cfg(target_os = "linux")]
+    transactional.notify_after_commit_close(store.data_dir());
     crate::crash_injection::cut("C6a-post", store.data_dir(), Some(journal.height), None);
     crate::crash_injection::cut(
         "C6a-post-missing",
