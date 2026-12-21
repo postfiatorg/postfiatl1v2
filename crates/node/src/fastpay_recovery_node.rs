@@ -4663,15 +4663,20 @@ pub fn fastpay_fence_status_error_code(message: &str) -> Option<&'static str> {
 /// certified block, at its `decided_at_height`. A consensusless effect counts
 /// only once a certified block's `fastpay_pre_state_effects` anchored it; a
 /// speculative effect, applied or rolled back, never does.
+///
+/// FastPay pruning retires an anchored effect from the ledger one block after
+/// its anchor once its inputs are spent; its anchor answers while the
+/// anchoring block is retained. A retired ordered recovery has no anchor and
+/// reads as not terminal.
 fn certified_fastpay_fence(
     store: &NodeStore,
     ledger: &LedgerState,
     lock_id: &str,
 ) -> io::Result<Option<(postfiat_types::FastPayVersionFenceV1, u64)>> {
-    let Some(fence) = ledger.fastpay_fence(&lock_id) else {
-        return Ok(None);
-    };
-    if fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery {
+    let fence = ledger.fastpay_fence(&lock_id);
+    if let Some(fence) =
+        fence.filter(|fence| fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery)
+    {
         return Ok(Some((fence.clone(), fence.decided_at_height)));
     }
     let anchored = if store.transactional_storage_active()? {
@@ -4705,12 +4710,13 @@ fn certified_fastpay_fence(
         }
         found
     };
-    match anchored {
-        Some((height, effect)) if effect == *fence => Ok(Some((effect, height))),
-        Some(_) => Err(fastpay_invalid_data(
+    match (anchored, fence) {
+        (Some((height, effect)), Some(fence)) if effect == *fence => Ok(Some((effect, height))),
+        (Some(_), Some(_)) => Err(fastpay_invalid_data(
             "anchored FastPay effect conflicts with the certified ledger",
         )),
-        None => Ok(None),
+        (Some((height, effect)), None) => Ok(Some((effect, height))),
+        (None, _) => Ok(None),
     }
 }
 
