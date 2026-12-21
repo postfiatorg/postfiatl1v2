@@ -28,6 +28,21 @@ test('workerBurst', async t => {
   assert.equal(fallbacks, 0);
 });
 
+test('bigIntCommittee', async t => {
+  const { cert, roster, certificate_digest } = await fixture();
+  const verifier = createTransferVerifier();
+  t.after(() => verifier.close());
+
+  const before = local.mock.callCount();
+  roster.new_orders_through_height = 2n ** 53n;
+  const proof = await verifier.verify(JSON.stringify(cert), { roster });
+  assert.equal(proof.certificateDigest, certificate_digest);
+  await assert.rejects(verifier.verify(JSON.stringify(cert), {
+    roster: { ...roster, valid_from_height: 2n ** 53n },
+  }), /window/);
+  assert.equal(local.mock.callCount() - before, 2);
+});
+
 test('fullQueue', async t => {
   const { cert, roster, certificate_digest } = await fixture();
   const verifier = createTransferVerifier({ maxPending: 2 });

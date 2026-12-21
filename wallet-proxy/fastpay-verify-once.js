@@ -73,11 +73,17 @@ function createTransferVerifier({
     const { roster } = committee;
     // The certificate digest sorts votes. Match the original bytes instead,
     // together with the entire roster (including chain, keys and validity window).
-    const evidence = JSON.stringify([certJson, roster], (_, value) => {
-      if (typeof value === 'number' && !Number.isFinite(value)) throw Error('invalid FastPay committee');
-      return value;
-    });
-    const key = createHash('sha256').update(evidence).digest('hex');
+    let key;
+    try {
+      const evidence = JSON.stringify([certJson, roster], (_, value) => {
+        if (typeof value === 'number' && !Number.isFinite(value)) throw Error('invalid FastPay committee');
+        return value;
+      });
+      key = createHash('sha256').update(evidence).digest('hex');
+    } catch {
+      // A roster can contain exact BigInt heights. Never round them to form a cache key.
+      return verifyTransfer(parseJsonWithBigInts(certJson), committee);
+    }
     let result = verified.get(key);
     if (!result || result.expires <= performance.now()) {
       verified.delete(key);
