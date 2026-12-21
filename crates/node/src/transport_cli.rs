@@ -2128,6 +2128,7 @@ fn enqueue_durable_certified_send_jobs_batch(
             .collect()
     };
 
+    postfiat_node::crash_cut("A2-before", data_dir, Some(block_height), None);
     let outbox_dir = certified_send_outbox_dir(data_dir);
     let outbox_was_present = outbox_dir.exists();
     if let Err(error) = std::fs::create_dir_all(&outbox_dir).map_err(|error| {
@@ -2372,13 +2373,17 @@ fn enqueue_durable_certified_send_jobs_batch(
             let staging_dir = staging_guard.path();
             let publish = (|| -> Result<(), String> {
                 write_synced_staging_file(&staging_dir.join("batch.json"), &batch_bytes, "batch")?;
+                postfiat_node::crash_cut("A2-staging", data_dir, Some(block_height), None);
                 write_synced_staging_file(
                     &staging_dir.join("certificate.json"),
                     &certificate_bytes,
                     "certificate",
                 )?;
+                postfiat_node::crash_cut("A2-certificate", data_dir, Some(block_height), None);
                 write_synced_staging_file(&staging_dir.join("job.json"), &pending.job_json, "job")?;
+                postfiat_node::crash_cut("A2-job", data_dir, Some(block_height), None);
                 sync_certified_send_directory(staging_dir, "staging directory")?;
+                postfiat_node::crash_cut("A2-directory", data_dir, Some(block_height), None);
                 if pending.job_dir.exists() {
                     return Err(format!(
                         "certified send job `{}` appeared while its complete staging directory was being published",
@@ -2419,12 +2424,17 @@ fn enqueue_durable_certified_send_jobs_batch(
             })
         };
 
+        postfiat_node::crash_cut("A2-renamed", data_dir, Some(block_height), None);
         let any_renamed = publish_outcomes.iter().any(Result::is_ok);
         let outbox_sync_result = if any_renamed {
             sync_certified_send_directory(&outbox_dir, "outbox directory after job publish")
         } else {
             Ok(())
         };
+
+        if outbox_sync_result.is_ok() && any_renamed {
+            postfiat_node::crash_cut("A2-synced", data_dir, Some(block_height), None);
+        }
 
         let verify_published =
             |pending: &PendingOutboxJob, outcome: &Result<(), String>| -> Result<PathBuf, String> {
