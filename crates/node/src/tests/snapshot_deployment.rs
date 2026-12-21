@@ -2105,6 +2105,62 @@ fn snapshot_import_rejects_nonempty_destination_before_any_mutation() {
 }
 
 #[test]
+fn finalized_checkpoint_accepts_retried_tip_receipt() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let data_dir = root.path().join("source");
+    init_consensus_v2(InitConsensusV2Options {
+        data_dir: data_dir.clone(),
+        chain_id: "checkpoint-retry".into(),
+        node_id: "validator-0".into(),
+        validator_count: 1,
+        activation_height: 1,
+        storage_activation_height: Some(1),
+    })?;
+    let store = NodeStore::new(&data_dir);
+    let genesis = store.read_genesis()?;
+    let ledger = store.read_ledger()?;
+    let signer = read_transfer_key_file(&data_dir, None)?;
+    let transfer = |sequence| {
+        crate::storage_commit::build_signed_transfer_for_key(
+            &genesis,
+            &ledger,
+            &signer,
+            format!("pf{sequence:040x}"),
+            100,
+            sequence,
+        )
+    };
+    let commit = |label: &str, transfers| {
+        let batch_file = root.path().join(format!("{label}.json"));
+        let batch = build_transaction_batch(&mempool_batch_domain(&genesis), transfers).unwrap();
+        write_batch_file(&batch_file, &batch.batch)?;
+        let certificate =
+            super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+                &data_dir,
+                &batch_file,
+                label,
+                BATCH_KIND_TRANSPARENT,
+                &data_dir.join(VALIDATOR_KEYS_FILE),
+            );
+        apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: Some(certificate),
+        })
+    };
+
+    // Sequence 2 is premature in block 1 and succeeds after sequence 1 in block 2.
+    let retry = transfer(2)?;
+    let first = commit("early", vec![retry.clone()])?;
+    assert_eq!(first[0].code, "bad_sequence");
+    let tip = commit("retry", vec![transfer(1)?, retry])?;
+    assert_eq!(first[0].tx_id, tip[1].tx_id);
+    assert!(tip.iter().all(|receipt| receipt.accepted), "{tip:?}");
+    assert!(verify_finalized_checkpoint(NodeOptions { data_dir })?.verified);
+    Ok(())
+}
+
+#[test]
 fn finalized_checkpoint_snapshot_accepts_certified_legacy_governance_anomaly_and_rejects_tampering()
 {
     finalized_checkpoint_snapshot_fixture(false);

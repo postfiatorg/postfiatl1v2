@@ -1737,8 +1737,7 @@ pub fn verify_finalized_checkpoint(
     // The durable tip counter records raw receipt journal appends. Legacy
     // rejected-then-accepted retries intentionally collapse to one canonical
     // receipt in `read_receipts`, so the raw counter may be greater. It must
-    // never be smaller than the canonical set, and every receipt referenced by
-    // the finalized checkpoint is still required exactly once below.
+    // never be smaller than the canonical set.
     if chain_tip.receipt_count < receipts.len() as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1761,26 +1760,33 @@ pub fn verify_finalized_checkpoint(
             "finalized checkpoint receipt count does not match its receipt id list",
         ));
     }
-    let receipt_counts =
-        receipts
+    validate_unique_receipt_ids(&checkpoint.receipt_ids, "finalized checkpoint")?;
+    if store.transactional_storage_active()? {
+        // read_receipts uses receipts_in_block_order, which looks up every
+        // occurrence by (id, height). Only the final block's slice belongs
+        // to this checkpoint, even if earlier blocks retried the same id.
+        let start = receipts.len().saturating_sub(checkpoint.receipt_ids.len());
+        if !receipts[start..]
             .iter()
-            .fold(HashMap::<&str, usize>::new(), |mut counts, receipt| {
-                *counts.entry(receipt.tx_id.as_str()).or_default() += 1;
-                counts
-            });
-    for receipt_id in &checkpoint.receipt_ids {
-        if receipt_counts
-            .get(receipt_id.as_str())
-            .copied()
-            .unwrap_or_default()
-            != 1
+            .map(|receipt| &receipt.tx_id)
+            .eq(&checkpoint.receipt_ids)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "finalized checkpoint references missing or duplicate receipt `{receipt_id}`"
-                ),
+            return Err(invalid_data(
+                "finalized checkpoint receipt ids do not match the tip",
             ));
+        }
+    } else {
+        // Legacy journals have no height key and canonicalize retries.
+        let mut counts = HashMap::<&str, usize>::new();
+        for receipt in &receipts {
+            *counts.entry(&receipt.tx_id).or_default() += 1;
+        }
+        for receipt_id in &checkpoint.receipt_ids {
+            if counts.get(receipt_id.as_str()) != Some(&1) {
+                return Err(invalid_data(format!(
+                    "finalized checkpoint references missing or duplicate receipt `{receipt_id}`"
+                )));
+            }
         }
     }
 
