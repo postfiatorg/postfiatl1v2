@@ -28,6 +28,7 @@ postfiat-types = { path = "../types" }
 sp1-verifier = "6.3.1"
 
 [dev-dependencies]
+serde_cbor = { workspace = true }
 postfiat-state-engine = { path = "../state_engine" }
 tempfile = "3"
 postfiat-types = { path = "../types", features = ["test-second-release"] }

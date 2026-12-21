@@ -550,23 +550,10 @@ pub fn vault_bridge_deposit_plan(
         }
         (String::new(), String::new())
     } else if source_proof_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16 {
-        if !source_proof_bytes.is_empty() || !source_public_values.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "legacy sp1-groth16 bridge route accepts commitments only, not proof files",
-            ));
-        }
-        let public_values_hash = if provided_source_public_values_hash.is_empty() {
-            computed_source_public_values_hash.clone()
-        } else if provided_source_public_values_hash != computed_source_public_values_hash {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--source-public-values-hash does not match the vault log evidence",
-            ));
-        } else {
-            provided_source_public_values_hash
-        };
-        (provided_source_proof_hash, public_values_hash)
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "commitment-only sp1-groth16 deposits are unsupported; use the route's finality proof kind",
+        ));
     } else if source_proof_kind == NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1 {
         if source_proof_bytes.is_empty() || source_public_values.is_empty() {
             return Err(io::Error::new(

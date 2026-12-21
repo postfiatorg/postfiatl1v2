@@ -239,11 +239,17 @@ def main() -> None:
         encoding="utf-8"
     )
     for marker in (
-        "ethereum_ingress_legacy_public_values_on_anchored_route",
+        "unsupported_vault_bridge_sp1_source_chain",
+        "ethereum_ingress_anchored_public_values_required",
+        "PfUsdcEthereumIngressPublicValuesV1::from_canonical_bytes(",
         "PfUsdcBeaconFinalityStateV1::advance_for_deposit(",
     ):
         if marker not in execution:
             raise SystemExit(f"pfUSDC ingress host marker missing: {marker}")
+
+    for forbidden in ("PfUsdcEthereumIngressPublicValuesLegacyV1", "vault_bridge_deposit_public_values_hash("):
+        if forbidden in execution:
+            raise SystemExit(f"unsafe deposit fallback in execution: {forbidden}")
 
     egress = systems["PFTL bridge finality egress"]
     if (

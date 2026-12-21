@@ -12,9 +12,9 @@ use postfiat_types::{
     pfusdc_source_series_id, proof_bounded_nav_cap_checkpoint_hash,
     validate_nav_reserve_collateralization_with_unit_scale, vault_bridge_bucket_id,
     vault_bridge_counted_value_for_asset, vault_bridge_deposit_evidence_root,
-    vault_bridge_deposit_observation_root, vault_bridge_deposit_public_values_hash,
-    vault_bridge_route_binding, vault_bridge_route_id_for_source,
-    vault_bridge_source_root_for_asset, vault_bridge_withdrawal_execution_observation_root,
+    vault_bridge_deposit_observation_root, vault_bridge_route_binding,
+    vault_bridge_route_id_for_source, vault_bridge_source_root_for_asset,
+    vault_bridge_withdrawal_execution_observation_root,
     vault_bridge_withdrawal_packet_legacy_domainless_evm_digest,
     vault_bridge_withdrawal_packet_legacy_domainless_hash, AssetDefinition,
     AssetOrchardAssetBalance, AssetOrchardPrivatePrimaryIssueActionPayload,
@@ -1687,12 +1687,19 @@ fn execute_asset_transaction_with_checked_preimage(
             );
         }
         if let AssetTransactionOperation::NavReserveSubmit(op) = &transaction.unsigned.operation {
-            if ledger.nav_proof_profile(&op.proof_profile).is_some_and(|profile| {
-                profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
-            }) {
+            if ledger
+                .nav_proof_profile(&op.proof_profile)
+                .is_some_and(|profile| {
+                    profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
+                })
+            {
                 if let Some(asset) = ledger.asset_definition(&op.asset_id) {
                     let Some(scale) = 10_u128.checked_pow(asset.precision.into()) else {
-                        return Receipt::rejected(tx_id, "bad_nav_asset_precision", "nav asset precision scale would overflow");
+                        return Receipt::rejected(
+                            tx_id,
+                            "bad_nav_asset_precision",
+                            "nav asset precision scale would overflow",
+                        );
                     };
                     if let Err((code, message)) = check_reserve_nav_floor(op, scale) {
                         return Receipt::rejected(tx_id, code, message);
@@ -1876,14 +1883,23 @@ fn execute_asset_transaction_with_checked_preimage(
     let reject = |code: &'static str, message: String| {
         let code = if v1 && code == "sp1_proof_invalid" {
             "invalid_proof"
-        } else if v1 && matches!(transaction.unsigned.operation, AssetTransactionOperation::NavReserveSubmit(_)) {
+        } else if v1
+            && matches!(
+                transaction.unsigned.operation,
+                AssetTransactionOperation::NavReserveSubmit(_)
+            )
+        {
             // A minimum on the receipt tells the node to consume proof units.
             return Receipt::rejected(tx_id.clone(), code, message);
         } else {
             code
         };
         Receipt::rejected(tx_id.clone(), code, message).with_fee_policy_and_state_expansion(
-            0, 0, minimum_fee, ACCOUNT_RESERVE, state_expansion_fee,
+            0,
+            0,
+            minimum_fee,
+            ACCOUNT_RESERVE,
+            state_expansion_fee,
         )
     };
     let mut bridge_hold_events = Vec::new();

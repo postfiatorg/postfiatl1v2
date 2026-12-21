@@ -225,7 +225,7 @@ That matcher neither reconstructs the manifest from these inputs nor independent
 
 #### From proposal to claim
 
-1. **Admit the proof.** Execution checks proof and journal commitments, verifies Groth16 and decodes canonical public values. Only unanchored profiles can use the legacy layout. An anchored proof must start at the stored route epoch, root, slot and committee.
+1. **Admit the proof.** Execution checks proof and journal commitments, verifies Groth16 and decodes canonical public values. A generic `sp1-groth16` vault profile requires Ethereum mainnet or Sepolia and a `sp1-ethereum-finality-v1` proof. The 29-field journal must start at the governance-pinned route epoch, root, slot and committee. Execution rejects the legacy 26-field layout and routes without an anchor.
 2. **Record the deposit.** Execution checks the deposit ID, evidence and source nullifier `K(route_domain || manifest_hash || deposit_id)` for replay. An accepted anchored proposal advances the stored anchor, so competing proofs from the old anchor need refreshing.
 3. **Settle the claim.** The claim requires finalized, unexpired evidence under the pinned policy and sufficient unallocated receipt capacity. Settlement allocates that capacity and credits the recipient's trustline or places the credit on hold (§5).
 
