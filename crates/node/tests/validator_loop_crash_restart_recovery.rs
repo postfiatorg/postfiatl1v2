@@ -11,6 +11,8 @@
 //! controls), followed by offline `verify-blocks` and `verify-state` parity.
 
 mod local_chain;
+#[path = "common/nft.rs"]
+mod nft;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -41,10 +43,9 @@ use postfiat_storage::{
 };
 use postfiat_types::{
     ConsensusV2BlockRef, ConsensusV2Domain, ConsensusV2Phase, ConsensusV2Round,
-    ConsensusV2Signature, ConsensusV2Vote, FastPayOrderRecoveryV1, NftMintOperation,
-    NftTransactionOperation, OwnedCertificateDomain, OwnedObjectRef, OwnedOutputSpec,
-    OwnedTransferOrderV3, SignedNftTransaction, SignedTransfer, UnsignedNftTransaction,
-    UnsignedTransfer, ADDRESS_NAMESPACE, CONSENSUS_V2_DOMAIN_SCHEMA, CONSENSUS_V2_VOTE_SCHEMA,
+    ConsensusV2Signature, ConsensusV2Vote, FastPayOrderRecoveryV1, OwnedCertificateDomain,
+    OwnedObjectRef, OwnedOutputSpec, OwnedTransferOrderV3, SignedTransfer, UnsignedTransfer,
+    ADDRESS_NAMESPACE, CONSENSUS_V2_DOMAIN_SCHEMA, CONSENSUS_V2_VOTE_SCHEMA,
     FASTPAY_ORDER_RECOVERY_SCHEMA_V1, OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3,
     TRANSFER_TRANSACTION_KIND,
 };
@@ -527,6 +528,10 @@ impl CrashCluster {
     }
 
     fn start_rpc(&mut self, index: usize) {
+        self.start_rpc_with_env(index, &[]);
+    }
+
+    fn start_rpc_with_env(&mut self, index: usize, env: &[(&str, &str)]) {
         let ready = self.rpc_ready_file(index);
         let _ = fs::remove_file(&ready);
         let data_dir = self.data_dir(index);
@@ -567,7 +572,7 @@ impl CrashCluster {
         let proc = self.spawn_proc(
             &format!("rpc-{index}-{}", ROOT_SEQ.fetch_add(1, Ordering::Relaxed)),
             &args,
-            &[],
+            env,
         );
         self.rpcs.insert(index, proc);
         let deadline = Instant::now() + WAIT_TIMEOUT;
@@ -2688,8 +2693,76 @@ fn c7_simultaneous_f_kills_quorum_loss_and_full_restore() {
 }
 
 // ============================================================================
-// EXTENDED SOAK (ignored in default `cargo test`; run with `-- --ignored`)
+// NFT finality
 // ============================================================================
+#[test]
+fn nft_loop_concurrent_issuers_receive_their_own_receipts() {
+    let _guard = lock_crash_recovery_test();
+    let mut cluster = CrashCluster::create("nftrace", "postfiat-loop-nft-race", 1, 3500);
+    cluster.rpc_finality_only = true;
+    cluster.start_all();
+    let other = nft::new_issuer();
+    cluster.submit_transfer_to(
+        0,
+        "fund-issuer",
+        &other.address,
+        "mempool_submit_signed_transfer_finality",
+    );
+    cluster.wait_height(&[0, 1, 2, 3], 1, WAIT_TIMEOUT);
+    let port = cluster.rpc_ports[0];
+    let mints = [&cluster.faucet, &other]
+        .map(|issuer| nft::signed_mint(issuer, port, &other.address, "RACE", 1));
+    let replies = nft::submit_concurrently(port, &mints);
+    for (mint, reply) in mints.iter().zip(replies) {
+        let id = postfiat_execution::nft_transaction_tx_id(mint);
+        let result = reply
+            .result
+            .unwrap_or_else(|| panic!("mint failed: {:?}", reply.error));
+        assert_eq!(result["tx_id"], id);
+        assert_eq!(result["finality"]["receipt"]["tx_id"], id);
+        assert_eq!(result["finality"]["receipt"]["accepted"], true);
+    }
+}
+
+#[test]
+fn nft_loop_only_reports_admitted_ids_pending_without_quorum() {
+    let _guard = lock_crash_recovery_test();
+    let mut cluster = CrashCluster::create("nftwait", "postfiat-loop-nft-wait", 1, 3500);
+    cluster.rpc_finality_only = true;
+    // A real loop, but no quorum. A short RPC deadline leaves the queue intact.
+    let node = cluster.non_leader(1, 0);
+    cluster.start_signer(node, true, &[]);
+    cluster.start_node(node, &[]);
+    cluster.start_rpc_with_env(
+        node,
+        &[("POSTFIAT_VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS", "100")],
+    );
+    let port = cluster.rpc_ports[node];
+    let issuer = &cluster.faucet;
+    let first = nft::signed_mint(issuer, port, &issuer.address, "WAIT", 1);
+    let conflict = nft::signed_mint(issuer, port, &issuer.address, "WAIT", 2);
+    nft::assert_pending(&nft::submit(port, &first), &first);
+    nft::assert_pending(&nft::submit(port, &first), &first);
+    nft::assert_rejected(&nft::submit(port, &conflict));
+    let mut next = conflict.unsigned;
+    next.sequence = first.unsigned.sequence + 1;
+    let next = nft::sign(issuer, next);
+    nft::assert_pending(&nft::submit(port, &next), &next);
+    assert_eq!(cluster.rpc_status_tip(node).0, 0);
+    let pool = NodeStore::new(cluster.data_dir(node))
+        .read_mempool()
+        .unwrap();
+    let ids: Vec<_> = pool
+        .pending_nft_transactions
+        .into_iter()
+        .map(|entry| entry.tx_id)
+        .collect();
+    assert_eq!(
+        ids,
+        [&first, &next].map(postfiat_execution::nft_transaction_tx_id)
+    );
+}
+
 /// An NFT mint sent to `mempool_submit_signed_nft_transaction_finality` is
 /// finalized by the validator block loop and readable on every validator.
 ///
@@ -2745,45 +2818,7 @@ fn nft_mint_is_finalized_through_the_finality_submit_method() {
     let collection_id = "FINALITY-SUBMIT-TEST";
     // A migrated serial has bit 63 set; it must survive the JSON round trip.
     let serial = (1u64 << 63) | 0x1234_5678;
-    let operation = NftTransactionOperation::NftMint(NftMintOperation {
-        issuer: issuer.clone(),
-        collection_id: collection_id.to_string(),
-        serial,
-        owner: owner.clone(),
-        metadata_hash: "ab".repeat(48),
-        metadata_uri: "ipfs://bafkreitestmetadata".to_string(),
-        flags: 1,
-        collection_flags: 0,
-        issuer_transfer_fee: 0,
-    });
-    let quote = raw(
-        "nft_fee_quote",
-        json!({ "source": issuer, "operation_json": serde_json::to_string(&operation).unwrap() }),
-    )
-    .result
-    .expect("nft fee quote");
-    let unsigned = UnsignedNftTransaction {
-        everyday_intent: None,
-        root_business: None,
-        chain_id: quote["chain_id"].as_str().unwrap().to_string(),
-        genesis_hash: quote["genesis_hash"].as_str().unwrap().to_string(),
-        protocol_version: u32::try_from(quote["protocol_version"].as_u64().unwrap()).unwrap(),
-        address_namespace: ADDRESS_NAMESPACE.to_string(),
-        transaction_kind: operation.transaction_kind().to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        source: issuer.clone(),
-        fee: quote["minimum_fee"].as_u64().unwrap(),
-        sequence: quote["sequence"].as_u64().unwrap(),
-        operation,
-    };
-    let private_key = hex_to_bytes(&cluster.faucet.private_key_hex).expect("faucet key");
-    let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
-    let signed = SignedNftTransaction {
-        unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: cluster.faucet.public_key_hex.clone(),
-        signature_hex: bytes_to_hex(&signature),
-    };
+    let signed = nft::signed_mint(&cluster.faucet, port, &owner, collection_id, serial);
     let signed_json = serde_json::to_string(&signed).unwrap();
 
     let response = raw(

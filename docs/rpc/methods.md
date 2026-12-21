@@ -183,6 +183,19 @@ view are refused with `rpc_validator_loop_active`
 (`rpc_submit_via_validator_loop` in `crates/node/src/validator_loop.rs`).
 Without a loop the methods run their own round as before.
 
+For `mempool_submit_signed_nft_transaction_finality`, a standalone round
+can finalize an earlier transaction first. When the requested ID is pending
+or the validator loop reaches its wait limit, the response has `ok: false`,
+`error.code: rpc_finality_timeout` and an `rpc_finality_pending` event.
+Use the event's `subject` as `tx_id` in `receipts`. Wait for that receipt
+before signing another transaction. A rejected transaction has no pending event.
+
+An accepted standalone submission keeps its v1 receipt even if the round
+report fails. Check `result.report_status` for `written`, `write_failed` or
+`serialization_failed`. Only `written` means the report file was saved.
+Replaying the committed transaction returns its receipt with
+`idempotent_replay: true` and `report_status: not_applicable` on standalone RPC.
+
 Signed submit methods reject a destination address that is not a canonical
 `pf` + 40 lowercase hex address before admission. The error `code` is
 `invalid_recipient_address`, `invalid_recipient_checksum` or

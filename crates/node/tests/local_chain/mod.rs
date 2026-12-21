@@ -546,11 +546,19 @@ impl LocalChain {
         label: &str,
         amount: u64,
     ) -> (Value, (u64, String, String)) {
+        self.finalize_transfer_to(label, amount, format!("pf{}", "1".repeat(40)))
+    }
+
+    pub fn finalize_transfer_to(
+        &self,
+        label: &str,
+        amount: u64,
+        recipient: String,
+    ) -> (Value, (u64, String, String)) {
         let parent = self.tip(0).0;
         let height = parent + 1;
         let proposer = self.proposer(height);
         let port = self.rpc_ports[proposer];
-        let recipient = format!("pf{}", "1".repeat(40));
         let quote = decode_transfer_fee_quote_summary(&rpc_call(
             port,
             &transfer_fee_quote_request(

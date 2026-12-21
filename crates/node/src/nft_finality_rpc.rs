@@ -2,12 +2,50 @@
 // block (no validator block loop on this host). With the loop running, the same method is
 // answered by `validator_loop::rpc_submit_via_validator_loop`.
 //
-// NFT transactions had only the plain `mempool_submit_signed_nft_transaction`, which a validator
-// started with `--allow-mempool-submit-finality` alone does not serve, so on such a network no
-// NFT could be minted, transferred or burned from outside. This is the finality form, served
-// under the same switch as the other families: the transaction is admitted, then finalized in
-// one round, and the answer carries its receipt. A transaction the chain rejects in the block is
-// reported as an error, as for escrow.
+// A standalone round has one slot. Its winner may be a predecessor or another
+// sender, so only the requested ID's receipt or pending entry answers the RPC.
+const NFT_FINALITY_METHOD: &str = "mempool_submit_signed_nft_transaction_finality";
+const NFT_FINALITY_SCHEMA: &str = "postfiat-rpc-mempool-submit-signed-nft-transaction-finality-v1";
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NftReportStatus {
+    Written,
+    SerializationFailed,
+    WriteFailed,
+    NotApplicable,
+}
+
+#[derive(serde::Serialize)]
+struct NftFinalityResult {
+    #[serde(flatten)]
+    receipt: RpcMempoolSubmitSignedTransferFinalityReport,
+    report_status: NftReportStatus,
+}
+
+fn nft_is_pending(data_dir: &Path, tx_id: &str) -> bool {
+    NodeStore::new(data_dir).read_mempool().is_ok_and(|pool| {
+        pool.pending_nft_transactions
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+    })
+}
+
+// The settlement relay recognizes the loop's timeout code and first backtick-delimited ID.
+// An error cannot carry a result in RPC v1. Expose the ID independently in the event.
+fn nft_pending_response(request_id: &str, tx_id: &str, message: &str) -> RpcResponse {
+    error_response(
+        request_id,
+        "rpc_finality_timeout",
+        message,
+        vec![RpcEvent::new(
+            "rpc_finality_pending",
+            tx_id,
+            "poll receipts by tx_id",
+        )],
+    )
+}
+
 fn run_rpc_serve_mempool_submit_signed_nft_transaction_finality(
     request_index: u64,
     request: &RpcRequest,
@@ -65,7 +103,106 @@ fn run_rpc_serve_mempool_submit_signed_nft_transaction_finality_inner(
         .finality_artifact_root
         .join(format!("rpc-finality-{request_index}-{request_component}"));
     let total_start = Instant::now();
-    let finality_view = prepare_rpc_finality_round(context, params, &artifact_dir)?;
+    submit_nft_round(
+        request,
+        context,
+        params,
+        signed_nft_transaction_json,
+        &artifact_dir,
+        total_start,
+    )
+    .or_else(|error| {
+        recover_nft_submit(
+            &request.id,
+            &context.data_dir,
+            signed_nft_transaction_json,
+            total_start,
+            error,
+        )
+    })
+}
+
+// A retry may reach a different proposer, or race a commit. Prefer a terminal
+// receipt over a stale local entry. Never infer admission from an occupied
+// sender sequence or from the absence of a hot receipt.
+fn recover_nft_submit(
+    request_id: &str,
+    data_dir: &Path,
+    signed_json: &str,
+    total_start: Instant,
+    original_error: (String, String),
+) -> Result<RpcResponse, (String, String)> {
+    let Ok(signed) = serde_json::from_str::<postfiat_types::SignedNftTransaction>(signed_json)
+    else {
+        return Err(original_error);
+    };
+    if signed.validate().is_err() {
+        return Err(original_error);
+    }
+    let tx_id = postfiat_execution::nft_transaction_tx_id(&signed);
+    let finality = tx_finality(TxFinalityQueryOptions {
+        data_dir: data_dir.to_path_buf(),
+        tx_id: tx_id.clone(),
+        audit_block_log: false,
+    });
+    let Some(finality) = finality
+        .ok()
+        .filter(|report| nft_receipt_matches(report, &tx_id))
+    else {
+        if nft_is_pending(data_dir, &tx_id) {
+            return Ok(nft_pending_response(
+                request_id,
+                &tx_id,
+                &format!("transaction `{tx_id}` was admitted but is not final; it stays pending"),
+            ));
+        }
+        return Err(original_error);
+    };
+    if !finality.receipt.accepted {
+        return Err(nft_rejection(&finality));
+    }
+    let report = RpcMempoolSubmitSignedTransferFinalityReport {
+        schema: NFT_FINALITY_SCHEMA.to_string(),
+        tx_id,
+        finality,
+        round_report_file: String::new(),
+        artifact_dir: String::new(),
+        readiness_wait_ms: 0.0,
+        mempool_submit_ms: 0.0,
+        mempool_batch_ms: 0.0,
+        certified_round_ms: 0.0,
+        total_ms: monotonic_elapsed_ms(total_start),
+        certified_sends_deferred: false,
+        round_ok: true,
+        idempotent_replay: true,
+        step_timings: RpcFinalityStepTimings::default(),
+    };
+    nft_finality_response(request_id, report, NftReportStatus::NotApplicable)
+}
+
+fn nft_receipt_matches(report: &TxFinalityReport, tx_id: &str) -> bool {
+    report.confirmed && report.tx_id == tx_id && report.receipt.tx_id == tx_id
+}
+
+fn nft_rejection(finality: &TxFinalityReport) -> (String, String) {
+    (
+        "rpc_finality_submit_failed".to_string(),
+        format!(
+            "transaction `{}` was final with rejected receipt `{}`: {}",
+            finality.tx_id, finality.receipt.code, finality.receipt.message
+        ),
+    )
+}
+
+fn submit_nft_round(
+    request: &RpcRequest,
+    context: &RpcServeConnectionContext,
+    params: &serde_json::Map<String, serde_json::Value>,
+    signed_nft_transaction_json: &str,
+    artifact_dir: &Path,
+    total_start: Instant,
+) -> Result<RpcResponse, (String, String)> {
+    let finality_view = prepare_rpc_finality_round(context, params, artifact_dir)?;
     let readiness_wait_ms = finality_view.readiness_wait_ms;
     let submit_start = Instant::now();
     let entry =
@@ -85,7 +222,7 @@ fn run_rpc_serve_mempool_submit_signed_nft_transaction_finality_inner(
             require_signed_proposal: true,
             allow_peer_failures: false,
             quorum_early_full_propagation: context.finality_quorum_early_full_propagation,
-            artifact_dir: artifact_dir.clone(),
+            artifact_dir: artifact_dir.to_path_buf(),
             block_height: None,
             view: Some(finality_view.view),
             timeout_certificate_file: finality_view.timeout_certificate_file,
@@ -110,48 +247,52 @@ fn run_rpc_serve_mempool_submit_signed_nft_transaction_finality_inner(
                 format!("mempool_submit_signed_nft_transaction_finality failed: {error}"),
             )
         })?;
-    round.submitted_tx_id = Some(entry.tx_id);
-    round.mempool_submit_ms = submit_ms;
-    let tx_id = round.submitted_tx_id.clone().ok_or_else(|| {
-        (
-            "rpc_finality_submit_failed".to_string(),
-            "finality submit round did not report submitted_tx_id".to_string(),
-        )
-    })?;
+    let tx_id = entry.tx_id;
     let finality = round
         .round
         .local_hot_finality
         .iter()
-        .find(|report| report.tx_id == tx_id && report.confirmed && report.receipt.accepted)
+        .find(|report| nft_receipt_matches(report, &tx_id))
         .cloned()
         .ok_or_else(|| {
             (
                 "rpc_finality_submit_failed".to_string(),
-                format!("finality submit round did not emit accepted hot finality for `{tx_id}`"),
+                format!("finality submit round did not emit confirmed hot finality for `{tx_id}`"),
             )
         })?;
+    if !finality.receipt.accepted {
+        return Err(nft_rejection(&finality));
+    }
+    round.submitted_tx_id = Some(tx_id.clone());
+    round.mempool_submit_ms = submit_ms;
     let total_ms = monotonic_elapsed_ms(total_start);
     let round_report_write_start = Instant::now();
     let round_report_file = artifact_dir.join("rpc-finality-round.json");
-    let round_json = serde_json::to_string_pretty(&round).map_err(|error| {
-        (
-            "rpc_finality_submit_failed".to_string(),
-            format!("finality round report serialization failed: {error}"),
-        )
-    })?;
-    std::fs::write(&round_report_file, round_json).map_err(|error| {
-        (
-            "rpc_finality_submit_failed".to_string(),
-            format!(
-                "finality round report write `{}` failed: {error}",
-                round_report_file.display()
-            ),
-        )
-    })?;
+    // The receipt is authoritative. Keep diagnostics local and never propagate
+    // serialization or I/O errors from the optional round report.
+    let report_status = match serde_json::to_vec_pretty(&round) {
+        Ok(json) => match std::fs::write(&round_report_file, json) {
+            Ok(()) => NftReportStatus::Written,
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "NFT round report write failed for {tx_id}: {error}"
+                );
+                NftReportStatus::WriteFailed
+            }
+        },
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "NFT round report serialization failed for {tx_id}: {error}"
+            );
+            NftReportStatus::SerializationFailed
+        }
+    };
     let round_report_write_ms = monotonic_elapsed_ms(round_report_write_start);
     let result = RpcMempoolSubmitSignedTransferFinalityReport {
-        schema: "postfiat-rpc-mempool-submit-signed-nft-transaction-finality-v1".to_string(),
-        tx_id: tx_id.clone(),
+        schema: NFT_FINALITY_SCHEMA.to_string(),
+        tx_id,
         finality,
         round_report_file: round_report_file.display().to_string(),
         artifact_dir: artifact_dir.display().to_string(),
@@ -169,14 +310,26 @@ fn run_rpc_serve_mempool_submit_signed_nft_transaction_finality_inner(
             round_report_write_ms,
         ),
     };
+    nft_finality_response(&request.id, result, report_status)
+}
+
+fn nft_finality_response(
+    request_id: &str,
+    receipt: RpcMempoolSubmitSignedTransferFinalityReport,
+    report_status: NftReportStatus,
+) -> Result<RpcResponse, (String, String)> {
+    let event = RpcEvent::new(
+        NFT_FINALITY_METHOD,
+        &receipt.tx_id,
+        "externally signed nft transaction finalized",
+    );
     success_response(
-        &request.id,
-        &result,
-        vec![RpcEvent::new(
-            "mempool_submit_signed_nft_transaction_finality",
-            tx_id,
-            "externally signed nft transaction finalized",
-        )],
+        request_id,
+        &NftFinalityResult {
+            receipt,
+            report_status,
+        },
+        vec![event],
     )
     .map_err(|error| {
         (
@@ -185,4 +338,3 @@ fn run_rpc_serve_mempool_submit_signed_nft_transaction_finality_inner(
         )
     })
 }
-
