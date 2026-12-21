@@ -120,6 +120,7 @@ wss } = runtime;
     const cancelMutationAdmissionWaiters = (...args) => runtime.cancelMutationAdmissionWaiters(...args);
     const boundedHttpBodyLimit = (...args) => runtime.boundedHttpBodyLimit(...args);
     const solRelay = solanaRelay();
+    const solExit = require('./solana-withdrawal-relay').solanaWithdrawalRelay();
     const trustlessBridgeReadiness = (...args) => runtime.trustlessBridgeReadiness(...args);
     const submitTrustlessBridgeJob = (...args) => runtime.submitTrustlessBridgeJob(...args);
     const trustlessBridgeJobStatus = (...args) => runtime.trustlessBridgeJobStatus(...args);
@@ -1548,6 +1549,11 @@ wss } = runtime;
             }
 
             if (req.method === 'GET' && url.pathname === '/api/bridge/withdrawals/readiness') {
+                if (url.searchParams.get('route') === SOLANA_ROUTE) {
+                    const result = await solExit('readiness', scope);
+                    sendJson(req, res, result.status, result.body);
+                    return true;
+                }
                 const result = await pfusdcWithdrawalReadiness();
                 sendJson(req, res, result.ready === true ? 200 : 503, result);
                 return true;
@@ -1555,12 +1561,22 @@ wss } = runtime;
 
             if (req.method === 'POST' && url.pathname === '/api/bridge/withdrawals') {
                 const body = await readJsonBody(req, 16 * 1024);
+                if (body?.route_id === SOLANA_ROUTE) {
+                    const result = await solExit('submit', scope, body.burn_tx_id);
+                    sendJson(req, res, result.status, result.body);
+                    return true;
+                }
                 const result = await submitPfusdcWithdrawalJob(body, scope);
                 sendJson(req, res, 202, { ok: true, ...result });
                 return true;
             }
 
             if (req.method === 'GET' && url.pathname === '/api/bridge/withdrawals') {
+                if (url.searchParams.get('route') === SOLANA_ROUTE) {
+                    const result = await solExit('status', scope, url.searchParams.get('burn_tx_id'));
+                    sendJson(req, res, result.status, result.body);
+                    return true;
+                }
                 const owner = String(url.searchParams.get('owner') || '').toLowerCase();
                 const jobs = pfusdcWithdrawalJobsForOwner(owner, Number(url.searchParams.get('limit') || 20), scope);
                 sendJson(req, res, 200, { ok: true, schema: 'postfiat-pfusdc-wallet-withdrawal-job-list-v1', owner, jobs });
