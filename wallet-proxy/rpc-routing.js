@@ -1082,6 +1082,7 @@ wss } = runtime;
 
     function stopUpstreamRpc() {
         upstreamStopped = true;
+        transferVerifier?.close();
         clearInterval(proposerTimer);
         clearInterval(fastpayCertificateRecoveryTimer);
         clearInterval(fastpayRouteWarmupTimer);
@@ -3370,6 +3371,8 @@ wss } = runtime;
     }
 
     const finishingCertificates = new Map();
+    const transferVerifier = runtime.FASTPAY_VERIFY_ONCE_ENABLED
+        ? require('./fastpay-verify-once').createTransferVerifier() : null;
 
     async function broadcastFastpayCertificate(request, recovering = false) {
         const early = request.params?.return_on_durable_enqueue === true;
@@ -3396,7 +3399,12 @@ wss } = runtime;
                 throw new Error('Inactive FastPay committee');
             }
         }
-        const proof = strict ? await verifyTransfer(certificate, committee) : null;
+        let proof = null;
+        if (strict) {
+            proof = transferVerifier && !recovering
+                ? await transferVerifier.verify(record.request.params.cert_json, committee)
+                : await verifyTransfer(certificate, committee);
+        }
         if (proof) {
             record.verified_transfer = true;
             // A concurrent waiter may have finished while the roster was resolving.
