@@ -1848,6 +1848,7 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
             source_public_values_hash: &operation.source_public_values_hash,
             source_proof_bytes: &operation.source_proof_bytes,
             source_public_values: &operation.source_public_values,
+            beacon_finality_states: &ledger.beacon_finality_states,
             fast_ingress_verifier,
         })?;
     let mut advanced_finality = None;
@@ -2014,13 +2015,6 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
                 )?;
                 source_nullifier = values.deposit_nullifier.clone();
                 advanced_beacon_finality = Some(state);
-            }
-            VerifiedIngressPublicValues::EthereumUnanchored(values) => {
-                ensure_ethereum_ingress_route_unanchored(
-                    &ledger.beacon_finality_states,
-                    &operation.policy_hash,
-                )?;
-                source_nullifier = values.deposit_nullifier.clone();
             }
         }
     }
@@ -2961,6 +2955,7 @@ fn apply_vault_bridge_deposit_finalize_with_compatibility(
         source_public_values_hash: &record.source_public_values_hash,
         source_proof_bytes: &[],
         source_public_values: &[],
+        beacon_finality_states: &ledger.beacon_finality_states,
         fast_ingress_verifier: None,
     })?;
     match profile.verifier_kind.as_str() {
@@ -9602,6 +9597,7 @@ struct VaultBridgeDepositSourceProof<'a> {
     source_public_values_hash: &'a str,
     source_proof_bytes: &'a [u8],
     source_public_values: &'a [u8],
+    beacon_finality_states: &'a [postfiat_types::PfUsdcBeaconFinalityStateV1],
     fast_ingress_verifier: Option<&'a FastIngressVerifierConfigV1>,
 }
 
@@ -9610,8 +9606,6 @@ enum VerifiedIngressPublicValues {
     Confirmed(postfiat_types::PfUsdcIngressPublicValuesV3),
     Bonded(postfiat_types::PfUsdcBondedIngressPublicValuesV1),
     Ethereum(Box<postfiat_types::PfUsdcEthereumIngressPublicValuesV1>),
-    /// Pre-anchor 26-field layout; admitted only on routes without a beacon anchor.
-    EthereumUnanchored(Box<postfiat_types::PfUsdcEthereumIngressPublicValuesLegacyV1>),
     Arc(postfiat_types::PfUsdcArcIngressPublicValuesV1),
 }
 
@@ -9629,36 +9623,41 @@ fn ensure_vault_bridge_deposit_source_proof(
         source_public_values_hash,
         source_proof_bytes,
         source_public_values,
+        beacon_finality_states,
         fast_ingress_verifier,
     } = proof;
-    let ethereum_finality_route = profile
-        .source_class
-        .strip_prefix(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX)
-        .and_then(parse_vault_bridge_source_domain_parts)
-        .map(|(chain_id, _, _)| {
-            matches!(
-                chain_id,
-                ETHEREUM_MAINNET_CHAIN_ID | ETHEREUM_SEPOLIA_CHAIN_ID
-            )
-        })
-        .unwrap_or(false);
-    if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16
-        && ethereum_finality_route
-        && source_proof_kind != SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1
-    {
-        return Err((
-            "ethereum_ingress_source_proof_kind_required",
-            "Ethereum ingress routes require sp1-ethereum-finality-v1 proof material".to_string(),
-        ));
-    }
-    if source_proof_kind == SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1 {
-        if profile.verifier_kind != NAV_PROFILE_VERIFIER_SP1_GROTH16
-            || source_proof_hash.is_empty()
-            || source_public_values_hash.is_empty()
-        {
+    // Both callers bind the evidence domain to the profile before dispatch.
+    // Reject unsupported profiles before considering any caller-supplied kind.
+    if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16 {
+        if !matches!(
+            evidence.source_chain_id,
+            ETHEREUM_MAINNET_CHAIN_ID | ETHEREUM_SEPOLIA_CHAIN_ID
+        ) {
+            return Err((
+                "unsupported_vault_bridge_sp1_source_chain",
+                "sp1-groth16 vault deposits require a supported Ethereum finality route".into(),
+            ));
+        }
+        if source_proof_kind != SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1 {
+            return Err((
+                "ethereum_ingress_source_proof_kind_required",
+                "Ethereum ingress routes require sp1-ethereum-finality-v1 proof material".into(),
+            ));
+        }
+        if source_proof_hash.is_empty() || source_public_values_hash.is_empty() {
             return Err((
                 "missing_ethereum_ingress_source_proof",
-                "Ethereum-finality deposits require a sp1-groth16 profile and committed proof material".to_string(),
+                "Ethereum-finality deposits require committed proof material".into(),
+            ));
+        }
+        // Also refuse pending records on unanchored routes. At proposal,
+        // advance_for_deposit checks the exact epoch, header and committee.
+        if !beacon_finality_states.iter().any(|state| {
+            state.route_profile_hash == policy_hash && state.route_binding == evidence.route_binding
+        }) {
+            return Err((
+                "pfusdc_beacon_finality_state_missing",
+                "Ethereum ingress requires a governance-pinned beacon finality anchor for this route".into(),
             ));
         }
         // Proposal execution verifies the complete proof and public values,
@@ -9690,31 +9689,10 @@ fn ensure_vault_bridge_deposit_source_proof(
             source_public_values,
         )
         .map_err(|error| (error.code(), error.message()))?;
-        let values = match postfiat_types::PfUsdcEthereumIngressPublicValuesV1::from_canonical_bytes(
+        let values = postfiat_types::PfUsdcEthereumIngressPublicValuesV1::from_canonical_bytes(
             source_public_values,
-        ) {
-            Ok(values) => values,
-            Err(error) => {
-                // History: before the anchored beacon route the guest committed
-                // the 26-field layout. Decode it exactly as main did; the caller
-                // admits it only when the deposit's route has no beacon anchor.
-                let legacy =
-                    postfiat_types::PfUsdcEthereumIngressPublicValuesLegacyV1::from_canonical_bytes(
-                        source_public_values,
-                    )
-                    .map_err(|_| ("ethereum_ingress_public_values_invalid", error))?;
-                ensure_ethereum_ingress_public_values_match(
-                    profile,
-                    evidence,
-                    evidence_root,
-                    policy_hash,
-                    &legacy.unanchored_comparison_view(),
-                )?;
-                return Ok(Some(VerifiedIngressPublicValues::EthereumUnanchored(
-                    Box::new(legacy),
-                )));
-            }
-        };
+        )
+        .map_err(|error| ("ethereum_ingress_anchored_public_values_required", error))?;
         ensure_ethereum_ingress_public_values_match(
             profile,
             evidence,
@@ -9810,29 +9788,6 @@ fn ensure_vault_bridge_deposit_source_proof(
             }
             Ok(None)
         }
-        NAV_PROFILE_VERIFIER_SP1_GROTH16 => {
-            if source_proof_kind != NAV_PROFILE_VERIFIER_SP1_GROTH16
-                || source_proof_hash.is_empty()
-                || source_public_values_hash.is_empty()
-            {
-                return Err((
-                    "missing_vault_bridge_deposit_source_proof",
-                    "sp1-groth16 vault bridge asset bridge deposits require source_proof_kind, source_proof_hash, and source_public_values_hash"
-                        .to_string(),
-                ));
-            }
-            let expected_public_values_hash =
-                vault_bridge_deposit_public_values_hash(evidence, evidence_root, policy_hash)
-                    .map_err(|error| ("bad_vault_bridge_deposit_source_proof", error))?;
-            if source_public_values_hash != expected_public_values_hash {
-                return Err((
-                    "vault_bridge_deposit_source_public_values_mismatch",
-                    "vault bridge asset bridge deposit source_public_values_hash must bind the exact vault event evidence"
-                        .to_string(),
-                ));
-            }
-            Ok(None)
-        }
         NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1 => {
             if source_proof_kind != NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1
                 || source_proof_hash.is_empty()
@@ -9850,8 +9805,7 @@ fn ensure_vault_bridge_deposit_source_proof(
             let Some(genesis) = genesis else {
                 return Ok(None);
             };
-            if postfiat_types::pfusdc_ingress_proof_hash_v1(source_proof_bytes)
-                != source_proof_hash
+            if postfiat_types::pfusdc_ingress_proof_hash_v1(source_proof_bytes) != source_proof_hash
             {
                 return Err((
                     "vault_bridge_deposit_source_proof_hash_mismatch",
@@ -9874,11 +9828,10 @@ fn ensure_vault_bridge_deposit_source_proof(
                 source_public_values,
             )
             .map_err(|error| (error.code(), error.message()))?;
-            let public_values =
-                postfiat_types::PfUsdcIngressPublicValuesV3::from_canonical_bytes(
-                    source_public_values,
-                )
-                .map_err(|error| ("pfusdc_ingress_public_values_invalid", error))?;
+            let public_values = postfiat_types::PfUsdcIngressPublicValuesV3::from_canonical_bytes(
+                source_public_values,
+            )
+            .map_err(|error| ("pfusdc_ingress_public_values_invalid", error))?;
             ensure_pfusdc_ingress_public_values_match(
                 genesis,
                 evidence,
@@ -9902,8 +9855,7 @@ fn ensure_vault_bridge_deposit_source_proof(
             let Some(_genesis) = genesis else {
                 return Ok(None);
             };
-            if postfiat_types::pfusdc_ingress_proof_hash_v1(source_proof_bytes)
-                != source_proof_hash
+            if postfiat_types::pfusdc_ingress_proof_hash_v1(source_proof_bytes) != source_proof_hash
             {
                 return Err((
                     "vault_bridge_deposit_source_proof_hash_mismatch",
@@ -9936,8 +9888,7 @@ fn ensure_vault_bridge_deposit_source_proof(
         }
         _ => Err((
             "unsupported_vault_bridge_deposit_verifier",
-            "vault bridge asset bridge deposits require a multi-fetch-quorum or sp1-groth16 profile"
-                .to_string(),
+            "vault bridge deposits require a supported verifier profile".to_string(),
         )),
     }
 }
@@ -9959,27 +9910,6 @@ fn ensure_pfusdc_arc_ingress_public_values_match(
         return Err((
             "pfusdc_arc_ingress_public_values_mismatch",
             "proof-verified Arc ingress public values do not exactly match the governed route and deposit evidence"
-                .to_string(),
-        ));
-    }
-    Ok(())
-}
-
-/// The gate for the pre-anchor 26-field layout, live and in replay alike: a
-/// route profile (`policy_hash`) with no beacon anchor admits it, as main did.
-/// A profile with an anchor refuses it; its deposits must carry the 29-field
-/// values and pass the anchor comparison.
-fn ensure_ethereum_ingress_route_unanchored(
-    beacon_finality_states: &[postfiat_types::PfUsdcBeaconFinalityStateV1],
-    policy_hash: &str,
-) -> Result<(), (&'static str, String)> {
-    if beacon_finality_states
-        .iter()
-        .any(|state| state.route_profile_hash == policy_hash)
-    {
-        return Err((
-            "ethereum_ingress_legacy_public_values_on_anchored_route",
-            "anchored Ethereum routes require public values with the route epoch and sync committee roots"
                 .to_string(),
         ));
     }

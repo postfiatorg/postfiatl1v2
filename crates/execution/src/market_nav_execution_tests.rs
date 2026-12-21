@@ -1660,7 +1660,7 @@ fn vault_bridge_deposit_claim_mints_swappable_erc20_bridge_to_recipient() {
 }
 
 #[test]
-fn vault_bridge_sp1_bridge_deposit_requires_source_proof_commitments() {
+fn vault_bridge_sp1_bridge_deposit_rejects_unsupported_chain_even_with_commitments() {
     let genesis = fixture_genesis("postfiat-local");
     let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
     let holder_key = ml_dsa_65_keygen().expect("holder keygen");
@@ -1836,7 +1836,7 @@ fn vault_bridge_sp1_bridge_deposit_requires_source_proof_commitments() {
     assert!(!missing_proof_receipt.accepted);
     assert_eq!(
         missing_proof_receipt.code,
-        "missing_vault_bridge_deposit_source_proof"
+        "unsupported_vault_bridge_sp1_source_chain"
     );
 
     let source_public_values_hash = vault_bridge_deposit_public_values_hash(
@@ -1865,55 +1865,73 @@ fn vault_bridge_sp1_bridge_deposit_requires_source_proof_commitments() {
             expires_at_height: 1_000,
         }),
     );
-    assert!(execute_asset_transaction(&genesis, &mut ledger, &proof_bound_propose, 4).accepted);
-    assert_eq!(
-        ledger.vault_bridge_deposits[0].source_public_values_hash,
-        source_public_values_hash
-    );
+    let rejected = execute_asset_transaction(&genesis, &mut ledger, &proof_bound_propose, 4);
+    assert!(!rejected.accepted);
+    assert_eq!(rejected.code, "unsupported_vault_bridge_sp1_source_chain");
+    assert!(ledger.vault_bridge_deposits.is_empty());
 
-    let premature_finalize = signed_asset_transaction_with_minimum_fee(
-        &genesis,
-        &ledger,
-        &holder_key,
-        VAULT_BRIDGE_DEPOSIT_FINALIZE_TRANSACTION_KIND,
-        2,
-        AssetTransactionOperation::VaultBridgeDepositFinalize(
-            VaultBridgeDepositFinalizeOperation {
-                finalizer: holder.clone(),
-                asset_id: asset_id.clone(),
-                evidence_root: bridge_evidence_root.clone(),
-            },
-        ),
-    );
-    let premature_finalize_receipt =
-        execute_asset_transaction(&genesis, &mut ledger, &premature_finalize, 5);
-    assert!(!premature_finalize_receipt.accepted);
-    assert_eq!(
-        premature_finalize_receipt.code,
-        "vault_bridge_deposit_challenge_window_open"
-    );
+    let AssetTransactionOperation::VaultBridgeDepositPropose(mut proposal) =
+        proof_bound_propose.unsigned.operation
+    else {
+        unreachable!();
+    };
+    proposal.source_proof_bytes = vec![1, 2, 3];
+    proposal.source_public_values = vec![4, 5, 6];
+    proposal.source_proof_hash =
+        postfiat_types::pfusdc_ingress_proof_hash_v1(&proposal.source_proof_bytes);
+    proposal.source_public_values_hash =
+        postfiat_types::pfusdc_ingress_public_values_hash_v1(&proposal.source_public_values);
+    for kind in [
+        NAV_PROFILE_VERIFIER_SP1_GROTH16,
+        SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1,
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
+    ] {
+        proposal.source_proof_kind = kind.into();
+        let error = apply_vault_bridge_deposit_propose_with_genesis(
+            &genesis,
+            &mut ledger,
+            &proposal,
+            4,
+            AssetExecutionCompatibility::strict(),
+        )
+        .expect_err("neither nonempty bytes nor a different proof kind authorize this profile");
+        assert_eq!(error.0, "unsupported_vault_bridge_sp1_source_chain");
+        assert!(ledger.vault_bridge_deposits.is_empty());
+    }
 
-    let finalize = signed_asset_transaction_with_minimum_fee(
-        &genesis,
-        &ledger,
-        &holder_key,
-        VAULT_BRIDGE_DEPOSIT_FINALIZE_TRANSACTION_KIND,
-        2,
-        AssetTransactionOperation::VaultBridgeDepositFinalize(
-            VaultBridgeDepositFinalizeOperation {
-                finalizer: holder,
-                asset_id: asset_id.clone(),
-                evidence_root: bridge_evidence_root,
-            },
-        ),
-    );
-    assert!(execute_asset_transaction(&genesis, &mut ledger, &finalize, 6).accepted);
-    assert_eq!(ledger.vault_bridge_deposits[0].status, "finalized");
+    // A pending record from the old commitment-only path cannot mature either.
+    let pending = VaultBridgeDepositRecord::new(
+        asset_id.clone(),
+        bridge_evidence_root.clone(),
+        bridge_evidence,
+        policy_hash,
+        NAV_PROFILE_VERIFIER_SP1_GROTH16,
+        "99".repeat(48),
+        source_public_values_hash,
+        holder.clone(),
+        4,
+        1_000,
+    )
+    .expect("legacy pending deposit");
+    ledger.vault_bridge_deposits.push(pending.clone());
+    let error = apply_vault_bridge_deposit_finalize(
+        &mut ledger,
+        &VaultBridgeDepositFinalizeOperation {
+            finalizer: holder,
+            asset_id,
+            evidence_root: bridge_evidence_root,
+        },
+        6,
+    )
+    .expect_err("challenge window cannot substitute for verified finality");
+    assert_eq!(error.0, "unsupported_vault_bridge_sp1_source_chain");
+    assert_eq!(ledger.vault_bridge_deposits[0], pending);
 }
 
 #[test]
 fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutations() {
     let recipient = "pf-ethereum-ingress-consensus-test".to_string();
+    let route_policy_hash = "88".repeat(48);
     let mut evidence = VaultBridgeDepositEvidence {
         source_chain_id: ETHEREUM_SEPOLIA_CHAIN_ID,
         vault_address: "0x12f2e6ed1fd447c0eec77ca5890ec7edcb973d22".to_string(),
@@ -1923,7 +1941,7 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
         pftl_recipient: recipient,
         amount_atoms: 10,
         nonce: "44".repeat(32),
-        route_binding: "55".repeat(32),
+        route_binding: vault_bridge_route_binding(&route_policy_hash, 1).unwrap(),
         deposit_id: String::new(),
         block_hash: "66".repeat(32),
         tx_hash: "77".repeat(32),
@@ -1931,7 +1949,6 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
     };
     evidence.deposit_id = vault_bridge_deposit_id(&evidence).expect("deposit id");
     let evidence_root = vault_bridge_deposit_evidence_root(&evidence).expect("evidence root");
-    let route_policy_hash = "88".repeat(48);
     let profile = NavProofProfile::new(
         "operator",
         NAV_PROFILE_VERIFIER_SP1_GROTH16,
@@ -1992,6 +2009,25 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
         &values,
     )
     .expect("exact route binding");
+    let anchor = postfiat_types::PfUsdcBeaconFinalityStateV1 {
+        schema: postfiat_types::PFUSDC_BEACON_FINALITY_STATE_SCHEMA_V1.into(),
+        route_profile_hash: route_policy_hash.clone(),
+        route_epoch: values.route_epoch,
+        source_chain_id: values.source_chain_id,
+        vault_address: values.vault_address.clone(),
+        token_address: values.token_address.clone(),
+        route_binding: values.route_binding.clone(),
+        finalized_beacon_root: values.prior_finalized_beacon_root.clone(),
+        finalized_slot: values.prior_finalized_slot,
+        current_sync_committee_root: values.prior_sync_committee_root.clone(),
+    };
+    let advanced = postfiat_types::PfUsdcBeaconFinalityStateV1::advance_for_deposit(
+        &[anchor],
+        &route_policy_hash,
+        &values,
+    )
+    .expect("matching governed beacon anchor");
+    assert_eq!(advanced.finalized_slot, values.finalized_slot);
     let generic_kind_bypass =
         ensure_vault_bridge_deposit_source_proof(VaultBridgeDepositSourceProof {
             genesis: None,
@@ -2004,6 +2040,7 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
             source_public_values_hash: &"bb".repeat(48),
             source_proof_bytes: &[],
             source_public_values: &[],
+            beacon_finality_states: std::slice::from_ref(&advanced),
             fast_ingress_verifier: None,
         })
         .expect_err("generic SP1 kind must not bypass Ethereum finality verification");
@@ -2023,6 +2060,7 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
             source_public_values_hash: &"bb".repeat(48),
             source_proof_bytes: &[],
             source_public_values: &[],
+            beacon_finality_states: std::slice::from_ref(&advanced),
             fast_ingress_verifier: None,
         })
         .expect("finalization replays consensus-committed proof hashes");
@@ -2039,6 +2077,7 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
             source_public_values_hash: &"bb".repeat(48),
             source_proof_bytes: &[],
             source_public_values: &[],
+            beacon_finality_states: std::slice::from_ref(&advanced),
             fast_ingress_verifier: None,
         })
         .expect_err("proposal must still supply complete proof material");
@@ -2756,6 +2795,7 @@ fn arc_ingress_real_groth16_fixture_verifies_and_rejects_mutations() {
         source_public_values_hash: &public_values_hash,
         source_proof_bytes: &proof,
         source_public_values: &public_values,
+        beacon_finality_states: &[],
         fast_ingress_verifier: None,
     })
     .expect("qualified Arc Groth16 proof verifies");
@@ -2778,6 +2818,7 @@ fn arc_ingress_real_groth16_fixture_verifies_and_rejects_mutations() {
         source_public_values_hash: &public_values_hash,
         source_proof_bytes: &mutated_proof,
         source_public_values: &public_values,
+        beacon_finality_states: &[],
         fast_ingress_verifier: None,
     })
     .expect_err("mutated Arc Groth16 proof must fail");
@@ -2799,6 +2840,7 @@ fn arc_ingress_real_groth16_fixture_verifies_and_rejects_mutations() {
         source_public_values_hash: &public_values_hash,
         source_proof_bytes: &proof,
         source_public_values: &public_values,
+        beacon_finality_states: &[],
         fast_ingress_verifier: None,
     })
     .expect_err("valid Arc proof under the wrong route must fail");

@@ -65,26 +65,6 @@ fn h319_profile(deposit: &H319Deposit, manifest_hash: &str) -> NavProofProfile {
     .expect("route-bound profile")
 }
 
-fn h319_admit(
-    deposit: &H319Deposit,
-    profile: &NavProofProfile,
-) -> Result<Option<VerifiedIngressPublicValues>, (&'static str, String)> {
-    let genesis = Genesis::new("postfiat-wan-devnet-2");
-    ensure_vault_bridge_deposit_source_proof(VaultBridgeDepositSourceProof {
-        genesis: Some(&genesis),
-        profile,
-        evidence: &deposit.evidence,
-        evidence_root: &deposit.evidence_root,
-        policy_hash: &deposit.policy_hash,
-        source_proof_kind: SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1,
-        source_proof_hash: &deposit.source_proof_hash,
-        source_public_values_hash: &deposit.source_public_values_hash,
-        source_proof_bytes: &deposit.proof,
-        source_public_values: &deposit.public_values,
-        fast_ingress_verifier: None,
-    })
-}
-
 fn h319_anchor(policy_hash: &str) -> postfiat_types::PfUsdcBeaconFinalityStateV1 {
     postfiat_types::PfUsdcBeaconFinalityStateV1 {
         schema: postfiat_types::PFUSDC_BEACON_FINALITY_STATE_SCHEMA_V1.to_string(),
@@ -101,44 +81,124 @@ fn h319_anchor(policy_hash: &str) -> postfiat_types::PfUsdcBeaconFinalityStateV1
 }
 
 #[test]
-fn h319_legacy_deposit_is_admitted_on_its_unanchored_route_as_main_did() {
+fn ethereum_ingress_rejects_h319_legacy_proof_with_or_without_beacon_anchor() {
     let deposit = h319_deposit();
-    // The anchored layout cannot read it: this is the replay failure at 319.
-    let current = postfiat_types::PfUsdcEthereumIngressPublicValuesV1::from_canonical_bytes(
-        &deposit.public_values,
-    )
-    .expect_err("26-field values do not decode as the anchored layout");
-    assert!(current.contains("missing field `route_epoch`"), "{current}");
     let legacy = postfiat_types::PfUsdcEthereumIngressPublicValuesLegacyV1::from_canonical_bytes(
         &deposit.public_values,
     )
-    .expect("main's 26-field decoder reads block 319");
+    .expect("the historical fixture is a valid 26-field journal");
     let profile = h319_profile(&deposit, &legacy.manifest_hash);
-    let verified = h319_admit(&deposit, &profile).expect("block 319 deposit is admitted");
-    let Some(VerifiedIngressPublicValues::EthereumUnanchored(values)) = verified else {
-        panic!("expected the unanchored legacy path, got {verified:?}");
-    };
-    assert_eq!(values.deposit_nullifier, legacy.deposit_nullifier);
-    assert_eq!(values.deposit_id, deposit.evidence.deposit_id);
-    // No anchor existed for this route at 319, nor for any other route profile.
-    ensure_ethereum_ingress_route_unanchored(&[], &deposit.policy_hash).expect("no anchors");
-    ensure_ethereum_ingress_route_unanchored(
-        &[h319_anchor(&"ab".repeat(48))],
-        &deposit.policy_hash,
+    verify_bounded_sp1_groth16(
+        &profile,
+        NAV_PROFILE_VERIFIER_SP1_GROTH16,
+        &deposit.proof,
+        &deposit.public_values,
     )
-    .expect("an anchor on another route profile does not gate this one");
-}
-
-#[test]
-fn legacy_layout_deposit_on_an_anchored_route_is_refused() {
-    let deposit = h319_deposit();
-    let refused = ensure_ethereum_ingress_route_unanchored(
-        &[h319_anchor(&deposit.policy_hash)],
-        &deposit.policy_hash,
-    )
-    .expect_err("anchored routes require the 29-field values");
-    assert_eq!(
-        refused.0,
-        "ethereum_ingress_legacy_public_values_on_anchored_route"
+    .expect("the old proof itself verifies");
+    let mut ledger = LedgerState::new(Vec::new());
+    let asset = AssetDefinition::new("postfiat-wan-devnet-2", "operator", "PFUSDC", 1, 6).unwrap();
+    let asset_id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    ledger.nav_assets.push(
+        NavTrackedAsset::new(
+            asset_id.clone(),
+            "operator",
+            "operator",
+            &profile.profile_id,
+            "usd_1e6",
+            "operator",
+        )
+        .unwrap(),
     );
+    ledger.nav_proof_profiles.push(profile);
+    let mut anchor = h319_anchor(&deposit.policy_hash);
+    anchor.route_binding = deposit.evidence.route_binding.clone();
+    let operation = VaultBridgeDepositProposeOperation {
+        proposer: "proposer".into(),
+        asset_id,
+        evidence: deposit.evidence,
+        evidence_root: deposit.evidence_root,
+        policy_hash: deposit.policy_hash,
+        source_proof_kind: SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1.into(),
+        source_proof_hash: deposit.source_proof_hash,
+        source_public_values_hash: deposit.source_public_values_hash,
+        source_proof_bytes: deposit.proof,
+        source_public_values: deposit.public_values,
+        expires_at_height: 1_000,
+    };
+    let mut wrong_profile = anchor.clone();
+    wrong_profile.route_profile_hash = "ab".repeat(48);
+    let mut wrong_binding = anchor.clone();
+    wrong_binding.route_binding = "cd".repeat(32);
+    for (state, expected) in [
+        (None, "pfusdc_beacon_finality_state_missing"),
+        (Some(wrong_profile), "pfusdc_beacon_finality_state_missing"),
+        (Some(wrong_binding), "pfusdc_beacon_finality_state_missing"),
+        (
+            Some(anchor.clone()),
+            "ethereum_ingress_anchored_public_values_required",
+        ),
+    ] {
+        let mut trial = ledger.clone();
+        if let Some(state) = state {
+            trial.beacon_finality_states.push(state);
+        }
+        let before = trial.beacon_finality_states.clone();
+        let error = apply_vault_bridge_deposit_propose_with_genesis(
+            &Genesis::new("postfiat-wan-devnet-2"),
+            &mut trial,
+            &operation,
+            319,
+            AssetExecutionCompatibility::strict(),
+        )
+        .expect_err("an old proof cannot authenticate a starting sync committee");
+        assert_eq!(error.0, expected, "{error:?}");
+        assert!(trial.vault_bridge_deposits.is_empty());
+        assert_eq!(trial.beacon_finality_states, before);
+    }
+
+    let pending = VaultBridgeDepositRecord::new_with_source_nullifier(
+        operation.asset_id.clone(),
+        operation.evidence_root.clone(),
+        operation.evidence.clone(),
+        operation.policy_hash.clone(),
+        operation.source_proof_kind.clone(),
+        operation.source_proof_hash.clone(),
+        operation.source_public_values_hash.clone(),
+        legacy.deposit_nullifier,
+        operation.proposer.clone(),
+        319,
+        operation.expires_at_height,
+    )
+    .unwrap();
+    let mut unanchored = ledger.clone();
+    unanchored.vault_bridge_deposits.push(pending.clone());
+    let error = apply_vault_bridge_deposit_finalize(
+        &mut unanchored,
+        &VaultBridgeDepositFinalizeOperation {
+            finalizer: "finalizer".into(),
+            asset_id: operation.asset_id.clone(),
+            evidence_root: operation.evidence_root.clone(),
+        },
+        321,
+    )
+    .expect_err("an unanchored pending record cannot finalize");
+    assert_eq!(error.0, "pfusdc_beacon_finality_state_missing");
+    assert_eq!(unanchored.vault_bridge_deposits[0], pending);
+
+    ledger.beacon_finality_states.push(anchor);
+    let mut corrupted = operation;
+    corrupted.source_proof_bytes[0] ^= 1;
+    corrupted.source_proof_hash =
+        postfiat_types::pfusdc_ingress_proof_hash_v1(&corrupted.source_proof_bytes);
+    let error = apply_vault_bridge_deposit_propose_with_genesis(
+        &Genesis::new("postfiat-wan-devnet-2"),
+        &mut ledger,
+        &corrupted,
+        319,
+        AssetExecutionCompatibility::strict(),
+    )
+    .expect_err("matching digests still require Groth16 verification");
+    assert_eq!(error.0, "sp1_proof_invalid");
+    assert!(ledger.vault_bridge_deposits.is_empty());
 }
