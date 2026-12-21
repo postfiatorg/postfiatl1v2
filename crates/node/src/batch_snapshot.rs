@@ -2285,6 +2285,7 @@ fn import_signed_snapshot_with_basis(
             node_id: options.node_id,
         },
         basis,
+        unsigned,
     )
 }
 
@@ -4383,13 +4384,13 @@ impl FreshCheckpointImport {
 fn import_snapshot_with_basis(
     options: SnapshotImportOptions,
     basis: SnapshotVerificationBasis,
+    manifest: SnapshotManifest,
 ) -> io::Result<StatusReport> {
     let SnapshotImportOptions {
         data_dir,
         snapshot_dir,
         node_id,
     } = options;
-    let manifest = read_snapshot_manifest(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE))?;
     if manifest.snapshot_version != SNAPSHOT_VERSION
         && manifest.snapshot_version != PRE_STORAGE_SNAPSHOT_VERSION
         && manifest.snapshot_version != LEGACY_SNAPSHOT_VERSION
@@ -4638,13 +4639,34 @@ fn import_snapshot_into_staging(
 }
 
 pub fn import_snapshot(options: SnapshotImportOptions) -> io::Result<StatusReport> {
-    import_snapshot_with_basis(options, SnapshotVerificationBasis::FullHistory)
+    let manifest = read_snapshot_manifest(&options.snapshot_dir.join(SNAPSHOT_MANIFEST_FILE))?;
+    import_snapshot_with_basis(options, SnapshotVerificationBasis::FullHistory, manifest)
 }
 
+/// Pin the exact exported manifest (including governance and validator registry
+/// file hashes) using a digest obtained independently from a trusted source.
 pub fn import_snapshot_from_finalized_checkpoint(
     options: SnapshotImportOptions,
+    trusted_manifest_sha256: &str,
 ) -> io::Result<StatusReport> {
-    import_snapshot_with_basis(options, SnapshotVerificationBasis::FinalizedCheckpoint)
+    let raw = read_bounded_json_text_file(
+        &options.snapshot_dir.join(SNAPSHOT_MANIFEST_FILE),
+        "snapshot manifest",
+    )?;
+    if !bytes_to_hex(&Sha256::digest(raw.as_bytes())).eq_ignore_ascii_case(trusted_manifest_sha256)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot manifest does not match trusted checkpoint SHA-256",
+        ));
+    }
+    // Parse the same bytes that were authenticated, even if the source changes.
+    let manifest = serde_json::from_str(&raw).map_err(invalid_data)?;
+    import_snapshot_with_basis(
+        options,
+        SnapshotVerificationBasis::FinalizedCheckpoint,
+        manifest,
+    )
 }
 
 #[cfg(test)]

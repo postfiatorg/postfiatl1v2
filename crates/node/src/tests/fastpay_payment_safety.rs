@@ -3180,11 +3180,14 @@ fn active_fastpay_fixture_with_inputs(
     let mut dirs = vec![data_dir.clone()];
     for index in 1..6 {
         let dir = root.join(format!("validator-{index}"));
-        import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-            data_dir: dir.clone(),
-            snapshot_dir: snapshot_dir.clone(),
-            node_id: Some(format!("validator-{index}")),
-        })
+        import_snapshot_from_finalized_checkpoint(
+            SnapshotImportOptions {
+                data_dir: dir.clone(),
+                snapshot_dir: snapshot_dir.clone(),
+                node_id: Some(format!("validator-{index}")),
+            },
+            &sha256_file_hex(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap(),
+        )
         .unwrap();
         write_validator_key_file(&dir.join(VALIDATOR_KEYS_FILE), &keys).unwrap();
         dirs.push(dir);
@@ -3390,11 +3393,14 @@ fn fastpay_active_storage_transfer_restart_and_six_validator_anchor() {
     })
     .unwrap();
     let restored = root.join("restored-pending");
-    import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-        data_dir: restored.clone(),
-        snapshot_dir,
-        node_id: None,
-    })
+    import_snapshot_from_finalized_checkpoint(
+        SnapshotImportOptions {
+            data_dir: restored.clone(),
+            snapshot_dir: snapshot_dir.clone(),
+            node_id: None,
+        },
+        &sha256_file_hex(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap(),
+    )
     .unwrap();
     assert_eq!(
         read_fastpay_ledger(&NodeStore::new(&restored))

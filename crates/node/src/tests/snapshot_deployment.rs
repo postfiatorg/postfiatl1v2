@@ -2115,15 +2115,55 @@ fn finalized_checkpoint_snapshot_restores_transactional_storage_without_legacy_r
     finalized_checkpoint_snapshot_fixture(true);
 }
 
-fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("postfiat-finalized-checkpoint-snapshot-{unique}"));
+#[test]
+fn unsigned_checkpoint_rejects_self_certified_alternate_validators() {
+    // Two independent committees certify a block at the same height on the
+    // same chain ID. Both snapshots pass local certificate verification.
+    let root = tempfile::tempdir().unwrap();
+    let export = |name: &str| {
+        let dir = root.path().join(name);
+        let data_dir = certified_checkpoint_source(&dir, false);
+        let snapshot_dir = dir.join("snapshot");
+        export_snapshot_from_finalized_checkpoint(SnapshotExportOptions {
+            data_dir,
+            snapshot_dir: snapshot_dir.clone(),
+        })
+        .unwrap();
+        let registry =
+            read_validator_registry_file(&snapshot_dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+        let pin = sha256_file_hex(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap();
+        (snapshot_dir, registry, pin)
+    };
+    let (_, trusted, trusted_pin) = export("trusted");
+    let (snapshot_dir, alternate, alternate_pin) = export("alternate");
+    assert_ne!(
+        trusted.validators[0].public_key_hex,
+        alternate.validators[0].public_key_hex
+    );
+    let target = root.path().join("restored");
+    let restore = |pin: &str| {
+        import_snapshot_from_finalized_checkpoint(
+            SnapshotImportOptions {
+                data_dir: target.clone(),
+                snapshot_dir: snapshot_dir.clone(),
+                node_id: None,
+            },
+            pin,
+        )
+    };
+    for pin in ["", &trusted_pin] {
+        let err = restore(pin).expect_err("untrusted validator set");
+        assert!(
+            err.to_string().contains("trusted checkpoint SHA-256"),
+            "{err}"
+        );
+        assert!(!target.exists());
+    }
+    assert_eq!(restore(&alternate_pin).unwrap().block_height, 1);
+}
+
+fn certified_checkpoint_source(root: &Path, transactional: bool) -> PathBuf {
     let data_dir = root.join("source");
-    let snapshot_dir = root.join("snapshot");
     init_consensus_v2(InitConsensusV2Options {
         data_dir: data_dir.clone(),
         chain_id: "postfiat-finalized-checkpoint-test".to_string(),
@@ -2311,6 +2351,19 @@ fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
     })
     .expect("finalize anomaly-bearing state");
 
+    data_dir
+}
+
+fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("postfiat-finalized-checkpoint-snapshot-{unique}"));
+    let data_dir = certified_checkpoint_source(&root, transactional);
+    let snapshot_dir = root.join("snapshot");
+    let store = NodeStore::new(&data_dir);
     verify_governance(NodeOptions {
         data_dir: data_dir.clone(),
     })
@@ -2365,11 +2418,14 @@ fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
         .expect_err("ordinary import still requires full history replay");
     }
     let restored_dir = root.join("checkpoint-restored");
-    let restored = import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-        data_dir: restored_dir.clone(),
-        snapshot_dir: snapshot_dir.clone(),
-        node_id: Some("validator-checkpoint-restored".to_string()),
-    })
+    let restored = import_snapshot_from_finalized_checkpoint(
+        SnapshotImportOptions {
+            data_dir: restored_dir.clone(),
+            snapshot_dir: snapshot_dir.clone(),
+            node_id: Some("validator-checkpoint-restored".to_string()),
+        },
+        &sha256_file_hex(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap(),
+    )
     .expect("import compact finalized checkpoint snapshot");
     assert_eq!(restored.block_height, checkpoint.checkpoint_height);
     assert_eq!(restored.block_tip_hash, checkpoint.checkpoint_block_hash);
@@ -2454,11 +2510,14 @@ fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
                 file.hash_hex = hash_hex("postfiat.snapshot.file.v1", &bytes);
             }
             write_snapshot_manifest(&attacked.join(SNAPSHOT_MANIFEST_FILE), &manifest).unwrap();
-            import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-                data_dir: root.join(format!("reject-{attack}")),
-                snapshot_dir: attacked,
-                node_id: None,
-            })
+            import_snapshot_from_finalized_checkpoint(
+                SnapshotImportOptions {
+                    data_dir: root.join(format!("reject-{attack}")),
+                    snapshot_dir: attacked.clone(),
+                    node_id: None,
+                },
+                &sha256_file_hex(&attacked.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap(),
+            )
             .expect_err("checkpoint verification must reject tampered state or certification");
         }
         std::fs::remove_dir_all(root).expect("cleanup transactional checkpoint test");

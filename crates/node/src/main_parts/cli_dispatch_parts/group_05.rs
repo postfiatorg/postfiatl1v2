@@ -3355,11 +3355,16 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let snapshot_dir =
                 flag_value(flags, "--snapshot-dir").ok_or("missing --snapshot-dir")?;
             let node_id = flag_value(flags, "--node-id").map(str::to_string);
-            let report = import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-                data_dir: PathBuf::from(data_dir),
-                snapshot_dir: PathBuf::from(snapshot_dir),
-                node_id,
-            })
+            let pin = flag_value(flags, "--trusted-manifest-sha256")
+                .ok_or("missing --trusted-manifest-sha256 (use an independently trusted SHA-256 of snapshot_manifest.json)")?;
+            let report = import_snapshot_from_finalized_checkpoint(
+                SnapshotImportOptions {
+                    data_dir: PathBuf::from(data_dir),
+                    snapshot_dir: PathBuf::from(snapshot_dir),
+                    node_id,
+                },
+                pin,
+            )
             .map_err(|error| {
                 format!("snapshot-import-finalized-checkpoint failed: {error}")
             })?;
