@@ -1,0 +1,28 @@
+component = "ledger-transitions"
+method = "spec-fact-check"
+date = "2026-12-21"
+title = "Ledger transition claims against the pinned validator and measurements"
+reviewed_commit = "9f57c61a6c12c98788e18658751ecf9553894423"
+reviewer = "deepseek/deepseek-v4.1-flash-1214"
+reviewer_kind = "model"
+independent = true
+independence_note = "A separate DeepSeek review checked the locked text. DeepSeek did not author, revise or score the specification or its samples."
+brief_sha256 = "2e30753539b0b068657e11e15a36aef001e719c8c224f589adf5faafd5ad591f"
+started = "2026-12-21T13:32:52Z"
+finished = "2026-12-21T13:34:08Z"
+result = "passed"
+closed_by = []
+notes = "Compared the specification with Rust excerpts at 78a043b6970813dc95d2fddc7556e5e291b92f8c, archive extracts, benchmark code, CSV data, check output and the abstract Lean model. The reviewer had no live access and did not rerun builds, verify the complete dependency tree or fetch external references. This review establishes no production speedup or implementation proof."
+
+[scope]
+paths = ["docs/specs/ledger-transitions-v1.md", "benchmarks/ledger-transitions"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
