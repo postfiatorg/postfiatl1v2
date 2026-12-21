@@ -2380,9 +2380,18 @@ fn enqueue_durable_certified_send_jobs_batch(
                     "certificate",
                 )?;
                 postfiat_node::crash_cut("A2-certificate", data_dir, Some(block_height), None);
-                write_synced_staging_file(&staging_dir.join("job.json"), &pending.job_json, "job")?;
-                postfiat_node::crash_cut("A2-job", data_dir, Some(block_height), None);
-                sync_certified_send_directory(staging_dir, "staging directory")?;
+                // Orphan cleanup validates any job.json it finds. A kill while
+                // writing it must leave only a disposable temp file. This
+                // rename also syncs the staging directory before publication.
+                postfiat_storage::atomic_write_checked(
+                    staging_dir.join("job.json"),
+                    &pending.job_json,
+                    |_| {
+                        postfiat_node::crash_cut("A2-job", data_dir, Some(block_height), None);
+                        Ok(())
+                    },
+                )
+                .map_err(|error| format!("certified send staging job write failed: {error}"))?;
                 postfiat_node::crash_cut("A2-directory", data_dir, Some(block_height), None);
                 if pending.job_dir.exists() {
                     return Err(format!(
@@ -3107,26 +3116,7 @@ fn resume_durable_certified_send_outbox_with_maintenance(
             work,
         });
     }
-    let mut job_files = std::fs::read_dir(&outbox_dir)
-        .map_err(|error| format!("certified send outbox read failed: {error}"))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path().join("job.json"))
-        .filter(|path| path.is_file())
-        .take(CERTIFIED_SEND_OUTBOX_MAX_JOBS + 1)
-        .collect::<Vec<_>>();
-    job_files.sort();
-    let mut jobs = Vec::with_capacity(job_files.len());
-    for job_file in job_files {
-        let job = read_durable_certified_send_job(&job_file)?;
-        jobs.push((job_file, job));
-    }
-    sort_durable_certified_send_jobs_for_resume(&mut jobs);
-    if jobs.len() > CERTIFIED_SEND_OUTBOX_MAX_JOBS {
-        return Err(format!(
-            "certified send outbox contains {} active jobs, exceeding bound {CERTIFIED_SEND_OUTBOX_MAX_JOBS}",
-            jobs.len()
-        ));
-    }
+    let mut jobs = read_published_certified_send_jobs(&outbox_dir)?;
     let current_topology = read_topology_file(&topology_file.to_path_buf()).ok();
 
     let quarantine_dir = certified_send_quarantine_dir(data_dir);
@@ -3219,6 +3209,27 @@ fn resume_durable_certified_send_outbox_with_maintenance(
             attempts: 0,
             error: Some(truncate_certified_send_error(error)),
         });
+    }
+
+    // Manual resume can apply a certified block too. Repair before
+    // dispatch so rebuilt jobs count toward the same max_jobs and report.
+    let pending_payment = |job: &DurableCertifiedSendJob| {
+        !job.completed
+            && job.batch_kind == "transparent"
+            && !quarantined_job_ids.contains(&job.job_id)
+    };
+    if current_topology.is_some() && jobs.iter().any(|(_, job)| pending_payment(job)) {
+        let local = status(NodeOptions {
+            data_dir: data_dir.to_path_buf(),
+        })
+        .map_err(|error| format!("certified send resume status failed: {error}"))?;
+        if let Some((file, job)) = jobs.iter().find(|(_, job)| {
+            pending_payment(job) && job.block_height == local.block_height.saturating_add(1)
+        }) {
+            repair_interrupted_enqueue(data_dir, topology_file, &local, file, job)?;
+            jobs = read_published_certified_send_jobs(&outbox_dir)?;
+            discovered_job_ids.extend(jobs.iter().map(|(_, job)| job.job_id.clone()));
+        }
     }
 
     for (job_file, job) in jobs {
@@ -4765,6 +4776,8 @@ mod certified_send_durability_tests {
         std::fs::create_dir(&staging).expect("create canonical staging");
         std::fs::write(staging.join("batch.json"), b"partial but owned")
             .expect("write canonical staging payload");
+        std::fs::write(staging.join(".job.json.1.2.3.0.tmp"), b"{")
+            .expect("simulate interrupted job write");
 
         assert_eq!(
             cleanup_orphan_certified_send_staging_dirs(&data_dir).expect("clean canonical staging"),

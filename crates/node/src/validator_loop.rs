@@ -2447,6 +2447,18 @@ pub(crate) fn run_validator_loop(
                 }),
             );
         }
+        // After a kill between commit and dispatch the mempool may already
+        // be empty. Resume owed sends even if this node has no next proposal.
+        // A zero wait starts the existing workers without waiting for quorum.
+        // Only the normal proposal gate decides whether a proposal may start.
+        if let Err(error) =
+            certified_delivery_quorum_check(&config.data_dir, &config.topology_file, 0)
+        {
+            runtime.event(
+                "delivery_recovery_error",
+                serde_json::json!({ "error": error }),
+            );
+        }
         let now = Instant::now();
         let mut state = LoopState {
             height: 0,
@@ -4095,7 +4107,13 @@ fn submit_with_receipt_wake(
                     )
                 };
                 let end = Instant::now();
-                last_probe = Some(end);
+                // A failed probe did not check the unchanged tip. Retry after
+                // the busy backoff, without adding another five-second delay
+                // if the sidecar publication was lost. Keep the pre-sidecar
+                // throttle so a sibling committing block one is not starved.
+                if tip.is_none() || !matches!(probe, FinalityProbe::TransientError) {
+                    last_probe = Some(end);
+                }
                 if let (Some(wait), Some(start)) = (receipt_wait.as_mut(), probe_start) {
                     wait.store_probe(start, end);
                 }

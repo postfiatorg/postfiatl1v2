@@ -1035,7 +1035,9 @@ fn with_the_setting_on_a_busy_store_is_counted_with_its_sleep() {
         commit_single_validator_mempool_block(&root.join("blocks"), &data_dir, 2, 1)
             .expect("commit block 2");
     });
-    let response = chain.submit(&request);
+    // Disable notifications here to measure the full fallback sleep.
+    let response = submit_with_receipt_wake(&request, &chain.context, |_| ReceiptWake::default())
+        .expect("live loop");
     holder_then_commit.join().expect("holder and committer");
     assert!(response.ok, "{:?}", response.error);
 
@@ -1043,7 +1045,6 @@ fn with_the_setting_on_a_busy_store_is_counted_with_its_sleep() {
     let wait = &event(&events, "receipt_confirmed")["receipt_wait"];
     let busy_sleeps = wait["busy_sleeps"].as_u64().unwrap();
     assert!(busy_sleeps >= 1, "{wait}");
-    // Each counted sleep is the 750 ms busy backoff, measured as it was slept.
     let busy_sleep_ms = wait["busy_sleep_ms"].as_f64().unwrap();
     let backoff = VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS as f64;
     assert!(busy_sleep_ms >= backoff * busy_sleeps as f64, "{wait}");

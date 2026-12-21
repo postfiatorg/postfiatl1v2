@@ -211,18 +211,12 @@ struct CertifiedSendObligations {
     marked_job_ids: BTreeSet<String>,
 }
 
-fn read_certified_send_obligations(
-    data_dir: &Path,
-    topology_file: &Path,
-) -> Result<CertifiedSendObligations, String> {
-    let outbox_dir = certified_send_outbox_dir(data_dir);
-    let mut obligations = CertifiedSendObligations::default();
-    if !outbox_dir.exists() {
-        return Ok(obligations);
-    }
+pub(super) fn read_published_certified_send_jobs(
+    outbox_dir: &Path,
+) -> Result<Vec<(PathBuf, DurableCertifiedSendJob)>, String> {
     // Only canonical job directories: a staging directory (an interrupted
     // enqueue or retirement) is not a job.
-    let mut job_files = std::fs::read_dir(&outbox_dir)
+    let mut job_files = std::fs::read_dir(outbox_dir)
         .map_err(|error| format!("certified send outbox read failed: {error}"))?
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -247,6 +241,19 @@ fn read_certified_send_obligations(
         jobs.push((job_file, job));
     }
     sort_durable_certified_send_jobs_for_resume(&mut jobs);
+    Ok(jobs)
+}
+
+fn read_certified_send_obligations(
+    data_dir: &Path,
+    topology_file: &Path,
+) -> Result<CertifiedSendObligations, String> {
+    let outbox_dir = certified_send_outbox_dir(data_dir);
+    let mut obligations = CertifiedSendObligations::default();
+    if !outbox_dir.exists() {
+        return Ok(obligations);
+    }
+    let jobs = read_published_certified_send_jobs(&outbox_dir)?;
     let current_topology = read_topology_file(&topology_file.to_path_buf()).ok();
 
     let quarantine_dir = certified_send_quarantine_dir(data_dir);
@@ -485,6 +492,53 @@ pub(super) fn certified_delivery_quorum_gate(
     certified_delivery_quorum_check(data_dir, topology_file, wait_ms)?
 }
 
+/// A kill between peer directory renames can leave a valid job for only
+/// part of the active set. Reconstruct the set while the parent is still
+/// current. Re-enqueue validates existing jobs and completed tombstones.
+pub(super) fn repair_interrupted_enqueue(
+    data_dir: &Path,
+    topology_file: &Path,
+    local: &StatusReport,
+    job_file: &Path,
+    job: &DurableCertifiedSendJob,
+) -> Result<(), String> {
+    if job.batch_kind != "transparent" || job.block_height != local.block_height.saturating_add(1) {
+        return Ok(());
+    }
+    let topology = read_topology_file(&topology_file.to_path_buf())?;
+    validate_durable_certified_send_current_deployment(job, &topology, local)?;
+    validate_durable_certified_send_payloads(job_file, job)?;
+    let targets = active_transport_targets(
+        data_dir,
+        &topology,
+        local,
+        job.block_height,
+        "certified recovery",
+    )?;
+    let dir = job_file.parent().ok_or("missing certified job directory")?;
+    for (target, result) in enqueue_durable_certified_send_jobs_batch(
+        data_dir,
+        &topology,
+        &local.node_id,
+        &targets,
+        &job.batch_kind,
+        job.block_height,
+        &job.certificate_id,
+        &job.block_hash,
+        &job.expected_state_root,
+        &dir.join("batch.json"),
+        &dir.join("certificate.json"),
+        job.timeout_ms,
+        job.send_retries,
+        job.retry_backoff_ms,
+    ) {
+        result.map_err(|e| format!("cannot recover certified delivery to `{target}`: {e}"))?;
+    }
+    // All renames may have survived a crash immediately before the shared
+    // sync. In that case the idempotent enqueue did no new writes.
+    sync_certified_send_directory(&certified_send_outbox_dir(data_dir), "recovered outbox")
+}
+
 /// The gate with its two failures apart: the outer Err is a fault reading the
 /// node's own records, the inner Err a refusal (no quorum holds an owed block).
 pub(super) fn certified_delivery_quorum_check(
@@ -519,6 +573,7 @@ pub(super) fn certified_delivery_quorum_check(
             data_dir: data_dir.to_path_buf(),
         })
         .map_err(|error| format!("certified delivery gate local status failed: {error}"))?;
+        repair_interrupted_enqueue(data_dir, topology_file, &local_status, job_file, job)?;
         ensure_durable_certified_send_local_block(data_dir, job_file, job, &local_status).map_err(
             |error| format!("certified delivery gate could not apply owed block locally: {error}"),
         )?;
