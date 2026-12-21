@@ -8,10 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `1eacc4a6cbf399841cfc744128069b85f88fca3e135437361d407d1db8b82945`
-- Verifying key: `0x00823003fd56374f594c29f9ad09ff457828fd56412ccc68c4af5bd2a037f4f1`
+- ELF sha256: `70c419251a9849f9f3b55841c00dae723d97a39be95cece057085424fc418811`
+- Verifying key: `0x001b8f2fc4bdc4b0292a0cd48daa2e9a8f92ce3668f62d185313f16be40de724`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **21 December 2026 (`78a043b69`)**. #835 changed the Solana exit types and proof code linked into the guest. [Run 50777491263](https://github.com/postfiatorg/postfiatl1v2/actions/runs/50777491263) and [run 50777897701](https://github.com/postfiatorg/postfiatl1v2/actions/runs/50777897701) produced four byte-identical builds and the same verification key. Neither run generated a proof. The release record lists no verifier pins.
 
 - **16 December 2026 (`22456cbc5`)**. The guest links the types changed by the fee schedule in #775 and the local fips204 fork with the 0.5.1 arithmetic fix. [Run 49752516628](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49752516628) and [run 49752521919](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49752521919) produced four byte-identical builds from clean trees and the same verifying key. No proof was generated. No verifier pins this key.
 

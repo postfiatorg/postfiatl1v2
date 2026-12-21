@@ -1,6 +1,6 @@
 # Payment performance tracker
 
-This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-18 11:55 UTC.
+This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-21 12:02 UTC.
 
 ## Targets
 
@@ -9,11 +9,11 @@ On 25 validators across three continents. Medians.
 | Payment | Target | main | With [#810](https://github.com/postfiatorg/postfiatl1v2/pull/810) | Source |
 |---|---|---|---|---|
 | Normal payment, client wait | 3.0 s | 15.9 s | 5.5 s | [gate report](payment-performance-gate-20261218.md) |
-| Normal payment, client wait on 25 separate machines | 3.0 s | 12.786 s | Not run | [First signed baseline](#independent-repeat-of-the-cause-test-18-december) |
+| Normal payment, client wait on 25 separate machines | 3.0 s | 13.772 s | 6.846 s | [50 per setting on 21 December](session-copies-25-validators-20261221.md) |
 | FastPay from a client 246 ms away, funds applied | under 1.0 s | 0 of 10 confirmed | 2.24 s | gate report |
 | FastPay with the client beside the proxy | under 1.0 s | 1.36 s | 1.36 s | gate report |
 
-The [gate report](payment-performance-gate-20261218.md) used 25 validators in six regions, four or five to a host, each held to two cores. The independent repeat used one validator per machine, as on [17 December](normal-payment-forwarding-20261217.md#25-validators).
+The [gate report](payment-performance-gate-20261218.md) used 25 validators in six regions, four or five to a host, each held to two cores. The [independent repeat](#independent-repeat-of-the-cause-test-18-december) and the 21 December runs used one validator per machine, as on [17 December](normal-payment-forwarding-20261217.md#25-validators).
 
 ## Where each piece stands
 
@@ -34,7 +34,7 @@ The [gate report](payment-performance-gate-20261218.md) used 25 validators in si
 | 14 | A validator that receives a payment copy sends it on to every peer | Track A | Cause found and fixed on branch `perf/no-reshare`; in review | not opened | Claude |
 | 15 | A2, release the receipt when the block is written | Track A | Not started. The gate shows every receipt takes the 750 ms busy-store sleep | | Claude |
 | 16 | A3, cheaper approval rounds | Track A | Not started | | Claude |
-| 13 | A FastPay step that never reaches a block when a block follows it within seconds on 25 validators | outside the plan | Observed twice on a local network; cause not found. See below | | open |
+| 13 | A FastPay step that never reaches a block when a block follows it within seconds on 25 validators | outside the plan | Cause found and shown in a test. Repair open, waits for a word. See below | [#815](https://github.com/postfiatorg/postfiatl1v2/pull/815) | DRavlic |
 
 ## Results so far
 
@@ -95,6 +95,10 @@ Seen in the baseline local run on 25 validators, and reproduced once. A FastPay 
 
 It did not happen when the next block came a minute later (the same step was anchored at the next empty block), on six validators, or with the link signature skipped. The validators logged 128 `validator_signer_timeout: request deadline passed` lines in the run that showed it. The mechanism in the node has not been found. The rig now waits 8 s after a FastPay step before it makes a block, which avoided it in a run of three; the fault itself is still there.
 
+Cause, 18 December. A validator checks the next block against its pending FastPay steps once, when it votes, and it may still take a FastPay step after that vote. When enough validators vote for the next block before they write the step, that block is certified without it, and from then on every read of the FastPay journal treats the step as one a block left out on purpose and never offers it again, so its change cannot be spent. The test `fastpay_step_taken_by_every_signer_after_the_next_block_was_checked_is_anchored_later` shows it on six validators with no timers: the vote check passes before the step, refuses the same block after it, and the block is committed anyway. That a busy signer on 25 validators makes this order common fits the timeouts above, but it is not measured.
+
+State: repair open, waits for a word. A proposer now offers such a step in a later block while its order window is open and its inputs are unchanged; no validator refuses a block for leaving it out, and what a certified block may contain does not change.
+
 ### Fee quote between block application and pending list cleanup
 
 A single-node test reproduced `expected sequence 2, got 1` after payment 1 was in the ledger but still on the pending list. It blocked quotes for both the sender and another account. The error alone cannot establish what happened in the original five-payment run.
@@ -119,6 +123,10 @@ I ran [the test](link-signature-cause-test-20261218.md) on 25 rented machines in
 | Closing signed baseline | 49 / 50 | 13.959 s | 10.697 s | 101.63% |
 
 Both comparisons cleared the 50% threshold. The percentages exceed 100% because the median payment round with the signature off took 0.120 s less than an empty round. All 150 payments confirmed, one after a client timeout. I stopped at 20 of the requested 50 empty rounds to release the machines for FastPay.
+
+### Session copies on 25 separate machines, 21 December
+
+I ran [four series of 25 payments](session-copies-25-validators-20261221.md) on `78a043b69`, one payment at a time with the client beside the proxy. The median was 13.523 s with session copies off and 6.196 s with them on. In reverse order the medians were 7.316 s on and 14.536 s off. All 100 payments confirmed. With session copies on, the median across 50 payments missed the 3.0 s target by 3.846 s.
 
 ## Known limits of the rig branch
 

@@ -891,6 +891,38 @@
       "program_vkey": "0x00823003fd56374f594c29f9ad09ff457828fd56412ccc68c4af5bd2a037f4f1",
       "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261221",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "78a043b6970813dc95d2fddc7556e5e291b92f8c",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "The Solana exit change in #835 changed crates/types and crates/pfusdc_proofs, both linked by the lane export guest. The guest source stayed the same.",
+      "runs": [
+        {
+          "run_id": 50777491263,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "78a043b6970813dc95d2fddc7556e5e291b92f8c",
+          "artifact_id": 17428303795,
+          "artifact_digest": "sha256:16363b3af44d358e17122ce3455ce1983e18289da3f7a14fcf6d4b415c02c041"
+        },
+        {
+          "run_id": 50777897701,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "78a043b6970813dc95d2fddc7556e5e291b92f8c",
+          "artifact_id": 17430080038,
+          "artifact_digest": "sha256:ded141715d88a84372727bac2429b0c42ac5fb52df319ed2b613140a18b148dd"
+        }
+      ],
+      "elf_sha256": "70c419251a9849f9f3b55841c00dae723d97a39be95cece057085424fc418811",
+      "program_vkey": "0x001b8f2fc4bdc4b0292a0cd48daa2e9a8f92ce3668f62d185313f16be40de724",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
