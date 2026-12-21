@@ -3058,6 +3058,26 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        "fastlane-submission-fee-sign" => {
+            let input = flag_value(flags, "--fastlane-primary-file")
+                .ok_or("missing --fastlane-primary-file")?;
+            let key = flag_value(flags, "--sponsor-key-file").ok_or("missing --sponsor-key-file")?;
+            let output = flag_value(flags, "--output-file").ok_or("missing --output-file")?;
+            let fee = postfiat_node::fastlane_submission_fee_sign(
+                Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR)),
+                Path::new(input),
+                Path::new(key),
+                Path::new(output),
+            )
+            .map_err(|error| format!("fastlane-submission-fee-sign failed: {error}"))?;
+            println!("{}", serde_json::json!({
+                "fee_payer": fee.fee_payer,
+                "sequence": fee.sequence,
+                "fee_pft": fee.fee_pft,
+                "output_file": output,
+            }));
+            Ok(())
+        }
         "fastswap-control-assemble" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let control_file =
