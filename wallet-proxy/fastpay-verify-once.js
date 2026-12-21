@@ -6,24 +6,52 @@ const { parseJsonWithBigInts } = require('./json-exact');
 const { transferProof, verifyTransfer } = require('./fastpay-verification');
 
 const MAX_VERIFIED = 256;
+const MAX_PENDING = 256;
 const VERIFIED_MS = 30_000;
 const WORKER_TIMEOUT_MS = 5_000;
 
-function createTransferVerifier({ maxEntries = MAX_VERIFIED, ttlMs = VERIFIED_MS, timeoutMs = WORKER_TIMEOUT_MS } = {}) {
+function createTransferVerifier({
+  maxEntries = MAX_VERIFIED, ttlMs = VERIFIED_MS, timeoutMs = WORKER_TIMEOUT_MS, maxPending = MAX_PENDING,
+} = {}) {
   const verified = new Map();
-  const pending = new Map();
-  let worker, nextId = 0;
+  const pending = [];
+  let worker, timer, nextId = 0;
 
   function stop(current) {
     if (!current || worker !== current) return;
+    clearTimeout(timer);
     worker = null;
     current.terminate();
-    for (const finish of pending.values()) finish(null);
+    for (const job of pending.splice(0)) job.resolve(null);
+  }
+
+  function dispatch(current) {
+    const job = pending[0];
+    if (!job) return current.unref();
+    current.ref();
+    // Guard a worker that never acknowledges pickup, including on cold start.
+    timer = setTimeout(() => stop(current), timeoutMs);
+    try {
+      current.postMessage(job.request);
+    } catch {
+      stop(current);
+    }
   }
 
   function start() {
     const current = new Worker(require.resolve('./fastpay-verification-worker'));
-    current.on('message', result => pending.get(result.id)?.(result));
+    current.on('message', result => {
+      const job = pending[0];
+      if (current !== worker || !job || result?.id !== job.request.id) return;
+      clearTimeout(timer);
+      if (result.started) {
+        timer = setTimeout(() => stop(current), timeoutMs);
+        return;
+      }
+      pending.shift();
+      job.resolve(result);
+      dispatch(current);
+    });
     current.once('error', () => stop(current));
     current.once('messageerror', () => stop(current));
     current.once('exit', () => stop(current));
@@ -31,23 +59,13 @@ function createTransferVerifier({ maxEntries = MAX_VERIFIED, ttlMs = VERIFIED_MS
   }
 
   function check(certJson, roster) {
+    if (pending.length >= maxPending) return null;
     worker ??= start();
-    const current = worker;
-    const id = ++nextId;
+    // Preserve the roster used for the cache key until the worker is ready.
+    const request = { id: ++nextId, certJson, roster: pending.length ? structuredClone(roster) : roster };
     return new Promise(resolve => {
-      const timer = setTimeout(() => stop(current), timeoutMs);
-      pending.set(id, result => {
-        clearTimeout(timer);
-        pending.delete(id);
-        if (!pending.size) current.unref();
-        resolve(result);
-      });
-      current.ref();
-      try {
-        current.postMessage({ id, certJson, roster });
-      } catch {
-        stop(current);
-      }
+      pending.push({ request, resolve });
+      if (pending.length === 1) dispatch(worker);
     });
   }
 

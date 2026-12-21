@@ -5,6 +5,7 @@ const { parseJsonWithBigInts } = require('./json-exact');
 const { verifyTransfer } = require('./fastpay-verification');
 
 parentPort.on('message', async ({ id, certJson, roster }) => {
+  parentPort.postMessage({ id, started: true });
   try {
     const certificate = parseJsonWithBigInts(certJson);
     const { certificateDigest, orderDigest } = await verifyTransfer(certificate, { roster });
