@@ -5454,6 +5454,53 @@
     }
 
     #[test]
+    fn account_tx_rows_validate_fastpay_transfers_and_unwraps() {
+        let id = "ab".repeat(48);
+        let address = "pf-exchange";
+        let validate = |row| {
+            validate_response_kind(
+                &exchange_account_tx_response(address, &id, vec![row]),
+                RpcResponseKind::AccountTx,
+            )
+        };
+        let mut transfer = exchange_account_tx_rows(address, &id).remove(0);
+        transfer["batch_kind"] = json!("fastpay");
+        transfer["transaction_kind"] = json!("owned_transfer_v3");
+        transfer["tx_role"] = json!("fastpay_transfer");
+        transfer["fill_index"] = json!(0);
+        transfer["order_hash"] = json!(id);
+        transfer["certificate_digest"] = json!("bc".repeat(48));
+        transfer["fastpay_lock_id"] = json!(id);
+        validate(transfer.clone()).expect("native transfer");
+        for field in ["order_hash", "fastpay_lock_id", "certificate_digest"] {
+            let mut malformed = transfer.clone();
+            malformed[field] = json!("bad");
+            assert!(validate(malformed).is_err(), "invalid {field}");
+        }
+        transfer["asset_id"] = json!("cd".repeat(48));
+        transfer["from"] = json!(address);
+        transfer["tx_role"] = json!("fastpay_self_transfer");
+        validate(transfer.clone()).expect("issued self transfer");
+
+        let mut unwrap = transfer.clone();
+        unwrap["transaction_kind"] = json!("owned_unwrap_v3");
+        unwrap["tx_role"] = json!("fastpay_unwrap");
+        assert!(
+            validate(unwrap.clone()).is_err(),
+            "unwrap with output index"
+        );
+        unwrap.as_object_mut().unwrap().remove("fill_index");
+        validate(unwrap.clone()).expect("issued unwrap");
+        unwrap["tx_role"] = json!("fastpay_transfer");
+        assert!(validate(unwrap).is_err());
+        transfer["batch_kind"] = json!("transparent");
+        assert!(validate(transfer).is_err());
+        let mut wrong_kind = exchange_account_tx_rows(address, &id).remove(0);
+        wrong_kind["batch_kind"] = json!("fastpay");
+        assert!(validate(wrong_kind).is_err());
+    }
+
+    #[test]
     fn account_tx_rows_accept_memo_contents_and_shielded_withdrawal_credits() {
         let hex96 = "ab".repeat(48);
         let address = "pf-exchange";

@@ -2686,12 +2686,6 @@ pub(super) fn verify_storage_commitment_action_readiness(
     let Some(activation) = batch.storage_commitment_activations.first() else {
         return Ok(());
     };
-    if genesis.ordered_history_v2_activation_height.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "storage_activation_genesis_conflict: genesis already fixes the storage activation height",
-        ));
-    }
     if activation.pre_activation_finalized_height != chain_tip.height
         || activation.pre_activation_block_hash != chain_tip.block_hash
         || activation.pre_activation_state_root != chain_tip.state_root

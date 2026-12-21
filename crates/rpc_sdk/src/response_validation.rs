@@ -753,6 +753,29 @@ fn validate_account_tx_row(
                 ));
             }
         }
+        "fastpay" => {
+            let role = match row_kind {
+                "owned_transfer_v3" => {
+                    u64_field(row, "fill_index")?;
+                    if string_field(row, "from")? == string_field(row, "to")? {
+                        "fastpay_self_transfer"
+                    } else {
+                        "fastpay_transfer"
+                    }
+                }
+                "owned_unwrap_v3" => "fastpay_unwrap",
+                _ => {
+                    return Err(invalid_result(
+                        "transaction_kind",
+                        "expected a FastPay transfer or unwrap",
+                    ))
+                }
+            };
+            expect_string_eq(row, "tx_role", role)?;
+            expect_string_eq(row, "order_hash", string_field(row, "tx_id")?)?;
+            expect_string_eq(row, "fastpay_lock_id", string_field(row, "batch_id")?)?;
+            lower_hex_field(row, "certificate_digest", 96)?;
+        }
         "shielded" if row_kind == "pq_payment_v1" => {
             if !matches!(row.get("tx_role").and_then(Value::as_str), Some("shielded_withdrawal" | "shielded_deposit" | "shielded_fee")) {
                 return Err(invalid_result("tx_role", "expected a public PQ payment role"));
@@ -777,7 +800,7 @@ fn validate_account_tx_row(
         _ => {
             return Err(invalid_result(
                 "batch_kind",
-                "expected transparent or shielded account_tx row",
+                "expected a transparent, shielded or fastpay account_tx row",
             ));
         }
     }
@@ -793,6 +816,7 @@ fn validate_account_tx_row(
             && !is_supported_escrow_transaction_kind(transaction_kind)
             && !is_supported_nft_transaction_kind(transaction_kind)
             && !is_supported_offer_transaction_kind(transaction_kind)
+            && batch_kind != "fastpay"
             && transaction_kind != "pq_payment_v1"
             && !is_account_tx_shielded_withdrawal_kind(transaction_kind)
         {
@@ -836,6 +860,7 @@ fn validate_account_tx_row(
             && !is_supported_offer_transaction_kind(transaction_kind)
             && transaction_kind != "asset_orchard_egress_v1"
             && transaction_kind != "asset_orchard_private_egress_v1"
+            && batch_kind != "fastpay"
             && transaction_kind != "pq_payment_v1"
         {
             return Err(invalid_result(
@@ -978,8 +1003,8 @@ fn validate_account_tx_row(
                     "expected shielded_withdrawal tx_role on a shielded withdrawal row",
                 ));
             }
-        } else if transaction_kind == "pq_payment_v1" {
-            // The shielded batch arm above checked the role.
+        } else if transaction_kind == "pq_payment_v1" || batch_kind == "fastpay" {
+            // The batch arm above checked the role.
         } else if !is_supported_offer_transaction_kind(transaction_kind) {
             return Err(invalid_result(
                 "tx_role",
@@ -1006,10 +1031,12 @@ fn validate_account_tx_row(
     }
     if row.get("fill_index").is_some() {
         optional_u64_result_field(row, "fill_index")?;
-        if row.get("tx_role").and_then(Value::as_str) != Some(OFFER_TX_ROLE_MAKER) {
+        if row_kind != "owned_transfer_v3"
+            && row.get("tx_role").and_then(Value::as_str) != Some(OFFER_TX_ROLE_MAKER)
+        {
             return Err(invalid_result(
                 "fill_index",
-                "expected fill_index only on maker offer rows",
+                "expected fill_index only on maker offer or FastPay transfer rows",
             ));
         }
     }
@@ -1033,7 +1060,7 @@ fn validate_account_tx_row(
     Ok(())
 }
 
-/// `memos` is present on native and issued `payment_v2` rows: signed lowercase-hex
+/// Native and issued `payment_v2` and FastPay rows carry signed lowercase-hex
 /// memo fields plus optional UTF-8 `*_text` readings, one entry per memo.
 fn validate_account_tx_row_memos(
     row: &Value,
@@ -1042,7 +1069,13 @@ fn validate_account_tx_row_memos(
     let Some(memos) = row.get("memos") else {
         return Ok(());
     };
-    if !matches!(transaction_kind, PAYMENT_V2_TRANSACTION_KIND | postfiat_types::ISSUED_PAYMENT_V2_TRANSACTION_KIND) {
+    if !matches!(
+        transaction_kind,
+        PAYMENT_V2_TRANSACTION_KIND
+            | postfiat_types::ISSUED_PAYMENT_V2_TRANSACTION_KIND
+            | "owned_transfer_v3"
+            | "owned_unwrap_v3"
+    ) {
         return Err(invalid_result(
             "memos",
             "unexpected memos on a payment without memo support",

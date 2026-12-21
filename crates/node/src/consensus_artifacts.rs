@@ -3092,6 +3092,14 @@ fn verify_storage_commitment_action_bindings(
     let record_genesis_hash;
     let record_protocol_version;
     if let Some(record) = batch.storage_commitment_activations.first() {
+        // This is a chain rule shared by proposal validation and archived
+        // replay. Only the live path checks local migration readiness.
+        if genesis.ordered_history_v2_activation_height.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "storage_activation_genesis_conflict: genesis already fixes the storage activation height",
+            ));
+        }
         record
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -3139,7 +3147,7 @@ fn verify_storage_commitment_action_bindings(
     Ok(())
 }
 
-fn storage_commitment_action_batch_id(
+pub(super) fn storage_commitment_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<String> {

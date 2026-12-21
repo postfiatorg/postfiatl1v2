@@ -1101,3 +1101,65 @@ fn fastlane_primary_native_recovery_without_root_accounts_replays() -> io::Resul
     assert!(verify_blocks(NodeOptions { data_dir: f.dir })?.verified);
     Ok(())
 }
+
+#[test]
+fn fastpay_history_preserves_each_output_asset_and_unwrap_asset() -> io::Result<()> {
+    let fixture = fixture()?;
+    let (_, [mut effect, ..]) = local_and_variants(&fixture)?;
+    let block = dummy_block_record(4);
+    let asset = "a1".repeat(48);
+    let Some(FastPayCertificateV1::Transfer(cert)) = &mut effect.certificate else {
+        unreachable!()
+    };
+    let mut issued = cert.order.outputs[0].clone();
+    issued.asset = asset.clone();
+    cert.order.outputs.push(issued);
+    let rows = account_tx_rows_for_fastpay_effect(None, &block, &effect, 0)?;
+    assert_eq!(rows[0].asset_id, None);
+    assert_eq!(rows[1].asset_id.as_ref(), Some(&asset));
+
+    let mut unwrap = fixture.reversed_unwrap.clone();
+    unwrap.order.asset = asset.clone();
+    effect.operation = FastPayOperationKindV1::Unwrap;
+    effect.certificate = Some(FastPayCertificateV1::Unwrap(unwrap));
+    let rows = account_tx_rows_for_fastpay_effect(None, &block, &effect, 0)?;
+    assert_eq!(rows[0].asset_id, Some(asset));
+    #[cfg(feature = "keyed-ledger")]
+    crate::keyed_ledger::forget_test_parent(&fixture.dir)?;
+    Ok(())
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn fastpay_history_resolves_independent_object_keys() -> io::Result<()> {
+    use postfiat_rpc_sdk::root_accounts::EverydayBackup;
+    use postfiat_types::root_accounts::{object_key::ObjectKey, RootAddress, EVERYDAY};
+
+    let fixture = fixture()?;
+    let (ledger, [mut effect, ..]) = local_and_variants(&fixture)?;
+    let block = dummy_block_record(4);
+    let sender = RootAddress([7; 32]);
+    let receiver = RootAddress([8; 32]);
+    let descriptor = |owner| {
+        let key = EverydayBackup::generate().unwrap().restore().unwrap();
+        bytes_to_hex(&ObjectKey::encode(owner, EVERYDAY, &key.public_key).unwrap())
+    };
+    let Some(FastPayCertificateV1::Transfer(cert)) = &mut effect.certificate else {
+        unreachable!()
+    };
+    cert.order.recovery.owner_key_epoch = Some(1);
+    cert.owner_pubkey_hex = descriptor(sender);
+    cert.order.outputs[0].owner_pubkey_hex = descriptor(receiver);
+    let rows = account_tx_rows_for_fastpay_effect(Some(&ledger), &block, &effect, 0)?;
+    assert_eq!(rows[0].from_address, sender.to_string());
+    assert_eq!(rows[0].to_address, receiver.to_string());
+    assert_eq!(rows[0].tx_role.as_deref(), Some("fastpay_transfer"));
+
+    let Some(FastPayCertificateV1::Transfer(cert)) = &mut effect.certificate else {
+        unreachable!()
+    };
+    cert.order.outputs[0].owner_pubkey_hex = "ff".repeat(32);
+    assert!(account_tx_rows_for_fastpay_effect(Some(&ledger), &block, &effect, 0).is_err());
+    crate::keyed_ledger::forget_test_parent(&fixture.dir)?;
+    Ok(())
+}

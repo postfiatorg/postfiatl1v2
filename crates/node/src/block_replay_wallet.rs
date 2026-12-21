@@ -852,6 +852,12 @@ pub(super) fn verify_archived_transparent_batch_id(
     verify_archived_payload_id(block, &reference.batch_id)
 }
 
+pub(super) fn is_historical_wan_devnet(genesis: &Genesis) -> bool {
+    // Recorded in testdata/wan-devnet-height-2-seed/chain_tip.json.
+    const GENESIS_HASH: &str = "231b1cfb63439c23bdcc3f7ea2f7f3ce7a53f9abffef8f720f47421b575f16e7f2d9ad5e61298207be2e9ce08743f870";
+    genesis.chain_id == "postfiat-wan-devnet" && genesis_hash(genesis) == GENESIS_HASH
+}
+
 pub(super) fn archived_transparent_legacy_batch_id_allowed(
     genesis: &Genesis,
     block: &BlockRecord,
@@ -862,7 +868,7 @@ pub(super) fn archived_transparent_legacy_batch_id_allowed(
     // algorithm was tightened. The archive remains safe only if the old
     // payload self-id matches the certified block id; receipt/state replay
     // still has to reproduce the recorded chain state.
-    genesis.chain_id == "postfiat-wan-devnet"
+    is_historical_wan_devnet(genesis)
         && block.header.height <= 9
         && batch.batch_id == block.header.batch_id
         && error.to_string().contains("batch id mismatch")
@@ -1188,7 +1194,7 @@ pub(super) fn archived_wan_devnet_legacy_nav_profile_id_allowed(
     genesis: &Genesis,
     block: &BlockRecord,
 ) -> bool {
-    genesis.chain_id == "postfiat-wan-devnet"
+    is_historical_wan_devnet(genesis)
         && block.header.height <= WAN_DEVNET_LEGACY_NAV_REPLAY_MAX_HEIGHT
 }
 
@@ -1258,7 +1264,7 @@ pub(super) fn archived_wan_devnet_legacy_nav_profile_id_schema_allowed(
     genesis: &Genesis,
     block: &BlockRecord,
 ) -> bool {
-    genesis.chain_id == "postfiat-wan-devnet"
+    is_historical_wan_devnet(genesis)
         && block.header.height <= WAN_DEVNET_LEGACY_NAV_PROFILE_ID_SCHEMA_MAX_HEIGHT
 }
 
@@ -1266,7 +1272,7 @@ pub(super) fn archived_wan_devnet_legacy_strict_domain_validation_allowed(
     genesis: &Genesis,
     block: &BlockRecord,
 ) -> bool {
-    genesis.chain_id == "postfiat-wan-devnet"
+    is_historical_wan_devnet(genesis)
         && block.header.height == WAN_DEVNET_LEGACY_STRICT_DOMAIN_VALIDATION_HEIGHT
 }
 
@@ -1275,7 +1281,7 @@ pub(super) fn archived_wan_devnet_legacy_cash_omitted_sp1_nav_allowed(
     block: &BlockRecord,
     transaction: &SignedAssetTransaction,
 ) -> bool {
-    genesis.chain_id == "postfiat-wan-devnet"
+    is_historical_wan_devnet(genesis)
         && block.header.height <= WAN_DEVNET_LEGACY_CASH_OMITTED_SP1_NAV_MAX_HEIGHT
         && matches!(
             &transaction.unsigned.operation,
@@ -1289,7 +1295,7 @@ pub(super) fn archived_wan_devnet_legacy_domainless_withdrawal_packet_emit_allow
     block: &BlockRecord,
     transaction: &SignedAssetTransaction,
 ) -> bool {
-    genesis.chain_id == "postfiat-wan-devnet"
+    is_historical_wan_devnet(genesis)
         && matches!(
             &transaction.unsigned.operation,
             AssetTransactionOperation::VaultBridgeBurnToRedeem(_)
