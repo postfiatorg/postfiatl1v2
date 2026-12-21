@@ -83,7 +83,7 @@ fn pricing_read_fixture_with(
         issuer.clone(),
         issuer.clone(),
         profile.profile_id.clone(),
-        "USD",
+        "usd_1e8",
         issuer.clone(),
     )
     .expect("NAV asset");
@@ -488,4 +488,144 @@ fn asset_orchard_private_egress_binding_reads_governed_state_only() {
         "halted"
     );
     fs::remove_dir_all(&halted.data_dir).expect("cleanup");
+}
+
+#[test]
+fn asset_orchard_pricing_one_dollar_is_one_to_one_for_both_valuation_scales() {
+    for (unit, scale) in [("usd_1e6", 1_000_000), ("usd_1e8", 100_000_000)] {
+        let fixture = pricing_read_fixture(700, |ledger, _| {
+            ledger.nav_assets[0].valuation_unit = unit.into();
+            ledger.nav_assets[0].nav_per_unit = scale;
+        });
+        let report = asset_orchard_pricing_claim(pricing_read_options(&fixture, 701)).unwrap();
+        assert_eq!(report.ratio_denominator_unit, scale);
+        let claim = report.pricing_claim.expect("one-dollar claim");
+        assert_eq!(
+            (claim.ratio_numerator, claim.ratio_denominator),
+            (scale, scale)
+        );
+        for base in [1, 99, 1_000_000] {
+            assert_eq!(base * claim.ratio_numerator / claim.ratio_denominator, base);
+        }
+        let mut ledger = NodeStore::new(&fixture.data_dir).read_ledger().unwrap();
+        ledger.pftl_uniswap_routes.push(governed_pricing_route(
+            &fixture.base_asset_id,
+            &fixture.quote_asset_id,
+        ));
+        let (_, mut verified) =
+            asset_orchard_test_action_and_verified(asset_orchard_test_encrypted_outputs());
+        verified.pricing.claim = claim;
+        let height = PRICING_ENFORCEMENT_HEIGHT;
+        assert_eq!(pricing_plan_code(&ledger, &verified, height, None), None);
+        verified.pricing.claim.ratio_denominator *= 100;
+        assert_eq!(
+            pricing_plan_code(&ledger, &verified, height, None).as_deref(),
+            Some("asset_orchard_pricing_off_band")
+        );
+        fs::remove_dir_all(fixture.data_dir).unwrap();
+    }
+}
+
+#[test]
+fn asset_orchard_pricing_converts_atom_precisions_and_refuses_unrepresentable_ratios() {
+    let ratio = |nav, unit, base, quote| {
+        execution_actions::asset_orchard_nav_ratio(
+            nav,
+            unit,
+            base,
+            quote,
+            ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT,
+        )
+    };
+    for (base, quote) in [(6, 8), (8, 6), (6, 18)] {
+        let (numerator, denominator) = ratio(125_000_000, "usd_1e8", base, quote).unwrap();
+        assert_eq!(
+            10_u128.pow(base.into()) * u128::from(numerator) / u128::from(denominator),
+            125 * 10_u128.pow(quote.into()) / 100,
+        );
+    }
+    for error in [
+        ratio(u64::MAX, "usd_1e6", 6, 18).unwrap_err(),
+        ratio(1, "usd_1e8", 8, 6).unwrap_err(),
+    ] {
+        assert_eq!(error.code(), "asset_orchard_pricing_overflow");
+    }
+}
+
+#[test]
+fn asset_orchard_pricing_unknown_valuation_unit_refuses_read_and_consensus() {
+    let fixture = pricing_read_fixture(700, |ledger, _| {
+        ledger.nav_assets[0].valuation_unit = "unknown".into();
+    });
+    let report = asset_orchard_pricing_claim(pricing_read_options(&fixture, 701)).unwrap();
+    assert!(report.pricing_claim.is_none());
+    assert_eq!(report.ratio_denominator_unit, 0);
+    let code = "asset_orchard_pricing_invalid_valuation_unit";
+    assert_eq!(report.refusal.unwrap().code, code);
+    let ledger = NodeStore::new(&fixture.data_dir).read_ledger().unwrap();
+    let error = asset_orchard_at_nav_pricing_policy(
+        &ledger,
+        AssetTag::derive(&fixture.base_asset_id).unwrap(),
+        AssetTag::derive(&fixture.quote_asset_id).unwrap(),
+        701,
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), code);
+    fs::remove_dir_all(fixture.data_dir).unwrap();
+}
+
+#[test]
+fn asset_orchard_pricing_paused_route_blocks_consensus_and_claim_until_resumed() {
+    let height = PRICING_ENFORCEMENT_HEIGHT;
+    let fixture = pricing_read_fixture(700, |ledger, governance| {
+        let base = ledger.nav_assets[0].asset_id.clone();
+        let quote = ledger
+            .asset_definitions
+            .iter()
+            .find(|asset| asset.code == "PFUSDC")
+            .unwrap()
+            .asset_id
+            .clone();
+        ledger
+            .pftl_uniswap_routes
+            .push(governed_pricing_route(&base, &quote));
+        governance.apply(pricing_enforcement_amendment(
+            GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
+            height as u32,
+        ));
+    });
+    let options = pricing_read_options(&fixture, height);
+    let mut snapshot =
+        asset_orchard_pricing_reads::read_finalized_pair_snapshot(&fixture.data_dir).unwrap();
+    let read = |snapshot: &asset_orchard_pricing_reads::FinalizedPairSnapshot| {
+        asset_orchard_pricing_reads::asset_orchard_pricing_claim_from_snapshot(snapshot, &options)
+            .unwrap()
+    };
+    let (_, mut verified) =
+        asset_orchard_test_action_and_verified(asset_orchard_test_encrypted_outputs());
+    verified.pricing.claim = read(&snapshot).pricing_claim.unwrap();
+    assert_eq!(
+        pricing_plan_code(&snapshot.ledger, &verified, height, None),
+        None
+    );
+    snapshot.ledger.pftl_uniswap_routes[0].paused = true;
+    let code = "asset_orchard_pricing_route_paused";
+    assert_eq!(
+        pricing_plan_code(&snapshot.ledger, &verified, height, None).as_deref(),
+        Some(code)
+    );
+    let paused = read(&snapshot);
+    assert!(paused.pricing_claim.is_none());
+    assert_eq!(paused.status, "halted");
+    assert_eq!(paused.refusal.unwrap().code, code);
+    snapshot.ledger.pftl_uniswap_routes[0].paused = false;
+    assert_eq!(
+        pricing_plan_code(&snapshot.ledger, &verified, height, None),
+        None
+    );
+    assert_eq!(
+        read(&snapshot).pricing_claim.unwrap(),
+        verified.pricing.claim
+    );
+    fs::remove_dir_all(fixture.data_dir).unwrap();
 }

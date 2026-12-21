@@ -732,13 +732,15 @@ fn asset_orchard_ingress_and_disclosed_egress_round_trip_issued_asset() {
 
 #[test]
 fn asset_orchard_nav_usd_e8_activation_preserves_historical_replay() {
+    let height = ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT;
+    let ratio = |unit, height| execution_actions::asset_orchard_nav_ratio(1, unit, 6, 6, height);
     assert_eq!(
-        asset_orchard_nav_ratio_denominator(ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT - 1),
-        postfiat_types::VAULT_BRIDGE_UNIT
+        ratio("USD", height - 1).unwrap(),
+        (1, postfiat_types::VAULT_BRIDGE_UNIT)
     );
     assert_eq!(
-        asset_orchard_nav_ratio_denominator(ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT),
-        postfiat_types::NAV_USD_E8_UNIT
+        ratio("usd_1e8", height).unwrap(),
+        (1, postfiat_types::NAV_USD_E8_UNIT)
     );
 }
 

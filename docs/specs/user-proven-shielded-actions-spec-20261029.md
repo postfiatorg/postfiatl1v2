@@ -287,9 +287,10 @@ consensus-finalized NAV for the intended inclusion height. It contains the
 epoch, reserve-packet hash, ratio, mode and band, and both asset tags. Stale,
 halted or mismatched state is refused.
 
-The NAV denominator changes units at height 608,
-`ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT`. A ratio calculated in the units
-used before height 608 is therefore not a valid ce22 configuration.
+Below height 608, replay uses the historical denominator of 1,000,000.
+From height 608, consensus derives the ratio from the NAV valuation scale and
+the base and quote precisions. For a pair with equal precision, one dollar
+uses 1,000,000 for `usd_1e6` and 100,000,000 for `usd_1e8`.
 
 The `asset_orchard_pricing_claim` read builds the claim with the function used
 by consensus. The `asset_orchard_private_egress_binding` read returns
@@ -306,7 +307,8 @@ activation. Their governance keys are
   `asset_orchard_pricing_nav_stale`.
 - **Governed pair:** a pair without a route in the governance route table
   `pftl_uniswap_routes` is refused as
-  `asset_orchard_pricing_pair_not_governed`. Governance must not activate
+  `asset_orchard_pricing_pair_not_governed`. A paused route returns
+  `asset_orchard_pricing_route_paused`. Governance must not activate
   these rules before the A666/pfUSDC route exists there.
 - **Mode label:** an at-NAV claim with another mode label is refused as
   `asset_orchard_pricing_mode_mismatch`.

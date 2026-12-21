@@ -7380,12 +7380,57 @@ pub(super) fn execute_shielded_swap_action(
 
 pub(super) const ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT: u64 = 608;
 
-pub(super) fn asset_orchard_nav_ratio_denominator(block_height: u64) -> u64 {
-    if block_height >= ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT {
-        postfiat_types::NAV_USD_E8_UNIT
-    } else {
-        postfiat_types::VAULT_BRIDGE_UNIT
+/// Quote atoms per base atom, assuming one USD per settlement unit.
+/// Keep historical pricing and the existing equal-precision claim encoding.
+pub(super) fn asset_orchard_nav_ratio(
+    nav_per_unit: u64,
+    valuation_unit: &str,
+    base_precision: u8,
+    quote_precision: u8,
+    block_height: u64,
+) -> Result<(u64, u64), postfiat_privacy_orchard::OrchardVerificationError> {
+    use postfiat_privacy_orchard::OrchardVerificationError;
+
+    if block_height < ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT {
+        return Ok((nav_per_unit, postfiat_types::VAULT_BRIDGE_UNIT));
     }
+    let scale =
+        postfiat_execution::valuation_unit_scale_strict(valuation_unit).map_err(|error| {
+            OrchardVerificationError::new("asset_orchard_pricing_invalid_valuation_unit", error)
+        })?;
+    let overflow = || {
+        OrchardVerificationError::new(
+            "asset_orchard_pricing_overflow",
+            "NAV atom ratio exceeds the swap circuit's pricing bounds",
+        )
+    };
+    // The strict parser returns powers of ten. Cancel precision factors before
+    // multiplying so equal-precision pairs never inflate either term.
+    let decimals = scale.ilog10() + u32::from(base_precision);
+    let quote = u32::from(quote_precision);
+    if quote > decimals {
+        let multiplier = 10_u64.checked_pow(quote - decimals).ok_or_else(overflow)?;
+        return Ok((
+            nav_per_unit.checked_mul(multiplier).ok_or_else(overflow)?,
+            1,
+        ));
+    }
+    let mut denominator = 10_u128.checked_pow(decimals - quote).ok_or_else(overflow)?;
+    let mut numerator = u128::from(nav_per_unit);
+    // The circuit bounds both remainder and slack to 32 bits. Reduce large
+    // ratios exactly so every possible remainder fits, or refuse the claim.
+    if denominator > 1_u128 << 32 {
+        let (mut a, mut b) = (numerator, denominator);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        numerator /= a;
+        denominator /= a;
+        if denominator > 1_u128 << 32 {
+            return Err(overflow());
+        }
+    }
+    Ok((numerator as u64, denominator as u64))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7601,15 +7646,26 @@ pub(super) fn enforce_asset_orchard_at_nav_pricing_rules(
                 "pricing quote asset tag must resolve to exactly one ledger asset",
             )
         })?;
-    if quote_asset_id == nav_asset.asset_id
-        || !ledger.pftl_uniswap_routes.iter().any(|route| {
+    let mut routes = ledger
+        .pftl_uniswap_routes
+        .iter()
+        .filter(|route| {
             route.native_nav_asset_id == nav_asset.asset_id
                 && route.settlement_asset_id == quote_asset_id
         })
-    {
+        .peekable();
+    if quote_asset_id == nav_asset.asset_id || routes.peek().is_none() {
         return Err(OrchardVerificationError::new(
             "asset_orchard_pricing_pair_not_governed",
             "pricing quote asset is not the governed settlement asset of the NAV base asset",
+        ));
+    }
+    // Claims identify a pair, so another route for the same pair must not
+    // allow a private swap to bypass a governance pause.
+    if routes.any(|route| route.paused) {
+        return Err(OrchardVerificationError::new(
+            "asset_orchard_pricing_route_paused",
+            "governance has paused the NAV settlement route for this pair",
         ));
     }
     if claim.mode != ASSET_ORCHARD_AT_NAV_PRICING_MODE {
@@ -7691,17 +7747,27 @@ pub(super) fn asset_orchard_at_nav_pricing_policy(
         ));
     }
     let nav_asset = matching_nav_assets[0];
-    let quote_matches = ledger
+    let mut quote_matches = ledger
         .asset_definitions
         .iter()
-        .filter(|asset| AssetTag::derive(&asset.asset_id).ok().as_ref() == Some(&quote_tag))
-        .count();
-    if quote_matches != 1 {
-        return Err(OrchardVerificationError::new(
-            "asset_orchard_pricing_quote_asset_mismatch",
-            "pricing quote asset tag must resolve to exactly one ledger asset",
-        ));
-    }
+        .filter(|asset| AssetTag::derive(&asset.asset_id).ok().as_ref() == Some(&quote_tag));
+    let quote_asset = quote_matches
+        .next()
+        .filter(|_| quote_matches.next().is_none())
+        .ok_or_else(|| {
+            OrchardVerificationError::new(
+                "asset_orchard_pricing_quote_asset_mismatch",
+                "pricing quote asset tag must resolve to exactly one ledger asset",
+            )
+        })?;
+    let base_asset = ledger
+        .asset_definition(&nav_asset.asset_id)
+        .ok_or_else(|| {
+            OrchardVerificationError::new(
+                "asset_orchard_pricing_nav_asset_mismatch",
+                "pricing NAV asset is missing its issued asset definition",
+            )
+        })?;
     let profile = ledger
         .nav_proof_profile(&nav_asset.proof_profile)
         .ok_or_else(|| {
@@ -7725,11 +7791,18 @@ pub(super) fn asset_orchard_at_nav_pricing_policy(
             "active NAV profile tolerance does not fit validator pricing band",
         )
     })?;
+    let (nav_ratio_numerator, nav_ratio_denominator) = asset_orchard_nav_ratio(
+        nav_asset.nav_per_unit,
+        &nav_asset.valuation_unit,
+        base_asset.precision,
+        quote_asset.precision,
+        block_height,
+    )?;
     Ok(AssetOrchardPricingPolicy {
         nav_epoch: nav_asset.finalized_epoch,
         reserve_packet_hash: nav_asset.finalized_reserve_packet_hash.clone(),
-        nav_ratio_numerator: nav_asset.nav_per_unit,
-        nav_ratio_denominator: asset_orchard_nav_ratio_denominator(block_height),
+        nav_ratio_numerator,
+        nav_ratio_denominator,
         band_bps,
         base_asset_tag: base_tag,
         quote_asset_tag: quote_tag,

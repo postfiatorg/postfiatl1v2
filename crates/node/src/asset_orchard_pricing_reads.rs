@@ -73,6 +73,7 @@ pub struct AssetOrchardPricingClaimReport {
     pub base_asset: Option<AssetOrchardGoverningAsset>,
     pub quote_asset: Option<AssetOrchardGoverningAsset>,
     pub nav_usd_e8_activation_height: u64,
+    /// Zero when no active pricing policy could be resolved.
     pub ratio_denominator_unit: u64,
     /// Governance `asset_orchard_pricing_enforcement_activation_height`.
     pub pricing_enforcement_activation_height: Option<u64>,
@@ -348,7 +349,7 @@ fn pricing_enforcement(
 fn pricing_refusal_status(code: &str) -> &'static str {
     match code {
         "asset_orchard_pricing_not_finalized" | "asset_orchard_pricing_nav_stale" => "stale",
-        "asset_orchard_pricing_halted" => "halted",
+        "asset_orchard_pricing_halted" | "asset_orchard_pricing_route_paused" => "halted",
         _ => "mismatch",
     }
 }
@@ -392,7 +393,7 @@ pub(super) fn asset_orchard_pricing_claim_from_snapshot(
         base_asset: base.clone(),
         quote_asset: quote.clone(),
         nav_usd_e8_activation_height: ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT,
-        ratio_denominator_unit: asset_orchard_nav_ratio_denominator(options.inclusion_height),
+        ratio_denominator_unit: 0,
         pricing_enforcement_activation_height: snapshot
             .governance
             .asset_orchard_pricing_enforcement_activation_height(),
@@ -425,6 +426,7 @@ pub(super) fn asset_orchard_pricing_claim_from_snapshot(
         return Ok(refuse(report, status, reason));
     }
     if options.inclusion_height < ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT {
+        report.ratio_denominator_unit = postfiat_types::VAULT_BRIDGE_UNIT;
         return Ok(refuse(
             report,
             "mismatch",
@@ -458,6 +460,7 @@ pub(super) fn asset_orchard_pricing_claim_from_snapshot(
             ));
         }
     };
+    report.ratio_denominator_unit = policy.nav_ratio_denominator;
     let claim = at_nav_pricing_claim(&policy);
     if let Err(error) = claim.validate() {
         return Ok(refuse(
