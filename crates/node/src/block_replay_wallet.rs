@@ -3676,9 +3676,9 @@ fn project_fastpay_block_effects(
         return Ok(local);
     }
     let mut next = ledger.clone();
-    rollback_unanchored_fastpay_effects_for_certified_block(store, &mut next, &local)?;
-    let activation =
-        FastPayFenceRules::at(&store.read_genesis()?, &store.read_governance()?, height);
+    let genesis = store.read_genesis()?;
+    rollback_unanchored_fastpay_effects_for_certified_block(store, &genesis, &mut next, &local)?;
+    let activation = FastPayFenceRules::at(&genesis, &store.read_governance()?, height);
     let local_locks: BTreeSet<_> = local.iter().map(|f| &f.lock_id).collect();
     let mut eligible: Vec<_> = ledger
         .fastpay_version_fences
@@ -3769,7 +3769,9 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
         if let Some(parent) = parent {
             *ledger = parent;
         }
-        rollback_unanchored_fastpay_effects_for_certified_block(store, ledger, &unanchored)?;
+        // A ledger-engine chain returned above: positions here are this
+        // process's own.
+        rollback_unanchored_fastpay_effects_with_order_rule(store, ledger, &unanchored, false)?;
     }
     let fastpay_fee_v1_activation = FastPayFenceRules::at(
         &store.read_genesis()?,
@@ -3824,7 +3826,9 @@ pub(super) fn reconcile_certified_fastpay_pre_state_effects(
         // effect was never product-final, so roll back the entire unanchored
         // suffix in reverse order, retain its certificate for recovery, and
         // replay the certificate-bound effects selected by the canonical block.
-        rollback_unanchored_fastpay_effects_for_certified_block(store, ledger, &local)?;
+        // A ledger-engine chain returned above: positions here are this
+        // process's own.
+        rollback_unanchored_fastpay_effects_with_order_rule(store, ledger, &local, false)?;
     }
     reconcile_fastpay_pre_state_effects(store, ledger, shielded, supplied)
 }

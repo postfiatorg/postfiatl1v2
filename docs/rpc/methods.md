@@ -169,7 +169,7 @@ three fields.
 | `mempool_submit_signed_atomic_swap_transaction_finality` | Submit and return certificate/receipt finality for a signed W6 atomic swap. Success still requires an accepted receipt code. |
 | `mempool_submit_fastlane_primary` | Submit a source-signed, sequence-bound FastLane deposit or an ordered FastPay recovery action when the controlled signed-submit surface is enabled. |
 | `mempool_submit_fastlane_primary_finality` | Submit the same FastLane primary transaction through the finality-returning path. |
-| `mempool_submit_signed_transfer_finality`, `mempool_submit_signed_payment_v2_finality`, `mempool_submit_signed_asset_transaction_finality`, `mempool_submit_signed_escrow_transaction_finality`, `mempool_submit_signed_offer_transaction_finality` | Finality-returning forms of the submit methods above; enabled by `--allow-mempool-submit-finality`. |
+| `mempool_submit_signed_transfer_finality`, `mempool_submit_signed_payment_v2_finality`, `mempool_submit_signed_asset_transaction_finality`, `mempool_submit_signed_escrow_transaction_finality`, `mempool_submit_signed_nft_transaction_finality`, `mempool_submit_signed_offer_transaction_finality` | Finality-returning forms of the submit methods above; enabled by `--allow-mempool-submit-finality`. |
 | `consensus_v2_timeout_vote`, `shield_batch_finality` | Share the finality gate and its rate limit (`is_mempool_submit_signed_transfer_finality_method` in `crates/node/src/rpc_cli.rs`). |
 
 On a node whose data directory runs a validator block loop

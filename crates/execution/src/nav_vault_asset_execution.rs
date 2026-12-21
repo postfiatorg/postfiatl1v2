@@ -8422,10 +8422,10 @@ fn apply_vault_bridge_burn_to_redeem(
     let solana_exit = compatibility
         .solana_exit_heights
         .is_some_and(|(start, end)| (start..end).contains(&block_height))
-        && postfiat_types::solana_exit::matches_bucket(&bucket, second);
+        && postfiat_types::solana_exit::custody(&genesis.chain_id).matches(&bucket, second);
     if !solana_exit
         && operation.destination_ref.starts_with("solana-spl:")
-        && postfiat_types::solana_exit::matches_bucket(&bucket, second)
+        && postfiat_types::solana_exit::custody(&genesis.chain_id).matches(&bucket, second)
         && postfiat_types::solana_exit::release_height(&genesis.chain_id, &genesis_hash(genesis))
             .is_some_and(|h| h <= block_height)
     {
@@ -8845,12 +8845,12 @@ pub fn settle_governed_solana_payout_with_compatibility(
         None => ledger
             .vault_bridge_bucket_states
             .iter()
-            .position(|b| b.bucket_id == red.bucket_id && solana_exit::matches_bucket(b, true))
+            .position(|b| b.bucket_id == red.bucket_id && solana_exit::custody(chain_id).matches(b, true))
             .ok_or("missing governed Solana payout bucket")?,
     };
     red.validate_for_chain(chain_id)?;
     if (!second && red.bucket_id != solana_exit::BUCKET)
-        || red.asset_id != solana_exit::FAMILY
+        || red.asset_id != solana_exit::custody(chain_id).family
         || red.withdrawal_packet.source_chain_id != postfiat_types::SOLANA_EGRESS_PACKET_CHAIN
         || !red.destination_ref.starts_with("solana-spl:")
         || red.state != VAULT_BRIDGE_REDEMPTION_STATE_PENDING
@@ -8931,10 +8931,10 @@ pub fn refund_cancelled_solana_burn(
     let bucket_index = ledger
         .vault_bridge_bucket_states
         .iter()
-        .position(|b| b.bucket_id == red.bucket_id && solana_exit::matches_bucket(b, true))
+        .position(|b| b.bucket_id == red.bucket_id && solana_exit::custody(chain_id).matches(b, true))
         .ok_or("missing governed Solana refund bucket")?;
     red.validate_for_chain(chain_id)?;
-    if red.asset_id != solana_exit::FAMILY
+    if red.asset_id != solana_exit::custody(chain_id).family
         || red.withdrawal_packet.source_chain_id != postfiat_types::SOLANA_EGRESS_PACKET_CHAIN
         || !red.destination_ref.starts_with("solana-spl:")
         || red.state != VAULT_BRIDGE_REDEMPTION_STATE_PENDING

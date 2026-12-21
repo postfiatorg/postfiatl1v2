@@ -3572,10 +3572,496 @@ fn rollback_issued_fastpay_effect(
     Ok(())
 }
 
+/// Whether the order of `LedgerState::owned_objects` is local to this process.
+///
+/// A ledger-engine chain commits owned objects by identity. Each process
+/// derives the order of the list for itself (sorted by identity where it
+/// decoded the rows, then changed by the blocks it executed), so two processes
+/// sharing one data directory hold the same objects in different orders, and
+/// a position one of them wrote to the speculative journal names another
+/// object in the other.
+///
+/// This is the test `NodeStore::read_block_ledger` and the state commitment
+/// use to take the ledger and its root from the engine. `Genesis::validate`
+/// accepts the engine only from block one (`Some(1)`), so a chain cannot have
+/// it configured and not yet active: the engine supplies the ledger for every
+/// parent, the genesis parent included.
+///
+/// The caller passes the genesis it already holds, so a chain without the
+/// engine reads nothing more than it did before.
+fn fastpay_owned_object_order_is_process_local(genesis: &Genesis) -> bool {
+    genesis.ledger_engine_activation_height.is_some()
+}
+
+/// One pass over this process's list for a rollback by identity. Returns the
+/// position of every created object, in the order of `created_ids`.
+///
+/// Refused before anything is written: an object named twice by the record,
+/// a created object that is absent or present more than once, and an input
+/// that is still in the ledger.
+fn fastpay_identity_rollback_positions(
+    owned_objects: &postfiat_types::LedgerVec<postfiat_types::OwnedObject>,
+    created_ids: &[&str],
+    prior_objects: &[FastPayPriorObjectV1],
+) -> io::Result<Vec<usize>> {
+    let mut wanted = BTreeSet::new();
+    for id in created_ids
+        .iter()
+        .copied()
+        .chain(prior_objects.iter().map(|prior| prior.object.id.as_str()))
+    {
+        if !wanted.insert(id) {
+            return Err(fastpay_invalid_data(
+                "FastPay rollback names one object more than once",
+            ));
+        }
+    }
+    let mut found = BTreeMap::<&str, Vec<usize>>::new();
+    for (position, object) in owned_objects.iter().enumerate() {
+        if let Some(id) = wanted.get(object.id.as_str()) {
+            found.entry(*id).or_default().push(position);
+        }
+    }
+    if prior_objects
+        .iter()
+        .any(|prior| found.contains_key(prior.object.id.as_str()))
+    {
+        return Err(fastpay_invalid_data(
+            "FastPay rollback input is still in the ledger",
+        ));
+    }
+    created_ids
+        .iter()
+        .map(|id| match found.get(id).map(Vec::as_slice) {
+            Some([position]) => Ok(*position),
+            _ => Err(fastpay_invalid_data(
+                "FastPay rollback output is missing or present more than once",
+            )),
+        })
+        .collect()
+}
+
+fn swap_remove_fastpay_positions(
+    owned_objects: &mut postfiat_types::LedgerVec<postfiat_types::OwnedObject>,
+    mut positions: Vec<usize>,
+) {
+    // Descending, so a removal never moves an object still to be removed.
+    positions.sort_unstable_by(|left, right| right.cmp(left));
+    for position in positions {
+        owned_objects.swap_remove(position);
+    }
+}
+
+/// Undo one effect on a chain where the object order is local to the process.
+///
+/// The positional rule runs first, on a copy, and its result is taken whenever
+/// it succeeds. Only when it fails is the effect undone by identity. Returns
+/// whether identity was used.
+///
+/// Neither rule compares the recorded prior account of an unwrap with the
+/// recipient's address: the recomputation replaces whatever account the
+/// record names, and the rollback then installs it as the recipient. That is
+/// refused here before either rule runs.
+fn rollback_fastpay_speculative_effect_in_local_order(
+    ledger: &mut LedgerState,
+    record: &FastPaySpeculativeEffectV1,
+) -> io::Result<bool> {
+    if let (Some(postfiat_types::FastPayCertificateV1::Unwrap(certificate)), Some(prior)) = (
+        record.fence.certificate.as_ref(),
+        record.prior_unwrap_account.as_ref(),
+    ) {
+        if prior.address != certificate.order.to_address {
+            return Err(fastpay_invalid_data(
+                "FastPay unwrap rollback account belongs to another address",
+            ));
+        }
+    }
+    let mut by_position = ledger.clone();
+    if rollback_fastpay_speculative_effect(&mut by_position, record).is_ok() {
+        *ledger = by_position;
+        return Ok(false);
+    }
+    rollback_fastpay_speculative_effect_by_identity(ledger, record)?;
+    Ok(true)
+}
+
+/// `rollback_fastpay_speculative_effect` with every stored position ignored:
+/// the same certificate, the same recomputation of the effect, the created
+/// objects found by their IDs and compared in full, the inputs put back at
+/// the end of the list. Every check comes before the first write.
+fn rollback_fastpay_speculative_effect_by_identity(
+    ledger: &mut LedgerState,
+    record: &FastPaySpeculativeEffectV1,
+) -> io::Result<()> {
+    if ledger.fastpay_version_fences.last() != Some(&record.fence) {
+        return Err(fastpay_invalid_data(
+            "FastPay speculative rollback is not in reverse application order",
+        ));
+    }
+    let certificate =
+        record.fence.certificate.as_ref().ok_or_else(|| {
+            fastpay_invalid_data("FastPay speculative rollback omitted certificate")
+        })?;
+    let input_refs = certificate.inputs();
+    let expected_inputs = input_refs
+        .iter()
+        .map(|input| (input.id.as_str(), input.version))
+        .collect::<BTreeSet<_>>();
+    let prior_inputs = record
+        .prior_objects
+        .iter()
+        .map(|prior| (prior.object.id.as_str(), prior.object.version))
+        .collect::<BTreeSet<_>>();
+    if record.prior_objects.len() != input_refs.len()
+        || expected_inputs.len() != input_refs.len()
+        || prior_inputs.len() != record.prior_objects.len()
+        || prior_inputs != expected_inputs
+    {
+        return Err(fastpay_invalid_data(
+            "FastPay speculative rollback inputs do not match certificate",
+        ));
+    }
+
+    let issued = match certificate {
+        postfiat_types::FastPayCertificateV1::Transfer(c) => {
+            c.order.outputs.iter().any(|o| o.asset != "PFT")
+        }
+        postfiat_types::FastPayCertificateV1::Unwrap(c) => c.order.asset != "PFT",
+    };
+    if issued && ledger.everyday_key_owners.is_some() {
+        return rollback_issued_fastpay_effect_by_identity(ledger, record, certificate);
+    }
+    if record.prior_issued_line.is_some() {
+        return Err(fastpay_invalid_data(
+            "unexpected issued trustline in FastPay journal",
+        ));
+    }
+    let mut scratch = LedgerState::empty();
+    scratch.fastpay_mint_version = ledger.fastpay_mint_version;
+    if scratch.fastpay_mint_version.is_some() {
+        scratch
+            .fastpay_version_fences
+            .clone_from(&ledger.fastpay_version_fences);
+        scratch.fastpay_version_fences.pop();
+    }
+    if ledger.everyday_key_owners.is_some() {
+        scratch
+            .everyday_key_owners
+            .clone_from(&ledger.everyday_key_owners);
+        scratch.accounts.clone_from(&ledger.accounts);
+    }
+    scratch.owned_objects = record
+        .prior_objects
+        .iter()
+        .map(|entry| entry.object.clone())
+        .collect();
+    let created = match certificate {
+        postfiat_types::FastPayCertificateV1::Transfer(certificate) => {
+            if record.prior_unwrap_account.is_some() {
+                return Err(fastpay_invalid_data(
+                    "FastPay transfer rollback unexpectedly contains account state",
+                ));
+            }
+            postfiat_execution::apply_fastpay_transfer_v3_outputs(
+                &mut scratch,
+                &certificate.order,
+                &certificate.owner_pubkey_hex,
+                false,
+                true,
+                None,
+                postfiat_types::FastPayProfileRules::COMPACT,
+            )
+            .map_err(|error| {
+                fastpay_invalid_data(format!("FastPay transfer rollback model: {error:?}"))
+            })?
+            .created
+        }
+        postfiat_types::FastPayCertificateV1::Unwrap(certificate) => {
+            scratch
+                .accounts
+                .retain(|a| a.address != certificate.order.to_address);
+            if let Some(account) = &record.prior_unwrap_account {
+                scratch.accounts.push(account.clone());
+            }
+            let outcome = postfiat_execution::apply_fastpay_unwrap_v3_outputs(
+                &mut scratch,
+                &certificate.order,
+                &certificate.owner_pubkey_hex,
+                false,
+                true,
+                None,
+                postfiat_types::FastPayProfileRules::COMPACT,
+            )
+            .map_err(|error| {
+                fastpay_invalid_data(format!("FastPay unwrap rollback model: {error:?}"))
+            })?;
+            let expected_account = scratch
+                .account(&certificate.order.to_address)
+                .ok_or_else(|| fastpay_invalid_data("FastPay unwrap rollback account missing"))?;
+            if ledger.account(&certificate.order.to_address) != Some(expected_account) {
+                return Err(fastpay_invalid_data(
+                    "FastPay unwrap rollback account was changed after speculative apply",
+                ));
+            }
+            outcome.change_object.into_iter().collect()
+        }
+    };
+    let created_ids = created
+        .iter()
+        .map(|object| object.id.as_str())
+        .collect::<Vec<_>>();
+    let positions = fastpay_identity_rollback_positions(
+        &ledger.owned_objects,
+        &created_ids,
+        &record.prior_objects,
+    )?;
+    if positions
+        .iter()
+        .zip(&created)
+        .any(|(position, expected)| ledger.owned_objects[*position] != *expected)
+    {
+        return Err(fastpay_invalid_data("FastPay rollback output was changed"));
+    }
+
+    // Every check passed; nothing below can fail.
+    swap_remove_fastpay_positions(&mut ledger.owned_objects, positions);
+    if let postfiat_types::FastPayCertificateV1::Unwrap(certificate) = certificate {
+        // The account is present: it was compared with the recomputed one above.
+        match &record.prior_unwrap_account {
+            Some(prior) => {
+                if let Some(account) = ledger.account_mut(&certificate.order.to_address) {
+                    *account = prior.clone();
+                }
+            }
+            None => ledger
+                .accounts
+                .retain(|account| account.address != certificate.order.to_address),
+        }
+    }
+    for prior in &record.prior_objects {
+        ledger.owned_objects.push(prior.object.clone());
+    }
+    ledger.fastpay_version_fences.pop();
+    Ok(())
+}
+
+fn same_owned_objects(left: &LedgerState, right: &LedgerState) -> bool {
+    fn sorted(ledger: &LedgerState) -> Vec<&postfiat_types::OwnedObject> {
+        let mut objects = ledger.owned_objects.iter().collect::<Vec<_>>();
+        objects.sort_by(|a, b| a.id.cmp(&b.id));
+        objects
+    }
+    left.owned_objects.len() == right.owned_objects.len() && sorted(left) == sorted(right)
+}
+
+/// `rollback_issued_fastpay_effect` with every stored position ignored. The
+/// created objects are found by the IDs the certificate derives, the inputs
+/// go back at the end of the list, and the replay of the certificate on the
+/// result must give the recorded ledger: the same owned objects, each exactly
+/// once and equal in full, and every other field equal.
+fn rollback_issued_fastpay_effect_by_identity(
+    ledger: &mut LedgerState,
+    record: &FastPaySpeculativeEffectV1,
+    certificate: &postfiat_types::FastPayCertificateV1,
+) -> io::Result<()> {
+    use postfiat_types::FastPayCertificateV1;
+    let mut prior = ledger.clone();
+    let created = match certificate {
+        FastPayCertificateV1::Transfer(c) => {
+            if record.prior_unwrap_account.is_some() || record.prior_issued_line.is_some() {
+                return Err(fastpay_invalid_data(
+                    "account state in issued FastPay transfer journal",
+                ));
+            }
+            c.order.outputs.len()
+        }
+        FastPayCertificateV1::Unwrap(c) => {
+            let order = &c.order;
+            if ledger.account(&order.to_address) != record.prior_unwrap_account.as_ref() {
+                return Err(fastpay_invalid_data(
+                    "native account changed in issued FastPay unwrap",
+                ));
+            }
+            let matches_line = |line: &postfiat_types::TrustLine| {
+                line.account == order.to_address && line.asset_id == order.asset
+            };
+            if let Some(line) = &record.prior_issued_line {
+                if !matches_line(line) {
+                    return Err(fastpay_invalid_data(
+                        "FastPay prior trustline does not match the order",
+                    ));
+                }
+                let existing = prior
+                    .trustlines
+                    .iter_mut()
+                    .find(|row| matches_line(row))
+                    .ok_or_else(|| {
+                        fastpay_invalid_data("FastPay issued recipient trustline missing")
+                    })?;
+                *existing = line.clone();
+            } else {
+                prior.trustlines.retain(|row| !matches_line(row));
+            }
+            let principal = record
+                .prior_objects
+                .iter()
+                .filter(|i| i.object.asset == order.asset)
+                .try_fold(0u64, |sum, i| sum.checked_add(i.object.value))
+                .ok_or_else(|| fastpay_invalid_data("FastPay issued input overflow"))?;
+            usize::from(principal > order.amount)
+        }
+    };
+    let ids = postfiat_execution::account_fastpay_certificate_outputs(ledger, certificate)
+        .map_err(|error| {
+            fastpay_invalid_data(format!("FastPay issued rollback outputs: {error:?}"))
+        })?;
+    if ids.len() < created {
+        return Err(fastpay_invalid_data(
+            "FastPay issued rollback outputs missing",
+        ));
+    }
+    let created_ids = ids
+        .iter()
+        .take(created)
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let positions = fastpay_identity_rollback_positions(
+        &prior.owned_objects,
+        &created_ids,
+        &record.prior_objects,
+    )?;
+    swap_remove_fastpay_positions(&mut prior.owned_objects, positions);
+    for input in &record.prior_objects {
+        prior.owned_objects.push(input.object.clone());
+    }
+    prior.fastpay_version_fences.pop();
+    let mut replay = prior.clone();
+    let height = Some(
+        record
+            .retained_tip
+            .as_ref()
+            .map_or(record.fence.decided_at_height, |tip| tip.height)
+            .saturating_add(1),
+    );
+    let result = match certificate {
+        FastPayCertificateV1::Transfer(c) => postfiat_execution::apply_fastpay_transfer_v3_outputs(
+            &mut replay,
+            &c.order,
+            &c.owner_pubkey_hex,
+            false,
+            true,
+            height,
+            postfiat_types::FastPayProfileRules::COMPACT,
+        )
+        .map(|_| ()),
+        FastPayCertificateV1::Unwrap(c) => postfiat_execution::apply_fastpay_unwrap_v3_outputs(
+            &mut replay,
+            &c.order,
+            &c.owner_pubkey_hex,
+            false,
+            true,
+            height,
+            postfiat_types::FastPayProfileRules::COMPACT,
+        )
+        .map(|_| ()),
+    };
+    result.map_err(|error| {
+        fastpay_invalid_data(format!("FastPay issued rollback replay: {error:?}"))
+    })?;
+    replay.fastpay_version_fences.push(record.fence.clone());
+    if !same_owned_objects(&replay, ledger) {
+        return Err(fastpay_invalid_data(
+            "FastPay issued rollback replay differs from recorded ledger",
+        ));
+    }
+    // The owned objects are equal as a set; every other field is compared exactly.
+    replay.owned_objects = ledger.owned_objects.clone();
+    if replay != *ledger {
+        return Err(fastpay_invalid_data(
+            "FastPay issued rollback replay differs from recorded ledger",
+        ));
+    }
+    *ledger = prior;
+    Ok(())
+}
+
+/// After the whole unanchored suffix is undone, the account of every unwrap
+/// recipient is the committed parent's again, or absent as it is there, and
+/// no account was added or lost.
+fn require_committed_parent_accounts(
+    ledger: &LedgerState,
+    parent: &LedgerState,
+    recipients: &BTreeSet<&str>,
+) -> io::Result<()> {
+    if ledger.accounts.len() == parent.accounts.len()
+        && recipients
+            .iter()
+            .all(|address| ledger.account(address) == parent.account(address))
+    {
+        return Ok(());
+    }
+    Err(fastpay_invalid_data(
+        "FastPay rollback does not restore the committed parent's recipient account",
+    ))
+}
+
+/// After the whole unanchored suffix is undone, the trustline of every issued
+/// unwrap's recipient and asset is the committed parent's again, or absent as
+/// it is there.
+fn require_committed_parent_trustlines(
+    ledger: &LedgerState,
+    parent: &LedgerState,
+    lines: &BTreeSet<(&str, &str)>,
+) -> io::Result<()> {
+    if lines.iter().all(|(account, asset)| {
+        ledger.trustline_for_account_asset(account, asset)
+            == parent.trustline_for_account_asset(account, asset)
+    }) {
+        return Ok(());
+    }
+    Err(fastpay_invalid_data(
+        "FastPay rollback does not restore the committed parent's recipient trustline",
+    ))
+}
+
+/// After the whole unanchored suffix is undone, what is left is the committed
+/// parent. Its owned objects authenticate, in full, every input the journal
+/// put back, and show an object that is missing or was added.
+fn require_committed_parent_owned_objects(
+    ledger: &LedgerState,
+    parent: &LedgerState,
+) -> io::Result<()> {
+    if same_owned_objects(ledger, parent) {
+        return Ok(());
+    }
+    Err(fastpay_invalid_data(
+        "FastPay rollback does not restore the committed parent's owned objects",
+    ))
+}
+
 pub(super) fn rollback_unanchored_fastpay_effects_for_certified_block(
+    store: &NodeStore,
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    local_unanchored: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<()> {
+    rollback_unanchored_fastpay_effects_with_order_rule(
+        store,
+        ledger,
+        local_unanchored,
+        fastpay_owned_object_order_is_process_local(genesis),
+    )
+}
+
+/// `order_is_process_local` is the chain's rule. A caller that only a chain
+/// without the ledger engine reaches passes `false` and gets the positional
+/// rule alone, as before; tests pass `false` to show what that rule does with
+/// another process's journal.
+pub(super) fn rollback_unanchored_fastpay_effects_with_order_rule(
     store: &NodeStore,
     ledger: &mut LedgerState,
     local_unanchored: &[postfiat_types::FastPayVersionFenceV1],
+    order_is_process_local: bool,
 ) -> io::Result<()> {
     if local_unanchored.is_empty() {
         return Ok(());
@@ -3608,9 +4094,51 @@ pub(super) fn rollback_unanchored_fastpay_effects_for_certified_block(
             "certified FastPay rollback did not resolve every unanchored effect",
         ));
     }
-    for record in records.drain(..) {
-        rollback_fastpay_speculative_effect(ledger, &record)?;
+    if !order_is_process_local {
+        for record in records.drain(..) {
+            rollback_fastpay_speculative_effect(ledger, &record)?;
+        }
+        invalidate_fastpay_ledger_cache(store.data_dir());
+        return Ok(());
     }
+    // On a ledger-engine chain the whole suffix is undone on a copy. What is
+    // left is the committed parent, which the engine holds: the copy replaces
+    // the caller's ledger only when its owned objects are the parent's, each
+    // equal in full, and every unwrap recipient's account and issued
+    // trustline are the parent's.
+    // An error leaves the caller's ledger and its fences as they were.
+    let mut undone = ledger.clone();
+    for record in &records {
+        rollback_fastpay_speculative_effect_in_local_order(&mut undone, record)?;
+    }
+    let recipients = records
+        .iter()
+        .filter_map(|record| match record.fence.certificate.as_ref() {
+            Some(postfiat_types::FastPayCertificateV1::Unwrap(certificate)) => {
+                Some(certificate.order.to_address.as_str())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let lines = records
+        .iter()
+        .filter_map(|record| match record.fence.certificate.as_ref() {
+            Some(postfiat_types::FastPayCertificateV1::Unwrap(certificate))
+                if certificate.order.asset != "PFT" =>
+            {
+                Some((
+                    certificate.order.to_address.as_str(),
+                    certificate.order.asset.as_str(),
+                ))
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let parent = store.read_block_ledger()?;
+    require_committed_parent_owned_objects(&undone, &parent)?;
+    require_committed_parent_accounts(&undone, &parent, &recipients)?;
+    require_committed_parent_trustlines(&undone, &parent, &lines)?;
+    *ledger = undone;
     invalidate_fastpay_ledger_cache(store.data_dir());
     Ok(())
 }
@@ -4484,4 +5012,1027 @@ mod burn5_recovery_tests {
             assert_eq!(ledger, original);
         }
     }
+}
+
+#[cfg(test)]
+mod process_local_order_rollback_tests {
+    use super::*;
+
+    fn object(id: u8, owner: &str) -> postfiat_types::OwnedObject {
+        postfiat_types::OwnedObject {
+            owner_address: None,
+            id: format!("{id:02x}").repeat(32),
+            version: 0,
+            owner_pubkey_hex: owner.to_string(),
+            asset: "PFT".to_string(),
+            value: 1_000_000,
+        }
+    }
+
+    fn payment(
+        lock: u8,
+        input: &postfiat_types::OwnedObject,
+        owner: &str,
+        recipient: &str,
+        pay: u64,
+    ) -> FastPaySpeculativeEffectV1 {
+        let inputs = vec![postfiat_types::OwnedObjectRef {
+            id: input.id.clone(),
+            version: input.version,
+        }];
+        let output = |key: &str, value: u64| -> postfiat_types::OwnedOutputSpec {
+            serde_json::from_value(serde_json::json!({
+                "owner_pubkey_hex": key, "asset": "PFT", "value": value,
+            }))
+            .expect("output")
+        };
+        let lock_id = format!("{lock:02x}").repeat(48);
+        let certificate = postfiat_types::OwnedTransferCertificateV3 {
+            order: postfiat_types::OwnedTransferOrderV3 {
+                domain: postfiat_types::OwnedCertificateDomain {
+                    schema: "postfiat-owned-certificate-domain-v1".to_string(),
+                    chain_id: "order-local".to_string(),
+                    genesis_hash: "33".repeat(48),
+                    protocol_version: 1,
+                    registry_id: "44".repeat(48),
+                },
+                inputs: inputs.clone(),
+                outputs: vec![output(recipient, pay), output(owner, input.value - pay - 1)],
+                fee: 1,
+                nonce: u64::from(lock),
+                memos: Vec::new(),
+                recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                    owner_key_epoch: None,
+                    committee_epoch: 1,
+                    expires_at_height: 10,
+                    lock_id: lock_id.clone(),
+                    recovery_closes_at_height: 20,
+                    valid_from_height: 1,
+                    schema: "postfiat.fastpay.order-recovery.v1".to_string(),
+                },
+            },
+            owner_pubkey_hex: owner.to_string(),
+            owner_signature_hex: String::new(),
+            votes: Vec::new(),
+        };
+        FastPaySpeculativeEffectV1 {
+            fence: postfiat_types::FastPayVersionFenceV1 {
+                certificate: Some(postfiat_types::FastPayCertificateV1::Transfer(certificate)),
+                committee_epoch: 1,
+                decided_at_height: 1,
+                decision: postfiat_types::FastPayRecoveryDecisionV1::Confirmed {
+                    order_digest: "66".repeat(48),
+                    certificate_digest: format!("{lock:02x}").repeat(48),
+                },
+                inputs,
+                lock_id,
+                schema: "postfiat.fastpay.version-fence.v1".to_string(),
+                registry_root: "44".repeat(48),
+                next_versions: Vec::new(),
+                operation: postfiat_types::FastPayOperationKindV1::Transfer,
+                origin: postfiat_types::FastPayFenceOriginV1::Consensusless,
+            },
+            prior_objects: Vec::new(),
+            prior_unwrap_account: None,
+            prior_issued_line: None,
+            retained_tip: None,
+        }
+    }
+
+    fn apply(ledger: &mut LedgerState, record: &FastPaySpeculativeEffectV1) {
+        let Some(postfiat_types::FastPayCertificateV1::Transfer(certificate)) =
+            record.fence.certificate.as_ref()
+        else {
+            panic!("transfer certificate");
+        };
+        postfiat_execution::apply_fastpay_transfer_v3_outputs(
+            ledger,
+            &certificate.order,
+            &certificate.owner_pubkey_hex,
+            false,
+            true,
+            None,
+            postfiat_types::FastPayProfileRules::COMPACT,
+        )
+        .expect("apply");
+        ledger.fastpay_version_fences.push(record.fence.clone());
+    }
+
+    fn sorted(ledger: &LedgerState) -> Vec<postfiat_types::OwnedObject> {
+        let mut objects = ledger.owned_objects.to_vec();
+        objects.sort_by(|left, right| left.id.cmp(&right.id));
+        objects
+    }
+
+    /// Two processes share one data directory and hold the same owned objects
+    /// in different orders. One applies three independent payments and writes
+    /// the journal; the other replays the journal on its own order and undoes
+    /// it. With the journal's positions taken as this process's positions, the
+    /// second inverse step fails; by identity the same journal inverts.
+    #[test]
+    fn rollback_accepts_a_journal_written_under_another_object_order() {
+        let owner = "aa".repeat(40);
+        let recipient = "bb".repeat(40);
+        let objects = (1..=6).map(|id| object(id, &owner)).collect::<Vec<_>>();
+        let mut writer = LedgerState::empty();
+        writer.owned_objects = postfiat_types::ledger_vec(objects.clone());
+        let mut reader = LedgerState::empty();
+        reader.owned_objects = postfiat_types::ledger_vec(vec![
+            objects[4].clone(),
+            objects[0].clone(),
+            objects[5].clone(),
+            objects[2].clone(),
+            objects[1].clone(),
+            objects[3].clone(),
+        ]);
+        let writer_parent = writer.clone();
+        let reader_parent = reader.clone();
+
+        let mut records = Vec::new();
+        for (lock, input, pay) in [(0x71, 5, 3_800), (0x72, 1, 2_250), (0x73, 3, 2_600)] {
+            let mut record = payment(lock, &objects[input], &owner, &recipient, pay);
+            record.prior_objects =
+                prior_objects_for_fastpay_inputs(&writer, &record.fence.inputs).expect("prior");
+            apply(&mut writer, &record);
+            // The other process replays the same effects in the same sequence.
+            apply(&mut reader, &record);
+            records.push(record);
+        }
+        assert_eq!(sorted(&writer), sorted(&reader));
+
+        // The writing process inverts its own journal by position, as before.
+        let mut own = writer.clone();
+        for record in records.iter().rev() {
+            rollback_fastpay_speculative_effect(&mut own, record).expect("own order");
+        }
+        assert_eq!(own, writer_parent);
+
+        // Positions taken as this process's positions.
+        let mut positional = reader.clone();
+        let error = records
+            .iter()
+            .rev()
+            .try_for_each(|record| rollback_fastpay_speculative_effect(&mut positional, record))
+            .expect_err("positions from another order cannot be inverted by position");
+        assert_eq!(
+            error.to_string(),
+            "FastPay transfer rollback outputs were changed or reordered"
+        );
+
+        // Where the order is local to the process, the same journal inverts.
+        let mut fixed = reader.clone();
+        for record in records.iter().rev() {
+            rollback_fastpay_speculative_effect_in_local_order(&mut fixed, record)
+                .expect("rollback");
+        }
+        assert!(fixed.fastpay_version_fences.is_empty());
+        assert_eq!(sorted(&fixed), sorted(&reader_parent));
+
+        // A changed or missing output is still refused, and nothing is written.
+        let mut tampered = reader.clone();
+        let last = tampered.owned_objects.len() - 2;
+        tampered.owned_objects[last].value += 1;
+        let before = tampered.clone();
+        assert!(rollback_fastpay_speculative_effect_in_local_order(
+            &mut tampered,
+            records.last().unwrap()
+        )
+        .is_err());
+        assert_eq!(tampered, before);
+    }
+
+    fn unwrap_record(
+        lock: u8,
+        input: &postfiat_types::OwnedObject,
+        owner: &str,
+        to_address: &str,
+        amount: u64,
+    ) -> FastPaySpeculativeEffectV1 {
+        let mut record = payment(lock, input, owner, owner, 1);
+        let Some(postfiat_types::FastPayCertificateV1::Transfer(transfer)) =
+            record.fence.certificate.take()
+        else {
+            panic!("transfer certificate");
+        };
+        record.fence.operation = postfiat_types::FastPayOperationKindV1::Unwrap;
+        record.fence.certificate = Some(postfiat_types::FastPayCertificateV1::Unwrap(
+            postfiat_types::OwnedUnwrapCertificateV3 {
+                order: postfiat_types::OwnedUnwrapOrderV3 {
+                    domain: transfer.order.domain,
+                    recovery: transfer.order.recovery,
+                    inputs: transfer.order.inputs,
+                    to_address: to_address.to_string(),
+                    amount,
+                    asset: "PFT".to_string(),
+                    fee: 1,
+                    nonce: u64::from(lock),
+                    memos: Vec::new(),
+                },
+                owner_pubkey_hex: owner.to_string(),
+                owner_signature_hex: String::new(),
+                votes: Vec::new(),
+            },
+        ));
+        record
+    }
+
+    fn apply_unwrap(ledger: &mut LedgerState, record: &FastPaySpeculativeEffectV1) {
+        let Some(postfiat_types::FastPayCertificateV1::Unwrap(certificate)) =
+            record.fence.certificate.as_ref()
+        else {
+            panic!("unwrap certificate");
+        };
+        postfiat_execution::apply_fastpay_unwrap_v3_outputs(
+            ledger,
+            &certificate.order,
+            &certificate.owner_pubkey_hex,
+            false,
+            true,
+            None,
+            postfiat_types::FastPayProfileRules::COMPACT,
+        )
+        .expect("apply unwrap");
+        ledger.fastpay_version_fences.push(record.fence.clone());
+    }
+
+    /// An unwrap with change, then a payment. Undoing the payment by another
+    /// process's position leaves the unwrap's change object off the tail.
+    #[test]
+    fn unwrap_rollback_accepts_a_journal_written_under_another_object_order() {
+        let owner = "aa".repeat(40);
+        let recipient = "bb".repeat(40);
+        let to_address = "pf".to_string() + &"cc".repeat(32);
+        let objects = (1..=6).map(|id| object(id, &owner)).collect::<Vec<_>>();
+        let mut writer = LedgerState::empty();
+        writer.owned_objects = postfiat_types::ledger_vec(objects.clone());
+        let mut reader = LedgerState::empty();
+        reader.owned_objects = postfiat_types::ledger_vec(vec![
+            objects[4].clone(),
+            objects[0].clone(),
+            objects[5].clone(),
+            objects[2].clone(),
+            objects[1].clone(),
+            objects[3].clone(),
+        ]);
+        let writer_parent = writer.clone();
+        let reader_parent = reader.clone();
+
+        let mut unwrap = unwrap_record(0x81, &objects[1], &owner, &to_address, 400);
+        unwrap.prior_objects =
+            prior_objects_for_fastpay_inputs(&writer, &unwrap.fence.inputs).expect("prior");
+        unwrap.prior_unwrap_account = writer.account(&to_address).cloned();
+        apply_unwrap(&mut writer, &unwrap);
+        apply_unwrap(&mut reader, &unwrap);
+        let mut pay = payment(0x82, &objects[3], &owner, &recipient, 2_250);
+        pay.prior_objects =
+            prior_objects_for_fastpay_inputs(&writer, &pay.fence.inputs).expect("prior");
+        apply(&mut writer, &pay);
+        apply(&mut reader, &pay);
+        let records = [unwrap, pay];
+        assert_eq!(sorted(&writer), sorted(&reader));
+
+        let mut own = writer.clone();
+        for record in records.iter().rev() {
+            rollback_fastpay_speculative_effect(&mut own, record).expect("own order");
+        }
+        assert_eq!(own, writer_parent);
+
+        let mut positional = reader.clone();
+        let error = records
+            .iter()
+            .rev()
+            .try_for_each(|record| rollback_fastpay_speculative_effect(&mut positional, record))
+            .expect_err("positions from another order cannot be inverted by position");
+        assert_eq!(
+            error.to_string(),
+            "FastPay unwrap rollback change object was changed or reordered"
+        );
+
+        let mut fixed = reader.clone();
+        for record in records.iter().rev() {
+            rollback_fastpay_speculative_effect_in_local_order(&mut fixed, record)
+                .expect("rollback");
+        }
+        assert!(fixed.fastpay_version_fences.is_empty());
+        assert_eq!(sorted(&fixed), sorted(&reader_parent));
+        assert_eq!(
+            fixed.account(&to_address),
+            reader_parent.account(&to_address)
+        );
+    }
+
+    /// Six objects of one owner under two orders: the process that writes
+    /// the journal and the process that undoes it.
+    fn two_orders(owner: &str) -> (Vec<postfiat_types::OwnedObject>, LedgerState, LedgerState) {
+        let objects = (1..=6).map(|id| object(id, owner)).collect::<Vec<_>>();
+        let mut writer = LedgerState::empty();
+        writer.owned_objects = postfiat_types::ledger_vec(objects.clone());
+        let mut reader = LedgerState::empty();
+        reader.owned_objects = postfiat_types::ledger_vec(vec![
+            objects[4].clone(),
+            objects[0].clone(),
+            objects[5].clone(),
+            objects[2].clone(),
+            objects[1].clone(),
+            objects[3].clone(),
+        ]);
+        (objects, writer, reader)
+    }
+
+    fn put_first(ledger: &mut LedgerState, object: postfiat_types::OwnedObject) {
+        let mut objects = vec![object];
+        objects.extend(ledger.owned_objects.iter().cloned());
+        ledger.owned_objects = postfiat_types::ledger_vec(objects);
+    }
+
+    /// Record the positions in the writer, then apply in both processes.
+    fn write(
+        writer: &mut LedgerState,
+        reader: &mut LedgerState,
+        mut record: FastPaySpeculativeEffectV1,
+    ) -> FastPaySpeculativeEffectV1 {
+        record.prior_objects =
+            prior_objects_for_fastpay_inputs(writer, &record.fence.inputs).expect("prior");
+        apply(writer, &record);
+        apply(reader, &record);
+        record
+    }
+
+    fn undo_in_local_order(
+        ledger: &mut LedgerState,
+        records: &[FastPaySpeculativeEffectV1],
+    ) -> io::Result<bool> {
+        let mut by_identity = false;
+        for record in records.iter().rev() {
+            by_identity |= rollback_fastpay_speculative_effect_in_local_order(ledger, record)?;
+        }
+        Ok(by_identity)
+    }
+
+    fn transfer_order(
+        record: &mut FastPaySpeculativeEffectV1,
+    ) -> &mut postfiat_types::OwnedTransferOrderV3 {
+        match record.fence.certificate.as_mut() {
+            Some(postfiat_types::FastPayCertificateV1::Transfer(certificate)) => {
+                &mut certificate.order
+            }
+            _ => panic!("transfer certificate"),
+        }
+    }
+
+    /// A pending payment spends the change of an earlier pending payment.
+    #[test]
+    fn rollback_by_identity_undoes_a_payment_that_spent_a_pending_output() {
+        let owner = "aa".repeat(40);
+        let recipient = "bb".repeat(40);
+        let (objects, mut writer, mut reader) = two_orders(&owner);
+        let reader_parent = reader.clone();
+        let first = write(
+            &mut writer,
+            &mut reader,
+            payment(0xa1, &objects[1], &owner, &recipient, 3_800),
+        );
+        let change = writer.owned_objects.last().cloned().expect("change");
+        assert_eq!(change.owner_pubkey_hex, owner);
+        let second = write(
+            &mut writer,
+            &mut reader,
+            payment(0xa2, &change, &owner, &recipient, 500),
+        );
+        let third = write(
+            &mut writer,
+            &mut reader,
+            payment(0xa3, &objects[3], &owner, &recipient, 2_600),
+        );
+        let records = [first, second, third];
+
+        let mut by_position = reader.clone();
+        assert!(records
+            .iter()
+            .rev()
+            .try_for_each(|record| rollback_fastpay_speculative_effect(&mut by_position, record))
+            .is_err());
+
+        let mut fixed = reader.clone();
+        assert!(undo_in_local_order(&mut fixed, &records).expect("rollback"));
+        assert!(fixed.fastpay_version_fences.is_empty());
+        assert_eq!(sorted(&fixed), sorted(&reader_parent));
+        require_committed_parent_owned_objects(&fixed, &reader_parent).expect("parent");
+    }
+
+    /// Three outputs of one value to one recipient have three IDs.
+    #[test]
+    fn rollback_by_identity_tells_equal_value_outputs_apart() {
+        let owner = "aa".repeat(40);
+        let recipient = "bb".repeat(40);
+        let (objects, mut writer, mut reader) = two_orders(&owner);
+        let reader_parent = reader.clone();
+        let mut triple = payment(0xb1, &objects[1], &owner, &recipient, 1_000);
+        let order = transfer_order(&mut triple);
+        let equal = order.outputs[0].clone();
+        order.outputs.insert(0, equal.clone());
+        order.outputs.insert(0, equal);
+        order.outputs[3].value -= 2_000;
+        let triple = write(&mut writer, &mut reader, triple);
+        let created = reader
+            .owned_objects
+            .iter()
+            .filter(|object| object.owner_pubkey_hex == recipient)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(created.len(), 3);
+        assert!(created.iter().all(|object| object.value == 1_000));
+        assert_eq!(
+            created
+                .iter()
+                .map(|object| &object.id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            3
+        );
+        let later = write(
+            &mut writer,
+            &mut reader,
+            payment(0xb2, &objects[3], &owner, &recipient, 2_600),
+        );
+        let records = [triple, later];
+
+        let mut fixed = reader.clone();
+        assert!(undo_in_local_order(&mut fixed, &records).expect("rollback"));
+        assert_eq!(sorted(&fixed), sorted(&reader_parent));
+
+        // One of the three equal outputs changed: refused, nothing written.
+        let mut tampered = reader.clone();
+        rollback_fastpay_speculative_effect_in_local_order(&mut tampered, &records[1])
+            .expect("later payment");
+        let position = tampered
+            .owned_objects
+            .iter()
+            .position(|object| object.id == created[1].id)
+            .expect("output");
+        tampered.owned_objects[position].value += 1;
+        let before = tampered.clone();
+        let error = rollback_fastpay_speculative_effect_in_local_order(&mut tampered, &records[0])
+            .expect_err("changed output");
+        assert_eq!(error.to_string(), "FastPay rollback output was changed");
+        assert_eq!(tampered, before);
+    }
+
+    /// A second object with a created object's ID, equal or changed, is refused.
+    #[test]
+    fn rollback_by_identity_refuses_a_duplicate_output_id() {
+        let owner = "aa".repeat(40);
+        let recipient = "bb".repeat(40);
+        let (objects, mut writer, mut reader) = two_orders(&owner);
+        let first = write(
+            &mut writer,
+            &mut reader,
+            payment(0xc1, &objects[1], &owner, &recipient, 3_800),
+        );
+        let second = write(
+            &mut writer,
+            &mut reader,
+            payment(0xc2, &objects[3], &owner, &recipient, 2_600),
+        );
+        let output = reader
+            .owned_objects
+            .iter()
+            .find(|object| object.value == 3_800)
+            .cloned()
+            .expect("output");
+        for changed in [false, true] {
+            let mut duplicated = reader.clone();
+            rollback_fastpay_speculative_effect_in_local_order(&mut duplicated, &second)
+                .expect("later payment");
+            let mut copy = output.clone();
+            if changed {
+                copy.value += 1;
+            }
+            // Before and after the original, so no scan order hides it.
+            duplicated.owned_objects.push(copy.clone());
+            put_first(&mut duplicated, copy);
+            let before = duplicated.clone();
+            let error = rollback_fastpay_speculative_effect_in_local_order(&mut duplicated, &first)
+                .expect_err("duplicate output");
+            assert_eq!(
+                error.to_string(),
+                "FastPay rollback output is missing or present more than once"
+            );
+            assert_eq!(duplicated, before);
+        }
+    }
+
+    #[test]
+    fn rollback_by_identity_refuses_a_record_that_names_an_object_twice() {
+        let owner = "aa".repeat(40);
+        let (objects, writer, _) = two_orders(&owner);
+        let prior = |object: &postfiat_types::OwnedObject, version| FastPayPriorObjectV1 {
+            index: version,
+            object: postfiat_types::OwnedObject {
+                version,
+                ..object.clone()
+            },
+        };
+        // Two recorded inputs with one ID.
+        let error = fastpay_identity_rollback_positions(
+            &writer.owned_objects,
+            &[],
+            &[prior(&objects[1], 0), prior(&objects[1], 1)],
+        )
+        .expect_err("duplicate input");
+        assert_eq!(
+            error.to_string(),
+            "FastPay rollback names one object more than once"
+        );
+        // One ID as an output twice, and as an output and an input.
+        let id = "77".repeat(32);
+        for (created, inputs) in [
+            (vec![id.as_str(), id.as_str()], Vec::new()),
+            (
+                vec![id.as_str()],
+                vec![prior(
+                    &postfiat_types::OwnedObject {
+                        id: id.clone(),
+                        ..objects[0].clone()
+                    },
+                    0,
+                )],
+            ),
+        ] {
+            assert!(
+                fastpay_identity_rollback_positions(&writer.owned_objects, &created, &inputs)
+                    .is_err()
+            );
+        }
+        // An input that is still in the ledger.
+        let error = fastpay_identity_rollback_positions(
+            &writer.owned_objects,
+            &[],
+            &[prior(&objects[2], 0)],
+        )
+        .expect_err("input present");
+        assert_eq!(
+            error.to_string(),
+            "FastPay rollback input is still in the ledger"
+        );
+        // A positional rollback of such a record fails as it always did.
+        let mut record = payment(0xc3, &objects[1], &owner, &owner, 10);
+        let twice = postfiat_types::OwnedObjectRef {
+            id: objects[1].id.clone(),
+            version: 1,
+        };
+        transfer_order(&mut record).inputs.push(twice.clone());
+        record.fence.inputs.push(twice);
+        record.prior_objects = vec![prior(&objects[1], 0), prior(&objects[1], 1)];
+        let mut ledger = writer.clone();
+        ledger.fastpay_version_fences.push(record.fence.clone());
+        let before = ledger.clone();
+        assert!(rollback_fastpay_speculative_effect(&mut ledger.clone(), &record).is_err());
+        assert!(rollback_fastpay_speculative_effect_in_local_order(&mut ledger, &record).is_err());
+        assert_eq!(ledger, before);
+    }
+
+    /// An unrelated object is missing from the ledger. The positional rule
+    /// sees a position beyond the list, on every chain, as before. By identity
+    /// the record itself still inverts, and the committed parent shows the loss.
+    #[test]
+    fn a_missing_unrelated_object_is_refused_under_both_rules() {
+        let owner = "aa".repeat(40);
+        let recipient = "bb".repeat(40);
+        let (objects, mut writer, mut reader) = two_orders(&owner);
+        let reader_parent = reader.clone();
+        let position = reader
+            .owned_objects
+            .iter()
+            .position(|object| object.id == objects[0].id)
+            .expect("unrelated");
+        reader.owned_objects.swap_remove(position);
+        let last = write(
+            &mut writer,
+            &mut reader,
+            payment(0xd1, &objects[5], &owner, &recipient, 3_800),
+        );
+        assert_eq!(last.prior_objects[0].index, 5);
+
+        let mut by_position = reader.clone();
+        let error = rollback_fastpay_speculative_effect(&mut by_position, &last)
+            .expect_err("position beyond the list");
+        assert_eq!(
+            error.to_string(),
+            "FastPay rollback input position or identity mismatch"
+        );
+
+        let mut by_identity = reader.clone();
+        assert!(undo_in_local_order(&mut by_identity, &[last]).expect("record"));
+        let error = require_committed_parent_owned_objects(&by_identity, &reader_parent)
+            .expect_err("missing object");
+        assert_eq!(
+            error.to_string(),
+            "FastPay rollback does not restore the committed parent's owned objects"
+        );
+    }
+
+    #[test]
+    fn rollback_by_identity_refuses_a_changed_unwrap_change_object() {
+        let owner = "aa".repeat(40);
+        let recipient = "bb".repeat(40);
+        let to_address = "pf".to_string() + &"cc".repeat(32);
+        let (objects, mut writer, mut reader) = two_orders(&owner);
+        let mut unwrap = unwrap_record(0xe1, &objects[1], &owner, &to_address, 400);
+        unwrap.prior_objects =
+            prior_objects_for_fastpay_inputs(&writer, &unwrap.fence.inputs).expect("prior");
+        apply_unwrap(&mut writer, &unwrap);
+        apply_unwrap(&mut reader, &unwrap);
+        let change = reader.owned_objects.last().cloned().expect("change");
+        let pay = write(
+            &mut writer,
+            &mut reader,
+            payment(0xe2, &objects[3], &owner, &recipient, 2_250),
+        );
+        rollback_fastpay_speculative_effect_in_local_order(&mut reader, &pay).expect("payment");
+        let position = reader
+            .owned_objects
+            .iter()
+            .position(|object| object.id == change.id)
+            .expect("change");
+        assert_ne!(position, reader.owned_objects.len() - 1);
+        for duplicate in [false, true] {
+            let mut tampered = reader.clone();
+            if duplicate {
+                put_first(&mut tampered, change.clone());
+            } else {
+                tampered.owned_objects[position].value += 1;
+            }
+            let before = tampered.clone();
+            let error = rollback_fastpay_speculative_effect_in_local_order(&mut tampered, &unwrap)
+                .expect_err("changed change object");
+            assert_eq!(
+                error.to_string(),
+                if duplicate {
+                    "FastPay rollback output is missing or present more than once"
+                } else {
+                    "FastPay rollback output was changed"
+                }
+            );
+            assert_eq!(tampered, before);
+        }
+    }
+
+    /// The record of an unwrap that created its recipient names, as the prior
+    /// account, an account of another address.
+    #[test]
+    fn unwrap_rollback_refuses_a_prior_account_of_another_address() {
+        let owner = "aa".repeat(40);
+        let to_address = "pf".to_string() + &"cc".repeat(32);
+        let (objects, mut writer, mut reader) = two_orders(&owner);
+        let writer_parent = writer.clone();
+        let mut unwrap = unwrap_record(0xe5, &objects[1], &owner, &to_address, 400);
+        unwrap.prior_objects =
+            prior_objects_for_fastpay_inputs(&writer, &unwrap.fence.inputs).expect("prior");
+        assert!(writer.account(&to_address).is_none());
+        apply_unwrap(&mut writer, &unwrap);
+        apply_unwrap(&mut reader, &unwrap);
+        let mut other = writer.account(&to_address).cloned().expect("recipient");
+        other.address = "pf".to_string() + &"dd".repeat(32);
+        unwrap.prior_unwrap_account = Some(other.clone());
+
+        // The positional rule alone installs the other account, as it always did.
+        let mut by_position = writer.clone();
+        rollback_fastpay_speculative_effect(&mut by_position, &unwrap).expect("positional rule");
+        assert!(by_position.account(&other.address).is_some());
+        let recipients = BTreeSet::from([to_address.as_str()]);
+        assert_eq!(
+            require_committed_parent_accounts(&by_position, &writer_parent, &recipients)
+                .expect_err("added account")
+                .to_string(),
+            "FastPay rollback does not restore the committed parent's recipient account"
+        );
+
+        // On a ledger-engine chain it is refused before either rule runs.
+        for ledger in [&writer, &reader] {
+            let mut refused = ledger.clone();
+            let error = rollback_fastpay_speculative_effect_in_local_order(&mut refused, &unwrap)
+                .expect_err("account of another address");
+            assert_eq!(
+                error.to_string(),
+                "FastPay unwrap rollback account belongs to another address"
+            );
+            assert_eq!(&refused, ledger);
+        }
+
+        // A recipient whose balance differs from the committed parent's.
+        let mut parent = writer_parent.clone();
+        let mut recipient = writer.account(&to_address).cloned().expect("recipient");
+        parent.accounts.push(recipient.clone());
+        recipient.balance += 1;
+        let mut changed = writer_parent.clone();
+        changed.accounts.push(recipient);
+        assert!(require_committed_parent_accounts(&changed, &parent, &recipients).is_err());
+        require_committed_parent_accounts(&parent, &parent, &recipients).expect("equal");
+    }
+
+    /// Two recorded inputs of one owner changed by opposite amounts. The
+    /// recomputation of one effect conserves the total, so neither rule sees
+    /// it in the record alone; that is how the positional rule has always
+    /// been. Where a rollback goes by identity, the committed parent's
+    /// objects are compared in full and the change is refused.
+    #[test]
+    fn opposite_changes_to_two_recorded_inputs_are_refused_against_the_parent() {
+        let owner = "aa".repeat(40);
+        let recipient = "bb".repeat(40);
+        let (objects, mut writer, mut reader) = two_orders(&owner);
+        let (writer_parent, reader_parent) = (writer.clone(), reader.clone());
+        let mut two_inputs = payment(0xf1, &objects[1], &owner, &recipient, 3_800);
+        let second = postfiat_types::OwnedObjectRef {
+            id: objects[3].id.clone(),
+            version: objects[3].version,
+        };
+        let order = transfer_order(&mut two_inputs);
+        order.inputs.push(second.clone());
+        order.outputs[1].value += objects[3].value;
+        two_inputs.fence.inputs.push(second);
+        let mut two_inputs = write(&mut writer, &mut reader, two_inputs);
+        let later = write(
+            &mut writer,
+            &mut reader,
+            payment(0xf2, &objects[5], &owner, &recipient, 2_600),
+        );
+        two_inputs.prior_objects[0].object.value += 5;
+        two_inputs.prior_objects[1].object.value -= 5;
+        let records = [two_inputs, later];
+
+        // The positional rule alone, in the writer's own order.
+        let mut by_position = writer.clone();
+        records
+            .iter()
+            .rev()
+            .try_for_each(|record| rollback_fastpay_speculative_effect(&mut by_position, record))
+            .expect("the record alone conserves the total");
+        assert_ne!(sorted(&by_position), sorted(&writer_parent));
+
+        // By identity, in another order.
+        let mut by_identity = reader.clone();
+        assert!(undo_in_local_order(&mut by_identity, &records).expect("records"));
+        assert!(require_committed_parent_owned_objects(&by_identity, &reader_parent).is_err());
+    }
+
+    /// The engine is active from block one or not configured at all, so no
+    /// chain has it configured for a later height with another order rule
+    /// before it.
+    #[test]
+    fn a_ledger_engine_height_other_than_block_one_is_not_a_valid_genesis() {
+        for height in [0, 2, 1_000] {
+            let mut genesis = Genesis::new_with_validator_count("order-rule", 6);
+            genesis.ledger_engine_activation_height = Some(height);
+            genesis.ledger_engine_row_version = Some(1);
+            let error = genesis.validate().expect_err("height");
+            assert_eq!(
+                error,
+                "unsupported ledger engine activation height or row version"
+            );
+        }
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    fn issued_record(
+        lock: u8,
+        height: u64,
+        certificate: postfiat_types::FastPayCertificateV1,
+    ) -> FastPaySpeculativeEffectV1 {
+        FastPaySpeculativeEffectV1 {
+            fence: postfiat_types::FastPayVersionFenceV1 {
+                committee_epoch: 1,
+                decided_at_height: height - 1,
+                decision: postfiat_types::FastPayRecoveryDecisionV1::Confirmed {
+                    order_digest: "66".repeat(48),
+                    certificate_digest: format!("{lock:02x}").repeat(48),
+                },
+                inputs: certificate.inputs().to_vec(),
+                lock_id: certificate.recovery().lock_id.clone(),
+                schema: "postfiat.fastpay.version-fence.v1".to_string(),
+                registry_root: "44".repeat(48),
+                next_versions: Vec::new(),
+                operation: match &certificate {
+                    postfiat_types::FastPayCertificateV1::Transfer(_) => {
+                        postfiat_types::FastPayOperationKindV1::Transfer
+                    }
+                    postfiat_types::FastPayCertificateV1::Unwrap(_) => {
+                        postfiat_types::FastPayOperationKindV1::Unwrap
+                    }
+                },
+                origin: postfiat_types::FastPayFenceOriginV1::Consensusless,
+                certificate: Some(certificate),
+            },
+            prior_objects: Vec::new(),
+            prior_unwrap_account: None,
+            prior_issued_line: None,
+            retained_tip: None,
+        }
+    }
+
+    /// Called by the account-epoch fixture with a ledger that holds issued
+    /// objects of one account. An issued transfer and an issued unwrap are
+    /// applied in both sequences by a process holding one object order and
+    /// undone by a process holding another.
+    #[cfg(feature = "new-devnet-accounts")]
+    pub(crate) fn assert_issued_rollback_accepts_another_object_order(
+        parent: &LedgerState,
+        transfer: &postfiat_types::OwnedTransferOrder,
+        unwrap: &postfiat_types::OwnedUnwrapOrder,
+        owner: &str,
+        height: u64,
+    ) {
+        let recovery = |lock: u8| postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: Some(1),
+            committee_epoch: 1,
+            expires_at_height: height + 10,
+            lock_id: format!("{lock:02x}").repeat(48),
+            recovery_closes_at_height: height + 20,
+            valid_from_height: height - 1,
+            schema: "postfiat.fastpay.order-recovery.v1".to_string(),
+        };
+        let transfer = postfiat_types::FastPayCertificateV1::Transfer(
+            postfiat_types::OwnedTransferCertificateV3 {
+                order: postfiat_types::OwnedTransferOrderV3 {
+                    domain: transfer.domain.clone(),
+                    recovery: recovery(0x91),
+                    inputs: transfer.inputs.clone(),
+                    outputs: transfer.outputs.clone(),
+                    fee: transfer.fee,
+                    nonce: transfer.nonce,
+                    memos: Vec::new(),
+                },
+                owner_pubkey_hex: owner.to_string(),
+                owner_signature_hex: String::new(),
+                votes: Vec::new(),
+            },
+        );
+        let unwrap = postfiat_types::FastPayCertificateV1::Unwrap(
+            postfiat_types::OwnedUnwrapCertificateV3 {
+                order: postfiat_types::OwnedUnwrapOrderV3 {
+                    domain: unwrap.domain.clone(),
+                    recovery: recovery(0x92),
+                    inputs: unwrap.inputs.clone(),
+                    to_address: unwrap.to_address.clone(),
+                    amount: unwrap.amount,
+                    asset: unwrap.asset.clone(),
+                    fee: unwrap.fee,
+                    nonce: unwrap.nonce,
+                    memos: Vec::new(),
+                },
+                owner_pubkey_hex: owner.to_string(),
+                owner_signature_hex: String::new(),
+                votes: Vec::new(),
+            },
+        );
+        let forward = |ledger: &mut LedgerState, record: &FastPaySpeculativeEffectV1| {
+            match record.fence.certificate.as_ref().expect("certificate") {
+                postfiat_types::FastPayCertificateV1::Transfer(c) => {
+                    postfiat_execution::apply_fastpay_transfer_v3_outputs(
+                        ledger,
+                        &c.order,
+                        &c.owner_pubkey_hex,
+                        false,
+                        true,
+                        Some(height),
+                        postfiat_types::FastPayProfileRules::COMPACT,
+                    )
+                    .map(|_| ())
+                }
+                postfiat_types::FastPayCertificateV1::Unwrap(c) => {
+                    postfiat_execution::apply_fastpay_unwrap_v3_outputs(
+                        ledger,
+                        &c.order,
+                        &c.owner_pubkey_hex,
+                        false,
+                        true,
+                        Some(height),
+                        postfiat_types::FastPayProfileRules::COMPACT,
+                    )
+                    .map(|_| ())
+                }
+            }
+            .expect("issued apply");
+            ledger.fastpay_version_fences.push(record.fence.clone());
+        };
+        let mut old_rule_errors = Vec::new();
+        for sequence in [[&transfer, &unwrap], [&unwrap, &transfer]] {
+            let mut writer = parent.clone();
+            let mut reader = parent.clone();
+            reader.owned_objects = postfiat_types::ledger_vec(
+                parent
+                    .owned_objects
+                    .iter()
+                    .rev()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            let reader_parent = reader.clone();
+            let mut records = Vec::new();
+            for (lock, certificate) in sequence.into_iter().enumerate() {
+                let mut record = issued_record(0x91 + lock as u8, height, certificate.clone());
+                record.prior_objects =
+                    prior_objects_for_fastpay_inputs(&writer, &record.fence.inputs).expect("prior");
+                if let postfiat_types::FastPayCertificateV1::Unwrap(c) = certificate {
+                    record.prior_unwrap_account = writer.account(&c.order.to_address).cloned();
+                    record.prior_issued_line = writer
+                        .trustlines
+                        .iter()
+                        .find(|line| {
+                            line.account == c.order.to_address && line.asset_id == c.order.asset
+                        })
+                        .cloned();
+                }
+                forward(&mut writer, &record);
+                forward(&mut reader, &record);
+                records.push(record);
+            }
+            assert_eq!(sorted(&writer), sorted(&reader));
+
+            let mut own = writer.clone();
+            for record in records.iter().rev() {
+                rollback_fastpay_speculative_effect(&mut own, record).expect("own order");
+            }
+            assert_eq!(own, *parent);
+
+            let mut positional = reader.clone();
+            let error = records
+                .iter()
+                .rev()
+                .try_for_each(|record| rollback_fastpay_speculative_effect(&mut positional, record))
+                .expect_err("positions from another order cannot be inverted by position");
+            old_rule_errors.push(error.to_string());
+
+            let mut fixed = reader.clone();
+            for record in records.iter().rev() {
+                rollback_fastpay_speculative_effect_in_local_order(&mut fixed, record)
+                    .expect("rollback");
+            }
+            assert_eq!(sorted(&fixed), sorted(&reader_parent));
+            // The recipient's trustline is the parent's again; another
+            // balance, or a missing line, is refused.
+            let postfiat_types::FastPayCertificateV1::Unwrap(unwrapped) = &unwrap else {
+                unreachable!()
+            };
+            let line = (
+                unwrapped.order.to_address.as_str(),
+                unwrapped.order.asset.as_str(),
+            );
+            let lines = BTreeSet::from([line]);
+            require_committed_parent_trustlines(&fixed, &reader_parent, &lines).expect("line");
+            let position = fixed
+                .trustline_for_account_asset_position(line.0, line.1)
+                .expect("recipient trustline");
+            let mut stale = fixed.clone();
+            stale.trustlines[position].balance += 1;
+            let mut absent = fixed.clone();
+            absent.trustlines.remove(position);
+            for wrong in [&stale, &absent] {
+                assert_eq!(
+                    require_committed_parent_trustlines(wrong, &reader_parent, &lines)
+                        .expect_err("trustline")
+                        .to_string(),
+                    "FastPay rollback does not restore the committed parent's recipient trustline"
+                );
+            }
+            fixed.owned_objects = reader_parent.owned_objects.clone();
+            assert_eq!(fixed, reader_parent);
+
+            // The last created object changed: refused, nothing written.
+            let mut tampered = reader.clone();
+            let last = tampered.owned_objects.len() - 1;
+            tampered.owned_objects[last].value += 1;
+            let before = tampered.clone();
+            assert!(rollback_fastpay_speculative_effect_in_local_order(
+                &mut tampered,
+                records.last().unwrap()
+            )
+            .is_err());
+            assert_eq!(tampered, before);
+        }
+        assert_eq!(
+            old_rule_errors,
+            ["FastPay issued rollback replay: DuplicateOutput"; 2]
+        );
+    }
+}
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+pub(crate) use process_local_order_rollback_tests::assert_issued_rollback_accepts_another_object_order;
+
+/// Tests only: in the journal of `data_dir`, move `delta` atoms from the
+/// second recorded input of the first two-input record to its first.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+pub(crate) fn shift_two_recorded_input_values_for_test(
+    data_dir: &std::path::Path,
+    delta: u64,
+) -> io::Result<()> {
+    let mut journal = read_fastpay_speculative_journal(data_dir)?;
+    let record = journal
+        .effects
+        .iter_mut()
+        .find(|record| record.prior_objects.len() == 2)
+        .ok_or_else(|| fastpay_invalid_data("no two-input record"))?;
+    record.prior_objects[0].object.value += delta;
+    record.prior_objects[1].object.value -= delta;
+    rewrite_fastpay_wal_compacted(data_dir, &journal).map(drop)
 }

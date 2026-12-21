@@ -50,8 +50,11 @@ function compactFastpayVoteRequest(request) {
     if (compressed.length >= Buffer.byteLength(orderJson, 'utf8')) return request;
     const params = { ...request.params, order_json_gzip_base64: compressed };
     delete params.order_json;
-    return { ...request,
- params };
+    const compact = { ...request, params };
+    if (process.env.FASTPAY_TRAFFIC_LOG === '1') {
+        compact[require('./fastpay-traffic').originalOrder] = orderJson;
+    }
+    return compact;
 }
 
 // On/off settings. The whole trimmed token must be true/false (any case) or
@@ -972,6 +975,7 @@ const FINALITY_METHODS = new Set([
     'mempool_submit_signed_asset_transaction_finality',
     'mempool_submit_signed_offer_transaction_finality',
     'mempool_submit_signed_escrow_transaction_finality',
+    'mempool_submit_signed_nft_transaction_finality',
     'mempool_submit_fastlane_primary_finality',
     atomicNavswapModule.ATOMIC_FINALITY_METHOD,
 ]);

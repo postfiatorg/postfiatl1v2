@@ -148,6 +148,16 @@ wait, proxy apply timings and later block inclusion separately. Repeat
 through Task Node and report each route separately. Never pool committee
 sizes or substitute a certificate-only measurement.
 
+For a FastLane `Redeem`, `AnchorCheckpoint`, `Control` or `IssuerControl`
+filing on the isolated candidate, fund the sponsor's **32-byte fee address**
+and [sign the primary JSON](../../docs/navcoins/pftl-tools.md#sign-the-fastlane-submission-fee)
+before submission. Use the current ledger and a dedicated ML-DSA-65 key.
+
+```bash
+postfiat-node fastlane-submission-fee-sign --data-dir DIR --fastlane-primary-file primary.json \
+  --sponsor-key-file sponsor.json --output-file signed.json
+```
+
 For independent reads use the [fleet reader](../../benchmarks/live-network/run)
 with an approved private inventory including both replicas. Supply `SINCE`
 as a UTC timestamp ending in Z. Verify the full RPC status and common-height

@@ -46,18 +46,33 @@ pub fn verify_egress_witness_v1(
         &witness.genesis_hash,
         witness.protocol_version,
     )?;
-    let segment = verify_pftl_finality_segment_at(
-        &witness.chain_id,
-        &witness.genesis_hash,
-        witness.protocol_version,
-        &witness.prior_checkpoint_block_id,
-        &witness.finality_ancestry,
-        &witness.block,
-        witness.committee_epoch,
-        &witness.committee,
-        RegistryAuthorizationEpoch::BlockDomainEpoch,
-        compact_vote_activation_height,
-    )?;
+    let segment = if witness.genesis.validator_profile.is_some() {
+        #[cfg(not(feature = "solana-testnet"))]
+        return Err("profile egress requires solana-testnet".into());
+        #[cfg(feature = "solana-testnet")]
+        verify_profile_segment(
+            &witness.genesis,
+            &witness.genesis_hash,
+            &witness.prior_checkpoint_block_id,
+            &witness.finality_ancestry,
+            &witness.block,
+            witness.committee_epoch,
+            &witness.committee,
+        )?
+    } else {
+        verify_pftl_finality_segment_at(
+            &witness.chain_id,
+            &witness.genesis_hash,
+            witness.protocol_version,
+            &witness.prior_checkpoint_block_id,
+            &witness.finality_ancestry,
+            &witness.block,
+            witness.committee_epoch,
+            &witness.committee,
+            RegistryAuthorizationEpoch::BlockDomainEpoch,
+            compact_vote_activation_height,
+        )?
+    };
     let committed_block = segment.committed_block;
     let committee_root = segment.committee_root;
 
@@ -244,18 +259,33 @@ pub fn verify_checkpoint_witness_v1(
         &witness.genesis_hash,
         witness.protocol_version,
     )?;
-    let segment = verify_pftl_finality_segment_at(
-        &witness.chain_id,
-        &witness.genesis_hash,
-        witness.protocol_version,
-        &witness.prior_checkpoint_block_id,
-        &witness.finality_ancestry,
-        &witness.block,
-        witness.committee_epoch,
-        &witness.committee,
-        RegistryAuthorizationEpoch::BlockDomainEpoch,
-        compact_vote_activation_height,
-    )?;
+    let segment = if witness.genesis.validator_profile.is_some() {
+        #[cfg(not(feature = "solana-testnet"))]
+        return Err("profile egress requires solana-testnet".into());
+        #[cfg(feature = "solana-testnet")]
+        verify_profile_segment(
+            &witness.genesis,
+            &witness.genesis_hash,
+            &witness.prior_checkpoint_block_id,
+            &witness.finality_ancestry,
+            &witness.block,
+            witness.committee_epoch,
+            &witness.committee,
+        )?
+    } else {
+        verify_pftl_finality_segment_at(
+            &witness.chain_id,
+            &witness.genesis_hash,
+            witness.protocol_version,
+            &witness.prior_checkpoint_block_id,
+            &witness.finality_ancestry,
+            &witness.block,
+            witness.committee_epoch,
+            &witness.committee,
+            RegistryAuthorizationEpoch::BlockDomainEpoch,
+            compact_vote_activation_height,
+        )?
+    };
     let committed = segment.committed_block;
     let mut values = PfUsdcCheckpointPublicValuesV1 {
         schema: PFUSDC_CHECKPOINT_PUBLIC_VALUES_SCHEMA_V1.to_string(),
@@ -502,6 +532,91 @@ pub fn verify_pftl_finality_segment_at(
         committed_block,
         committee_root: validator_set.committee_root,
         transition_start_root,
+    })
+}
+
+/// The genesis hash has already been checked. Only the original compact-vote
+/// roster is supported. Never take the roster digest from a witness or a QC.
+#[cfg(feature = "solana-testnet")]
+fn verify_profile_segment(
+    genesis: &Genesis,
+    genesis_hash: &str,
+    prior: &str,
+    ancestry: &[PfUsdcEgressFinalityStepV1],
+    block: &postfiat_types::BlockRecord,
+    number: u64,
+    committee: &[ValidatorRegistryEntry],
+) -> Result<VerifiedPftlFinalityV1, String> {
+    let epoch = genesis
+        .validator_profile
+        .as_ref()
+        .ok_or("missing profile")?
+        .epoch_at(&[], block.header.height)?;
+    if genesis.compact_vote_activation_height != Some(1)
+        || number != epoch.number
+        || committee.len() != epoch.members.len()
+        || !committee
+            .iter()
+            .zip(&epoch.members)
+            .all(|(record, member)| {
+                record.active
+                    && record.node_id == member.validator_id
+                    && record.algorithm_id == epoch.scheme.algorithm_id()
+                    && record.public_key_hex == *member.key(epoch.scheme)
+            })
+    {
+        return Err("egress requires the exact genesis vote roster".into());
+    }
+    let set = ConsensusV2ValidatorSet::for_profile(
+        committee
+            .iter()
+            .map(|v| ConsensusV2Validator {
+                validator_id: v.node_id.clone(),
+                public_key_hex: v.public_key_hex.clone(),
+            })
+            .collect(),
+        epoch.scheme,
+        epoch.digest(genesis.root_account_hash.ok_or("missing profile hash")?)?,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut cursor = prior.to_owned();
+    for step in ancestry {
+        if step.committee_epoch != number
+            || step.committee != committee
+            || !step.next_committee.is_empty()
+            || step.next_committee_epoch != 0
+            || !step.governance_payload_json.is_empty()
+        {
+            return Err("profile committee transitions are not supported".into());
+        }
+        let signed = verify_finalized_ancestry_block(
+            &genesis.chain_id,
+            genesis_hash,
+            genesis.protocol_version,
+            &step.block,
+            number,
+            &set,
+        )?;
+        if signed.parent_block_id != cursor {
+            return Err("profile ancestry is not contiguous".into());
+        }
+        cursor = signed.block_id;
+    }
+    let committed_block = verify_finalized_block(
+        &genesis.chain_id,
+        genesis_hash,
+        genesis.protocol_version,
+        block,
+        number,
+        &set,
+    )?;
+    if committed_block.parent_block_id != cursor {
+        return Err("profile segment does not start at the trusted checkpoint".into());
+    }
+    Ok(VerifiedPftlFinalityV1 {
+        committed_block,
+        committee_root: set.committee_root,
+        transition_start_root: String::new(),
     })
 }
 
