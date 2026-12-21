@@ -9,15 +9,14 @@ use postfiat_types::{
     GovernanceAmendment, GovernanceState, NavAssetRegisterOperation, NavAttestorRegisterOperation,
     NavEpochFinalizeOperation, NavProfileRegisterOperation, NavProofProfile,
     NavReserveAttestOperation, NavReserveSubmitOperation, NavTrackedAsset, OrchardPoolState,
-    ShieldedState, SignedAssetTransaction,
-    TransactionBatch, TrustLine, UnsignedAssetTransaction, VaultBridgeDepositEvidence,
-    VaultBridgeDepositFinalizeOperation, VaultBridgeDepositProposeOperation,
-    VaultBridgeDepositRecord, VaultBridgeRedeemSettleOperation,
+    ShieldedState, SignedAssetTransaction, TransactionBatch, TrustLine, UnsignedAssetTransaction,
+    VaultBridgeDepositEvidence, VaultBridgeDepositFinalizeOperation,
+    VaultBridgeDepositProposeOperation, VaultBridgeDepositRecord, VaultBridgeRedeemSettleOperation,
     VaultBridgeRouteProfileActivationV1, VaultBridgeRouteProfileV1,
     VaultBridgeWithdrawalExecutionAttestation, VaultBridgeWithdrawalExecutionObservation,
     ADDRESS_NAMESPACE, ASSET_CREATE_TRANSACTION_KIND, ETHEREUM_ARBITRUM_FINALITY_STATE_SCHEMA_V2,
-    GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
     NAV_ASSET_REGISTER_TRANSACTION_KIND, NAV_ATTESTOR_REGISTER_TRANSACTION_KIND,
     NAV_EPOCH_FINALIZE_TRANSACTION_KIND, NAV_PROFILE_REGISTER_TRANSACTION_KIND,
     NAV_PROFILE_VERIFIER_MULTI_FETCH, NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1,
@@ -187,7 +186,8 @@ pub(super) fn route_ledger(route: &VaultBridgeRouteProfileV1) -> LedgerState {
     let route_hash = route.profile_hash().expect("route hash");
     let receipt_proven = matches!(
         route.verifier_kind.as_str(),
-        NAV_PROFILE_VERIFIER_SP1_GROTH16 | NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1
+        NAV_PROFILE_VERIFIER_SP1_GROTH16
+            | NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1
             | postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1
     );
     let profile = NavProofProfile::new_with_bridge_observer_min_confirmations(
@@ -256,17 +256,23 @@ pub(super) fn activate_route(
             route.route_epoch,
             route.activation_height,
         ),
-            tier4_finality_bootstrap: None,
-            arc_finality_bootstrap: None,
+        tier4_finality_bootstrap: None,
+        arc_finality_bootstrap: None,
     };
     let batch = GovernanceActionBatch::with_vault_bridge_route_profile_activation(
         format!("route-activation-{}", route.route_epoch),
         activation,
     );
-    execute_governance_batch(governance, Some(ledger), None, &batch, route.activation_height)
-        .into_iter()
-        .next()
-        .expect("route activation receipt")
+    execute_governance_batch(
+        governance,
+        Some(ledger),
+        None,
+        &batch,
+        route.activation_height,
+    )
+    .into_iter()
+    .next()
+    .expect("route activation receipt")
 }
 
 #[test]
@@ -296,10 +302,16 @@ fn route_profile_may_commit_late_but_never_before_scheduled_activation() {
         0,
     ));
     let mut early_ledger = route_ledger(&profile);
-    let early = execute_governance_batch(&mut early_governance, Some(&mut early_ledger), None, &batch, 1)
-        .into_iter()
-        .next()
-        .expect("early receipt");
+    let early = execute_governance_batch(
+        &mut early_governance,
+        Some(&mut early_ledger),
+        None,
+        &batch,
+        1,
+    )
+    .into_iter()
+    .next()
+    .expect("early receipt");
     assert!(!early.accepted);
 
     let mut late_governance = GovernanceState::new(1);
@@ -309,10 +321,16 @@ fn route_profile_may_commit_late_but_never_before_scheduled_activation() {
         0,
     ));
     let mut late_ledger = route_ledger(&profile);
-    let late = execute_governance_batch(&mut late_governance, Some(&mut late_ledger), None, &batch, 3)
-        .into_iter()
-        .next()
-        .expect("late receipt");
+    let late = execute_governance_batch(
+        &mut late_governance,
+        Some(&mut late_ledger),
+        None,
+        &batch,
+        3,
+    )
+    .into_iter()
+    .next()
+    .expect("late receipt");
     assert!(late.accepted, "{late:?}");
     assert_eq!(
         late_governance.vault_bridge_route_profiles[0].authorized_height,
@@ -541,7 +559,8 @@ fn governed_fast_ingress_verifier_update_preserves_route_and_finality() {
         "initial-tier4-route",
         initial_activation,
     );
-    let initial = execute_governance_batch(&mut governance, Some(&mut ledger), None, &initial_batch, 2);
+    let initial =
+        execute_governance_batch(&mut governance, Some(&mut ledger), None, &initial_batch, 2);
     assert!(initial[0].accepted, "{:?}", initial[0]);
 
     let mut replacement = tier4_state(&profile, &"02".repeat(32));
@@ -565,10 +584,11 @@ fn governed_fast_ingress_verifier_update_preserves_route_and_finality() {
         "update-tier4-verifier",
         update,
     );
-    let receipt = execute_governance_batch(&mut governance, Some(&mut ledger), None, &update_batch, 3)
-        .into_iter()
-        .next()
-        .expect("update receipt");
+    let receipt =
+        execute_governance_batch(&mut governance, Some(&mut ledger), None, &update_batch, 3)
+            .into_iter()
+            .next()
+            .expect("update receipt");
     assert!(receipt.accepted, "{receipt:?}");
     assert_eq!(governance.vault_bridge_route_profiles.len(), 1);
     assert_eq!(ledger.ethereum_arbitrum_finality_states.len(), 1);
@@ -1660,21 +1680,17 @@ fn pfusdc_ingress_preflight_runs_exact_claim_and_blocks_until_orchard_rule_activ
     let genesis = Genesis::new("postfiat-local");
     let issuer = "issuer".to_string();
     let holder = "holder".to_string();
-    let asset = AssetDefinition::new(&genesis.chain_id, &issuer, "PFUSDC", 1, 6)
-        .expect("pfUSDC asset");
+    let asset =
+        AssetDefinition::new(&genesis.chain_id, &issuer, "PFUSDC", 1, 6).expect("pfUSDC asset");
     let mut route = ethereum_sepolia_p0_route(2);
     route.asset_id = asset.asset_id.clone();
     let mut ledger = route_ledger(&route);
     ledger.asset_definitions.push(asset.clone());
-    ledger.accounts.push(Account::new(holder.clone(), 10_000, None));
-    let mut line = TrustLine::new(
-        holder.clone(),
-        issuer,
-        asset.asset_id.clone(),
-        u64::MAX,
-        0,
-    )
-    .expect("holder trustline");
+    ledger
+        .accounts
+        .push(Account::new(holder.clone(), 10_000, None));
+    let mut line = TrustLine::new(holder.clone(), issuer, asset.asset_id.clone(), u64::MAX, 0)
+        .expect("holder trustline");
     // Exact complete pre-claim non-Orchard inventory from the frozen h902
     // replay, including 2.166461 atoms of non-NAV spread custody.
     line.balance = 269_700_595;
@@ -1703,10 +1719,14 @@ fn pfusdc_ingress_preflight_runs_exact_claim_and_blocks_until_orchard_rule_activ
         });
     shielded.orchard = Some(orchard);
     store.write_genesis(&genesis).expect("write genesis");
-    store.write_governance(&governance).expect("write governance");
+    store
+        .write_governance(&governance)
+        .expect("write governance");
     store.write_ledger(&ledger).expect("write ledger");
     store.write_shielded(&shielded).expect("write shielded");
-    store.write_bridge(&BridgeState::empty()).expect("write bridge");
+    store
+        .write_bridge(&BridgeState::empty())
+        .expect("write bridge");
     store.write_ordered_batches(&[]).expect("write batches");
     store
         .write_chain_tip(&ChainTipState {
@@ -1755,10 +1775,15 @@ fn pfusdc_ingress_preflight_runs_exact_claim_and_blocks_until_orchard_rule_activ
     assert_eq!(ready.checkpoint_after_atoms, Some(304_700_595));
     assert_eq!(ready.source_counted_after_atoms, Some(15_000_000));
     assert_eq!(ready.source_allocated_after_atoms, Some(15_000_000));
-    assert_eq!(ready.finalized_unclaimed_backing_after_deposit_atoms, 15_000_000);
+    assert_eq!(
+        ready.finalized_unclaimed_backing_after_deposit_atoms,
+        15_000_000
+    );
     assert_eq!(
         ledger,
-        store.read_ledger().expect("preflight must remain read-only")
+        store
+            .read_ledger()
+            .expect("preflight must remain read-only")
     );
     let _ = fs::remove_dir_all(data_dir);
 }
@@ -1851,13 +1876,16 @@ fn arc_bootstrap_authorization_rejects_substitution_without_ledger_mutation() {
         chain_id: "postfiat-arc-bootstrap-test".to_string(),
         node_id: "validator-0".to_string(),
         validator_count: 1,
-    }).expect("initialize Arc authorization fixture");
+    })
+    .expect("initialize Arc authorization fixture");
     let profile: VaultBridgeRouteProfileV1 = serde_json::from_str(include_str!(
         "../../../../docs/evidence/arc-mvp-20260828/route-profile.corrected.json"
-    )).unwrap();
+    ))
+    .unwrap();
     let bootstrap: postfiat_types::PfUsdcArcFinalityStateV1 = serde_json::from_str(include_str!(
         "../../../../docs/evidence/arc-mvp-20260828/arc-finality-bootstrap.json"
-    )).unwrap();
+    ))
+    .unwrap();
     let profile_file = root.join("profile.json");
     let bootstrap_file = root.join("bootstrap.json");
     let amendment_file = root.join("amendment.json");
@@ -1872,7 +1900,8 @@ fn arc_bootstrap_authorization_rejects_substitution_without_ledger_mutation() {
         veto_until_height: 0,
         amendment_file: amendment_file.clone(),
         batch_file: root.join("unsigned.json"),
-    }).expect("create bootstrap-bound amendment");
+    })
+    .expect("create bootstrap-bound amendment");
     let signed_file = sign_single_validator_amendment(&data_dir, &amendment_file, 1, "arc");
     let batch = assemble_signed_vault_bridge_route_profile_governance(
         SignedVaultBridgeRouteProfileGovernanceOptions {
@@ -1883,23 +1912,39 @@ fn arc_bootstrap_authorization_rejects_substitution_without_ledger_mutation() {
             proposal_slot: 1,
             batch_file: root.join("signed.json"),
         },
-    ).expect("assemble signed Arc activation");
+    )
+    .expect("assemble signed Arc activation");
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().unwrap();
     let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
     let signing_governance = store.read_governance().unwrap();
     let mut governance = GovernanceState::new(1);
-    governance.apply(amendment(GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT, 1, 0));
+    governance.apply(amendment(
+        GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+        1,
+        0,
+    ));
     let ledger = route_ledger(&profile);
     let mut accepted_ledger = ledger.clone();
     let mut accepted_governance = governance.clone();
-    let receipts = execute_governance_batch(&mut accepted_governance, Some(&mut accepted_ledger), None, &batch, profile.activation_height);
+    let receipts = execute_governance_batch(
+        &mut accepted_governance,
+        Some(&mut accepted_ledger),
+        None,
+        &batch,
+        profile.activation_height,
+    );
     assert!(receipts[0].accepted, "{:?}", receipts[0]);
     assert_eq!(accepted_ledger.arc_finality_states, vec![bootstrap]);
-    accepted_governance.active_vault_bridge_route_policy_hash(&profile.asset_id, profile.activation_height)
+    accepted_governance
+        .active_vault_bridge_route_policy_hash(&profile.asset_id, profile.activation_height)
         .expect("installed v2 route remains active");
 
-    for field in ["validator_set_commitment", "latest_block_hash", "latest_block_height"] {
+    for field in [
+        "validator_set_commitment",
+        "latest_block_hash",
+        "latest_block_height",
+    ] {
         let mut changed = batch.clone();
         let activation = &mut changed.vault_bridge_route_profile_activations[0];
         let state = activation.arc_finality_bootstrap.as_mut().unwrap();
@@ -1909,19 +1954,47 @@ fn arc_bootstrap_authorization_rejects_substitution_without_ledger_mutation() {
             _ => state.latest_block_height += 1,
         }
         state.validate().unwrap();
-        assert!(verify_live_signed_governance_batch(&genesis, &signing_governance, &registry, &changed, 1).is_err(), "{field}");
+        assert!(
+            verify_live_signed_governance_batch(
+                &genesis,
+                &signing_governance,
+                &registry,
+                &changed,
+                1
+            )
+            .is_err(),
+            "{field}"
+        );
         let mut rejected_ledger = ledger.clone();
         let mut rejected_governance = governance.clone();
-        let receipts = execute_governance_batch(&mut rejected_governance, Some(&mut rejected_ledger), None, &changed, profile.activation_height);
+        let receipts = execute_governance_batch(
+            &mut rejected_governance,
+            Some(&mut rejected_ledger),
+            None,
+            &changed,
+            profile.activation_height,
+        );
         assert!(!receipts[0].accepted, "{field}");
         assert_eq!(rejected_ledger, ledger, "{field}");
         assert_eq!(rejected_governance, governance, "{field}");
         let activation = &mut changed.vault_bridge_route_profile_activations[0];
         activation.amendment.kind = postfiat_types::vault_bridge_arc_route_amendment_kind_v2(
-            &profile, activation.arc_finality_bootstrap.as_ref().unwrap(),
-        ).unwrap();
+            &profile,
+            activation.arc_finality_bootstrap.as_ref().unwrap(),
+        )
+        .unwrap();
         activation.validate().unwrap();
-        assert!(verify_live_signed_governance_batch(&genesis, &signing_governance, &registry, &changed, 1).is_err(), "recomputed digest invalidates original signatures: {field}");
+        assert!(
+            verify_live_signed_governance_batch(
+                &genesis,
+                &signing_governance,
+                &registry,
+                &changed,
+                1
+            )
+            .is_err(),
+            "recomputed digest invalidates original signatures: {field}"
+        );
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -3556,15 +3629,20 @@ fn burn_bundle_uses_governed_source_series_balance() {
     ledger.nav_assets[0].finalized_epoch = 1;
     ledger.nav_assets[0].finalized_reserve_packet_hash = "91".repeat(48);
     let mut bucket = postfiat_types::VaultBridgeBucketState::new(
-        profile.asset_id.clone(), profile.source_domain(), profile.profile_hash().unwrap(), 1,
-    ).unwrap();
+        profile.asset_id.clone(),
+        profile.source_domain(),
+        profile.profile_hash().unwrap(),
+        1,
+    )
+    .unwrap();
     bucket.outstanding_vault_bridge_atoms = 5_000_000;
     let mut source = AssetDefinition::new(&genesis.chain_id, "issuer", "TEST", 1, 9).unwrap();
     source.asset_id = "bb".repeat(48);
     source.asset_family_id = profile.asset_id.clone();
     source.source_series_id = source.asset_id.clone();
     source.source_bucket_id = bucket.bucket_id.clone();
-    let mut line = TrustLine::new("holder", "issuer", source.asset_id.clone(), 5_000_000, 10).unwrap();
+    let mut line =
+        TrustLine::new("holder", "issuer", source.asset_id.clone(), 5_000_000, 10).unwrap();
     line.balance = 5_000_000;
     ledger.asset_definitions.push(source);
     ledger.trustlines.push(line);
@@ -3573,13 +3651,20 @@ fn burn_bundle_uses_governed_source_series_balance() {
     store.write_genesis(&genesis).unwrap();
     persist_governed_bridge_state(&store, &governance, &ledger, 1, 0);
     let options = VaultBridgeBurnToRedeemBundleOptions {
-        data_dir: data_dir.clone(), owner: "holder".into(), issuer: Some("issuer".into()),
-        asset_id: profile.asset_id.clone(), bucket_id: None, amount_atoms: 5_000_000,
-        epoch: Some(1), reserve_packet_hash: None,
+        data_dir: data_dir.clone(),
+        owner: "holder".into(),
+        issuer: Some("issuer".into()),
+        asset_id: profile.asset_id.clone(),
+        bucket_id: None,
+        amount_atoms: 5_000_000,
+        epoch: Some(1),
+        reserve_packet_hash: None,
         destination_ref: format!("evm-erc20:1:{}", "0x11".to_string() + &"11".repeat(19)),
-        bundle_dir: data_dir.join("bundle"), overwrite: false,
+        bundle_dir: data_dir.join("bundle"),
+        overwrite: false,
     };
-    let report = vault_bridge_burn_to_redeem_bundle(options.clone()).expect("source balance suffices without a base trustline");
+    let report = vault_bridge_burn_to_redeem_bundle(options.clone())
+        .expect("source balance suffices without a base trustline");
     assert_eq!(report.asset_id, profile.asset_id);
     assert_eq!(report.amount_atoms, 5_000_000);
     // A base-family balance cannot cover a missing balance in this source.
@@ -3588,7 +3673,10 @@ fn burn_bundle_uses_governed_source_series_balance() {
     ledger.trustlines.push(base);
     ledger.trustlines[0].balance = 0;
     store.write_ledger(&ledger).unwrap();
-    assert!(vault_bridge_burn_to_redeem_bundle(options.clone()).unwrap_err().to_string().contains("source balance"));
+    assert!(vault_bridge_burn_to_redeem_bundle(options.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("source balance"));
     // Nor may another source series for the same bucket be silently selected.
     ledger.trustlines[0].balance = 5_000_000;
     let mut duplicate = ledger.asset_definitions[0].clone();
@@ -3596,7 +3684,10 @@ fn burn_bundle_uses_governed_source_series_balance() {
     duplicate.source_series_id = duplicate.asset_id.clone();
     ledger.asset_definitions.push(duplicate);
     store.write_ledger(&ledger).unwrap();
-    assert!(vault_bridge_burn_to_redeem_bundle(options).unwrap_err().to_string().contains("duplicate source-series"));
+    assert!(vault_bridge_burn_to_redeem_bundle(options)
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate source-series"));
     let _ = fs::remove_dir_all(data_dir);
 }
 

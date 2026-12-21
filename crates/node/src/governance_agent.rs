@@ -48,10 +48,8 @@ const GOVERNANCE_AGENT_GATE_7_5_REPORT_SCHEMA: &str = "postfiat-governance-agent
 const GOVERNANCE_AGENT_GATE_7_6_REPORT_SCHEMA: &str = "postfiat-governance-agent-gate-7_6-v1";
 const GOVERNANCE_AGENT_GATE_8_5_REPORT_SCHEMA: &str = "postfiat-governance-agent-gate-8_5-v1";
 const GOVERNANCE_AGENT_GATE_9_5_REPORT_SCHEMA: &str = "postfiat-governance-agent-gate-9_5-v1";
-const GOVERNANCE_AGENT_GATE_10_1_REPORT_SCHEMA: &str =
-    "postfiat-governance-agent-gate-10_1-v1";
-const GOVERNANCE_AGENT_GATE_10_5_REPORT_SCHEMA: &str =
-    "postfiat-governance-agent-gate-10_5-v1";
+const GOVERNANCE_AGENT_GATE_10_1_REPORT_SCHEMA: &str = "postfiat-governance-agent-gate-10_1-v1";
+const GOVERNANCE_AGENT_GATE_10_5_REPORT_SCHEMA: &str = "postfiat-governance-agent-gate-10_5-v1";
 const GOVERNANCE_AGENT_GATE_14_REPORT_SCHEMA: &str = "postfiat-governance-agent-gate-14-v1";
 const GOVERNANCE_AGENT_GATE_15_REPORT_SCHEMA: &str = "postfiat-governance-agent-gate-15-v1";
 const GOVERNANCE_AGENT_EVIDENCE_LINEAGE_AUDIT_SCHEMA: &str =
@@ -67,8 +65,7 @@ const GOVERNANCE_AGENT_GUARDED_APPLY_CANDIDATE_SCHEMA: &str =
 const GOVERNANCE_AGENT_INFERENCE_RECEIPT_PROTOTYPE_SCHEMA: &str =
     "postfiat-governance-agent-inference-receipt-prototype-v1";
 const GOVERNANCE_AGENT_BUNDLE_SCHEMA: &str = "postfiat-governance-agent-bundle-v1";
-const GOVERNANCE_AGENT_MODEL_REQUEST_SCHEMA: &str =
-    "postfiat-governance-agent-model-request-v1";
+const GOVERNANCE_AGENT_MODEL_REQUEST_SCHEMA: &str = "postfiat-governance-agent-model-request-v1";
 const GOVERNANCE_AGENT_ROUND_SEED_SCHEMA: &str = "postfiat-governance-agent-round-seed-v1";
 const GOVERNANCE_AGENT_COMPILED_POLICY_SCHEMA: &str =
     "postfiat-governance-agent-compiled-policy-v1";
@@ -97,14 +94,12 @@ const GOVERNANCE_AGENT_VALIDATOR_EVIDENCE_PACKET_SCHEMA_FILE_NAME: &str =
 const GOVERNANCE_AGENT_VALIDATOR_EVIDENCE_INPUT_KIND: &str = "validator_evidence_packet";
 const GOVERNANCE_AGENT_SYSTEM_PROMPT: &str = "You are the PostFiat deterministic governance-agent ruleset generator. Return exactly one JSON object conforming to schema postfiat-governance-ruleset-v1. Every decision must cite a registered evidence_field_path and closed evidence semantics. Do not include Markdown, prose, comments, code fences, tool calls, unregistered evidence fields, private knowledge, live browsing instructions, or fields outside the schema.";
 const GOVERNANCE_AGENT_USER_INSTRUCTION: &str = "Generate a GovernanceRuleset for the governed PostFiat validator-registry policy bundle. Each decision must declare evidence_field_path, required_provenance, freshness_requirement, missing_evidence_behavior, conflict_behavior, and action_bound from the schema. Generated rules that cite validator evidence fields must explicitly require the validator_evidence_packet input and may not depend on hidden or live evidence. If evidence is incomplete, ambiguous, stale, conflicting, unregistered, or outside scope, emit an explicit no_op decision. Gate 3.5 must remain dry-run only.";
-const GOVERNANCE_AGENT_DGA_200_WORK_ITEM_ID: &str =
-    "DGA-IMPLEMENTATION-WORK-ITEM-2026-05-23-001";
+const GOVERNANCE_AGENT_DGA_200_WORK_ITEM_ID: &str = "DGA-IMPLEMENTATION-WORK-ITEM-2026-05-23-001";
 const GOVERNANCE_AGENT_DGA_200_WORK_PACKAGE_ID: &str =
     "DGA-IMPLEMENTATION-WORK-PACKAGE-2026-05-23-001";
 const GOVERNANCE_AGENT_DGA_200_AUTHORIZATION_PLAN_ID: &str =
     "DGA-IMPLEMENTATION-AUTH-2026-05-23-001";
-const GOVERNANCE_AGENT_DGA_200_QUEUE_DECISION_ID: &str =
-    "DGA-QUEUE-DECISION-2026-05-23-001";
+const GOVERNANCE_AGENT_DGA_200_QUEUE_DECISION_ID: &str = "DGA-QUEUE-DECISION-2026-05-23-001";
 const GOVERNANCE_AGENT_DGA_200_AUTHORIZATION_DOC: &str =
     "docs/governance/deterministic-governance-agent-implementation-authorization.md";
 
@@ -1091,7 +1086,6 @@ struct GovernanceRulesetRollback {
     max_mutations: u64,
     operator_confirmation_required: bool,
 }
-
 
 include!("governance_agent_parts/gate_entrypoints.rs");
 include!("governance_agent_parts/implementation_guarded_apply.rs");

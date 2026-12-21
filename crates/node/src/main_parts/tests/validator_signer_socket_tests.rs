@@ -57,7 +57,8 @@ mod validator_signer_socket_tests {
         {
             use std::os::unix::fs::PermissionsExt;
             for directory in [root, signer_dir.as_path()] {
-                fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).expect("custody mode");
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+                    .expect("custody mode");
             }
         }
         let key_file = signer_dir.join(VALIDATOR_KEYS_FILE);
@@ -72,12 +73,19 @@ mod validator_signer_socket_tests {
     fn start_signer(key_file: &Path, socket: &Path, max_connections: Option<usize>) {
         // The guard signs for the test chain beside the signer directory.
         let chain = status(NodeOptions {
-            data_dir: key_file.parent().and_then(Path::parent).expect("root").join("node"),
+            data_dir: key_file
+                .parent()
+                .and_then(Path::parent)
+                .expect("root")
+                .join("node"),
         })
         .expect("status");
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let options = postfiat_node::ValidatorSignerServeOptions {
-            state_dir: socket.with_extension(format!("{}.guard", key_file.file_name().unwrap().to_string_lossy())),
+            state_dir: socket.with_extension(format!(
+                "{}.guard",
+                key_file.file_name().unwrap().to_string_lossy()
+            )),
             initialize_state: true,
             chain_id: Some(chain.chain_id.clone()),
             genesis_hash: Some(chain.genesis_hash.clone()),
@@ -114,56 +122,137 @@ mod validator_signer_socket_tests {
             .expect("clock")
             .as_secs();
         let challenge = format!("pf-tasknode:{}:acct_test:{}", "a".repeat(32), now + 900);
-        let verifies = |proof: &postfiat_node::TasknodeBindingProof, message: &str, context: &[u8]| {
-            ml_dsa_65_verify_with_context(
-                &hex_to_bytes(&proof.ml_dsa_public_key).expect("key"),
-                message.as_bytes(),
-                &hex_to_bytes(&proof.signature).expect("signature"),
-                context,
-            )
-        };
+        let verifies =
+            |proof: &postfiat_node::TasknodeBindingProof, message: &str, context: &[u8]| {
+                ml_dsa_65_verify_with_context(
+                    &hex_to_bytes(&proof.ml_dsa_public_key).expect("key"),
+                    message.as_bytes(),
+                    &hex_to_bytes(&proof.signature).expect("signature"),
+                    context,
+                )
+            };
 
         // Through the separate signer process.
-        let proof = postfiat_node::tasknode_binding_proof_via_socket(&socket, Duration::from_secs(10), "validator-0", &challenge)
-            .expect("the signer signs a current challenge");
+        let proof = postfiat_node::tasknode_binding_proof_via_socket(
+            &socket,
+            Duration::from_secs(10),
+            "validator-0",
+            &challenge,
+        )
+        .expect("the signer signs a current challenge");
         assert_eq!(proof.validator_id, "validator-0");
-        assert!(verifies(&proof, &challenge, postfiat_node::TASKNODE_VALIDATOR_BINDING_CONTEXT));
+        assert!(verifies(
+            &proof,
+            &challenge,
+            postfiat_node::TASKNODE_VALIDATOR_BINDING_CONTEXT
+        ));
         // The signature is worth nothing as a vote or under any other context.
-        assert!(!verifies(&proof, &challenge, postfiat_node::TRANSPORT_AUTH_CONTEXT));
-        assert!(!verifies(&proof, &format!("{challenge}x"), postfiat_node::TASKNODE_VALIDATOR_BINDING_CONTEXT));
+        assert!(!verifies(
+            &proof,
+            &challenge,
+            postfiat_node::TRANSPORT_AUTH_CONTEXT
+        ));
+        assert!(!verifies(
+            &proof,
+            &format!("{challenge}x"),
+            postfiat_node::TASKNODE_VALIDATOR_BINDING_CONTEXT
+        ));
 
         // The signer checks the message itself: it cannot be made to sign other bytes under the context.
         for (bad, reason) in [
-            (format!("pf-tasknode:{}:acct_test:{}", "a".repeat(32), now - 1), "expired"),
-            (format!("pf-tasknode:{}:acct_test:{}", "a".repeat(32), now + 86_400), "longer than 30 minutes"),
-            (format!("pf-tasknode:short:acct_test:{}", now + 900), "not a Task Node challenge"),
-            (format!("pf-other:{}:acct_test:{}", "a".repeat(32), now + 900), "not a Task Node challenge"),
-            ("{\"schema\":\"postfiat-consensus-vote-v2\"}".to_string(), "not a Task Node challenge"),
+            (
+                format!("pf-tasknode:{}:acct_test:{}", "a".repeat(32), now - 1),
+                "expired",
+            ),
+            (
+                format!("pf-tasknode:{}:acct_test:{}", "a".repeat(32), now + 86_400),
+                "longer than 30 minutes",
+            ),
+            (
+                format!("pf-tasknode:short:acct_test:{}", now + 900),
+                "not a Task Node challenge",
+            ),
+            (
+                format!("pf-other:{}:acct_test:{}", "a".repeat(32), now + 900),
+                "not a Task Node challenge",
+            ),
+            (
+                "{\"schema\":\"postfiat-consensus-vote-v2\"}".to_string(),
+                "not a Task Node challenge",
+            ),
         ] {
-            let error = postfiat_node::tasknode_binding_proof_via_socket(&socket, Duration::from_secs(10), "validator-0", &bad)
-                .expect_err("refused");
+            let error = postfiat_node::tasknode_binding_proof_via_socket(
+                &socket,
+                Duration::from_secs(10),
+                "validator-0",
+                &bad,
+            )
+            .expect_err("refused");
             let text = error.to_string();
-            assert!(text.contains("validator_signer_binding_refused") && text.contains(reason), "{bad}: {text}");
+            assert!(
+                text.contains("validator_signer_binding_refused") && text.contains(reason),
+                "{bad}: {text}"
+            );
         }
-        assert!(postfiat_node::tasknode_binding_proof_via_socket(&socket, Duration::from_secs(10), "validator-9", &challenge).is_err());
+        assert!(postfiat_node::tasknode_binding_proof_via_socket(
+            &socket,
+            Duration::from_secs(10),
+            "validator-9",
+            &challenge
+        )
+        .is_err());
 
         // From a key file, for a validator without a separate signer.
-        let proof = postfiat_node::tasknode_binding_proof_from_key_file(&key_file, "validator-0", &challenge, now)
-            .expect("key file proof");
-        assert!(verifies(&proof, &challenge, postfiat_node::TASKNODE_VALIDATOR_BINDING_CONTEXT));
-        assert!(postfiat_node::tasknode_binding_proof_from_key_file(&key_file, "validator-0", &challenge, now + 901).is_err());
-        assert!(postfiat_node::tasknode_binding_proof_from_key_file(&key_file, "validator-9", &challenge, now).is_err());
+        let proof = postfiat_node::tasknode_binding_proof_from_key_file(
+            &key_file,
+            "validator-0",
+            &challenge,
+            now,
+        )
+        .expect("key file proof");
+        assert!(verifies(
+            &proof,
+            &challenge,
+            postfiat_node::TASKNODE_VALIDATOR_BINDING_CONTEXT
+        ));
+        assert!(postfiat_node::tasknode_binding_proof_from_key_file(
+            &key_file,
+            "validator-0",
+            &challenge,
+            now + 901
+        )
+        .is_err());
+        assert!(postfiat_node::tasknode_binding_proof_from_key_file(
+            &key_file,
+            "validator-9",
+            &challenge,
+            now
+        )
+        .is_err());
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&key_file, fs::Permissions::from_mode(0o644)).expect("chmod");
         }
-        let error = postfiat_node::tasknode_binding_proof_from_key_file(&key_file, "validator-0", &challenge, now)
-            .expect_err("a readable key file is refused");
-        assert!(error.to_string().contains("private regular file"), "{error}");
+        let error = postfiat_node::tasknode_binding_proof_from_key_file(
+            &key_file,
+            "validator-0",
+            &challenge,
+            now,
+        )
+        .expect_err("a readable key file is refused");
+        assert!(
+            error.to_string().contains("private regular file"),
+            "{error}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
-    fn socket_serve_options(root: &Path, socket: &Path, port: u16, requests: usize) -> RpcServeOptions {
+    fn socket_serve_options(
+        root: &Path,
+        socket: &Path,
+        port: u16,
+        requests: usize,
+    ) -> RpcServeOptions {
         let data_dir = root.join("node");
         RpcServeOptions {
             data_dir: data_dir.clone(),
@@ -234,7 +323,9 @@ mod validator_signer_socket_tests {
         line.push(b'\n');
         stream.write_all(&line).expect("write");
         let mut response = String::new();
-        BufReader::new(stream).read_line(&mut response).expect("read");
+        BufReader::new(stream)
+            .read_line(&mut response)
+            .expect("read");
         serde_json::from_str(&response).expect("response json")
     }
 
@@ -290,7 +381,10 @@ mod validator_signer_socket_tests {
         assert!(readiness.ok, "{:?}", readiness.error);
         let report = readiness.result.expect("readiness");
         assert_eq!(report["custody"]["validator_signer"], "socket");
-        assert_eq!(report["custody"]["signer_socket"], socket.display().to_string());
+        assert_eq!(
+            report["custody"]["signer_socket"],
+            socket.display().to_string()
+        );
         assert_eq!(report["custody"]["signer_uid"], euid());
         assert_eq!(report["custody"]["serving_uid"], euid());
         assert_eq!(report["custody"]["key_files"], serde_json::json!([]));
@@ -300,7 +394,12 @@ mod validator_signer_socket_tests {
             .iter()
             .filter_map(|reason| reason.as_str().map(str::to_string))
             .collect();
-        assert!(reasons.iter().any(|reason| reason == "validator_signer_same_user"), "{reasons:?}");
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "validator_signer_same_user"),
+            "{reasons:?}"
+        );
         for absent in [
             "validator_signer_unsafe_file",
             "validator_signer_unreachable",
@@ -308,7 +407,10 @@ mod validator_signer_socket_tests {
             "validator_key_file_unreadable",
             "validator_key_file_not_owner_only",
         ] {
-            assert!(!reasons.iter().any(|reason| reason == absent), "{absent}: {reasons:?}");
+            assert!(
+                !reasons.iter().any(|reason| reason == absent),
+                "{absent}: {reasons:?}"
+            );
         }
         let vote = response
             .result_as::<BlockTimeoutVoteFile>()
@@ -330,7 +432,10 @@ mod validator_signer_socket_tests {
         let response = send(port, &timeout_vote_request(&local, 1));
         assert!(!response.ok);
         let error = response.error.expect("refusal");
-        assert!(error.message.contains("validator_signer_unreachable"), "{error:?}");
+        assert!(
+            error.message.contains("validator_signer_unreachable"),
+            "{error:?}"
+        );
         server.join().expect("server").expect("rpc serve");
         let _ = fs::remove_dir_all(root);
     }
@@ -343,8 +448,8 @@ mod validator_signer_socket_tests {
         let data_dir = root.join("node");
         let (_, port) = reserved_port();
         write_topology(&root, port);
-        let topology = transport_protocol::read_topology_file(&root.join("topology.json"))
-            .expect("topology");
+        let topology =
+            transport_protocol::read_topology_file(&root.join("topology.json")).expect("topology");
         let frame = postfiat_network::frame_message(
             &transport_protocol::network_domain_from_topology(&topology),
             "validator-0",
@@ -390,10 +495,18 @@ mod validator_signer_socket_tests {
         // the data directory's path: the envelope still signs through the
         // signer, so nothing read the file, and a key file path inside the
         // data directory is refused.
-        fs::write(data_dir.join(VALIDATOR_KEYS_FILE), b"{ decoy, not a key file").expect("decoy");
+        fs::write(
+            data_dir.join(VALIDATOR_KEYS_FILE),
+            b"{ decoy, not a key file",
+        )
+        .expect("decoy");
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(data_dir.join(VALIDATOR_KEYS_FILE), fs::Permissions::from_mode(0o600)).expect("decoy mode");
+            fs::set_permissions(
+                data_dir.join(VALIDATOR_KEYS_FILE),
+                fs::Permissions::from_mode(0o600),
+            )
+            .expect("decoy mode");
         }
         let other_form = data_dir.join(".");
         let auth = transport_protocol::sign_transport_envelope_auth(
@@ -414,7 +527,9 @@ mod validator_signer_socket_tests {
             .err()
             .expect("a key file in a socket signer's data directory is refused");
         assert!(
-            error.to_string().starts_with("validator_signer_file_refused_in_socket_mode"),
+            error
+                .to_string()
+                .starts_with("validator_signer_file_refused_in_socket_mode"),
             "{error}"
         );
         drop(registration);
@@ -463,12 +578,19 @@ mod validator_signer_socket_tests {
         let options = socket_serve_options(&root, &socket, port, 1);
         let server = thread::spawn(move || rpc_serve_inner(options, Some(listener)));
         let started = std::time::Instant::now();
-        while postfiat_node::registered_validator_signer_for_data_dir(&root.join("node")).is_none() {
-            assert!(started.elapsed() < Duration::from_secs(20), "rpc-serve did not register the signer");
+        while postfiat_node::registered_validator_signer_for_data_dir(&root.join("node")).is_none()
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "rpc-serve did not register the signer"
+            );
             thread::sleep(Duration::from_millis(20));
         }
         while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-            assert!(started.elapsed() < Duration::from_secs(20), "first signer still serving");
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "first signer still serving"
+            );
             thread::sleep(Duration::from_millis(20));
         }
         // A signer with another key now answers at the same socket.
@@ -481,7 +603,10 @@ mod validator_signer_socket_tests {
         let report = readiness.result.expect("readiness");
         assert_eq!(report["custody"]["signer_key_matches"], false);
         let reasons = report["reasons"].to_string();
-        assert!(reasons.contains("validator_signer_key_mismatch"), "{reasons}");
+        assert!(
+            reasons.contains("validator_signer_key_mismatch"),
+            "{reasons}"
+        );
         server.join().expect("server").expect("rpc serve");
         let _ = fs::remove_dir_all(root);
     }
@@ -512,8 +637,11 @@ mod validator_signer_socket_tests {
         write_topology(&root, port);
         // No request budget: a server that starts returns at once rather
         // than waiting for a client.
-        let error = rpc_serve_inner(socket_serve_options(&root, &socket, port, 0), Some(listener))
-            .expect_err("a signer with another key must be refused");
+        let error = rpc_serve_inner(
+            socket_serve_options(&root, &socket, port, 0),
+            Some(listener),
+        )
+        .expect_err("a signer with another key must be refused");
         assert!(error.contains("validator_signer_key_mismatch"), "{error}");
         let _ = fs::remove_dir_all(root);
     }
@@ -562,7 +690,10 @@ mod validator_signer_socket_tests {
                 .expect_err("omit --artifact-dir to stop before running a round")
             };
             let refused = run("missing.sock");
-            assert!(refused.contains("validator_signer_unreachable"), "{refused}");
+            assert!(
+                refused.contains("validator_signer_unreachable"),
+                "{refused}"
+            );
             assert_eq!(run("signer/batch.sock"), "missing --artifact-dir");
             assert!(std::env::var_os(postfiat_node::VALIDATOR_SIGNER_SOCKET_MODE_ENV).is_some());
             return;
@@ -602,6 +733,9 @@ mod validator_signer_socket_tests {
             .to_vec(),
         )
         .expect_err("both signers must be refused");
-        assert!(error.starts_with("validator_signer_flags_conflict"), "{error}");
+        assert!(
+            error.starts_with("validator_signer_flags_conflict"),
+            "{error}"
+        );
     }
 }

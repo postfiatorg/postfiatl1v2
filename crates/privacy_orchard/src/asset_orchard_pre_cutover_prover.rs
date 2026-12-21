@@ -1243,12 +1243,13 @@ fn v4_assign_poseidon_sources(
                 .iter()
                 .enumerate()
                 .map(|(row, source)| match source {
-                    V4PoseidonAssignedSource::Constant(value) => region.assign_advice_from_constant(
-                        || "poseidon constant input",
-                        config.advice[0],
-                        row,
-                        *value,
-                    ),
+                    V4PoseidonAssignedSource::Constant(value) => region
+                        .assign_advice_from_constant(
+                            || "poseidon constant input",
+                            config.advice[0],
+                            row,
+                            *value,
+                        ),
                     V4PoseidonAssignedSource::Cell { value, cell } => {
                         let assigned = region.assign_advice(
                             || "poseidon constrained input",
@@ -1550,7 +1551,9 @@ fn v4_synthesize_sinsemilla_commitment_from_assigned_subpieces(
                 Ok(subpiece.value())
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        if total_bits == 0 || total_bits % crate::asset_orchard_sinsemilla::ASSET_ORCHARD_SINSEMILLA_K != 0 {
+        if total_bits == 0
+            || total_bits % crate::asset_orchard_sinsemilla::ASSET_ORCHARD_SINSEMILLA_K != 0
+        {
             return Err(Error::Synthesis);
         }
         let piece = halo2_gadgets::sinsemilla::MessagePiece::from_subpieces(
@@ -1612,14 +1615,15 @@ fn v4_synthesize_sinsemilla_commitment_from_assigned_subpieces(
         )?;
         message_pieces.push(piece);
     }
-    let message = halo2_gadgets::sinsemilla::Message::from_pieces(
-        sinsemilla_chip.clone(),
-        message_pieces,
-    );
+    let message =
+        halo2_gadgets::sinsemilla::Message::from_pieces(sinsemilla_chip.clone(), message_pieces);
     let domain =
         halo2_gadgets::sinsemilla::CommitDomain::new(sinsemilla_chip, ecc_chip.clone(), &domain);
     let rcm = ScalarFixed::new(ecc_chip, layouter.namespace(|| "asset note rcm"), rcm)?;
-    let (cmx, _) =
-        domain.short_commit(layouter.namespace(|| commit_label.to_string()), message, rcm)?;
+    let (cmx, _) = domain.short_commit(
+        layouter.namespace(|| commit_label.to_string()),
+        message,
+        rcm,
+    )?;
     Ok(cmx)
 }

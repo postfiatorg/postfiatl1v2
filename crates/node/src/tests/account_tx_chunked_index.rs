@@ -41,7 +41,10 @@ fn commit_transfer(data_dir: &Path, to: &str) {
         certificate_file: None,
     })
     .expect("commit batch");
-    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
     fs::remove_file(batch_file).expect("remove batch file");
 }
 
@@ -80,7 +83,10 @@ fn scanned(data_dir: &Path, address: &str) -> Vec<AccountTxRow> {
 
 fn assert_served_from_index(data_dir: &Path, address: &str) -> AccountTxReport {
     let report = account_tx(query(data_dir, address)).expect("account tx");
-    assert!(report.index_used, "{address} not served from the index: {report:?}");
+    assert!(
+        report.index_used,
+        "{address} not served from the index: {report:?}"
+    );
     assert_eq!(report.archive_lookup_count, 0);
     assert_eq!(report.rows, scanned(data_dir, address), "{address}");
     report
@@ -246,7 +252,10 @@ fn a_full_rebuild_writes_the_same_chunks_as_appends_over_the_same_blocks() {
         rebuilt.keys().collect::<Vec<_>>()
     );
     for (path, bytes) in &followed {
-        assert!(rebuilt[path] == *bytes, "{path} differs after a full rebuild");
+        assert!(
+            rebuilt[path] == *bytes,
+            "{path} differs after a full rebuild"
+        );
     }
     let rebuilt_history = [faucet.as_str(), RECIPIENT_A, RECIPIENT_B, RECIPIENT_C]
         .map(|address| assert_served_from_index(&data_dir, address).rows);
@@ -276,7 +285,13 @@ fn a_restart_replays_the_last_block_without_duplicating_rows() {
     // Journal recovery at restart replays the append of the tip block.
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("genesis");
-    let tip = store.read_blocks().expect("blocks").blocks.last().cloned().expect("tip");
+    let tip = store
+        .read_blocks()
+        .expect("blocks")
+        .blocks
+        .last()
+        .cloned()
+        .expect("tip");
     let archive = store.read_batch_archive().expect("archive");
     let archive_entry = archive
         .find(&tip.header.batch_kind, &tip.header.batch_id)
@@ -300,7 +315,10 @@ fn a_restart_replays_the_last_block_without_duplicating_rows() {
     assert_eq!(index_files(&data_dir), after_replay);
 
     let status = index_status(&data_dir);
-    assert!(status.index_usable && status.disk_index_usable, "{status:?}");
+    assert!(
+        status.index_usable && status.disk_index_usable,
+        "{status:?}"
+    );
     for address in [faucet.as_str(), RECIPIENT_A, RECIPIENT_B, RECIPIENT_C] {
         assert_served_from_index(&data_dir, address);
     }
@@ -335,14 +353,19 @@ pub(super) fn write_v2_account_tx_index(data_dir: &Path) -> BTreeMap<String, Vec
         from.get_or_insert(block.header.height);
         to = Some(block.header.height);
         blocks += 1;
-        for row in account_tx_rows_for_block(false, None, block, &archive, &receipt_by_tx).expect("rows") {
+        for row in
+            account_tx_rows_for_block(false, None, block, &archive, &receipt_by_tx).expect("rows")
+        {
             rows += 1;
             accounts
                 .entry(row.from_address.clone())
                 .or_default()
                 .push(row.clone());
             if row.to_address != row.from_address {
-                accounts.entry(row.to_address.clone()).or_default().push(row);
+                accounts
+                    .entry(row.to_address.clone())
+                    .or_default()
+                    .push(row);
             }
         }
     }
@@ -370,8 +393,11 @@ pub(super) fn write_v2_account_tx_index(data_dir: &Path) -> BTreeMap<String, Vec
             "row_count": account_rows.len(),
             "rows": account_rows,
         }));
-        fs::write(shards.join(&shard_file), serde_json::to_vec_pretty(&shard).expect("shard"))
-            .expect("write v2 shard");
+        fs::write(
+            shards.join(&shard_file),
+            serde_json::to_vec_pretty(&shard).expect("shard"),
+        )
+        .expect("write v2 shard");
         entries.insert(
             address.clone(),
             serde_json::json!({
@@ -424,7 +450,10 @@ fn an_older_schema_index_is_reported_and_not_read_until_rebuilt() {
         status.reason.as_deref(),
         Some("unsupported account_tx index schema `postfiat-account-tx-index-v2`")
     );
-    assert!(status.disk_index_present && !status.disk_index_usable, "{status:?}");
+    assert!(
+        status.disk_index_present && !status.disk_index_usable,
+        "{status:?}"
+    );
     assert_eq!(
         status.disk_index_reason.as_deref(),
         Some("unsupported account_tx disk index schema `postfiat-account-tx-disk-index-v2`")
@@ -436,16 +465,25 @@ fn an_older_schema_index_is_reported_and_not_read_until_rebuilt() {
     // A commit does not extend the v2 index.
     commit_transfer(&data_dir, RECIPIENT_C);
     assert_eq!(index_files(&data_dir), v2_files);
-    assert!(!account_tx(query(&data_dir, RECIPIENT_C)).expect("account tx").index_used);
+    assert!(
+        !account_tx(query(&data_dir, RECIPIENT_C))
+            .expect("account tx")
+            .index_used
+    );
 
     // The build rebuilds it as v6, and the v2 shard files are gone.
     let rebuilt = build(&data_dir);
-    assert!(rebuilt.index_usable && rebuilt.disk_index_usable, "{rebuilt:?}");
+    assert!(
+        rebuilt.index_usable && rebuilt.disk_index_usable,
+        "{rebuilt:?}"
+    );
     let meta = json(&fs::read(data_dir.join(ACCOUNT_TX_DISK_INDEX_FILE)).expect("meta"));
     assert_eq!(meta["schema"], "postfiat-account-tx-disk-index-v6");
-    assert!(index_files(&data_dir).keys().all(|path| !path.ends_with(".json")
-        || !path.starts_with(ACCOUNT_TX_ACCOUNT_SHARDS_DIR)
-        || path.matches('/').count() == 2));
+    assert!(index_files(&data_dir)
+        .keys()
+        .all(|path| !path.ends_with(".json")
+            || !path.starts_with(ACCOUNT_TX_ACCOUNT_SHARDS_DIR)
+            || path.matches('/').count() == 2));
     for address in [RECIPIENT_A, RECIPIENT_B, RECIPIENT_C] {
         assert_served_from_index(&data_dir, address);
     }

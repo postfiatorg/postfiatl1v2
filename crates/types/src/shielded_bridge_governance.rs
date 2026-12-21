@@ -1314,8 +1314,10 @@ impl VaultBridgeRouteProfileActivationV1 {
             }
             (NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1, None, Some(state)) => {
                 state.validate()?;
-                if state.validator_era_floor.is_some_and(|floor| floor != state.latest_block_height
-                    || self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2) {
+                if state.validator_era_floor.is_some_and(|floor| {
+                    floor != state.latest_block_height
+                        || self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2
+                }) {
                     return Err("Arc eras require a bound bootstrap at the initial pin".into());
                 }
                 if state.deposit_refunds_enabled
@@ -1988,8 +1990,11 @@ impl GovernanceState {
         }
         let mut latest = None::<&VaultBridgeRouteProfileRecordV1>;
         for record in &self.vault_bridge_route_profiles {
-            if matches!(record.profile_hash.as_str(), solana_exit::PROFILE_HASH | solana_exit::TESTNET_PROFILE_HASH)
-                && solana_exit::registered(self).is_some_and(|(exit, _)| exit.profile_hash == record.profile_hash)
+            if matches!(
+                record.profile_hash.as_str(),
+                solana_exit::PROFILE_HASH | solana_exit::TESTNET_PROFILE_HASH
+            ) && solana_exit::registered(self)
+                .is_some_and(|(exit, _)| exit.profile_hash == record.profile_hash)
             {
                 continue;
             }
@@ -2297,15 +2302,11 @@ impl GovernanceState {
     }
 
     pub fn bridge_quorum_policy_v2_activation_height(&self) -> Option<u64> {
-        self.earliest_amendment_value(
-            GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT,
-        )
+        self.earliest_amendment_value(GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT)
     }
 
     pub fn bridge_cancel_v2_activation_height(&self) -> Option<u64> {
-        self.earliest_amendment_value(
-            GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT,
-        )
+        self.earliest_amendment_value(GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT)
     }
 
     pub fn navcoin_overlay_guardrails_v1_activation_height(&self) -> Option<u64> {
@@ -3572,14 +3573,20 @@ mod shielded_bridge_governance_tests {
         let mut g = Genesis::new("legacy");
         assert_eq!(fee_schedule_v1_activation_height(&g, &gov), None);
         assert!(!g.to_json().unwrap().contains("fee_schedule_v1"));
-        assert_eq!(Genesis::new_with_validator_count("legacy", 6).fee_schedule_v1_activation_height, None);
+        assert_eq!(
+            Genesis::new_with_validator_count("legacy", 6).fee_schedule_v1_activation_height,
+            None
+        );
         let fresh = Genesis::for_new_chain("new", 25);
         assert_eq!(fresh.fee_schedule_v1_activation_height, Some(1));
         assert_eq!(fresh.fastpay_pruning_v1_activation_height, Some(1));
         g.fee_schedule_v1_activation_height = Some(0);
         assert!(g.validate().is_err());
         for h in [0, 80, 40, 90] {
-            gov.apply(amendment(GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT, h));
+            gov.apply(amendment(
+                GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT,
+                h,
+            ));
         }
         assert_eq!(fee_schedule_v1_activation_height(&g, &gov), Some(40));
         g.fee_schedule_v1_activation_height = Some(60);

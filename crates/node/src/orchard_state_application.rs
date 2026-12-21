@@ -458,8 +458,7 @@ fn orchard_deposit_funding_binding_refusal(
     Ok((signed != expected).then(|| {
         (
             "orchard_deposit_binding_mismatch",
-            "Orchard deposit funding transfer is signed for a different Orchard action"
-                .to_string(),
+            "Orchard deposit funding transfer is signed for a different Orchard action".to_string(),
         )
     }))
 }
@@ -612,9 +611,14 @@ fn orchard_withdraw_amount_for_apply(
     verified: &VerifiedOrchardBundle,
     payload: &OrchardWithdrawActionPayload,
 ) -> io::Result<Result<OrchardWithdrawApplyPlan, Receipt>> {
-    if genesis.root_account_hash.is_some() && !postfiat_types::root_accounts::RootAddress::is_canonical(&payload.to) {
-        return Ok(Err(Receipt::rejected(orchard_action_receipt_id(genesis, action, verified, "invalid_recipient_address")?,
-            "invalid_recipient_address", "Orchard withdrawal requires a root account recipient")));
+    if genesis.root_account_hash.is_some()
+        && !postfiat_types::root_accounts::RootAddress::is_canonical(&payload.to)
+    {
+        return Ok(Err(Receipt::rejected(
+            orchard_action_receipt_id(genesis, action, verified, "invalid_recipient_address")?,
+            "invalid_recipient_address",
+            "Orchard withdrawal requires a root account recipient",
+        )));
     }
     if let Err(error) = validate_orchard_withdraw_payload(payload) {
         return Ok(Err(Receipt::rejected(
@@ -812,16 +816,11 @@ fn apply_verified_orchard_deposit_action_to_state(
     payload: &OrchardDepositActionPayload,
     binding_rule: OrchardDepositBindingRule,
 ) -> io::Result<Receipt> {
-    let plan = match orchard_deposit_amount_for_apply(
-        genesis,
-        action,
-        verified,
-        payload,
-        binding_rule,
-    )? {
-        Ok(plan) => plan,
-        Err(receipt) => return Ok(receipt),
-    };
+    let plan =
+        match orchard_deposit_amount_for_apply(genesis, action, verified, payload, binding_rule)? {
+            Ok(plan) => plan,
+            Err(receipt) => return Ok(receipt),
+        };
     if shielded
         .turnstile_events
         .iter()
@@ -843,7 +842,11 @@ fn apply_verified_orchard_deposit_action_to_state(
     // (`execute_transfer_with_compatibility`, `claim_rejected_transfer_fee`)
     // would refuse the non-canonical sink from
     // `recipient_format_activation_height` and reject every Orchard deposit.
-    let funding_receipt = execute_orchard_deposit_funding_transfer(genesis, &mut trial_ledger, &payload.funding_transfer);
+    let funding_receipt = execute_orchard_deposit_funding_transfer(
+        genesis,
+        &mut trial_ledger,
+        &payload.funding_transfer,
+    );
     if !funding_receipt.accepted {
         return Ok(Receipt::rejected(
             orchard_action_receipt_id(
@@ -1082,7 +1085,12 @@ fn apply_verified_asset_orchard_swap_action_to_state(
             "asset-orchard swap v1 requires fee 0",
         ));
     }
-    if has_duplicate_strings(verified.nullifiers.iter().map(|nullifier| nullifier.as_hex())) {
+    if has_duplicate_strings(
+        verified
+            .nullifiers
+            .iter()
+            .map(|nullifier| nullifier.as_hex()),
+    ) {
         return Ok(Receipt::rejected(
             asset_orchard_swap_receipt_id(genesis, action, verified, "duplicate_nullifier")?,
             "duplicate_nullifier",
@@ -1266,23 +1274,19 @@ fn validate_asset_orchard_swap_accounting(
         }
     }
     let input_sum =
-        asset_orchard_accounting_commitment_sum(&verified.accounting_inputs).map_err(
-            |error| {
-                (
-                    error.code(),
-                    format!("asset-orchard input accounting commitment sum failed: {error}"),
-                )
-            },
-        )?;
-    let output_sum =
-        asset_orchard_accounting_commitment_sum(&verified.accounting_outputs).map_err(
-            |error| {
-                (
-                    error.code(),
-                    format!("asset-orchard output accounting commitment sum failed: {error}"),
-                )
-            },
-        )?;
+        asset_orchard_accounting_commitment_sum(&verified.accounting_inputs).map_err(|error| {
+            (
+                error.code(),
+                format!("asset-orchard input accounting commitment sum failed: {error}"),
+            )
+        })?;
+    let output_sum = asset_orchard_accounting_commitment_sum(&verified.accounting_outputs)
+        .map_err(|error| {
+            (
+                error.code(),
+                format!("asset-orchard output accounting commitment sum failed: {error}"),
+            )
+        })?;
     if input_sum != output_sum {
         return Err((
             "asset_orchard_accounting_not_conserved",
@@ -1310,7 +1314,11 @@ fn validate_asset_orchard_accounting_record_set(
         // Points are parsed and summed by validate_asset_orchard_swap_accounting.
         return Ok(());
     }
-    if has_duplicate_strings(records.iter().map(|record| record.output_commitment.as_str())) {
+    if has_duplicate_strings(
+        records
+            .iter()
+            .map(|record| record.output_commitment.as_str()),
+    ) {
         return Err((
             "duplicate_asset_orchard_accounting_commitment",
             format!("asset-orchard {label} accounting records contain duplicate commitments"),
@@ -1381,13 +1389,12 @@ fn credit_asset_orchard_balance(
     {
         Some(index) => index,
         None => {
-            pool.asset_orchard_balances
-                .push(AssetOrchardAssetBalance {
-                    asset_id: asset_id.to_string(),
-                    ingress_total: 0,
-                    egress_total: 0,
-                    live_total: 0,
-                });
+            pool.asset_orchard_balances.push(AssetOrchardAssetBalance {
+                asset_id: asset_id.to_string(),
+                ingress_total: 0,
+                egress_total: 0,
+                live_total: 0,
+            });
             pool.asset_orchard_balances.len() - 1
         }
     };
@@ -1503,9 +1510,17 @@ fn asset_orchard_ingress_v1_state_payload(
         amount: payload.amount,
         output_commitment: &payload.output_commitment,
         encrypted_output: &payload.encrypted_output,
-        account_delivery: hash.map(|hash| postfiat_types::historical_asset_orchard_delivery(
-            hash, &payload.pool_id, &payload.asset_id, payload.amount, &payload.output_commitment,
-            &payload.encrypted_output, &payload.note)),
+        account_delivery: hash.map(|hash| {
+            postfiat_types::historical_asset_orchard_delivery(
+                hash,
+                &payload.pool_id,
+                &payload.asset_id,
+                payload.amount,
+                &payload.output_commitment,
+                &payload.encrypted_output,
+                &payload.note,
+            )
+        }),
         receipt_domain: "postfiat.privacy.asset_orchard_ingress_receipt.v1",
     }
 }
@@ -1521,9 +1536,17 @@ fn asset_orchard_ingress_v2_state_payload(
         amount: payload.amount,
         output_commitment: &payload.output_commitment,
         encrypted_output: &payload.encrypted_output,
-        account_delivery: hash.map(|hash| postfiat_types::asset_orchard_account_delivery(
-            hash, &payload.pool_id, &payload.asset_id, payload.amount, &payload.output_commitment,
-            &payload.encrypted_output, payload.commitment_opening.as_ref())),
+        account_delivery: hash.map(|hash| {
+            postfiat_types::asset_orchard_account_delivery(
+                hash,
+                &payload.pool_id,
+                &payload.asset_id,
+                payload.amount,
+                &payload.output_commitment,
+                &payload.encrypted_output,
+                payload.commitment_opening.as_ref(),
+            )
+        }),
         receipt_domain: "postfiat.privacy.asset_orchard_ingress_receipt.v2",
     }
 }
@@ -1571,11 +1594,7 @@ fn apply_asset_orchard_ingress_action_to_state(
             .any(|existing| existing == payload.output_commitment)
         {
             return Ok(Receipt::rejected(
-                asset_orchard_ingress_receipt_id(
-                    genesis,
-                    payload,
-                    "duplicate_output_commitment",
-                )?,
+                asset_orchard_ingress_receipt_id(genesis, payload, "duplicate_output_commitment")?,
                 "duplicate_output_commitment",
                 format!(
                     "AssetOrchard ingress output commitment `{}` already exists",
@@ -1822,11 +1841,14 @@ fn apply_asset_orchard_private_egress_action_to_state(
     };
     timing.payload_decode_ms = node_timing_elapsed_ms(stage_start);
 
-    let code = ledger.asset_definition(&payload.asset_id).map_or("", |a| a.code.as_str());
-    let association = postfiat_execution::shielded_funding::approved_tree(
-        genesis, code, payload, block_height,
-    );
-    let (verified_anchor, verified_nullifier) = if archived_pre_repin && matches!(association, Ok(None)) {
+    let code = ledger
+        .asset_definition(&payload.asset_id)
+        .map_or("", |a| a.code.as_str());
+    let association =
+        postfiat_execution::shielded_funding::approved_tree(genesis, code, payload, block_height);
+    let (verified_anchor, verified_nullifier) = if archived_pre_repin
+        && matches!(association, Ok(None))
+    {
         // The caller admits this only for an immutable chain/height/batch tuple
         // whose original certificate is verified by archive replay.  New and
         // non-allowlisted actions always execute the current proof verifier.
@@ -1894,13 +1916,24 @@ fn apply_asset_orchard_private_egress_action_to_state(
                 let mut second = payload.clone();
                 second.anchor.clone_from(&witness.root);
                 second.proof.clone_from(&witness.proof);
-                second.randomized_verification_key.clone_from(&witness.randomized_verification_key);
-                second.spend_authorization_signature.clone_from(&witness.spend_authorization_signature);
+                second
+                    .randomized_verification_key
+                    .clone_from(&witness.randomized_verification_key);
+                second
+                    .spend_authorization_signature
+                    .clone_from(&witness.spend_authorization_signature);
                 asset_orchard_private_egress_action_from_payload(&second).is_ok_and(|action| {
                     verify_serialized_asset_orchard_private_egress_action_for_execution(
-                        &action, &domain, &payload.to, &payload.asset_id, &payload.policy_id,
-                        &payload.disclosure_hash, true, false,
-                    ).is_ok_and(|proof| proof.nullifier == verified.nullifier)
+                        &action,
+                        &domain,
+                        &payload.to,
+                        &payload.asset_id,
+                        &payload.policy_id,
+                        &payload.disclosure_hash,
+                        true,
+                        false,
+                    )
+                    .is_ok_and(|proof| proof.nullifier == verified.nullifier)
                 })
             }
             _ => false,
@@ -1941,11 +1974,7 @@ fn apply_asset_orchard_private_egress_action_to_state(
     if !orchard_anchor_is_retained_for_apply(pool, verified_anchor.as_hex())? {
         timing.retained_anchor_check_ms = node_timing_elapsed_ms(stage_start);
         finish_receipt!(Receipt::rejected(
-            asset_orchard_private_egress_receipt_id(
-                genesis,
-                payload,
-                "unretained_orchard_anchor",
-            )?,
+            asset_orchard_private_egress_receipt_id(genesis, payload, "unretained_orchard_anchor",)?,
             "unretained_orchard_anchor",
             format!(
                 "AssetOrchard private egress anchor `{}` is not retained by pool state",
@@ -2148,8 +2177,7 @@ fn apply_asset_orchard_private_primary_action_to_state(
                 .to_string(),
         );
     }
-    let Some(route) = ledger.pftl_uniswap_route(&payload.route_id)
-    else {
+    let Some(route) = ledger.pftl_uniswap_route(&payload.route_id) else {
         return reject(
             "missing_pftl_uniswap_route",
             format!(
@@ -2161,8 +2189,7 @@ fn apply_asset_orchard_private_primary_action_to_state(
     let settlement_asset_id = route.settlement_asset_id.clone();
     let native_nav_asset_id = route.native_nav_asset_id.clone();
     let domain = orchard_authorizing_domain(genesis, &payload.pool_id)?;
-    let sound_circuits_active =
-        compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
     let verified_result = verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
         &action,
         &domain,
@@ -2322,12 +2349,12 @@ fn apply_asset_orchard_private_primary_action_to_state(
         )
         .and_then(|before| {
             before.verify_change(&SolanaExitAccounting::read(
-                    &genesis.chain_id,
-                    &trial_ledger,
-                    trial_shielded.asset_orchard_balances(),
-                    second,
-                )?)
-            });
+                &genesis.chain_id,
+                &trial_ledger,
+                trial_shielded.asset_orchard_balances(),
+                second,
+            )?)
+        });
         if let Err((code, message)) = result {
             return reject(code, message);
         }
@@ -2344,12 +2371,7 @@ fn apply_asset_orchard_private_primary_action_to_state(
     *ledger = trial_ledger;
     *shielded = trial_shielded;
     Ok(Receipt::accepted(
-        asset_orchard_private_primary_receipt_id(
-            genesis,
-            payload,
-            "accepted",
-            is_redeem,
-        )?,
+        asset_orchard_private_primary_receipt_id(genesis, payload, "accepted", is_redeem)?,
         private_primary_receipt_message(&payload.route_id, is_redeem),
     ))
 }
@@ -2513,10 +2535,16 @@ fn ensure_orchard_root_history_for_apply(pool: &mut OrchardPoolState) -> io::Res
     Ok(())
 }
 
-fn append_orchard_root_for_genesis(genesis: &Genesis, pool: &mut OrchardPoolState) -> io::Result<()> {
+fn append_orchard_root_for_genesis(
+    genesis: &Genesis,
+    pool: &mut OrchardPoolState,
+) -> io::Result<()> {
     append_orchard_current_root(pool)?;
     if genesis.orchard_resource_limits_v1 {
-        retain_recent_orchard_roots(pool, crate::lifecycle_queries::DEFAULT_ORCHARD_ROOT_RETENTION as usize);
+        retain_recent_orchard_roots(
+            pool,
+            crate::lifecycle_queries::DEFAULT_ORCHARD_ROOT_RETENTION as usize,
+        );
     }
     Ok(())
 }
@@ -2553,8 +2581,7 @@ fn orchard_pool_current_root(pool: &OrchardPoolState) -> io::Result<String> {
             )
         })?;
         let suffix = orchard_commitments_from_hexes(&pool.output_commitments[start..])?;
-        if let Ok(snapshot) =
-            orchard_frontier_snapshot_append_commitments(Some(&snapshot), &suffix)
+        if let Ok(snapshot) = orchard_frontier_snapshot_append_commitments(Some(&snapshot), &suffix)
         {
             return Ok(snapshot.root);
         }
@@ -2576,8 +2603,7 @@ fn update_orchard_frontier_cache_for_current_outputs(
             )
         })?;
         let suffix = orchard_commitments_from_hexes(&pool.output_commitments[start..])?;
-        if let Ok(snapshot) =
-            orchard_frontier_snapshot_append_commitments(Some(&snapshot), &suffix)
+        if let Ok(snapshot) = orchard_frontier_snapshot_append_commitments(Some(&snapshot), &suffix)
         {
             let cache = orchard_frontier_cache_from_snapshot(snapshot);
             pool.frontier_cache = Some(cache.clone());
@@ -2586,7 +2612,8 @@ fn update_orchard_frontier_cache_for_current_outputs(
     }
 
     let commitments = orchard_pool_commitments(pool)?;
-    let snapshot = orchard_frontier_snapshot_from_commitments(&commitments).map_err(invalid_data)?;
+    let snapshot =
+        orchard_frontier_snapshot_from_commitments(&commitments).map_err(invalid_data)?;
     let cache = orchard_frontier_cache_from_snapshot(snapshot);
     pool.frontier_cache = if cache.output_count == 0 {
         None
@@ -2631,9 +2658,7 @@ fn orchard_frontier_cache_matches_history(
         .is_some_and(|record| record.root == cache.root)
 }
 
-fn orchard_frontier_cache_from_snapshot(
-    snapshot: OrchardFrontierSnapshot,
-) -> OrchardFrontierCache {
+fn orchard_frontier_cache_from_snapshot(snapshot: OrchardFrontierSnapshot) -> OrchardFrontierCache {
     OrchardFrontierCache {
         output_count: snapshot.output_count,
         root: snapshot.root,

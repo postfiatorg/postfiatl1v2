@@ -106,22 +106,33 @@ fn transfer_fee_quote_sees_the_recipient_a_pending_transfer_creates() {
     let data_dir = init_devnet("postfiat-transfer-fee-quote-pending-recipient");
     let faucet = read_transfer_key_file(&data_dir, None).expect("faucet key");
 
-    let first = submit_faucet_transfer(&data_dir, RECIPIENT, AMOUNT).expect("first pending transfer");
+    let first =
+        submit_faucet_transfer(&data_dir, RECIPIENT, AMOUNT).expect("first pending transfer");
     assert_eq!(first.transfer.unsigned.sequence, 1);
 
     let quote = quote_faucet_transfer(&data_dir, &faucet.address);
-    assert_eq!(quote.sequence, 2, "the quote takes its sequence from the mempool");
+    assert_eq!(
+        quote.sequence, 2,
+        "the quote takes its sequence from the mempool"
+    );
     assert_eq!(quote.mempool_pending_for_sender, 1);
 
-    let second = submit_faucet_transfer(&data_dir, RECIPIENT, AMOUNT).expect("second pending transfer");
+    let second =
+        submit_faucet_transfer(&data_dir, RECIPIENT, AMOUNT).expect("second pending transfer");
     assert_eq!(second.transfer.unsigned.sequence, 2);
 
     let receipts = apply_pending(&data_dir, 2);
     assert_eq!(receipts.len(), 2, "{receipts:?}");
-    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
     let receipt = &receipts[1];
     assert_eq!(receipt.tx_id, second.tx_id);
-    assert_eq!(receipt.state_expansion_fee, 0, "sequence 1 created the recipient");
+    assert_eq!(
+        receipt.state_expansion_fee, 0,
+        "sequence 1 created the recipient"
+    );
 
     // Expected: the quote for sequence 2 describes the ledger sequence 2 runs on.
     assert_eq!(
@@ -176,14 +187,24 @@ fn transfer_fee_quote_counts_the_pending_debit_of_the_sender() {
     );
     // One transfer of AMOUNT with the 32 atom fee fits; a second one does not,
     // even at the 22 atom fee of an existing recipient.
-    assert!(remaining >= AMOUNT + 32 + ACCOUNT_RESERVE, "one transfer must fit");
-    assert!(remaining < 2 * AMOUNT + 32 + 22 + ACCOUNT_RESERVE, "two must not");
+    assert!(
+        remaining >= AMOUNT + 32 + ACCOUNT_RESERVE,
+        "one transfer must fit"
+    );
+    assert!(
+        remaining < 2 * AMOUNT + 32 + 22 + ACCOUNT_RESERVE,
+        "two must not"
+    );
 
-    let first = submit_faucet_transfer(&data_dir, RECIPIENT, AMOUNT).expect("first pending transfer");
+    let first =
+        submit_faucet_transfer(&data_dir, RECIPIENT, AMOUNT).expect("first pending transfer");
     assert_eq!(first.transfer.unsigned.sequence, 2);
 
     let quote = quote_faucet_transfer(&data_dir, &faucet.address);
-    assert_eq!(quote.sequence, 3, "the quote takes its sequence from the mempool");
+    assert_eq!(
+        quote.sequence, 3,
+        "the quote takes its sequence from the mempool"
+    );
     assert_eq!(quote.mempool_pending_for_sender, 1);
 
     let refused = submit_faucet_transfer(&data_dir, RECIPIENT, AMOUNT)
@@ -194,7 +215,10 @@ fn transfer_fee_quote_counts_the_pending_debit_of_the_sender() {
     );
 
     // Expected: the quote agrees with admission.
-    assert_eq!(quote.sender_balance, remaining - AMOUNT - first.transfer.unsigned.fee);
+    assert_eq!(
+        quote.sender_balance,
+        remaining - AMOUNT - first.transfer.unsigned.fee
+    );
     assert_eq!(quote.minimum_fee, 22, "sequence 2 creates the recipient");
     assert_eq!(
         quote.sender_balance_after_amount_and_fee,
@@ -311,13 +335,19 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
 
     let receipts = apply_pending(&data_dir, 10);
     assert_eq!(receipts.len(), 2, "{receipts:?}");
-    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
     let transfer_receipt = receipts
         .iter()
         .find(|receipt| receipt.tx_id == submitted.tx_id)
         .expect("transfer receipt");
     assert_eq!(
-        (transfer_receipt.state_expansion_fee, transfer_receipt.minimum_fee),
+        (
+            transfer_receipt.state_expansion_fee,
+            transfer_receipt.minimum_fee
+        ),
         (quote.state_expansion_fee, quote.minimum_fee),
         "the plain transfer created the recipient, as quoted"
     );
@@ -419,7 +449,10 @@ fn fee_quotes_start_from_the_ledger_admission_uses() {
         .is_none());
     let admission = admission_base_ledger(&store).expect("admission ledger");
     assert_eq!(
-        admission.account(&unwrapped_to).expect("unwrapped account").balance,
+        admission
+            .account(&unwrapped_to)
+            .expect("unwrapped account")
+            .balance,
         99
     );
 
@@ -533,8 +566,11 @@ fn fee_quotes_start_from_the_ledger_admission_uses() {
     let mut journal: serde_json::Value =
         serde_json::from_slice(&fs::read(&journal_path).expect("journal")).expect("journal json");
     journal["effects"][0]["retained_tip"]["height"] = 1_000.into();
-    atomic_write(&journal_path, serde_json::to_vec(&journal).expect("journal bytes"))
-        .expect("write journal");
+    atomic_write(
+        &journal_path,
+        serde_json::to_vec(&journal).expect("journal bytes"),
+    )
+    .expect("write journal");
     let leg = |owner: &str, recipient: &str| AtomicSwapQuoteLegInput {
         owner: owner.to_string(),
         recipient: recipient.to_string(),

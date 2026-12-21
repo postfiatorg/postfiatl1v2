@@ -20,7 +20,10 @@ mod receipt_pins {
     }
 
     fn input(id: &str) -> postfiat_types::OwnedObjectRef {
-        postfiat_types::OwnedObjectRef { id: id.to_string(), version: 1 }
+        postfiat_types::OwnedObjectRef {
+            id: id.to_string(),
+            version: 1,
+        }
     }
 
     /// Reveals at 111 and decides at 120 the transfer `order`, signed by Alice.
@@ -31,7 +34,12 @@ mod receipt_pins {
         ledger: &mut LedgerState,
         order: &postfiat_types::OwnedTransferOrderV3,
     ) -> String {
-        let revealed = run(ledger, &reveal_tx(&net.certificate(order, 0..5)), 111, post());
+        let revealed = run(
+            ledger,
+            &reveal_tx(&net.certificate(order, 0..5)),
+            111,
+            post(),
+        );
         assert!(revealed.accepted, "{revealed:?}");
         let decision = decision_tx(&net.signed(order, &net.alice.0), 120, Vec::new());
         let mut receipt = run(ledger, &decision, 120, post());
@@ -51,7 +59,9 @@ mod receipt_pins {
         let mut order = net.order(&net.bob, 2, 100, 110, 120);
         order.inputs = vec![input(ISSUED)];
         if fee > 0 {
-            ledger.owned_objects.push(object(net, FEE_OBJECT, "PFT", fee));
+            ledger
+                .owned_objects
+                .push(object(net, FEE_OBJECT, "PFT", fee));
             order.inputs.push(input(FEE_OBJECT));
         }
         order.outputs = vec![
@@ -79,7 +89,11 @@ mod receipt_pins {
             let net = net(6);
             let mut ledger = net.ledger.clone();
             let order = issued_order(&net, &mut ledger, fee);
-            assert_eq!(decide_transfer(&net, &mut ledger, &order), pinned, "fee {fee}");
+            assert_eq!(
+                decide_transfer(&net, &mut ledger, &order),
+                pinned,
+                "fee {fee}"
+            );
         }
     }
 }

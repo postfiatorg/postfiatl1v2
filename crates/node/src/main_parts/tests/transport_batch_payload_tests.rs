@@ -28,7 +28,9 @@ mod transport_batch_payload_tests {
             .expect("set consensus-v2 test RPC timeout");
         let mut request_line = serde_json::to_vec(request).expect("serialize test RPC request");
         request_line.push(b'\n');
-        stream.write_all(&request_line).expect("write test RPC request");
+        stream
+            .write_all(&request_line)
+            .expect("write test RPC request");
         let mut response_line = String::new();
         BufReader::new(stream)
             .read_line(&mut response_line)
@@ -80,7 +82,9 @@ mod transport_batch_payload_tests {
             let topology_file = topology_file.to_path_buf();
             let vote_dir = data_dir.join(format!("{round_label}-transport-votes"));
             let key_file = data_dir.join(VALIDATOR_KEYS_FILE);
-            let listener = listeners[index].try_clone().expect("clone reserved listener");
+            let listener = listeners[index]
+                .try_clone()
+                .expect("clone reserved listener");
             handles.push(std::thread::spawn(move || {
                 let shutdown_requested = std::sync::atomic::AtomicBool::new(false);
                 crate::transport_runtime::transport_validator_serve_inner(
@@ -145,11 +149,11 @@ mod transport_batch_payload_tests {
         .expect("read health local status");
         let (authenticated, required) =
             crate::transport_runtime::transport_authenticated_peer_health(
-            &data_dir,
-            &topology,
-            &local_status,
-            60_000,
-        )
+                &data_dir,
+                &topology,
+                &local_status,
+                60_000,
+            )
             .expect("authenticated persistent peer health");
         assert_eq!(authenticated, data_dirs.len() - 1);
         assert_eq!(required, data_dirs.len() - 1);
@@ -186,19 +190,18 @@ mod transport_batch_payload_tests {
                 .expect("validator service thread")
                 .expect("validator service");
             assert_eq!(report.connection_count, 2);
-            assert_eq!(
-                report.accepted_block_vote_count,
-                expected_block_vote_count
-            );
+            assert_eq!(report.accepted_block_vote_count, expected_block_vote_count);
             assert_eq!(report.accepted_health_count, 1);
             assert_eq!(report.accepted_batch_count, 1);
             assert!(report.rejected.is_empty(), "{:?}", report.rejected);
         }
         let statuses = data_dirs
             .iter()
-            .map(|data_dir| status(NodeOptions {
-                data_dir: data_dir.clone(),
-            }))
+            .map(|data_dir| {
+                status(NodeOptions {
+                    data_dir: data_dir.clone(),
+                })
+            })
             .collect::<io::Result<Vec<_>>>()
             .expect("fleet statuses");
         assert!(statuses.iter().all(|status| status.block_height == height));
@@ -264,15 +267,14 @@ mod transport_batch_payload_tests {
                 data_dir
             })
             .collect::<Vec<_>>();
-        let shared_keys = std::fs::read(data_dirs[0].join(VALIDATOR_KEYS_FILE))
-            .expect("shared validator keys");
+        let shared_keys =
+            std::fs::read(data_dirs[0].join(VALIDATOR_KEYS_FILE)).expect("shared validator keys");
         let key_file: ValidatorKeyFile =
             serde_json::from_slice(&shared_keys).expect("parse shared validator keys");
         let shared_registry = std::fs::read(data_dirs[0].join(VALIDATOR_REGISTRY_FILE))
             .expect("shared validator registry");
         for data_dir in data_dirs.iter().skip(1) {
-            std::fs::write(data_dir.join(VALIDATOR_KEYS_FILE), &shared_keys)
-                .expect("stage keys");
+            std::fs::write(data_dir.join(VALIDATOR_KEYS_FILE), &shared_keys).expect("stage keys");
             std::fs::write(data_dir.join(VALIDATOR_REGISTRY_FILE), &shared_registry)
                 .expect("stage registry");
         }
@@ -318,7 +320,8 @@ mod transport_batch_payload_tests {
                 .expect("protect isolated validator key");
         }
         let topology_file = root.join("topology.json");
-        let (base_port, listeners, rpc_listeners) = reserve_consensus_v2_test_ports(validator_count);
+        let (base_port, listeners, rpc_listeners) =
+            reserve_consensus_v2_test_ports(validator_count);
         write_consensus_v2_topology_with_block_clock(
             TopologyConsensusV2Options {
                 chain_id: "postfiat-consensus-v2-transport-test".to_string(),
@@ -333,8 +336,7 @@ mod transport_batch_payload_tests {
             block_clock_activation_height,
         )
         .expect("write topology");
-        let (_, validators) =
-            live_consensus_v2_context(&data_dirs[0]).expect("consensus context");
+        let (_, validators) = live_consensus_v2_context(&data_dirs[0]).expect("consensus context");
         ConsensusV2TransportFleet {
             root,
             data_dirs,
@@ -347,10 +349,8 @@ mod transport_batch_payload_tests {
         }
     }
 
-
     fn run_activated_consensus_v2_transport_failed_proposer(validator_count: usize) {
-        prewarm_shielded_verifier_cache("consensus v2 transport test")
-            .expect("prewarm verifier");
+        prewarm_shielded_verifier_cache("consensus v2 transport test").expect("prewarm verifier");
         let ConsensusV2TransportFleet {
             root,
             data_dirs,
@@ -362,12 +362,9 @@ mod transport_batch_payload_tests {
             key_file,
         } = consensus_v2_transport_fleet("consensus-v2-transport", validator_count, None);
 
-        let first_proposer = postfiat_ordering_fast::leader_for_view(
-            &validators.validator_ids(),
-            1,
-            0,
-        )
-        .expect("first proposer");
+        let first_proposer =
+            postfiat_ordering_fast::leader_for_view(&validators.validator_ids(), 1, 0)
+                .expect("first proposer");
         let first_index = validators
             .validator_ids()
             .iter()
@@ -416,12 +413,9 @@ mod transport_batch_payload_tests {
                     .expect("read timeout vote")
             })
             .collect::<Vec<_>>();
-        let recovery_proposer = postfiat_ordering_fast::leader_for_view(
-            &validators.validator_ids(),
-            2,
-            1,
-        )
-        .expect("recovery proposer");
+        let recovery_proposer =
+            postfiat_ordering_fast::leader_for_view(&validators.validator_ids(), 2, 1)
+                .expect("recovery proposer");
         let recovery_index = validators
             .validator_ids()
             .iter()
@@ -461,42 +455,45 @@ mod transport_batch_payload_tests {
             .try_clone()
             .expect("clone reserved recovery RPC listener");
         let recovery_rpc = std::thread::spawn(move || {
-            rpc_serve_inner(RpcServeOptions {
-                data_dir: recovery_data_dir.clone(),
-                spool_dir: recovery_data_dir.join("runtime/rpc-spool"),
-                ready_file: recovery_ready,
-                bind_host: "127.0.0.1".to_string(),
-                port: recovery_rpc_port,
-                max_requests: 1,
-                timeout_ms: 30_000,
-                child_timeout_ms: 30_000,
-                event_log: None,
-                allow_mempool_submit: false,
-                allow_mempool_submit_finality: true,
-                allow_orchard_batch_create: false,
-                allow_private_action_admission: false,
-                owned_lane_enabled: true,
-                finality_topology_file: recovery_topology,
-                finality_key_file: recovery_data_dir.join(VALIDATOR_KEYS_FILE),
-                finality_proposal_key_file: Some(recovery_data_dir.join(VALIDATOR_KEYS_FILE)),
-                finality_signer_socket: None,
-                finality_artifact_root: recovery_data_dir.join("finality-artifacts"),
-                finality_timeout_ms: 15_000,
-                finality_send_retries: 2,
-                finality_retry_backoff_ms: 50,
-                finality_vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
-                finality_quorum_early_full_propagation: false,
-                max_mempool_submit_per_peer: 4,
-                max_mempool_submit_total: 8,
-                max_orchard_batch_create_per_peer: 1,
-                max_orchard_batch_create_total: 1,
-                max_orchard_batch_create_concurrent: 1,
-                max_child_dispatch_concurrent: 8,
-                max_child_dispatch_per_peer: 4,
-                keep_alive: false,
-                rpc_profile: RpcServeProfile::Standard,
-                max_replica_lag_blocks: DEFAULT_MAX_REPLICA_LAG_BLOCKS,
-            }, Some(recovery_rpc_listener))
+            rpc_serve_inner(
+                RpcServeOptions {
+                    data_dir: recovery_data_dir.clone(),
+                    spool_dir: recovery_data_dir.join("runtime/rpc-spool"),
+                    ready_file: recovery_ready,
+                    bind_host: "127.0.0.1".to_string(),
+                    port: recovery_rpc_port,
+                    max_requests: 1,
+                    timeout_ms: 30_000,
+                    child_timeout_ms: 30_000,
+                    event_log: None,
+                    allow_mempool_submit: false,
+                    allow_mempool_submit_finality: true,
+                    allow_orchard_batch_create: false,
+                    allow_private_action_admission: false,
+                    owned_lane_enabled: true,
+                    finality_topology_file: recovery_topology,
+                    finality_key_file: recovery_data_dir.join(VALIDATOR_KEYS_FILE),
+                    finality_proposal_key_file: Some(recovery_data_dir.join(VALIDATOR_KEYS_FILE)),
+                    finality_signer_socket: None,
+                    finality_artifact_root: recovery_data_dir.join("finality-artifacts"),
+                    finality_timeout_ms: 15_000,
+                    finality_send_retries: 2,
+                    finality_retry_backoff_ms: 50,
+                    finality_vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
+                    finality_quorum_early_full_propagation: false,
+                    max_mempool_submit_per_peer: 4,
+                    max_mempool_submit_total: 8,
+                    max_orchard_batch_create_per_peer: 1,
+                    max_orchard_batch_create_total: 1,
+                    max_orchard_batch_create_concurrent: 1,
+                    max_child_dispatch_concurrent: 8,
+                    max_child_dispatch_per_peer: 4,
+                    keep_alive: false,
+                    rpc_profile: RpcServeProfile::Standard,
+                    max_replica_lag_blocks: DEFAULT_MAX_REPLICA_LAG_BLOCKS,
+                },
+                Some(recovery_rpc_listener),
+            )
             .expect("serve recovery finality RPC")
         });
         for _ in 0..500 {
@@ -505,7 +502,10 @@ mod transport_batch_payload_tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(recovery_ready_file.is_file(), "recovery RPC did not become ready");
+        assert!(
+            recovery_ready_file.is_file(),
+            "recovery RPC did not become ready"
+        );
         let parent = status(NodeOptions {
             data_dir: data_dirs[recovery_index].clone(),
         })
@@ -530,7 +530,11 @@ mod transport_batch_payload_tests {
                 .expect("signed timeout vote chunk");
         }
         let response = send_consensus_v2_test_rpc(recovery_rpc_port, &request);
-        assert!(response.ok, "recovery finality response: {:?}", response.error);
+        assert!(
+            response.ok,
+            "recovery finality response: {:?}",
+            response.error
+        );
         let report = response.result.expect("recovery finality result");
         assert_eq!(
             report["certified_sends_deferred"],
@@ -546,9 +550,7 @@ mod transport_batch_payload_tests {
             report["finality"]["receipt"]["accepted"],
             serde_json::Value::Bool(true)
         );
-        recovery_rpc
-            .join()
-            .expect("join recovery RPC");
+        recovery_rpc.join().expect("join recovery RPC");
         crate::transport_runtime::clear_transport_vote_stream_pool_for_test(&topology_file)
             .expect("close recovery persistent sessions");
         for handle in recovery_handles {
@@ -562,22 +564,23 @@ mod transport_batch_payload_tests {
         }
         let recovery_statuses = data_dirs
             .iter()
-            .map(|data_dir| status(NodeOptions {
-                data_dir: data_dir.clone(),
-            }))
+            .map(|data_dir| {
+                status(NodeOptions {
+                    data_dir: data_dir.clone(),
+                })
+            })
             .collect::<io::Result<Vec<_>>>()
             .expect("recovery statuses");
-        assert!(recovery_statuses.iter().all(|status| status.block_height == 2));
+        assert!(recovery_statuses
+            .iter()
+            .all(|status| status.block_height == 2));
         assert!(recovery_statuses.windows(2).all(|pair| {
             pair[0].block_tip_hash == pair[1].block_tip_hash
                 && pair[0].state_root == pair[1].state_root
         }));
-        let governance_proposer = postfiat_ordering_fast::leader_for_view(
-            &validators.validator_ids(),
-            3,
-            0,
-        )
-        .expect("governance proposer");
+        let governance_proposer =
+            postfiat_ordering_fast::leader_for_view(&validators.validator_ids(), 3, 0)
+                .expect("governance proposer");
         let governance_index = validators
             .validator_ids()
             .iter()
@@ -614,8 +617,10 @@ mod transport_batch_payload_tests {
                     std::fs::Permissions::from_mode(0o600),
                 )
                 .expect("protect isolated governance key");
-                let authorization_file =
-                    root.join(format!("{}.governance-authorization.json", key_record.node_id));
+                let authorization_file = root.join(format!(
+                    "{}.governance-authorization.json",
+                    key_record.node_id
+                ));
                 sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
                     data_dir: data_dirs[governance_index].clone(),
                     amendment_file: unsigned_amendment_file.clone(),
@@ -678,8 +683,8 @@ mod transport_batch_payload_tests {
             .iter()
             .find(|record| record.node_id == rotation_subject)
             .expect("previous rotation record");
-        let replacement_key = postfiat_crypto_provider::ml_dsa_65_keygen()
-            .expect("replacement validator key");
+        let replacement_key =
+            postfiat_crypto_provider::ml_dsa_65_keygen().expect("replacement validator key");
         let previous_entry = ValidatorRegistryEntry {
             node_id: previous_record.node_id.clone(),
             algorithm_id: previous_record.algorithm_id.clone(),
@@ -761,8 +766,10 @@ mod transport_batch_payload_tests {
                     std::fs::Permissions::from_mode(0o600),
                 )
                 .expect("protect isolated rotation key");
-                let authorization_file =
-                    root.join(format!("{}.rotation-authorization.json", key_record.node_id));
+                let authorization_file = root.join(format!(
+                    "{}.rotation-authorization.json",
+                    key_record.node_id
+                ));
                 sign_validator_registry_update_authorization(
                     ValidatorRegistryAuthorizationSignOptions {
                         data_dir: data_dirs[0].clone(),
@@ -913,12 +920,9 @@ mod transport_batch_payload_tests {
         }
         let (_, rotated_validators) =
             live_consensus_v2_context(&data_dirs[0]).expect("rotated consensus context");
-        let post_rotation_proposer = postfiat_ordering_fast::leader_for_view(
-            &rotated_validators.validator_ids(),
-            6,
-            0,
-        )
-        .expect("post-rotation proposer");
+        let post_rotation_proposer =
+            postfiat_ordering_fast::leader_for_view(&rotated_validators.validator_ids(), 6, 0)
+                .expect("post-rotation proposer");
         let post_rotation_index = rotated_validators
             .validator_ids()
             .iter()
@@ -968,12 +972,9 @@ mod transport_batch_payload_tests {
             .expect("pre-funding ledger")
             .account(&fresh_address)
             .is_none()));
-        let funding_proposer = postfiat_ordering_fast::leader_for_view(
-            &rotated_validators.validator_ids(),
-            7,
-            0,
-        )
-        .expect("fresh wallet funding proposer");
+        let funding_proposer =
+            postfiat_ordering_fast::leader_for_view(&rotated_validators.validator_ids(), 7, 0)
+                .expect("fresh wallet funding proposer");
         let funding_index = rotated_validators
             .validator_ids()
             .iter()
@@ -1002,12 +1003,9 @@ mod transport_batch_payload_tests {
             2,
         );
 
-        let deposit_proposer = postfiat_ordering_fast::leader_for_view(
-            &rotated_validators.validator_ids(),
-            8,
-            0,
-        )
-        .expect("owned deposit proposer");
+        let deposit_proposer =
+            postfiat_ordering_fast::leader_for_view(&rotated_validators.validator_ids(), 8, 0)
+                .expect("owned deposit proposer");
         let deposit_index = rotated_validators
             .validator_ids()
             .iter()
@@ -1019,9 +1017,9 @@ mod transport_batch_payload_tests {
         let deposit_private_key = fresh_key.private_key;
         let deposit_genesis_hash: [u8; 48] =
             hex_to_bytes(&postfiat_execution::genesis_hash(&deposit_genesis))
-            .expect("deposit genesis hash")
-            .try_into()
-            .expect("deposit genesis hash length");
+                .expect("deposit genesis hash")
+                .try_into()
+                .expect("deposit genesis hash length");
         let before_deposit = deposit_store.read_ledger().expect("pre-deposit ledger");
         let before_deposit_balance = before_deposit
             .account(&fresh_address)
@@ -1065,11 +1063,9 @@ mod transport_batch_payload_tests {
                 signed: signed_deposit,
             },
         };
-        let deposit_entry = admit_fastlane_primary_to_mempool(
-            &data_dirs[deposit_index],
-            deposit_transaction,
-        )
-        .expect("admit owned deposit");
+        let deposit_entry =
+            admit_fastlane_primary_to_mempool(&data_dirs[deposit_index], deposit_transaction)
+                .expect("admit owned deposit");
         let deposit_batch = root.join("height-8-owned-deposit.batch.json");
         create_mempool_batch(MempoolBatchOptions {
             data_dir: data_dirs[deposit_index].clone(),
@@ -1101,20 +1097,23 @@ mod transport_batch_payload_tests {
             assert_eq!(receipt.code, "owned_deposit_applied");
             assert_eq!(receipt.fee_burned, DEPOSIT_FEE);
             let ledger = store.read_ledger().expect("post-deposit ledger");
-            let account = ledger
-                .account(&fresh_address)
-                .expect("post-deposit source");
+            let account = ledger.account(&fresh_address).expect("post-deposit source");
             assert_eq!(account.balance, before_deposit_balance - 40 - DEPOSIT_FEE);
             assert_eq!(ledger.owned_objects.len(), before_owned_count + 1);
             let owned = ledger.owned_objects.last().expect("deposited object");
             assert_eq!(owned.value, 40);
             assert_eq!(owned.asset, "PFT");
-            assert_eq!(account.balance + owned.value + DEPOSIT_FEE, before_deposit_balance);
-            assert!(verify_blocks(NodeOptions {
-                data_dir: data_dir.clone(),
-            })
-            .expect("post-deposit v2 chain replay")
-            .verified);
+            assert_eq!(
+                account.balance + owned.value + DEPOSIT_FEE,
+                before_deposit_balance
+            );
+            assert!(
+                verify_blocks(NodeOptions {
+                    data_dir: data_dir.clone(),
+                })
+                .expect("post-deposit v2 chain replay")
+                .verified
+            );
         }
         std::fs::remove_dir_all(root).expect("cleanup transport test");
     }
@@ -1320,7 +1319,10 @@ mod transport_batch_payload_tests {
     ) -> TransportValidatorServeReport {
         let deadline = Instant::now() + Duration::from_secs(120);
         while !handle.is_finished() {
-            assert!(Instant::now() < deadline, "validator service did not finish");
+            assert!(
+                Instant::now() < deadline,
+                "validator service did not finish"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         handle
@@ -1714,7 +1716,8 @@ mod transport_batch_payload_tests {
         }
 
         let topology_file = root.join("topology.json");
-        let (base_port, listeners, _rpc_listeners) = reserve_consensus_v2_test_ports(validator_count);
+        let (base_port, listeners, _rpc_listeners) =
+            reserve_consensus_v2_test_ports(validator_count);
         write_consensus_v2_topology(TopologyConsensusV2Options {
             chain_id: "postfiat-remote-proposer-test".to_string(),
             validators: validator_count as u32,
@@ -1726,11 +1729,9 @@ mod transport_batch_payload_tests {
             storage_activation_height: None,
         })
         .expect("write topology");
-        let (_, validators) =
-            live_consensus_v2_context(&data_dirs[0]).expect("consensus context");
-        let proposer =
-            postfiat_ordering_fast::leader_for_view(&validators.validator_ids(), 1, 0)
-                .expect("height-1 leader");
+        let (_, validators) = live_consensus_v2_context(&data_dirs[0]).expect("consensus context");
+        let proposer = postfiat_ordering_fast::leader_for_view(&validators.validator_ids(), 1, 0)
+            .expect("height-1 leader");
         let proposer_index = validators
             .validator_ids()
             .iter()
@@ -1760,13 +1761,8 @@ mod transport_batch_payload_tests {
             data_dir: collector_dir.clone(),
         })
         .expect("collector status");
-        transport_authenticated_peer_health(
-            &collector_dir,
-            &topology,
-            &local_status,
-            15_000,
-        )
-        .expect("authenticated peer health");
+        transport_authenticated_peer_health(&collector_dir, &topology, &local_status, 15_000)
+            .expect("authenticated peer health");
         let processed_dir = root.join("processed");
         let processed_batch = processed_dir.join(
             batch_file
@@ -1837,7 +1833,8 @@ mod transport_batch_payload_tests {
         );
         let processed_certificate = processed_dir.join("height-1.certificate.json");
         assert!(processed_certificate.exists());
-        clear_transport_vote_stream_pool_for_test(&topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&topology_file)
+            .expect("close persistent streams");
         for (index, handle) in handles.into_iter().enumerate() {
             let node_index = if index < collector_index {
                 index
@@ -1859,9 +1856,11 @@ mod transport_batch_payload_tests {
         }
         let statuses = data_dirs
             .iter()
-            .map(|data_dir| status(NodeOptions {
-                data_dir: data_dir.clone(),
-            }))
+            .map(|data_dir| {
+                status(NodeOptions {
+                    data_dir: data_dir.clone(),
+                })
+            })
             .collect::<io::Result<Vec<_>>>()
             .expect("fleet statuses");
         assert!(statuses.iter().all(|status| status.block_height == 1));
@@ -1906,10 +1905,9 @@ mod transport_batch_payload_tests {
             .and_then(|listener| listener.local_addr())
             .expect("pick a closed port")
             .port();
-        let mut topology_json: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(&fleet.topology_file).expect("read topology"),
-        )
-        .expect("parse topology");
+        let mut topology_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fleet.topology_file).expect("read topology"))
+                .expect("parse topology");
         let proposer_peer = topology_json["peers"]
             .as_array_mut()
             .expect("topology peers")
@@ -1974,7 +1972,8 @@ mod transport_batch_payload_tests {
                 required_parent: None,
             })
             .expect("default round must not depend on a send to its own validator");
-        clear_transport_vote_stream_pool_for_test(&fleet.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fleet.topology_file)
+            .expect("close persistent streams");
         for handle in handles {
             let service = handle
                 .join()
@@ -1998,7 +1997,11 @@ mod transport_batch_payload_tests {
             report.send_failures
         );
         assert!(report.local_apply_verified);
-        assert!(report.send_failures.is_empty(), "{:?}", report.send_failures);
+        assert!(
+            report.send_failures.is_empty(),
+            "{:?}",
+            report.send_failures
+        );
         assert_eq!(report.sends.len(), fleet.data_dirs.len() - 1);
         assert!(report.sends.iter().all(|send| send.to != proposer));
         assert!(report
@@ -2009,9 +2012,11 @@ mod transport_batch_payload_tests {
         let statuses = fleet
             .data_dirs
             .iter()
-            .map(|data_dir| status(NodeOptions {
-                data_dir: data_dir.clone(),
-            }))
+            .map(|data_dir| {
+                status(NodeOptions {
+                    data_dir: data_dir.clone(),
+                })
+            })
             .collect::<io::Result<Vec<_>>>()
             .expect("fleet statuses");
         assert_eq!(statuses[proposer_index].block_height, 1);
@@ -2044,7 +2049,9 @@ mod transport_batch_payload_tests {
                     }
                     Err(_) => break,
                 };
-                client.set_nonblocking(false).expect("blocking proxy client");
+                client
+                    .set_nonblocking(false)
+                    .expect("blocking proxy client");
                 let Ok(upstream) = TcpStream::connect(("127.0.0.1", upstream_port)) else {
                     continue;
                 };
@@ -2098,7 +2105,9 @@ mod transport_batch_payload_tests {
                     }
                     Err(_) => break,
                 };
-                stream.set_nonblocking(false).expect("blocking refusing stream");
+                stream
+                    .set_nonblocking(false)
+                    .expect("blocking refusing stream");
                 let mut request = String::new();
                 if BufReader::new(stream.try_clone().expect("clone refusing stream"))
                     .read_line(&mut request)
@@ -2169,10 +2178,9 @@ mod transport_batch_payload_tests {
             .and_then(|listener| listener.local_addr())
             .expect("pick a closed port")
             .port();
-        let mut topology_json: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(&fleet.topology_file).expect("read topology"),
-        )
-        .expect("parse topology");
+        let mut topology_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fleet.topology_file).expect("read topology"))
+                .expect("parse topology");
         for peer in topology_json["peers"]
             .as_array_mut()
             .expect("topology peers")
@@ -2269,7 +2277,8 @@ mod transport_batch_payload_tests {
             .expect("round with one refusing, one silent and one late validator");
         assert!(report.round_ok, "send_failures={:?}", report.send_failures);
         crate::transport_runtime::wait_for_pending_block_vote_records();
-        clear_transport_vote_stream_pool_for_test(&fleet.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fleet.topology_file)
+            .expect("close persistent streams");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         for handle in handles {
             let _ = handle.join();
@@ -2316,7 +2325,11 @@ mod transport_batch_payload_tests {
                 continue;
             }
             assert_eq!(entry.outcome, BlockVoteOutcome::Accepted, "{entry:?}");
-            assert_eq!(entry.answered_after_quorum, entry.validator == late, "{entry:?}");
+            assert_eq!(
+                entry.answered_after_quorum,
+                entry.validator == late,
+                "{entry:?}"
+            );
             let certificate_vote = certificate
                 .certificate
                 .votes
@@ -2396,10 +2409,9 @@ mod transport_batch_payload_tests {
             .port();
         let proxy_port =
             spawn_delayed_transport_proxy(late_port, Duration::from_millis(1_000), stop.clone());
-        let mut topology_json: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(&fleet.topology_file).expect("read topology"),
-        )
-        .expect("parse topology");
+        let mut topology_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fleet.topology_file).expect("read topology"))
+                .expect("parse topology");
         for peer in topology_json["peers"]
             .as_array_mut()
             .expect("topology peers")
@@ -2498,13 +2510,17 @@ mod transport_batch_payload_tests {
             .expect("round with one hanging and one late validator");
         // Only the send to the validator that never answers fails.
         assert!(
-            report.send_failures.iter().all(|failure| failure.to == hanging),
+            report
+                .send_failures
+                .iter()
+                .all(|failure| failure.to == hanging),
             "send_failures={:?}",
             report.send_failures
         );
         let round_elapsed = round_start.elapsed();
         crate::transport_runtime::wait_for_pending_block_vote_records();
-        clear_transport_vote_stream_pool_for_test(&fleet.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fleet.topology_file)
+            .expect("close persistent streams");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         for handle in handles {
             let _ = handle.join();
@@ -2534,7 +2550,10 @@ mod transport_batch_payload_tests {
             "a vote after the quorum and inside the deadline: {late_entry:?}"
         );
         assert!(late_entry.answered_after_quorum, "{late_entry:?}");
-        assert!(late_entry.vote_id.as_deref().is_some_and(|id| !id.is_empty()));
+        assert!(late_entry
+            .vote_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty()));
         let hanging_entry = entry(&hanging);
         assert_eq!(
             serde_json::to_value(hanging_entry.outcome).expect("outcome"),
@@ -2578,10 +2597,22 @@ mod transport_batch_payload_tests {
             duration_ms,
         };
         let observations = [
-            ("validator-1", observation(BlockVoteOutcome::Accepted, Some("vote-1"), 900.0)),
-            ("validator-2", observation(BlockVoteOutcome::Accepted, Some("vote-2"), 1_100.0)),
-            ("validator-3", observation(BlockVoteOutcome::Accepted, Some("vote-3"), 2_500.0)),
-            ("validator-4", observation(BlockVoteOutcome::Accepted, Some("vote-4"), 4_600.0)),
+            (
+                "validator-1",
+                observation(BlockVoteOutcome::Accepted, Some("vote-1"), 900.0),
+            ),
+            (
+                "validator-2",
+                observation(BlockVoteOutcome::Accepted, Some("vote-2"), 1_100.0),
+            ),
+            (
+                "validator-3",
+                observation(BlockVoteOutcome::Accepted, Some("vote-3"), 2_500.0),
+            ),
+            (
+                "validator-4",
+                observation(BlockVoteOutcome::Accepted, Some("vote-4"), 4_600.0),
+            ),
         ]
         .into_iter()
         .map(|(validator, observation)| (validator.to_string(), observation))
@@ -2619,14 +2650,35 @@ mod transport_batch_payload_tests {
                 entry.answered_after_quorum,
             )
         };
-        assert_eq!(outcome("validator-2"), (serde_json::json!("accepted"), Some("vote-2".to_string()), false));
-        assert_eq!(outcome("validator-3"), (serde_json::json!("accepted"), Some("vote-3".to_string()), false));
+        assert_eq!(
+            outcome("validator-2"),
+            (
+                serde_json::json!("accepted"),
+                Some("vote-2".to_string()),
+                false
+            )
+        );
+        assert_eq!(
+            outcome("validator-3"),
+            (
+                serde_json::json!("accepted"),
+                Some("vote-3".to_string()),
+                false
+            )
+        );
         assert_eq!(
             outcome("validator-4"),
-            (serde_json::json!("late_after_deadline"), Some("vote-4".to_string()), true),
+            (
+                serde_json::json!("late_after_deadline"),
+                Some("vote-4".to_string()),
+                true
+            ),
             "an answer after the deadline that the writer still sees"
         );
-        assert_eq!(outcome("validator-5"), (serde_json::json!("no_answer"), None, false));
+        assert_eq!(
+            outcome("validator-5"),
+            (serde_json::json!("no_answer"), None, false)
+        );
         std::fs::remove_dir_all(&data_dir).expect("cleanup");
     }
 
@@ -2657,16 +2709,35 @@ mod transport_batch_payload_tests {
             }
         };
         let observations = [
-            ("validator-1", observation(BlockVoteOutcome::Accepted, Some("vote-1"), None, 900.0)),
-            ("validator-2", observation(BlockVoteOutcome::Accepted, Some("vote-2"), None, 1_100.0)),
-            ("validator-3", observation(BlockVoteOutcome::Accepted, Some("vote-3"), None, 2_500.0)),
+            (
+                "validator-1",
+                observation(BlockVoteOutcome::Accepted, Some("vote-1"), None, 900.0),
+            ),
+            (
+                "validator-2",
+                observation(BlockVoteOutcome::Accepted, Some("vote-2"), None, 1_100.0),
+            ),
+            (
+                "validator-3",
+                observation(BlockVoteOutcome::Accepted, Some("vote-3"), None, 2_500.0),
+            ),
             (
                 "validator-4",
-                observation(BlockVoteOutcome::Refused, None, Some("block_view_is_stale"), 4_600.0),
+                observation(
+                    BlockVoteOutcome::Refused,
+                    None,
+                    Some("block_view_is_stale"),
+                    4_600.0,
+                ),
             ),
             (
                 "validator-5",
-                observation(BlockVoteOutcome::Refused, None, Some("block_view_is_stale"), 3_200.0),
+                observation(
+                    BlockVoteOutcome::Refused,
+                    None,
+                    Some("block_view_is_stale"),
+                    3_200.0,
+                ),
             ),
         ]
         .into_iter()
@@ -2707,15 +2778,26 @@ mod transport_batch_payload_tests {
         };
         assert_eq!(
             outcome("validator-5"),
-            (serde_json::json!("refused"), Some("block_view_is_stale".to_string()), true),
+            (
+                serde_json::json!("refused"),
+                Some("block_view_is_stale".to_string()),
+                true
+            ),
             "a refusal inside the deadline"
         );
         assert_eq!(
             outcome("validator-4"),
-            (serde_json::json!("refused"), Some("block_view_is_stale".to_string()), true),
+            (
+                serde_json::json!("refused"),
+                Some("block_view_is_stale".to_string()),
+                true
+            ),
             "a refusal after the deadline that the writer still sees"
         );
-        assert_eq!(outcome("validator-6"), (serde_json::json!("no_answer"), None, false));
+        assert_eq!(
+            outcome("validator-6"),
+            (serde_json::json!("no_answer"), None, false)
+        );
         std::fs::remove_dir_all(&data_dir).expect("cleanup");
     }
 
@@ -2759,7 +2841,8 @@ mod transport_batch_payload_tests {
             );
             // Counted before the reply is written, so a round that saw the
             // reply always finds it counted.
-            self.passed_on.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.passed_on
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn passed_on(&self) -> usize {
@@ -2941,13 +3024,14 @@ mod transport_batch_payload_tests {
                         let earlier = phase.map(|phase| {
                             requests[phase].fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                         });
-                        let since_first = phase.map(|phase| {
-                            first_requests[phase].get_or_init(Instant::now).elapsed()
-                        });
+                        let since_first = phase
+                            .map(|phase| first_requests[phase].get_or_init(Instant::now).elapsed());
                         let action = match configured {
                             ProxyVote::RefuseFirst if earlier == Some(0) => ProxyVote::Refuse,
                             ProxyVote::RefuseFirst => ProxyVote::Forward(Duration::ZERO),
-                            ProxyVote::RefuseFor(lag) if since_first.is_some_and(|since| since < lag) => {
+                            ProxyVote::RefuseFor(lag)
+                                if since_first.is_some_and(|since| since < lag) =>
+                            {
                                 ProxyVote::Refuse
                             }
                             ProxyVote::RefuseFor(_) => ProxyVote::Forward(Duration::ZERO),
@@ -2978,7 +3062,9 @@ mod transport_batch_payload_tests {
                                 upstream_stream = None;
                                 Duration::ZERO
                             }
-                            ProxyVote::RefuseFirst | ProxyVote::RefuseFor(_) | ProxyVote::Hold(_) => {
+                            ProxyVote::RefuseFirst
+                            | ProxyVote::RefuseFor(_)
+                            | ProxyVote::Hold(_) => {
                                 unreachable!()
                             }
                         };
@@ -3009,8 +3095,8 @@ mod transport_batch_payload_tests {
                         if matches!(action, ProxyVote::CorruptV2Signature(_)) {
                             let mut reply: serde_json::Value =
                                 serde_json::from_str(&response).expect("vote reply json");
-                            if let Some(signature) = reply
-                                .pointer_mut("/consensus_v2_vote/signature/signature_hex")
+                            if let Some(signature) =
+                                reply.pointer_mut("/consensus_v2_vote/signature/signature_hex")
                             {
                                 let hex = signature.as_str().expect("signature hex");
                                 let flipped = if hex.starts_with('0') { "1" } else { "0" };
@@ -3044,7 +3130,9 @@ mod transport_batch_payload_tests {
                         }
                         if matches!(
                             action,
-                            ProxyVote::Refuse | ProxyVote::RefuseConflicting | ProxyVote::RefuseConnection
+                            ProxyVote::Refuse
+                                | ProxyVote::RefuseConflicting
+                                | ProxyVote::RefuseConnection
                         ) {
                             return;
                         }
@@ -3246,7 +3334,11 @@ mod transport_batch_payload_tests {
     }
 
     /// Transport validator service for one validator of the vote phase fixture.
-    fn spawn_vote_phase_validator(data_dir: PathBuf, topology_file: PathBuf, listener: TcpListener) {
+    fn spawn_vote_phase_validator(
+        data_dir: PathBuf,
+        topology_file: PathBuf,
+        listener: TcpListener,
+    ) {
         std::thread::spawn(move || {
             let shutdown_requested = std::sync::atomic::AtomicBool::new(false);
             crate::transport_runtime::transport_validator_serve_inner(
@@ -3414,8 +3506,8 @@ mod transport_batch_payload_tests {
         let lock = std::sync::Arc::clone(&mempool_mutation_lock);
         let round_start = Instant::now();
         // A test that makes outgoing request threads fail asks it here.
-        let client_threads = crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
-            .with(std::cell::Cell::get);
+        let client_threads =
+            crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST.with(std::cell::Cell::get);
         let round: RoundHandle = std::thread::spawn(move || {
             crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
                 .with(|left| left.set(client_threads));
@@ -3474,12 +3566,18 @@ mod transport_batch_payload_tests {
         // A refusal may be a peer that is not ready yet, so it is asked again
         // past the retry budget until the phase deadline ends the round.
         assert!(
-            refusing.iter().all(|requests| *requests > UNIT_SEND_RETRIES + 1),
+            refusing
+                .iter()
+                .all(|requests| *requests > UNIT_SEND_RETRIES + 1),
             "a refused prepare vote was not asked past the retry budget: {refusing:?} {error}"
         );
-        assert!(elapsed >= Duration::from_secs(19), "phase ended early: {elapsed:?}");
+        assert!(
+            elapsed >= Duration::from_secs(19),
+            "phase ended early: {elapsed:?}"
+        );
         assert!(!fixture.artifact_dir.join("block-certificate.json").exists());
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// Six validators, quorum 5, every peer silent: the system refuses three
@@ -3494,10 +3592,11 @@ mod transport_batch_payload_tests {
         let silent = ProxyVote::Silent;
         let fixture = vote_phase_round_fixture(
             "vote-no-thread",
-            &(1..=5).map(|index| (index, silent, silent)).collect::<Vec<_>>(),
+            &(1..=5)
+                .map(|index| (index, silent, silent))
+                .collect::<Vec<_>>(),
         );
-        crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
-            .with(|left| left.set(Some(2)));
+        crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST.with(|left| left.set(Some(2)));
         let (result, elapsed, _) = run_vote_phase_round(
             &fixture,
             UNIT_TIMEOUT_MS,
@@ -3515,7 +3614,8 @@ mod transport_batch_payload_tests {
             elapsed < Duration::from_secs(10),
             "the round waited {elapsed:?} for vote requests that never started: {error}"
         );
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// A `connection` rejection (the peer's service at its open-connection
@@ -3562,8 +3662,12 @@ mod transport_batch_payload_tests {
             refused.iter().all(|requests| *requests <= at_most),
             "a connection refusal was asked again within 1 s: {refused:?} in {elapsed:?}"
         );
-        assert!(elapsed >= Duration::from_secs(19), "phase ended early: {elapsed:?}");
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        assert!(
+            elapsed >= Duration::from_secs(19),
+            "phase ended early: {elapsed:?}"
+        );
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// Six validators, quorum 5, one silent: the round needs a lagging peer
@@ -3598,7 +3702,8 @@ mod transport_batch_payload_tests {
         assert!(round.certification.round_ok);
         assert!(lagging > UNIT_SEND_RETRIES + 1, "{lagging}");
         assert!(elapsed >= Duration::from_secs(8) && elapsed < Duration::from_secs(19));
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// Two permanent refusals and one silent peer: four remote votes are
@@ -3648,7 +3753,8 @@ mod transport_batch_payload_tests {
         if phase == 0 {
             assert!(!fixture.artifact_dir.join("block-certificate.json").exists());
         }
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     #[test]
@@ -3696,8 +3802,12 @@ mod transport_batch_payload_tests {
         assert!(lock_free);
         assert!(round.certification.round_ok);
         assert!(lagging.iter().any(|requests| *requests > 1));
-        assert!(fixture.artifact_dir.join("block-certificate.json").is_file());
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        assert!(fixture
+            .artifact_dir
+            .join("block-certificate.json")
+            .is_file());
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     #[test]
@@ -3737,7 +3847,8 @@ mod transport_batch_payload_tests {
         let certificate_file = fixture.artifact_dir.join("block-certificate.json");
         assert!(certificate_qc_voters(&certificate_file, "precommit_qc")
             .contains(&format!("validator-{busy}")));
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// The record of an early-quorum v2 round (`fixture` validators, proposer
@@ -3791,7 +3902,10 @@ mod transport_batch_payload_tests {
         assert!(round.certification.round_ok);
         let record = v2_round_vote_record(&fixture);
         let name = |offset: usize| {
-            format!("validator-{}", (fixture.proposer_index + offset) % validator_count)
+            format!(
+                "validator-{}",
+                (fixture.proposer_index + offset) % validator_count
+            )
         };
         let validators = record
             .entries
@@ -3850,7 +3964,11 @@ mod transport_batch_payload_tests {
             10,
             &[
                 (1, ProxyVote::CorruptV2Signature(Duration::ZERO), forward),
-                (3, ProxyVote::CorruptV2Signature(Duration::from_secs(3)), forward),
+                (
+                    3,
+                    ProxyVote::CorruptV2Signature(Duration::from_secs(3)),
+                    forward,
+                ),
             ],
         );
         // No retries, so both rejected replies end well before the record
@@ -3925,7 +4043,8 @@ mod transport_batch_payload_tests {
         let omitting = format!("validator-{}", fixture.proxied[0].0);
         let certificate_file = fixture.artifact_dir.join("block-certificate.json");
         assert!(!certificate_qc_voters(&certificate_file, "prepare_qc").contains(&omitting));
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     #[test]
@@ -3980,9 +4099,13 @@ mod transport_batch_payload_tests {
                 .expect("cached result json");
         let result = response.result.as_ref().expect("finality result");
         for key in ["schema", "batch_id", "certificate"] {
-            assert!(cached[key] == result[key], "cached result differs at `{key}`");
+            assert!(
+                cached[key] == result[key],
+                "cached result differs at `{key}`"
+            );
         }
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     #[test]
@@ -4028,7 +4151,8 @@ mod transport_batch_payload_tests {
             "silent peers were asked again after the deadline"
         );
         assert!(!fixture.artifact_dir.join("block-certificate.json").exists());
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     #[test]
@@ -4060,7 +4184,8 @@ mod transport_batch_payload_tests {
             .expect_err("two silent peers leave the round below quorum");
         assert!(lock_free);
         assert!(elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(10));
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     #[test]
@@ -4090,7 +4215,8 @@ mod transport_batch_payload_tests {
             .expect("a 22 s vote is inside the configured 30 s timeout");
         assert!(report.round_ok, "{:?}", report.send_failures);
         assert!(elapsed >= Duration::from_secs(22));
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// The wallet proxy's rule for moving a failed finality submission to the
@@ -4138,7 +4264,10 @@ mod transport_batch_payload_tests {
                 let lock: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(path).expect("read vote lock"))
                         .expect("vote lock json");
-                lock["proposal_hash"].as_str().expect("proposal hash").to_string()
+                lock["proposal_hash"]
+                    .as_str()
+                    .expect("proposal hash")
+                    .to_string()
             })
             .collect::<Vec<_>>();
         hashes.sort();
@@ -4318,7 +4447,11 @@ mod transport_batch_payload_tests {
             let second = scope.spawn(|| timeout_votes(&fixture, &[1, 3, 5], 0, &dir.join("c2")));
             (first.join().expect("c1"), second.join().expect("c2"))
         });
-        assert_eq!((first.0.len(), second.0.len()), (3, 3), "{first:?} {second:?}");
+        assert_eq!(
+            (first.0.len(), second.0.len()),
+            (3, 3),
+            "{first:?} {second:?}"
+        );
         assert!(first.0.len() < fixture.quorum && second.0.len() < fixture.quorum);
         // A third collection reaches everyone; its view-1 attempt ends busy.
         let (third, refused) = timeout_votes(&fixture, &[0, 1, 2, 3, 4, 5], 0, &dir.join("c3"));
@@ -4336,11 +4469,17 @@ mod transport_batch_payload_tests {
             };
             let earlier = earlier
                 .iter()
-                .find(|path| path.to_string_lossy().contains(&format!("validator-{index}.")))
+                .find(|path| {
+                    path.to_string_lossy()
+                        .contains(&format!("validator-{index}."))
+                })
                 .expect("earlier vote");
             let again = third
                 .iter()
-                .find(|path| path.to_string_lossy().contains(&format!("validator-{index}.")))
+                .find(|path| {
+                    path.to_string_lossy()
+                        .contains(&format!("validator-{index}."))
+                })
                 .expect("vote again");
             assert_eq!(
                 read(earlier)["consensus_v2_vote"],
@@ -4376,7 +4515,8 @@ mod transport_batch_payload_tests {
             .expect("view 1 certifies height 1");
         assert!(report.round_ok, "{:?}", report.send_failures);
         assert_height_1_final_everywhere(&fixture);
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// View 0 forms a prepare QC for block A; two precommits arrive after the
@@ -4392,8 +4532,10 @@ mod transport_batch_payload_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let late = ProxyVote::Forward(Duration::from_secs(5));
         let forward = ProxyVote::Forward(Duration::ZERO);
-        let fixture =
-            vote_phase_round_fixture("view-1-reproposal", &[(2, forward, late), (3, forward, late)]);
+        let fixture = vote_phase_round_fixture(
+            "view-1-reproposal",
+            &[(2, forward, late), (3, forward, late)],
+        );
         let (result, _, _) = run_vote_phase_round_with_sends(
             &fixture,
             UNIT_TIMEOUT_MS,
@@ -4468,7 +4610,8 @@ mod transport_batch_payload_tests {
         let report = round_at(block_a, "with-a").expect("view 1 certifies block A");
         assert!(report.round_ok, "{:?}", report.send_failures);
         assert_height_1_final_everywhere(&fixture);
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// As above, but block B is submitted at a validator that is not the
@@ -4551,7 +4694,10 @@ mod transport_batch_payload_tests {
             required_parent: None,
         })
         .expect_err("view 1 cannot carry block B");
-        assert!(error.contains("consensus v2 view must re-propose"), "{error}");
+        assert!(
+            error.contains("consensus v2 view must re-propose"),
+            "{error}"
+        );
         assert!(
             vote_lock_proposal_hashes(&leader_dir, 1, 1).is_empty(),
             "the view-1 proposer spent its view-1 slot on forwarded block B: {error}"
@@ -4578,7 +4724,8 @@ mod transport_batch_payload_tests {
             .expect("view 1 certifies block A");
         assert!(report.round_ok, "{:?}", report.send_failures);
         assert_height_1_final_everywhere(&fixture);
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// View 0 forms a prepare QC Q for block A, but every precommit request is
@@ -4597,7 +4744,9 @@ mod transport_batch_payload_tests {
         // Proxies are placed by offset from the view-0 proposer: every peer.
         let fixture = vote_phase_round_fixture(
             "view-1-sole-qc-holder",
-            &(1..6).map(|offset| (offset, forward, refused)).collect::<Vec<_>>(),
+            &(1..6)
+                .map(|offset| (offset, forward, refused))
+                .collect::<Vec<_>>(),
         );
         let peers = (0..fixture.data_dirs.len())
             .filter(|index| *index != fixture.proposer_index)
@@ -4628,9 +4777,10 @@ mod transport_batch_payload_tests {
         let (votes, refused_votes) = timeout_votes(&fixture, &[0, 1, 2, 3, 4, 5], 0, &dir);
         assert_eq!(votes.len(), 6, "{refused_votes:?}");
         let proposer_vote: BlockTimeoutVoteFile = serde_json::from_slice(
-            &std::fs::read(
-                dir.join(format!("validator-{}.h1.v0.timeout.json", fixture.proposer_index)),
-            )
+            &std::fs::read(dir.join(format!(
+                "validator-{}.h1.v0.timeout.json",
+                fixture.proposer_index
+            )))
             .expect("proposer timeout vote"),
         )
         .expect("proposer timeout vote json");
@@ -4647,7 +4797,10 @@ mod transport_batch_payload_tests {
                         .any(|entry| entry.file_name().to_string_lossy().contains(&qc_id))
                 })
                 .unwrap_or(false);
-            assert!(!held, "validator-{peer} already holds the view-0 prepare QC");
+            assert!(
+                !held,
+                "validator-{peer} already holds the view-0 prepare QC"
+            );
         }
         let leader = height_1_leader(&fixture, 1);
         assert_ne!(leader, fixture.proposer_index);
@@ -4675,7 +4828,8 @@ mod transport_batch_payload_tests {
             .expect("view 1 certifies block A");
         assert!(report.round_ok, "{:?}", report.send_failures);
         assert_height_1_final_everywhere(&fixture);
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// The view-0 setup of the test above: view 0 forms a prepare QC Q that
@@ -4689,7 +4843,9 @@ mod transport_batch_payload_tests {
         let refused = ProxyVote::RefuseFor(Duration::from_secs(8));
         let fixture = vote_phase_round_fixture(
             tag,
-            &(1..6).map(|offset| (offset, forward, refused)).collect::<Vec<_>>(),
+            &(1..6)
+                .map(|offset| (offset, forward, refused))
+                .collect::<Vec<_>>(),
         );
         let (result, _, _) = run_vote_phase_round_with_sends(
             &fixture,
@@ -4778,8 +4934,10 @@ mod transport_batch_payload_tests {
         assert!(holds_qc(leader_dir, &qc_id));
 
         let peer_dir = &fixture.data_dirs[peer];
-        let bad_certificate =
-            edited_json(&certificate, dir.join("bad-certificate.json"), |certificate| {
+        let bad_certificate = edited_json(
+            &certificate,
+            dir.join("bad-certificate.json"),
+            |certificate| {
                 let votes = certificate["consensus_v2_certificate"]["votes"]
                     .as_array_mut()
                     .expect("v2 votes");
@@ -4788,7 +4946,8 @@ mod transport_batch_payload_tests {
                     .find(|vote| !vote["high_qc"].is_null())
                     .expect("a vote naming the QC");
                 break_signature(&mut vote["signature"]);
-            });
+            },
+        );
         let verify = |certificate_file: &PathBuf| {
             verify_block_timeout_certificate_file(BlockTimeoutCertificateVerifyOptions {
                 data_dir: peer_dir.clone(),
@@ -4803,7 +4962,8 @@ mod transport_batch_payload_tests {
         );
         verify(&certificate).expect("the genuine certificate");
         assert!(holds_qc(peer_dir, &qc_id));
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// A carried QC that does not verify is ignored: it fails a vote or
@@ -4813,8 +4973,7 @@ mod transport_batch_payload_tests {
         let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (fixture, dir, votes, qc_id, peer) =
-            sole_qc_holder_timeout_votes("carried-qc-ignored");
+        let (fixture, dir, votes, qc_id, peer) = sole_qc_holder_timeout_votes("carried-qc-ignored");
         let leader_dir = &fixture.data_dirs[height_1_leader(&fixture, 1)];
         let mut swapped_votes = votes.clone();
         swapped_votes[fixture.proposer_index] = edited_json(
@@ -4832,17 +4991,19 @@ mod transport_batch_payload_tests {
         timeout_certificate(&fixture, 0, swapped_votes, &dir.join("swapped-2"))
             .expect("the aggregator holds the QC, so the swapped copy is ignored");
 
-        let certificate =
-            timeout_certificate(&fixture, 0, votes, &dir).expect("certificate");
-        let swapped_certificate =
-            edited_json(&certificate, dir.join("swapped-certificate.json"), |certificate| {
+        let certificate = timeout_certificate(&fixture, 0, votes, &dir).expect("certificate");
+        let swapped_certificate = edited_json(
+            &certificate,
+            dir.join("swapped-certificate.json"),
+            |certificate| {
                 for qc in certificate["consensus_v2_high_qcs"]
                     .as_array_mut()
                     .expect("carried QCs")
                 {
                     break_signature(&mut qc["votes"][0]["signature"]);
                 }
-            });
+            },
+        );
         let peer_dir = &fixture.data_dirs[peer];
         let verify = |certificate_file: &PathBuf| {
             verify_block_timeout_certificate_file(BlockTimeoutCertificateVerifyOptions {
@@ -4858,7 +5019,8 @@ mod transport_batch_payload_tests {
         verify(&certificate).expect("the genuine certificate");
         verify(&swapped_certificate)
             .expect("the peer holds the QC, so the swapped copy is ignored");
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// The certificate carries every distinct QC its votes name, under a list
@@ -4888,9 +5050,14 @@ mod transport_batch_payload_tests {
             })
             .unwrap_or_default();
         assert_eq!(named, [qc_id.as_str()].into_iter().collect());
-        assert_eq!(carried, named.into_iter().collect::<Vec<_>>(), "{certificate:#}");
+        assert_eq!(
+            carried,
+            named.into_iter().collect::<Vec<_>>(),
+            "{certificate:#}"
+        );
         assert!(certificate.get("consensus_v2_high_qc").is_none());
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// The view-1 proposer already signed at view 1 and the timeout
@@ -4941,7 +5108,8 @@ mod transport_batch_payload_tests {
             "{error}"
         );
         assert!(submission_failure_advances_view(&error), "{error}");
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// View 0 forms a prepare QC for block A that every validator locks on,
@@ -5045,12 +5213,16 @@ mod transport_batch_payload_tests {
             UNIT_TIMEOUT_MS,
         )
         .expect_err("the view-1 proposer must refuse block B");
-        assert!(error.contains("consensus v2 view must re-propose"), "{error}");
+        assert!(
+            error.contains("consensus v2 view must re-propose"),
+            "{error}"
+        );
         assert!(
             vote_lock_proposal_hashes(&leader_dir, 1, 1).is_empty(),
             "the view-1 proposer spent its view-1 slot on forwarded block B: {error}"
         );
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// A proposer that already signed a timeout vote at view 1 cannot finish
@@ -5073,12 +5245,15 @@ mod transport_batch_payload_tests {
             true,
             Duration::from_secs(30),
         );
-        let error = result.expect("round still running").expect_err("view 0 is spent");
+        let error = result
+            .expect("round still running")
+            .expect_err("view 0 is spent");
         assert!(
             error.contains("timeout certificate for view 1 and a proposal at view 2"),
             "{error}"
         );
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// A submission at a validator that is not the proposer asks the spent
@@ -5128,7 +5303,8 @@ mod transport_batch_payload_tests {
         })
         .expect_err("the spent proposer cannot sign at view 0");
         assert!(error.contains("consensus v2 view spent"), "{error}");
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// Heights 1701 and 1707 (2026-11-19): the view-0 proposer signed a
@@ -5169,7 +5345,9 @@ mod transport_batch_payload_tests {
             Duration::from_secs(30),
         );
         assert_eq!(
-            retry.expect("retry still running").expect_err("retry at view 0"),
+            retry
+                .expect("retry still running")
+                .expect_err("retry at view 0"),
             error
         );
         assert!(
@@ -5253,7 +5431,10 @@ mod transport_batch_payload_tests {
             "view-1 certificate",
         )
         .expect("view-1 certificate");
-        assert_eq!((certificate.view, certificate.proposer.as_str()), (1, view_1_proposer.as_str()));
+        assert_eq!(
+            (certificate.view, certificate.proposer.as_str()),
+            (1, view_1_proposer.as_str())
+        );
         assert_ne!(certificate.proposal_hash.as_ref(), crashed_lock.first());
         let tips = fixture
             .data_dirs
@@ -5274,8 +5455,12 @@ mod transport_batch_payload_tests {
         // a second proposal there.
         assert_eq!(vote_lock_proposal_hashes(&proposer_dir, 1, 0), crashed_lock);
         eprintln!("spent view 0: error=`{error}` recovered_at_view_1_in={elapsed:?}");
-        assert!(elapsed < Duration::from_secs(30), "recovery took {elapsed:?}");
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "recovery took {elapsed:?}"
+        );
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// Early-quorum round with the validator after the proposer answering as
@@ -5311,7 +5496,8 @@ mod transport_batch_payload_tests {
             serde_json::to_string(&report.timings).expect("round timings json")
         );
         assert!(report.round_ok, "{:?}", report.send_failures);
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
         (elapsed, requests)
     }
 
@@ -5398,24 +5584,37 @@ mod transport_batch_payload_tests {
             data_dir: proposer_dir.clone(),
         })
         .expect("parent status");
-        let request = RpcRequest::empty("finality-rpc-steps", "mempool_submit_signed_transfer_finality")
-            .with_param("signed_transfer_json", &signed_transfer_json)
-            .expect("signed transfer param")
-            .with_param("proxy_required_current_height", parent.block_height)
-            .expect("required height")
-            .with_param("proxy_required_parent_hash", &parent.block_tip_hash)
-            .expect("required hash")
-            .with_param("proxy_required_state_root", &parent.state_root)
-            .expect("required root");
+        let request = RpcRequest::empty(
+            "finality-rpc-steps",
+            "mempool_submit_signed_transfer_finality",
+        )
+        .with_param("signed_transfer_json", &signed_transfer_json)
+        .expect("signed transfer param")
+        .with_param("proxy_required_current_height", parent.block_height)
+        .expect("required height")
+        .with_param("proxy_required_parent_hash", &parent.block_tip_hash)
+        .expect("required hash")
+        .with_param("proxy_required_state_root", &parent.state_root)
+        .expect("required root");
         let start = Instant::now();
         let response = send_consensus_v2_test_rpc(rpc_port, &request);
         let reply_ms = start.elapsed().as_secs_f64() * 1_000.0;
         assert!(response.ok, "finality RPC failed: {:?}", response.error);
         let result = response.result.expect("finality result");
-        assert_eq!(result["finality"]["confirmed"], serde_json::Value::Bool(true));
-        assert_eq!(result["certified_sends_deferred"], serde_json::Value::Bool(true));
+        assert_eq!(
+            result["finality"]["confirmed"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            result["certified_sends_deferred"],
+            serde_json::Value::Bool(true)
+        );
         let steps = &result["step_timings"];
-        for step in ["view_and_proposer_ms", "mempool_round_ms", "round_report_write_ms"] {
+        for step in [
+            "view_and_proposer_ms",
+            "mempool_round_ms",
+            "round_report_write_ms",
+        ] {
             assert!(steps[step].as_f64().is_some(), "missing {step}: {result}");
         }
         // The mempool round takes its node id from the round's post-apply
@@ -5425,8 +5624,12 @@ mod transport_batch_payload_tests {
         // matched the required parent.
         assert_eq!(steps["view_and_proposer_status_reads"], 0, "{steps}");
         let round_report: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(result["round_report_file"].as_str().expect("round report path"))
-                .expect("read round report"),
+            &std::fs::read(
+                result["round_report_file"]
+                    .as_str()
+                    .expect("round report path"),
+            )
+            .expect("read round report"),
         )
         .expect("round report json");
         eprintln!(
@@ -5439,7 +5642,8 @@ mod transport_batch_payload_tests {
             round_report["round"]["timings"],
         );
         rpc.join().expect("finality RPC thread");
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// With every vote on time, an early-quorum round certifies and asks the
@@ -5581,7 +5785,8 @@ mod transport_batch_payload_tests {
             after <= at_certification + 2,
             "precommit requests kept retrying after certification: {at_certification} -> {after}"
         );
-        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }
 
     /// Height 1453 (2026-11-18): the proposer held a precommit quorum (5 of 6)
@@ -5896,7 +6101,8 @@ mod transport_batch_payload_tests {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        clear_transport_vote_stream_pool_for_test(&topology_file).expect("close persistent streams");
+        clear_transport_vote_stream_pool_for_test(&topology_file)
+            .expect("close persistent streams");
     }
 
     #[test]
@@ -5999,15 +6205,9 @@ mod transport_batch_payload_tests {
 
     #[test]
     fn long_running_validator_service_requires_explicit_json_storage_acknowledgement() {
-        for command in [
-            "transport-validator-serve",
-            "transport-block-vote-listen",
-        ] {
-            let error = run_cli_group_01(
-                command,
-                &["--unsafe-devnet-file-signer".to_string()],
-            )
-            .expect_err("implicit JSON consensus storage service must fail closed");
+        for command in ["transport-validator-serve", "transport-block-vote-listen"] {
+            let error = run_cli_group_01(command, &["--unsafe-devnet-file-signer".to_string()])
+                .expect_err("implicit JSON consensus storage service must fail closed");
             assert!(
                 error.contains("--unsafe-devnet-json-storage"),
                 "{command}: {error}"
@@ -6056,7 +6256,10 @@ mod transport_batch_payload_tests {
         };
         let accepted = |error: String| error.contains("--max-mempool-submit-per-peer");
         assert!(accepted(parse("30000", None)), "default");
-        assert!(accepted(parse("5000", None)), "default above a short finality timeout");
+        assert!(
+            accepted(parse("5000", None)),
+            "default above a short finality timeout"
+        );
         assert!(accepted(parse("30000", Some("20000"))));
         assert!(accepted(parse("30000", Some("30000"))));
         for deadline_ms in ["0", "-1", "20s", "30001", "600000"] {
@@ -6089,16 +6292,12 @@ mod transport_batch_payload_tests {
         .expect("initialize verified transactional generation");
 
         require_transactional_or_unsafe_devnet_json_storage(
-            &[
-                "--data-dir".to_owned(),
-                root.to_string_lossy().into_owned(),
-            ],
+            &["--data-dir".to_owned(), root.to_string_lossy().into_owned()],
             "validator service",
         )
         .expect("transactional service must not require the legacy acknowledgement");
 
-        std::fs::remove_dir_all(root)
-            .expect("remove transactional service guard fixture");
+        std::fs::remove_dir_all(root).expect("remove transactional service guard fixture");
     }
 
     #[test]
@@ -6125,10 +6324,23 @@ mod transport_batch_payload_tests {
     #[test]
     fn rpc_fastpay_is_enabled_by_default_and_only_exactly_disabled() {
         assert_eq!(rpc_owned_lane_enabled(&[]), Ok(true));
-        assert_eq!(rpc_owned_lane_enabled(&["--allow-owned-lane".into()]), Ok(true));
-        assert_eq!(rpc_owned_lane_enabled(&["--disable-owned-lane=false".into()]), Ok(true));
-        assert_eq!(rpc_owned_lane_enabled(&["--disable-owned-lane".into()]), Ok(false));
-        assert!(rpc_owned_lane_enabled(&["--allow-owned-lane".into(), "--disable-owned-lane".into()]).is_err());
+        assert_eq!(
+            rpc_owned_lane_enabled(&["--allow-owned-lane".into()]),
+            Ok(true)
+        );
+        assert_eq!(
+            rpc_owned_lane_enabled(&["--disable-owned-lane=false".into()]),
+            Ok(true)
+        );
+        assert_eq!(
+            rpc_owned_lane_enabled(&["--disable-owned-lane".into()]),
+            Ok(false)
+        );
+        assert!(rpc_owned_lane_enabled(&[
+            "--allow-owned-lane".into(),
+            "--disable-owned-lane".into()
+        ])
+        .is_err());
     }
 
     #[test]

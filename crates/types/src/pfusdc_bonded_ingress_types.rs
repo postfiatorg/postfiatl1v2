@@ -68,9 +68,12 @@ impl FastIngressVerifierConfigV1 {
                 64,
             ),
         ])?;
-        let vkey = self.verifier_program_vkey.strip_prefix("0x").ok_or_else(|| {
-            "fast-ingress verifier program vkey must have a 0x prefix".to_string()
-        })?;
+        let vkey = self
+            .verifier_program_vkey
+            .strip_prefix("0x")
+            .ok_or_else(|| {
+                "fast-ingress verifier program vkey must have a 0x prefix".to_string()
+            })?;
         validate_lower_hex_len("fast_ingress_config.verifier_program_vkey", vkey, 64)?;
         pfusdc_validate_text("fast_ingress_config.asset_id", &self.asset_id)?;
         Ok(())
@@ -154,10 +157,8 @@ pub struct PfUsdcBondedIngressPublicValuesV1 {
 
 impl PfUsdcBondedIngressPublicValuesV1 {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let mut reader = PfusdcCanonicalReader::new(
-            bytes,
-            PFUSDC_BONDED_INGRESS_PUBLIC_VALUES_SCHEMA_V1,
-        )?;
+        let mut reader =
+            PfusdcCanonicalReader::new(bytes, PFUSDC_BONDED_INGRESS_PUBLIC_VALUES_SCHEMA_V1)?;
         let mut values = Self {
             schema: reader.text(1)?,
             proof_program_version: reader.u32(2)?,
@@ -257,16 +258,8 @@ impl PfUsdcBondedIngressPublicValuesV1 {
         pfusdc_append_hex(&mut out, 34, &self.deposit_seen_storage_slot)?;
         pfusdc_append_hex(&mut out, 35, &self.evidence_root)?;
         pfusdc_append_hex(&mut out, 36, &self.manifest_hash)?;
-        pfusdc_append_u64(
-            &mut out,
-            37,
-            self.ethereum_finalized_execution_block_number,
-        );
-        pfusdc_append_hex(
-            &mut out,
-            38,
-            &self.ethereum_finalized_execution_block_hash,
-        )?;
+        pfusdc_append_u64(&mut out, 37, self.ethereum_finalized_execution_block_number);
+        pfusdc_append_hex(&mut out, 38, &self.ethereum_finalized_execution_block_hash)?;
         pfusdc_append_text(&mut out, 39, &self.assertion_protocol_adapter_id)?;
         pfusdc_append_hex(&mut out, 40, &self.latest_confirmed_assertion_id)?;
         pfusdc_append_hex(&mut out, 41, &self.source_assertion_parent_id)?;
@@ -311,7 +304,10 @@ impl PfUsdcBondedIngressPublicValuesV1 {
             ("pftl_chain_id", &self.pftl_chain_id),
             ("route_id", &self.route_id),
             ("pftl_recipient", &self.pftl_recipient),
-            ("assertion_protocol_adapter_id", &self.assertion_protocol_adapter_id),
+            (
+                "assertion_protocol_adapter_id",
+                &self.assertion_protocol_adapter_id,
+            ),
             ("asset_id", &self.asset_id),
         ] {
             pfusdc_validate_text(field, value)?;
@@ -321,16 +317,52 @@ impl PfUsdcBondedIngressPublicValuesV1 {
             ("route_profile_hash", &self.route_profile_hash, 96),
             ("manifest_hash", &self.manifest_hash, 64),
             ("verifier_policy_hash", &self.verifier_policy_hash, 64),
-            ("prior_ethereum_finalized_beacon_root", &self.prior_ethereum_finalized_beacon_root, 64),
-            ("ethereum_finalized_beacon_root", &self.ethereum_finalized_beacon_root, 64),
-            ("ethereum_finalized_execution_block_hash", &self.ethereum_finalized_execution_block_hash, 64),
-            ("arbitrum_rollup_runtime_code_hash", &self.arbitrum_rollup_runtime_code_hash, 64),
+            (
+                "prior_ethereum_finalized_beacon_root",
+                &self.prior_ethereum_finalized_beacon_root,
+                64,
+            ),
+            (
+                "ethereum_finalized_beacon_root",
+                &self.ethereum_finalized_beacon_root,
+                64,
+            ),
+            (
+                "ethereum_finalized_execution_block_hash",
+                &self.ethereum_finalized_execution_block_hash,
+                64,
+            ),
+            (
+                "arbitrum_rollup_runtime_code_hash",
+                &self.arbitrum_rollup_runtime_code_hash,
+                64,
+            ),
             ("source_assertion_id", &self.source_assertion_id, 64),
-            ("latest_confirmed_assertion_id", &self.latest_confirmed_assertion_id, 64),
-            ("source_assertion_parent_id", &self.source_assertion_parent_id, 64),
-            ("source_assertion_l2_block_hash", &self.source_assertion_l2_block_hash, 64),
-            ("source_assertion_l2_state_root", &self.source_assertion_l2_state_root, 64),
-            ("source_assertion_send_root", &self.source_assertion_send_root, 64),
+            (
+                "latest_confirmed_assertion_id",
+                &self.latest_confirmed_assertion_id,
+                64,
+            ),
+            (
+                "source_assertion_parent_id",
+                &self.source_assertion_parent_id,
+                64,
+            ),
+            (
+                "source_assertion_l2_block_hash",
+                &self.source_assertion_l2_block_hash,
+                64,
+            ),
+            (
+                "source_assertion_l2_state_root",
+                &self.source_assertion_l2_state_root,
+                64,
+            ),
+            (
+                "source_assertion_send_root",
+                &self.source_assertion_send_root,
+                64,
+            ),
             ("vault_runtime_code_hash", &self.vault_runtime_code_hash, 64),
             ("token_runtime_code_hash", &self.token_runtime_code_hash, 64),
             ("pftl_recipient_hash", &self.pftl_recipient_hash, 64),
@@ -338,7 +370,11 @@ impl PfUsdcBondedIngressPublicValuesV1 {
             ("route_binding", &self.route_binding, 64),
             ("deposit_id", &self.deposit_id, 64),
             ("deposit_key", &self.deposit_key, 64),
-            ("deposit_seen_storage_slot", &self.deposit_seen_storage_slot, 64),
+            (
+                "deposit_seen_storage_slot",
+                &self.deposit_seen_storage_slot,
+                64,
+            ),
             ("evidence_root", &self.evidence_root, 96),
         ])?;
         for (field, value) in [
@@ -416,10 +452,26 @@ impl FastIngressMintRecordV1 {
             ("fast_ingress.mint_id", &self.mint_id, 64),
             ("fast_ingress.deposit_key", &self.deposit_key, 64),
             ("fast_ingress.deposit_id", &self.deposit_id, 64),
-            ("fast_ingress.source_assertion_id", &self.source_assertion_id, 64),
-            ("fast_ingress.initial_latest_confirmed_assertion_id", &self.initial_latest_confirmed_assertion_id, 64),
-            ("fast_ingress.source_l1_block_hash", &self.source_l1_block_hash, 64),
-            ("fast_ingress.source_l2_block_hash", &self.source_l2_block_hash, 64),
+            (
+                "fast_ingress.source_assertion_id",
+                &self.source_assertion_id,
+                64,
+            ),
+            (
+                "fast_ingress.initial_latest_confirmed_assertion_id",
+                &self.initial_latest_confirmed_assertion_id,
+                64,
+            ),
+            (
+                "fast_ingress.source_l1_block_hash",
+                &self.source_l1_block_hash,
+                64,
+            ),
+            (
+                "fast_ingress.source_l2_block_hash",
+                &self.source_l2_block_hash,
+                64,
+            ),
         ])?;
         validate_evm_address_text("fast_ingress.vault_address", &self.vault_address)?;
         for (field, value) in [
@@ -513,7 +565,11 @@ impl FastIngressCampaignStateV1 {
         {
             return Err("fast-ingress proof does not match its campaign".to_string());
         }
-        if self.mints.iter().any(|mint| mint.deposit_key == values.deposit_key) {
+        if self
+            .mints
+            .iter()
+            .any(|mint| mint.deposit_key == values.deposit_key)
+        {
             return Err("fast-ingress deposit replay key is already consumed".to_string());
         }
         let exposure_after = self
@@ -523,10 +579,8 @@ impl FastIngressCampaignStateV1 {
         if exposure_after > self.cap_atoms {
             return Err("fast-ingress campaign cap exceeded".to_string());
         }
-        let mint_id = pfusdc_keccak_commitment(
-            "PFTL_FAST_INGRESS_MINT_V1",
-            values.deposit_key.as_bytes(),
-        );
+        let mint_id =
+            pfusdc_keccak_commitment("PFTL_FAST_INGRESS_MINT_V1", values.deposit_key.as_bytes());
         let record = FastIngressMintRecordV1 {
             mint_id: mint_id.clone(),
             deposit_key: values.deposit_key.clone(),
@@ -562,7 +616,11 @@ impl FastIngressCampaignStateV1 {
             return Err("fast-ingress campaign configuration is invalid".to_string());
         }
         pfusdc_validate_hex_fields(&[
-            ("fast_ingress.route_profile_hash", &self.route_profile_hash, 96),
+            (
+                "fast_ingress.route_profile_hash",
+                &self.route_profile_hash,
+                96,
+            ),
             ("fast_ingress.manifest_hash", &self.manifest_hash, 64),
         ])?;
         pfusdc_validate_text("fast_ingress.asset_id", &self.asset_id)?;
@@ -575,7 +633,9 @@ impl FastIngressCampaignStateV1 {
                 || !keys.insert(&mint.deposit_key)
                 || !ids.insert(&mint.mint_id)
             {
-                return Err("fast-ingress campaign contains a duplicate or mismatched mint".to_string());
+                return Err(
+                    "fast-ingress campaign contains a duplicate or mismatched mint".to_string(),
+                );
             }
             if mint.status != FAST_INGRESS_MINT_STATUS_FINAL {
                 exposure = exposure
@@ -653,7 +713,9 @@ impl FastIngressCampaignStateV1 {
             || values.update_kind != PFUSDC_BONDED_LIFECYCLE_UPDATE_AGE_RELEASED
             || values.age_release_after_blocks != self.age_margin_blocks
         {
-            return Err("fast-ingress age release does not match its governed campaign".to_string());
+            return Err(
+                "fast-ingress age release does not match its governed campaign".to_string(),
+            );
         }
         let mut released = 0_u64;
         let mut matched = false;
@@ -705,7 +767,9 @@ impl FastIngressCampaignStateV1 {
             || values.update_kind != PFUSDC_BONDED_LIFECYCLE_UPDATE_AGE_RELEASED
             || values.age_release_after_blocks != self.age_margin_blocks
         {
-            return Err("fast-ingress age release does not match its governed campaign".to_string());
+            return Err(
+                "fast-ingress age release does not match its governed campaign".to_string(),
+            );
         }
         let mut released = 0_u64;
         for mint in self
@@ -759,9 +823,7 @@ impl FastIngressCampaignStateV1 {
             .filter(|mint| mint.source_assertion_id == values.source_assertion_id)
         {
             matched = true;
-            if mint.initial_latest_confirmed_assertion_id
-                != values.common_ancestor_assertion_id
-            {
+            if mint.initial_latest_confirmed_assertion_id != values.common_ancestor_assertion_id {
                 return Err("fast-ingress reversion common ancestor mismatch".to_string());
             }
             match mint.status.as_str() {
@@ -885,10 +947,8 @@ pub struct PfUsdcBondedLifecyclePublicValuesV1 {
 
 impl PfUsdcBondedLifecyclePublicValuesV1 {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let mut reader = PfusdcCanonicalReader::new(
-            bytes,
-            PFUSDC_BONDED_LIFECYCLE_PUBLIC_VALUES_SCHEMA_V1,
-        )?;
+        let mut reader =
+            PfusdcCanonicalReader::new(bytes, PFUSDC_BONDED_LIFECYCLE_PUBLIC_VALUES_SCHEMA_V1)?;
         let mut values = Self {
             schema: reader.text(1)?,
             proof_program_version: reader.u32(2)?,
@@ -1005,19 +1065,67 @@ impl PfUsdcBondedLifecyclePublicValuesV1 {
             pfusdc_validate_text(field, value)?;
         }
         pfusdc_validate_hex_fields(&[
-            ("bonded_lifecycle.pftl_genesis_hash", &self.pftl_genesis_hash, 96),
-            ("bonded_lifecycle.route_profile_hash", &self.route_profile_hash, 96),
+            (
+                "bonded_lifecycle.pftl_genesis_hash",
+                &self.pftl_genesis_hash,
+                96,
+            ),
+            (
+                "bonded_lifecycle.route_profile_hash",
+                &self.route_profile_hash,
+                96,
+            ),
             ("bonded_lifecycle.manifest_hash", &self.manifest_hash, 64),
-            ("bonded_lifecycle.verifier_policy_hash", &self.verifier_policy_hash, 64),
-            ("bonded_lifecycle.prior_root", &self.prior_ethereum_finalized_beacon_root, 64),
-            ("bonded_lifecycle.final_root", &self.ethereum_finalized_beacon_root, 64),
-            ("bonded_lifecycle.execution_hash", &self.ethereum_finalized_execution_block_hash, 64),
-            ("bonded_lifecycle.rollup_code_hash", &self.arbitrum_rollup_runtime_code_hash, 64),
-            ("bonded_lifecycle.source_assertion", &self.source_assertion_id, 64),
-            ("bonded_lifecycle.latest_confirmed", &self.latest_confirmed_assertion_id, 64),
-            ("bonded_lifecycle.latest_confirmed_l2_block_hash", &self.latest_confirmed_l2_block_hash, 64),
-            ("bonded_lifecycle.latest_confirmed_send_root", &self.latest_confirmed_send_root, 64),
-            ("bonded_lifecycle.common_ancestor", &self.common_ancestor_assertion_id, 64),
+            (
+                "bonded_lifecycle.verifier_policy_hash",
+                &self.verifier_policy_hash,
+                64,
+            ),
+            (
+                "bonded_lifecycle.prior_root",
+                &self.prior_ethereum_finalized_beacon_root,
+                64,
+            ),
+            (
+                "bonded_lifecycle.final_root",
+                &self.ethereum_finalized_beacon_root,
+                64,
+            ),
+            (
+                "bonded_lifecycle.execution_hash",
+                &self.ethereum_finalized_execution_block_hash,
+                64,
+            ),
+            (
+                "bonded_lifecycle.rollup_code_hash",
+                &self.arbitrum_rollup_runtime_code_hash,
+                64,
+            ),
+            (
+                "bonded_lifecycle.source_assertion",
+                &self.source_assertion_id,
+                64,
+            ),
+            (
+                "bonded_lifecycle.latest_confirmed",
+                &self.latest_confirmed_assertion_id,
+                64,
+            ),
+            (
+                "bonded_lifecycle.latest_confirmed_l2_block_hash",
+                &self.latest_confirmed_l2_block_hash,
+                64,
+            ),
+            (
+                "bonded_lifecycle.latest_confirmed_send_root",
+                &self.latest_confirmed_send_root,
+                64,
+            ),
+            (
+                "bonded_lifecycle.common_ancestor",
+                &self.common_ancestor_assertion_id,
+                64,
+            ),
         ])?;
         validate_evm_address_text(
             "bonded_lifecycle.rollup_address",
@@ -1054,7 +1162,11 @@ impl PfUsdcBondedLifecyclePublicValuesV1 {
 mod pfusdc_bonded_accounting_tests {
     use super::*;
 
-    fn ingress(deposit_byte: &str, amount_atoms: u64, cap_atoms: u64) -> PfUsdcBondedIngressPublicValuesV1 {
+    fn ingress(
+        deposit_byte: &str,
+        amount_atoms: u64,
+        cap_atoms: u64,
+    ) -> PfUsdcBondedIngressPublicValuesV1 {
         let deposit_id = deposit_byte.repeat(32);
         let vault = "0x1111111111111111111111111111111111111111".to_string();
         let mut values = PfUsdcBondedIngressPublicValuesV1 {

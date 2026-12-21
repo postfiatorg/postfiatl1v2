@@ -1,6 +1,6 @@
 mod vault_bridge_status {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     fn asset_id() -> String {
         "ab".repeat(48)
@@ -261,7 +261,9 @@ mod vault_bridge_status {
     fn rejects_vault_bridge_status_request_params() {
         let uppercase = RpcRequest::empty("vault-bridge-status-2", METHOD_VAULT_BRIDGE_STATUS)
             .with_param_value("asset_id", string_value("AB".repeat(48)));
-        assert!(validate_request(&uppercase, None, Some(RpcRequestKind::VaultBridgeStatus)).is_err());
+        assert!(
+            validate_request(&uppercase, None, Some(RpcRequestKind::VaultBridgeStatus)).is_err()
+        );
 
         let short = RpcRequest::empty("vault-bridge-status-3", METHOD_VAULT_BRIDGE_STATUS)
             .with_param_value("asset_id", string_value("ab".repeat(47)));
@@ -310,7 +312,11 @@ mod vault_bridge_status {
 
     #[test]
     fn rejects_wrong_schema() {
-        let report = with(fixture(), "/schema", json!("postfiat-vault-bridge-status-v2"));
+        let report = with(
+            fixture(),
+            "/schema",
+            json!("postfiat-vault-bridge-status-v2"),
+        );
         assert_eq!(rejected_field(report), "schema");
     }
 
@@ -388,21 +394,35 @@ mod vault_bridge_status {
     #[test]
     fn rejects_receipt_unallocated_value_mismatch() {
         let report = with(fixture(), "/receipts/0/unallocated_value_atoms", json!(0));
-        assert_eq!(rejected_field(report), "receipts[0].unallocated_value_atoms");
+        assert_eq!(
+            rejected_field(report),
+            "receipts[0].unallocated_value_atoms"
+        );
         let report = with(fixture(), "/receipts/1/unallocated_value_atoms", json!(30));
-        assert_eq!(rejected_field(report), "receipts[1].unallocated_value_atoms");
+        assert_eq!(
+            rejected_field(report),
+            "receipts[1].unallocated_value_atoms"
+        );
         let report = with(fixture(), "/receipts/0/allocated_value_atoms", json!(501));
         assert_eq!(rejected_field(report), "receipts[0].allocated_value_atoms");
     }
 
     #[test]
     fn rejects_attestation_tallies_that_disagree_with_rows() {
-        let report = with(fixture(), "/bridge_deposits/0/pass_attestation_count", json!(2));
+        let report = with(
+            fixture(),
+            "/bridge_deposits/0/pass_attestation_count",
+            json!(2),
+        );
         assert_eq!(
             rejected_field(report),
             "bridge_deposits[0].pass_attestation_count"
         );
-        let report = with(fixture(), "/bridge_deposits/0/fail_attestation_count", json!(0));
+        let report = with(
+            fixture(),
+            "/bridge_deposits/0/fail_attestation_count",
+            json!(0),
+        );
         assert_eq!(
             rejected_field(report),
             "bridge_deposits[0].fail_attestation_count"
@@ -437,7 +457,11 @@ mod vault_bridge_status {
         assert_eq!(rejected_field(report), "bucket_id");
         let report = with(fixture(), "/redemptions/0/state", json!(""));
         assert_eq!(rejected_field(report), "state");
-        let report = with(fixture(), "/bridge_deposits/0/attestations/1/attestor", json!(""));
+        let report = with(
+            fixture(),
+            "/bridge_deposits/0/attestations/1/attestor",
+            json!(""),
+        );
         assert_eq!(rejected_field(report), "attestor");
     }
 
@@ -446,7 +470,11 @@ mod vault_bridge_status {
         // Active (500) + impaired (80) bucket counted values = 580.
         for value in [9999_u64, 579, 581, 500] {
             let report = with(fixture(), "/counted_value_atoms", json!(value));
-            assert_eq!(rejected_field(report), "counted_value_atoms", "value {value}");
+            assert_eq!(
+                rejected_field(report),
+                "counted_value_atoms",
+                "value {value}"
+            );
         }
     }
 
@@ -454,7 +482,11 @@ mod vault_bridge_status {
     fn rejects_unallocated_capacity_total_that_disagrees_with_receipt_rows() {
         // Only receipt-1 sits in an active bucket: 500 counted - 200 allocated.
         for value in [9999_u64, 299, 301, 330] {
-            let report = with(fixture(), "/unallocated_counted_capacity_atoms", json!(value));
+            let report = with(
+                fixture(),
+                "/unallocated_counted_capacity_atoms",
+                json!(value),
+            );
             assert_eq!(
                 rejected_field(report),
                 "unallocated_counted_capacity_atoms",
@@ -490,7 +522,10 @@ mod vault_bridge_status {
             extra_receipt["allocated_value_atoms"] = json!(0);
             extra_receipt["unallocated_value_atoms"] = json!(0);
             report["buckets"].as_array_mut().unwrap().push(extra);
-            report["receipts"].as_array_mut().unwrap().push(extra_receipt);
+            report["receipts"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra_receipt);
             report["bucket_count"] = json!(3);
             report["receipt_count"] = json!(3);
             validate(&report).expect("non-counting bucket excluded from both totals");
@@ -498,7 +533,10 @@ mod vault_bridge_status {
             let inflated = with(report.clone(), "/counted_value_atoms", json!(1580));
             assert_eq!(rejected_field(inflated), "counted_value_atoms");
             let inflated = with(report, "/unallocated_counted_capacity_atoms", json!(1300));
-            assert_eq!(rejected_field(inflated), "unallocated_counted_capacity_atoms");
+            assert_eq!(
+                rejected_field(inflated),
+                "unallocated_counted_capacity_atoms"
+            );
         }
     }
 
@@ -522,7 +560,10 @@ mod vault_bridge_status {
         extra_receipt["allocated_value_atoms"] = json!(0);
         extra_receipt["unallocated_value_atoms"] = json!(u64::MAX);
         report["buckets"].as_array_mut().unwrap().push(extra_bucket);
-        report["receipts"].as_array_mut().unwrap().push(extra_receipt);
+        report["receipts"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra_receipt);
         report["bucket_count"] = json!(3);
         report["receipt_count"] = json!(3);
         // counted total = 580 + (MAX - 1000) fits; healthy allocations double.

@@ -1,11 +1,11 @@
 use postfiat_nav_reserve_protocol::nav_reserve_subscription_composite_source_root_v1;
-use postfiat_types::{
-    AGGREGATE_PUBLIC_VALUES_V2_SCHEMA_VERSION, DEFAULT_MAX_NAV_SP1_PROOF_BYTES,
-    DEFAULT_MAX_NAV_SP1_PUBLIC_VALUES_BYTES, NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1,
-    NavReservePublicValuesV1,
-};
 #[cfg(test)]
 use postfiat_types::NAV_SP1_POLICY_HASH_HEX_LEN;
+use postfiat_types::{
+    NavReservePublicValuesV1, AGGREGATE_PUBLIC_VALUES_V2_SCHEMA_VERSION,
+    DEFAULT_MAX_NAV_SP1_PROOF_BYTES, DEFAULT_MAX_NAV_SP1_PUBLIC_VALUES_BYTES,
+    NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1,
+};
 use sp1_verifier::{Groth16Verifier, GROTH16_VK_BYTES};
 
 /// Decoded aggregate values become authoritative only when the SP1 proof
@@ -232,20 +232,34 @@ impl NavSp1VerifyError {
                     .to_string()
             }
             Self::PolicyHashMismatch => {
-                "decoded sp1 policy_hash does not match profile valuation_policy_hash"
-                    .to_string()
+                "decoded sp1 policy_hash does not match profile valuation_policy_hash".to_string()
             }
             Self::GenesisMismatch => "reserve proof targets another PFTL genesis".to_string(),
             Self::AssetMismatch => "reserve proof targets another NAV asset".to_string(),
             Self::ProfileMismatch => "reserve proof targets another proof profile".to_string(),
-            Self::ManifestMismatch => "reserve proof source manifest does not match the profile".to_string(),
-            Self::ValuationUnitMismatch => "reserve proof valuation unit does not match the profile".to_string(),
-            Self::EpochMismatch => "reserve proof observation epoch does not match the packet epoch".to_string(),
-            Self::ObservationInFuture => "reserve proof observation interval is in the future".to_string(),
+            Self::ManifestMismatch => {
+                "reserve proof source manifest does not match the profile".to_string()
+            }
+            Self::ValuationUnitMismatch => {
+                "reserve proof valuation unit does not match the profile".to_string()
+            }
+            Self::EpochMismatch => {
+                "reserve proof observation epoch does not match the packet epoch".to_string()
+            }
+            Self::ObservationInFuture => {
+                "reserve proof observation interval is in the future".to_string()
+            }
             Self::ObservationStale => "reserve proof observation interval is stale".to_string(),
-            Self::ObservationSpanExceeded => "reserve proof observation interval exceeds the profile bound".to_string(),
-            Self::SourceRootMismatch => "reserve proof observation root does not match the packet source root".to_string(),
-            Self::AttestorRootMismatch => "reserve proof valuation trust root does not match the packet attestor root".to_string(),
+            Self::ObservationSpanExceeded => {
+                "reserve proof observation interval exceeds the profile bound".to_string()
+            }
+            Self::SourceRootMismatch => {
+                "reserve proof observation root does not match the packet source root".to_string()
+            }
+            Self::AttestorRootMismatch => {
+                "reserve proof valuation trust root does not match the packet attestor root"
+                    .to_string()
+            }
             Self::ControlledValueForbidden => {
                 "reserve proof contains a controlled source forbidden by the profile".to_string()
             }
@@ -315,7 +329,8 @@ pub fn validate_nav_reserve_public_values_context(
     if values.verified_net_assets != context.expected_proof_net_assets {
         return Err(NavSp1VerifyError::PublicValuesMismatch);
     }
-    let expected_source_root = if let Some(overlay_root) = context.subscription_overlay_source_root {
+    let expected_source_root = if let Some(overlay_root) = context.subscription_overlay_source_root
+    {
         nav_reserve_subscription_composite_source_root_v1(
             values,
             overlay_root,
@@ -509,20 +524,22 @@ fn decode_aggregate_v2_totals(bytes: &[u8]) -> Result<DecodedSp1PublicValues, Na
     if bytes.len() < 32 + 96 + 512 {
         return Err(NavSp1VerifyError::PublicValuesDecode);
     }
-    let tuple_offset = read_word_usize(bytes, 0).map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
+    let tuple_offset =
+        read_word_usize(bytes, 0).map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
     if tuple_offset != 32 || tuple_offset >= bytes.len() {
         return Err(NavSp1VerifyError::PublicValuesDecode);
     }
     let base = tuple_offset;
-    let schema_version = read_word_u32(bytes, base).map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
+    let schema_version =
+        read_word_u32(bytes, base).map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
     if schema_version != AGGREGATE_PUBLIC_VALUES_V2_SCHEMA_VERSION {
         return Err(NavSp1VerifyError::SchemaVersionMismatch);
     }
-    let policy_hash = read_word_bytes32(bytes, base + 64)
-        .map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
+    let policy_hash =
+        read_word_bytes32(bytes, base + 64).map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
     let totals_offset = base + 96;
-    let spot_total = read_word_u128(bytes, totals_offset)
-        .map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
+    let spot_total =
+        read_word_u128(bytes, totals_offset).map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
     let cash_total = read_word_u128(bytes, totals_offset + 96)
         .map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
     let liability = read_word_u128(bytes, totals_offset + 224)
@@ -535,8 +552,8 @@ fn decode_aggregate_v2_totals(bytes: &[u8]) -> Result<DecodedSp1PublicValues, Na
         .ok_or(NavSp1VerifyError::PublicValuesDecode)?
         .checked_sub(liability)
         .ok_or(NavSp1VerifyError::PublicValuesDecode)?;
-    let verified_net_assets = u64::try_from(verified_net_assets)
-        .map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
+    let verified_net_assets =
+        u64::try_from(verified_net_assets).map_err(|_| NavSp1VerifyError::PublicValuesDecode)?;
     Ok(DecodedSp1PublicValues {
         policy_hash_hex: bytes_to_lower_hex(&policy_hash),
         verified_net_assets,
@@ -560,7 +577,9 @@ fn read_word_u128(bytes: &[u8], offset: usize) -> Result<u128, ()> {
     if word[..16].iter().any(|byte| *byte != 0) {
         return Err(());
     }
-    Ok(u128::from_be_bytes(word[16..32].try_into().map_err(|_| ())?))
+    Ok(u128::from_be_bytes(
+        word[16..32].try_into().map_err(|_| ())?,
+    ))
 }
 
 fn read_word_bytes32(bytes: &[u8], offset: usize) -> Result<[u8; 32], ()> {
@@ -615,9 +634,8 @@ mod unit_tests {
     }
 
     fn fixture_bytes(name: &str) -> Vec<u8> {
-        std::fs::read(format!("{FIXTURE_DIR}/{name}")).unwrap_or_else(|error| {
-            panic!("missing fixture {name} at {FIXTURE_DIR}: {error}")
-        })
+        std::fs::read(format!("{FIXTURE_DIR}/{name}"))
+            .unwrap_or_else(|error| panic!("missing fixture {name} at {FIXTURE_DIR}: {error}"))
     }
 
     fn write_word_u128(bytes: &mut [u8], offset: usize, value: u128) {
@@ -720,13 +738,8 @@ mod unit_tests {
         let profile = sp1_profile(&decoded.policy_hash_hex);
 
         assert_eq!(
-            verify_sp1_groth16(
-                &profile,
-                legacy_verified_net_assets,
-                &proof,
-                &public_values,
-            )
-            .unwrap_err(),
+            verify_sp1_groth16(&profile, legacy_verified_net_assets, &proof, &public_values,)
+                .unwrap_err(),
             NavSp1VerifyError::PublicValuesMismatch
         );
 
@@ -912,15 +925,13 @@ mod unit_tests {
 
     #[test]
     fn nav_reserve_v1_chain_bound_real_proof_verifies_in_consensus() {
-        let proof = postfiat_crypto_provider::hex_to_bytes(include_str!(
-            "../testdata/nav-reserve-v1-qualified-proof-calldata.hex"
+        let proof = postfiat_crypto_provider::hex_to_bytes(
+            include_str!("../testdata/nav-reserve-v1-qualified-proof-calldata.hex").trim(),
         )
-        .trim())
         .expect("decode qualified proof calldata");
-        let public_values = postfiat_crypto_provider::hex_to_bytes(include_str!(
-            "../testdata/nav-reserve-v1-qualified-public-values.hex"
+        let public_values = postfiat_crypto_provider::hex_to_bytes(
+            include_str!("../testdata/nav-reserve-v1-qualified-public-values.hex").trim(),
         )
-        .trim())
         .expect("decode qualified public values");
         let profile = chain_bound_qualified_reserve_profile();
         assert_eq!(
@@ -944,18 +955,19 @@ mod unit_tests {
             subscription_overlay_source_root: None,
             subscription_overlay_value: 0,
         };
-        let verified = verify_nav_reserve_sp1_groth16(
-            &profile,
-            &context,
-            &proof,
-            &public_values,
-        )
-        .expect("consensus accepts chain-bound qualified proof");
-        assert_eq!((values.observation_not_before,values.observation_not_after),(1,3));
-        for size in [583,585,632] {
-            let mut bytes=public_values.clone();
-            bytes.resize(size,0);
-            assert_eq!(decode_nav_v2(&bytes),Err(NavSp1VerifyError::PublicValuesDecode));
+        let verified = verify_nav_reserve_sp1_groth16(&profile, &context, &proof, &public_values)
+            .expect("consensus accepts chain-bound qualified proof");
+        assert_eq!(
+            (values.observation_not_before, values.observation_not_after),
+            (1, 3)
+        );
+        for size in [583, 585, 632] {
+            let mut bytes = public_values.clone();
+            bytes.resize(size, 0);
+            assert_eq!(
+                decode_nav_v2(&bytes),
+                Err(NavSp1VerifyError::PublicValuesDecode)
+            );
         }
         assert_eq!(
             validate_nav_unit_v2(&profile, &values, "micro_usd"),
@@ -966,28 +978,21 @@ mod unit_tests {
         let mut tampered = proof;
         tampered[100] ^= 1;
         assert_eq!(
-            verify_nav_reserve_sp1_groth16(
-                &profile,
-                &context,
-                &tampered,
-                &public_values,
-            )
-            .expect_err("tampered qualified proof must reject"),
+            verify_nav_reserve_sp1_groth16(&profile, &context, &tampered, &public_values,)
+                .expect_err("tampered qualified proof must reject"),
             NavSp1VerifyError::Groth16Invalid,
         );
     }
 
     #[test]
     fn a666_successor_shadow_real_proof_verifies_in_consensus() {
-        let proof = postfiat_crypto_provider::hex_to_bytes(include_str!(
-            "../testdata/a666-nav-reserve-v1-shadow-proof-calldata.hex"
+        let proof = postfiat_crypto_provider::hex_to_bytes(
+            include_str!("../testdata/a666-nav-reserve-v1-shadow-proof-calldata.hex").trim(),
         )
-        .trim())
         .expect("decode A666 shadow proof calldata");
-        let public_values = postfiat_crypto_provider::hex_to_bytes(include_str!(
-            "../testdata/a666-nav-reserve-v1-shadow-public-values.hex"
+        let public_values = postfiat_crypto_provider::hex_to_bytes(
+            include_str!("../testdata/a666-nav-reserve-v1-shadow-public-values.hex").trim(),
         )
-        .trim())
         .expect("decode A666 shadow public values");
         let profile = a666_shadow_reserve_profile();
         assert_eq!(
@@ -1027,13 +1032,8 @@ mod unit_tests {
         let mut tampered = proof;
         tampered[100] ^= 1;
         assert_eq!(
-            verify_nav_reserve_sp1_groth16(
-                &profile,
-                &context,
-                &tampered,
-                &public_values,
-            )
-            .expect_err("tampered A666 shadow proof must reject"),
+            verify_nav_reserve_sp1_groth16(&profile, &context, &tampered, &public_values,)
+                .expect_err("tampered A666 shadow proof must reject"),
             NavSp1VerifyError::Groth16Invalid,
         );
     }
@@ -1223,7 +1223,9 @@ mod unit_tests {
         zero_value_controlled_source
             .quantity_trust_counts
             .cryptographic -= 1;
-        zero_value_controlled_source.quantity_trust_counts.controlled += 1;
+        zero_value_controlled_source
+            .quantity_trust_counts
+            .controlled += 1;
         assert_eq!(
             validate_nav_reserve_public_values_context(
                 &profile,

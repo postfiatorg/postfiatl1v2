@@ -33,9 +33,7 @@ fn validate_governance_ruleset_value(value: &serde_json::Value) -> io::Result<Go
     Ok(ruleset)
 }
 
-fn validate_governance_ruleset_authority(
-    authority: &GovernanceRulesetAuthority,
-) -> io::Result<()> {
+fn validate_governance_ruleset_authority(authority: &GovernanceRulesetAuthority) -> io::Result<()> {
     if authority.mode != "dry_run_only" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -139,9 +137,7 @@ fn validate_governance_ruleset_decisions(
         )?;
         validate_governance_ruleset_required_provenance(&decision.required_provenance)?;
         validate_governance_ruleset_freshness_requirement(&decision.freshness_requirement)?;
-        validate_governance_ruleset_missing_evidence_behavior(
-            &decision.missing_evidence_behavior,
-        )?;
+        validate_governance_ruleset_missing_evidence_behavior(&decision.missing_evidence_behavior)?;
         validate_governance_ruleset_conflict_behavior(&decision.conflict_behavior)?;
         validate_governance_ruleset_action_bound(&decision.action_bound)?;
         if !seen.insert(decision.decision_id.as_str()) {
@@ -315,9 +311,7 @@ fn validate_governance_ruleset_action_bound(action_bound: &str) -> io::Result<()
     }
 }
 
-fn validate_governance_ruleset_rollback(
-    rollback: &GovernanceRulesetRollback,
-) -> io::Result<()> {
+fn validate_governance_ruleset_rollback(rollback: &GovernanceRulesetRollback) -> io::Result<()> {
     if !rollback.required {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -388,10 +382,7 @@ fn governance_agent_statement_hash_one_byte_edit_detected(
     Ok(governance_agent_statement_hash(name, &bytes) != original_hash)
 }
 
-fn read_governance_agent_json_value(
-    path: &Path,
-    label: &str,
-) -> io::Result<serde_json::Value> {
+fn read_governance_agent_json_value(path: &Path, label: &str) -> io::Result<serde_json::Value> {
     read_json_file(path, label)
 }
 
@@ -405,7 +396,10 @@ fn read_bounded_governance_agent_bytes(path: &Path, label: &str) -> io::Result<V
     if metadata.len() > MAX_LOCAL_JSON_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{label} `{}` exceeds {MAX_LOCAL_JSON_FILE_BYTES} bytes", path.display()),
+            format!(
+                "{label} `{}` exceeds {MAX_LOCAL_JSON_FILE_BYTES} bytes",
+                path.display()
+            ),
         ));
     }
     let bytes = std::fs::read(path).map_err(|error| {
@@ -417,7 +411,10 @@ fn read_bounded_governance_agent_bytes(path: &Path, label: &str) -> io::Result<V
     if bytes.len() as u64 > MAX_LOCAL_JSON_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{label} `{}` exceeds {MAX_LOCAL_JSON_FILE_BYTES} bytes", path.display()),
+            format!(
+                "{label} `{}` exceeds {MAX_LOCAL_JSON_FILE_BYTES} bytes",
+                path.display()
+            ),
         ));
     }
     Ok(bytes)
@@ -593,11 +590,10 @@ fn governance_agent_model_request_hash(
 }
 
 fn governance_agent_key_order_check() -> io::Result<bool> {
-    let left: serde_json::Value = serde_json::from_str(r#"{"b":2,"a":1,"nested":{"z":0,"m":1}}"#)
-        .map_err(invalid_data)?;
+    let left: serde_json::Value =
+        serde_json::from_str(r#"{"b":2,"a":1,"nested":{"z":0,"m":1}}"#).map_err(invalid_data)?;
     let right: serde_json::Value =
-        serde_json::from_str(r#"{"nested":{"m":1,"z":0},"a":1,"b":2}"#)
-            .map_err(invalid_data)?;
+        serde_json::from_str(r#"{"nested":{"m":1,"z":0},"a":1,"b":2}"#).map_err(invalid_data)?;
     Ok(governance_agent_canonical_json_bytes(&left)?
         == governance_agent_canonical_json_bytes(&right)?)
 }

@@ -151,12 +151,10 @@ fn payment_finality_requires_pinned_history_and_replayed_receipt() {
     options.minimum_replay_window_blocks = 0;
     options.archive_handoff_file = Some(handoff_file);
     assert!(history_prune(options).unwrap().pruned);
-    assert!(
-        verify(&rejected[0].tx_id)
-            .unwrap_err()
-            .to_string()
-            .contains("complete history")
-    );
+    assert!(verify(&rejected[0].tx_id)
+        .unwrap_err()
+        .to_string()
+        .contains("complete history"));
     fs::remove_dir_all(data_dir).unwrap();
 }
 
@@ -168,22 +166,37 @@ fn tx_finality_hot_path_rejects_duplicate_receipts_and_block_links() {
         chain_id: "postfiat-local".to_string(),
         node_id: "validator-0".to_string(),
         validator_count: 1,
-    }).expect("init");
+    })
+    .expect("init");
     let batch_file = data_dir.join("batch.json");
     create_transfer_batch(BatchTransferOptions {
-        data_dir: data_dir.clone(), key_file: None,
+        data_dir: data_dir.clone(),
+        key_file: None,
         to: "pfrecipient000000000000000000000000000001".to_string(),
-        amount: 25, batch_file: batch_file.clone(),
-    }).expect("batch");
+        amount: 25,
+        batch_file: batch_file.clone(),
+    })
+    .expect("batch");
     let receipts = apply_batch(ApplyBatchOptions {
-        data_dir: data_dir.clone(), batch_file, certificate_file: None,
-    }).expect("apply");
+        data_dir: data_dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .expect("apply");
     let options = TxFinalityQueryOptions {
-        data_dir: data_dir.clone(), tx_id: receipts[0].tx_id.clone(), audit_block_log: false,
+        data_dir: data_dir.clone(),
+        tx_id: receipts[0].tx_id.clone(),
+        audit_block_log: false,
     };
-    assert!(tx_finality(options.clone()).expect("unique finality").confirmed);
+    assert!(
+        tx_finality(options.clone())
+            .expect("unique finality")
+            .confirmed
+    );
     let store = NodeStore::new(&data_dir);
-    store.write_receipts(&[receipts[0].clone(), receipts[0].clone()]).expect("duplicate receipts");
+    store
+        .write_receipts(&[receipts[0].clone(), receipts[0].clone()])
+        .expect("duplicate receipts");
     let error = tx_finality(options.clone()).expect_err("duplicate receipts");
     assert!(error.to_string().contains("multiple receipts"), "{error}");
     store.write_receipts(&receipts).expect("restore receipts");
@@ -194,8 +207,12 @@ fn tx_finality_hot_path_rejects_duplicate_receipts_and_block_links() {
     let error = tx_finality(options.clone()).expect_err("duplicate block links");
     assert!(error.to_string().contains("multiple blocks"), "{error}");
     let mut duplicated = original;
-    duplicated.blocks[0].receipt_ids.push(receipts[0].tx_id.clone());
-    store.write_blocks(&duplicated).expect("duplicate link in one block");
+    duplicated.blocks[0]
+        .receipt_ids
+        .push(receipts[0].tx_id.clone());
+    store
+        .write_blocks(&duplicated)
+        .expect("duplicate link in one block");
     let error = tx_finality(options).expect_err("duplicate links");
     assert!(error.to_string().contains("multiple blocks"), "{error}");
     fs::remove_dir_all(data_dir).expect("cleanup");
@@ -203,9 +220,8 @@ fn tx_finality_hot_path_rejects_duplicate_receipts_and_block_links() {
 
 #[test]
 fn archived_transparent_replay_accepts_wan_devnet_legacy_batch_id_only() {
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
-            .expect("wan genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
+        .expect("wan genesis");
     let mut block = dummy_block_record(9);
     block.header.batch_id = "ff".repeat(48);
     block.header.receipt_count = 0;
@@ -226,12 +242,10 @@ fn archived_transparent_replay_accepts_wan_devnet_legacy_batch_id_only() {
     verify_archived_payload(&genesis, &block, &archive_entry)
         .expect("WAN devnet legacy transparent self-id verifies");
 
-    let non_wan_genesis =
-        Genesis::try_new_with_validator_count("postfiat-local".to_string(), 1)
-            .expect("local genesis");
-    let non_wan_error =
-        verify_archived_payload(&non_wan_genesis, &block, &archive_entry)
-            .expect_err("legacy transparent id is not accepted outside WAN devnet window");
+    let non_wan_genesis = Genesis::try_new_with_validator_count("postfiat-local".to_string(), 1)
+        .expect("local genesis");
+    let non_wan_error = verify_archived_payload(&non_wan_genesis, &block, &archive_entry)
+        .expect_err("legacy transparent id is not accepted outside WAN devnet window");
     assert!(
         non_wan_error
             .to_string()
@@ -252,8 +266,7 @@ fn archived_transparent_replay_accepts_wan_devnet_legacy_batch_id_only() {
     );
 
     let tampered_batch = TransactionBatch::new("aa".repeat(48), Vec::new());
-    let tampered_payload_json =
-        serde_json::to_string(&tampered_batch).expect("tampered payload");
+    let tampered_payload_json = serde_json::to_string(&tampered_batch).expect("tampered payload");
     let tampered_archive_entry = BatchArchiveEntry {
         batch_kind: BATCH_KIND_TRANSPARENT.to_string(),
         batch_id: block.header.batch_id.clone(),
@@ -266,9 +279,8 @@ fn archived_transparent_replay_accepts_wan_devnet_legacy_batch_id_only() {
         .expect("tampered payload hash"),
         payload_json: tampered_payload_json,
     };
-    let tampered_error =
-        verify_archived_payload(&genesis, &block, &tampered_archive_entry)
-            .expect_err("payload self-id must still match block id");
+    let tampered_error = verify_archived_payload(&genesis, &block, &tampered_archive_entry)
+        .expect_err("payload self-id must still match block id");
     assert!(
         tampered_error
             .to_string()
@@ -290,8 +302,7 @@ fn wan_devnet_legacy_nav_profile_id_replays_optional_field_schema() {
         .asset_transactions
         .first()
         .expect("fixture has profile registration");
-    let AssetTransactionOperation::NavProfileRegister(operation) =
-        &transaction.unsigned.operation
+    let AssetTransactionOperation::NavProfileRegister(operation) = &transaction.unsigned.operation
     else {
         panic!("fixture transaction is not nav_profile_register");
     };
@@ -301,10 +312,8 @@ fn wan_devnet_legacy_nav_profile_id_replays_optional_field_schema() {
     else {
         unreachable!();
     };
-    successor_operation.verifier_kind =
-        NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1.to_string();
-    successor_operation.public_values_schema =
-        NAV_RESERVE_PUBLIC_VALUES_SCHEMA_V1.to_string();
+    successor_operation.verifier_kind = NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1.to_string();
+    successor_operation.public_values_schema = NAV_RESERVE_PUBLIC_VALUES_SCHEMA_V1.to_string();
     successor_operation.source_manifest_hash = "12".repeat(48);
     successor_operation.valuation_unit_id = "13".repeat(48);
     successor_operation.max_observation_span_blocks = 8;
@@ -337,9 +346,8 @@ fn wan_devnet_legacy_nav_profile_id_replays_optional_field_schema() {
         "75c10ab4aaa8ed3b2fb6400e4d525a1ae443d1762e779d938dc743e478bbe3d83168f7825b1cb290803d07125f6d3b22"
     );
 
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
-            .expect("wan genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
+        .expect("wan genesis");
     let mut block = dummy_block_record(3);
     let mut ledger = LedgerState::new(Vec::new());
     ledger.nav_proof_profiles.push(current_profile.clone());
@@ -355,13 +363,8 @@ fn wan_devnet_legacy_nav_profile_id_replays_optional_field_schema() {
     ledger_after_window
         .nav_proof_profiles
         .push(current_profile.clone());
-    replay_legacy_wan_devnet_nav_profile_ids(
-        &genesis,
-        &block,
-        &mut ledger_after_window,
-        &batch,
-    )
-    .expect("profile id replay outside window is no-op");
+    replay_legacy_wan_devnet_nav_profile_ids(&genesis, &block, &mut ledger_after_window, &batch)
+        .expect("profile id replay outside window is no-op");
     assert_eq!(
         ledger_after_window.nav_proof_profiles[0].profile_id,
         current_profile.profile_id
@@ -370,9 +373,8 @@ fn wan_devnet_legacy_nav_profile_id_replays_optional_field_schema() {
 
 #[test]
 fn wan_devnet_legacy_receipt_replay_accepts_tx_id_drift_only() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "testdata/wan-devnet-legacy-round-6-reserve-submit/asset.batch.json",
-    );
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/wan-devnet-legacy-round-6-reserve-submit/asset.batch.json");
     let batch_json = fs::read_to_string(&fixture).unwrap_or_else(|error| {
         panic!("read WAN round-6 fixture at {}: {error}", fixture.display())
     });
@@ -392,13 +394,16 @@ fn wan_devnet_legacy_receipt_replay_accepts_tx_id_drift_only() {
         "historical WAN reserve-submit signature must verify under the legacy replay preimage"
     );
     assert!(
-        !ml_dsa_65_verify(&public_key, &transaction.unsigned.signing_bytes(), &signature),
+        !ml_dsa_65_verify(
+            &public_key,
+            &transaction.unsigned.signing_bytes(),
+            &signature
+        ),
         "historical WAN reserve-submit fixture should not verify under the current preimage"
     );
 
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
-            .expect("wan genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
+        .expect("wan genesis");
     let block = dummy_block_record(6);
     let replayed = Receipt::accepted(
         asset_transaction_tx_id(transaction),
@@ -422,9 +427,8 @@ fn wan_devnet_legacy_receipt_replay_accepts_tx_id_drift_only() {
         &semantically_different
     ));
 
-    let non_wan_genesis =
-        Genesis::try_new_with_validator_count("postfiat-local".to_string(), 1)
-            .expect("non-wan genesis");
+    let non_wan_genesis = Genesis::try_new_with_validator_count("postfiat-local".to_string(), 1)
+        .expect("non-wan genesis");
     assert!(!replayed_receipt_matches_persisted(
         &non_wan_genesis,
         &block,
@@ -435,9 +439,8 @@ fn wan_devnet_legacy_receipt_replay_accepts_tx_id_drift_only() {
 
 #[test]
 fn wan_devnet2_receipt_id_drift_is_exactly_allowlisted() {
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
-            .expect("devnet-2 genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
+        .expect("devnet-2 genesis");
     let mut block = dummy_block_record(17);
     block.header.batch_id =
         "ace64594dd02afedcab12a380d16a4b3e754ec14463f0daf971b9962c0bd9093c9b73f74bd81f4c735b328fee4d9c620"
@@ -506,9 +509,8 @@ fn wan_devnet2_receipt_id_drift_is_exactly_allowlisted() {
         &wrong_batch
     ));
 
-    let other_chain =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
-            .expect("other genesis");
+    let other_chain = Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
+        .expect("other genesis");
     assert!(!archived_wan_devnet2_legacy_receipt_id_drift_allowed(
         &other_chain,
         &block
@@ -517,9 +519,8 @@ fn wan_devnet2_receipt_id_drift_is_exactly_allowlisted() {
 
 #[test]
 fn wan_devnet2_rejected_private_primary_replay_drift_is_exactly_allowlisted() {
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
-            .expect("devnet-2 genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
+        .expect("devnet-2 genesis");
     let mut block = dummy_block_record(377);
     block.header.batch_kind = BATCH_KIND_SHIELDED.to_string();
     block.header.batch_id =
@@ -582,9 +583,8 @@ fn wan_devnet2_rejected_private_primary_replay_drift_is_exactly_allowlisted() {
         &wrong_batch,
     ));
 
-    let other_chain =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
-            .expect("other genesis");
+    let other_chain = Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
+        .expect("other genesis");
     assert!(!archived_wan_devnet2_legacy_receipt_id_drift_allowed(
         &other_chain,
         &block,
@@ -593,9 +593,8 @@ fn wan_devnet2_rejected_private_primary_replay_drift_is_exactly_allowlisted() {
 
 #[test]
 fn wan_devnet2_accepted_private_primary_replay_is_exactly_allowlisted() {
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
-            .expect("devnet-2 genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
+        .expect("devnet-2 genesis");
     let issue_height = 378;
     let issue_batch =
         "1d971584eb5cf2752aed24b7128f0412517a12844549998a66879634d3c70fe73d6ae209317052f2fd696f17f08a8b11";
@@ -654,9 +653,8 @@ fn wan_devnet2_accepted_private_primary_replay_is_exactly_allowlisted() {
         false,
     ));
 
-    let other_chain =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
-            .expect("other genesis");
+    let other_chain = Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
+        .expect("other genesis");
     assert!(!archived_wan_devnet2_private_primary_execution_allowed(
         &other_chain,
         issue_height,
@@ -698,44 +696,50 @@ fn wan_devnet2_accepted_private_primary_replay_is_exactly_allowlisted() {
 
 #[test]
 fn wan_devnet2_deduplicated_governance_receipt_is_exactly_allowlisted() {
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
-            .expect("devnet-2 genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
+        .expect("devnet-2 genesis");
     let (height, batch_id, receipt_id) = WAN_DEVNET2_DEDUPLICATED_GOVERNANCE_RECEIPT;
     let mut block = dummy_block_record(height);
     block.header.batch_kind = BATCH_KIND_GOVERNANCE.to_string();
     block.header.batch_id = batch_id.to_string();
-    assert!(archived_wan_devnet2_deduplicated_governance_receipt_allowed(
-        &genesis, &block, receipt_id
-    ));
+    assert!(
+        archived_wan_devnet2_deduplicated_governance_receipt_allowed(&genesis, &block, receipt_id)
+    );
 
     let mut wrong_height = block.clone();
     wrong_height.header.height += 1;
-    assert!(!archived_wan_devnet2_deduplicated_governance_receipt_allowed(
-        &genesis,
-        &wrong_height,
-        receipt_id
-    ));
+    assert!(
+        !archived_wan_devnet2_deduplicated_governance_receipt_allowed(
+            &genesis,
+            &wrong_height,
+            receipt_id
+        )
+    );
     let mut wrong_batch = block.clone();
     wrong_batch.header.batch_id = "00".repeat(48);
-    assert!(!archived_wan_devnet2_deduplicated_governance_receipt_allowed(
-        &genesis,
-        &wrong_batch,
-        receipt_id
-    ));
-    assert!(!archived_wan_devnet2_deduplicated_governance_receipt_allowed(
-        &genesis,
-        &block,
-        &"00".repeat(48)
-    ));
-    let other_chain =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
-            .expect("other genesis");
-    assert!(!archived_wan_devnet2_deduplicated_governance_receipt_allowed(
-        &other_chain,
-        &block,
-        receipt_id
-    ));
+    assert!(
+        !archived_wan_devnet2_deduplicated_governance_receipt_allowed(
+            &genesis,
+            &wrong_batch,
+            receipt_id
+        )
+    );
+    assert!(
+        !archived_wan_devnet2_deduplicated_governance_receipt_allowed(
+            &genesis,
+            &block,
+            &"00".repeat(48)
+        )
+    );
+    let other_chain = Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
+        .expect("other genesis");
+    assert!(
+        !archived_wan_devnet2_deduplicated_governance_receipt_allowed(
+            &other_chain,
+            &block,
+            receipt_id
+        )
+    );
 
     let mut first_attempt = dummy_block_record(64);
     first_attempt.header.batch_kind = BATCH_KIND_GOVERNANCE.to_string();
@@ -766,9 +770,8 @@ fn wan_devnet2_deduplicated_governance_receipt_is_exactly_allowlisted() {
 
 #[test]
 fn wan_devnet2_pre_age_release_state_roots_are_exactly_allowlisted() {
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
-            .expect("devnet-2 genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
+        .expect("devnet-2 genesis");
     for (height, batch_id) in [
         (
             66,
@@ -801,9 +804,8 @@ fn wan_devnet2_pre_age_release_state_roots_are_exactly_allowlisted() {
         &genesis,
         &wrong_height
     ));
-    let other_chain =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
-            .expect("other genesis");
+    let other_chain = Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
+        .expect("other genesis");
     wrong_height.header.height = 68;
     assert!(!archived_wan_devnet2_pre_age_release_state_root_allowed(
         &other_chain,
@@ -817,9 +819,8 @@ fn wan_devnet2_incremental_age_release_is_exactly_allowlisted() {
         "e0bd2eca7b23294afd24dae19b535fbcc8ef26159b5718dac02b30918d5f7d36418fd53114b072c48e39d816c8ad243c";
     const TX_ID: &str =
         "6a93f92d067fe32acac2a04afcddfa017324102d2c3ccb73c4f0d1e0e13710c97ab2922e114a5dadf28ad0f8d4cb4f49";
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
-            .expect("devnet-2 genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
+        .expect("devnet-2 genesis");
     let mut block = dummy_block_record(170);
     block.header.batch_id = BATCH_ID.to_string();
     block.receipt_ids = vec![TX_ID.to_string()];
@@ -859,9 +860,8 @@ fn wan_devnet2_legacy_non_nav_spread_supply_window_is_chain_and_boundary_bound()
         "2333396826284869daaf47d93de5f14641e6fe8b0ebbe74fc3f5b910b5df66d4d81ed35ff3f7d7b2b776dce39d596450";
     const LAST_BATCH_ID: &str =
         "62b0426750964de44b813982b5ef91c7484c533a42273d5cbf591e736e54e9b9b30bd1a8a21c645ee90cddb73b92a35c";
-    let mut genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
-            .expect("devnet-2 genesis");
+    let mut genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
+        .expect("devnet-2 genesis");
     genesis.consensus_v2_activation_height = Some(1);
 
     let mut first = dummy_block_record(360);
@@ -876,21 +876,17 @@ fn wan_devnet2_legacy_non_nav_spread_supply_window_is_chain_and_boundary_bound()
         "3e9681402faecb913bc055bfea45f0d077e2ea645c70dde587e3c5a98d0dd1e1392553012f5edde301792359eb566e97"
             .to_string(),
     ];
-    assert!(
-        archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&genesis, &first)
-    );
+    assert!(archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&genesis, &first));
 
     let middle = dummy_block_record(500);
+    assert!(archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&genesis, &middle));
+    assert!(archived_wan_devnet2_pre_orchard_supply_cap_enforcement_allowed(&genesis, &middle,));
     assert!(
-        archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&genesis, &middle)
+        archived_wan_devnet2_pre_orchard_supply_cap_enforcement_allowed(
+            &genesis,
+            &dummy_block_record(905),
+        )
     );
-    assert!(archived_wan_devnet2_pre_orchard_supply_cap_enforcement_allowed(
-        &genesis, &middle,
-    ));
-    assert!(archived_wan_devnet2_pre_orchard_supply_cap_enforcement_allowed(
-        &genesis,
-        &dummy_block_record(905),
-    ));
     assert!(
         !archived_wan_devnet2_pre_orchard_supply_cap_enforcement_allowed(
             &genesis,
@@ -911,10 +907,12 @@ fn wan_devnet2_legacy_non_nav_spread_supply_window_is_chain_and_boundary_bound()
         "60b6a5dc308b5665408336ff16d2b4f042112556e587394c517c59290cc871d93d29cb8429e617aa8c3e904eaeafa031"
             .to_string(),
     ];
-    assert!(archived_wan_devnet2_pre_orchard_supply_cap_enforcement_allowed(
-        &genesis,
-        &activation_block,
-    ));
+    assert!(
+        archived_wan_devnet2_pre_orchard_supply_cap_enforcement_allowed(
+            &genesis,
+            &activation_block,
+        )
+    );
     activation_block.header.height += 1;
     assert!(
         !archived_wan_devnet2_pre_orchard_supply_cap_enforcement_allowed(
@@ -995,30 +993,34 @@ fn wan_devnet2_legacy_non_nav_spread_supply_window_is_chain_and_boundary_bound()
             "60b6a5dc308b5665408336ff16d2b4f042112556e587394c517c59290cc871d93d29cb8429e617aa8c3e904eaeafa031",
         ),
     ];
-    for (height, block_hash, batch_id, state_root, receipt_id) in
-        archived_orchard_aware_claims
-    {
+    for (height, block_hash, batch_id, state_root, receipt_id) in archived_orchard_aware_claims {
         let mut orchard_aware_claim = dummy_block_record(height);
         orchard_aware_claim.header.block_hash = block_hash.to_string();
         orchard_aware_claim.header.batch_id = batch_id.to_string();
         orchard_aware_claim.header.state_root = state_root.to_string();
         orchard_aware_claim.receipt_ids = vec![receipt_id.to_string()];
-        assert!(archived_wan_devnet2_orchard_aware_bridge_claim_identity_allowed(
-            &genesis,
-            &orchard_aware_claim,
-            true,
-        ));
-        assert!(!archived_wan_devnet2_orchard_aware_bridge_claim_identity_allowed(
-            &genesis,
-            &orchard_aware_claim,
-            false,
-        ));
+        assert!(
+            archived_wan_devnet2_orchard_aware_bridge_claim_identity_allowed(
+                &genesis,
+                &orchard_aware_claim,
+                true,
+            )
+        );
+        assert!(
+            !archived_wan_devnet2_orchard_aware_bridge_claim_identity_allowed(
+                &genesis,
+                &orchard_aware_claim,
+                false,
+            )
+        );
         orchard_aware_claim.header.block_hash = "00".repeat(48);
-        assert!(!archived_wan_devnet2_orchard_aware_bridge_claim_identity_allowed(
-            &genesis,
-            &orchard_aware_claim,
-            true,
-        ));
+        assert!(
+            !archived_wan_devnet2_orchard_aware_bridge_claim_identity_allowed(
+                &genesis,
+                &orchard_aware_claim,
+                true,
+            )
+        );
     }
 
     let mut last = dummy_block_record(915);
@@ -1031,14 +1033,10 @@ fn wan_devnet2_legacy_non_nav_spread_supply_window_is_chain_and_boundary_bound()
         "dfa29877ab0dbdd616fdfc7ad38a69b474b1f621ae62fe1f40b062f15963b6a9a63853169eb231a05d21c8c69d753731"
             .to_string(),
     ];
-    assert!(
-        archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&genesis, &last)
-    );
+    assert!(archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&genesis, &last));
 
     first.header.block_hash = "00".repeat(48);
-    assert!(
-        !archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&genesis, &first)
-    );
+    assert!(!archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&genesis, &first));
     assert!(
         !archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(
             &genesis,
@@ -1051,23 +1049,16 @@ fn wan_devnet2_legacy_non_nav_spread_supply_window_is_chain_and_boundary_bound()
             &dummy_block_record(916),
         )
     );
-    let wrong_chain =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
-            .expect("wrong chain genesis");
+    let wrong_chain = Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 6)
+        .expect("wrong chain genesis");
     assert!(
-        !archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(
-            &wrong_chain,
-            &middle,
-        )
+        !archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&wrong_chain, &middle,)
     );
     let wrong_genesis =
         Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 5)
             .expect("wrong devnet-2 genesis");
     assert!(
-        !archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(
-            &wrong_genesis,
-            &middle,
-        )
+        !archived_wan_devnet2_legacy_non_nav_spread_supply_check_allowed(&wrong_genesis, &middle,)
     );
 }
 
@@ -1077,9 +1068,8 @@ fn wan_devnet2_disabled_live_value_route_replay_is_exactly_allowlisted() {
         "5bafceed094b192308fee657bbf0cb643f9d1f434a19b8efd9492177bccc21b0676147e0aeae2234a3abb2f806021ff6";
     const TX_ID: &str =
         "325a75211f6927fd23baebc9185363de27adf17c57693758c2405286cb2d275b4f5a24d12a6ee641d4f406bd91f2ab3c";
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
-            .expect("devnet-2 genesis");
+    let genesis = Genesis::try_new_with_validator_count("postfiat-wan-devnet-2".to_string(), 6)
+        .expect("devnet-2 genesis");
     let mut block = dummy_block_record(304);
     block.header.batch_id = BATCH_ID.to_string();
     block.receipt_ids = vec![TX_ID.to_string()];
@@ -1134,9 +1124,8 @@ fn private_material_reads_reject_group_readable_files() {
     let backup_file = data_dir.join("wallet.backup.json");
     wallet_keygen(WalletKeygenOptions {
         chain_id: "postfiat-local".to_string(),
-        master_seed_hex:
-            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-                .to_string(),
+        master_seed_hex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            .to_string(),
         account_index: 0,
         key_file: key_file.clone(),
         backup_file: backup_file.clone(),
@@ -1146,7 +1135,9 @@ fn private_material_reads_reject_group_readable_files() {
 
     make_group_readable(&key_file);
     assert_eq!(
-        read_key_file(&key_file).expect_err("broad wallet key mode must fail").kind(),
+        read_key_file(&key_file)
+            .expect_err("broad wallet key mode must fail")
+            .kind(),
         io::ErrorKind::PermissionDenied
     );
 
@@ -1162,10 +1153,8 @@ fn private_material_reads_reject_group_readable_files() {
     write_validator_key_file(
         &validator_key_file,
         &ValidatorKeyFile {
-            validators: vec![
-                create_validator_key_record("validator-0".to_string())
-                    .expect("validator key record"),
-            ],
+            validators: vec![create_validator_key_record("validator-0".to_string())
+                .expect("validator key record")],
         },
     )
     .expect("write validator key");
@@ -1317,9 +1306,8 @@ fn split_block_votes_reconstruct_certificate() {
     assert_eq!(proposal.proposer, "validator-1");
     let validator_keys =
         read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
-    let validator_registry =
-        read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))
-            .expect("validator registry");
+    let validator_registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))
+        .expect("validator registry");
     let expected_registry_root = validator_registry_root(
         &validator_registry,
         &local_validator_ids(2).expect("validator ids"),
@@ -1329,8 +1317,7 @@ fn split_block_votes_reconstruct_certificate() {
         .validators
         .iter()
         .map(|record| {
-            let split_key_path =
-                data_dir.join(format!("{}.validator_keys.json", record.node_id));
+            let split_key_path = data_dir.join(format!("{}.validator_keys.json", record.node_id));
             write_validator_key_file(
                 &split_key_path,
                 &ValidatorKeyFile {
@@ -1522,10 +1509,8 @@ fn split_block_votes_reconstruct_certificate() {
         .validators
         .iter()
         .map(|record| {
-            let split_key_path =
-                data_dir.join(format!("{}.validator_keys.json", record.node_id));
-            let vote_file =
-                data_dir.join(format!("{}.committed_block_vote.json", record.node_id));
+            let split_key_path = data_dir.join(format!("{}.validator_keys.json", record.node_id));
+            let vote_file = data_dir.join(format!("{}.committed_block_vote.json", record.node_id));
             let vote = create_block_vote(BlockVoteOptions {
                 data_dir: data_dir.clone(),
                 verify_block_log: true,
@@ -1798,7 +1783,10 @@ fn verified_prepare_vote_reuse_rejects_missing_stale_and_tampered_votes() {
     } else {
         "0"
     };
-    tampered_vote.vote.signature_hex.replace_range(0..1, replacement);
+    tampered_vote
+        .vote
+        .signature_hex
+        .replace_range(0..1, replacement);
     write_block_vote_file(&vote_file, &tampered_vote).expect("write tampered prepare vote");
     let tampered_error =
         read_block_vote_for_verified_proposal(&data_dir, &first_proposal, &vote_file)
@@ -1907,8 +1895,8 @@ fn chains_of_more_than_ten_validators_start_in_one_validator_order() {
             })
             .expect("active validators");
             assert_eq!(active, text_order, "{count} validators");
-            let registry = read_validator_registry_file(&dir.join(VALIDATOR_REGISTRY_FILE))
-                .expect("registry");
+            let registry =
+                read_validator_registry_file(&dir.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
             let registered = registry
                 .validators
                 .iter()
@@ -1974,9 +1962,13 @@ fn chains_of_more_than_ten_validators_start_in_one_validator_order() {
         })
         .expect("imported status");
         assert_eq!(imported.node_id, last_id);
-        assert!(verify_state(NodeOptions { data_dir: imported_dir })
+        assert!(
+            verify_state(NodeOptions {
+                data_dir: imported_dir
+            })
             .expect("verify imported state")
-            .verified);
+            .verified
+        );
     }
     std::fs::remove_dir_all(root).expect("cleanup more-than-ten validator data");
 }
@@ -1989,8 +1981,7 @@ pub(super) fn write_split_validator_key_files(
         .validators
         .iter()
         .map(|record| {
-            let split_key_path =
-                data_dir.join(format!("{}.validator_keys.json", record.node_id));
+            let split_key_path = data_dir.join(format!("{}.validator_keys.json", record.node_id));
             write_validator_key_file(
                 &split_key_path,
                 &ValidatorKeyFile {
@@ -2036,9 +2027,8 @@ fn timeout_votes_reconstruct_hotstuff_timeout_certificate() {
     .expect("init timeout certificate test");
     let validator_keys =
         read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
-    let validator_registry =
-        read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))
-            .expect("validator registry");
+    let validator_registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))
+        .expect("validator registry");
     let expected_registry_root = validator_registry_root(
         &validator_registry,
         &local_validator_ids(4).expect("validator ids"),
@@ -2099,13 +2089,12 @@ fn timeout_votes_reconstruct_hotstuff_timeout_certificate() {
     assert!(!timeout_certificate_json.contains("public_key_hex"));
     assert!(!certificate.hotstuff_certificate_id.is_empty());
     assert!(!certificate.certificate_id.is_empty());
-    let verified =
-        verify_block_timeout_certificate_file(BlockTimeoutCertificateVerifyOptions {
-            data_dir: data_dir.clone(),
-            verify_block_log: true,
-            certificate_file: certificate_file.clone(),
-        })
-        .expect("verify timeout certificate file");
+    let verified = verify_block_timeout_certificate_file(BlockTimeoutCertificateVerifyOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: true,
+        certificate_file: certificate_file.clone(),
+    })
+    .expect("verify timeout certificate file");
     assert_eq!(verified, certificate);
 
     let mut tampered_high_qc = certificate.clone();
@@ -2146,16 +2135,15 @@ fn timeout_votes_reconstruct_hotstuff_timeout_certificate() {
         "{duplicate_error}"
     );
 
-    let wrong_view_error =
-        aggregate_block_timeout_certificate(BlockTimeoutCertificateOptions {
-            data_dir: data_dir.clone(),
-            verify_block_log: true,
-            block_height: 1,
-            view: 1,
-            vote_files: vote_paths,
-            certificate_file: data_dir.join("wrong-view-timeout-certificate.json"),
-        })
-        .expect_err("wrong timeout view must fail");
+    let wrong_view_error = aggregate_block_timeout_certificate(BlockTimeoutCertificateOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: true,
+        block_height: 1,
+        view: 1,
+        vote_files: vote_paths,
+        certificate_file: data_dir.join("wrong-view-timeout-certificate.json"),
+    })
+    .expect_err("wrong timeout view must fail");
     assert!(
         wrong_view_error
             .to_string()
@@ -2310,16 +2298,15 @@ fn proposal_certificate_accepts_three_of_four_bft_quorum() {
         })
         .collect::<Vec<_>>();
     let timeout_certificate_file = data_dir.join("quorum.block_timeout_certificate.json");
-    let timeout_certificate =
-        aggregate_block_timeout_certificate(BlockTimeoutCertificateOptions {
-            data_dir: data_dir.clone(),
-            verify_block_log: true,
-            block_height: 1,
-            view: 1,
-            vote_files: timeout_vote_paths,
-            certificate_file: timeout_certificate_file.clone(),
-        })
-        .expect("aggregate quorum timeout certificate");
+    let timeout_certificate = aggregate_block_timeout_certificate(BlockTimeoutCertificateOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: true,
+        block_height: 1,
+        view: 1,
+        vote_files: timeout_vote_paths,
+        certificate_file: timeout_certificate_file.clone(),
+    })
+    .expect("aggregate quorum timeout certificate");
     assert_eq!(timeout_certificate.block_height, 1);
     assert_eq!(timeout_certificate.view, 1);
     assert_eq!(timeout_certificate.certificate.quorum, 3);
@@ -2611,8 +2598,7 @@ fn block_vote_equivocation_evidence_detects_conflicting_signed_votes() {
             .contains("conflicting block proposal vote already recorded"),
         "{same_node_conflict}"
     );
-    let isolated_validator_0_key =
-        isolated_data_dir.join("validator-0.validator_keys.json");
+    let isolated_validator_0_key = isolated_data_dir.join("validator-0.validator_keys.json");
     let second_vote = create_block_vote(BlockVoteOptions {
         data_dir: isolated_data_dir.clone(),
         verify_block_log: true,
@@ -2650,8 +2636,7 @@ fn block_vote_equivocation_evidence_detects_conflicting_signed_votes() {
     assert_eq!(evidence.second_target_kind, "proposal");
     assert_ne!(evidence.first_target_hash, evidence.second_target_hash);
     assert_eq!(
-        read_block_equivocation_evidence_file(&evidence_file)
-            .expect("read equivocation evidence"),
+        read_block_equivocation_evidence_file(&evidence_file).expect("read equivocation evidence"),
         evidence
     );
     let verified = verify_block_vote_equivocation(BlockVoteEquivocationOptions {
@@ -2862,9 +2847,8 @@ fn cross_view_vote_and_legacy_lock_migration_fail_closed() {
         &fs::read_to_string(&current_lock_path).expect("read current vote lock"),
     )
     .expect("parse current vote lock");
-    legacy_lock["schema"] = serde_json::Value::String(
-        "postfiat.block_proposal_vote_lock.v1".to_string(),
-    );
+    legacy_lock["schema"] =
+        serde_json::Value::String("postfiat.block_proposal_vote_lock.v1".to_string());
     let legacy_lock_path = lock_dir.join("1.0.legacy-v1.json");
     fs::write(
         &legacy_lock_path,
@@ -3212,7 +3196,9 @@ fn unsigned_governance_support_cannot_enter_live_block_proposal() {
     .expect_err("unsigned governance evidence must be historical-replay-only");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(
-        error.to_string().contains("signed governance authorization"),
+        error
+            .to_string()
+            .contains("signed governance authorization"),
         "{error}"
     );
     let direct_apply_error = apply_governance_batch(ApplyBatchOptions {
@@ -3222,13 +3208,11 @@ fn unsigned_governance_support_cannot_enter_live_block_proposal() {
     })
     .expect_err("direct unsigned governance apply must also be disabled");
     assert_eq!(direct_apply_error.kind(), io::ErrorKind::PermissionDenied);
-    assert!(
-        NodeStore::new(&data_dir)
-            .read_blocks()
-            .expect("blocks")
-            .blocks
-            .is_empty()
-    );
+    assert!(NodeStore::new(&data_dir)
+        .read_blocks()
+        .expect("blocks")
+        .blocks
+        .is_empty());
 
     std::fs::remove_dir_all(data_dir).expect("cleanup unsigned governance admission test");
 }
@@ -3257,8 +3241,8 @@ fn signed_governance_authorizations_from_isolated_validator_keys_enter_live_prop
         amendment_file: unsigned_amendment_file.clone(),
     })
     .expect("create governance proposal");
-    let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
-        .expect("validator keys");
+    let validator_keys =
+        read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
     let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
     let authorization_files = split_key_files
         .iter()
@@ -3279,15 +3263,13 @@ fn signed_governance_authorizations_from_isolated_validator_keys_enter_live_prop
         })
         .collect::<Vec<_>>();
     let signed_amendment_file = data_dir.join("crypto-policy-2.signed.json");
-    let amendment = assemble_signed_governance_amendment(
-        GovernanceAmendmentAssembleOptions {
-            data_dir: data_dir.clone(),
-            amendment_file: unsigned_amendment_file,
-            authorization_files,
-            proposal_slot: 1,
-            output_file: signed_amendment_file.clone(),
-        },
-    )
+    let amendment = assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
+        data_dir: data_dir.clone(),
+        amendment_file: unsigned_amendment_file,
+        authorization_files,
+        proposal_slot: 1,
+        output_file: signed_amendment_file.clone(),
+    })
     .expect("assemble signed governance amendment");
     assert_eq!(amendment.signed_authorizations.len(), 4);
 
@@ -3301,7 +3283,9 @@ fn signed_governance_authorizations_from_isolated_validator_keys_enter_live_prop
     .expect("create signed governance batch");
     let signed_batch = read_governance_action_batch_file(&batch_file).expect("signed batch");
     let store = NodeStore::new(&data_dir);
-    let governance_before = store.read_governance().expect("governance before tamper cases");
+    let governance_before = store
+        .read_governance()
+        .expect("governance before tamper cases");
     let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))
         .expect("registry before tamper cases");
     let assert_rejected = |batch: &GovernanceActionBatch, label: &str| {
@@ -3343,10 +3327,10 @@ fn signed_governance_authorizations_from_isolated_validator_keys_enter_live_prop
     expired.amendments[0].signed_authorizations[0].expires_at_height = 0;
     assert_rejected(&expired, "expired authorization");
     let mut stale_key = signed_batch.clone();
-    stale_key.amendments[0].signed_authorizations[0].signature_hex =
-        stale_key.amendments[0].signed_authorizations[1]
-            .signature_hex
-            .clone();
+    stale_key.amendments[0].signed_authorizations[0].signature_hex = stale_key.amendments[0]
+        .signed_authorizations[1]
+        .signature_hex
+        .clone();
     assert_rejected(&stale_key, "stale or wrong validator key");
     let mut altered_payload = signed_batch.clone();
     altered_payload.amendments[0].value = 3;
@@ -3416,8 +3400,8 @@ fn every_live_governance_amendment_kind_uses_the_signed_authorization_boundary()
     })
     .expect("init signed governance kind matrix");
     let validators = local_validator_ids(4).expect("validator ids");
-    let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
-        .expect("validator keys");
+    let validator_keys =
+        read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
     let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
     let cases = [
         (GOVERNANCE_KIND_CRYPTO_POLICY, 2),
@@ -3435,7 +3419,10 @@ fn every_live_governance_amendment_kind_uses_the_signed_authorization_boundary()
         (GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT, 1005),
         (GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT, 1006),
         (GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT, 1002),
-        (GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT, 1003),
+        (
+            GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+            1003,
+        ),
         (GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT, 1005),
         (GOVERNANCE_KIND_CRYPTO_POLICY, 3),
         (GOVERNANCE_KIND_CRYPTO_POLICY, 2),
@@ -3484,8 +3471,7 @@ fn every_live_governance_amendment_kind_uses_the_signed_authorization_boundary()
                 authorization_file
             })
             .collect::<Vec<_>>();
-        let signed_amendment_file =
-            data_dir.join(format!("{proposal_slot}-{kind}.signed.json"));
+        let signed_amendment_file = data_dir.join(format!("{proposal_slot}-{kind}.signed.json"));
         assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
             data_dir: data_dir.clone(),
             amendment_file: unsigned_amendment_file,
@@ -3519,7 +3505,10 @@ fn every_live_governance_amendment_kind_uses_the_signed_authorization_boundary()
     assert_eq!(governance.authority_mode, 0);
     assert!(!governance.orchard_pool_paused);
     assert!(!governance.atomic_swap_paused);
-    assert_eq!(governance.bridge_verification_activation_height(), Some(1000));
+    assert_eq!(
+        governance.bridge_verification_activation_height(),
+        Some(1000)
+    );
     assert_eq!(
         governance.orchard_aware_bridge_claim_activation_height(),
         Some(1004)
@@ -3527,7 +3516,10 @@ fn every_live_governance_amendment_kind_uses_the_signed_authorization_boundary()
     assert_eq!(governance.atomic_swap_activation_height(), Some(1001));
     assert_eq!(governance.rejected_tx_fee_activation_height(), Some(1005));
     assert_eq!(governance.require_memo_activation_height(), Some(1006));
-    assert_eq!(governance.replicated_state_v2_activation_height(), Some(1002));
+    assert_eq!(
+        governance.replicated_state_v2_activation_height(),
+        Some(1002)
+    );
     assert_eq!(governance.recipient_format_activation_height(), Some(1005));
     assert_eq!(governance.amendment_rollback_records.len(), 1);
     assert_eq!(governance.amendment_rollback_records[0].previous_value, 3);
@@ -3552,8 +3544,8 @@ fn concurrent_signed_governance_amendments_cannot_cross_slots_after_restart() {
     })
     .expect("init concurrent signed governance test");
     let validators = local_validator_ids(4).expect("validator ids");
-    let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
-        .expect("validator keys");
+    let validator_keys =
+        read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
     let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
     let build_batch = |label: &str, value: u32| {
         let unsigned_file = data_dir.join(format!("{label}.unsigned.json"));
@@ -3712,7 +3704,10 @@ fn conflicting_certified_proposal_cannot_apply_after_height_committed() {
         );
     assert_eq!(first_proposal.block_height, second_proposal.block_height);
     assert_eq!(first_proposal.view, second_proposal.view);
-    assert_ne!(first_certificate.proposal_hash, second_certificate.proposal_hash);
+    assert_ne!(
+        first_certificate.proposal_hash,
+        second_certificate.proposal_hash
+    );
 
     apply_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
@@ -4049,8 +4044,8 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
     let genesis = store.read_genesis().expect("genesis");
     let genesis_id = genesis_hash(&genesis);
     let validators = vec!["validator-0".to_string(), "validator-1".to_string()];
-    let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
-        .expect("validator keys");
+    let validator_keys =
+        read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
     let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
     let sign_amendment = |tag: &str, kind: String, value: u32, proposal_slot: u64| {
         let amendment_file = data_dir.join(format!("{tag}.amendment.json"));
@@ -4238,7 +4233,11 @@ fn assert_rotation_block_receipt_count(data_dir: &Path, engine: bool) {
     verify_archived_payload(&genesis, block, entry).expect("stored governance block verifies");
     for delta in [1i64, -1] {
         let mut tampered = block.clone();
-        tampered.header.receipt_count = tampered.header.receipt_count.checked_add_signed(delta).unwrap();
+        tampered.header.receipt_count = tampered
+            .header
+            .receipt_count
+            .checked_add_signed(delta)
+            .unwrap();
         let error = verify_archived_payload(&genesis, &tampered, entry)
             .expect_err("changed receipt count is refused");
         assert!(
@@ -4265,13 +4264,13 @@ fn verify_registry_rotation(engine: bool) {
         genesis.ordered_history_v2_activation_height = Some(1);
         init_with_genesis(data_dir.clone(), "validator-0".into(), genesis).unwrap();
     } else {
-    init(InitOptions {
-        data_dir: data_dir.clone(),
-        chain_id: "postfiat-local".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 2,
-    })
-    .expect("init registry replay test");
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-local".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 2,
+        })
+        .expect("init registry replay test");
     }
 
     let batch_file = data_dir.join("pre-rotation-transfer.batch.json");
@@ -4394,16 +4393,15 @@ fn verify_registry_rotation(engine: bool) {
         })
         .collect::<Vec<_>>();
     let signed_update_file = data_dir.join("validator-1-rotate-key.signed.update.json");
-    let signed_update = assemble_signed_validator_registry_update(
-        ValidatorRegistryUpdateAssembleOptions {
+    let signed_update =
+        assemble_signed_validator_registry_update(ValidatorRegistryUpdateAssembleOptions {
             data_dir: data_dir.clone(),
             update_file,
             authorization_files,
             proposal_slot: 2,
             output_file: signed_update_file.clone(),
-        },
-    )
-    .expect("assemble old-rule-authorized registry rotation");
+        })
+        .expect("assemble old-rule-authorized registry rotation");
     assert_eq!(signed_update.signed_authorizations.len(), validators.len());
 
     let governance_batch_file = data_dir.join("validator-1-rotate-key.governance.json");
@@ -4449,8 +4447,8 @@ fn verify_registry_rotation(engine: bool) {
     let live_registry = read_validator_registry_file(&registry_path).expect("live registry");
     let live_root = validator_registry_root(&live_registry, &validators).expect("live root");
     assert_eq!(live_root, new_root);
-    let preserved_genesis_registry = read_validator_registry_file(&genesis_registry_path)
-        .expect("preserved genesis registry");
+    let preserved_genesis_registry =
+        read_validator_registry_file(&genesis_registry_path).expect("preserved genesis registry");
     assert_eq!(preserved_genesis_registry, previous_registry);
 
     let verified = verify_blocks(NodeOptions {
@@ -4514,7 +4512,10 @@ fn verify_registry_rotation(engine: bool) {
         #[cfg(feature = "keyed-ledger")]
         {
             crate::keyed_ledger::recover_before_service(&data_dir).unwrap();
-            assert_eq!(read_validator_registry_file(&registry_path).unwrap(), new_registry);
+            assert_eq!(
+                read_validator_registry_file(&registry_path).unwrap(),
+                new_registry
+            );
         }
         std::fs::remove_dir_all(data_dir).unwrap();
         return;
@@ -4544,7 +4545,6 @@ fn verify_registry_rotation(engine: bool) {
     );
 
     std::fs::remove_dir_all(data_dir).expect("cleanup registry replay test");
-
 }
 
 #[test]
@@ -4754,8 +4754,8 @@ fn governance_suspend_activates_non_contiguous_validator_list_for_next_block() {
     let registry_path = data_dir.join(VALIDATOR_REGISTRY_FILE);
     let previous_registry =
         read_validator_registry_file(&registry_path).expect("previous registry");
-    let previous_root = validator_registry_root(&previous_registry, &previous_validators)
-        .expect("previous root");
+    let previous_root =
+        validator_registry_root(&previous_registry, &previous_validators).expect("previous root");
     let previous_record = previous_registry
         .validators
         .iter()
@@ -4777,8 +4777,7 @@ fn governance_suspend_activates_non_contiguous_validator_list_for_next_block() {
     suspended_registry
         .validators
         .retain(|record| record.node_id != "validator-1");
-    let new_root =
-        validator_registry_root(&suspended_registry, &new_validators).expect("new root");
+    let new_root = validator_registry_root(&suspended_registry, &new_validators).expect("new root");
     assert_ne!(previous_root, new_root);
 
     let previous_record_file = data_dir.join("validator-1.suspend-previous.json");
@@ -4839,8 +4838,7 @@ fn governance_suspend_activates_non_contiguous_validator_list_for_next_block() {
 
     let live_registry = read_validator_registry_file(&registry_path)
         .expect("live registry after suspend activation block");
-    let live_root =
-        validator_registry_root(&live_registry, &new_validators).expect("live root");
+    let live_root = validator_registry_root(&live_registry, &new_validators).expect("live root");
     assert_eq!(live_root, new_root);
 
     let batch_file = data_dir.join("post-suspend-transfer.batch.json");
@@ -5795,8 +5793,14 @@ fn fastpay_height_after_full_prune_is_the_checkpoint_height() {
     assert!(history_prune(options).unwrap().pruned);
     let blocks = store.read_blocks().unwrap();
     assert!(blocks.blocks.is_empty());
-    assert_eq!(crate::lifecycle_queries::logical_next_height(&store, &blocks).unwrap(), 3);
+    assert_eq!(
+        crate::lifecycle_queries::logical_next_height(&store, &blocks).unwrap(),
+        3
+    );
     fs::remove_file(data_dir.join("chain_tip.json")).unwrap();
-    assert_eq!(crate::fastpay_recovery_node::fastpay_height(&store).unwrap(), 2);
+    assert_eq!(
+        crate::fastpay_recovery_node::fastpay_height(&store).unwrap(),
+        2
+    );
     fs::remove_dir_all(data_dir).unwrap();
 }

@@ -1,5 +1,4 @@
-pub const NAV_RESERVE_PUBLIC_VALUES_SCHEMA_V1: &str =
-    "postfiat.nav_reserve_public_values.v1";
+pub const NAV_RESERVE_PUBLIC_VALUES_SCHEMA_V1: &str = "postfiat.nav_reserve_public_values.v1";
 pub const NAV_RESERVE_PUBLIC_VALUES_VERSION_V1: u32 = 1;
 pub const NAV_RESERVE_PUBLIC_VALUES_MAGIC_V1: &[u8; 8] = b"PFNAV001";
 pub const NAV_RESERVE_PUBLIC_VALUES_V1_BYTES: usize = 584;
@@ -88,14 +87,18 @@ impl NavReservePublicValuesV1 {
         if self.quantity_trust_counts.checked_total()? != self.source_count
             || self.valuation_trust_counts.checked_total()? != self.source_count
         {
-            return Err("quantity and valuation trust counts must each equal source_count".to_string());
+            return Err(
+                "quantity and valuation trust counts must each equal source_count".to_string(),
+            );
         }
         let expected_net = self
             .gross_assets
             .checked_sub(self.total_liabilities)
             .ok_or_else(|| "total liabilities exceed gross assets".to_string())?;
         if self.verified_net_assets != expected_net {
-            return Err("verified_net_assets must equal gross_assets minus liabilities".to_string());
+            return Err(
+                "verified_net_assets must equal gross_assets minus liabilities".to_string(),
+            );
         }
         let classified = self
             .cryptographically_verified_value
@@ -223,7 +226,9 @@ fn validate_fixed_lower_hex(field: &str, value: &str, bytes: usize) -> Result<()
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(format!("{field} must be exactly {bytes} bytes of lowercase hex"));
+        return Err(format!(
+            "{field} must be exactly {bytes} bytes of lowercase hex"
+        ));
     }
     Ok(())
 }

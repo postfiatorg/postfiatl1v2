@@ -140,11 +140,7 @@ fn rpc_serve_offer_preview_reuses_live_redb_handle() {
         BufReader::new(stream).read_line(&mut response).unwrap();
         serde_json::from_str::<RpcResponse>(&response).unwrap()
     };
-    let health = call(RpcRequest::new(
-        "health",
-        "status",
-        serde_json::json!({}),
-    ));
+    let health = call(RpcRequest::new("health", "status", serde_json::json!({})));
     let response = call(RpcRequest::new(
         "offer",
         "mempool_submit_signed_offer_transaction_finality",

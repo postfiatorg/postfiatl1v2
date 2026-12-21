@@ -118,7 +118,10 @@ fn assert_exchange_memo_views(row: &AccountTxRow) {
     assert_eq!(row.transaction_kind, PAYMENT_V2_TRANSACTION_KIND);
     // The hash and count fields stay for compatibility next to the contents.
     assert_eq!(row.memo_count, Some(2));
-    assert!(row.memo_hash.as_deref().is_some_and(|hash| hash.len() == 96));
+    assert!(row
+        .memo_hash
+        .as_deref()
+        .is_some_and(|hash| hash.len() == 96));
     let memos = row.memos.as_ref().expect("payment_v2 row carries memos");
     assert_eq!(
         memos,
@@ -202,9 +205,15 @@ fn payment_v2_memo_contents_flow_through_tx_scan_and_index() {
     .expect("build account tx index");
     let indexed = history(&data_dir, PAYMENT_RECIPIENT);
     assert!(indexed.index_used);
-    assert_eq!(indexed.rows, scan.rows, "index and scan disagree on memo rows");
+    assert_eq!(
+        indexed.rows, scan.rows,
+        "index and scan disagree on memo rows"
+    );
     let indexed_json = validate_rpc_result(&indexed, postfiat_rpc_sdk::RpcResponseKind::AccountTx);
-    assert_eq!(indexed_json["rows"][0]["memos"][0]["memo_type_text"], "deposit_tag");
+    assert_eq!(
+        indexed_json["rows"][0]["memos"][0]["memo_type_text"],
+        "deposit_tag"
+    );
 
     // The sender's history lists the same row, memos included.
     let sender_rows = history(&data_dir, &signed.unsigned.from).rows;
@@ -255,41 +264,50 @@ fn append_shielded_withdrawal_block(data_dir: &Path) -> ShieldedWithdrawalBlock 
             disclosure_hash: shielded_test_id("disclosure"),
         })
     };
-    let egress = ShieldedAction::AssetOrchardPrivateEgressV1(AssetOrchardPrivateEgressActionPayload {
-        relayer: None,
-        association: None,
-        version: 1,
-        schema: "asset-orchard-private-egress-v1".to_string(),
-        pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
-        to: EGRESS_RECIPIENT.to_string(),
-        asset_id: asset_id.clone(),
-        amount: EGRESS_AMOUNT,
-        fee: 0,
-        policy_id: "policy".to_string(),
-        disclosure_hash: shielded_test_id("egress-disclosure"),
-        proof_system_id: "proof-system".to_string(),
-        circuit_id: "circuit".to_string(),
-        pool_domain: "domain".to_string(),
-        anchor: "00".repeat(32),
-        nullifier: "11".repeat(32),
-        randomized_verification_key: "22".repeat(32),
-        asset_tag_lo: 0,
-        asset_tag_hi: 0,
-        exit_binding_hash: shielded_test_id("exit-binding"),
-        proof: "33".repeat(8),
-        spend_authorization_signature: "44".repeat(64),
-    });
+    let egress =
+        ShieldedAction::AssetOrchardPrivateEgressV1(AssetOrchardPrivateEgressActionPayload {
+            relayer: None,
+            association: None,
+            version: 1,
+            schema: "asset-orchard-private-egress-v1".to_string(),
+            pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
+            to: EGRESS_RECIPIENT.to_string(),
+            asset_id: asset_id.clone(),
+            amount: EGRESS_AMOUNT,
+            fee: 0,
+            policy_id: "policy".to_string(),
+            disclosure_hash: shielded_test_id("egress-disclosure"),
+            proof_system_id: "proof-system".to_string(),
+            circuit_id: "circuit".to_string(),
+            pool_domain: "domain".to_string(),
+            anchor: "00".repeat(32),
+            nullifier: "11".repeat(32),
+            randomized_verification_key: "22".repeat(32),
+            asset_tag_lo: 0,
+            asset_tag_hi: 0,
+            exit_binding_hash: shielded_test_id("exit-binding"),
+            proof: "33".repeat(8),
+            spend_authorization_signature: "44".repeat(64),
+        });
     let private_transfer = ShieldedAction::OrchardV1(OrchardActionPayload {
         action_json: serde_json::json!({ "pool_id": ORCHARD_DEFAULT_POOL_ID }).to_string(),
     });
     let batch_id = shielded_test_id("batch");
     let batch = ShieldedActionBatch::new(
         batch_id.clone(),
-        vec![withdraw(WITHDRAW_AMOUNT), private_transfer, egress, withdraw(WITHDRAW_AMOUNT + 1)],
+        vec![
+            withdraw(WITHDRAW_AMOUNT),
+            private_transfer,
+            egress,
+            withdraw(WITHDRAW_AMOUNT + 1),
+        ],
     );
     let receipts = vec![
         Receipt::accepted(shielded_test_id("withdraw"), "Orchard withdraw applied"),
-        Receipt::accepted(shielded_test_id("private-transfer"), "Orchard action applied"),
+        Receipt::accepted(
+            shielded_test_id("private-transfer"),
+            "Orchard action applied",
+        ),
         Receipt::accepted(shielded_test_id("egress"), "private egress applied"),
         Receipt::rejected(
             shielded_test_id("rejected-withdraw"),
@@ -304,7 +322,10 @@ fn append_shielded_withdrawal_block(data_dir: &Path) -> ShieldedWithdrawalBlock 
     block.header.batch_id = batch_id.clone();
     block.header.receipt_count = receipts.len() as u64;
     block.header.block_hash = shielded_test_id("block");
-    block.receipt_ids = receipts.iter().map(|receipt| receipt.tx_id.clone()).collect();
+    block.receipt_ids = receipts
+        .iter()
+        .map(|receipt| receipt.tx_id.clone())
+        .collect();
     block.fastpay_pre_state_effects = Vec::new();
     store
         .append_batch_archive_entry(BatchArchiveEntry {
@@ -315,9 +336,13 @@ fn append_shielded_withdrawal_block(data_dir: &Path) -> ShieldedWithdrawalBlock 
         })
         .expect("archive shielded batch");
     for receipt in &receipts {
-        store.append_receipt(receipt.clone()).expect("append receipt");
+        store
+            .append_receipt(receipt.clone())
+            .expect("append receipt");
     }
-    store.append_block(block.clone()).expect("append shielded block");
+    store
+        .append_block(block.clone())
+        .expect("append shielded block");
     assert_eq!(
         store.read_blocks().expect("blocks").blocks.last(),
         Some(&block)
@@ -413,13 +438,19 @@ fn account_tx_lists_shielded_withdrawal_credits_through_tx_scan_and_index() {
     assert!(withdraw_indexed.index_used && egress_indexed.index_used);
     assert_eq!(withdraw_indexed.rows, withdraw_scan.rows);
     assert_eq!(egress_indexed.rows, egress_scan.rows);
-    validate_rpc_result(&withdraw_indexed, postfiat_rpc_sdk::RpcResponseKind::AccountTx);
+    validate_rpc_result(
+        &withdraw_indexed,
+        postfiat_rpc_sdk::RpcResponseKind::AccountTx,
+    );
 
     let tx = finality(&data_dir, &shielded.withdraw_tx_id);
     assert_eq!(tx.block.header.batch_kind, BATCH_KIND_SHIELDED);
     assert_eq!(tx.transaction_rows, vec![withdraw_scan.rows[0].clone()]);
     let tx_json = validate_rpc_result(&tx, postfiat_rpc_sdk::RpcResponseKind::Tx);
-    assert_eq!(tx_json["transaction_rows"][0]["tx_role"], "shielded_withdrawal");
+    assert_eq!(
+        tx_json["transaction_rows"][0]["tx_role"],
+        "shielded_withdrawal"
+    );
     // The shielded-to-shielded action is in the block but affects no
     // transparent account, so its `tx` carries no rows.
     assert!(finality(&data_dir, &shielded_test_id("private-transfer"))
@@ -463,14 +494,20 @@ fn account_tx_index_rebuild_backfills_memos_and_shielded_withdrawals_over_a_v1_i
     accounts.retain(|_, rows| !rows.as_array().expect("rows").is_empty());
     legacy["account_count"] = accounts.len().into();
     legacy["indexed_row_count"] = 1.into();
-    fs::write(&index_path, serde_json::to_vec_pretty(&legacy).expect("v1 json"))
-        .expect("write v1 index");
+    fs::write(
+        &index_path,
+        serde_json::to_vec_pretty(&legacy).expect("v1 json"),
+    )
+    .expect("write v1 index");
     let disk_path = account_tx_disk_index_path(&data_dir);
     let mut legacy_disk: serde_json::Value =
         serde_json::from_slice(&fs::read(&disk_path).expect("read disk index")).expect("disk json");
     legacy_disk["schema"] = "postfiat-account-tx-disk-index-v1".into();
-    fs::write(&disk_path, serde_json::to_vec_pretty(&legacy_disk).expect("v1 disk json"))
-        .expect("write v1 disk index");
+    fs::write(
+        &disk_path,
+        serde_json::to_vec_pretty(&legacy_disk).expect("v1 disk json"),
+    )
+    .expect("write v1 disk index");
 
     let status = account_tx_index_status(AccountTxIndexOptions {
         data_dir: data_dir.clone(),
@@ -579,7 +616,10 @@ fn repeated_governance_receipt_ids_build_the_index_and_answer_account_tx_and_tx(
         .write_receipts(&[receipt.clone(), rejected.clone(), accepted.clone()])
         .expect("write block-ordered receipt log");
     let receipts = store.read_receipts().expect("receipts");
-    assert_eq!(receipts.iter().filter(|r| r.tx_id == amendment_id).count(), 2);
+    assert_eq!(
+        receipts.iter().filter(|r| r.tx_id == amendment_id).count(),
+        2
+    );
 
     // Archive scan, then the index build and indexed reads.
     let scanned = history(&data_dir, PAYMENT_RECIPIENT);
@@ -655,13 +695,19 @@ fn repeated_ordinary_receipt_ids_are_still_rejected() {
     })
     .map_err(duplicate)
     .expect_err("archive scan refuses a repeated ordinary tx_id");
-    assert!(scan.contains("receipt log contains duplicate tx_id"), "{scan}");
+    assert!(
+        scan.contains("receipt log contains duplicate tx_id"),
+        "{scan}"
+    );
     let build = rebuild_account_tx_index(AccountTxIndexOptions {
         data_dir: data_dir.clone(),
     })
     .map_err(duplicate)
     .expect_err("index build refuses a repeated ordinary tx_id");
-    assert!(build.contains("receipt log contains duplicate tx_id"), "{build}");
+    assert!(
+        build.contains("receipt log contains duplicate tx_id"),
+        "{build}"
+    );
     let tx = tx_finality(TxFinalityQueryOptions {
         data_dir: data_dir.clone(),
         tx_id: receipt.tx_id.clone(),
@@ -699,7 +745,10 @@ fn repeated_ordinary_receipt_ids_are_still_rejected() {
     })
     .map_err(duplicate)
     .expect_err("index build refuses an id repeated outside governance blocks");
-    assert!(build.contains("receipt log contains duplicate tx_id"), "{build}");
+    assert!(
+        build.contains("receipt log contains duplicate tx_id"),
+        "{build}"
+    );
     fs::remove_dir_all(data_dir).expect("remove test data dir");
 }
 
@@ -774,10 +823,9 @@ fn account_tx_results_are_byte_identical_after_the_v3_rebuild() {
     })
     .expect("v3 rebuild");
     assert!(build.index_usable && build.disk_index_usable, "{build:?}");
-    let meta: serde_json::Value = serde_json::from_slice(
-        &fs::read(data_dir.join(ACCOUNT_TX_DISK_INDEX_FILE)).expect("meta"),
-    )
-    .expect("meta json");
+    let meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(data_dir.join(ACCOUNT_TX_DISK_INDEX_FILE)).expect("meta"))
+            .expect("meta json");
     assert_eq!(meta["schema"], "postfiat-account-tx-disk-index-v6");
     let v3_results = addresses
         .iter()

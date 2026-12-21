@@ -143,9 +143,13 @@ impl Submission {
         let data_dir = dir.to_owned();
         match self.method {
             "mempool_submit_signed_escrow_transaction" => {
-                submit_signed_escrow_transaction_json_to_mempool(SignedEscrowTransactionJsonSubmitOptions {
-                    data_dir, signed_escrow_transaction_json: self.json.clone(),
-                }).map(|entry| entry.tx_id)
+                submit_signed_escrow_transaction_json_to_mempool(
+                    SignedEscrowTransactionJsonSubmitOptions {
+                        data_dir,
+                        signed_escrow_transaction_json: self.json.clone(),
+                    },
+                )
+                .map(|entry| entry.tx_id)
             }
             "mempool_submit_signed_atomic_swap_transaction" => {
                 submit_signed_atomic_swap_transaction_json_to_mempool(
@@ -307,8 +311,19 @@ fn randomized_family_admission_matches_reference_node() {
             [4; 32],
         );
         vec![
-            Submission::new("mempool_submit_signed_escrow_transaction", "--signed-escrow-transaction-json",
-                sign_escrow_create(&current, &ledger, &keys[6], &keys[0].address, 1, sequence, 12)),
+            Submission::new(
+                "mempool_submit_signed_escrow_transaction",
+                "--signed-escrow-transaction-json",
+                sign_escrow_create(
+                    &current,
+                    &ledger,
+                    &keys[6],
+                    &keys[0].address,
+                    1,
+                    sequence,
+                    12,
+                ),
+            ),
             Submission::new(
                 "mempool_submit_signed_asset_transaction",
                 "--signed-asset-transaction-json",
@@ -596,7 +611,8 @@ fn mixed_admission_work_by_pending_count() {
         let execution = crate::mempool_pending_view::PendingExecution {
             genesis: &net.genesis,
             block_height: next_block_height_from_chain_tip(&net.store, &net.genesis).unwrap(),
-            compatibility: asset_execution_compatibility_from_store(&net.store, &bridge_governance).unwrap(),
+            compatibility: asset_execution_compatibility_from_store(&net.store, &bridge_governance)
+                .unwrap(),
             orchard_balances: &[],
         };
         snapshot

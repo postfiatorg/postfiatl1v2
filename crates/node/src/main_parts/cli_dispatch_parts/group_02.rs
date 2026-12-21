@@ -1,9 +1,8 @@
 fn run_cli_group_02(command: &str, flags: &[String]) -> Result<(), String> {
     match command {
         "tx-latency-corpus-create" => {
-            let data_dir = PathBuf::from(
-                flag_value(flags, "--data-dir").ok_or("missing --data-dir")?,
-            );
+            let data_dir =
+                PathBuf::from(flag_value(flags, "--data-dir").ok_or("missing --data-dir")?);
             let wallet_key_file = PathBuf::from(
                 flag_value(flags, "--wallet-key-file").ok_or("missing --wallet-key-file")?,
             );
@@ -18,9 +17,8 @@ fn run_cli_group_02(command: &str, flags: &[String]) -> Result<(), String> {
                 .ok_or("missing --count")?
                 .parse::<usize>()
                 .map_err(|_| "--count must be a usize".to_string())?;
-            let output_file = PathBuf::from(
-                flag_value(flags, "--output").ok_or("missing --output")?,
-            );
+            let output_file =
+                PathBuf::from(flag_value(flags, "--output").ok_or("missing --output")?);
             let report = tx_latency_create_signed_transfer_corpus(
                 TxLatencySignedTransferCorpusCreateOptions {
                     data_dir,
@@ -38,7 +36,8 @@ fn run_cli_group_02(command: &str, flags: &[String]) -> Result<(), String> {
             Ok(())
         }
         "tx-latency-benchmark" | "real-transaction-latency-benchmark" => {
-            let base_dir = PathBuf::from(flag_value(flags, "--base-dir").ok_or("missing --base-dir")?);
+            let base_dir =
+                PathBuf::from(flag_value(flags, "--base-dir").ok_or("missing --base-dir")?);
             let topology_file =
                 PathBuf::from(flag_value(flags, "--topology").ok_or("missing --topology")?);
             let wallet_key_file = PathBuf::from(
@@ -102,9 +101,7 @@ fn run_cli_group_02(command: &str, flags: &[String]) -> Result<(), String> {
                 flag_value(flags, "--signed-transfer-corpus-offset")
                     .unwrap_or("0")
                     .parse::<usize>()
-                    .map_err(|_| {
-                        "--signed-transfer-corpus-offset must be a usize".to_string()
-                    })?;
+                    .map_err(|_| "--signed-transfer-corpus-offset must be a usize".to_string())?;
             let report = tx_latency_benchmark(TxLatencyBenchmarkOptions {
                 base_dir,
                 topology_file,

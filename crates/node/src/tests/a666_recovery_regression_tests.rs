@@ -1,5 +1,5 @@
-use super::*;
 use super::consensus_history::write_split_validator_key_files;
+use super::*;
 
 // AR-03 canonical input vector (recovery spec section 6.1). Production BFT
 // quorum is `(2n / 3) + 1`, so three registered validators require 3-of-3 and
@@ -68,7 +68,11 @@ pub(super) fn stage_certified_catch_up_artifacts(
         limit: Some(1),
     })
     .expect("query source batch archive");
-    assert_eq!(archives.len(), 1, "source archive must hold the block batch");
+    assert_eq!(
+        archives.len(),
+        1,
+        "source archive must hold the block batch"
+    );
     let archive = &archives[0];
     assert_eq!(archive.batch_kind, block.header.batch_kind);
     assert_eq!(archive.batch_id, block.header.batch_id);
@@ -130,10 +134,7 @@ fn ar03_quorum_first_commit_with_offline_validator_converges_after_recovery() {
 
     // Snapshot every validator directory at genesis. validator-3 is held at
     // this state while the quorum commits without it.
-    for data_dir in online_peer_dirs
-        .iter()
-        .chain(std::iter::once(&offline_dir))
-    {
+    for data_dir in online_peer_dirs.iter().chain(std::iter::once(&offline_dir)) {
         copy_recovery_test_dir(&source_dir, data_dir);
     }
 
@@ -251,21 +252,16 @@ fn ar03_quorum_first_commit_with_offline_validator_converges_after_recovery() {
     // Propagation and recovery use the real authenticated certified path: the
     // archived payload, reconstructed external certificate, and canonical
     // replay block record, staged exactly like rpc-catch-up-certified-delta.
-    for data_dir in online_peer_dirs
-        .iter()
-        .chain(std::iter::once(&offline_dir))
-    {
+    for data_dir in online_peer_dirs.iter().chain(std::iter::once(&offline_dir)) {
         let staging_dir = root_dir.join(format!(
             "catch-up-{}",
-            data_dir.file_name().expect("validator dir name").to_string_lossy()
+            data_dir
+                .file_name()
+                .expect("validator dir name")
+                .to_string_lossy()
         ));
-        let (block_file, batch_file, certificate_file) = stage_certified_catch_up_artifacts(
-            &source_dir,
-            data_dir,
-            &staging_dir,
-            1,
-            &block_one,
-        );
+        let (block_file, batch_file, certificate_file) =
+            stage_certified_catch_up_artifacts(&source_dir, data_dir, &staging_dir, 1, &block_one);
         apply_batch_with_replay(
             ApplyBatchOptions {
                 data_dir: data_dir.clone(),
@@ -389,21 +385,16 @@ fn ar03_quorum_first_commit_with_offline_validator_converges_after_recovery() {
         .find(|block| block.header.height == 2)
         .expect("committed block two")
         .clone();
-    for data_dir in online_peer_dirs
-        .iter()
-        .chain(std::iter::once(&offline_dir))
-    {
+    for data_dir in online_peer_dirs.iter().chain(std::iter::once(&offline_dir)) {
         let staging_dir = root_dir.join(format!(
             "catch-up-{}",
-            data_dir.file_name().expect("validator dir name").to_string_lossy()
+            data_dir
+                .file_name()
+                .expect("validator dir name")
+                .to_string_lossy()
         ));
-        let (block_file, batch_file, certificate_file) = stage_certified_catch_up_artifacts(
-            &source_dir,
-            data_dir,
-            &staging_dir,
-            2,
-            &block_two,
-        );
+        let (block_file, batch_file, certificate_file) =
+            stage_certified_catch_up_artifacts(&source_dir, data_dir, &staging_dir, 2, &block_two);
         apply_batch_with_replay(
             ApplyBatchOptions {
                 data_dir: data_dir.clone(),
@@ -424,10 +415,7 @@ fn ar03_quorum_first_commit_with_offline_validator_converges_after_recovery() {
     // tip, and state root, and every certified history verifies.
     let expected_tuple = status_tuple(&source_dir);
     assert_eq!(expected_tuple.0, 2);
-    for data_dir in online_peer_dirs
-        .iter()
-        .chain(std::iter::once(&offline_dir))
-    {
+    for data_dir in online_peer_dirs.iter().chain(std::iter::once(&offline_dir)) {
         assert_eq!(
             status_tuple(data_dir),
             expected_tuple,
@@ -534,7 +522,9 @@ fn ar04_authenticated_catchup_requires_pinned_height_tip_and_state_root() {
             wrong_height_pin.clone(),
             format!(
                 "expected height {} hash {} root {}",
-                wrong_height_pin.block_height, wrong_height_pin.block_hash, wrong_height_pin.state_root
+                wrong_height_pin.block_height,
+                wrong_height_pin.block_hash,
+                wrong_height_pin.state_root
             ),
         ),
         (
@@ -608,7 +598,13 @@ fn ar04_authenticated_catchup_requires_pinned_height_tip_and_state_root() {
     copy_recovery_test_dir(&genesis_seed_dir, &destination_dir);
     let staging_dir = root_dir.join("staging-accept");
     let (_block_file, staged_batch_file, staged_certificate_file) =
-        stage_certified_catch_up_artifacts(&source_dir, &destination_dir, &staging_dir, 1, &block_one);
+        stage_certified_catch_up_artifacts(
+            &source_dir,
+            &destination_dir,
+            &staging_dir,
+            1,
+            &block_one,
+        );
     apply_batch_with_expected_commit_identity(
         ApplyBatchOptions {
             data_dir: destination_dir.clone(),
@@ -620,7 +616,11 @@ fn ar04_authenticated_catchup_requires_pinned_height_tip_and_state_root() {
     .expect("exact pinned height, tip, and state root must be accepted");
     assert_eq!(
         status_tuple(&destination_dir),
-        (pin.block_height, pin.block_hash.clone(), pin.state_root.clone()),
+        (
+            pin.block_height,
+            pin.block_hash.clone(),
+            pin.state_root.clone()
+        ),
         "accepted catch-up must converge onto the pinned height, tip, and state root"
     );
     let verified = verify_blocks(NodeOptions {

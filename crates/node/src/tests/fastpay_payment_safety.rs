@@ -19,13 +19,7 @@ fn signed_owned_order(
     }
 }
 
-fn owned_sign_fixture(
-    label: &str,
-) -> (
-    PathBuf,
-    postfiat_crypto_provider::MlDsa65KeyPair,
-    String,
-) {
+fn owned_sign_fixture(label: &str) -> (PathBuf, postfiat_crypto_provider::MlDsa65KeyPair, String) {
     let data_dir = unique_test_dir(label);
     std::fs::create_dir_all(&data_dir).expect("create fixture");
     let owner = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
@@ -40,7 +34,10 @@ fn owned_sign_fixture(
     });
     atomic_write(
         data_dir.join("validator_keys.json"),
-        format!("{}\n", serde_json::to_string_pretty(&validator_keys).expect("keys json")),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&validator_keys).expect("keys json")
+        ),
     )
     .expect("write validator keys");
     atomic_write(
@@ -106,11 +103,20 @@ pub(super) fn commit_fastlane_primary_for_test(
         max_transactions: 1,
     })
     .unwrap_or_else(|error| panic!("build {label} batch: {error}"));
-    let certificate_file = NodeStore::new(data_dir).read_genesis().unwrap().validator_profile.is_some().then(|| {
-        super::genesis_external_lane_tests::release_path::signed_batch_certificate(
-            data_dir, &batch_file, label, BATCH_KIND_TRANSPARENT, &data_dir.join(VALIDATOR_KEYS_FILE),
-        )
-    });
+    let certificate_file = NodeStore::new(data_dir)
+        .read_genesis()
+        .unwrap()
+        .validator_profile
+        .is_some()
+        .then(|| {
+            super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+                data_dir,
+                &batch_file,
+                label,
+                BATCH_KIND_TRANSPARENT,
+                &data_dir.join(VALIDATOR_KEYS_FILE),
+            )
+        });
     let mut receipts = apply_batch(ApplyBatchOptions {
         data_dir: data_dir.to_path_buf(),
         batch_file,
@@ -126,7 +132,11 @@ pub(super) fn copy_fastpay_node_dir(source: &Path, destination: &Path) {
     for entry in std::fs::read_dir(source).expect("read FastPay source node") {
         let entry = entry.expect("read FastPay source entry");
         let target = destination.join(entry.file_name());
-        if entry.file_type().expect("FastPay source entry type").is_dir() {
+        if entry
+            .file_type()
+            .expect("FastPay source entry type")
+            .is_dir()
+        {
             copy_fastpay_node_dir(&entry.path(), &target);
         } else {
             std::fs::copy(entry.path(), target).expect("copy FastPay node file");
@@ -183,7 +193,9 @@ pub(super) fn signed_owned_deposit_for_test(
     let signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
         &postfiat_crypto_provider::hex_to_bytes(&source.private_key_hex)
             .expect("source private key"),
-        &deposit.signing_bytes().expect("owned deposit signing bytes"),
+        &deposit
+            .signing_bytes()
+            .expect("owned deposit signing bytes"),
         postfiat_types::OWNED_DEPOSIT_CONTEXT_V1,
     )
     .expect("sign owned deposit");
@@ -216,7 +228,9 @@ fn unsigned_wrap_owned_rejects_every_asset_without_mutation() {
         public_key_hex: None,
         flags: 0,
     });
-    NodeStore::new(&data_dir).write_ledger(&ledger).expect("write ledger");
+    NodeStore::new(&data_dir)
+        .write_ledger(&ledger)
+        .expect("write ledger");
     let object_id = "ab".repeat(32);
 
     for asset in ["PFT", "pfUSDC", "a651", "pft"] {
@@ -232,9 +246,13 @@ fn unsigned_wrap_owned_rejects_every_asset_without_mutation() {
         )
         .expect_err("unsigned wrap must fail closed");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(error.to_string().contains("signed FastLane primary deposit"));
+        assert!(error
+            .to_string()
+            .contains("signed FastLane primary deposit"));
     }
-    let untouched = NodeStore::new(&data_dir).read_ledger().expect("read ledger");
+    let untouched = NodeStore::new(&data_dir)
+        .read_ledger()
+        .expect("read ledger");
     assert_eq!(untouched.account("pf-alice").map(|a| a.balance), Some(100));
     assert!(untouched.owned_objects.is_empty());
 
@@ -283,7 +301,9 @@ fn concurrent_unsigned_wrap_requests_all_reject_without_mutation() {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
     assert_eq!(
-        NodeStore::new(&data_dir).read_ledger().expect("ledger after"),
+        NodeStore::new(&data_dir)
+            .read_ledger()
+            .expect("ledger after"),
         ledger
     );
 
@@ -297,8 +317,7 @@ fn certified_owned_unwrap_cannot_convert_issued_asset_to_native_balance() {
     let owner = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
     let owner_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
     let validator = postfiat_crypto_provider::ml_dsa_65_keygen().expect("validator keygen");
-    let validator_pubkey_hex =
-        postfiat_crypto_provider::bytes_to_hex(&validator.public_key);
+    let validator_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&validator.public_key);
     let registry = ValidatorRegistry {
         validators: vec![ValidatorRegistryRecord {
             node_id: "validator-0".to_string(),
@@ -420,16 +439,15 @@ fn signed_account_deposit_enters_fastpay_through_ordered_batch_and_replays() {
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("genesis");
     let source = read_transfer_key_file(&data_dir, None).expect("faucet key");
-    let source_pubkey = postfiat_crypto_provider::hex_to_bytes(&source.public_key_hex)
-        .expect("source public key");
+    let source_pubkey =
+        postfiat_crypto_provider::hex_to_bytes(&source.public_key_hex).expect("source public key");
     let source_private_key = postfiat_crypto_provider::hex_to_bytes(&source.private_key_hex)
         .expect("source private key");
-    let genesis_hash_bytes: [u8; 48] = postfiat_crypto_provider::hex_to_bytes(
-        &genesis_hash(&genesis),
-    )
-    .expect("genesis hash hex")
-    .try_into()
-    .expect("genesis hash length");
+    let genesis_hash_bytes: [u8; 48] =
+        postfiat_crypto_provider::hex_to_bytes(&genesis_hash(&genesis))
+            .expect("genesis hash hex")
+            .try_into()
+            .expect("genesis hash length");
     let before = store.read_ledger().expect("ledger before");
     let before_balance = before
         .account(&source.address)
@@ -467,7 +485,15 @@ fn signed_account_deposit_enters_fastpay_through_ordered_batch_and_replays() {
     };
     let entry = admit_fastlane_primary_to_mempool(&data_dir, transaction.clone())
         .expect("admit signed deposit");
-    assert_eq!(mempool_state(NodeOptions { data_dir: data_dir.clone() }).expect("mempool").pending_fastlane_primary.len(), 1);
+    assert_eq!(
+        mempool_state(NodeOptions {
+            data_dir: data_dir.clone()
+        })
+        .expect("mempool")
+        .pending_fastlane_primary
+        .len(),
+        1
+    );
 
     let batch_file = data_dir.join("owned-deposit.batch.json");
     let batch = create_mempool_batch(MempoolBatchOptions {
@@ -515,26 +541,41 @@ fn signed_account_deposit_enters_fastpay_through_ordered_batch_and_replays() {
     .is_empty());
 
     let after = store.read_ledger().expect("ledger after");
-    let account = after.account(&source.address).expect("source account after");
+    let account = after
+        .account(&source.address)
+        .expect("source account after");
     assert_eq!(account.balance, before_balance - 40 - DEPOSIT_FEE);
     assert_eq!(account.sequence, 1);
     assert_eq!(after.owned_objects.len(), 1);
     assert_eq!(after.owned_objects[0].value, 40);
-    assert_eq!(account.balance + after.owned_objects[0].value + DEPOSIT_FEE, before_balance);
-    let replay = verify_blocks(NodeOptions { data_dir: data_dir.clone() })
-        .expect("replay verification");
+    assert_eq!(
+        account.balance + after.owned_objects[0].value + DEPOSIT_FEE,
+        before_balance
+    );
+    let replay = verify_blocks(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("replay verification");
     assert!(replay.verified);
     assert_eq!(replay.block_count, 1);
 
     let after_success = after.clone();
-    let duplicate = admit_fastlane_primary_to_mempool(&data_dir, batch.fastlane_primary_transactions[0].clone())
-        .expect_err("sequence replay must reject at admission");
+    let duplicate = admit_fastlane_primary_to_mempool(
+        &data_dir,
+        batch.fastlane_primary_transactions[0].clone(),
+    )
+    .expect_err("sequence replay must reject at admission");
     assert_eq!(duplicate.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(store.read_ledger().expect("ledger after duplicate"), after_success);
-    assert!(mempool_state(NodeOptions { data_dir: data_dir.clone() })
-        .expect("mempool after duplicate")
-        .pending_fastlane_primary
-        .is_empty());
+    assert_eq!(
+        store.read_ledger().expect("ledger after duplicate"),
+        after_success
+    );
+    assert!(mempool_state(NodeOptions {
+        data_dir: data_dir.clone()
+    })
+    .expect("mempool after duplicate")
+    .pending_fastlane_primary
+    .is_empty());
 
     let _ = std::fs::remove_dir_all(data_dir);
 }
@@ -552,8 +593,8 @@ fn signed_account_deposit_wrong_chain_domain_rejects_without_mempool_or_ledger_m
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("genesis");
     let source = read_transfer_key_file(&data_dir, None).expect("faucet key");
-    let source_pubkey = postfiat_crypto_provider::hex_to_bytes(&source.public_key_hex)
-        .expect("source public key");
+    let source_pubkey =
+        postfiat_crypto_provider::hex_to_bytes(&source.public_key_hex).expect("source public key");
     let source_private_key = postfiat_crypto_provider::hex_to_bytes(&source.private_key_hex)
         .expect("source private key");
     let deposit = postfiat_types::OwnedDepositV1 {
@@ -594,10 +635,12 @@ fn signed_account_deposit_wrong_chain_domain_rejects_without_mempool_or_ledger_m
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert!(error.to_string().contains("owned_deposit_wrong_domain"));
     assert_eq!(store.read_ledger().expect("ledger after"), before);
-    assert!(mempool_state(NodeOptions { data_dir: data_dir.clone() })
-        .expect("mempool after")
-        .pending_fastlane_primary
-        .is_empty());
+    assert!(mempool_state(NodeOptions {
+        data_dir: data_dir.clone()
+    })
+    .expect("mempool after")
+    .pending_fastlane_primary
+    .is_empty());
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
@@ -672,7 +715,10 @@ fn concurrent_conflicting_owned_sign_calls_emit_at_most_one_vote() {
     let handle_a = spawn(signed_a);
     let handle_b = spawn(signed_b);
     barrier.wait();
-    let results = [handle_a.join().expect("join a"), handle_b.join().expect("join b")];
+    let results = [
+        handle_a.join().expect("join a"),
+        handle_b.join().expect("join b"),
+    ];
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
     assert_eq!(
         results
@@ -800,7 +846,9 @@ fn owned_safe_unlock_is_structurally_disabled_and_preserves_old_locks() {
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
-pub(super) fn fastpay_committee_fixture(count: usize) -> (
+pub(super) fn fastpay_committee_fixture(
+    count: usize,
+) -> (
     std::path::PathBuf,
     postfiat_crypto_provider::MlDsa65KeyPair,
     Vec<(String, postfiat_crypto_provider::MlDsa65KeyPair)>,
@@ -808,7 +856,11 @@ pub(super) fn fastpay_committee_fixture(count: usize) -> (
     fastpay_fee_fixture(count, None, 100)
 }
 
-fn fastpay_fee_fixture(count: usize, activation: Option<u64>, balance: u64) -> (
+fn fastpay_fee_fixture(
+    count: usize,
+    activation: Option<u64>,
+    balance: u64,
+) -> (
     std::path::PathBuf,
     postfiat_crypto_provider::MlDsa65KeyPair,
     Vec<(String, postfiat_crypto_provider::MlDsa65KeyPair)>,
@@ -859,7 +911,8 @@ fn fastpay_fee_fixture(count: usize, activation: Option<u64>, balance: u64) -> (
     .expect("write validator keys");
     set_private_file_permissions(&data_dir.join(VALIDATOR_KEYS_FILE)).unwrap();
 
-    let mut genesis = postfiat_types::Genesis::new_with_validator_count("fastpay-v3-node-test", count as u32);
+    let mut genesis =
+        postfiat_types::Genesis::new_with_validator_count("fastpay-v3-node-test", count as u32);
     genesis.fee_schedule_v1_activation_height = activation;
     genesis.fastpay_pruning_v1_activation_height = activation;
     let store = NodeStore::new(&data_dir);
@@ -990,7 +1043,10 @@ fn fastpay_v3_real_store_persists_certificate_effect_fence_before_signed_ack() {
         votes,
     };
     let cert_json = serde_json::to_string(&certificate).expect("certificate json");
-    eprintln!("fastpay_v3_certify_ns={}", certify_start.elapsed().as_nanos());
+    eprintln!(
+        "fastpay_v3_certify_ns={}",
+        certify_start.elapsed().as_nanos()
+    );
     let ack_json = owned_apply_v3(
         NodeOptions {
             data_dir: data_dir.clone(),
@@ -1012,7 +1068,11 @@ fn fastpay_v3_real_store_persists_certificate_effect_fence_before_signed_ack() {
         .iter()
         .all(|object| object.id != "v3-node-input"));
     assert_eq!(
-        after.owned_objects.iter().map(|object| object.value).sum::<u64>(),
+        after
+            .owned_objects
+            .iter()
+            .map(|object| object.value)
+            .sum::<u64>(),
         99
     );
     assert_eq!(after.fastpay_version_fences.len(), 1);
@@ -1057,7 +1117,9 @@ fn fastpay_v3_real_store_persists_certificate_effect_fence_before_signed_ack() {
 fn fastpay_v3_rotated_registry_preserves_five_signers_without_unauthorized_mutation() {
     for unwrap in [false, true] {
         let (data_dir, owner, validators) = fastpay_committee_fixture(6);
-        let options = || NodeOptions { data_dir: data_dir.clone() };
+        let options = || NodeOptions {
+            data_dir: data_dir.clone(),
+        };
         let store = NodeStore::new(&data_dir);
         let before = store.read_ledger().expect("fixture ledger");
         let committee = &before.fastpay_recovery_committees[0];
@@ -1067,11 +1129,12 @@ fn fastpay_v3_rotated_registry_preserves_five_signers_without_unauthorized_mutat
         registry.validators[5].public_key_hex = bytes_to_hex(&replacement.public_key);
         write_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE), &registry)
             .expect("rotate registry member five");
-        let original_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
-            .expect("fixture keys");
-        let capabilities: postfiat_types::FastPayRecoveryCapabilitiesV1 =
-            serde_json::from_str(&owned_recovery_capabilities_v3(options()).expect("capabilities after rotation"))
-                .expect("capabilities JSON");
+        let original_keys =
+            read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("fixture keys");
+        let capabilities: postfiat_types::FastPayRecoveryCapabilitiesV1 = serde_json::from_str(
+            &owned_recovery_capabilities_v3(options()).expect("capabilities after rotation"),
+        )
+        .expect("capabilities JSON");
         assert_eq!(capabilities.quorum, 5);
         assert_eq!(capabilities.validator_count, 6);
         assert_eq!(capabilities.domain, committee.certificate_domain());
@@ -1085,28 +1148,48 @@ fn fastpay_v3_rotated_registry_preserves_five_signers_without_unauthorized_mutat
             expires_at_height: 110,
             recovery_closes_at_height: 120,
         };
-        let inputs = vec![postfiat_types::OwnedObjectRef { id: "v3-node-input".into(), version: 7 }];
+        let inputs = vec![postfiat_types::OwnedObjectRef {
+            id: "v3-node-input".into(),
+            version: 7,
+        }];
         let (order, signing_bytes, context) = if unwrap {
             let mut order = postfiat_types::OwnedUnwrapOrderV3 {
-                domain: committee.certificate_domain(), recovery, inputs,
-                to_address: "unwrap-recipient".into(), amount: 99, fee: 1, asset: "PFT".into(),
-                nonce: 1, memos: Vec::new(),
+                domain: committee.certificate_domain(),
+                recovery,
+                inputs,
+                to_address: "unwrap-recipient".into(),
+                amount: 99,
+                fee: 1,
+                asset: "PFT".into(),
+                nonce: 1,
+                memos: Vec::new(),
             };
             order.recovery.lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&order);
-            (serde_json::to_value(&order).unwrap(),
-             postfiat_execution::owned_unwrap_v3_signing_bytes(&order),
-             postfiat_execution::OWNED_UNWRAP_CONTEXT_V3)
+            (
+                serde_json::to_value(&order).unwrap(),
+                postfiat_execution::owned_unwrap_v3_signing_bytes(&order),
+                postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
+            )
         } else {
             let mut order = postfiat_types::OwnedTransferOrderV3 {
-                domain: committee.certificate_domain(), recovery, inputs,
+                domain: committee.certificate_domain(),
+                recovery,
+                inputs,
                 outputs: vec![postfiat_types::OwnedOutputSpec {
-                    owner_pubkey_hex: "transfer-recipient".into(), value: 99, asset: "PFT".into(),
-                }], fee: 1, nonce: 1, memos: Vec::new(),
+                    owner_pubkey_hex: "transfer-recipient".into(),
+                    value: 99,
+                    asset: "PFT".into(),
+                }],
+                fee: 1,
+                nonce: 1,
+                memos: Vec::new(),
             };
             order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
-            (serde_json::to_value(&order).unwrap(),
-             postfiat_execution::owned_transfer_v3_signing_bytes(&order),
-             postfiat_execution::OWNED_TRANSFER_CONTEXT_V3)
+            (
+                serde_json::to_value(&order).unwrap(),
+                postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            )
         };
         let signed = serde_json::json!({
             "order": order,
@@ -1115,13 +1198,22 @@ fn fastpay_v3_rotated_registry_preserves_five_signers_without_unauthorized_mutat
                 &owner.private_key, &signing_bytes, context).expect("owner signature")),
         });
         let signed_json = signed.to_string();
-        let sign: fn(NodeOptions, &str, &str) -> io::Result<String> =
-            if unwrap { owned_unwrap_sign_v3 } else { owned_sign_v3 };
-        let apply: fn(NodeOptions, &str, &str) -> io::Result<String> =
-            if unwrap { owned_unwrap_apply_v3 } else { owned_apply_v3 };
+        let sign: fn(NodeOptions, &str, &str) -> io::Result<String> = if unwrap {
+            owned_unwrap_sign_v3
+        } else {
+            owned_sign_v3
+        };
+        let apply: fn(NodeOptions, &str, &str) -> io::Result<String> = if unwrap {
+            owned_unwrap_apply_v3
+        } else {
+            owned_apply_v3
+        };
         let assert_no_locks = || {
-            assert!(super::super::consensus_artifacts::load_owned_input_locks_for_test(&data_dir)
-                .expect("read durable locks").is_empty());
+            assert!(
+                super::super::consensus_artifacts::load_owned_input_locks_for_test(&data_dir)
+                    .expect("read durable locks")
+                    .is_empty()
+            );
             assert_eq!(store.read_ledger().expect("unchanged ledger"), before);
         };
         for use_replacement in [false, true] {
@@ -1131,7 +1223,8 @@ fn fastpay_v3_rotated_registry_preserves_five_signers_without_unauthorized_mutat
                 keys.validators[5].public_key_hex = bytes_to_hex(&replacement.public_key);
             }
             write_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE), &keys).unwrap();
-            let error = sign(options(), &signed_json, "validator-5").expect_err("rotated signer rejected");
+            let error =
+                sign(options(), &signed_json, "validator-5").expect_err("rotated signer rejected");
             assert!(error.to_string().contains("local signer key"), "{error}");
             assert_no_locks();
         }
@@ -1139,18 +1232,27 @@ fn fastpay_v3_rotated_registry_preserves_five_signers_without_unauthorized_mutat
         assert_no_locks();
         let mut wrong_keys = original_keys.clone();
         wrong_keys.validators[0].private_key_hex = bytes_to_hex(&replacement.private_key);
-        atomic_write(data_dir.join(VALIDATOR_KEYS_FILE), serde_json::to_vec(&wrong_keys).unwrap()).unwrap();
+        atomic_write(
+            data_dir.join(VALIDATOR_KEYS_FILE),
+            serde_json::to_vec(&wrong_keys).unwrap(),
+        )
+        .unwrap();
         set_private_file_permissions(&data_dir.join(VALIDATOR_KEYS_FILE)).unwrap();
-        let error = sign(options(), &signed_json, "validator-0").expect_err("wrong private key rejected");
+        let error =
+            sign(options(), &signed_json, "validator-0").expect_err("wrong private key rejected");
         assert!(error.to_string().contains("local signing key"), "{error}");
         assert_no_locks();
         write_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE), &original_keys).unwrap();
 
-        let votes = (0..5).map(|i| {
-            serde_json::from_str::<serde_json::Value>(
-                &sign(options(), &signed_json, &format!("validator-{i}")).expect("unchanged signer vote")
-            ).unwrap()
-        }).collect::<Vec<_>>();
+        let votes = (0..5)
+            .map(|i| {
+                serde_json::from_str::<serde_json::Value>(
+                    &sign(options(), &signed_json, &format!("validator-{i}"))
+                        .expect("unchanged signer vote"),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
         let mut certificate = signed.clone();
         certificate["votes"] = serde_json::json!(votes);
         let assert_no_apply = || {
@@ -1159,7 +1261,11 @@ fn fastpay_v3_rotated_registry_preserves_five_signers_without_unauthorized_mutat
         };
         assert!(apply(options(), &certificate.to_string(), "absent-validator").is_err());
         assert_no_apply();
-        atomic_write(data_dir.join(VALIDATOR_KEYS_FILE), serde_json::to_vec(&wrong_keys).unwrap()).unwrap();
+        atomic_write(
+            data_dir.join(VALIDATOR_KEYS_FILE),
+            serde_json::to_vec(&wrong_keys).unwrap(),
+        )
+        .unwrap();
         set_private_file_permissions(&data_dir.join(VALIDATOR_KEYS_FILE)).unwrap();
         assert!(apply(options(), &certificate.to_string(), "validator-0").is_err());
         assert_no_apply();
@@ -1167,34 +1273,57 @@ fn fastpay_v3_rotated_registry_preserves_five_signers_without_unauthorized_mutat
         for attack in ["four-votes", "duplicate", "forged", "cross-domain"] {
             let mut invalid = certificate.clone();
             match attack {
-                "four-votes" => { invalid["votes"].as_array_mut().unwrap().pop(); }
-                "duplicate" => { invalid["votes"][4] = invalid["votes"][0].clone(); }
-                "forged" => { invalid["votes"][4]["signature_hex"] = "00".into(); }
-                _ => { invalid["order"]["domain"]["chain_id"] = "different-chain".into(); }
+                "four-votes" => {
+                    invalid["votes"].as_array_mut().unwrap().pop();
+                }
+                "duplicate" => {
+                    invalid["votes"][4] = invalid["votes"][0].clone();
+                }
+                "forged" => {
+                    invalid["votes"][4]["signature_hex"] = "00".into();
+                }
+                _ => {
+                    invalid["order"]["domain"]["chain_id"] = "different-chain".into();
+                }
             }
             for id in ["validator-0", "validator-5"] {
-                assert!(apply(options(), &invalid.to_string(), id).is_err(), "{attack} {id}");
+                assert!(
+                    apply(options(), &invalid.to_string(), id).is_err(),
+                    "{attack} {id}"
+                );
                 assert_no_apply();
             }
         }
         let cert_json = certificate.to_string();
         for (id, key) in validators.iter().take(5) {
-            let ack: postfiat_types::FastPayApplyAckV1 =
-                serde_json::from_str(&apply(options(), &cert_json, id).expect("eligible apply and replay"))
-                    .expect("ack JSON");
-            assert!(postfiat_execution::verify_fastpay_apply_ack_v1(&ack, &bytes_to_hex(&key.public_key)));
+            let ack: postfiat_types::FastPayApplyAckV1 = serde_json::from_str(
+                &apply(options(), &cert_json, id).expect("eligible apply and replay"),
+            )
+            .expect("ack JSON");
+            assert!(postfiat_execution::verify_fastpay_apply_ack_v1(
+                &ack,
+                &bytes_to_hex(&key.public_key)
+            ));
         }
         let after = store.read_ledger().expect("applied ledger");
         assert_eq!(after.fastpay_version_fences.len(), 1);
         assert!(after.owned_objects.iter().all(|o| o.id != "v3-node-input"));
         if unwrap {
-            assert_eq!(after.account("unwrap-recipient").expect("credited account").balance, 99);
+            assert_eq!(
+                after
+                    .account("unwrap-recipient")
+                    .expect("credited account")
+                    .balance,
+                99
+            );
         } else {
             assert_eq!(after.owned_objects.iter().map(|o| o.value).sum::<u64>(), 99);
         }
         // The rotated member holds the verified effect but never acknowledges it.
-        let held: serde_json::Value =
-            serde_json::from_str(&apply(options(), &cert_json, "validator-5").expect("held replay")).unwrap();
+        let held: serde_json::Value = serde_json::from_str(
+            &apply(options(), &cert_json, "validator-5").expect("held replay"),
+        )
+        .unwrap();
         assert_eq!(held["schema"], FASTPAY_HELD_EFFECT_SCHEMA_V1);
         assert_eq!(held["signed"], false);
         assert!(held.get("signature_hex").is_none());
@@ -1253,25 +1382,22 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         ),
     )
     .expect("write recovery payload");
-    create_fastpay_recovery_governance_bootstrap(
-        FastPayRecoveryGovernanceBootstrapOptions {
-            data_dir: data_dir.clone(),
-            validators: validators.clone(),
-            support: validators.clone(),
-            veto_until_height: 0,
-            payload_file,
-            amendment_file,
-            batch_file: bootstrap_file.clone(),
-        },
-    )
+    create_fastpay_recovery_governance_bootstrap(FastPayRecoveryGovernanceBootstrapOptions {
+        data_dir: data_dir.clone(),
+        validators: validators.clone(),
+        support: validators.clone(),
+        veto_until_height: 0,
+        payload_file,
+        amendment_file,
+        batch_file: bootstrap_file.clone(),
+    })
     .expect("create recovery bootstrap");
-    let bootstrap_receipts =
-        apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
-            data_dir: data_dir.clone(),
-            batch_file: bootstrap_file,
-            certificate_file: None,
-        })
-        .expect("commit recovery bootstrap");
+    let bootstrap_receipts = apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
+        data_dir: data_dir.clone(),
+        batch_file: bootstrap_file,
+        certificate_file: None,
+    })
+    .expect("commit recovery bootstrap");
     assert_eq!(bootstrap_receipts.len(), 1);
     assert!(bootstrap_receipts[0].accepted, "{bootstrap_receipts:?}");
     assert_eq!(
@@ -1291,11 +1417,24 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     let first_deposit = commit_fastlane_primary_for_test(
         &data_dir,
         "recovery-deposit-one",
-        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 1, 99 + CERT_FEE, [81; 32]),
+        signed_owned_deposit_for_test(
+            &genesis,
+            &source,
+            owner.public_key.clone(),
+            1,
+            99 + CERT_FEE,
+            [81; 32],
+        ),
     );
     assert!(first_deposit.accepted, "{first_deposit:?}");
     assert_eq!(first_deposit.code, "owned_deposit_applied");
-    assert_eq!(store.read_chain_tip().expect("tip after first deposit").height, 2);
+    assert_eq!(
+        store
+            .read_chain_tip()
+            .expect("tip after first deposit")
+            .height,
+        2
+    );
     let first_object = store
         .read_ledger()
         .expect("ledger after first deposit")
@@ -1375,10 +1514,23 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     let second_deposit = commit_fastlane_primary_for_test(
         &data_dir,
         "recovery-deposit-two",
-        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 2, 19 + CERT_FEE, [82; 32]),
+        signed_owned_deposit_for_test(
+            &genesis,
+            &source,
+            owner.public_key.clone(),
+            2,
+            19 + CERT_FEE,
+            [82; 32],
+        ),
     );
     assert!(second_deposit.accepted, "{second_deposit:?}");
-    assert_eq!(store.read_chain_tip().expect("tip after second deposit").height, 3);
+    assert_eq!(
+        store
+            .read_chain_tip()
+            .expect("tip after second deposit")
+            .height,
+        3
+    );
     let second_object = store
         .read_ledger()
         .expect("ledger after second deposit")
@@ -1450,7 +1602,10 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     assert!(decision_receipts
         .iter()
         .all(|receipt| receipt.code == "fastpay_recovery_cancelled"));
-    assert_eq!(store.read_chain_tip().expect("tip after recovery").height, 4);
+    assert_eq!(
+        store.read_chain_tip().expect("tip after recovery").height,
+        4
+    );
 
     let recovered = store.read_ledger().expect("ledger after recovery");
     assert_eq!(recovered.fastpay_version_fences.len(), 2);
@@ -1506,7 +1661,10 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
                 &fence_committee.registry_root,
                 &withheld_lock,
             ),
-            Err(postfiat_types::FastPayFenceStatusRefusalV2::BelowQuorum { agreeing: 2, quorum: 3 })
+            Err(postfiat_types::FastPayFenceStatusRefusalV2::BelowQuorum {
+                agreeing: 2,
+                quorum: 3
+            })
         ));
     }
     for original in [&first_object, &second_object] {
@@ -1542,7 +1700,10 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
             || late_apply.to_string().contains("VersionFenced"),
         "{late_apply}"
     );
-    assert_eq!(store.read_ledger().expect("ledger after late apply"), before_late);
+    assert_eq!(
+        store.read_ledger().expect("ledger after late apply"),
+        before_late
+    );
 
     let late_reveal = postfiat_types::FastLanePrimaryTransactionV1 {
         operation: postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal {
@@ -1554,7 +1715,10 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     let late_reveal_error = admit_fastlane_primary_to_mempool(&data_dir, late_reveal)
         .expect_err("ordered late reveal must fail without entering the mempool");
     assert_eq!(late_reveal_error.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(store.read_ledger().expect("ledger after late reveal"), before_late);
+    assert_eq!(
+        store.read_ledger().expect("ledger after late reveal"),
+        before_late
+    );
     assert!(mempool_state(NodeOptions {
         data_dir: data_dir.clone(),
     })
@@ -1565,7 +1729,14 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     let third_deposit = commit_fastlane_primary_for_test(
         &data_dir,
         "recovery-deposit-three",
-        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 3, 29 + CERT_FEE, [83; 32]),
+        signed_owned_deposit_for_test(
+            &genesis,
+            &source,
+            owner.public_key.clone(),
+            3,
+            29 + CERT_FEE,
+            [83; 32],
+        ),
     );
     assert!(third_deposit.accepted, "{third_deposit:?}");
     let third_object = store
@@ -1662,15 +1833,14 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         ),
     )
     .expect("write lagging anchor block");
-    let lagging_certificate = reconstruct_block_certificate_from_archive(
-        BlockCertificateFromArchiveOptions {
-        data_dir: lagging_data_dir.clone(),
-        block_file: lagging_block_file.clone(),
-        batch_file: data_dir.join("recovery-deposit-four.batch.json"),
-        certificate_file: lagging_certificate_file.clone(),
-    },
-    )
-    .expect("reconstruct lagging anchor certificate");
+    let lagging_certificate =
+        reconstruct_block_certificate_from_archive(BlockCertificateFromArchiveOptions {
+            data_dir: lagging_data_dir.clone(),
+            block_file: lagging_block_file.clone(),
+            batch_file: data_dir.join("recovery-deposit-four.batch.json"),
+            certificate_file: lagging_certificate_file.clone(),
+        })
+        .expect("reconstruct lagging anchor certificate");
     assert_eq!(
         lagging_certificate.fastpay_pre_state_effects,
         source_block.fastpay_pre_state_effects
@@ -1698,14 +1868,11 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
             (|block: &mut BlockRecord| block.fastpay_pre_state_effects.clear())
                 as fn(&mut BlockRecord),
         ),
-        (
-            "duplicated",
-            |block: &mut BlockRecord| {
-                block
-                    .fastpay_pre_state_effects
-                    .push(block.fastpay_pre_state_effects[0].clone());
-            },
-        ),
+        ("duplicated", |block: &mut BlockRecord| {
+            block
+                .fastpay_pre_state_effects
+                .push(block.fastpay_pre_state_effects[0].clone());
+        }),
     ] {
         let mut malformed = source_block.clone();
         mutate(&mut malformed);
@@ -1751,18 +1918,27 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         pruned_apply.to_string(),
         "FastPay v3 transfer apply failed: Expired"
     );
-    assert_eq!(store.read_ledger().expect("ledger after pruned apply"), final_ledger);
+    assert_eq!(
+        store.read_ledger().expect("ledger after pruned apply"),
+        final_ledger
+    );
     assert!(final_ledger
         .owned_objects
         .iter()
-        .any(|object| object.owner_pubkey_hex == "ordered-recovery-recipient" && object.value == 29));
+        .any(
+            |object| object.owner_pubkey_hex == "ordered-recovery-recipient" && object.value == 29
+        ));
     let mut tampered_ledger = final_ledger.clone();
     let direct_fence = tampered_ledger
         .fastpay_version_fences
         .iter_mut()
         .find(|fence| fence.lock_id == direct_certificate.order.recovery.lock_id)
         .expect("direct confirmed fence");
-    match direct_fence.certificate.as_mut().expect("direct certificate") {
+    match direct_fence
+        .certificate
+        .as_mut()
+        .expect("direct certificate")
+    {
         postfiat_types::FastPayCertificateV1::Transfer(certificate) => {
             let replacement = if certificate.owner_signature_hex.starts_with("00") {
                 "01"
@@ -1850,8 +2026,8 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
     let source_store = NodeStore::new(&source_dir);
     let genesis = source_store.read_genesis().expect("six-validator genesis");
     let validators = local_validator_ids(6).expect("six-validator IDs");
-    let validator_keys = read_validator_key_file(&source_dir.join(VALIDATOR_KEYS_FILE))
-        .expect("six-validator keys");
+    let validator_keys =
+        read_validator_key_file(&source_dir.join(VALIDATOR_KEYS_FILE)).expect("six-validator keys");
     let committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
         genesis.chain_id.clone(),
         genesis_hash(&genesis),
@@ -1887,25 +2063,22 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
         ),
     )
     .expect("write six-validator FastPay policy");
-    create_fastpay_recovery_governance_bootstrap(
-        FastPayRecoveryGovernanceBootstrapOptions {
-            data_dir: source_dir.clone(),
-            validators: validators.clone(),
-            support: validators.clone(),
-            veto_until_height: 0,
-            payload_file,
-            amendment_file,
-            batch_file: bootstrap_file.clone(),
-        },
-    )
+    create_fastpay_recovery_governance_bootstrap(FastPayRecoveryGovernanceBootstrapOptions {
+        data_dir: source_dir.clone(),
+        validators: validators.clone(),
+        support: validators.clone(),
+        veto_until_height: 0,
+        payload_file,
+        amendment_file,
+        batch_file: bootstrap_file.clone(),
+    })
     .expect("create six-validator FastPay bootstrap");
-    let bootstrap_receipts =
-        apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
-            data_dir: source_dir.clone(),
-            batch_file: bootstrap_file,
-            certificate_file: None,
-        })
-        .expect("apply six-validator FastPay bootstrap");
+    let bootstrap_receipts = apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
+        data_dir: source_dir.clone(),
+        batch_file: bootstrap_file,
+        certificate_file: None,
+    })
+    .expect("apply six-validator FastPay bootstrap");
     assert_eq!(bootstrap_receipts.len(), 1);
     assert!(bootstrap_receipts[0].accepted, "{bootstrap_receipts:?}");
 
@@ -1914,43 +2087,75 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
         let registry = read_validator_registry_file(&registry_path).unwrap();
         let mut rotated = registry.clone();
         let replacement = ml_dsa_65_keygen_from_seed(&[91; 32]);
-        let previous = rotated.validators.iter_mut().find(|v| v.node_id == "validator-5").unwrap();
+        let previous = rotated
+            .validators
+            .iter_mut()
+            .find(|v| v.node_id == "validator-5")
+            .unwrap();
         let old_entry = ValidatorRegistryEntry {
-            node_id: previous.node_id.clone(), algorithm_id: previous.algorithm_id.clone(),
-            public_key_hex: previous.public_key_hex.clone(), active: true,
+            node_id: previous.node_id.clone(),
+            algorithm_id: previous.algorithm_id.clone(),
+            public_key_hex: previous.public_key_hex.clone(),
+            active: true,
         };
         previous.public_key_hex = bytes_to_hex(&replacement.public_key);
         let new_entry = ValidatorRegistryEntry {
-            public_key_hex: previous.public_key_hex.clone(), ..old_entry.clone()
+            public_key_hex: previous.public_key_hex.clone(),
+            ..old_entry.clone()
         };
         let previous_entry_file = root.join("previous-entry.json");
         let new_entry_file = root.join("replacement-entry.json");
-        atomic_write(&previous_entry_file, serde_json::to_vec(&old_entry).unwrap()).unwrap();
+        atomic_write(
+            &previous_entry_file,
+            serde_json::to_vec(&old_entry).unwrap(),
+        )
+        .unwrap();
         atomic_write(&new_entry_file, serde_json::to_vec(&new_entry).unwrap()).unwrap();
         let update_file = root.join("rotation-update.json");
         create_validator_registry_update(ValidatorRegistryUpdateOptions {
-            data_dir: source_dir.clone(), validators: validators.clone(), support: validators.clone(),
+            data_dir: source_dir.clone(),
+            validators: validators.clone(),
+            support: validators.clone(),
             activation_height: 2,
             previous_registry_root: validator_registry_root(&registry, &validators).unwrap(),
             new_registry_root: validator_registry_root(&rotated, &validators).unwrap(),
-            previous_validators: validators.clone(), new_validators: validators.clone(),
+            previous_validators: validators.clone(),
+            new_validators: validators.clone(),
             operation: VALIDATOR_REGISTRY_OP_ROTATE_KEY.to_string(),
             subject_node_id: "validator-5".to_string(),
-            previous_record_file: Some(previous_entry_file), new_record_file: Some(new_entry_file),
+            previous_record_file: Some(previous_entry_file),
+            new_record_file: Some(new_entry_file),
             update_file: update_file.clone(),
-        }).expect("certify current-registry key rotation");
+        })
+        .expect("certify current-registry key rotation");
         let batch_file = root.join("rotation-batch.json");
         create_governance_batch(GovernanceBatchOptions {
-            data_dir: source_dir.clone(), amendment_file: None,
-            registry_update_file: Some(update_file), batch_file: batch_file.clone(),
-        }).unwrap();
+            data_dir: source_dir.clone(),
+            amendment_file: None,
+            registry_update_file: Some(update_file),
+            batch_file: batch_file.clone(),
+        })
+        .unwrap();
         let receipts = apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
-            data_dir: source_dir.clone(), batch_file, certificate_file: None,
-        }).expect("commit governed key rotation");
-        assert!(receipts.iter().any(|receipt| receipt.accepted), "{receipts:?}");
-        assert_eq!(read_validator_registry_file(&registry_path).unwrap(), rotated);
+            data_dir: source_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("commit governed key rotation");
+        assert!(
+            receipts.iter().any(|receipt| receipt.accepted),
+            "{receipts:?}"
+        );
+        assert_eq!(
+            read_validator_registry_file(&registry_path).unwrap(),
+            rotated
+        );
         let mut keys = validator_keys.clone();
-        let member = keys.validators.iter_mut().find(|v| v.node_id == "validator-5").unwrap();
+        let member = keys
+            .validators
+            .iter_mut()
+            .find(|v| v.node_id == "validator-5")
+            .unwrap();
         member.public_key_hex = bytes_to_hex(&replacement.public_key);
         member.private_key_hex = bytes_to_hex(&replacement.private_key);
         write_validator_key_file(&source_dir.join(VALIDATOR_KEYS_FILE), &keys).unwrap();
@@ -2070,10 +2275,14 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
 
     if rotate_member_five {
         for data_dir in &data_dirs {
-            owned_recovery_capabilities_v3(NodeOptions { data_dir: data_dir.clone() })
-                .expect("all six nodes expose committee capabilities");
+            owned_recovery_capabilities_v3(NodeOptions {
+                data_dir: data_dir.clone(),
+            })
+            .expect("all six nodes expose committee capabilities");
         }
-        let sixth = NodeOptions { data_dir: data_dirs[5].clone() };
+        let sixth = NodeOptions {
+            data_dir: data_dirs[5].clone(),
+        };
         assert!(owned_sign_v3(sixth.clone(), &signed_json, "validator-5").is_err());
         let held: serde_json::Value = serde_json::from_str(
             &owned_apply_v3(sixth, &certificate_json, "validator-5").expect("rotated member holds"),
@@ -2174,11 +2383,13 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
     }
     let terminal_ledgers = data_dirs
         .iter()
-        .map(|data_dir| NodeStore::new(data_dir).read_ledger().expect("terminal ledger"))
+        .map(|data_dir| {
+            NodeStore::new(data_dir)
+                .read_ledger()
+                .expect("terminal ledger")
+        })
         .collect::<Vec<_>>();
-    assert!(terminal_ledgers
-        .windows(2)
-        .all(|pair| pair[0] == pair[1]));
+    assert!(terminal_ledgers.windows(2).all(|pair| pair[0] == pair[1]));
     let terminal_statuses = data_dirs
         .iter()
         .map(|data_dir| {
@@ -2232,8 +2443,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
         nonce: 2,
         memos: Vec::new(),
     };
-    minority_order.recovery.lock_id =
-        postfiat_types::fastpay_unwrap_lock_id_v1(&minority_order);
+    minority_order.recovery.lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&minority_order);
     let minority_owner_signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
         &owner.private_key,
         &postfiat_execution::owned_unwrap_v3_signing_bytes(&minority_order),
@@ -2271,8 +2481,8 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
         owner_signature_hex: minority_signed.owner_signature_hex,
         votes: minority_votes,
     };
-    let minority_certificate_json = serde_json::to_string(&minority_certificate)
-        .expect("minority FastPay certificate JSON");
+    let minority_certificate_json =
+        serde_json::to_string(&minority_certificate).expect("minority FastPay certificate JSON");
     let minority_direct_crash_seed_dir = root.join("minority-direct-journal-crash-seed");
     copy_fastpay_node_dir(&data_dirs[5], &minority_direct_crash_seed_dir);
     let minority_pre_apply_ledger = NodeStore::new(&data_dirs[5])
@@ -2353,14 +2563,8 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
         .expect_err("reordered FastPay block evidence must reject");
     assert!(reorder_error.to_string().contains("strictly ordered"));
 
-    let canonical_transaction = signed_owned_deposit_for_test(
-        &genesis,
-        &source,
-        owner.public_key.clone(),
-        3,
-        5,
-        [93; 32],
-    );
+    let canonical_transaction =
+        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 3, 5, [93; 32]);
     admit_fastlane_primary_to_mempool(&source_dir, canonical_transaction)
         .expect("admit canonical block after minority FastPay apply");
     let canonical_batch_file = root.join("fastpay-minority-canonical-batch.json");
@@ -2447,9 +2651,15 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
     }
     let post_minority_ledgers = data_dirs
         .iter()
-        .map(|data_dir| NodeStore::new(data_dir).read_ledger().expect("post-minority ledger"))
+        .map(|data_dir| {
+            NodeStore::new(data_dir)
+                .read_ledger()
+                .expect("post-minority ledger")
+        })
         .collect::<Vec<_>>();
-    assert!(post_minority_ledgers.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(post_minority_ledgers
+        .windows(2)
+        .all(|pair| pair[0] == pair[1]));
     assert!(post_minority_ledgers[5]
         .owned_objects
         .iter()
@@ -2683,7 +2893,10 @@ fn owned_apply_uses_public_registry_with_isolated_local_signer() {
     });
     atomic_write(
         data_dir.join("validator_keys.json"),
-        format!("{}\n", serde_json::to_string_pretty(&local_key).expect("keys json")),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&local_key).expect("keys json")
+        ),
     )
     .expect("write isolated local signer");
     let genesis = postfiat_types::Genesis::new_with_validator_count("fastpay-registry-test", 6);
@@ -3256,16 +3469,14 @@ pub(super) fn active_fastpay_transfer(
             .unwrap()
         })
         .collect();
-    assert!(
-        owned_sign_v3(
-            NodeOptions {
-                data_dir: dirs[5].clone()
-            },
-            &json,
-            "validator-5"
-        )
-        .is_err()
-    );
+    assert!(owned_sign_v3(
+        NodeOptions {
+            data_dir: dirs[5].clone()
+        },
+        &json,
+        "validator-5"
+    )
+    .is_err());
     postfiat_types::OwnedTransferCertificateV3 {
         order: signed.order,
         owner_pubkey_hex: signed.owner_pubkey_hex,
@@ -3340,8 +3551,8 @@ fn fastpay_active_storage_transfer_restart_and_six_validator_anchor() {
                 tampered["effects"][0]["retained_tip"]["state_root"] = "00".repeat(48).into()
             }
             "forged-vote" => {
-                tampered["effects"][0]["fence"]["certificate"]["certificate"]["votes"][0]["signature_hex"] =
-                    "00".into()
+                tampered["effects"][0]["fence"]["certificate"]["certificate"]["votes"][0]
+                    ["signature_hex"] = "00".into()
             }
             _ => {
                 tampered["effects"][0]["fence"]["certificate"]["certificate"]["order"]["inputs"]
@@ -3553,20 +3764,18 @@ fn fastpay_active_storage_minority_omission_then_unwrap_at_later_height() {
         "validator-0",
     )
     .unwrap();
-    assert!(
-        create_block_vote(BlockVoteOptions {
-            data_dir: dirs[0].clone(),
-            verify_block_log: false,
-            key_file: dirs[0].join(VALIDATOR_KEYS_FILE),
-            validator_id: Some("validator-0".into()),
-            batch_file: Some(batch_file.clone()),
-            proposal_file: Some(root.join("proposal.json")),
-            timeout_certificate_file: None,
-            block_height: Some(2),
-            vote_file: root.join("must-reject.vote.json"),
-        })
-        .is_err()
-    );
+    assert!(create_block_vote(BlockVoteOptions {
+        data_dir: dirs[0].clone(),
+        verify_block_log: false,
+        key_file: dirs[0].join(VALIDATOR_KEYS_FILE),
+        validator_id: Some("validator-0".into()),
+        batch_file: Some(batch_file.clone()),
+        proposal_file: Some(root.join("proposal.json")),
+        timeout_certificate_file: None,
+        block_height: Some(2),
+        vote_file: root.join("must-reject.vote.json"),
+    })
+    .is_err());
     for dir in &dirs {
         apply_batch(ApplyBatchOptions {
             data_dir: dir.clone(),
@@ -3612,16 +3821,14 @@ fn fastpay_active_storage_minority_omission_then_unwrap_at_later_height() {
         owner_signature_hex: signature.clone(),
     };
     // The existing transfer locks correctly prohibit signing a conflicting unwrap.
-    assert!(
-        owned_unwrap_sign_v3(
-            NodeOptions {
-                data_dir: dirs[0].clone()
-            },
-            &serde_json::to_string(&signed).unwrap(),
-            "validator-0"
-        )
-        .is_err()
-    );
+    assert!(owned_unwrap_sign_v3(
+        NodeOptions {
+            data_dir: dirs[0].clone()
+        },
+        &serde_json::to_string(&signed).unwrap(),
+        "validator-0"
+    )
+    .is_err());
     // Build fixture votes directly to test certified execution independently of
     // the previously established local signing locks.
     let keys = read_validator_key_file(&dirs[0].join(VALIDATOR_KEYS_FILE)).unwrap();
@@ -3663,12 +3870,10 @@ fn fastpay_active_storage_minority_omission_then_unwrap_at_later_height() {
         account(options, &unwrap.order.to_address).unwrap().balance,
         ACTIVE_INPUT - CERT_FEE
     );
-    assert!(
-        read_fastpay_ledger(&NodeStore::new(&dirs[1]))
-            .unwrap()
-            .owned_objects
-            .is_empty()
-    );
+    assert!(read_fastpay_ledger(&NodeStore::new(&dirs[1]))
+        .unwrap()
+        .owned_objects
+        .is_empty());
     assert_eq!(store.read_ledger().unwrap(), before);
     let _ = fastpay_wal_export_v1(NodeOptions {
         data_dir: dirs[1].clone(),
@@ -3996,7 +4201,10 @@ fn fastpay_v3_w2_warm_cache_hit_opens_redb_once_torn_wal_tail_and_export_v1() {
     let clean_len = std::fs::metadata(&wal_path).unwrap().len();
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .unwrap();
         // Partial frame header + payload (torn write on power loss)
         f.write_all(&0x5046_5732_u32.to_le_bytes()).unwrap();
         f.write_all(&500_u32.to_le_bytes()).unwrap();
@@ -4136,7 +4344,11 @@ fn fastpay_v3_w4_protobuf_v2_wire_budget_lru_fallback_and_cross_codec_equivocati
                 payload: FastPayRpcV2MethodPayload::OwnedSignV3(signed1.clone()),
             },
         );
-        assert_eq!(resp.status, STATUS_OK, "v2 sign failed: {}", resp.error_message);
+        assert_eq!(
+            resp.status, STATUS_OK,
+            "v2 sign failed: {}",
+            resp.error_message
+        );
         votes.push(resp.vote.expect("vote"));
     }
 
@@ -4197,7 +4409,11 @@ fn fastpay_v3_w4_protobuf_v2_wire_budget_lru_fallback_and_cross_codec_equivocati
                 },
             },
         );
-        assert_eq!(resp.status, STATUS_OK, "fast apply failed: {}", resp.error_message);
+        assert_eq!(
+            resp.status, STATUS_OK,
+            "fast apply failed: {}",
+            resp.error_message
+        );
         let metrics = crate::take_fastpay_rpc_metrics().expect("fast apply metrics");
         assert_eq!(metrics.order_lru_hit, Some(true));
     }
@@ -4230,10 +4446,18 @@ fn fastpay_v3_w4_protobuf_v2_wire_budget_lru_fallback_and_cross_codec_equivocati
             payload: FastPayRpcV2MethodPayload::OwnedApplyV3Full(cert1),
         },
     );
-    assert_eq!(full_resp.status, STATUS_OK, "full v2 fallback failed: {}", full_resp.error_message);
     assert_eq!(
-        read_fastpay_ledger(&NodeStore::new(&dirs[0])).unwrap().owned_objects,
-        read_fastpay_ledger(&NodeStore::new(&dirs[4])).unwrap().owned_objects,
+        full_resp.status, STATUS_OK,
+        "full v2 fallback failed: {}",
+        full_resp.error_message
+    );
+    assert_eq!(
+        read_fastpay_ledger(&NodeStore::new(&dirs[0]))
+            .unwrap()
+            .owned_objects,
+        read_fastpay_ledger(&NodeStore::new(&dirs[4]))
+            .unwrap()
+            .owned_objects,
         "fast LRU apply and full fallback apply must produce identical ledger state"
     );
 
@@ -4268,7 +4492,9 @@ fn fastpay_v3_votes_only_apply_requires_verified_full_order_on_validator_that_ne
         ]
         .map(|name| {
             let path = target.join(name);
-            path.try_exists().unwrap().then(|| std::fs::read(path).unwrap())
+            path.try_exists()
+                .unwrap()
+                .then(|| std::fs::read(path).unwrap())
         });
         (
             store.read_ledger().unwrap(),
@@ -4358,8 +4584,8 @@ fn fastpay_v3_votes_only_apply_requires_verified_full_order_on_validator_that_ne
         ledger.fastpay_version_fences[0].lock_id,
         cert.order.recovery.lock_id
     );
-    let journal = crate::fastpay_recovery_node::fastpay_speculative_journal_snapshot_bytes(target)
-        .unwrap();
+    let journal =
+        crate::fastpay_recovery_node::fastpay_speculative_journal_snapshot_bytes(target).unwrap();
     let journal: serde_json::Value = serde_json::from_slice(&journal).unwrap();
     assert_eq!(journal["effects"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -4583,7 +4809,10 @@ fn cancel_attestation_and_vote_lock_each_other_out() {
     };
     let domain = owned_certificate_domain_v3(&data_dir).expect("v3 domain");
     // Local height is 105.
-    let order = |input: &str, nonce: u64, expires: u64, signer: &postfiat_crypto_provider::MlDsa65KeyPair| {
+    let order = |input: &str,
+                 nonce: u64,
+                 expires: u64,
+                 signer: &postfiat_crypto_provider::MlDsa65KeyPair| {
         let mut order = postfiat_types::OwnedTransferOrderV3 {
             domain: domain.clone(),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
@@ -4622,19 +4851,28 @@ fn cancel_attestation_and_vote_lock_each_other_out() {
         }
     };
     let as_json = |signed: &postfiat_types::SignedOwnedTransferOrderV3| {
-        serde_json::to_string(&postfiat_types::FastPaySignedOrderV1::Transfer(signed.clone()))
-            .expect("order json")
+        serde_json::to_string(&postfiat_types::FastPaySignedOrderV1::Transfer(
+            signed.clone(),
+        ))
+        .expect("order json")
     };
 
     // Vote first: A (valid through 110) is voted; shadow B (expired at 104)
     // on the same object cannot then be attested.
     let a = order("v3-node-input", 1, 110, &owner);
-    owned_sign_v3(options(), &serde_json::to_string(&a).unwrap(), &validators[0].0)
-        .expect("vote for A");
+    owned_sign_v3(
+        options(),
+        &serde_json::to_string(&a).unwrap(),
+        &validators[0].0,
+    )
+    .expect("vote for A");
     let b = order("v3-node-input", 2, 104, &owner);
     let refused = owned_cancel_attest_v3(options(), &as_json(&b), &validators[1].0)
         .expect_err("attestation over a voted order");
-    assert!(refused.to_string().contains("locked by a different order"), "{refused}");
+    assert!(
+        refused.to_string().contains("locked by a different order"),
+        "{refused}"
+    );
 
     // Attest first: C (expired) on the second object is attested by a
     // quorum; a conflicting order D is then refused a vote.
@@ -4644,16 +4882,22 @@ fn cancel_attestation_and_vote_lock_each_other_out() {
         .take(3)
         .map(|(validator_id, _)| {
             serde_json::from_str::<postfiat_types::FastPayCancelAttestationV1>(
-                &owned_cancel_attest_v3(options(), &as_json(&c), validator_id)
-                    .expect("attest C"),
+                &owned_cancel_attest_v3(options(), &as_json(&c), validator_id).expect("attest C"),
             )
             .expect("attestation json")
         })
         .collect::<Vec<_>>();
     let d = order("v3-node-input-2", 4, 110, &owner);
-    let refused = owned_sign_v3(options(), &serde_json::to_string(&d).unwrap(), &validators[3].0)
-        .expect_err("vote over an attested cancellation");
-    assert!(refused.to_string().contains("locked by a different order"), "{refused}");
+    let refused = owned_sign_v3(
+        options(),
+        &serde_json::to_string(&d).unwrap(),
+        &validators[3].0,
+    )
+    .expect_err("vote over an attested cancellation");
+    assert!(
+        refused.to_string().contains("locked by a different order"),
+        "{refused}"
+    );
     // Attesting the same lock again is allowed (same lock id).
     owned_cancel_attest_v3(options(), &as_json(&c), &validators[3].0).expect("re-attest C");
 
@@ -4691,7 +4935,10 @@ fn cancel_attestation_and_vote_lock_each_other_out() {
         120,
     )
     .expect("attested cancellation");
-    assert_eq!(fence.decision, postfiat_types::FastPayRecoveryDecisionV1::Cancelled);
+    assert_eq!(
+        fence.decision,
+        postfiat_types::FastPayRecoveryDecisionV1::Cancelled
+    );
 }
 
 /// Run on a local disk in an optimized test build. No anchoring between sends:
@@ -4791,7 +5038,11 @@ fn fastpay_v3_local_disk_latency() {
         );
     }
     if std::env::var_os("POSTFIAT_FASTPAY_HOT_PATH").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        assert!(signs[24] <= 25., "sign p50 {:.3} ms exceeded 25 ms", signs[24]);
+        assert!(
+            signs[24] <= 25.,
+            "sign p50 {:.3} ms exceeded 25 ms",
+            signs[24]
+        );
     }
 }
 
@@ -4867,24 +5118,35 @@ fn fastpay_default_quote_covers_multiple_recipients() {
 fn check_fastpay_settlement_fee(operation: &str, outputs: usize, default_quote: bool) {
     const BALANCE: u64 = 100_000;
     let (data_dir, owner, validators) = fastpay_fee_fixture(6, Some(1), BALANCE);
-    let options = || NodeOptions { data_dir: data_dir.clone() };
-    let quote = |estimated_weight_bytes| fastpay_fee_quote(FastPayFeeQuoteOptions {
+    let options = || NodeOptions {
         data_dir: data_dir.clone(),
-        operation: operation.into(),
-        owner_pubkey_hex: None,
-        inputs_count: 1,
-        outputs_count: outputs,
-        memo_bytes: 0,
-        estimated_weight_bytes,
-    }).unwrap();
+    };
+    let quote = |estimated_weight_bytes| {
+        fastpay_fee_quote(FastPayFeeQuoteOptions {
+            data_dir: data_dir.clone(),
+            operation: operation.into(),
+            owner_pubkey_hex: None,
+            inputs_count: 1,
+            outputs_count: outputs,
+            memo_bytes: 0,
+            estimated_weight_bytes,
+        })
+        .unwrap()
+    };
     let estimate = quote(None);
     assert_eq!((estimate.quote_height, estimate.quorum_votes), (106, 5));
     let quorum = estimate.quorum_votes as usize;
     let unwrap = operation == "unwrap";
-    let sign: fn(NodeOptions, &str, &str) -> io::Result<String> =
-        if unwrap { owned_unwrap_sign_v3 } else { owned_sign_v3 };
-    let apply: fn(NodeOptions, &str, &str) -> io::Result<String> =
-        if unwrap { owned_unwrap_apply_v3 } else { owned_apply_v3 };
+    let sign: fn(NodeOptions, &str, &str) -> io::Result<String> = if unwrap {
+        owned_unwrap_sign_v3
+    } else {
+        owned_sign_v3
+    };
+    let apply: fn(NodeOptions, &str, &str) -> io::Result<String> = if unwrap {
+        owned_unwrap_apply_v3
+    } else {
+        owned_apply_v3
+    };
     let order = |fee: u64| {
         let domain = owned_certificate_domain_v3(&data_dir).unwrap();
         let recovery = postfiat_types::FastPayOrderRecoveryV1 {
@@ -4896,27 +5158,56 @@ fn check_fastpay_settlement_fee(operation: &str, outputs: usize, default_quote: 
             expires_at_height: 110,
             recovery_closes_at_height: 120,
         };
-        let inputs = vec![postfiat_types::OwnedObjectRef { id: "v3-node-input".into(), version: 7 }];
+        let inputs = vec![postfiat_types::OwnedObjectRef {
+            id: "v3-node-input".into(),
+            version: 7,
+        }];
         let (order, message, context) = if unwrap {
             let mut order = postfiat_types::OwnedUnwrapOrderV3 {
-                domain, recovery, inputs, to_address: "unwrap-recipient".into(),
-                amount: BALANCE - fee, fee, asset: "PFT".into(), nonce: 1, memos: vec![],
+                domain,
+                recovery,
+                inputs,
+                to_address: "unwrap-recipient".into(),
+                amount: BALANCE - fee,
+                fee,
+                asset: "PFT".into(),
+                nonce: 1,
+                memos: vec![],
             };
             order.recovery.lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&order);
-            (serde_json::to_value(&order).unwrap(), postfiat_execution::owned_unwrap_v3_signing_bytes(&order),
-                postfiat_execution::OWNED_UNWRAP_CONTEXT_V3)
+            (
+                serde_json::to_value(&order).unwrap(),
+                postfiat_execution::owned_unwrap_v3_signing_bytes(&order),
+                postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
+            )
         } else {
             let mut order = postfiat_types::OwnedTransferOrderV3 {
-                domain, recovery, inputs, fee, nonce: 1, memos: vec![],
-                outputs: (0..outputs).map(|i| postfiat_types::OwnedOutputSpec {
-                    owner_pubkey_hex: bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[100 + i as u8; 32]).public_key),
-                    value: if i == 0 { BALANCE - fee - outputs as u64 + 1 } else { 1 },
-                    asset: "PFT".into(),
-                }).collect(),
+                domain,
+                recovery,
+                inputs,
+                fee,
+                nonce: 1,
+                memos: vec![],
+                outputs: (0..outputs)
+                    .map(|i| postfiat_types::OwnedOutputSpec {
+                        owner_pubkey_hex: bytes_to_hex(
+                            &ml_dsa_65_keygen_from_seed(&[100 + i as u8; 32]).public_key,
+                        ),
+                        value: if i == 0 {
+                            BALANCE - fee - outputs as u64 + 1
+                        } else {
+                            1
+                        },
+                        asset: "PFT".into(),
+                    })
+                    .collect(),
             };
             order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
-            (serde_json::to_value(&order).unwrap(), postfiat_execution::owned_transfer_v3_signing_bytes(&order),
-                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3)
+            (
+                serde_json::to_value(&order).unwrap(),
+                postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            )
         };
         serde_json::json!({
             "order": order,
@@ -4925,21 +5216,43 @@ fn check_fastpay_settlement_fee(operation: &str, outputs: usize, default_quote: 
         })
     };
     let mut sample = order(estimate.effective_minimum_fee);
-    sample["votes"] = validators.iter().take(quorum).map(|(id, _)| serde_json::json!({
-        "validator_id": id, "signature_hex": sample["owner_signature_hex"],
-    })).collect();
+    sample["votes"] = validators
+        .iter()
+        .take(quorum)
+        .map(|(id, _)| {
+            serde_json::json!({
+                "validator_id": id, "signature_hex": sample["owner_signature_hex"],
+            })
+        })
+        .collect();
     let exact = quote(Some(sample.to_string().len()));
     let minimum = exact.effective_minimum_fee;
     for fee in [100, minimum - 1] {
         let error = sign(options(), &order(fee).to_string(), "validator-0").unwrap_err();
-        assert!(error.to_string().contains(&format!("minimum {minimum},")), "{error}");
-        assert!(crate::consensus_artifacts::load_owned_input_locks_for_test(&data_dir).unwrap().is_empty());
+        assert!(
+            error.to_string().contains(&format!("minimum {minimum},")),
+            "{error}"
+        );
+        assert!(
+            crate::consensus_artifacts::load_owned_input_locks_for_test(&data_dir)
+                .unwrap()
+                .is_empty()
+        );
     }
-    let mut certificate = order(if default_quote { estimate.effective_minimum_fee } else { minimum });
+    let mut certificate = order(if default_quote {
+        estimate.effective_minimum_fee
+    } else {
+        minimum
+    });
     let signed = certificate.to_string();
-    certificate["votes"] = validators.iter().take(quorum).map(|(id, _)| {
-        serde_json::from_str::<serde_json::Value>(&sign(options(), &signed, id).unwrap()).unwrap()
-    }).collect();
+    certificate["votes"] = validators
+        .iter()
+        .take(quorum)
+        .map(|(id, _)| {
+            serde_json::from_str::<serde_json::Value>(&sign(options(), &signed, id).unwrap())
+                .unwrap()
+        })
+        .collect();
     let json = certificate.to_string();
     assert_eq!(json.len(), sample.to_string().len());
     assert!(json.len() <= estimate.weight_bytes);

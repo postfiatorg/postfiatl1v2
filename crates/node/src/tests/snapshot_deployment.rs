@@ -16,9 +16,19 @@ fn runtime_manifest_identity_marks_replaced_unsigned_bytes_unverified() {
         "swap_circuit_metadata_sha256": "", "private_egress_circuit_metadata_sha256": "",
         "publisher": "untrusted", "algorithm_id": "", "public_key_hex": "", "signature_hex": ""
     });
-    let read_identity = || deployment_runtime_identity_from_config(
-        Some(path.clone().into_os_string()), None, None, None, None, None, None, None
-    ).expect("current-file identity");
+    let read_identity = || {
+        deployment_runtime_identity_from_config(
+            Some(path.clone().into_os_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("current-file identity")
+    };
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let original = read_identity();
     manifest["git_revision"] = serde_json::json!("replaced");
@@ -346,14 +356,20 @@ fn deployment_runtime_identity_cache_hits_and_invalidates_on_tamper_and_expiry()
     let unverified = read_at(in_window_now).expect("missing record reports unverified");
     assert!(!unverified.manifest_verified);
     atomic_write(&record_file, original_record_bytes).expect("restore record file");
-    assert!(read_at(in_window_now).expect("restored record").manifest_verified);
+    assert!(
+        read_at(in_window_now)
+            .expect("restored record")
+            .manifest_verified
+    );
 
     // A transient verified-record read error (e.g. unreadable permissions) must
     // report unverified without caching a negative hit once readability recovers.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let orig_perms = fs::metadata(&record_file).expect("record meta").permissions();
+        let orig_perms = fs::metadata(&record_file)
+            .expect("record meta")
+            .permissions();
         fs::set_permissions(&record_file, fs::Permissions::from_mode(0o000))
             .expect("chmod 000 record");
         if fs::File::open(&record_file).is_err() {
@@ -1465,18 +1481,14 @@ fn init_then_run_once() {
             .contains("requires --trust-graph-root"),
         "{nonuniform_missing_root}"
     );
-    let nonuniform_historical_evidence =
-        verify_governance_with_options(GovernanceVerifyOptions {
-            data_dir: data_dir.clone(),
-            cobalt_mode: "non-uniform".to_string(),
-            trust_graph_root: Some("a".repeat(96)),
-        })
-        .expect("non-uniform mode preserves canonical historical amendment evidence");
+    let nonuniform_historical_evidence = verify_governance_with_options(GovernanceVerifyOptions {
+        data_dir: data_dir.clone(),
+        cobalt_mode: "non-uniform".to_string(),
+        trust_graph_root: Some("a".repeat(96)),
+    })
+    .expect("non-uniform mode preserves canonical historical amendment evidence");
     assert!(nonuniform_historical_evidence.verified);
-    assert_eq!(
-        nonuniform_historical_evidence.cobalt_mode,
-        "non_uniform"
-    );
+    assert_eq!(nonuniform_historical_evidence.cobalt_mode, "non_uniform");
     let governance_before_tamper = store.read_governance().expect("governance before tamper");
     let mut governance_with_tampered_vote = governance_before_tamper.clone();
     governance_with_tampered_vote.amendments[0].votes[0].vote_id =
@@ -1903,8 +1915,7 @@ fn snapshot_import_mutated_manifest_property_does_not_publish_destination() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let source_dir =
-        std::env::temp_dir().join(format!("postfiat-atomic-snapshot-source-{unique}"));
+    let source_dir = std::env::temp_dir().join(format!("postfiat-atomic-snapshot-source-{unique}"));
     let snapshot_dir =
         std::env::temp_dir().join(format!("postfiat-atomic-snapshot-artifact-{unique}"));
     let rejected_dir =
@@ -1927,18 +1938,33 @@ fn snapshot_import_mutated_manifest_property_does_not_publish_destination() {
             .expect("write mutated manifest");
         let destination = rejected_dir.with_extension(format!("variant-{variant}"));
         let error = import_snapshot(SnapshotImportOptions {
-            data_dir: destination.clone(), snapshot_dir: snapshot_dir.clone(), node_id: None,
-        }).expect_err("semantic mismatch must reject snapshot");
-        assert!(error.to_string().contains("restored genesis hash"), "{error}");
-        assert!(!destination.exists(), "invalid manifest {variant} published partial state");
+            data_dir: destination.clone(),
+            snapshot_dir: snapshot_dir.clone(),
+            node_id: None,
+        })
+        .expect_err("semantic mismatch must reject snapshot");
+        assert!(
+            error.to_string().contains("restored genesis hash"),
+            "{error}"
+        );
+        assert!(
+            !destination.exists(),
+            "invalid manifest {variant} published partial state"
+        );
     }
     std::fs::write(snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), b"{")
         .expect("truncate snapshot manifest");
     let destination = rejected_dir.with_extension("truncated");
     import_snapshot(SnapshotImportOptions {
-        data_dir: destination.clone(), snapshot_dir: snapshot_dir.clone(), node_id: None,
-    }).expect_err("truncated manifest must reject");
-    assert!(!destination.exists(), "truncated manifest published partial state");
+        data_dir: destination.clone(),
+        snapshot_dir: snapshot_dir.clone(),
+        node_id: None,
+    })
+    .expect_err("truncated manifest must reject");
+    assert!(
+        !destination.exists(),
+        "truncated manifest published partial state"
+    );
 
     for path in [source_dir, snapshot_dir] {
         std::fs::remove_dir_all(path).expect("cleanup atomic snapshot test");
@@ -1984,8 +2010,7 @@ fn snapshot_v5_restores_only_never_activated_consensus_v2_genesis() {
         OWNED_LOCKS_WAL_FILE,
         FASTPAY_SPECULATIVE_JOURNAL_FILE,
     ] {
-        std::fs::remove_file(legacy_snapshot.join(name))
-            .expect("remove post-v5 snapshot artifact");
+        std::fs::remove_file(legacy_snapshot.join(name)).expect("remove post-v5 snapshot artifact");
     }
     write_snapshot_manifest(&legacy_snapshot.join(SNAPSHOT_MANIFEST_FILE), &manifest)
         .expect("write v5 manifest");
@@ -2029,8 +2054,7 @@ fn snapshot_v5_restores_only_never_activated_consensus_v2_genesis() {
         OWNED_LOCKS_WAL_FILE,
         FASTPAY_SPECULATIVE_JOURNAL_FILE,
     ] {
-        std::fs::remove_file(active_snapshot.join(name))
-            .expect("remove post-v5 snapshot artifact");
+        std::fs::remove_file(active_snapshot.join(name)).expect("remove post-v5 snapshot artifact");
     }
     write_snapshot_manifest(
         &active_snapshot.join(SNAPSHOT_MANIFEST_FILE),
@@ -3211,8 +3235,8 @@ const RPC_RESTART_SEC_LINE: &str = "\nRestartSec=1\n";
 
 #[test]
 fn example_rpc_unit_matches_generator_accept_budget() {
-    let example = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../systemd/postfiat-rpc.service.example");
+    let example =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../systemd/postfiat-rpc.service.example");
     let unit = std::fs::read_to_string(&example)
         .unwrap_or_else(|error| panic!("read {}: {error}", example.display()));
     assert!(

@@ -308,10 +308,16 @@ pub fn create_sponsored_swap_batch(
     let swap: AssetOrchardSwapAction = serde_json::from_str(&raw).map_err(invalid_data)?;
     let domain = orchard_authorizing_domain(&genesis, &swap.pool_id)?;
     verify_serialized_asset_orchard_swap_action_with_cutover(
-        &swap, &domain, sound_circuits_v1_active_for_next_block(&store, &genesis)?,
-    ).map_err(invalid_data)?;
+        &swap,
+        &domain,
+        sound_circuits_v1_active_for_next_block(&store, &genesis)?,
+    )
+    .map_err(invalid_data)?;
     create_verified_asset_orchard_swap_action_batch_with_relayer(
-        options.data_dir, &swap, options.batch_file, Some(relayer_key_file),
+        options.data_dir,
+        &swap,
+        options.batch_file,
+        Some(relayer_key_file),
     )
 }
 
@@ -678,9 +684,7 @@ pub fn create_verified_asset_orchard_swap_action_batch(
     action: &AssetOrchardSwapAction,
     batch_file: PathBuf,
 ) -> io::Result<ShieldedActionBatch> {
-    create_verified_asset_orchard_swap_action_batch_with_relayer(
-        data_dir, action, batch_file, None,
-    )
+    create_verified_asset_orchard_swap_action_batch_with_relayer(data_dir, action, batch_file, None)
 }
 
 /// Local CLI only. Never select a validator key or a faucet key implicitly.
@@ -714,22 +718,37 @@ pub fn create_verified_asset_orchard_swap_action_batch_with_relayer(
         let ledger = store.read_ledger()?;
         let public = hex_to_bytes(&key.public_key_hex).map_err(invalid_data)?;
         let profile = genesis.root_account_hash.filter(|hash| {
-            ledger.account(&postfiat_types::fee_payer_address_v1(Some(*hash), &public)).is_some()
+            ledger
+                .account(&postfiat_types::fee_payer_address_v1(Some(*hash), &public))
+                .is_some()
         });
         // An existing legacy relayer can still pay when no profile account was funded.
         let payer = postfiat_types::fee_payer_address_v1(profile, &public);
-        let sequence = ledger.account(&payer)
+        let sequence = ledger
+            .account(&payer)
             .and_then(|a| a.sequence.checked_add(1))
             .ok_or_else(|| invalid_data("relayer account or sequence unavailable"))?;
         let secret = Zeroizing::new(hex_to_bytes(&key.private_key_hex).map_err(invalid_data)?);
         sign_orchard_relayer_fee_for_profile(
-            &genesis.chain_id, profile, &mut envelope, sequence, &public, &secret, None,
+            &genesis.chain_id,
+            profile,
+            &mut envelope,
+            sequence,
+            &public,
+            &secret,
+            None,
         )?;
         let Some((_, Some(fee))) = fee_schedule_v1::asset_metrics(&envelope) else {
             return Err(invalid_data("missing_relayer_fee"));
         };
-        fee_schedule_v1::authorize(&genesis, &ledger, &envelope, fee,
-            &mut fee_schedule_v1::Budget::default()).map_err(invalid_data)?;
+        fee_schedule_v1::authorize(
+            &genesis,
+            &ledger,
+            &envelope,
+            fee,
+            &mut fee_schedule_v1::Budget::default(),
+        )
+        .map_err(invalid_data)?;
     }
     let batch = build_shielded_action_batch(&genesis, vec![envelope])?;
     write_shielded_action_batch_file(&batch_file, &batch)?;

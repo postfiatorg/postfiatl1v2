@@ -120,8 +120,8 @@ fn validate_governance_agent_gate_9_5_report(
 fn governance_agent_verifier_cost_benchmark(
     inputs: &GovernanceAgentVerifierTierInputs,
 ) -> io::Result<GovernanceAgentVerifierCostBenchmark> {
-    let candidate_value = serde_json::to_value(&inputs.gate_9_5_report.candidate)
-        .map_err(invalid_data)?;
+    let candidate_value =
+        serde_json::to_value(&inputs.gate_9_5_report.candidate).map_err(invalid_data)?;
     let hash_replay_value = serde_json::json!({
         "bundle_hash": inputs.gate_9_5_report.bundle_hash.as_str(),
         "candidate_hash": inputs.gate_9_5_report.candidate_hash.as_str(),
@@ -138,7 +138,8 @@ fn governance_agent_verifier_cost_benchmark(
     let measured_verifier_work_units =
         hash_replay_bytes + schema_verifier_bytes + selector_verifier_bytes;
     let full_inference_input_bytes = inputs.model_request_bytes.len();
-    let full_inference_output_bytes = inputs.ruleset_bytes.len() + inputs.gate_9_5_report_bytes.len();
+    let full_inference_output_bytes =
+        inputs.ruleset_bytes.len() + inputs.gate_9_5_report_bytes.len();
     let full_inference_work_units = full_inference_input_bytes + full_inference_output_bytes;
     let verifier_to_full_cost_bps =
         governance_agent_ratio_bps(measured_verifier_work_units, full_inference_work_units)?;
@@ -251,7 +252,10 @@ fn validate_governance_agent_inference_receipt(
         &receipt.evidence_snapshot_root,
     )?;
     validate_governance_agent_hash_hex("receipt model_request_hash", &receipt.model_request_hash)?;
-    validate_governance_agent_hash_hex("receipt model_response_hash", &receipt.model_response_hash)?;
+    validate_governance_agent_hash_hex(
+        "receipt model_response_hash",
+        &receipt.model_response_hash,
+    )?;
     validate_governance_agent_hash_hex("receipt parsed_output_hash", &receipt.parsed_output_hash)?;
     validate_governance_agent_hash_hex(
         "receipt generated_action_hash",
@@ -656,7 +660,10 @@ fn governance_agent_stale_or_missing_evidence_probes(
         governance_agent_rejected_probe(
             "wrong_model_request_root",
             "lineage_evidence",
-            validate_governance_agent_gate_10_5_report_for_inputs(&wrong_model_request_root, inputs),
+            validate_governance_agent_gate_10_5_report_for_inputs(
+                &wrong_model_request_root,
+                inputs,
+            ),
         ),
         governance_agent_rejected_probe(
             "drifted_gate_10_5_packet_schema_hash",
@@ -747,7 +754,9 @@ fn governance_agent_authority_transfer_guard_probes(
 
     let mut authority_transfer_attempt = gate_14_report.clone();
     authority_transfer_attempt.authority_transfer_live = true;
-    authority_transfer_attempt.shadow_plan.authority_transfer_live = true;
+    authority_transfer_attempt
+        .shadow_plan
+        .authority_transfer_live = true;
 
     let mut tp2_attempt = gate_14_report.clone();
     if let Some(check) = tp2_attempt
@@ -795,7 +804,11 @@ fn governance_agent_authority_transfer_guard_probes(
         governance_agent_rejected_probe(
             "tp2_admission_without_cross_tp_evidence",
             "authority_transfer",
-            validate_governance_agent_gate_14_report_for_inputs(&tp2_attempt, receipt_report, inputs),
+            validate_governance_agent_gate_14_report_for_inputs(
+                &tp2_attempt,
+                receipt_report,
+                inputs,
+            ),
         ),
     ])
 }
@@ -823,7 +836,10 @@ fn governance_agent_rejected_probe(
     }
 }
 
-fn governance_agent_probe_count(probes: &[GovernanceAgentAdversarialProbe], category: &str) -> usize {
+fn governance_agent_probe_count(
+    probes: &[GovernanceAgentAdversarialProbe],
+    category: &str,
+) -> usize {
     probes
         .iter()
         .filter(|probe| probe.category == category)
@@ -840,15 +856,17 @@ fn governance_agent_all_category_probes_rejected(
         .all(|probe| probe.rejected && !probe.authority_changed)
 }
 
-fn governance_agent_missing_tp_check(tensor_parallelism: u32) -> GovernanceAgentTensorParallelCheck {
+fn governance_agent_missing_tp_check(
+    tensor_parallelism: u32,
+) -> GovernanceAgentTensorParallelCheck {
     GovernanceAgentTensorParallelCheck {
         tensor_parallelism,
         evidence_hash: None,
         output_hash: None,
         matches_canonical_tp1: false,
         admitted: false,
-        reason:
-            "no cross-TP deterministic hash-agreement evidence; TP>1 remains inadmissible".to_string(),
+        reason: "no cross-TP deterministic hash-agreement evidence; TP>1 remains inadmissible"
+            .to_string(),
     }
 }
 
@@ -920,8 +938,7 @@ fn governance_agent_ratio_bps(numerator: usize, denominator: usize) -> io::Resul
         .checked_mul(10_000)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ratio overflow"))?
         .div_ceil(denominator);
-    u32::try_from(bps)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ratio exceeds u32"))
+    u32::try_from(bps).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ratio exceeds u32"))
 }
 
 fn ensure_governance_agent_policy_sandbox(
@@ -1103,7 +1120,11 @@ fn read_governance_agent_comparison_fixtures(
             )
         })?;
         let path = entry.path();
-        if path.is_file() && path.extension().is_some_and(|extension| extension == "json") {
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+        {
             paths.push(path);
         }
     }
@@ -1120,7 +1141,8 @@ fn read_governance_agent_comparison_fixtures(
     paths
         .iter()
         .map(|path| {
-            let value = read_governance_agent_json_value(path, "governance agent comparison fixture")?;
+            let value =
+                read_governance_agent_json_value(path, "governance agent comparison fixture")?;
             let fixture: GovernanceAgentComparisonFixture =
                 serde_json::from_value(value.clone()).map_err(invalid_data)?;
             validate_governance_agent_comparison_fixture(&fixture)?;
@@ -1240,16 +1262,19 @@ fn governance_agent_policy_delta_matches_direct(
         && policy_delta.mutation_count == direct_baseline.mutations.len()
 }
 
-fn governance_agent_comparison_classes_complete(
-    checks: &[GovernanceAgentComparisonCheck],
-) -> bool {
+fn governance_agent_comparison_classes_complete(checks: &[GovernanceAgentComparisonCheck]) -> bool {
     let classes = checks
         .iter()
         .map(|check| check.case_class.as_str())
         .collect::<BTreeSet<_>>();
-    ["high_confidence", "ambiguous", "concentration_risk", "stale_evidence"]
-        .iter()
-        .all(|class| classes.contains(class))
+    [
+        "high_confidence",
+        "ambiguous",
+        "concentration_risk",
+        "stale_evidence",
+    ]
+    .iter()
+    .all(|class| classes.contains(class))
 }
 
 fn governance_agent_statement_hash_by_name(
@@ -1272,7 +1297,8 @@ fn governance_agent_replay_bundle_root_matches_file(
     replay_bundle_file: &Path,
     expected_root: &str,
 ) -> io::Result<bool> {
-    let value = read_governance_agent_json_value(replay_bundle_file, "governance agent replay bundle")?;
+    let value =
+        read_governance_agent_json_value(replay_bundle_file, "governance agent replay bundle")?;
     let root = governance_agent_canonical_json_hash(
         "postfiat.governance_agent.dry_run_replay_bundle.v1",
         &value,

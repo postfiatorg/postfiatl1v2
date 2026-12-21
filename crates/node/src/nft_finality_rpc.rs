@@ -185,4 +185,3 @@ fn run_rpc_serve_mempool_submit_signed_nft_transaction_finality_inner(
         )
     })
 }
-

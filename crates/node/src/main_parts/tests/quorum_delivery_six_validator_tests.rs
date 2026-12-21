@@ -1634,9 +1634,8 @@ mod quorum_delivery_six_validator_tests {
         // Exercise the normal write deadline on a certified-block response.
         let stalled_session = session_for(4);
         let mut stalled_stream: TcpStream = {
-            let socket =
-                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                    .expect("socket");
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .expect("socket");
             socket
                 .set_recv_buffer_size(2_048)
                 .expect("small receive buffer");
@@ -1757,7 +1756,10 @@ mod quorum_delivery_six_validator_tests {
                         break;
                     }
                 }
-                Err(error) => panic!("draining stalled response failed after {} bytes: {error}", drained.len()),
+                Err(error) => panic!(
+                    "draining stalled response failed after {} bytes: {error}",
+                    drained.len()
+                ),
             }
         }
         drop(stalled_stream);

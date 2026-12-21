@@ -6,7 +6,7 @@ mod owned_recovery_capabilities {
         MAX_FASTPAY_RECOVERY_BLOCKS, MAX_FASTPAY_VALIDITY_BLOCKS,
         OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3,
     };
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     fn with(mut value: Value, pointer: &str, replacement: Value) -> Value {
         *value.pointer_mut(pointer).expect("fixture pointer") = replacement;
@@ -42,7 +42,9 @@ mod owned_recovery_capabilities {
 
     fn report() -> Value {
         let report = capabilities();
-        report.validate().expect("fixture passes the type's own validate");
+        report
+            .validate()
+            .expect("fixture passes the type's own validate");
         serde_json::to_value(report).expect("capabilities json")
     }
 
@@ -77,14 +79,12 @@ mod owned_recovery_capabilities {
     fn rejects_any_request_params() {
         let request = owned_recovery_capabilities_request("owned-recovery-capabilities-2")
             .with_param_value("lock_id", string_value("ab".repeat(48)));
-        assert!(
-            validate_request(
-                &request,
-                None,
-                Some(RpcRequestKind::OwnedRecoveryCapabilities)
-            )
-            .is_err()
-        );
+        assert!(validate_request(
+            &request,
+            None,
+            Some(RpcRequestKind::OwnedRecoveryCapabilities)
+        )
+        .is_err());
     }
 
     #[test]
@@ -94,13 +94,21 @@ mod owned_recovery_capabilities {
 
     #[test]
     fn rejects_wrong_schema() {
-        let value = with(report(), "/schema", json!("postfiat-fastpay-recovery-capabilities-v2"));
+        let value = with(
+            report(),
+            "/schema",
+            json!("postfiat-fastpay-recovery-capabilities-v2"),
+        );
         assert_eq!(rejected_field(value), "schema");
     }
 
     #[test]
     fn rejects_domain_problems_by_field() {
-        let value = with(report(), "/domain/schema", json!("postfiat-owned-certificate-domain-v2"));
+        let value = with(
+            report(),
+            "/domain/schema",
+            json!("postfiat-owned-certificate-domain-v2"),
+        );
         assert_eq!(rejected_field(value), "domain.schema");
         let value = with(report(), "/domain/chain_id", json!("   "));
         assert_eq!(rejected_field(value), "domain.chain_id");
@@ -138,7 +146,11 @@ mod owned_recovery_capabilities {
 
     #[test]
     fn rejects_policy_problems_by_field() {
-        let value = with(report(), "/policy/schema", json!("postfiat-fastpay-recovery-policy-v2"));
+        let value = with(
+            report(),
+            "/policy/schema",
+            json!("postfiat-fastpay-recovery-policy-v2"),
+        );
         assert_eq!(rejected_field(value), "policy.schema");
         let value = with(report(), "/policy/activation_height", json!(0));
         assert_eq!(rejected_field(value), "policy.activation_height");

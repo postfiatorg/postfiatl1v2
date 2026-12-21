@@ -1,13 +1,13 @@
 mod owned_recovery_status {
     use super::*;
     use postfiat_types::{
-        FastPayCertificateV1, FastPayFenceOriginV1, FastPayOperationKindV1,
-        FastPayOrderRecoveryV1, FastPayRecoveryDecisionV1, FastPayVersionFenceV1,
-        OwnedCertificateDomain, OwnedObjectRef, OwnedOutputSpec, OwnedTransferCertificateV3,
-        OwnedTransferOrderV3, OwnedTransferVote, FASTPAY_ORDER_RECOVERY_SCHEMA_V1,
-        FASTPAY_VERSION_FENCE_SCHEMA_V1, OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3,
+        FastPayCertificateV1, FastPayFenceOriginV1, FastPayOperationKindV1, FastPayOrderRecoveryV1,
+        FastPayRecoveryDecisionV1, FastPayVersionFenceV1, OwnedCertificateDomain, OwnedObjectRef,
+        OwnedOutputSpec, OwnedTransferCertificateV3, OwnedTransferOrderV3, OwnedTransferVote,
+        FASTPAY_ORDER_RECOVERY_SCHEMA_V1, FASTPAY_VERSION_FENCE_SCHEMA_V1,
+        OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3,
     };
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     fn with(mut value: Value, pointer: &str, replacement: Value) -> Value {
         *value.pointer_mut(pointer).expect("fixture pointer") = replacement;
@@ -154,7 +154,10 @@ mod owned_recovery_status {
                 request.params
             );
         };
-        rejects(RpcRequest::empty("owned-recovery-status-2", METHOD_OWNED_RECOVERY_STATUS));
+        rejects(RpcRequest::empty(
+            "owned-recovery-status-2",
+            METHOD_OWNED_RECOVERY_STATUS,
+        ));
         rejects(
             RpcRequest::empty("owned-recovery-status-3", METHOD_OWNED_RECOVERY_STATUS)
                 .with_param_value("lock_id", string_value("AB".repeat(48))),
@@ -192,15 +195,27 @@ mod owned_recovery_status {
 
     #[test]
     fn rejects_malformed_lock_id() {
-        let value = with(report("open_or_unknown", 0, None), "/lock_id", json!("AB".repeat(48)));
+        let value = with(
+            report("open_or_unknown", 0, None),
+            "/lock_id",
+            json!("AB".repeat(48)),
+        );
         assert_eq!(rejected_field(value), "lock_id");
-        let value = with(report("open_or_unknown", 0, None), "/lock_id", json!("ab".repeat(47)));
+        let value = with(
+            report("open_or_unknown", 0, None),
+            "/lock_id",
+            json!("ab".repeat(47)),
+        );
         assert_eq!(rejected_field(value), "lock_id");
     }
 
     #[test]
     fn rejects_unknown_status_value() {
-        let value = with(report("open_or_unknown", 0, None), "/status", json!("pending"));
+        let value = with(
+            report("open_or_unknown", 0, None),
+            "/status",
+            json!("pending"),
+        );
         assert_eq!(rejected_field(value), "status");
         let value = with(report("open_or_unknown", 0, None), "/status", json!(""));
         assert_eq!(rejected_field(value), "status");
@@ -208,9 +223,17 @@ mod owned_recovery_status {
 
     #[test]
     fn rejects_non_integer_reveal_count() {
-        let value = with(report("open_or_unknown", 0, None), "/reveal_count", json!(-1));
+        let value = with(
+            report("open_or_unknown", 0, None),
+            "/reveal_count",
+            json!(-1),
+        );
         assert_eq!(rejected_field(value), "reveal_count");
-        let value = with(report("open_or_unknown", 0, None), "/reveal_count", json!("0"));
+        let value = with(
+            report("open_or_unknown", 0, None),
+            "/reveal_count",
+            json!("0"),
+        );
         assert_eq!(rejected_field(value), "reveal_count");
     }
 
@@ -236,7 +259,10 @@ mod owned_recovery_status {
             "status"
         );
         assert_eq!(rejected_field(report("open_or_unknown", 1, None)), "status");
-        assert_eq!(rejected_field(report("certificate_revealed", 0, None)), "status");
+        assert_eq!(
+            rejected_field(report("certificate_revealed", 0, None)),
+            "status"
+        );
         assert_eq!(rejected_field(report("confirmed", 5, None)), "status");
     }
 
@@ -262,7 +288,10 @@ mod owned_recovery_status {
         // A cancelled fence must not retain a certificate.
         let mut retained = cancelled_fence();
         retained.certificate = Some(certificate());
-        assert_eq!(rejected_field(report("cancelled", 0, Some(&retained))), "fence");
+        assert_eq!(
+            rejected_field(report("cancelled", 0, Some(&retained))),
+            "fence"
+        );
         // A confirmed fence must retain its certificate.
         let mut bare = confirmed_fence();
         bare.certificate = None;
@@ -270,7 +299,10 @@ mod owned_recovery_status {
         // Each input must advance by exactly one version.
         let mut stale = confirmed_fence();
         stale.next_versions[0].version = stale.inputs[0].version;
-        assert_eq!(rejected_field(report("confirmed", 0, Some(&stale))), "fence");
+        assert_eq!(
+            rejected_field(report("confirmed", 0, Some(&stale))),
+            "fence"
+        );
         // The fence schema is pinned by the type itself.
         let value = with(
             report("confirmed", 0, Some(&confirmed_fence())),

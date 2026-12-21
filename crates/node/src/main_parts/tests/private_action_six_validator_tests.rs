@@ -8,6 +8,7 @@ mod private_action_six_validator_tests {
     //! certified transport round, and every validator serves the receipt.
 
     use super::*;
+    use postfiat_node::DevKeyFile;
     use postfiat_node::{
         create_asset_orchard_ingress, private_action_hash_for_json, private_action_intent_id,
         private_action_receipt, private_action_service_step, private_action_submit,
@@ -17,11 +18,10 @@ mod private_action_six_validator_tests {
         PrivateActionSubmitRequest, PrivatePoolPageItems, PrivatePoolPageOptions,
         PrivatePoolSnapshotOptions, PRIVATE_ACTION_FINALITY_KIND, PRIVATE_ACTION_POOL_ID,
     };
-    use postfiat_node::DevKeyFile;
     use postfiat_types::{
-        AssetCreateOperation, AssetTransactionOperation, Genesis,
-        IssuedPaymentOperation, LedgerState, ShieldedAction, SignedAssetTransaction,
-        TrustSetOperation, UnsignedAssetTransaction,
+        AssetCreateOperation, AssetTransactionOperation, Genesis, IssuedPaymentOperation,
+        LedgerState, ShieldedAction, SignedAssetTransaction, TrustSetOperation,
+        UnsignedAssetTransaction,
     };
     use std::io;
     #[cfg(unix)]
@@ -83,7 +83,8 @@ mod private_action_six_validator_tests {
         sequence: u64,
         operation: AssetTransactionOperation,
     ) -> SignedAssetTransaction {
-        let private_key = postfiat_crypto_provider::hex_to_bytes(&key.private_key_hex).expect("private key bytes");
+        let private_key = postfiat_crypto_provider::hex_to_bytes(&key.private_key_hex)
+            .expect("private key bytes");
         let mut fee = 1;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
@@ -109,12 +110,14 @@ mod private_action_six_validator_tests {
                 public_key_hex: key.public_key_hex.clone(),
                 signature_hex: postfiat_crypto_provider::bytes_to_hex(&signature),
             };
-            let minimum = postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
-                ledger,
-                &signed,
-                1,
-                postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis),
-            );
+            let minimum =
+                postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                    ledger,
+                    &signed,
+                    1,
+                    postfiat_execution::AssetExecutionCompatibility::strict()
+                        .with_account_profile(genesis),
+                );
             if fee >= minimum {
                 return signed;
             }
@@ -168,38 +171,40 @@ mod private_action_six_validator_tests {
         let mut ledger = store.read_ledger().expect("ledger");
         ledger.nav_proof_profiles.push(profile);
         ledger.nav_assets.push(nav);
-        ledger.pftl_uniswap_routes.push(postfiat_types::PftlUniswapConsensusRouteState {
-            route_id: "s6-a666-usdc-route".to_string(),
-            route_family: postfiat_types::PFTL_UNISWAP_ROUTE_FAMILY_PRIMARY_MINT.to_string(),
-            route_config_digest: "11".repeat(48),
-            route_trust_class: "governed".to_string(),
-            native_nav_asset_id: base.asset_id.clone(),
-            settlement_asset_id: quote.asset_id.clone(),
-            handoff_controller: "0x".to_string() + &"33".repeat(20),
-            settlement_adapter: "0x".to_string() + &"44".repeat(20),
-            wrapped_navcoin_token: "0x".to_string() + &"22".repeat(20),
-            ethereum_chain_id: 1,
-            route_supply_cap_atoms: 1_000_000,
-            packet_notional_cap_atoms: 1_000,
-            latest_finalized_nav_epoch: 7,
-            return_finality_blocks: 10,
-            live_value_enabled: false,
-            ethereum_verification_policy: None,
-            authorized_valid_supply_atoms: 0,
-            pftl_spendable_supply_atoms: 0,
-            native_spendable_balances_atoms: BTreeMap::new(),
-            ethereum_spendable_supply_atoms: 0,
-            other_registered_venue_supply_atoms: 0,
-            outstanding_bridge_claims_atoms: 0,
-            pending_return_import_claims_atoms: 0,
-            settlement_reserve_atoms: 0,
-            primary_subscription_nonces: BTreeMap::new(),
-            export_packets: BTreeMap::new(),
-            export_nonces: BTreeMap::new(),
-            return_imports: BTreeMap::new(),
-            paused: false,
-            v2: None,
-        });
+        ledger
+            .pftl_uniswap_routes
+            .push(postfiat_types::PftlUniswapConsensusRouteState {
+                route_id: "s6-a666-usdc-route".to_string(),
+                route_family: postfiat_types::PFTL_UNISWAP_ROUTE_FAMILY_PRIMARY_MINT.to_string(),
+                route_config_digest: "11".repeat(48),
+                route_trust_class: "governed".to_string(),
+                native_nav_asset_id: base.asset_id.clone(),
+                settlement_asset_id: quote.asset_id.clone(),
+                handoff_controller: "0x".to_string() + &"33".repeat(20),
+                settlement_adapter: "0x".to_string() + &"44".repeat(20),
+                wrapped_navcoin_token: "0x".to_string() + &"22".repeat(20),
+                ethereum_chain_id: 1,
+                route_supply_cap_atoms: 1_000_000,
+                packet_notional_cap_atoms: 1_000,
+                latest_finalized_nav_epoch: 7,
+                return_finality_blocks: 10,
+                live_value_enabled: false,
+                ethereum_verification_policy: None,
+                authorized_valid_supply_atoms: 0,
+                pftl_spendable_supply_atoms: 0,
+                native_spendable_balances_atoms: BTreeMap::new(),
+                ethereum_spendable_supply_atoms: 0,
+                other_registered_venue_supply_atoms: 0,
+                outstanding_bridge_claims_atoms: 0,
+                pending_return_import_claims_atoms: 0,
+                settlement_reserve_atoms: 0,
+                primary_subscription_nonces: BTreeMap::new(),
+                export_packets: BTreeMap::new(),
+                export_nonces: BTreeMap::new(),
+                return_imports: BTreeMap::new(),
+                paused: false,
+                v2: None,
+            });
         store.write_ledger(&ledger).expect("write pricing ledger");
     }
 
@@ -238,12 +243,18 @@ mod private_action_six_validator_tests {
         fleet_with_pq_height(chain_id, options, pq_height)
     }
 
-    pub(super) fn sign_amendment(primary: &Path, root: &Path, validator_ids: &[String], unsigned: &Path, slot: u64) -> PathBuf {
-        let authorization_files = validator_ids.iter()
+    pub(super) fn sign_amendment(
+        primary: &Path,
+        root: &Path,
+        validator_ids: &[String],
+        unsigned: &Path,
+        slot: u64,
+    ) -> PathBuf {
+        let authorization_files = validator_ids
+            .iter()
             .map(|id| {
                 let key_path = root.join(format!("{id}.governance-key.json"));
-                let authorization =
-                    root.join(format!("{id}.authorization-{slot}.json"));
+                let authorization = root.join(format!("{id}.authorization-{slot}.json"));
                 sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
                     data_dir: primary.to_owned(),
                     amendment_file: unsigned.to_owned(),
@@ -269,7 +280,14 @@ mod private_action_six_validator_tests {
         signed
     }
 
-    pub(super) fn governance_batch(primary: &Path, root: &Path, validator_ids: &[String], kind: &str, value: u32, slot: u64) -> PathBuf {
+    pub(super) fn governance_batch(
+        primary: &Path,
+        root: &Path,
+        validator_ids: &[String],
+        kind: &str,
+        value: u32,
+        slot: u64,
+    ) -> PathBuf {
         let unsigned = root.join(format!("governance-{slot}.unsigned.json"));
         ratify_governance(RatifyGovernanceOptions {
             data_dir: primary.to_owned(),
@@ -378,19 +396,29 @@ mod private_action_six_validator_tests {
         }
         for (slot, (kind, value)) in amendments.into_iter().enumerate() {
             let slot = slot as u64 + 1;
-            let governance_batch = governance_batch(primary, &root, &validator_ids, kind, value, slot);
+            let governance_batch =
+                governance_batch(primary, &root, &validator_ids, kind, value, slot);
             let receipts = apply_governance_batch(ApplyBatchOptions {
                 data_dir: primary.clone(),
                 batch_file: governance_batch,
                 certificate_file: None,
             })
             .expect("apply governance");
-            assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+            assert!(
+                receipts.iter().all(|receipt| receipt.accepted),
+                "{receipts:?}"
+            );
         }
         let governance = store.read_governance().unwrap();
-        assert_eq!(governance.shielded_atomic_batch_activation_height(), Some(ATOMIC_ACTIVATION));
         assert_eq!(
-            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(&genesis, &governance),
+            governance.shielded_atomic_batch_activation_height(),
+            Some(ATOMIC_ACTIVATION)
+        );
+        assert_eq!(
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(
+                &genesis,
+                &governance
+            ),
             Some(if rehearsal { ATOMIC_ACTIVATION } else { 1 })
         );
 
@@ -451,7 +479,10 @@ mod private_action_six_validator_tests {
                     clawback_enabled: false,
                 }),
             );
-            assert!(postfiat_execution::execute_asset_transaction(&genesis, &mut dry_run, &create, 1).accepted);
+            assert!(
+                postfiat_execution::execute_asset_transaction(&genesis, &mut dry_run, &create, 1)
+                    .accepted
+            );
             asset_ids.push(dry_run.asset_definitions.last().unwrap().asset_id.clone());
             transactions.push(create);
         }
@@ -472,7 +503,10 @@ mod private_action_six_validator_tests {
                     reserve_paid: postfiat_execution::TRUSTLINE_STATE_EXPANSION_FEE,
                 }),
             );
-            assert!(postfiat_execution::execute_asset_transaction(&genesis, &mut dry_run, &trust, 1).accepted);
+            assert!(
+                postfiat_execution::execute_asset_transaction(&genesis, &mut dry_run, &trust, 1)
+                    .accepted
+            );
             transactions.push(trust);
         }
         for (offset, asset_id) in asset_ids.iter().enumerate() {
@@ -490,7 +524,10 @@ mod private_action_six_validator_tests {
                     amount: 200,
                 }),
             );
-            assert!(postfiat_execution::execute_asset_transaction(&genesis, &mut dry_run, &issue, 1).accepted);
+            assert!(
+                postfiat_execution::execute_asset_transaction(&genesis, &mut dry_run, &issue, 1)
+                    .accepted
+            );
             transactions.push(issue);
         }
         let domain = postfiat_mempool_dag::MempoolBatchDomain {
@@ -517,11 +554,15 @@ mod private_action_six_validator_tests {
             certificate_file: None,
         })
         .expect("apply asset setup");
-        assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+        assert!(
+            receipts.iter().all(|receipt| receipt.accepted),
+            "{receipts:?}"
+        );
         // Common state for every validator, with each validator's own key.
         let shared_keys = std::fs::read(primary.join(VALIDATOR_KEYS_FILE)).expect("keys");
         let key_file: ValidatorKeyFile = serde_json::from_slice(&shared_keys).expect("keys json");
-        let shared_registry = std::fs::read(primary.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
+        let shared_registry =
+            std::fs::read(primary.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
         let snapshot = root.join("bootstrap-snapshot");
         export_snapshot(SnapshotExportOptions {
             data_dir: primary.clone(),
@@ -680,10 +721,15 @@ mod private_action_six_validator_tests {
                 required_parent: None,
             })
             .expect("certified round");
-            crate::transport_runtime::clear_transport_vote_stream_pool_for_test(&self.topology_file)
-                .expect("close vote sessions");
+            crate::transport_runtime::clear_transport_vote_stream_pool_for_test(
+                &self.topology_file,
+            )
+            .expect("close vote sessions");
             for handle in handles {
-                let report = handle.join().expect("validator thread").expect("validator service");
+                let report = handle
+                    .join()
+                    .expect("validator thread")
+                    .expect("validator service");
                 assert!(report.rejected.is_empty(), "{:?}", report.rejected);
             }
             self.assert_converged(height);
@@ -701,8 +747,10 @@ mod private_action_six_validator_tests {
                 })
                 .collect::<Vec<_>>();
             assert!(statuses.iter().all(|status| status.block_height == height));
-            assert!(statuses.windows(2).all(|pair| pair[0].block_tip_hash == pair[1].block_tip_hash
-                && pair[0].state_root == pair[1].state_root));
+            assert!(statuses
+                .windows(2)
+                .all(|pair| pair[0].block_tip_hash == pair[1].block_tip_hash
+                    && pair[0].state_root == pair[1].state_root));
         }
 
         pub(crate) fn transparent_round(&self) {
@@ -762,10 +810,15 @@ mod private_action_six_validator_tests {
         }
 
         /// The gateway relays the same bytes to every validator.
-        pub(crate) fn submit_everywhere(&self, request: &PrivateActionSubmitRequest) -> Vec<io::Result<PrivateActionRecord>> {
+        pub(crate) fn submit_everywhere(
+            &self,
+            request: &PrivateActionSubmitRequest,
+        ) -> Vec<io::Result<PrivateActionRecord>> {
             self.data_dirs
                 .iter()
-                .map(|data_dir| private_action_submit(data_dir, request).map(|report| report.record))
+                .map(|data_dir| {
+                    private_action_submit(data_dir, request).map(|report| report.record)
+                })
                 .collect()
         }
 
@@ -788,7 +841,9 @@ mod private_action_six_validator_tests {
         }
 
         pub(crate) fn dispatch(&self, record: &PrivateActionRecord) -> PrivateActionDispatch {
-            let batch_file = self.root.join(format!("reserved-{}.json", &record.batch_id[..16]));
+            let batch_file = self
+                .root
+                .join(format!("reserved-{}.json", &record.batch_id[..16]));
             std::fs::write(&batch_file, &record.batch_json).expect("write reserved batch");
             self.round("shielded", batch_file);
             PrivateActionDispatch::Finished
@@ -814,7 +869,8 @@ mod private_action_six_validator_tests {
                         .unwrap_or((0, 0));
                     let ledger = store.read_ledger().unwrap();
                     let holder: DevKeyFile =
-                        serde_json::from_slice(&std::fs::read(&self.holder_key_file).unwrap()).unwrap();
+                        serde_json::from_slice(&std::fs::read(&self.holder_key_file).unwrap())
+                            .unwrap();
                     let balances = self
                         .asset_ids
                         .iter()
@@ -852,7 +908,11 @@ mod private_action_six_validator_tests {
         let Some(height) = receipt.inclusion_height else {
             return false;
         };
-        let Some(block) = blocks.blocks.iter().find(|block| block.header.height == height) else {
+        let Some(block) = blocks
+            .blocks
+            .iter()
+            .find(|block| block.header.height == height)
+        else {
             return false;
         };
         let finality = match receipt.finality.as_ref() {
@@ -921,8 +981,13 @@ mod private_action_six_validator_tests {
         let wrong_asset = wrong_asset.to_string();
         let wrong_results = fleet.submit_everywhere(&fleet.request(&wrong_asset));
         let wrong_code = refused_code(&wrong_results[0]);
-        assert!(wrong_results.iter().all(|result| refused_code(result) == wrong_code));
-        assert!(!wrong_code.starts_with("private_action_request"), "{wrong_code}");
+        assert!(wrong_results
+            .iter()
+            .all(|result| refused_code(result) == wrong_code));
+        assert!(
+            !wrong_code.starts_with("private_action_request"),
+            "{wrong_code}"
+        );
         assert_eq!(fleet.pool_fingerprint(), pre_wrong);
         eprintln!("s6 wrong issuer/asset binding refused with `{wrong_code}`");
 
@@ -935,7 +1000,10 @@ mod private_action_six_validator_tests {
         assert_eq!(fleet.service_pass(), 1);
         fleet.service_pass();
         for index in 0..VALIDATORS {
-            assert_eq!(fleet.state(index, &request_a.intent_id), Some(PrivateActionState::Accepted));
+            assert_eq!(
+                fleet.state(index, &request_a.intent_id),
+                Some(PrivateActionState::Accepted)
+            );
         }
         let post_a = fleet.pool_fingerprint();
         for (pre, post) in pre_a.iter().zip(&post_a) {
@@ -970,14 +1038,20 @@ mod private_action_six_validator_tests {
         tampered.push(copy);
         let mut copy = honest.clone();
         if let Some(finality) = copy.finality.as_mut() {
-            finality.certificate_json = finality.certificate_json.replacen("\"accept\":true", "\"accept\":false", 1);
+            finality.certificate_json =
+                finality
+                    .certificate_json
+                    .replacen("\"accept\":true", "\"accept\":false", 1);
         }
         tampered.push(copy);
         let mut copy = honest.clone();
         copy.inclusion_height = copy.inclusion_height.map(|height| height - 1);
         tampered.push(copy);
         for receipt in &tampered {
-            assert!(!receipt_matches_independent_view(receipt, &fleet.data_dirs[3]));
+            assert!(!receipt_matches_independent_view(
+                receipt,
+                &fleet.data_dirs[3]
+            ));
         }
 
         // Replay: the same action re-encoded under a new intent, and the exact
@@ -1001,39 +1075,60 @@ mod private_action_six_validator_tests {
         // Asset B ingress accepted: both ingress assets.
         let action_b = fleet.ingress_action(1, 9, 51);
         let request_b = fleet.request(&action_b);
-        fleet.submit_everywhere(&request_b).into_iter().for_each(|result| {
-            result.expect("reserve B");
-        });
+        fleet
+            .submit_everywhere(&request_b)
+            .into_iter()
+            .for_each(|result| {
+                result.expect("reserve B");
+            });
         assert_eq!(fleet.service_pass(), 1);
         fleet.service_pass();
         for index in 0..VALIDATORS {
-            assert_eq!(fleet.state(index, &request_b.intent_id), Some(PrivateActionState::Accepted));
+            assert_eq!(
+                fleet.state(index, &request_b.intent_id),
+                Some(PrivateActionState::Accepted)
+            );
         }
 
         // Final rejection after reservation: two actions at one account
         // sequence both verify alone; the second is refused before any round.
         let first = fleet.request(&fleet.ingress_action(0, 3, 61));
         let second = fleet.request(&fleet.ingress_action(1, 4, 62));
-        fleet.submit_everywhere(&first).into_iter().for_each(|r| { r.expect("first"); });
-        fleet.submit_everywhere(&second).into_iter().for_each(|r| { r.expect("second"); });
+        fleet.submit_everywhere(&first).into_iter().for_each(|r| {
+            r.expect("first");
+        });
+        fleet.submit_everywhere(&second).into_iter().for_each(|r| {
+            r.expect("second");
+        });
         assert_eq!(fleet.service_pass(), 1);
         let pre_reject = fleet.pool_fingerprint();
         assert_eq!(fleet.service_pass(), 0);
-        let (accepted_one, rejected_one) = if fleet.state(0, &first.intent_id) == Some(PrivateActionState::Accepted) {
-            (&first, &second)
-        } else {
-            (&second, &first)
-        };
+        let (accepted_one, rejected_one) =
+            if fleet.state(0, &first.intent_id) == Some(PrivateActionState::Accepted) {
+                (&first, &second)
+            } else {
+                (&second, &first)
+            };
         for index in 0..VALIDATORS {
-            assert_eq!(fleet.state(index, &accepted_one.intent_id), Some(PrivateActionState::Accepted));
-            assert_eq!(fleet.state(index, &rejected_one.intent_id), Some(PrivateActionState::Rejected));
-            let receipt = private_action_receipt(&fleet.data_dirs[index], &rejected_one.intent_id).unwrap();
+            assert_eq!(
+                fleet.state(index, &accepted_one.intent_id),
+                Some(PrivateActionState::Accepted)
+            );
+            assert_eq!(
+                fleet.state(index, &rejected_one.intent_id),
+                Some(PrivateActionState::Rejected)
+            );
+            let receipt =
+                private_action_receipt(&fleet.data_dirs[index], &rejected_one.intent_id).unwrap();
             let outcome = receipt.record.unwrap().outcome.unwrap();
             assert!(!outcome.accepted);
             assert_eq!(outcome.fee_charged, 0);
             assert_eq!(outcome.state_effects, "none");
             let contract = receipt.contract_receipt.unwrap();
-            assert_eq!(contract.state, postfiat_types::PrivateAdmissionState::Rejected);
+            assert_eq!(
+                contract.state,
+                postfiat_types::PrivateAdmissionState::Rejected
+            );
             assert_eq!(contract.code.as_deref(), Some(outcome.code.as_str()));
             assert_eq!(contract.fee, Some(0));
         }
@@ -1041,7 +1136,9 @@ mod private_action_six_validator_tests {
 
         // Crash between the durable `dispatched` write and the certified send.
         let crash_a = fleet.request(&fleet.ingress_action(0, 2, 71));
-        fleet.submit_everywhere(&crash_a).into_iter().for_each(|r| { r.expect("crash a"); });
+        fleet.submit_everywhere(&crash_a).into_iter().for_each(|r| {
+            r.expect("crash a");
+        });
         let next = fleet.height() + 1;
         let crash_proposer = fleet.proposer_index(next);
         let pre_crash = fleet.pool_fingerprint();
@@ -1053,13 +1150,21 @@ mod private_action_six_validator_tests {
             )
         }));
         assert!(killed.is_err());
-        assert_eq!(fleet.state(crash_proposer, &crash_a.intent_id), Some(PrivateActionState::Dispatched));
+        assert_eq!(
+            fleet.state(crash_proposer, &crash_a.intent_id),
+            Some(PrivateActionState::Dispatched)
+        );
         // Restart: reconciled from the chain, never re-run.
-        private_action_service_step(&fleet.data_dirs[crash_proposer], |_| Ok(true), |_, _| {
-            panic!("an interrupted dispatch is never re-run")
-        })
+        private_action_service_step(
+            &fleet.data_dirs[crash_proposer],
+            |_| Ok(true),
+            |_, _| panic!("an interrupted dispatch is never re-run"),
+        )
         .unwrap();
-        assert_eq!(fleet.state(crash_proposer, &crash_a.intent_id), Some(PrivateActionState::Unknown));
+        assert_eq!(
+            fleet.state(crash_proposer, &crash_a.intent_id),
+            Some(PrivateActionState::Unknown)
+        );
         assert_eq!(fleet.pool_fingerprint(), pre_crash);
         // A new session recovers the same persisted action: no replacement.
         let recovered = private_action_submit(&fleet.data_dirs[crash_proposer], &crash_a).unwrap();
@@ -1071,12 +1176,17 @@ mod private_action_six_validator_tests {
         assert_eq!(fleet.service_pass(), 1);
         fleet.service_pass();
         for index in 0..VALIDATORS {
-            assert_eq!(fleet.state(index, &crash_a.intent_id), Some(PrivateActionState::Accepted));
+            assert_eq!(
+                fleet.state(index, &crash_a.intent_id),
+                Some(PrivateActionState::Accepted)
+            );
         }
 
         // Crash between the certified send and the receipt write.
         let crash_b = fleet.request(&fleet.ingress_action(1, 6, 81));
-        fleet.submit_everywhere(&crash_b).into_iter().for_each(|r| { r.expect("crash b"); });
+        fleet.submit_everywhere(&crash_b).into_iter().for_each(|r| {
+            r.expect("crash b");
+        });
         let next = fleet.height() + 1;
         let crash_proposer = fleet.proposer_index(next);
         let pre_send = fleet.pool_fingerprint();
@@ -1091,12 +1201,22 @@ mod private_action_six_validator_tests {
             )
         }));
         assert!(killed.is_err());
-        assert_eq!(fleet.state(crash_proposer, &crash_b.intent_id), Some(PrivateActionState::Dispatched));
+        assert_eq!(
+            fleet.state(crash_proposer, &crash_b.intent_id),
+            Some(PrivateActionState::Dispatched)
+        );
         assert_eq!(fleet.service_pass(), 0, "restart reconciles from the chain");
         let post_send = fleet.pool_fingerprint();
         for index in 0..VALIDATORS {
-            assert_eq!(fleet.state(index, &crash_b.intent_id), Some(PrivateActionState::Accepted));
-            assert_eq!(post_send[index].0, pre_send[index].0 + 1, "landed exactly once");
+            assert_eq!(
+                fleet.state(index, &crash_b.intent_id),
+                Some(PrivateActionState::Accepted)
+            );
+            assert_eq!(
+                post_send[index].0,
+                pre_send[index].0 + 1,
+                "landed exactly once"
+            );
         }
 
         // Fresh-key rescan across page boundaries of the S4 reads.
@@ -1109,7 +1229,11 @@ mod private_action_six_validator_tests {
             inclusion_height: None,
         })
         .expect("snapshot");
-        assert!(snapshot.completeness.complete, "{:?}", snapshot.completeness);
+        assert!(
+            snapshot.completeness.complete,
+            "{:?}",
+            snapshot.completeness
+        );
         let mut outputs = Vec::new();
         let mut cursor = None;
         let mut pages = 0;
@@ -1155,14 +1279,18 @@ mod private_action_six_validator_tests {
         }
         // A fresh wallet holds only its note seeds and recovers every note.
         let genesis = NodeStore::new(&fleet.data_dirs[4]).read_genesis().unwrap();
-        let genesis_hash_bytes: [u8; 32] = postfiat_privacy_orchard::asset_orchard_domain_genesis_hash(
-            &postfiat_execution::genesis_hash(&genesis),
-        )
-        .expect("domain genesis hash");
+        let genesis_hash_bytes: [u8; 32] =
+            postfiat_privacy_orchard::asset_orchard_domain_genesis_hash(
+                &postfiat_execution::genesis_hash(&genesis),
+            )
+            .expect("domain genesis hash");
         let mut recovered_totals = BTreeMap::<String, u64>::new();
         let mut recovered = 0;
         for row in &outputs {
-            let ciphertext = postfiat_crypto_provider::hex_to_bytes(row.ciphertext.as_ref().expect("retained ciphertext")).unwrap();
+            let ciphertext = postfiat_crypto_provider::hex_to_bytes(
+                row.ciphertext.as_ref().expect("retained ciphertext"),
+            )
+            .unwrap();
             for seed in [41u8, 51, 61, 62, 71, 81] {
                 if let Ok(Some(note)) = postfiat_privacy_orchard::decrypt_asset_orchard_wallet_note(
                     &genesis.chain_id,
@@ -1177,13 +1305,23 @@ mod private_action_six_validator_tests {
                 }
             }
         }
-        assert_eq!(recovered, outputs.len(), "every retained output belongs to the wallet");
+        assert_eq!(
+            recovered,
+            outputs.len(),
+            "every retained output belongs to the wallet"
+        );
         for row in &assets {
-            assert_eq!(recovered_totals.get(&row.asset_id).copied().unwrap_or(0), row.live_total);
+            assert_eq!(
+                recovered_totals.get(&row.asset_id).copied().unwrap_or(0),
+                row.live_total
+            );
         }
         assert_eq!(assets.len(), 2, "both ingress assets are in the pool");
 
-        eprintln!("s6 six-validator module finished in {:.1}s", started.elapsed().as_secs_f64());
+        eprintln!(
+            "s6 six-validator module finished in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
         let _ = std::fs::remove_dir_all(&fleet.root);
     }
 }

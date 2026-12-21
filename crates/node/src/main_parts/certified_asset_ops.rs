@@ -2,7 +2,6 @@
 //
 // This is intentionally separate from the retired NAV roundtrip campaign harness.
 
-
 const CERTIFIED_ASSET_OPS_REQUEST_SCHEMA: &str = "postfiat-certified-asset-ops-request-v1";
 const CERTIFIED_ASSET_OPS_REPORT_SCHEMA: &str = "postfiat-certified-asset-ops-report-v1";
 const CERTIFIED_ASSET_OPS_FROM_BUNDLE_REPORT_SCHEMA: &str =
@@ -186,7 +185,6 @@ struct CertifiedAssetOpsFromBundleReport {
     labels: Vec<String>,
 }
 
-
 fn certified_asset_ops_from_bundle(
     options: CertifiedAssetOpsFromBundleOptions,
 ) -> Result<CertifiedAssetOpsFromBundleReport, String> {
@@ -311,9 +309,12 @@ fn maybe_push_bundle_operation(
                 operation_file.display()
             )
         })?;
-    operation
-        .validate()
-        .map_err(|error| format!("bundle operation `{}` is invalid: {error}", operation_file.display()))?;
+    operation.validate().map_err(|error| {
+        format!(
+            "bundle operation `{}` is invalid: {error}",
+            operation_file.display()
+        )
+    })?;
     let source = certified_asset_op_source(&operation)?;
     operations.push(serde_json::json!({
         "label": label,
@@ -328,12 +329,18 @@ fn certified_asset_op_source(
     operation: &postfiat_types::AssetTransactionOperation,
 ) -> Result<&str, String> {
     match operation {
-        postfiat_types::AssetTransactionOperation::YoloTargetRegisterV1(operation) => Ok(&operation.registrant),
-        postfiat_types::AssetTransactionOperation::YoloTargetSubmitV1(operation) => Ok(&operation.submitter),
+        postfiat_types::AssetTransactionOperation::YoloTargetRegisterV1(operation) => {
+            Ok(&operation.registrant)
+        }
+        postfiat_types::AssetTransactionOperation::YoloTargetSubmitV1(operation) => {
+            Ok(&operation.submitter)
+        }
         postfiat_types::AssetTransactionOperation::AssetCreate(operation) => Ok(&operation.issuer),
         postfiat_types::AssetTransactionOperation::TrustSet(operation) => Ok(&operation.account),
         postfiat_types::AssetTransactionOperation::IssuedPayment(operation) => Ok(&operation.from),
-        postfiat_types::AssetTransactionOperation::IssuedPaymentV2(operation) => Ok(&operation.from),
+        postfiat_types::AssetTransactionOperation::IssuedPaymentV2(operation) => {
+            Ok(&operation.from)
+        }
         postfiat_types::AssetTransactionOperation::FundProtection(op) => Ok(&op.funder),
         postfiat_types::AssetTransactionOperation::RootPayment(op) => Ok(&op.account),
         postfiat_types::AssetTransactionOperation::RecoverOwnedObject(op) => Ok(&op.account),
@@ -342,59 +349,155 @@ fn certified_asset_op_source(
         | postfiat_types::AssetTransactionOperation::ReplaceEverydayKey(op) => Ok(&op.account),
         postfiat_types::AssetTransactionOperation::AccountSet(operation) => Ok(&operation.account),
         postfiat_types::AssetTransactionOperation::AssetBurn(operation) => Ok(&operation.owner),
-        postfiat_types::AssetTransactionOperation::AssetClawback(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::NavAssetRegister(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::NavReserveSubmit(operation) => Ok(&operation.submitter),
-        postfiat_types::AssetTransactionOperation::NavReserveChallenge(operation) => Ok(&operation.challenger),
-        postfiat_types::AssetTransactionOperation::NavEpochFinalize(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::MarketOpsPolicyRegister(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::MarketOpsFinalize(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::FxFixRegisterV1(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::FxFixPauseV1(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::FxFixReservationCreateV1(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::FxFixReservationReleaseV1(operation) => Ok(&operation.operator),
+        postfiat_types::AssetTransactionOperation::AssetClawback(operation) => {
+            Ok(&operation.issuer)
+        }
+        postfiat_types::AssetTransactionOperation::NavAssetRegister(operation) => {
+            Ok(&operation.issuer)
+        }
+        postfiat_types::AssetTransactionOperation::NavReserveSubmit(operation) => {
+            Ok(&operation.submitter)
+        }
+        postfiat_types::AssetTransactionOperation::NavReserveChallenge(operation) => {
+            Ok(&operation.challenger)
+        }
+        postfiat_types::AssetTransactionOperation::NavEpochFinalize(operation) => {
+            Ok(&operation.issuer)
+        }
+        postfiat_types::AssetTransactionOperation::MarketOpsPolicyRegister(operation) => {
+            Ok(&operation.issuer)
+        }
+        postfiat_types::AssetTransactionOperation::MarketOpsFinalize(operation) => {
+            Ok(&operation.issuer)
+        }
+        postfiat_types::AssetTransactionOperation::FxFixRegisterV1(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::FxFixPauseV1(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::FxFixReservationCreateV1(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::FxFixReservationReleaseV1(operation) => {
+            Ok(&operation.operator)
+        }
         postfiat_types::AssetTransactionOperation::NavMintAtNav(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::NavRedeemAtNav(operation) => Ok(&operation.owner),
+        postfiat_types::AssetTransactionOperation::NavRedeemAtNav(operation) => {
+            Ok(&operation.owner)
+        }
         postfiat_types::AssetTransactionOperation::NavHalt(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::NavProfileRegister(operation) => Ok(&operation.registrant),
-        postfiat_types::AssetTransactionOperation::NavRedeemSettle(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::NavReserveAttest(operation) => Ok(&operation.attestor),
-        postfiat_types::AssetTransactionOperation::NavAttestorRegister(operation) => Ok(&operation.attestor),
+        postfiat_types::AssetTransactionOperation::NavProfileRegister(operation) => {
+            Ok(&operation.registrant)
+        }
+        postfiat_types::AssetTransactionOperation::NavRedeemSettle(operation) => {
+            Ok(&operation.issuer)
+        }
+        postfiat_types::AssetTransactionOperation::NavReserveAttest(operation) => {
+            Ok(&operation.attestor)
+        }
+        postfiat_types::AssetTransactionOperation::NavAttestorRegister(operation) => {
+            Ok(&operation.attestor)
+        }
         postfiat_types::AssetTransactionOperation::ArcHeaderSync(op) => Ok(&op.submitter),
         postfiat_types::AssetTransactionOperation::ArcDepositCancel(op) => Ok(&op.submitter),
-        postfiat_types::AssetTransactionOperation::VaultBridgeDepositPropose(operation) => Ok(&operation.proposer),
-        postfiat_types::AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => Ok(&operation.challenger),
-        postfiat_types::AssetTransactionOperation::VaultBridgeDepositAttest(operation) => Ok(&operation.attestor),
-        postfiat_types::AssetTransactionOperation::VaultBridgeDepositFinalize(operation) => Ok(&operation.finalizer),
+        postfiat_types::AssetTransactionOperation::VaultBridgeDepositPropose(operation) => {
+            Ok(&operation.proposer)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => {
+            Ok(&operation.challenger)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeDepositAttest(operation) => {
+            Ok(&operation.attestor)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeDepositFinalize(operation) => {
+            Ok(&operation.finalizer)
+        }
         postfiat_types::AssetTransactionOperation::SolanaBridgeProof(op) => Ok(&op.submitter),
-        postfiat_types::AssetTransactionOperation::VaultBridgeDepositClaim(operation) => Ok(&operation.claimer),
-        postfiat_types::AssetTransactionOperation::VaultBridgeFastIngressLifecycle(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::VaultBridgeReceiptSubmit(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::VaultBridgeReceiptCount(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::VaultBridgeMintFromReceipts(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::VaultBridgeBurnToRedeem(operation) => Ok(&operation.owner),
-        postfiat_types::AssetTransactionOperation::VaultBridgeRedeemSettle(operation) => Ok(&operation.issuer_or_redemption_account),
-        postfiat_types::AssetTransactionOperation::VaultBridgeBucketImpair(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::VaultBridgeNavSubscriptionAllocate(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::PftlUniswapRouteInit(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::PftlUniswapPrimarySubscribe(operation) => Ok(&operation.subscriber),
-        postfiat_types::AssetTransactionOperation::PftlUniswapRouteInitV2(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::PftlUniswapOrderReserve(operation) => Ok(&operation.subscriber),
-        postfiat_types::AssetTransactionOperation::PftlUniswapOrderRelease(operation) => Ok(&operation.releaser),
-        postfiat_types::AssetTransactionOperation::PftlUniswapPrimarySubscribeV2(operation) => Ok(&operation.subscriber),
-        postfiat_types::AssetTransactionOperation::PftlUniswapRedemptionFund(operation) => Ok(&operation.funder),
-        postfiat_types::AssetTransactionOperation::PftlUniswapPrimaryRedeem(operation) => Ok(&operation.owner),
-        postfiat_types::AssetTransactionOperation::PftlUniswapRouteEpochAdvance(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::PftlUniswapRoutePause(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::PftlUniswapRouteBridgePolicyUpdate(operation) => Ok(&operation.issuer),
-        postfiat_types::AssetTransactionOperation::PftlUniswapExportDebit(operation) => Ok(&operation.owner),
-        postfiat_types::AssetTransactionOperation::PftlUniswapDestinationConsume(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::PftlUniswapRefundSource(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::PftlUniswapReturnImport(operation) => Ok(&operation.operator),
-        postfiat_types::AssetTransactionOperation::ExternalLaneReleaseV1(operation) => Ok(&operation.submitter),
-        postfiat_types::AssetTransactionOperation::ExternalLaneExportV1(operation) => Ok(&operation.sender),
-        postfiat_types::AssetTransactionOperation::BridgeHoldClaim(operation) => Ok(&operation.recipient),
-        postfiat_types::AssetTransactionOperation::BridgeHoldReturn(operation) => Ok(&operation.recipient),
+        postfiat_types::AssetTransactionOperation::VaultBridgeDepositClaim(operation) => {
+            Ok(&operation.claimer)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeFastIngressLifecycle(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeReceiptSubmit(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeReceiptCount(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeMintFromReceipts(operation) => {
+            Ok(&operation.issuer)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeBurnToRedeem(operation) => {
+            Ok(&operation.owner)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeRedeemSettle(operation) => {
+            Ok(&operation.issuer_or_redemption_account)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeBucketImpair(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::VaultBridgeNavSubscriptionAllocate(
+            operation,
+        ) => Ok(&operation.operator),
+        postfiat_types::AssetTransactionOperation::PftlUniswapRouteInit(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapPrimarySubscribe(operation) => {
+            Ok(&operation.subscriber)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapRouteInitV2(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapOrderReserve(operation) => {
+            Ok(&operation.subscriber)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapOrderRelease(operation) => {
+            Ok(&operation.releaser)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapPrimarySubscribeV2(operation) => {
+            Ok(&operation.subscriber)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapRedemptionFund(operation) => {
+            Ok(&operation.funder)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapPrimaryRedeem(operation) => {
+            Ok(&operation.owner)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapRouteEpochAdvance(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapRoutePause(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapRouteBridgePolicyUpdate(
+            operation,
+        ) => Ok(&operation.issuer),
+        postfiat_types::AssetTransactionOperation::PftlUniswapExportDebit(operation) => {
+            Ok(&operation.owner)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapDestinationConsume(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapRefundSource(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::PftlUniswapReturnImport(operation) => {
+            Ok(&operation.operator)
+        }
+        postfiat_types::AssetTransactionOperation::ExternalLaneReleaseV1(operation) => {
+            Ok(&operation.submitter)
+        }
+        postfiat_types::AssetTransactionOperation::ExternalLaneExportV1(operation) => {
+            Ok(&operation.sender)
+        }
+        postfiat_types::AssetTransactionOperation::BridgeHoldClaim(operation) => {
+            Ok(&operation.recipient)
+        }
+        postfiat_types::AssetTransactionOperation::BridgeHoldReturn(operation) => {
+            Ok(&operation.recipient)
+        }
     }
 }
 
@@ -415,7 +518,10 @@ fn run_certified_asset_op_stage(
     let prepare_start = std::time::Instant::now();
     let operation_file = op_dir.join("operation.json");
     let operation_json = serde_json::to_string(&op.operation).map_err(|error| {
-        format!("certified asset ops operation `{}` serialization failed: {error}", op.label)
+        format!(
+            "certified asset ops operation `{}` serialization failed: {error}",
+            op.label
+        )
     })?;
     write_json_file(&operation_file, &op.operation)?;
     let prepare_ms = monotonic_elapsed_ms(prepare_start);
@@ -483,7 +589,9 @@ fn run_certified_asset_op_stage(
                     signed_asset_transaction_json: signed_json,
                 },
             )
-            .map_err(|error| format!("certified asset ops submit `{}` failed: {error}", op.label))?;
+            .map_err(|error| {
+                format!("certified asset ops submit `{}` failed: {error}", op.label)
+            })?;
             timings.submit_ms = monotonic_elapsed_ms(submit_start);
             let submit_path = op_dir.join("submit.json");
             write_json_file(&submit_path, &entry)?;
@@ -507,7 +615,9 @@ fn run_certified_asset_op_stage(
     })
 }
 
-fn read_certified_asset_ops_request(path: &std::path::Path) -> Result<CertifiedAssetOpsRequest, String> {
+fn read_certified_asset_ops_request(
+    path: &std::path::Path,
+) -> Result<CertifiedAssetOpsRequest, String> {
     let raw = std::fs::read_to_string(path).map_err(|error| {
         format!(
             "failed to read certified asset ops request `{}`: {error}",
@@ -541,7 +651,10 @@ fn validate_certified_asset_ops_request(request: &CertifiedAssetOpsRequest) -> R
         }
         validate_artifact_label(&op.label)?;
         if op.source.trim().is_empty() {
-            return Err(format!("certified asset op `{}` has empty source", op.label));
+            return Err(format!(
+                "certified asset op `{}` has empty source",
+                op.label
+            ));
         }
         op.operation
             .validate()
@@ -737,7 +850,11 @@ fn validate_artifact_label(label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn prepare_artifact_dir(path: &std::path::Path, overwrite: bool, resume: bool) -> Result<(), String> {
+fn prepare_artifact_dir(
+    path: &std::path::Path,
+    overwrite: bool,
+    resume: bool,
+) -> Result<(), String> {
     if path.exists() {
         if overwrite {
             std::fs::remove_dir_all(path).map_err(|error| {
@@ -747,8 +864,12 @@ fn prepare_artifact_dir(path: &std::path::Path, overwrite: bool, resume: bool) -
                 )
             })?;
         } else if !resume {
-            let mut entries = std::fs::read_dir(path)
-                .map_err(|error| format!("failed to inspect artifact dir `{}`: {error}", path.display()))?;
+            let mut entries = std::fs::read_dir(path).map_err(|error| {
+                format!(
+                    "failed to inspect artifact dir `{}`: {error}",
+                    path.display()
+                )
+            })?;
             if entries.next().is_some() {
                 return Err(format!(
                     "artifact dir `{}` is not empty; use --resume or --overwrite",
@@ -757,8 +878,12 @@ fn prepare_artifact_dir(path: &std::path::Path, overwrite: bool, resume: bool) -
             }
         }
     }
-    std::fs::create_dir_all(path)
-        .map_err(|error| format!("failed to create artifact dir `{}`: {error}", path.display()))
+    std::fs::create_dir_all(path).map_err(|error| {
+        format!(
+            "failed to create artifact dir `{}`: {error}",
+            path.display()
+        )
+    })
 }
 
 fn request_to_json(request: &CertifiedAssetOpsRequest) -> Result<serde_json::Value, String> {
@@ -802,14 +927,15 @@ fn write_json_file<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Re
             )
         })?;
     }
-    let json = serde_json::to_string_pretty(value).map_err(|error| {
-        format!("failed to serialize JSON for `{}`: {error}", path.display())
-    })?;
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|error| format!("failed to serialize JSON for `{}`: {error}", path.display()))?;
     std::fs::write(path, format!("{json}\n"))
         .map_err(|error| format!("failed to write `{}`: {error}", path.display()))
 }
 
-fn certified_asset_ops_batch(options: CertifiedAssetOpsBatchOptions) -> Result<CertifiedAssetOpsBatchReport, String> {
+fn certified_asset_ops_batch(
+    options: CertifiedAssetOpsBatchOptions,
+) -> Result<CertifiedAssetOpsBatchReport, String> {
     let total_start = std::time::Instant::now();
     let summary_file = options.artifact_dir.join("summary.json");
     if options.resume && summary_file.is_file() {
@@ -819,12 +945,13 @@ fn certified_asset_ops_batch(options: CertifiedAssetOpsBatchOptions) -> Result<C
                 summary_file.display()
             )
         })?;
-        let report = serde_json::from_str::<CertifiedAssetOpsBatchReport>(&raw).map_err(|error| {
-            format!(
-                "existing summary `{}` is not a certified asset ops report: {error}",
-                summary_file.display()
-            )
-        })?;
+        let report =
+            serde_json::from_str::<CertifiedAssetOpsBatchReport>(&raw).map_err(|error| {
+                format!(
+                    "existing summary `{}` is not a certified asset ops report: {error}",
+                    summary_file.display()
+                )
+            })?;
         return Ok(report);
     }
     // Refuse every flag or request problem before the artifact dir is cleared
@@ -895,35 +1022,41 @@ fn certified_asset_ops_batch(options: CertifiedAssetOpsBatchOptions) -> Result<C
         batch_file = Some(batch_path.display().to_string());
     } else if !options.prepare_only {
         let round_dir = options.artifact_dir.join("peer-certified-mempool-round");
-        let round = transport_peer_certified_mempool_round(TransportPeerCertifiedMempoolRoundOptions {
-            data_dir: options.data_dir.clone(),
-            topology_file: options.topology_file.clone(),
-            key_file: options.key_file.clone(),
-            proposal_key_file: options.proposal_key_file.clone().or_else(|| Some(options.key_file.clone())),
-            require_local_proposer: options.require_local_proposer,
-            require_signed_proposal: options.require_signed_proposal,
-            allow_peer_failures: options.allow_peer_failures,
-            quorum_early_full_propagation: options.quorum_early_full_propagation,
-            artifact_dir: round_dir.clone(),
-            block_height: options.block_height,
-            view: options.view,
-            timeout_certificate_file: options.timeout_certificate_file.clone(),
-            timeout_ms: options.timeout_ms,
-            send_retries: options.send_retries,
-            retry_backoff_ms: options.retry_backoff_ms,
-            vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
-            local_apply_before_certified_send: options.local_apply_before_certified_send,
-            defer_certified_sends: options.defer_certified_sends,
-            required_parent: None,
-            max_transactions,
-            signed_transfer_file: None,
-            signed_transfer_json: None,
-            signed_payment_v2_json: None,
-            signed_asset_transaction_json: None,
-            signed_atomic_swap_transaction_json: None,
-            signed_escrow_transaction_json: None,
-        })?;
-        let round_report_file = options.artifact_dir.join("peer-certified-mempool-round.report.json");
+        let round =
+            transport_peer_certified_mempool_round(TransportPeerCertifiedMempoolRoundOptions {
+                data_dir: options.data_dir.clone(),
+                topology_file: options.topology_file.clone(),
+                key_file: options.key_file.clone(),
+                proposal_key_file: options
+                    .proposal_key_file
+                    .clone()
+                    .or_else(|| Some(options.key_file.clone())),
+                require_local_proposer: options.require_local_proposer,
+                require_signed_proposal: options.require_signed_proposal,
+                allow_peer_failures: options.allow_peer_failures,
+                quorum_early_full_propagation: options.quorum_early_full_propagation,
+                artifact_dir: round_dir.clone(),
+                block_height: options.block_height,
+                view: options.view,
+                timeout_certificate_file: options.timeout_certificate_file.clone(),
+                timeout_ms: options.timeout_ms,
+                send_retries: options.send_retries,
+                retry_backoff_ms: options.retry_backoff_ms,
+                vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
+                local_apply_before_certified_send: options.local_apply_before_certified_send,
+                defer_certified_sends: options.defer_certified_sends,
+                required_parent: None,
+                max_transactions,
+                signed_transfer_file: None,
+                signed_transfer_json: None,
+                signed_payment_v2_json: None,
+                signed_asset_transaction_json: None,
+                signed_atomic_swap_transaction_json: None,
+                signed_escrow_transaction_json: None,
+            })?;
+        let round_report_file = options
+            .artifact_dir
+            .join("peer-certified-mempool-round.report.json");
         write_json_file(&round_report_file, &round)?;
         batch_file = Some(round.batch_file.clone());
         round_artifact_dir = Some(round.artifact_dir.clone());

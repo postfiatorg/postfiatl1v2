@@ -6,7 +6,7 @@ mod owned_certificate {
         OwnedUnwrapCertificateV3, OwnedUnwrapOrderV3, OwnedUnwrapVote,
         FASTPAY_ORDER_RECOVERY_SCHEMA_V1, OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3,
     };
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
 
     fn with(mut value: Value, pointer: &str, replacement: Value) -> Value {
         *value.pointer_mut(pointer).expect("fixture pointer") = replacement;
@@ -155,7 +155,10 @@ mod owned_certificate {
             "owned-certificate-2",
             OwnedCertificateSelector::CertificateDigest("cd".repeat(48)),
         );
-        assert_eq!(by_digest.params["certificate_digest"], json!("cd".repeat(48)));
+        assert_eq!(
+            by_digest.params["certificate_digest"],
+            json!("cd".repeat(48))
+        );
         assert!(by_digest.params.get("lock_id").is_none());
         validate_request(
             &by_digest,
@@ -178,7 +181,10 @@ mod owned_certificate {
                 request.params
             );
         };
-        rejects(RpcRequest::empty("owned-certificate-3", METHOD_OWNED_CERTIFICATE));
+        rejects(RpcRequest::empty(
+            "owned-certificate-3",
+            METHOD_OWNED_CERTIFICATE,
+        ));
         rejects(
             RpcRequest::empty("owned-certificate-4", METHOD_OWNED_CERTIFICATE)
                 .with_param_value("lock_id", string_value("ab".repeat(48)))
@@ -243,7 +249,11 @@ mod owned_certificate {
 
     #[test]
     fn rejects_votes_the_type_rejects() {
-        let value = with(report(&transfer_certificate()), "/certificate/votes", json!([]));
+        let value = with(
+            report(&transfer_certificate()),
+            "/certificate/votes",
+            json!([]),
+        );
         assert_eq!(rejected_field(validate_shape(&value)), "certificate.votes");
         let value = with(
             report(&unwrap_certificate()),
@@ -256,10 +266,24 @@ mod owned_certificate {
     #[test]
     fn rejects_domain_problems_by_field() {
         let base = report(&transfer_certificate());
-        let value = with(base.clone(), "/certificate/order/domain/schema", json!("v2"));
-        assert_eq!(rejected_field(validate_shape(&value)), "certificate.order.domain.schema");
-        let value = with(base.clone(), "/certificate/order/domain/chain_id", json!(" "));
-        assert_eq!(rejected_field(validate_shape(&value)), "certificate.order.domain.chain_id");
+        let value = with(
+            base.clone(),
+            "/certificate/order/domain/schema",
+            json!("v2"),
+        );
+        assert_eq!(
+            rejected_field(validate_shape(&value)),
+            "certificate.order.domain.schema"
+        );
+        let value = with(
+            base.clone(),
+            "/certificate/order/domain/chain_id",
+            json!(" "),
+        );
+        assert_eq!(
+            rejected_field(validate_shape(&value)),
+            "certificate.order.domain.chain_id"
+        );
         let value = with(
             base.clone(),
             "/certificate/order/domain/genesis_hash",
@@ -269,7 +293,11 @@ mod owned_certificate {
             rejected_field(validate_shape(&value)),
             "certificate.order.domain.genesis_hash"
         );
-        let value = with(base.clone(), "/certificate/order/domain/protocol_version", json!(0));
+        let value = with(
+            base.clone(),
+            "/certificate/order/domain/protocol_version",
+            json!(0),
+        );
         assert_eq!(
             rejected_field(validate_shape(&value)),
             "certificate.order.domain.protocol_version"
@@ -284,9 +312,20 @@ mod owned_certificate {
     #[test]
     fn rejects_recovery_problems_by_field() {
         let base = report(&unwrap_certificate());
-        let value = with(base.clone(), "/certificate/order/recovery/schema", json!("v2"));
-        assert_eq!(rejected_field(validate_shape(&value)), "certificate.order.recovery.schema");
-        let value = with(base.clone(), "/certificate/order/recovery/committee_epoch", json!(0));
+        let value = with(
+            base.clone(),
+            "/certificate/order/recovery/schema",
+            json!("v2"),
+        );
+        assert_eq!(
+            rejected_field(validate_shape(&value)),
+            "certificate.order.recovery.schema"
+        );
+        let value = with(
+            base.clone(),
+            "/certificate/order/recovery/committee_epoch",
+            json!(0),
+        );
         assert_eq!(
             rejected_field(validate_shape(&value)),
             "certificate.order.recovery.committee_epoch"
@@ -296,13 +335,24 @@ mod owned_certificate {
             "/certificate/order/recovery/lock_id",
             json!("AB".repeat(48)),
         );
-        assert_eq!(rejected_field(validate_shape(&value)), "certificate.order.recovery.lock_id");
-        let value = with(base.clone(), "/certificate/order/recovery/valid_from_height", json!(0));
+        assert_eq!(
+            rejected_field(validate_shape(&value)),
+            "certificate.order.recovery.lock_id"
+        );
+        let value = with(
+            base.clone(),
+            "/certificate/order/recovery/valid_from_height",
+            json!(0),
+        );
         assert_eq!(
             rejected_field(validate_shape(&value)),
             "certificate.order.recovery.recovery_closes_at_height"
         );
-        let value = with(base, "/certificate/order/recovery/recovery_closes_at_height", json!(110));
+        let value = with(
+            base,
+            "/certificate/order/recovery/recovery_closes_at_height",
+            json!(110),
+        );
         assert_eq!(
             rejected_field(validate_shape(&value)),
             "certificate.order.recovery.recovery_closes_at_height"
@@ -311,8 +361,15 @@ mod owned_certificate {
 
     #[test]
     fn rejects_empty_inputs() {
-        let value = with(report(&transfer_certificate()), "/certificate/order/inputs", json!([]));
-        assert_eq!(rejected_field(validate_shape(&value)), "certificate.order.inputs");
+        let value = with(
+            report(&transfer_certificate()),
+            "/certificate/order/inputs",
+            json!([]),
+        );
+        assert_eq!(
+            rejected_field(validate_shape(&value)),
+            "certificate.order.inputs"
+        );
     }
 
     #[test]
@@ -425,16 +482,66 @@ mod owned_certificate {
         let unwrap = report(&unwrap_certificate());
         let unwrap_lock = unwrap_certificate().recovery().lock_id.clone();
         let cases = [
-            (&transfer, &transfer_lock, "/certificate/order/outputs/0/owner_pubkey_hex", json!("45".repeat(32))),
-            (&transfer, &transfer_lock, "/certificate/order/outputs/0/asset", json!("USDX")),
-            (&transfer, &transfer_lock, "/certificate/order/inputs/0/version", json!(10)),
-            (&transfer, &transfer_lock, "/certificate/order/fee", json!(2)),
-            (&transfer, &transfer_lock, "/certificate/order/nonce", json!(9)),
-            (&transfer, &transfer_lock, "/certificate/order/domain/chain_id", json!("other-chain")),
-            (&transfer, &transfer_lock, "/certificate/order/recovery/expires_at_height", json!(111)),
-            (&unwrap, &unwrap_lock, "/certificate/order/amount", json!(10)),
-            (&unwrap, &unwrap_lock, "/certificate/order/to_address", json!("pfother")),
-            (&unwrap, &unwrap_lock, "/certificate/order/asset", json!("USDX")),
+            (
+                &transfer,
+                &transfer_lock,
+                "/certificate/order/outputs/0/owner_pubkey_hex",
+                json!("45".repeat(32)),
+            ),
+            (
+                &transfer,
+                &transfer_lock,
+                "/certificate/order/outputs/0/asset",
+                json!("USDX"),
+            ),
+            (
+                &transfer,
+                &transfer_lock,
+                "/certificate/order/inputs/0/version",
+                json!(10),
+            ),
+            (
+                &transfer,
+                &transfer_lock,
+                "/certificate/order/fee",
+                json!(2),
+            ),
+            (
+                &transfer,
+                &transfer_lock,
+                "/certificate/order/nonce",
+                json!(9),
+            ),
+            (
+                &transfer,
+                &transfer_lock,
+                "/certificate/order/domain/chain_id",
+                json!("other-chain"),
+            ),
+            (
+                &transfer,
+                &transfer_lock,
+                "/certificate/order/recovery/expires_at_height",
+                json!(111),
+            ),
+            (
+                &unwrap,
+                &unwrap_lock,
+                "/certificate/order/amount",
+                json!(10),
+            ),
+            (
+                &unwrap,
+                &unwrap_lock,
+                "/certificate/order/to_address",
+                json!("pfother"),
+            ),
+            (
+                &unwrap,
+                &unwrap_lock,
+                "/certificate/order/asset",
+                json!("USDX"),
+            ),
             (&unwrap, &unwrap_lock, "/certificate/order/fee", json!(2)),
             (&unwrap, &unwrap_lock, "/certificate/order/nonce", json!(4)),
         ];

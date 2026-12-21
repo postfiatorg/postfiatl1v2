@@ -119,19 +119,14 @@ impl FxFixPacketV1 {
             return Err("fx_fix_packet band_bps and fee_bps must not exceed 10000".to_string());
         }
         if self.valid_from_height > self.expires_at_height {
-            return Err(
-                "fx_fix_packet.valid_from_height must be <= expires_at_height".to_string(),
-            );
+            return Err("fx_fix_packet.valid_from_height must be <= expires_at_height".to_string());
         }
         if self.expires_at_height == 0 {
             return Err("fx_fix_packet.expires_at_height must be nonzero".to_string());
         }
-        if self.minimum_base_atoms == 0
-            || self.minimum_base_atoms > self.capacity_base_atoms
-        {
+        if self.minimum_base_atoms == 0 || self.minimum_base_atoms > self.capacity_base_atoms {
             return Err(
-                "fx_fix_packet.minimum_base_atoms must be in 1..=capacity_base_atoms"
-                    .to_string(),
+                "fx_fix_packet.minimum_base_atoms must be in 1..=capacity_base_atoms".to_string(),
             );
         }
         if self.capacity_base_atoms == 0 || self.capacity_quote_atoms == 0 {
@@ -164,7 +159,9 @@ impl FxFixPacketV1 {
             return Err("fx_fix_packet epoch 1 cannot name a previous fix".to_string());
         }
         if self.epoch > 1 && self.previous_fix_hash.is_none() {
-            return Err("fx_fix_packet epoch greater than 1 requires previous_fix_hash".to_string());
+            return Err(
+                "fx_fix_packet epoch greater than 1 requires previous_fix_hash".to_string(),
+            );
         }
         validate_lower_hex_len(
             "fx_fix_packet.packet_hash",
@@ -189,8 +186,8 @@ impl FxFixPacketV1 {
             .ok_or_else(|| "fx fix quote multiplication overflow".to_string())?;
         let denominator = u128::from(self.ratio_denominator);
         let quote_atoms_u128 = scaled / denominator;
-        let quote_atoms = u64::try_from(quote_atoms_u128)
-            .map_err(|_| "fx fix quote exceeds u64".to_string())?;
+        let quote_atoms =
+            u64::try_from(quote_atoms_u128).map_err(|_| "fx fix quote exceeds u64".to_string())?;
         if quote_atoms == 0 || quote_atoms > self.capacity_quote_atoms {
             return Err("computed quote amount is outside the fix capacity".to_string());
         }
@@ -257,7 +254,11 @@ impl FxFixReservationV1 {
             &self.fix_packet_hash,
             FX_FIX_PACKET_HASH_HEX_LEN,
         )?;
-        validate_signer_address(stored_operator_scheme(&self.operator), "fx_fix_reservation.operator", &self.operator)?;
+        validate_signer_address(
+            stored_operator_scheme(&self.operator),
+            "fx_fix_reservation.operator",
+            &self.operator,
+        )?;
         validate_lower_hex_len(
             "fx_fix_reservation.action_binding_hash",
             &self.action_binding_hash,
@@ -320,7 +321,11 @@ pub fn fx_fix_reservation_id(
         fix_packet_hash,
         FX_FIX_PACKET_HASH_HEX_LEN,
     )?;
-    validate_signer_address(stored_operator_scheme(operator), "fx_fix_reservation.operator", operator)?;
+    validate_signer_address(
+        stored_operator_scheme(operator),
+        "fx_fix_reservation.operator",
+        operator,
+    )?;
     validate_lower_hex_len(
         "fx_fix_reservation.action_binding_hash",
         action_binding_hash,
@@ -351,7 +356,6 @@ pub fn fx_fix_reservation_id(
     Digest::update(&mut hasher, preimage.as_bytes());
     Ok(bytes_to_lower_hex(&hasher.finalize()))
 }
-
 
 // Persisted identifiers include the address itself. Admission validates its shape
 // separately against the scheme selected by genesis.

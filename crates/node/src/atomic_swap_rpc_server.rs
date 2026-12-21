@@ -15,7 +15,9 @@ fn rpc_serve_destination_address_rejection(
         #[cfg(feature = "new-devnet-accounts")]
         if !fields.is_empty() {
             if let Ok(genesis) = NodeStore::new(data_dir).read_genesis() {
-                return postfiat_execution::destination_address_rejection_for_genesis(&genesis, fields);
+                return postfiat_execution::destination_address_rejection_for_genesis(
+                    &genesis, fields,
+                );
             }
         }
         let _ = data_dir;
@@ -25,39 +27,33 @@ fn rpc_serve_destination_address_rejection(
     match request.method.as_str() {
         "mempool_submit_signed_transfer" | "mempool_submit_signed_transfer_finality" => {
             let signed: postfiat_types::SignedTransfer = parse(params, "signed_transfer_json")?;
-            reject(
-                &postfiat_execution::transfer_destination_addresses(&signed),
-            )
+            reject(&postfiat_execution::transfer_destination_addresses(&signed))
         }
         "mempool_submit_signed_payment_v2" | "mempool_submit_signed_payment_v2_finality" => {
             let signed: postfiat_types::SignedPaymentV2 = parse(params, "signed_payment_v2_json")?;
-            reject(
-                &postfiat_execution::payment_v2_destination_addresses(&signed),
-            )
+            reject(&postfiat_execution::payment_v2_destination_addresses(
+                &signed,
+            ))
         }
         "mempool_submit_signed_asset_transaction"
         | "mempool_submit_signed_asset_transaction_finality" => {
             let signed: postfiat_types::SignedAssetTransaction =
                 parse(params, "signed_asset_transaction_json")?;
-            reject(
-                &postfiat_execution::asset_transaction_destination_addresses(&signed),
-            )
+            reject(&postfiat_execution::asset_transaction_destination_addresses(&signed))
         }
         "mempool_submit_signed_escrow_transaction"
         | "mempool_submit_signed_escrow_transaction_finality" => {
             let signed: postfiat_types::SignedEscrowTransaction =
                 parse(params, "signed_escrow_transaction_json")?;
-            reject(
-                &postfiat_execution::escrow_transaction_destination_addresses(&signed),
-            )
+            reject(&postfiat_execution::escrow_transaction_destination_addresses(&signed))
         }
         "mempool_submit_signed_nft_transaction"
         | "mempool_submit_signed_nft_transaction_finality" => {
             let signed: postfiat_types::SignedNftTransaction =
                 parse(params, "signed_nft_transaction_json")?;
-            reject(
-                &postfiat_execution::nft_transaction_destination_addresses(&signed),
-            )
+            reject(&postfiat_execution::nft_transaction_destination_addresses(
+                &signed,
+            ))
         }
         _ => None,
     }
@@ -68,7 +64,9 @@ fn run_serialized_rpc_mempool_submit(
     request: &RpcRequest,
     context: &RpcServeConnectionContext,
 ) -> RpcResponse {
-    if let Some((code, message)) = rpc_serve_destination_address_rejection(&context.data_dir, request) {
+    if let Some((code, message)) =
+        rpc_serve_destination_address_rejection(&context.data_dir, request)
+    {
         return rpc_serve_error_response(&request.id, code, &message);
     }
     if request.method == "shield_batch_finality" && public_finality_contains_pq(request) {
@@ -137,9 +135,17 @@ fn run_serialized_rpc_mempool_submit(
             context,
         )
     } else if method == "mempool_submit_signed_nft_transaction_finality" {
-        run_rpc_serve_mempool_submit_signed_nft_transaction_finality(request_index, request, context)
+        run_rpc_serve_mempool_submit_signed_nft_transaction_finality(
+            request_index,
+            request,
+            context,
+        )
     } else if method == "mempool_submit_signed_offer_transaction_finality" {
-        run_rpc_serve_mempool_submit_signed_offer_transaction_finality(request_index, request, context)
+        run_rpc_serve_mempool_submit_signed_offer_transaction_finality(
+            request_index,
+            request,
+            context,
+        )
     } else if method == "mempool_submit_signed_transfer_finality" {
         run_rpc_serve_mempool_submit_signed_transfer_finality(request_index, request, context)
     } else {
@@ -424,7 +430,9 @@ fn run_rpc_serve_mempool_submit_signed_atomic_swap_finality_inner(
         .ok_or_else(|| {
             (
                 "rpc_finality_submit_failed".to_string(),
-                format!("atomic finality submit round did not emit accepted hot finality for `{tx_id}`"),
+                format!(
+                    "atomic finality submit round did not emit accepted hot finality for `{tx_id}`"
+                ),
             )
         })?;
 

@@ -231,10 +231,9 @@ pub fn validate_response_kind_with_context(
         RpcResponseKind::FastSwapPreview => {
             validate_fastswap_preview_result(result, "postfiat-fastswap-preview-v1")
         }
-        RpcResponseKind::FastLaneAssetControlPreview => validate_fastswap_preview_result(
-            result,
-            "postfiat-fastlane-asset-control-preview-v1",
-        ),
+        RpcResponseKind::FastLaneAssetControlPreview => {
+            validate_fastswap_preview_result(result, "postfiat-fastlane-asset-control-preview-v1")
+        }
         RpcResponseKind::FastSwapVote => validate_fastswap_vote_result(result),
         RpcResponseKind::FastSwapStatus => validate_fastswap_status_result(result),
         RpcResponseKind::FastSwapEffects => validate_fastswap_effects_result(result),
@@ -258,9 +257,7 @@ fn typed_fastlane_result<T: DeserializeOwned>(
         .map_err(|error| invalid_result("result", format!("invalid {label}: {error}")))
 }
 
-fn validate_fastswap_capabilities_result(
-    result: &Value,
-) -> Result<(), RpcResponseValidationError> {
+fn validate_fastswap_capabilities_result(result: &Value) -> Result<(), RpcResponseValidationError> {
     let value = typed_fastlane_result::<postfiat_types::FastSwapCapabilitiesV1>(
         result,
         "FastSwap capabilities",
@@ -269,7 +266,10 @@ fn validate_fastswap_capabilities_result(
         || value.committee.validate().is_err()
         || value.terminal_receipt_code != "fastswap_applied"
     {
-        return Err(invalid_result("result", "invalid FastSwap capabilities semantics"));
+        return Err(invalid_result(
+            "result",
+            "invalid FastSwap capabilities semantics",
+        ));
     }
     Ok(())
 }
@@ -293,7 +293,10 @@ fn validate_fastswap_preview_result(
             && (value.effects.receipt.code != "fastlane_asset_control_applied"
                 || value.effects.policy_hash != postfiat_types::FastSwapPolicyHashV1::ZERO))
     {
-        return Err(invalid_result("result", "invalid FastSwap preview semantics"));
+        return Err(invalid_result(
+            "result",
+            "invalid FastSwap preview semantics",
+        ));
     }
     Ok(())
 }
@@ -322,7 +325,10 @@ fn validate_fastswap_status_result(result: &Value) -> Result<(), RpcResponseVali
             .as_ref()
             .is_some_and(|row| row.swap_id != value.swap_id)
     {
-        return Err(invalid_result("result", "invalid FastSwap status semantics"));
+        return Err(invalid_result(
+            "result",
+            "invalid FastSwap status semantics",
+        ));
     }
     Ok(())
 }
@@ -333,11 +339,15 @@ fn validate_fastswap_effects_result(result: &Value) -> Result<(), RpcResponseVal
         "FastSwap effects",
     )?;
     if value.schema != "postfiat-fastswap-effects-v1"
-        || value.effects.as_ref().is_some_and(|effects| {
-            effects.swap_id != value.swap_id || effects.digest().is_err()
-        })
+        || value
+            .effects
+            .as_ref()
+            .is_some_and(|effects| effects.swap_id != value.swap_id || effects.digest().is_err())
     {
-        return Err(invalid_result("result", "invalid FastSwap effects semantics"));
+        return Err(invalid_result(
+            "result",
+            "invalid FastSwap effects semantics",
+        ));
     }
     Ok(())
 }
@@ -407,7 +417,10 @@ fn validate_fastswap_new_round_vote_result(
     )?;
     if value.validator_id.is_empty() || value.signature.is_empty() || value.signing_bytes().is_err()
     {
-        return Err(invalid_result("result", "invalid FastSwap new-round vote semantics"));
+        return Err(invalid_result(
+            "result",
+            "invalid FastSwap new-round vote semantics",
+        ));
     }
     Ok(())
 }
@@ -417,7 +430,10 @@ fn validate_fastlane_exit_vote_result(result: &Value) -> Result<(), RpcResponseV
         typed_fastlane_result::<postfiat_types::FastLaneExitVoteV1>(result, "FastLane exit vote")?;
     if value.validator_id.is_empty() || value.signature.is_empty() || value.signing_bytes().is_err()
     {
-        return Err(invalid_result("result", "invalid FastLane exit vote semantics"));
+        return Err(invalid_result(
+            "result",
+            "invalid FastLane exit vote semantics",
+        ));
     }
     Ok(())
 }
@@ -438,7 +454,10 @@ fn validate_fastswap_checkpoint_status_result(
         || value.drain_ready != value.checkpoint.drain_ready
         || (value.rotation_ready && !value.drain_ready)
     {
-        return Err(invalid_result("result", "invalid FastLane checkpoint semantics"));
+        return Err(invalid_result(
+            "result",
+            "invalid FastLane checkpoint semantics",
+        ));
     }
     Ok(())
 }
@@ -460,7 +479,10 @@ fn validate_fastswap_objects_result(result: &Value) -> Result<(), RpcResponseVal
             .iter()
             .any(|object| object.canonical_bytes().is_err())
     {
-        return Err(invalid_result("result", "invalid FastSwap objects semantics"));
+        return Err(invalid_result(
+            "result",
+            "invalid FastSwap objects semantics",
+        ));
     }
     Ok(())
 }
@@ -477,7 +499,10 @@ fn validate_fastswap_policy_result(result: &Value) -> Result<(), RpcResponseVali
             .as_ref()
             .is_some_and(|policy| policy.validate().is_err())
     {
-        return Err(invalid_result("result", "invalid FastSwap policy semantics"));
+        return Err(invalid_result(
+            "result",
+            "invalid FastSwap policy semantics",
+        ));
     }
     Ok(())
 }

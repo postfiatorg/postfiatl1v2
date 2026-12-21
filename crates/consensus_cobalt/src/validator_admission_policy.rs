@@ -8,8 +8,7 @@ pub const VALIDATOR_ADMISSION_ACTION_REJECT: &str = "reject";
 pub const VALIDATOR_ADMISSION_DELTA_ADD: &str = "add";
 pub const VALIDATOR_ADMISSION_DELTA_NO_OP: &str = "no_op";
 
-pub const VALIDATOR_ADMISSION_FIELD_RELIABILITY: &str =
-    "validator.performance.uptime_window_bps";
+pub const VALIDATOR_ADMISSION_FIELD_RELIABILITY: &str = "validator.performance.uptime_window_bps";
 pub const VALIDATOR_ADMISSION_FIELD_ACCOUNTABILITY: &str =
     "validator.admission.accountability_score";
 pub const VALIDATOR_ADMISSION_FIELD_OPERATOR_MANIFEST: &str =
@@ -24,8 +23,7 @@ pub const VALIDATOR_ADMISSION_FIELD_KEY_MANAGEMENT: &str =
 pub const VALIDATOR_ADMISSION_FIELD_FUNDING_SOURCE: &str =
     "validator.topology.funding_source_group";
 pub const VALIDATOR_ADMISSION_FIELD_RHO: &str = "validator.admission.rho_score";
-pub const VALIDATOR_ADMISSION_FIELD_COBALT_LINKEDNESS: &str =
-    "validator.cobalt.linkedness_safe";
+pub const VALIDATOR_ADMISSION_FIELD_COBALT_LINKEDNESS: &str = "validator.cobalt.linkedness_safe";
 pub const VALIDATOR_ADMISSION_FIELD_MODEL_CLASSIFICATION: &str =
     "validator.model.operator_independence_classification";
 
@@ -161,7 +159,10 @@ pub fn validator_admission_policy_root(
 ) -> Result<String, String> {
     validate_validator_admission_policy(policy)?;
     let encoded = serde_json::to_vec(policy).map_err(|error| error.to_string())?;
-    Ok(hash_hex("postfiat.validator_admission_policy.root.v1", &encoded))
+    Ok(hash_hex(
+        "postfiat.validator_admission_policy.root.v1",
+        &encoded,
+    ))
 }
 
 pub fn validator_admission_packet_root(
@@ -169,7 +170,10 @@ pub fn validator_admission_packet_root(
 ) -> Result<String, String> {
     validate_validator_admission_packet_shape(packet)?;
     let encoded = serde_json::to_vec(packet).map_err(|error| error.to_string())?;
-    Ok(hash_hex("postfiat.validator_admission_packet.root.v1", &encoded))
+    Ok(hash_hex(
+        "postfiat.validator_admission_packet.root.v1",
+        &encoded,
+    ))
 }
 
 pub fn evaluate_validator_admission(
@@ -436,7 +440,10 @@ fn validator_admission_decision_id(
         &decision.registry_delta_candidate,
     ))
     .map_err(|error| error.to_string())?;
-    Ok(hash_hex("postfiat.validator_admission_decision.v1", &encoded))
+    Ok(hash_hex(
+        "postfiat.validator_admission_decision.v1",
+        &encoded,
+    ))
 }
 
 fn validator_admission_delta_candidate(
@@ -453,16 +460,8 @@ fn validator_admission_delta_candidate(
                 .control_group
                 .release_manager_group
                 .as_str(),
-            packet
-                .candidate
-                .control_group
-                .key_management_group
-                .as_str(),
-            packet
-                .candidate
-                .control_group
-                .funding_source_group
-                .as_str(),
+            packet.candidate.control_group.key_management_group.as_str(),
+            packet.candidate.control_group.funding_source_group.as_str(),
         ))
         .map_err(|error| error.to_string())?;
         Some(hash_hex(
@@ -502,7 +501,10 @@ fn evaluate_validator_admission_model_output(
         followup.insert(VALIDATOR_ADMISSION_FIELD_MODEL_CLASSIFICATION.to_string());
         return Ok(());
     };
-    validate_hash_hex("validator admission model parsed output root", &model.parsed_output_root)?;
+    validate_hash_hex(
+        "validator admission model parsed output root",
+        &model.parsed_output_root,
+    )?;
     validate_hash_hex(
         "validator admission model replay certificate root",
         &model.replay_certificate_root,
@@ -630,7 +632,10 @@ fn validate_validator_admission_packet_shape(
     packet: &ValidatorAdmissionEvidencePacket,
 ) -> Result<(), String> {
     validate_node_id("validator admission packet id", &packet.packet_id)?;
-    validate_hash_hex("validator admission packet registry root", &packet.registry_root)?;
+    validate_hash_hex(
+        "validator admission packet registry root",
+        &packet.registry_root,
+    )?;
     validate_validator_admission_candidate(&packet.candidate)?;
     if packet
         .active_validators
@@ -661,7 +666,10 @@ fn validate_validator_admission_packet_shape(
                 reference.field_id
             ));
         }
-        validate_hash_hex("validator admission evidence source hash", &reference.source_hash)?;
+        validate_hash_hex(
+            "validator admission evidence source hash",
+            &reference.source_hash,
+        )?;
         if let Some(previous) = previous_field {
             if previous >= reference.field_id.as_str() {
                 return Err(
@@ -709,7 +717,10 @@ fn validate_validator_admission_control_group(
     label: &str,
     control: &ValidatorAdmissionControlGroup,
 ) -> Result<(), String> {
-    validate_node_id(&format!("validator admission {label} control id"), &control.validator_id)?;
+    validate_node_id(
+        &format!("validator admission {label} control id"),
+        &control.validator_id,
+    )?;
     validate_node_id(
         &format!("validator admission {label} operator group"),
         &control.operator_group,

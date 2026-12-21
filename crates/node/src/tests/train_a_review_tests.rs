@@ -12,8 +12,8 @@ use postfiat_execution::{
 use postfiat_types::{
     nft_id, Account, GovernanceAmendment, NftBurnOperation, NftMintOperation,
     NftTransactionOperation, OfferPruneIneligibleOperation, OfferTransactionOperation,
-    SignedNftTransaction, SignedOfferTransaction, UnsignedNftTransaction,
-    UnsignedOfferTransaction, ADDRESS_NAMESPACE, GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+    SignedNftTransaction, SignedOfferTransaction, UnsignedNftTransaction, UnsignedOfferTransaction,
+    ADDRESS_NAMESPACE, GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT, NFT_BURN_TRANSACTION_KIND,
     NFT_COLLECTION_FLAG_BURN_LOCKED, NFT_FLAG_ISSUER_BURNABLE, NFT_FLAG_TRANSFERABLE,
@@ -53,12 +53,10 @@ fn signed_offer_prune(
         source: address.clone(),
         fee: 100_000,
         sequence,
-        operation: OfferTransactionOperation::OfferPruneIneligible(
-            OfferPruneIneligibleOperation {
-                pruner: address.clone(),
-                offer_ids: vec!["ab".repeat(48)],
-            },
-        ),
+        operation: OfferTransactionOperation::OfferPruneIneligible(OfferPruneIneligibleOperation {
+            pruner: address.clone(),
+            offer_ids: vec!["ab".repeat(48)],
+        }),
     };
     let signature = ml_dsa_65_sign(&key.private_key, &unsigned.signing_bytes()).expect("sign");
     let account = Account {
@@ -89,8 +87,7 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
     let mut genesis = Genesis::for_new_chain("postfiat-train-a-ratify", 1);
     // Let governance activate sound circuits at height 10 on this pre-cutover chain.
     genesis.asset_orchard_sound_circuits_v1_activation_height = None;
-    init_with_genesis(dir.clone(), "validator-0".to_string(), genesis)
-        .expect("initialize store");
+    init_with_genesis(dir.clone(), "validator-0".to_string(), genesis).expect("initialize store");
     let store = NodeStore::new(&dir);
     let genesis = store.read_genesis().expect("read genesis");
     let ratify = |kind: &str, value: u32, file: &str| {
@@ -121,7 +118,8 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
             ratify(kind, 0, "zero.json").is_err(),
             "{kind} must refuse a zero activation height"
         );
-        let amendment = ratify(kind, 10, "ten.json").unwrap_or_else(|error| panic!("{kind}: {error}"));
+        let amendment =
+            ratify(kind, 10, "ten.json").unwrap_or_else(|error| panic!("{kind}: {error}"));
         let batch = build_governance_action_batch(&genesis, vec![amendment.clone()], Vec::new())
             .expect("certified governance batch");
 
@@ -129,16 +127,25 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
         for block_height in [10, 11] {
             let mut governance = store.read_governance().expect("read governance");
             let mut ledger = store.read_ledger().expect("read ledger");
-            let receipts =
-                execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, block_height);
-            assert!(!receipts[0].accepted, "{kind} at {block_height}: {receipts:?}");
+            let receipts = execute_governance_batch(
+                &mut governance,
+                Some(&mut ledger),
+                None,
+                &batch,
+                block_height,
+            );
+            assert!(
+                !receipts[0].accepted,
+                "{kind} at {block_height}: {receipts:?}"
+            );
             assert!(receipts[0].code.starts_with("invalid_"), "{receipts:?}");
             assert_eq!(governance_amendment_current_value(&governance, kind), 0);
         }
 
         let mut governance = store.read_governance().expect("read governance");
         let mut ledger = store.read_ledger().expect("read ledger");
-        let receipts = execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 1);
+        let receipts =
+            execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 1);
         assert!(receipts[0].accepted, "{kind}: {receipts:?}");
         assert_eq!(governance_amendment_current_value(&governance, kind), 10);
         let compatibility =
@@ -258,8 +265,8 @@ fn review_nft_tx(
         sequence,
         operation,
     };
-    let signature = ml_dsa_65_sign(&key.keypair.private_key, &unsigned.signing_bytes())
-        .expect("sign nft tx");
+    let signature =
+        ml_dsa_65_sign(&key.keypair.private_key, &unsigned.signing_bytes()).expect("sign nft tx");
     SignedNftTransaction {
         unsigned,
         algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
@@ -268,7 +275,13 @@ fn review_nft_tx(
     }
 }
 
-fn review_mint(issuer: &ReviewKey, owner: &str, serial: u64, flags: u32, collection_flags: u32) -> NftTransactionOperation {
+fn review_mint(
+    issuer: &ReviewKey,
+    owner: &str,
+    serial: u64,
+    flags: u32,
+    collection_flags: u32,
+) -> NftTransactionOperation {
     NftTransactionOperation::NftMint(NftMintOperation {
         issuer: issuer.address.clone(),
         collection_id: "COL".to_string(),
@@ -317,7 +330,9 @@ fn store_with_train_a_active(label: &str) -> (PathBuf, NodeStore, Genesis) {
             paused: false,
         });
     }
-    store.write_governance(&governance).expect("write governance");
+    store
+        .write_governance(&governance)
+        .expect("write governance");
     let mut tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis).expect("read tip");
     tip.height = 5;
     store.write_chain_tip(&tip).expect("write tip");
@@ -347,8 +362,9 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
     ]);
     // An open native-PFT offer of `owner` that has expired: prunable once the
     // gate is active.
-    let quote_asset = postfiat_types::AssetDefinition::new(&genesis.chain_id, &issuer.address, "RVW", 1, 6)
-        .expect("quote asset");
+    let quote_asset =
+        postfiat_types::AssetDefinition::new(&genesis.chain_id, &issuer.address, "RVW", 1, 6)
+            .expect("quote asset");
     let offer = postfiat_types::Offer::new(
         &genesis.chain_id,
         owner.address.clone(),
@@ -371,11 +387,14 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
     let offer_id = offer.offer_id.clone();
     ledger.offers.push(offer);
     let prune_key = ml_dsa_65_keygen_from_seed(&[84; 32]);
-    if let OfferTransactionOperation::OfferPruneIneligible(operation) = &mut prune.unsigned.operation {
+    if let OfferTransactionOperation::OfferPruneIneligible(operation) =
+        &mut prune.unsigned.operation
+    {
         operation.offer_ids = vec![offer_id];
     }
     prune.signature_hex = bytes_to_hex(
-        &ml_dsa_65_sign(&prune_key.private_key, &prune.unsigned.signing_bytes()).expect("re-sign prune"),
+        &ml_dsa_65_sign(&prune_key.private_key, &prune.unsigned.signing_bytes())
+            .expect("re-sign prune"),
     );
     // An issuer-burnable NFT minted under the new rules.
     let mint = review_nft_tx(
@@ -383,7 +402,13 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         &issuer,
         1,
         NFT_MINT_TRANSACTION_KIND,
-        review_mint(&issuer, &issuer.address, 1, NFT_FLAG_TRANSFERABLE | NFT_FLAG_ISSUER_BURNABLE, 0),
+        review_mint(
+            &issuer,
+            &issuer.address,
+            1,
+            NFT_FLAG_TRANSFERABLE | NFT_FLAG_ISSUER_BURNABLE,
+            0,
+        ),
     );
     let minted =
         execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &mint, 6, compatibility);
@@ -442,14 +467,19 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         compatibility,
     );
     assert_eq!(block.code, "nft_unsolicited_permanent_lock_forbidden");
-    let error = submit_signed_nft_transaction_json_to_mempool(SignedNftTransactionJsonSubmitOptions {
-        data_dir: dir.clone(),
-        signed_nft_transaction_json: serde_json::to_string(&spam).expect("encode spam"),
-    })
-    .expect_err("the block's refusal is an admission refusal");
+    let error =
+        submit_signed_nft_transaction_json_to_mempool(SignedNftTransactionJsonSubmitOptions {
+            data_dir: dir.clone(),
+            signed_nft_transaction_json: serde_json::to_string(&spam).expect("encode spam"),
+        })
+        .expect_err("the block's refusal is an admission refusal");
     assert!(
-        error.to_string().contains("nft_unsolicited_permanent_lock_forbidden")
-            || error.to_string().contains("burn-locked and non-transferable"),
+        error
+            .to_string()
+            .contains("nft_unsolicited_permanent_lock_forbidden")
+            || error
+                .to_string()
+                .contains("burn-locked and non-transferable"),
         "{error}"
     );
 
@@ -583,13 +613,13 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         compatibility,
     );
     assert_eq!(block.code, "asset_gate_sender_ineligible");
-    let error =
-        submit_signed_escrow_transaction_json_to_mempool(SignedEscrowTransactionJsonSubmitOptions {
+    let error = submit_signed_escrow_transaction_json_to_mempool(
+        SignedEscrowTransactionJsonSubmitOptions {
             data_dir: dir.clone(),
-            signed_escrow_transaction_json: serde_json::to_string(refused)
-                .expect("encode finish"),
-        })
-        .expect_err("the block's escrow refusal is an admission refusal");
+            signed_escrow_transaction_json: serde_json::to_string(refused).expect("encode finish"),
+        },
+    )
+    .expect_err("the block's escrow refusal is an admission refusal");
     assert!(
         error.to_string().contains("asset_gate_sender_ineligible")
             || error.to_string().contains("not eligible"),
@@ -608,22 +638,24 @@ fn asset_fee_quote_includes_the_implicit_line_fee_after_the_asset_gate() {
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
     let issuer = review_key(91);
     let recipient = review_key(92);
-    let asset = postfiat_types::AssetDefinition::new(&genesis.chain_id, &issuer.address, "QTE", 1, 6)
-        .expect("asset");
+    let asset =
+        postfiat_types::AssetDefinition::new(&genesis.chain_id, &issuer.address, "QTE", 1, 6)
+            .expect("asset");
     let mut ledger = store.read_ledger().expect("read ledger");
     ledger
         .accounts
         .extend([review_account(&issuer), review_account(&recipient)]);
     ledger.asset_definitions.push(asset.clone());
     store.write_ledger(&ledger).expect("write ledger");
-    let operation =
-        postfiat_types::AssetTransactionOperation::IssuedPayment(postfiat_types::IssuedPaymentOperation {
+    let operation = postfiat_types::AssetTransactionOperation::IssuedPayment(
+        postfiat_types::IssuedPaymentOperation {
             from: issuer.address.clone(),
             to: recipient.address.clone(),
             asset_id: asset.asset_id.clone(),
             issuer: issuer.address.clone(),
             amount: 1,
-        });
+        },
+    );
     let quote = asset_fee_quote(AssetFeeQuoteOptions {
         data_dir: dir.clone(),
         source: issuer.address.clone(),

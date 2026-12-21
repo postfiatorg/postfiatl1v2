@@ -1664,7 +1664,11 @@ mod tests {
             );
             assert_eq!(
                 compute_portfolio_floor_value_usd_e8(333, 1, 1_000, rounding).unwrap(),
-                if rounding == RequirementRounding::Legacy { 0 } else { 1 }
+                if rounding == RequirementRounding::Legacy {
+                    0
+                } else {
+                    1
+                }
             );
             let params = AlignmentReserveParams {
                 policy_min_usd_e8: 0,

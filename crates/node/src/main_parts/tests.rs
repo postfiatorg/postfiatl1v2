@@ -19,14 +19,12 @@ include!("tests/quorum_delivery_six_validator_tests.rs");
 
 #[test]
 fn fastpay_recovery_governance_commands_reach_their_cli_handler() {
-    let bootstrap = run_cli(vec![
-        "fastpay-recovery-governance-bootstrap".to_string(),
-    ])
-    .expect_err("missing bootstrap flags must fail");
+    let bootstrap = run_cli(vec!["fastpay-recovery-governance-bootstrap".to_string()])
+        .expect_err("missing bootstrap flags must fail");
     assert_eq!(bootstrap, "missing --validators");
 
     let assemble = run_cli(vec![
-        "fastpay-recovery-governance-bootstrap-assemble".to_string(),
+        "fastpay-recovery-governance-bootstrap-assemble".to_string()
     ])
     .expect_err("missing assembly flags must fail");
     assert_eq!(assemble, "missing --payload-file");
@@ -79,7 +77,10 @@ fn fastpay_recovery_governance_commands_reach_their_cli_handler() {
     assert_eq!(control, "--epoch must be a u64");
     for (command, missing) in [
         ("fastswap-control-vote-sign", "missing --control-file"),
-        ("fastlane-submission-fee-sign", "missing --fastlane-primary-file"),
+        (
+            "fastlane-submission-fee-sign",
+            "missing --fastlane-primary-file",
+        ),
         ("fastswap-control-assemble", "missing --control-file"),
     ] {
         assert_eq!(run_cli(vec![command.to_string()]).unwrap_err(), missing);
@@ -101,7 +102,10 @@ fn fastswap_store_migrate_reaches_its_offline_handler() {
     ));
     let data = data_dir.to_str().expect("utf-8 path");
     let missing = run_cli(args(&["--data-dir", data, "--dry-run"])).unwrap_err();
-    assert!(missing.starts_with("fastswap-store-migrate refused:"), "{missing}");
+    assert!(
+        missing.starts_with("fastswap-store-migrate refused:"),
+        "{missing}"
+    );
     std::fs::create_dir_all(data_dir.join("fastswap-v1")).expect("store dir");
     run_cli(args(&["--data-dir", data, "--dry-run"])).expect("dry run of an empty store");
     run_cli(args(&["--data-dir", data])).expect("nothing to convert");
@@ -161,9 +165,8 @@ fn storage_activation_and_cancellation_commands_reach_their_cli_handlers() {
         .expect_err("missing activation ID must fail in the command handler");
     assert_eq!(cancellation_template, "missing --activation-id");
 
-    let cancellation_authorize =
-        run_cli(vec!["storage-cancellation-ratify".to_string()])
-            .expect_err("missing cancellation record must fail in the command handler");
+    let cancellation_authorize = run_cli(vec!["storage-cancellation-ratify".to_string()])
+        .expect_err("missing cancellation record must fail in the command handler");
     assert_eq!(cancellation_authorize, "missing --record-file");
 
     let cancellation_batch = run_cli(vec!["storage-cancellation-batch".to_string()])
@@ -414,8 +417,7 @@ mod replicated_state_activation_cli_tests {
 }
 
 #[cfg(test)]
-mod market_ops_replay_cli_tests {
-}
+mod market_ops_replay_cli_tests {}
 
 #[test]
 fn operator_attestation_commands_reach_their_cli_handler() {
@@ -771,12 +773,9 @@ fn cli_init_and_faucet_release_gate_behave_as_specified() {
     {
         assert!(FAUCET_USAGE_LINE.contains("postfiat-node faucet"));
         assert!(TRANSFER_USAGE_LINES.contains("[--key-file PATH]"));
-        let missing_val = parse_transfer_key_file(
-            &["--key-file".to_string()],
-            "batch-transfer",
-            &data_dir,
-        )
-        .expect_err("--key-file without value must fail in debug builds");
+        let missing_val =
+            parse_transfer_key_file(&["--key-file".to_string()], "batch-transfer", &data_dir)
+                .expect_err("--key-file without value must fail in debug builds");
         assert!(missing_val.contains("missing value for --key-file"));
     }
 

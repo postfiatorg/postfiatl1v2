@@ -127,7 +127,10 @@ fn owned_objects_cursor_pages_300_objects_by_128_exactly_once_in_order() {
         limit: Some(128),
         ..options(&data_dir, &owner)
     });
-    let sizes = pages.iter().map(|page| page.objects.len()).collect::<Vec<_>>();
+    let sizes = pages
+        .iter()
+        .map(|page| page.objects.len())
+        .collect::<Vec<_>>();
     assert_eq!(sizes, vec![128, 128, 44]);
     assert_eq!(rows_of(&pages), expected);
     let total = expected.iter().map(|object| object.value).sum::<u64>();
@@ -136,8 +139,16 @@ fn owned_objects_cursor_pages_300_objects_by_128_exactly_once_in_order() {
         assert_eq!(page.object_count, page.objects.len() as u64);
         assert_eq!(page.truncated, index < 2);
         assert_eq!(page.next_cursor.is_some(), index < 2);
-        assert_eq!((page.height, page.state_root.as_str()), (40, "bb".repeat(48).as_str()));
-        assert_eq!(page.cursor, (index > 0).then(|| pages[index - 1].next_cursor.clone()).flatten());
+        assert_eq!(
+            (page.height, page.state_root.as_str()),
+            (40, "bb".repeat(48).as_str())
+        );
+        assert_eq!(
+            page.cursor,
+            (index > 0)
+                .then(|| pages[index - 1].next_cursor.clone())
+                .flatten()
+        );
     }
     assert!(pages[2].next_cursor.is_none());
 }
@@ -176,7 +187,10 @@ fn owned_objects_byte_bound_ends_pages_early_and_keeps_every_object() {
     .expect("keyless page");
     assert_eq!(page.objects.len(), 300);
     assert!(page.next_cursor.is_none() && page.owner_keys_omitted);
-    assert!(page.objects.iter().all(|row| row.owner_pubkey_hex.is_none()));
+    assert!(page
+        .objects
+        .iter()
+        .all(|row| row.owner_pubkey_hex.is_none()));
     assert!(compact_len(&page) < 64 * 1024);
     let json = serde_json::to_value(&page).expect("json");
     assert!(json["objects"][0].get("owner_pubkey_hex").is_none());
@@ -211,7 +225,9 @@ fn owned_objects_continuation_across_a_new_height_and_view_is_refused() {
     );
     let pages = read_all(base);
     assert!(pages.iter().all(|page| page.height == 41));
-    assert!(pages.iter().all(|page| page.view_digest == pages[0].view_digest));
+    assert!(pages
+        .iter()
+        .all(|page| page.view_digest == pages[0].view_digest));
     assert_ne!(pages[0].view_digest, first.view_digest);
     assert_eq!(pages[0].total_value, first.total_value + late.value);
     assert_eq!(rows_of(&pages).last().expect("row").id, late.id);
@@ -312,8 +328,12 @@ fn owned_objects_default_call_answers_as_before() {
         "total_value": 21,
         "objects": objects,
     });
-    let added = ["cursor", "next_cursor", "height", "state_root"]
-        .map(|key| json.as_object_mut().expect("object").remove(key).expect(key));
+    let added = ["cursor", "next_cursor", "height", "state_root"].map(|key| {
+        json.as_object_mut()
+            .expect("object")
+            .remove(key)
+            .expect(key)
+    });
     let view = json.as_object_mut().expect("object").remove("view_digest");
     assert_eq!(view.and_then(|v| v.as_str().map(str::len)), Some(64));
     assert_eq!(json, before);
@@ -394,7 +414,9 @@ fn owned_objects_continuation_after_a_same_tip_change_is_refused() {
     let first = owned_objects(base.clone()).expect("first page");
     assert_eq!(first.objects[0].id, numbered(1).id);
     assert_eq!(first.total_value, 30);
-    ledger.owned_objects.retain(|object| object.id != numbered(1).id);
+    ledger
+        .owned_objects
+        .retain(|object| object.id != numbered(1).id);
     ledger.owned_objects.push(numbered(4));
     store.write_ledger(&ledger).expect("ledger");
     let refused = owned_objects(OwnedObjectsOptions {
@@ -409,7 +431,10 @@ fn owned_objects_continuation_after_a_same_tip_change_is_refused() {
         Some(OWNED_OBJECTS_VIEW_CHANGED)
     );
     let again = owned_objects(base).expect("restarted first page");
-    assert_eq!((again.height, &again.state_root), (first.height, &first.state_root));
+    assert_eq!(
+        (again.height, &again.state_root),
+        (first.height, &first.state_root)
+    );
     assert_eq!(again.total_value, 30);
     assert_eq!(again.objects[0].id, numbered(2).id);
 }
@@ -441,7 +466,10 @@ fn owned_objects_continuation_across_a_real_fastpay_apply_is_refused() {
         cursor: Some(cursor),
         ..base.clone()
     };
-    assert_eq!(owned_objects(continued.clone()).expect("same view").objects, before.objects);
+    assert_eq!(
+        owned_objects(continued.clone()).expect("same view").objects,
+        before.objects
+    );
     owned_apply_v3(
         NodeOptions {
             data_dir: dirs[0].clone(),
@@ -451,10 +479,15 @@ fn owned_objects_continuation_across_a_real_fastpay_apply_is_refused() {
     )
     .expect("FastPay apply");
     let after = owned_objects(base).expect("after");
-    assert_eq!((after.height, &after.state_root), (before.height, &before.state_root));
+    assert_eq!(
+        (after.height, &after.state_root),
+        (before.height, &before.state_root)
+    );
     assert_eq!((after.object_count, after.total_value), (0, 0));
     assert_ne!(after.view_digest, before.view_digest);
-    let refused = owned_objects(continued).expect_err("view changed").to_string();
+    let refused = owned_objects(continued)
+        .expect_err("view changed")
+        .to_string();
     assert_eq!(
         owned_objects_error_code(&refused),
         Some(OWNED_OBJECTS_VIEW_CHANGED)

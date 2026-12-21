@@ -22,7 +22,14 @@ fn export_tx_from(
     recipient: &str,
     sender: &str,
 ) -> SignedAssetTransaction {
-    export_tx_at(chain, lane_id, amount, recipient, sender, faucet_sequence(chain))
+    export_tx_at(
+        chain,
+        lane_id,
+        amount,
+        recipient,
+        sender,
+        faucet_sequence(chain),
+    )
 }
 
 /// `export_tx_from` at an explicit faucet `sequence`.
@@ -47,12 +54,14 @@ fn export_tx_at(
         source: faucet.address.clone(),
         fee: 1_000,
         sequence,
-        operation: AssetTransactionOperation::ExternalLaneExportV1(postfiat_types::ExternalLaneExportOperationV1 {
-            sender: sender.to_string(),
-            lane_id: lane_id.to_string(),
-            amount_atoms: amount,
-            base_recipient: recipient.to_string(),
-        }),
+        operation: AssetTransactionOperation::ExternalLaneExportV1(
+            postfiat_types::ExternalLaneExportOperationV1 {
+                sender: sender.to_string(),
+                lane_id: lane_id.to_string(),
+                amount_atoms: amount,
+                base_recipient: recipient.to_string(),
+            },
+        ),
     };
     let private_key = hex_to_bytes(&faucet.private_key_hex).expect("key bytes");
     let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
@@ -66,7 +75,12 @@ fn export_tx_at(
 
 /// Refused with `code` at mempool admission, batch building and execution,
 /// with the ledger, the mempool and the chain tip unchanged.
-fn refused_at_every_entry_point(chain: &Chain, tx: &SignedAssetTransaction, code: &str, label: &str) {
+fn refused_at_every_entry_point(
+    chain: &Chain,
+    tx: &SignedAssetTransaction,
+    code: &str,
+    label: &str,
+) {
     let store = NodeStore::new(&chain.data_dir);
     let ledger_before = store.read_ledger().expect("ledger");
     let mempool_before = store.read_mempool().expect("mempool");
@@ -100,7 +114,12 @@ fn refused_at_every_entry_point(chain: &Chain, tx: &SignedAssetTransaction, code
 #[test]
 fn external_lane_export_is_refused_until_it_is_built() {
     let chain = lane_chain("export-refused");
-    let tx = export_tx(&chain, "base-erc20", ACCOUNT_RESERVE + 1_000, &base_recipient());
+    let tx = export_tx(
+        &chain,
+        "base-erc20",
+        ACCOUNT_RESERVE + 1_000,
+        &base_recipient(),
+    );
     refused_at_every_entry_point(&chain, &tx, "external_lane_export_not_supported", "export");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -108,7 +127,12 @@ fn external_lane_export_is_refused_until_it_is_built() {
 #[test]
 fn external_lane_export_refuses_an_unknown_lane_and_the_lock_as_recipient() {
     let chain = lane_chain("export-lane-and-lock");
-    let unknown = export_tx(&chain, "base-erc21", ACCOUNT_RESERVE + 1_000, &base_recipient());
+    let unknown = export_tx(
+        &chain,
+        "base-erc21",
+        ACCOUNT_RESERVE + 1_000,
+        &base_recipient(),
+    );
     refused_at_every_entry_point(
         &chain,
         &unknown,
@@ -122,7 +146,12 @@ fn external_lane_export_refuses_an_unknown_lane_and_the_lock_as_recipient() {
         "external_lane_export_recipient_is_lock",
         "to-lock",
     );
-    let to_token = export_tx(&chain, "base-erc20", ACCOUNT_RESERVE + 1_000, &format!("0x{}", "2b".repeat(20)));
+    let to_token = export_tx(
+        &chain,
+        "base-erc20",
+        ACCOUNT_RESERVE + 1_000,
+        &format!("0x{}", "2b".repeat(20)),
+    );
     refused_at_every_entry_point(
         &chain,
         &to_token,
@@ -136,7 +165,9 @@ fn external_lane_export_refuses_an_unknown_lane_and_the_lock_as_recipient() {
 fn external_lane_export_shape_refusals_reach_mempool_admission() {
     let chain = lane_chain("export-shape");
     let store = NodeStore::new(&chain.data_dir);
-    let sender = read_transfer_key_file(&chain.data_dir, None).expect("faucet key").address;
+    let sender = read_transfer_key_file(&chain.data_dir, None)
+        .expect("faucet key")
+        .address;
     let sequence = |ledger: &LedgerState| ledger.account(&sender).expect("sender account").sequence;
     let tip = || {
         let status = crate::status(NodeOptions {
@@ -156,7 +187,12 @@ fn external_lane_export_shape_refusals_reach_mempool_admission() {
         ),
         (
             "zero-recipient",
-            export_tx(&chain, "base-erc20", 1_000, &format!("0x{}", "00".repeat(20))),
+            export_tx(
+                &chain,
+                "base-erc20",
+                1_000,
+                &format!("0x{}", "00".repeat(20)),
+            ),
             "zero address",
         ),
         (
@@ -196,7 +232,12 @@ fn external_lane_export_in_a_block_burns_the_fee_only_after_fee_activation() {
     let store = NodeStore::new(&chain.data_dir);
     let ledger = store.read_ledger().expect("ledger");
     let height = tip_height(&chain) + 1;
-    let export = export_tx(&chain, "base-erc20", ACCOUNT_RESERVE + 1_000, &base_recipient());
+    let export = export_tx(
+        &chain,
+        "base-erc20",
+        ACCOUNT_RESERVE + 1_000,
+        &base_recipient(),
+    );
     let payer = export.unsigned.source.clone();
     let mut batch = TransactionBatch::new("export-fee", Vec::new());
     batch.asset_transactions.push(export);
@@ -216,19 +257,31 @@ fn external_lane_export_in_a_block_burns_the_fee_only_after_fee_activation() {
         let compatibility =
             asset_execution_compatibility_for_genesis_and_governance(&chain.genesis, &governance);
         let mut after = ledger.clone();
-        let receipts =
-            execute_transparent_batch(&chain.genesis, &governance, &mut after, &batch, height, compatibility);
+        let receipts = execute_transparent_batch(
+            &chain.genesis,
+            &governance,
+            &mut after,
+            &batch,
+            height,
+            compatibility,
+        );
         assert_eq!(
             (receipts[0].code.as_str(), receipts[0].fee_burned),
             (code, burned),
             "{receipts:?}"
         );
-        let (was, now) = (ledger.account(&payer).expect("payer"), after.account(&payer).expect("payer"));
+        let (was, now) = (
+            ledger.account(&payer).expect("payer"),
+            after.account(&payer).expect("payer"),
+        );
         assert_eq!(now.balance, was.balance - burned, "{code}");
         assert_eq!(now.sequence, was.sequence + u64::from(burned > 0), "{code}");
         // Only the payer's account moved; the lanes and everything else are
         // as before.
-        assert_eq!(after.external_lanes, ledger.external_lanes, "{code}: lane changed");
+        assert_eq!(
+            after.external_lanes, ledger.external_lanes,
+            "{code}: lane changed"
+        );
         let mut expected = ledger.clone();
         let index = expected
             .accounts
@@ -254,7 +307,9 @@ fn export_chain(label: &str) -> Chain {
 /// Exports enabled, with consensus v2 and the export root from `height`.
 fn export_chain_from(label: &str, height: u64) -> Chain {
     lane_chain_with_genesis(label, 86_400, Some(height), 4, |genesis| {
-        genesis.external_lanes.as_mut().expect("lanes")[0].policy.exports_enabled = true;
+        genesis.external_lanes.as_mut().expect("lanes")[0]
+            .policy
+            .exports_enabled = true;
         genesis.external_lane_export_root_activation_height = Some(height);
     })
 }
@@ -266,7 +321,11 @@ fn released_export_chain(label: &str, amount: u64) -> Chain {
 
 fn released_export_chain_from(label: &str, amount: u64, height: u64) -> Chain {
     let chain = export_chain_from(label, height);
-    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, amount, 1), "release");
+    let receipt = admit_and_apply(
+        &chain,
+        &release_tx(&chain, "base-erc20", 1, amount, 1),
+        "release",
+    );
     assert!(receipt.accepted, "{receipt:?}");
     chain
 }
@@ -288,7 +347,12 @@ fn export_page(data_dir: &Path, cursor: Option<u64>, limit: Option<usize>) -> Ex
 fn external_lane_export_with_no_releases_yet_is_refused_everywhere() {
     let chain = export_chain("export-unreleased");
     let tx = export_tx(&chain, "base-erc20", 1, &base_recipient());
-    refused_at_every_entry_point(&chain, &tx, postfiat_types::EXTERNAL_LANE_EXPORT_ABOVE_RELEASED, "unreleased");
+    refused_at_every_entry_point(
+        &chain,
+        &tx,
+        postfiat_types::EXTERNAL_LANE_EXPORT_ABOVE_RELEASED,
+        "unreleased",
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -301,17 +365,27 @@ fn external_lane_release_then_export_conserves_native_supply() {
     let chain = released_export_chain("export-conserves", released);
     let store = NodeStore::new(&chain.data_dir);
     let supply = |store: &NodeStore| {
-        native_pft_live_total(&store.read_ledger().expect("ledger"), &store.read_shielded().expect("shielded"))
-            .expect("live")
+        native_pft_live_total(
+            &store.read_ledger().expect("ledger"),
+            &store.read_shielded().expect("shielded"),
+        )
+        .expect("live")
     };
-    let sender = read_transfer_key_file(&chain.data_dir, None).expect("faucet key").address;
+    let sender = read_transfer_key_file(&chain.data_dir, None)
+        .expect("faucet key")
+        .address;
     let ledger_before = store.read_ledger().expect("ledger");
     let lane_remainder_before = lane_info(&chain.data_dir).remainder_atoms;
     let live_before = supply(&store);
 
     // One atom above released - exported is refused with nothing changed.
     let above = export_tx(&chain, "base-erc20", released + 1, &base_recipient());
-    refused_at_every_entry_point(&chain, &above, postfiat_types::EXTERNAL_LANE_EXPORT_ABOVE_RELEASED, "above");
+    refused_at_every_entry_point(
+        &chain,
+        &above,
+        postfiat_types::EXTERNAL_LANE_EXPORT_ABOVE_RELEASED,
+        "above",
+    );
 
     // Exactly released - exported is accepted.
     let first = 400;
@@ -329,7 +403,10 @@ fn external_lane_release_then_export_conserves_native_supply() {
         ledger_before.account(&sender).expect("sender").balance - released - burned
     );
     let info = export_page(&chain.data_dir, None, None);
-    assert_eq!((info.state.exported_atoms, info.state.next_export_nonce), (released, 2));
+    assert_eq!(
+        (info.state.exported_atoms, info.state.next_export_nonce),
+        (released, 2)
+    );
     assert_eq!(info.remainder_atoms, lane_remainder_before + released);
     assert_eq!(info.remainder_atoms, LANE_RESERVED_ATOMS);
     // The live total counts the lane remainder: only the fees left it.
@@ -338,7 +415,10 @@ fn external_lane_release_then_export_conserves_native_supply() {
     // The packets, newest first, with their digest and commitments.
     assert_eq!((info.export_count, info.pruned_export_count), (2, 0));
     assert_eq!(info.export_history_root, info.state.export_history_root);
-    assert!(info.state.exports.is_empty(), "packets are paged, not in the state");
+    assert!(
+        info.state.exports.is_empty(),
+        "packets are paged, not in the state"
+    );
     assert_eq!(info.exports.len(), 2);
     let newest = &info.exports[0];
     assert_eq!(newest.packet.export_nonce, 1);
@@ -346,21 +426,35 @@ fn external_lane_release_then_export_conserves_native_supply() {
     assert_eq!(newest.packet.sender, sender);
     assert_eq!(newest.packet.base_recipient, base_recipient());
     assert_eq!(newest.packet.exported_at_height, tip_height(&chain));
-    assert_eq!(newest.packet.tx_id, postfiat_execution::asset_transaction_tx_id(&tx));
+    assert_eq!(
+        newest.packet.tx_id,
+        postfiat_execution::asset_transaction_tx_id(&tx)
+    );
     assert_eq!(
         newest.packet_digest,
-        format!("0x{}", bytes_to_hex(&newest.packet.digest().expect("digest")))
+        format!(
+            "0x{}",
+            bytes_to_hex(&newest.packet.digest().expect("digest"))
+        )
     );
     assert_eq!(
         newest.withdrawal_id_commitment,
         format!(
             "0x{}",
-            bytes_to_hex(&newest.packet.withdrawal_id_commitment(&chain.genesis.chain_id).expect("commitment"))
+            bytes_to_hex(
+                &newest
+                    .packet
+                    .withdrawal_id_commitment(&chain.genesis.chain_id)
+                    .expect("commitment")
+            )
         )
     );
     assert_eq!(
         newest.burn_tx_commitment,
-        format!("0x{}", bytes_to_hex(&newest.packet.burn_tx_commitment(&chain.genesis.chain_id)))
+        format!(
+            "0x{}",
+            bytes_to_hex(&newest.packet.burn_tx_commitment(&chain.genesis.chain_id))
+        )
     );
     let page = export_page(&chain.data_dir, None, Some(1));
     assert_eq!(page.exports.len(), 1);
@@ -371,7 +465,12 @@ fn external_lane_release_then_export_conserves_native_supply() {
 
     // Nothing more to take back: one atom is refused.
     let empty = export_tx(&chain, "base-erc20", 1, &base_recipient());
-    refused_at_every_entry_point(&chain, &empty, postfiat_types::EXTERNAL_LANE_EXPORT_ABOVE_RELEASED, "drained");
+    refused_at_every_entry_point(
+        &chain,
+        &empty,
+        postfiat_types::EXTERNAL_LANE_EXPORT_ABOVE_RELEASED,
+        "drained",
+    );
 
     // The per-block conservation check holds over the replay from genesis.
     verify_blocks(NodeOptions {
@@ -388,7 +487,11 @@ fn frozen_export_chain(label: &str) -> Chain {
         policy.settlement.as_mut().unwrap().export_freeze_height = Some(4);
         genesis.external_lane_export_root_activation_height = Some(4);
     });
-    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1), "release");
+    let receipt = admit_and_apply(
+        &chain,
+        &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1),
+        "release",
+    );
     assert!(receipt.accepted, "{receipt:?}");
     govern_release_cap(&chain, 0);
     chain
@@ -407,21 +510,45 @@ fn external_lane_export_is_halted_under_the_independent_freeze() {
     let mempool_before = store.read_mempool().expect("mempool");
     let tip_before = tip_height(&chain);
     let tx = export_tx(&chain, "base-erc20", 1, &base_recipient());
-    refused_everywhere(&chain, &tx, postfiat_types::EXTERNAL_LANE_EXPORT_HALTED, "halted");
+    refused_everywhere(
+        &chain,
+        &tx,
+        postfiat_types::EXTERNAL_LANE_EXPORT_HALTED,
+        "halted",
+    );
     // The lane and lock-address checks still come first.
     let to_lock = export_tx(&chain, "base-erc20", 1, LANE_LOCK);
-    refused_everywhere(&chain, &to_lock, "external_lane_export_recipient_is_lock", "halted-lock");
+    refused_everywhere(
+        &chain,
+        &to_lock,
+        "external_lane_export_recipient_is_lock",
+        "halted-lock",
+    );
     let unknown = export_tx(&chain, "base-erc21", 1, &base_recipient());
-    refused_everywhere(&chain, &unknown, postfiat_types::EXTERNAL_LANE_NOT_CONFIGURED, "halted-lane");
+    refused_everywhere(
+        &chain,
+        &unknown,
+        postfiat_types::EXTERNAL_LANE_NOT_CONFIGURED,
+        "halted-lane",
+    );
     assert_eq!(store.read_ledger().expect("ledger"), ledger_before);
     assert_eq!(store.read_mempool().expect("mempool"), mempool_before);
     assert_eq!(tip_height(&chain), tip_before);
 
     // The bare library can enforce the independent genesis freeze directly.
     let mut ledger = ledger_before.clone();
-    let receipt = postfiat_execution::execute_asset_transaction(&chain.genesis, &mut ledger, &tx, tip_before + 1);
+    let receipt = postfiat_execution::execute_asset_transaction(
+        &chain.genesis,
+        &mut ledger,
+        &tx,
+        tip_before + 1,
+    );
     assert!(!receipt.accepted, "{receipt:?}");
-    assert_eq!(receipt.code, postfiat_types::EXTERNAL_LANE_EXPORT_HALTED, "{receipt:?}");
+    assert_eq!(
+        receipt.code,
+        postfiat_types::EXTERNAL_LANE_EXPORT_HALTED,
+        "{receipt:?}"
+    );
     assert_eq!(ledger, ledger_before, "the bare entry changed the ledger");
 
     // A hand-assembled block carrying the export, executed as certified-block
@@ -429,13 +556,27 @@ fn external_lane_export_is_halted_under_the_independent_freeze() {
     let governance = store.read_governance().expect("governance");
     let mut batch = TransactionBatch::new("export-halted-block", Vec::new());
     batch.asset_transactions.push(tx.clone());
-    let compatibility = asset_execution_compatibility_for_genesis_and_governance(&chain.genesis, &governance);
+    let compatibility =
+        asset_execution_compatibility_for_genesis_and_governance(&chain.genesis, &governance);
     let mut after = ledger_before.clone();
-    let receipts =
-        execute_transparent_batch(&chain.genesis, &governance, &mut after, &batch, tip_before + 1, compatibility);
-    assert_eq!(receipts[0].code, postfiat_types::EXTERNAL_LANE_EXPORT_HALTED, "{receipts:?}");
+    let receipts = execute_transparent_batch(
+        &chain.genesis,
+        &governance,
+        &mut after,
+        &batch,
+        tip_before + 1,
+        compatibility,
+    );
+    assert_eq!(
+        receipts[0].code,
+        postfiat_types::EXTERNAL_LANE_EXPORT_HALTED,
+        "{receipts:?}"
+    );
     assert!(!receipts[0].accepted, "{receipts:?}");
-    assert_eq!(after.external_lanes, ledger_before.external_lanes, "the block moved the lane");
+    assert_eq!(
+        after.external_lanes, ledger_before.external_lanes,
+        "the block moved the lane"
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -444,12 +585,28 @@ fn external_lane_export_is_halted_under_the_independent_freeze() {
 #[test]
 fn external_lane_export_stays_refused_without_the_switch_after_a_release() {
     let chain = lane_chain("export-switch-off");
-    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1), "release");
+    let receipt = admit_and_apply(
+        &chain,
+        &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1),
+        "release",
+    );
     assert!(receipt.accepted, "{receipt:?}");
     let tx = export_tx(&chain, "base-erc20", 1, &base_recipient());
-    refused_at_every_entry_point(&chain, &tx, "external_lane_export_not_supported", "switch-off");
+    refused_at_every_entry_point(
+        &chain,
+        &tx,
+        "external_lane_export_not_supported",
+        "switch-off",
+    );
     let info = export_page(&chain.data_dir, None, None);
-    assert_eq!((info.state.exported_atoms, info.state.next_export_nonce, info.export_count), (0, 0, 0));
+    assert_eq!(
+        (
+            info.state.exported_atoms,
+            info.state.next_export_nonce,
+            info.export_count
+        ),
+        (0, 0, 0)
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -466,14 +623,20 @@ fn external_lane_export_wallet_signer_runs_validate_only() {
         fee: 1_000,
         sequence: 1,
         expected_source: None,
-        operation: AssetTransactionOperation::ExternalLaneExportV1(postfiat_types::ExternalLaneExportOperationV1 {
-            sender: read_transfer_key_file(&chain.data_dir, None).expect("faucet key").address,
-            lane_id: "base-erc20".to_string(),
-            amount_atoms: amount,
-            base_recipient: recipient,
-        }),
+        operation: AssetTransactionOperation::ExternalLaneExportV1(
+            postfiat_types::ExternalLaneExportOperationV1 {
+                sender: read_transfer_key_file(&chain.data_dir, None)
+                    .expect("faucet key")
+                    .address,
+                lane_id: "base-erc20".to_string(),
+                amount_atoms: amount,
+                base_recipient: recipient,
+            },
+        ),
     };
-    let error = wallet_sign_asset_transaction(options(0, base_recipient())).unwrap_err().to_string();
+    let error = wallet_sign_asset_transaction(options(0, base_recipient()))
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("amount_atoms must be positive"), "{error}");
     let error = wallet_sign_asset_transaction(options(1, format!("0x{}", "00".repeat(20))))
         .unwrap_err()
@@ -490,8 +653,14 @@ fn external_lane_export_wallet_signer_runs_validate_only() {
 #[test]
 fn external_lane_export_sender_mismatch_is_refused_as_an_envelope_on_either_lane() {
     for (chain, code) in [
-        (lane_chain("export-sender-off"), "bad_asset_transaction_envelope"),
-        (export_chain("export-sender-on"), "bad_asset_transaction_envelope"),
+        (
+            lane_chain("export-sender-off"),
+            "bad_asset_transaction_envelope",
+        ),
+        (
+            export_chain("export-sender-on"),
+            "bad_asset_transaction_envelope",
+        ),
     ] {
         let tx = export_tx_from(&chain, "base-erc20", 1, &base_recipient(), &chain.recipient);
         let store = NodeStore::new(&chain.data_dir);
@@ -504,15 +673,22 @@ fn external_lane_export_sender_mismatch_is_refused_as_an_envelope_on_either_lane
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("source is not authorized by operation fields"), "{error}");
+        assert!(
+            error.contains("source is not authorized by operation fields"),
+            "{error}"
+        );
         let height = crate::status(NodeOptions {
             data_dir: chain.data_dir.clone(),
         })
         .expect("status")
         .block_height;
         let mut ledger = ledger_before.clone();
-        let receipt =
-            postfiat_execution::execute_asset_transaction(&chain.genesis, &mut ledger, &tx, height + 1);
+        let receipt = postfiat_execution::execute_asset_transaction(
+            &chain.genesis,
+            &mut ledger,
+            &tx,
+            height + 1,
+        );
         assert!(!receipt.accepted, "{receipt:?}");
         assert_eq!(receipt.code, code, "{receipt:?}");
         assert_eq!(ledger, ledger_before, "execution changed the ledger");
@@ -571,7 +747,14 @@ fn export_command(
     recipient: &str,
     dry_run: bool,
 ) -> std::io::Result<crate::ExternalLaneExportReport> {
-    export_command_with_key(chain, chain.data_dir.join(FAUCET_KEY_FILE), lane_id, amount, recipient, dry_run)
+    export_command_with_key(
+        chain,
+        chain.data_dir.join(FAUCET_KEY_FILE),
+        lane_id,
+        amount,
+        recipient,
+        dry_run,
+    )
 }
 
 fn export_command_with_key(
@@ -608,7 +791,10 @@ fn export_command_as(
     })
 }
 
-fn export_status(chain: &Chain, selector: crate::ExternalLaneExportSelector) -> crate::ExternalLaneExportStatusReport {
+fn export_status(
+    chain: &Chain,
+    selector: crate::ExternalLaneExportSelector,
+) -> crate::ExternalLaneExportStatusReport {
     export_status_with(chain, selector, false, None).expect("export status")
 }
 
@@ -642,12 +828,20 @@ fn command_refused_before_signing(
     let mempool_before = store.read_mempool().expect("mempool");
     let tip_before = tip_height(chain);
     for dry_run in [true, false] {
-        let error = export_command_with_key(chain, key_file.clone(), lane_id, amount, recipient, dry_run)
-            .expect_err("refused")
-            .to_string();
-        assert!(error.starts_with(&format!("refused before signing: {code}: ")), "{error}");
+        let error =
+            export_command_with_key(chain, key_file.clone(), lane_id, amount, recipient, dry_run)
+                .expect_err("refused")
+                .to_string();
+        assert!(
+            error.starts_with(&format!("refused before signing: {code}: ")),
+            "{error}"
+        );
     }
-    assert_eq!(store.read_mempool().expect("mempool"), mempool_before, "something was submitted");
+    assert_eq!(
+        store.read_mempool().expect("mempool"),
+        mempool_before,
+        "something was submitted"
+    );
     assert_eq!(store.read_ledger().expect("ledger"), ledger_before);
     assert_eq!(tip_height(chain), tip_before);
     export_command_with_key(chain, key_file, lane_id, amount, recipient, true)
@@ -655,8 +849,21 @@ fn command_refused_before_signing(
         .to_string()
 }
 
-fn faucet_refused(chain: &Chain, lane_id: &str, amount: u64, recipient: &str, code: &str) -> String {
-    command_refused_before_signing(chain, chain.data_dir.join(FAUCET_KEY_FILE), lane_id, amount, recipient, code)
+fn faucet_refused(
+    chain: &Chain,
+    lane_id: &str,
+    amount: u64,
+    recipient: &str,
+    code: &str,
+) -> String {
+    command_refused_before_signing(
+        chain,
+        chain.data_dir.join(FAUCET_KEY_FILE),
+        lane_id,
+        amount,
+        recipient,
+        code,
+    )
 }
 
 /// Proposes a batch from the mempool and applies it.
@@ -700,29 +907,60 @@ fn external_lane_export_command_runs_end_to_end_and_the_status_read_shows_the_pa
     assert!(dry.dry_run && !dry.submitted, "{dry:?}");
     // A dry run signs nothing: no signed transaction, no tx id; the quote
     // carries the unsigned fields.
-    assert_eq!((&dry.signed_asset_transaction, &dry.tx_id), (&None, &None), "{dry:?}");
+    assert_eq!(
+        (&dry.signed_asset_transaction, &dry.tx_id),
+        (&None, &None),
+        "{dry:?}"
+    );
     let quote = dry.quote.as_ref().expect("the dry run prints the quote");
-    assert_eq!((quote.sequence, quote.minimum_fee, quote.source.as_str()), (dry.sequence, dry.fee, dry.sender.as_str()));
+    assert_eq!(
+        (quote.sequence, quote.minimum_fee, quote.source.as_str()),
+        (dry.sequence, dry.fee, dry.sender.as_str())
+    );
     assert!(
         matches!(&quote.operation, AssetTransactionOperation::ExternalLaneExportV1(export)
             if export.amount_atoms == 400 && export.base_recipient == base_recipient()),
         "{quote:?}"
     );
-    assert_eq!(store.read_mempool().expect("mempool"), mempool_before, "the dry run submitted");
+    assert_eq!(
+        store.read_mempool().expect("mempool"),
+        mempool_before,
+        "the dry run submitted"
+    );
     // The key file is never read in a dry run: a path that does not exist
     // still gives a clean dry run.
     let missing_key = chain.data_dir.join("no-such-key.json");
-    let keyless = export_command_as(&chain, missing_key.clone(), Some(dry.sender.clone()), "base-erc20", 400, &base_recipient(), true)
-        .expect("a dry run never opens the key file");
+    let keyless = export_command_as(
+        &chain,
+        missing_key.clone(),
+        Some(dry.sender.clone()),
+        "base-erc20",
+        400,
+        &base_recipient(),
+        true,
+    )
+    .expect("a dry run never opens the key file");
     assert_eq!(keyless, dry);
-    let error = export_command_as(&chain, missing_key, None, "base-erc20", 400, &base_recipient(), true)
-        .unwrap_err()
-        .to_string();
+    let error = export_command_as(
+        &chain,
+        missing_key,
+        None,
+        "base-erc20",
+        400,
+        &base_recipient(),
+        true,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("--sender"), "{error}");
     assert_eq!(export_page(&chain.data_dir, None, None).export_count, 0);
 
-    let report = export_command(&chain, "base-erc20", 400, &base_recipient(), false).expect("export");
-    assert!(report.submitted && !report.dry_run && report.quote.is_none(), "{report:?}");
+    let report =
+        export_command(&chain, "base-erc20", 400, &base_recipient(), false).expect("export");
+    assert!(
+        report.submitted && !report.dry_run && report.quote.is_none(),
+        "{report:?}"
+    );
     let signed = report.signed_asset_transaction.as_ref().expect("signed");
     assert_eq!(signed.unsigned.fee, report.fee);
     let tx_id = report.tx_id.clone().expect("tx id");
@@ -732,28 +970,55 @@ fn external_lane_export_command_runs_end_to_end_and_the_status_read_shows_the_pa
     assert_eq!(receipt.tx_id, tx_id);
 
     let status = export_status(&chain, crate::ExternalLaneExportSelector::TxId(tx_id));
-    assert_eq!(status, export_status(&chain, crate::ExternalLaneExportSelector::Nonce(0)));
+    assert_eq!(
+        status,
+        export_status(&chain, crate::ExternalLaneExportSelector::Nonce(0))
+    );
     let page = export_page(&chain.data_dir, None, None);
     assert_eq!(
-        (status.export_nonce, status.amount_atoms, status.base_recipient.as_str(), status.exported_at_height),
+        (
+            status.export_nonce,
+            status.amount_atoms,
+            status.base_recipient.as_str(),
+            status.exported_at_height
+        ),
         (0, 400, base_recipient().as_str(), tip_height(&chain))
     );
     assert_eq!(status.packet_digest, page.exports[0].packet_digest);
     assert!(status.in_committed_block, "{status:?}");
     assert_eq!(status.block_log_verified, None, "no audit, no claim");
-    let audited = export_status_with(&chain, crate::ExternalLaneExportSelector::Nonce(0), true, None).expect("audit");
-    assert_eq!((audited.in_committed_block, audited.block_log_verified), (true, Some(true)));
-    assert_eq!((status.lane_exported_atoms, status.lane_export_count), (400, 1));
+    let audited = export_status_with(
+        &chain,
+        crate::ExternalLaneExportSelector::Nonce(0),
+        true,
+        None,
+    )
+    .expect("audit");
+    assert_eq!(
+        (audited.in_committed_block, audited.block_log_verified),
+        (true, Some(true))
+    );
+    assert_eq!(
+        (status.lane_exported_atoms, status.lane_export_count),
+        (400, 1)
+    );
     assert_eq!(page.state.exported_atoms, 400);
     assert!(
-        status.base_payout.contains("pays out on Base only once a release relay proves this packet")
+        status
+            .base_payout
+            .contains("pays out on Base only once a release relay proves this packet")
             && !status.base_payout.contains("does not exist"),
         "{status:?}"
     );
 
-    let missing = export_status_with(&chain, crate::ExternalLaneExportSelector::Nonce(1), false, None)
-        .unwrap_err()
-        .to_string();
+    let missing = export_status_with(
+        &chain,
+        crate::ExternalLaneExportSelector::Nonce(1),
+        false,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(missing.contains("no stored export"), "{missing}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -761,7 +1026,13 @@ fn external_lane_export_command_runs_end_to_end_and_the_status_read_shows_the_pa
 #[test]
 fn external_lane_export_command_refuses_an_unknown_lane_before_signing() {
     let chain = released_export_chain("export-command-lane", ACCOUNT_RESERVE + 1_000);
-    let error = faucet_refused(&chain, "base-erc21", 1, &base_recipient(), postfiat_types::EXTERNAL_LANE_NOT_CONFIGURED);
+    let error = faucet_refused(
+        &chain,
+        "base-erc21",
+        1,
+        &base_recipient(),
+        postfiat_types::EXTERNAL_LANE_NOT_CONFIGURED,
+    );
     assert!(error.contains("`base-erc21` does not exist"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -769,9 +1040,19 @@ fn external_lane_export_command_refuses_an_unknown_lane_before_signing() {
 #[test]
 fn external_lane_export_command_refuses_a_lane_with_exports_off_before_signing() {
     let chain = lane_chain("export-command-off");
-    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1), "release");
+    let receipt = admit_and_apply(
+        &chain,
+        &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1),
+        "release",
+    );
     assert!(receipt.accepted, "{receipt:?}");
-    let error = faucet_refused(&chain, "base-erc20", 1, &base_recipient(), "external_lane_export_not_supported");
+    let error = faucet_refused(
+        &chain,
+        "base-erc20",
+        1,
+        &base_recipient(),
+        "external_lane_export_not_supported",
+    );
     assert!(error.contains("exports are switched off"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -780,7 +1061,13 @@ fn external_lane_export_command_refuses_a_lane_with_exports_off_before_signing()
 fn external_lane_export_command_refuses_a_halted_lane_before_signing() {
     // The governance round is a legacy block, as in the halt test above.
     let chain = frozen_export_chain("export-command-halt");
-    let error = faucet_refused(&chain, "base-erc20", 1, &base_recipient(), postfiat_types::EXTERNAL_LANE_EXPORT_HALTED);
+    let error = faucet_refused(
+        &chain,
+        "base-erc20",
+        1,
+        &base_recipient(),
+        postfiat_types::EXTERNAL_LANE_EXPORT_HALTED,
+    );
     assert!(error.contains("independent export freeze"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -788,7 +1075,13 @@ fn external_lane_export_command_refuses_a_halted_lane_before_signing() {
 #[test]
 fn external_lane_export_command_refuses_a_zero_amount_before_signing() {
     let chain = released_export_chain("export-command-zero", ACCOUNT_RESERVE + 1_000);
-    let error = faucet_refused(&chain, "base-erc20", 0, &base_recipient(), "external_lane_export_amount_zero");
+    let error = faucet_refused(
+        &chain,
+        "base-erc20",
+        0,
+        &base_recipient(),
+        "external_lane_export_amount_zero",
+    );
     assert!(error.contains("at least one atom"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -799,19 +1092,41 @@ fn external_lane_export_command_refuses_an_amount_above_released_minus_exported_
     let chain = released_export_chain("export-command-above", released);
     let code = postfiat_types::EXTERNAL_LANE_EXPORT_ABOVE_RELEASED;
     let error = faucet_refused(&chain, "base-erc20", released + 1, &base_recipient(), code);
-    assert!(error.contains(&format!("released {released} minus exported 0")), "{error}");
+    assert!(
+        error.contains(&format!("released {released} minus exported 0")),
+        "{error}"
+    );
     export_command(&chain, "base-erc20", 400, &base_recipient(), false).expect("export");
     assert!(apply_mempool(&chain, "export-command-above").accepted);
-    let error = faucet_refused(&chain, "base-erc20", released - 399, &base_recipient(), code);
-    assert!(error.contains(&format!("minus exported 400 is {}", released - 400)), "{error}");
+    let error = faucet_refused(
+        &chain,
+        "base-erc20",
+        released - 399,
+        &base_recipient(),
+        code,
+    );
+    assert!(
+        error.contains(&format!("minus exported 400 is {}", released - 400)),
+        "{error}"
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
 #[test]
 fn external_lane_export_command_refuses_a_malformed_or_zero_recipient_before_signing() {
     let chain = released_export_chain("export-command-shape", ACCOUNT_RESERVE + 1_000);
-    for recipient in ["0x12", "2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c", &format!("0x{}", "2C".repeat(20))] {
-        faucet_refused(&chain, "base-erc20", 1, recipient, "external_lane_export_recipient_invalid");
+    for recipient in [
+        "0x12",
+        "2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c",
+        &format!("0x{}", "2C".repeat(20)),
+    ] {
+        faucet_refused(
+            &chain,
+            "base-erc20",
+            1,
+            recipient,
+            "external_lane_export_recipient_invalid",
+        );
     }
     let error = faucet_refused(
         &chain,
@@ -834,14 +1149,23 @@ fn external_lane_export_command_refuses_a_malformed_or_zero_recipient_before_sig
     )
     .unwrap_err()
     .to_string();
-    assert!(error.starts_with("refused before signing: external_lane_export_sender_invalid: "), "{error}");
+    assert!(
+        error.starts_with("refused before signing: external_lane_export_sender_invalid: "),
+        "{error}"
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
 #[test]
 fn external_lane_export_command_refuses_the_lock_as_recipient_before_signing() {
     let chain = released_export_chain("export-command-lock", ACCOUNT_RESERVE + 1_000);
-    let error = faucet_refused(&chain, "base-erc20", 1, LANE_LOCK, "external_lane_export_recipient_is_lock");
+    let error = faucet_refused(
+        &chain,
+        "base-erc20",
+        1,
+        LANE_LOCK,
+        "external_lane_export_recipient_is_lock",
+    );
     assert!(error.contains("lock contract"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -849,8 +1173,17 @@ fn external_lane_export_command_refuses_the_lock_as_recipient_before_signing() {
 #[test]
 fn external_lane_export_command_refuses_the_token_as_recipient_before_signing() {
     let chain = released_export_chain("export-command-token", ACCOUNT_RESERVE + 1_000);
-    let token = export_page(&chain.data_dir, None, None).config.policy.token_address;
-    let error = faucet_refused(&chain, "base-erc20", 1, &token, postfiat_types::EXTERNAL_LANE_EXPORT_RECIPIENT_IS_TOKEN);
+    let token = export_page(&chain.data_dir, None, None)
+        .config
+        .policy
+        .token_address;
+    let error = faucet_refused(
+        &chain,
+        "base-erc20",
+        1,
+        &token,
+        postfiat_types::EXTERNAL_LANE_EXPORT_RECIPIENT_IS_TOKEN,
+    );
     assert!(error.contains("token contract"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -861,7 +1194,14 @@ fn external_lane_export_command_refuses_the_token_as_recipient_before_signing() 
 fn external_lane_export_command_refuses_a_balance_short_of_amount_fee_and_reserve_before_signing() {
     let chain = released_export_chain("export-command-balance", ACCOUNT_RESERVE + 1_000);
     let key_file = release_recipient_key_file(&chain);
-    let error = command_refused_before_signing(&chain, key_file, "base-erc20", 1_000, &base_recipient(), "insufficient_funds");
+    let error = command_refused_before_signing(
+        &chain,
+        key_file,
+        "base-erc20",
+        1_000,
+        &base_recipient(),
+        "insufficient_funds",
+    );
     assert!(error.contains("cannot cover the amount 1000"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -871,10 +1211,14 @@ fn external_lane_export_command_refuses_a_balance_short_of_amount_fee_and_reserv
 #[test]
 fn external_lane_export_command_refuses_a_fee_above_the_ceiling_before_signing() {
     let chain = released_export_chain("export-command-fee-ceiling", ACCOUNT_RESERVE + 1_000);
-    let fee = export_command(&chain, "base-erc20", 400, &base_recipient(), true).expect("dry run").fee;
+    let fee = export_command(&chain, "base-erc20", 400, &base_recipient(), true)
+        .expect("dry run")
+        .fee;
     let store = NodeStore::new(&chain.data_dir);
     let mempool_before = store.read_mempool().expect("mempool");
-    let faucet = crate::read_key_file(&chain.data_dir.join(FAUCET_KEY_FILE)).expect("key").address;
+    let faucet = crate::read_key_file(&chain.data_dir.join(FAUCET_KEY_FILE))
+        .expect("key")
+        .address;
     for dry_run in [true, false] {
         let error = crate::external_lane_export(crate::ExternalLaneExportOptions {
             data_dir: chain.data_dir.clone(),
@@ -895,7 +1239,11 @@ fn external_lane_export_command_refuses_a_fee_above_the_ceiling_before_signing()
                 fee - 1
             )
         );
-        assert_eq!(store.read_mempool().expect("mempool"), mempool_before, "signed and submitted");
+        assert_eq!(
+            store.read_mempool().expect("mempool"),
+            mempool_before,
+            "signed and submitted"
+        );
     }
     assert!(crate::export_fee_within_ceiling(fee, fee).is_ok());
     let _ = fs::remove_dir_all(&chain.data_dir);
@@ -910,21 +1258,47 @@ fn external_lane_export_default_fee_ceiling_covers_the_largest_export_fee() {
     let store = NodeStore::new(&chain.data_dir);
     let mut genesis = store.read_genesis().expect("genesis");
     let ledger = store.read_ledger().expect("ledger");
-    let today = export_command(&chain, "base-erc20", 400, &base_recipient(), true).expect("dry run").fee;
+    let today = export_command(&chain, "base-erc20", 400, &base_recipient(), true)
+        .expect("dry run")
+        .fee;
     genesis.chain_id = "c".repeat(postfiat_types::MAX_TEXT_FIELD_BYTES);
-    let operation = AssetTransactionOperation::ExternalLaneExportV1(postfiat_types::ExternalLaneExportOperationV1 {
-        sender: chain.recipient.clone(),
-        lane_id: format!("l{}", "9".repeat(postfiat_types::EXTERNAL_LANE_ID_MAX_BYTES - 1)),
-        amount_atoms: u64::MAX,
-        base_recipient: base_recipient(),
-    });
-    let largest = crate::quote_signed_asset_transaction(&genesis, chain.recipient.clone(), u64::MAX, u64::MAX, operation)
-        .expect("the largest export");
+    let operation = AssetTransactionOperation::ExternalLaneExportV1(
+        postfiat_types::ExternalLaneExportOperationV1 {
+            sender: chain.recipient.clone(),
+            lane_id: format!(
+                "l{}",
+                "9".repeat(postfiat_types::EXTERNAL_LANE_ID_MAX_BYTES - 1)
+            ),
+            amount_atoms: u64::MAX,
+            base_recipient: base_recipient(),
+        },
+    );
+    let largest = crate::quote_signed_asset_transaction(
+        &genesis,
+        chain.recipient.clone(),
+        u64::MAX,
+        u64::MAX,
+        operation,
+    )
+    .expect("the largest export");
     let fee = postfiat_execution::minimum_asset_transaction_fee_for_ledger(&ledger, &largest);
-    assert_eq!(postfiat_execution::asset_transaction_state_expansion_fee(&ledger, &largest), 0);
-    assert_eq!((today, fee), (22, crate::EXTERNAL_LANE_EXPORT_LARGEST_FEE_ATOMS));
-    assert_eq!(crate::EXTERNAL_LANE_EXPORT_DEFAULT_MAX_FEE_ATOMS, 4 * crate::EXTERNAL_LANE_EXPORT_LARGEST_FEE_ATOMS);
-    assert!(crate::export_fee_within_ceiling(fee, crate::EXTERNAL_LANE_EXPORT_DEFAULT_MAX_FEE_ATOMS).is_ok());
+    assert_eq!(
+        postfiat_execution::asset_transaction_state_expansion_fee(&ledger, &largest),
+        0
+    );
+    assert_eq!(
+        (today, fee),
+        (22, crate::EXTERNAL_LANE_EXPORT_LARGEST_FEE_ATOMS)
+    );
+    assert_eq!(
+        crate::EXTERNAL_LANE_EXPORT_DEFAULT_MAX_FEE_ATOMS,
+        4 * crate::EXTERNAL_LANE_EXPORT_LARGEST_FEE_ATOMS
+    );
+    assert!(crate::export_fee_within_ceiling(
+        fee,
+        crate::EXTERNAL_LANE_EXPORT_DEFAULT_MAX_FEE_ATOMS
+    )
+    .is_ok());
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -948,8 +1322,15 @@ fn release_recipient_key(chain: &Chain) -> DevKeyFile {
 }
 
 /// Submits `operation` signed by `signer` at its next ledger sequence.
-fn submit_escrow_tx(chain: &Chain, signer: &DevKeyFile, operation: EscrowTransactionOperation, kind: &str) {
-    let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
+fn submit_escrow_tx(
+    chain: &Chain,
+    signer: &DevKeyFile,
+    operation: EscrowTransactionOperation,
+    kind: &str,
+) {
+    let ledger = NodeStore::new(&chain.data_dir)
+        .read_ledger()
+        .expect("ledger");
     let sequence = ledger.account(&signer.address).expect("signer").sequence + 1;
     let signed = signed_escrow_transaction_for_test(
         &chain.genesis,
@@ -991,7 +1372,10 @@ fn external_lane_export_command_does_not_count_a_later_family_credit_before_sign
     let faucet_key = read_transfer_key_file(&chain.data_dir, None).expect("faucet key");
     submit_escrow_tx(&chain, &faucet_key, create, ESCROW_CREATE_TRANSACTION_KIND);
     assert!(apply_mempool(&chain, "later-credit-create").accepted);
-    let escrow_id = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger").escrows[0]
+    let escrow_id = NodeStore::new(&chain.data_dir)
+        .read_ledger()
+        .expect("ledger")
+        .escrows[0]
         .escrow_id
         .clone();
     let finish = EscrowTransactionOperation::EscrowFinish(EscrowFinishOperation {
@@ -1002,16 +1386,38 @@ fn external_lane_export_command_does_not_count_a_later_family_credit_before_sign
     });
     // The exporter finishes the escrow to itself: a pending credit in a
     // family that runs after asset transactions.
-    submit_escrow_tx(&chain, &release_recipient_key(&chain), finish, ESCROW_FINISH_TRANSACTION_KIND);
+    submit_escrow_tx(
+        &chain,
+        &release_recipient_key(&chain),
+        finish,
+        ESCROW_FINISH_TRANSACTION_KIND,
+    );
 
     let key_file = release_recipient_key_file(&chain);
-    command_refused_before_signing(&chain, key_file.clone(), "base-erc20", 1_000, &base_recipient(), "insufficient_funds");
+    command_refused_before_signing(
+        &chain,
+        key_file.clone(),
+        "base-erc20",
+        1_000,
+        &base_recipient(),
+        "insufficient_funds",
+    );
 
     assert!(apply_mempool(&chain, "later-credit-finish").accepted);
-    let report = export_command_with_key(&chain, key_file, "base-erc20", 1_000, &base_recipient(), false)
-        .expect("fits once the finish is committed");
+    let report = export_command_with_key(
+        &chain,
+        key_file,
+        "base-erc20",
+        1_000,
+        &base_recipient(),
+        false,
+    )
+    .expect("fits once the finish is committed");
     let receipt = apply_mempool(&chain, "later-credit-export");
-    assert!(receipt.accepted && Some(&receipt.tx_id) == report.tx_id.as_ref(), "{receipt:?}");
+    assert!(
+        receipt.accepted && Some(&receipt.tx_id) == report.tx_id.as_ref(),
+        "{receipt:?}"
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -1035,14 +1441,23 @@ fn external_lane_export_command_refuses_a_sequence_held_by_a_later_family_before
     });
     submit_escrow_tx(&chain, &faucet, create, ESCROW_CREATE_TRANSACTION_KIND);
 
-    let error = faucet_refused(&chain, "base-erc20", 1_000, &base_recipient(), "bad_sequence");
+    let error = faucet_refused(
+        &chain,
+        "base-erc20",
+        1_000,
+        &base_recipient(),
+        "bad_sequence",
+    );
     assert!(error.contains("runs after asset transactions"), "{error}");
 
     assert!(apply_mempool(&chain, "later-sequence-escrow").accepted);
     let report = export_command(&chain, "base-erc20", 1_000, &base_recipient(), false)
         .expect("signed once the escrow is committed");
     let receipt = apply_mempool(&chain, "later-sequence-export");
-    assert!(receipt.accepted && Some(&receipt.tx_id) == report.tx_id.as_ref(), "{receipt:?}");
+    assert!(
+        receipt.accepted && Some(&receipt.tx_id) == report.tx_id.as_ref(),
+        "{receipt:?}"
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -1087,15 +1502,31 @@ fn external_lane_export_command_refuses_the_mempool_limits_before_signing() {
     let chain = released_export_chain("export-command-sender-limit", ACCOUNT_RESERVE + 1_000);
     submit_faucet_escrow(&chain, "sender-limit");
     fill_mempool_with_escrow_copies(&chain, crate::MAX_MEMPOOL_PENDING_PER_SENDER - 1, None);
-    let error = faucet_refused(&chain, "base-erc20", 1, &base_recipient(), "mempool_sender_pending_limit");
-    assert!(error.contains(&format!("{}", crate::MAX_MEMPOOL_PENDING_PER_SENDER)), "{error}");
+    let error = faucet_refused(
+        &chain,
+        "base-erc20",
+        1,
+        &base_recipient(),
+        "mempool_sender_pending_limit",
+    );
+    assert!(
+        error.contains(&format!("{}", crate::MAX_MEMPOOL_PENDING_PER_SENDER)),
+        "{error}"
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 
     let chain = released_export_chain("export-command-mempool-full", ACCOUNT_RESERVE + 1_000);
     submit_faucet_escrow(&chain, "mempool-full");
-    fill_mempool_with_escrow_copies(&chain, crate::MAX_MEMPOOL_PENDING_TRANSACTIONS - 1, Some(&chain.recipient));
+    fill_mempool_with_escrow_copies(
+        &chain,
+        crate::MAX_MEMPOOL_PENDING_TRANSACTIONS - 1,
+        Some(&chain.recipient),
+    );
     let error = faucet_refused(&chain, "base-erc20", 1, &base_recipient(), "mempool_full");
-    assert!(error.contains(&format!("{}", crate::MAX_MEMPOOL_PENDING_TRANSACTIONS)), "{error}");
+    assert!(
+        error.contains(&format!("{}", crate::MAX_MEMPOOL_PENDING_TRANSACTIONS)),
+        "{error}"
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -1112,24 +1543,47 @@ fn external_lane_export_command_counts_pending_exports_before_signing() {
 
     let chain = released_export_chain("export-command-pending-2", released);
     for amount in [600, released - 600] {
-        export_command(&chain, "base-erc20", amount, &base_recipient(), false).expect("pending export");
+        export_command(&chain, "base-erc20", amount, &base_recipient(), false)
+            .expect("pending export");
     }
-    assert_eq!(store_of(&chain).read_mempool().expect("mempool").pending_asset_transactions.len(), 2);
+    assert_eq!(
+        store_of(&chain)
+            .read_mempool()
+            .expect("mempool")
+            .pending_asset_transactions
+            .len(),
+        2
+    );
     faucet_refused(&chain, "base-erc20", 1, &base_recipient(), code);
     let _ = fs::remove_dir_all(&chain.data_dir);
 
     let chain = released_export_chain("export-command-pending-3", released);
     export_command(&chain, "base-erc20", 600, &base_recipient(), false).expect("pending export");
-    export_command(&chain, "base-erc20", 1, &base_recipient(), false).expect("fits after one pending");
+    export_command(&chain, "base-erc20", 1, &base_recipient(), false)
+        .expect("fits after one pending");
     // Exactly what is left after the two pending exports.
-    export_command(&chain, "base-erc20", released - 601, &base_recipient(), false)
-        .expect("fits after two pending");
+    export_command(
+        &chain,
+        "base-erc20",
+        released - 601,
+        &base_recipient(),
+        false,
+    )
+    .expect("fits after two pending");
     faucet_refused(&chain, "base-erc20", 1, &base_recipient(), code);
     let mempool = store_of(&chain).read_mempool().expect("mempool");
     assert_eq!(mempool.pending_asset_transactions.len(), 3);
     let receipts = apply_mempool_batch(&chain, "pending");
-    assert!(receipts.len() == 3 && receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
-    assert_eq!(export_page(&chain.data_dir, None, None).state.exported_atoms, released);
+    assert!(
+        receipts.len() == 3 && receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
+    assert_eq!(
+        export_page(&chain.data_dir, None, None)
+            .state
+            .exported_atoms,
+        released
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -1142,15 +1596,25 @@ fn external_lane_export_command_counts_a_pending_release_before_signing() {
     let chain = released_export_chain("export-command-pending-release", released);
     submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
         data_dir: chain.data_dir.clone(),
-        signed_asset_transaction_json: serde_json::to_string(&release_tx(&chain, "base-erc20", 2, released, 2))
-            .expect("release json"),
+        signed_asset_transaction_json: serde_json::to_string(&release_tx(
+            &chain,
+            "base-erc20",
+            2,
+            released,
+            2,
+        ))
+        .expect("release json"),
     })
     .expect("mempool admits the second release");
     let amount = released + 500;
-    let dry_run = export_command(&chain, "base-erc20", amount, &base_recipient(), true).expect("dry run");
+    let dry_run =
+        export_command(&chain, "base-erc20", amount, &base_recipient(), true).expect("dry run");
     assert!(dry_run.dry_run && !dry_run.submitted);
-    let report = export_command(&chain, "base-erc20", amount, &base_recipient(), false).expect("export");
-    let mempool = NodeStore::new(&chain.data_dir).read_mempool().expect("mempool");
+    let report =
+        export_command(&chain, "base-erc20", amount, &base_recipient(), false).expect("export");
+    let mempool = NodeStore::new(&chain.data_dir)
+        .read_mempool()
+        .expect("mempool");
     assert_eq!(mempool.pending_asset_transactions.len(), 2);
     let error = faucet_refused(
         &chain,
@@ -1161,15 +1625,25 @@ fn external_lane_export_command_counts_a_pending_release_before_signing() {
     );
     let left = released - 500;
     assert!(
-        error.contains(&format!("released {} minus exported {amount} is {left}", 2 * released))
-            && error.contains("payment_v2 entries and asset transactions (pending releases and exports included)"),
+        error.contains(&format!(
+            "released {} minus exported {amount} is {left}",
+            2 * released
+        )) && error.contains(
+            "payment_v2 entries and asset transactions (pending releases and exports included)"
+        ),
         "{error}"
     );
     let receipts = apply_mempool_batch(&chain, "pending-release");
-    assert!(receipts.len() == 2 && receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.len() == 2 && receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
     assert_eq!(Some(&receipts[1].tx_id), report.tx_id.as_ref());
     let row = export_page(&chain.data_dir, None, None);
-    assert_eq!((row.state.released_atoms, row.state.exported_atoms), (2 * released, amount));
+    assert_eq!(
+        (row.state.released_atoms, row.state.exported_atoms),
+        (2 * released, amount)
+    );
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -1182,25 +1656,63 @@ fn external_lane_export_command_takes_a_sender_a_pending_release_creates() {
     let chain = export_chain("export-command-pending-holder");
     submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
         data_dir: chain.data_dir.clone(),
-        signed_asset_transaction_json: serde_json::to_string(&release_tx(&chain, "base-erc20", 1, 1_000_000, 1))
-            .expect("release json"),
+        signed_asset_transaction_json: serde_json::to_string(&release_tx(
+            &chain,
+            "base-erc20",
+            1,
+            1_000_000,
+            1,
+        ))
+        .expect("release json"),
     })
     .expect("mempool admits the release");
     let store = NodeStore::new(&chain.data_dir);
-    assert!(store.read_ledger().expect("ledger").account(&chain.recipient).is_none(), "the holder is new");
+    assert!(
+        store
+            .read_ledger()
+            .expect("ledger")
+            .account(&chain.recipient)
+            .is_none(),
+        "the holder is new"
+    );
     let key_file = release_recipient_key_file(&chain);
-    let dry = export_command_with_key(&chain, key_file.clone(), "base-erc20", 400_000, &base_recipient(), true)
-        .expect("dry run of a holder the pending release creates");
+    let dry = export_command_with_key(
+        &chain,
+        key_file.clone(),
+        "base-erc20",
+        400_000,
+        &base_recipient(),
+        true,
+    )
+    .expect("dry run of a holder the pending release creates");
     assert_eq!(dry.sequence, 1);
-    let report = export_command_with_key(&chain, key_file, "base-erc20", 400_000, &base_recipient(), false)
-        .expect("export of a holder the pending release creates");
+    let report = export_command_with_key(
+        &chain,
+        key_file,
+        "base-erc20",
+        400_000,
+        &base_recipient(),
+        false,
+    )
+    .expect("export of a holder the pending release creates");
     assert!(report.submitted && report.sequence == 1, "{report:?}");
     let receipts = apply_mempool_batch(&chain, "pending-holder");
-    assert!(receipts.len() == 2 && receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.len() == 2 && receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
     assert_eq!(Some(&receipts[1].tx_id), report.tx_id.as_ref());
     let row = export_page(&chain.data_dir, None, None);
-    assert_eq!((row.state.released_atoms, row.state.exported_atoms), (1_000_000, 400_000));
-    let holder = store.read_ledger().expect("ledger").account(&chain.recipient).expect("holder").clone();
+    assert_eq!(
+        (row.state.released_atoms, row.state.exported_atoms),
+        (1_000_000, 400_000)
+    );
+    let holder = store
+        .read_ledger()
+        .expect("ledger")
+        .account(&chain.recipient)
+        .expect("holder")
+        .clone();
     assert_eq!(holder.balance, 1_000_000 - 400_000 - report.fee);
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -1212,8 +1724,14 @@ fn external_lane_export_command_refuses_a_sender_no_pending_entry_creates() {
     let chain = export_chain("export-command-no-holder");
     submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
         data_dir: chain.data_dir.clone(),
-        signed_asset_transaction_json: serde_json::to_string(&release_tx(&chain, "base-erc20", 1, 1_000_000, 1))
-            .expect("release json"),
+        signed_asset_transaction_json: serde_json::to_string(&release_tx(
+            &chain,
+            "base-erc20",
+            1,
+            1_000_000,
+            1,
+        ))
+        .expect("release json"),
     })
     .expect("mempool admits the release");
     let key_pair = ml_dsa_65_keygen_from_seed(&[0x77; 32]);
@@ -1228,8 +1746,14 @@ fn external_lane_export_command_refuses_a_sender_no_pending_entry_creates() {
         },
     )
     .expect("stranger key");
-    let error =
-        command_refused_before_signing(&chain, key_file, "base-erc20", 400_000, &base_recipient(), "insufficient_funds");
+    let error = command_refused_before_signing(
+        &chain,
+        key_file,
+        "base-erc20",
+        400_000,
+        &base_recipient(),
+        "insufficient_funds",
+    );
     assert!(error.contains("not found"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -1252,36 +1776,57 @@ fn external_lane_export_command_refuses_a_quote_that_was_not_checked() {
         .expect("quote");
         serde_json::to_value(&quote).expect("quote json")
     };
-    let export = AssetTransactionOperation::ExternalLaneExportV1(postfiat_types::ExternalLaneExportOperationV1 {
-        sender: faucet.address.clone(),
-        lane_id: "base-erc20".to_string(),
-        amount_atoms: 400,
-        base_recipient: base_recipient(),
-    });
+    let export = AssetTransactionOperation::ExternalLaneExportV1(
+        postfiat_types::ExternalLaneExportOperationV1 {
+            sender: faucet.address.clone(),
+            lane_id: "base-erc20".to_string(),
+            amount_atoms: 400,
+            base_recipient: base_recipient(),
+        },
+    );
     let mut checked = quote_json(&export);
-    assert_eq!(checked["export_checked"], serde_json::Value::Bool(true), "{checked}");
-    let report: crate::AssetFeeQuoteReport = serde_json::from_value(checked.clone()).expect("quote");
+    assert_eq!(
+        checked["export_checked"],
+        serde_json::Value::Bool(true),
+        "{checked}"
+    );
+    let report: crate::AssetFeeQuoteReport =
+        serde_json::from_value(checked.clone()).expect("quote");
     crate::export_quote_was_checked(&report).expect("a checked quote");
-    checked.as_object_mut().expect("object").remove("export_checked");
-    let old_node: crate::AssetFeeQuoteReport = serde_json::from_value(checked).expect("old node quote");
-    let error = crate::export_quote_was_checked(&old_node).expect_err("refused").to_string();
+    checked
+        .as_object_mut()
+        .expect("object")
+        .remove("export_checked");
+    let old_node: crate::AssetFeeQuoteReport =
+        serde_json::from_value(checked).expect("old node quote");
+    let error = crate::export_quote_was_checked(&old_node)
+        .expect_err("refused")
+        .to_string();
     assert!(
-        error.starts_with("refused before signing: external_lane_export_not_checked: ") && error.contains("too old"),
+        error.starts_with("refused before signing: external_lane_export_not_checked: ")
+            && error.contains("too old"),
         "{error}"
     );
 
-    let other = quote_json(&AssetTransactionOperation::AssetCreate(AssetCreateOperation {
-        issuer: faucet.address.clone(),
-        code: "EUR".to_string(),
-        version: 1,
-        precision: 2,
-        display_name: "Euro".to_string(),
-        max_supply: Some(10_000),
-        requires_authorization: false,
-        freeze_enabled: false,
-        clawback_enabled: false,
-    }));
-    let keys: Vec<&str> = other.as_object().expect("object").keys().map(String::as_str).collect();
+    let other = quote_json(&AssetTransactionOperation::AssetCreate(
+        AssetCreateOperation {
+            issuer: faucet.address.clone(),
+            code: "EUR".to_string(),
+            version: 1,
+            precision: 2,
+            display_name: "Euro".to_string(),
+            max_supply: Some(10_000),
+            requires_authorization: false,
+            freeze_enabled: false,
+            clawback_enabled: false,
+        },
+    ));
+    let keys: Vec<&str> = other
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
     assert_eq!(
         keys,
         [
@@ -1319,7 +1864,13 @@ fn external_lane_export_command_refuses_a_quote_that_was_not_checked() {
 #[test]
 fn external_lane_export_command_refuses_before_the_export_root_is_active() {
     let chain = released_export_chain_from("export-command-root", ACCOUNT_RESERVE + 1_000, 100);
-    let error = faucet_refused(&chain, "base-erc20", 1, &base_recipient(), postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_NOT_ACTIVE);
+    let error = faucet_refused(
+        &chain,
+        "base-erc20",
+        1,
+        &base_recipient(),
+        postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_NOT_ACTIVE,
+    );
     assert!(error.contains("export root"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -1338,14 +1889,21 @@ fn external_lane_export_command_amount_is_digits_only() {
 #[test]
 fn external_lane_export_command_status_with_a_sender_refuses_another_senders_packet() {
     let chain = released_export_chain("export-command-sender", ACCOUNT_RESERVE + 1_000);
-    let report = export_command(&chain, "base-erc20", 400, &base_recipient(), false).expect("export");
+    let report =
+        export_command(&chain, "base-erc20", 400, &base_recipient(), false).expect("export");
     assert!(apply_mempool(&chain, "export-command-sender").accepted);
     let nonce = crate::ExternalLaneExportSelector::Nonce(0);
-    let mine = export_status_with(&chain, nonce.clone(), false, Some(&report.sender)).expect("own packet");
+    let mine =
+        export_status_with(&chain, nonce.clone(), false, Some(&report.sender)).expect("own packet");
     assert_eq!(mine.sender, report.sender);
     let other = "pf0000000000000000000000000000000000000000";
-    let error = export_status_with(&chain, nonce, false, Some(other)).unwrap_err().to_string();
-    assert!(error.starts_with(crate::EXTERNAL_LANE_EXPORT_OTHER_SENDER), "{error}");
+    let error = export_status_with(&chain, nonce, false, Some(other))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with(crate::EXTERNAL_LANE_EXPORT_OTHER_SENDER),
+        "{error}"
+    );
     assert!(error.contains("the lane's, not the sender's"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
@@ -1369,7 +1927,12 @@ fn external_lane_export_root_starts_at_its_activation_height() {
     let chain = released_export_chain_from("export-root-boundary", ACCOUNT_RESERVE + 1_000, 4);
     assert_eq!(tip_height(&chain), 2);
     let early = export_tx(&chain, "base-erc20", 7, &base_recipient());
-    refused_at_every_entry_point(&chain, &early, postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_NOT_ACTIVE, "early");
+    refused_at_every_entry_point(
+        &chain,
+        &early,
+        postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_NOT_ACTIVE,
+        "early",
+    );
     let receipt = admit_and_apply(
         &chain,
         &release_tx(&chain, "base-erc20", 2, 1_000, faucet_sequence(&chain)),
@@ -1377,17 +1940,34 @@ fn external_lane_export_root_starts_at_its_activation_height() {
     );
     assert!(receipt.accepted, "{receipt:?}");
     for height in [2, 3] {
-        assert_eq!(header_at(&chain, height).external_lane_export_root, None, "height {height}");
+        assert_eq!(
+            header_at(&chain, height).external_lane_export_root,
+            None,
+            "height {height}"
+        );
     }
 
-    let receipt = admit_and_apply(&chain, &export_tx(&chain, "base-erc20", 7, &base_recipient()), "export-4");
+    let receipt = admit_and_apply(
+        &chain,
+        &export_tx(&chain, "base-erc20", 7, &base_recipient()),
+        "export-4",
+    );
     assert!(receipt.accepted, "{receipt:?}");
-    let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
+    let ledger = NodeStore::new(&chain.data_dir)
+        .read_ledger()
+        .expect("ledger");
     let packet = ledger.external_lanes[0].exports[0].clone();
     assert_eq!(packet.exported_at_height, 4);
-    let leaf = packet.export_root_leaf(&chain.genesis.chain_id).expect("leaf");
-    let root = header_at(&chain, 4).external_lane_export_root.expect("root at the activation height");
-    assert_eq!(root, postfiat_types::external_lane_export_root_v1(&[leaf]).expect("root"));
+    let leaf = packet
+        .export_root_leaf(&chain.genesis.chain_id)
+        .expect("leaf");
+    let root = header_at(&chain, 4)
+        .external_lane_export_root
+        .expect("root at the activation height");
+    assert_eq!(
+        root,
+        postfiat_types::external_lane_export_root_v1(&[leaf]).expect("root")
+    );
     let proof = postfiat_types::external_lane_export_root_proof_v1(&[leaf], 0).expect("proof");
     postfiat_types::verify_external_lane_export_root_proof_v1(&root, &proof).expect("member");
 
@@ -1397,21 +1977,32 @@ fn external_lane_export_root_starts_at_its_activation_height() {
         "release-5",
     );
     assert!(receipt.accepted, "{receipt:?}");
-    assert_eq!(header_at(&chain, 5).external_lane_export_root, Some(postfiat_types::bridge_exit_empty_root_v1()));
-    verify_blocks(NodeOptions { data_dir: chain.data_dir.clone() }).expect("replay verifies the roots");
+    assert_eq!(
+        header_at(&chain, 5).external_lane_export_root,
+        Some(postfiat_types::bridge_exit_empty_root_v1())
+    );
+    verify_blocks(NodeOptions {
+        data_dir: chain.data_dir.clone(),
+    })
+    .expect("replay verifies the roots");
 
     // A snapshot round trip keeps the headers' roots and still verifies.
     let snapshot_dir = sibling_dir(&chain.data_dir, "export-root-snapshot");
     let restored_dir = sibling_dir(&chain.data_dir, "export-root-restored");
-    export_snapshot(SnapshotExportOptions { data_dir: chain.data_dir.clone(), snapshot_dir: snapshot_dir.clone() })
-        .expect("export snapshot");
+    export_snapshot(SnapshotExportOptions {
+        data_dir: chain.data_dir.clone(),
+        snapshot_dir: snapshot_dir.clone(),
+    })
+    .expect("export snapshot");
     import_snapshot(SnapshotImportOptions {
         data_dir: restored_dir.clone(),
         snapshot_dir: snapshot_dir.clone(),
         node_id: Some("validator-restored".to_string()),
     })
     .expect("import snapshot");
-    let restored = NodeStore::new(&restored_dir).read_blocks().expect("restored blocks");
+    let restored = NodeStore::new(&restored_dir)
+        .read_blocks()
+        .expect("restored blocks");
     for block in &restored.blocks {
         assert_eq!(
             block.header.external_lane_export_root,
@@ -1420,7 +2011,14 @@ fn external_lane_export_root_starts_at_its_activation_height() {
             block.header.height
         );
     }
-    assert_eq!(restored.blocks.iter().filter(|block| block.header.external_lane_export_root.is_some()).count(), 2);
+    assert_eq!(
+        restored
+            .blocks
+            .iter()
+            .filter(|block| block.header.external_lane_export_root.is_some())
+            .count(),
+        2
+    );
     for dir in [snapshot_dir, restored_dir] {
         let _ = fs::remove_dir_all(dir);
     }
@@ -1428,10 +2026,17 @@ fn external_lane_export_root_starts_at_its_activation_height() {
     // A block whose export root was changed after the fact no longer verifies.
     let store = NodeStore::new(&chain.data_dir);
     let mut blocks = store.read_blocks().expect("blocks");
-    let tampered = blocks.blocks.iter_mut().find(|block| block.header.height == 4).expect("block 4");
+    let tampered = blocks
+        .blocks
+        .iter_mut()
+        .find(|block| block.header.height == 4)
+        .expect("block 4");
     tampered.header.external_lane_export_root = Some(postfiat_types::bridge_exit_empty_root_v1());
     store.write_blocks(&blocks).expect("write tampered blocks");
-    assert!(verify_blocks(NodeOptions { data_dir: chain.data_dir.clone() }).is_err());
+    assert!(verify_blocks(NodeOptions {
+        data_dir: chain.data_dir.clone()
+    })
+    .is_err());
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -1460,7 +2065,10 @@ fn external_lane_export_root_orders_leaves_by_receipt_across_lanes() {
     };
     let mut ledger = LedgerState::new(Vec::new());
     let lane = |id: &str| {
-        let mut lane = lane_genesis("postfiat-local", 4).external_lanes.expect("lanes")[0].clone();
+        let mut lane = lane_genesis("postfiat-local", 4)
+            .external_lanes
+            .expect("lanes")[0]
+            .clone();
         lane.id = id.to_string();
         postfiat_types::ExternalLaneState::genesis(&lane)
     };
@@ -1477,15 +2085,22 @@ fn external_lane_export_root_orders_leaves_by_receipt_across_lanes() {
         .map(|tx| export_receipt(&tx.repeat(48), *tx != "0e"))
         .collect::<Vec<_>>();
     let packets = external_lane_export_packets_for_block(&ledger, &receipts, 9).expect("packets");
-    let order = packets.iter().map(|packet| (packet.lane_id.as_str(), packet.export_nonce)).collect::<Vec<_>>();
-    assert_eq!(order, [("base-erc20", 0), ("base-other", 1), ("base-erc20", 1)]);
+    let order = packets
+        .iter()
+        .map(|packet| (packet.lane_id.as_str(), packet.export_nonce))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        order,
+        [("base-erc20", 0), ("base-other", 1), ("base-erc20", 1)]
+    );
     let leaves = packets
         .iter()
         .map(|packet| packet.export_root_leaf("postfiat-local").expect("leaf"))
         .collect::<Vec<_>>();
     let root = postfiat_types::external_lane_export_root_v1(&leaves).expect("root");
     for index in 0..3 {
-        let proof = postfiat_types::external_lane_export_root_proof_v1(&leaves, index).expect("proof");
+        let proof =
+            postfiat_types::external_lane_export_root_proof_v1(&leaves, index).expect("proof");
         postfiat_types::verify_external_lane_export_root_proof_v1(&root, &proof).expect("member");
     }
     // A packet of the block without an accepted receipt is a corrupt block.
@@ -1506,7 +2121,14 @@ fn external_lane_exports_past_the_block_bound_wait_for_the_next_block() {
     let faucet = read_transfer_key_file(&chain.data_dir, None).expect("faucet key");
     let first = faucet_sequence(&chain);
     for offset in 0..(bound as u64 + 3) {
-        let tx = export_tx_at(&chain, "base-erc20", 10, &base_recipient(), &faucet.address, first + offset);
+        let tx = export_tx_at(
+            &chain,
+            "base-erc20",
+            10,
+            &base_recipient(),
+            &faucet.address,
+            first + offset,
+        );
         submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
             data_dir: chain.data_dir.clone(),
             signed_asset_transaction_json: serde_json::to_string(&tx).expect("tx json"),
@@ -1524,8 +2146,16 @@ fn external_lane_exports_past_the_block_bound_wait_for_the_next_block() {
         (batch, batch_file)
     };
     let apply = |batch_file: PathBuf, label: &str| {
-        let certificate_file = Some(consensus_v2_certificate(&chain.data_dir, &batch_file, label));
-        apply_batch(ApplyBatchOptions { data_dir: chain.data_dir.clone(), batch_file, certificate_file })
+        let certificate_file = Some(consensus_v2_certificate(
+            &chain.data_dir,
+            &batch_file,
+            label,
+        ));
+        apply_batch(ApplyBatchOptions {
+            data_dir: chain.data_dir.clone(),
+            batch_file,
+            certificate_file,
+        })
     };
     let apply_certified = |batch_file: PathBuf, certificate_file: PathBuf| {
         apply_batch(ApplyBatchOptions {
@@ -1537,40 +2167,75 @@ fn external_lane_exports_past_the_block_bound_wait_for_the_next_block() {
     let (batch, batch_file) = next_batch("bound-1");
     assert_eq!(batch.asset_transactions.len(), bound);
     let store = NodeStore::new(&chain.data_dir);
-    assert_eq!(store.read_mempool().expect("mempool").pending_asset_transactions.len(), 3);
+    assert_eq!(
+        store
+            .read_mempool()
+            .expect("mempool")
+            .pending_asset_transactions
+            .len(),
+        3
+    );
     let receipts = apply(batch_file, "bound-1").expect("block of the bound");
-    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
     let (batch, batch_file) = next_batch("bound-2");
     assert_eq!(batch.asset_transactions.len(), 3);
     // Certified under a bound of 3, the same block is refused by a validator
     // whose bound is 2.
     let certificate_file = consensus_v2_certificate(&chain.data_dir, &batch_file, "bound-2");
     EXTERNAL_LANE_EXPORT_BLOCK_BOUND_FOR_TESTS.with(|cell| cell.set(Some(2)));
-    let error = apply_certified(batch_file.clone(), certificate_file.clone()).unwrap_err().to_string();
-    assert!(error.contains(postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_FULL), "{error}");
+    let error = apply_certified(batch_file.clone(), certificate_file.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_FULL),
+        "{error}"
+    );
     EXTERNAL_LANE_EXPORT_BLOCK_BOUND_FOR_TESTS.with(|cell| cell.set(Some(bound)));
     apply_certified(batch_file, certificate_file).expect("block of the remaining three");
     let tip = tip_height(&chain);
     for height in [tip - 1, tip] {
-        let leaves = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger").external_lanes[0]
+        let leaves = NodeStore::new(&chain.data_dir)
+            .read_ledger()
+            .expect("ledger")
+            .external_lanes[0]
             .exports
             .iter()
             .filter(|packet| packet.exported_at_height == height)
             .count();
         assert_eq!(leaves, bound, "height {height}");
     }
-    verify_blocks(NodeOptions { data_dir: chain.data_dir.clone() }).expect("replay within the bound");
+    verify_blocks(NodeOptions {
+        data_dir: chain.data_dir.clone(),
+    })
+    .expect("replay within the bound");
     // Replay under a bound of 2 finds both blocks over it.
     EXTERNAL_LANE_EXPORT_BLOCK_BOUND_FOR_TESTS.with(|cell| cell.set(Some(2)));
-    let error = verify_blocks(NodeOptions { data_dir: chain.data_dir.clone() }).unwrap_err().to_string();
-    assert!(error.contains(postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_FULL), "{error}");
+    let error = verify_blocks(NodeOptions {
+        data_dir: chain.data_dir.clone(),
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_FULL),
+        "{error}"
+    );
     EXTERNAL_LANE_EXPORT_BLOCK_BOUND_FOR_TESTS.with(|cell| cell.set(None));
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
 /// Every consensus v2 block reference in a certificate file, edited by `edit`.
-fn edit_certificate_blocks(certificate_file: &Path, label: &str, edit: impl Fn(&mut serde_json::Map<String, serde_json::Value>)) -> PathBuf {
-    fn walk(value: &mut serde_json::Value, edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)) {
+fn edit_certificate_blocks(
+    certificate_file: &Path,
+    label: &str,
+    edit: impl Fn(&mut serde_json::Map<String, serde_json::Value>),
+) -> PathBuf {
+    fn walk(
+        value: &mut serde_json::Value,
+        edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>),
+    ) {
         match value {
             serde_json::Value::Object(map) => {
                 if map.contains_key("payload_hash") && map.contains_key("parent_block_id") {
@@ -1585,7 +2250,8 @@ fn edit_certificate_blocks(certificate_file: &Path, label: &str, edit: impl Fn(&
         }
     }
     let mut certificate: serde_json::Value =
-        serde_json::from_slice(&fs::read(certificate_file).expect("certificate")).expect("certificate json");
+        serde_json::from_slice(&fs::read(certificate_file).expect("certificate"))
+            .expect("certificate json");
     walk(&mut certificate, &edit);
     let edited = certificate_file.with_file_name(format!("{label}.certificate.json"));
     fs::write(&edited, serde_json::to_vec(&certificate).expect("json")).expect("write certificate");
@@ -1602,10 +2268,16 @@ fn edit_certificate_blocks(certificate_file: &Path, label: &str, edit: impl Fn(&
 fn external_lane_export_root_of_a_commit_must_match_the_validators_execution() {
     // Consensus v2 from height 2, the export root from height 4.
     let chain = lane_chain_with_genesis("export-root-commit", 86_400, Some(2), 4, |genesis| {
-        genesis.external_lanes.as_mut().expect("lanes")[0].policy.exports_enabled = true;
+        genesis.external_lanes.as_mut().expect("lanes")[0]
+            .policy
+            .exports_enabled = true;
         genesis.external_lane_export_root_activation_height = Some(4);
     });
-    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 100_000, 1), "release");
+    let receipt = admit_and_apply(
+        &chain,
+        &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 100_000, 1),
+        "release",
+    );
     assert!(receipt.accepted, "{receipt:?}");
     let prepared = |tx: &SignedAssetTransaction, label: &str| {
         submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
@@ -1645,27 +2317,48 @@ fn external_lane_export_root_of_a_commit_must_match_the_validators_execution() {
     let other_root = postfiat_types::external_lane_export_root_v1(&[[9; 48]]).expect("root");
 
     // Height 3, before the activation height: a root is refused.
-    let (batch, certificate) = prepared(&release_tx(&chain, "base-erc20", 2, 1_000, faucet_sequence(&chain)), "commit-3");
+    let (batch, certificate) = prepared(
+        &release_tx(&chain, "base-erc20", 2, 1_000, faucet_sequence(&chain)),
+        "commit-3",
+    );
     let early = edit_certificate_blocks(&certificate, "commit-3-root", |block| {
-        block.insert("external_lane_export_root".to_string(), serde_json::json!(other_root));
+        block.insert(
+            "external_lane_export_root".to_string(),
+            serde_json::json!(other_root),
+        );
     });
     let error = refused(&batch, early);
-    assert!(error.contains("consensus v2 proposal does not match ordered block proposal"), "{error}");
+    assert!(
+        error.contains("consensus v2 proposal does not match ordered block proposal"),
+        "{error}"
+    );
     let receipts = apply(&batch, certificate);
     assert!(receipts[0].accepted, "{receipts:?}");
 
     // Height 4, the activation height: another root, or none, is refused.
-    let (batch, certificate) = prepared(&export_tx(&chain, "base-erc20", 10, &base_recipient()), "commit-4");
+    let (batch, certificate) = prepared(
+        &export_tx(&chain, "base-erc20", 10, &base_recipient()),
+        "commit-4",
+    );
     let wrong = edit_certificate_blocks(&certificate, "commit-4-wrong", |block| {
-        block.insert("external_lane_export_root".to_string(), serde_json::json!(other_root));
+        block.insert(
+            "external_lane_export_root".to_string(),
+            serde_json::json!(other_root),
+        );
     });
     let error = refused(&batch, wrong);
-    assert!(error.contains("consensus v2 proposal does not match ordered block proposal"), "{error}");
+    assert!(
+        error.contains("consensus v2 proposal does not match ordered block proposal"),
+        "{error}"
+    );
     let missing = edit_certificate_blocks(&certificate, "commit-4-none", |block| {
         block.remove("external_lane_export_root");
     });
     let error = refused(&batch, missing);
-    assert!(error.contains("consensus v2 proposal does not match ordered block proposal"), "{error}");
+    assert!(
+        error.contains("consensus v2 proposal does not match ordered block proposal"),
+        "{error}"
+    );
     let receipts = apply(&batch, certificate);
     assert!(receipts[0].accepted, "{receipts:?}");
     assert!(header_at(&chain, 4).external_lane_export_root.is_some());
@@ -1704,11 +2397,17 @@ fn external_lane_block_encodings_without_the_export_root_hash_as_on_main() {
         committee_epoch: 1,
         registry_root: "42".repeat(48),
         lock_id: "43".repeat(48),
-        inputs: vec![postfiat_types::OwnedObjectRef { id: "44".repeat(32), version: 1 }],
+        inputs: vec![postfiat_types::OwnedObjectRef {
+            id: "44".repeat(32),
+            version: 1,
+        }],
         decision: postfiat_types::FastPayRecoveryDecisionV1::Cancelled,
         certificate: None,
         decided_at_height: 4,
-        next_versions: vec![postfiat_types::OwnedObjectRef { id: "44".repeat(32), version: 2 }],
+        next_versions: vec![postfiat_types::OwnedObjectRef {
+            id: "44".repeat(32),
+            version: 2,
+        }],
     }];
     let (bridge, uniswap) = ("e".repeat(96), "f".repeat(96));
     let mut values = Vec::new();
@@ -1735,20 +2434,53 @@ fn external_lane_block_encodings_without_the_export_root_hash_as_on_main() {
                 fastpay_pre_state_effects: effects,
             };
             values.push(block_hash(&genesis, &evidence, &"c".repeat(96)).expect("block hash"));
-            values.push(block_proposal_hash_from_evidence(&genesis, &evidence, &"d".repeat(96)).expect("proposal hash"));
+            values.push(
+                block_proposal_hash_from_evidence(&genesis, &evidence, &"d".repeat(96))
+                    .expect("proposal hash"),
+            );
             for registry_root in ["a".repeat(96), String::new()] {
-                let vote = block_certificate_vote_message(&genesis, &evidence, "validator-0", true, &registry_root)
-                    .expect("vote message");
-                values.push(postfiat_crypto_provider::hash_hex("postfiat.test.vote_message_pin", &vote));
+                let vote = block_certificate_vote_message(
+                    &genesis,
+                    &evidence,
+                    "validator-0",
+                    true,
+                    &registry_root,
+                )
+                .expect("vote message");
+                values.push(postfiat_crypto_provider::hash_hex(
+                    "postfiat.test.vote_message_pin",
+                    &vote,
+                ));
             }
             let block = match (bridge_exit_root, pftl_uniswap_receipt_root) {
-                (None, None) => postfiat_ordering_fast::consensus_v2_block_ref(&domain, 5, "1".repeat(96), "2".repeat(96), "3".repeat(96)),
-                (Some(bridge), None) => postfiat_ordering_fast::consensus_v2_block_ref_with_bridge_exit_root(
-                    &domain, 5, "1".repeat(96), "2".repeat(96), "3".repeat(96), bridge,
+                (None, None) => postfiat_ordering_fast::consensus_v2_block_ref(
+                    &domain,
+                    5,
+                    "1".repeat(96),
+                    "2".repeat(96),
+                    "3".repeat(96),
                 ),
-                (bridge, Some(uniswap)) => postfiat_ordering_fast::consensus_v2_block_ref_with_commitment_roots(
-                    &domain, 5, "1".repeat(96), "2".repeat(96), "3".repeat(96), bridge.map(str::to_string), uniswap,
-                ),
+                (Some(bridge), None) => {
+                    postfiat_ordering_fast::consensus_v2_block_ref_with_bridge_exit_root(
+                        &domain,
+                        5,
+                        "1".repeat(96),
+                        "2".repeat(96),
+                        "3".repeat(96),
+                        bridge,
+                    )
+                }
+                (bridge, Some(uniswap)) => {
+                    postfiat_ordering_fast::consensus_v2_block_ref_with_commitment_roots(
+                        &domain,
+                        5,
+                        "1".repeat(96),
+                        "2".repeat(96),
+                        "3".repeat(96),
+                        bridge.map(str::to_string),
+                        uniswap,
+                    )
+                }
             };
             values.push(block.expect("consensus v2 block").block_id);
         }
@@ -1808,7 +2540,10 @@ fn external_lane_block_encodings_without_the_export_root_hash_as_on_main() {
 #[test]
 fn external_lane_verifier_pins_use_the_chains_genesis_hash() {
     let chain = released_export_chain("export-pins", ACCOUNT_RESERVE + 1_000);
-    let pins = chain.genesis.external_lane_verifier_pins("base-erc20").expect("pins");
+    let pins = chain
+        .genesis
+        .external_lane_verifier_pins("base-erc20")
+        .expect("pins");
     assert_eq!(pins.pftl_genesis_hash, genesis_hash(&chain.genesis));
     let block = NodeStore::new(&chain.data_dir)
         .read_blocks()
@@ -1833,15 +2568,27 @@ fn external_lane_verifier_pins_use_the_chains_genesis_hash() {
 /// consensus v2 is not active, since no block from that height could be built.
 #[test]
 fn external_lane_export_root_genesis_needs_consensus_v2_at_its_height() {
-    for (consensus_v2, accepted) in [(None, false), (Some(6), false), (Some(5), true), (Some(1), true)] {
+    for (consensus_v2, accepted) in [
+        (None, false),
+        (Some(6), false),
+        (Some(5), true),
+        (Some(1), true),
+    ] {
         let mut genesis = lane_genesis("postfiat-lane-root-init", 4);
         genesis.external_lane_export_root_activation_height = Some(5);
         genesis.consensus_v2_activation_height = consensus_v2;
         let data_dir = unique_test_dir("postfiat-external-lane-root-init");
         let result = init_with_genesis(data_dir.clone(), "validator-0".to_string(), genesis);
-        assert_eq!(result.is_ok(), accepted, "consensus v2 at {consensus_v2:?}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "consensus v2 at {consensus_v2:?}: {result:?}"
+        );
         if let Err(error) = result {
-            assert!(error.to_string().contains("consensus v2 is not active"), "{error}");
+            assert!(
+                error.to_string().contains("consensus v2 is not active"),
+                "{error}"
+            );
         }
         let _ = fs::remove_dir_all(data_dir);
     }
@@ -1849,14 +2596,26 @@ fn external_lane_export_root_genesis_needs_consensus_v2_at_its_height() {
 
 /// An export-root activation amendment ratified at `value`, its lifecycle
 /// activation at `slot`, supported by all of `validators`.
-fn export_root_amendment(genesis: &Genesis, validators: &[String], value: u32, slot: u64) -> GovernanceAmendment {
+fn export_root_amendment(
+    genesis: &Genesis,
+    validators: &[String],
+    value: u32,
+    slot: u64,
+) -> GovernanceAmendment {
     postfiat_consensus_cobalt::ratify_governance_amendment_with_lifecycle(
         &cobalt_domain(genesis),
-        &EssentialSubsetConfig { validators: validators.to_vec(), quorum: validators.len() },
+        &EssentialSubsetConfig {
+            validators: validators.to_vec(),
+            quorum: validators.len(),
+        },
         postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
         value,
         validators.to_vec(),
-        GovernanceAmendmentLifecycle { activation_height: slot, veto_until_height: 0, paused: false },
+        GovernanceAmendmentLifecycle {
+            activation_height: slot,
+            veto_until_height: 0,
+            paused: false,
+        },
     )
     .expect("ratified")
 }
@@ -1880,7 +2639,10 @@ fn external_lane_export_root_amendment_needs_consensus_v2_at_its_height() {
         let ready = ensure_governance_batch_lifecycle_ready(&genesis, &batch, 1);
         assert_eq!(ready.is_ok(), accepted, "{value}: {ready:?}");
         if let Err(error) = ready {
-            assert!(error.to_string().starts_with(REQUIRES_CONSENSUS_V2), "{error}");
+            assert!(
+                error.to_string().starts_with(REQUIRES_CONSENSUS_V2),
+                "{error}"
+            );
         }
         let receipts = [
             crate::execution_actions::execute_governance_batch(
@@ -1911,12 +2673,21 @@ fn external_lane_export_root_amendment_needs_consensus_v2_at_its_height() {
             }
         }
         // Without a genesis the consensus v2 activation is unknown: refused.
-        let receipts = crate::execution_actions::execute_governance_batch(&mut GovernanceState::new(4), None, None, &batch, 1);
+        let receipts = crate::execution_actions::execute_governance_batch(
+            &mut GovernanceState::new(4),
+            None,
+            None,
+            &batch,
+            1,
+        );
         assert_eq!(receipts[0].code, REQUIRES_CONSENSUS_V2, "{receipts:?}");
     }
     // A genesis without consensus v2 refuses every height.
     genesis.consensus_v2_activation_height = None;
-    let batch = GovernanceActionBatch::new("export-root-no-v2", vec![export_root_amendment(&genesis, &validators, 9, 1)]);
+    let batch = GovernanceActionBatch::new(
+        "export-root-no-v2",
+        vec![export_root_amendment(&genesis, &validators, 9, 1)],
+    );
     assert!(ensure_governance_batch_lifecycle_ready(&genesis, &batch, 1).is_err());
 }
 
@@ -1930,17 +2701,31 @@ fn external_lane_export_root_governed_activation_at_consensus_v2_replays() {
     let ratify = |value: u32, tag: &str| {
         let amendment_file = chain.data_dir.join(format!("{tag}.unsigned.json"));
         let amendment = export_root_amendment(&chain.genesis, &validators, value, slot);
-        fs::write(&amendment_file, serde_json::to_vec_pretty(&amendment).expect("json")).expect("write");
+        fs::write(
+            &amendment_file,
+            serde_json::to_vec_pretty(&amendment).expect("json"),
+        )
+        .expect("write");
         sign_and_apply_governance(&chain, amendment_file, &validators, tag)
     };
-    let error = ratify(5, "export-root-5").expect_err("below consensus v2").to_string();
+    let error = ratify(5, "export-root-5")
+        .expect_err("below consensus v2")
+        .to_string();
     assert!(error.contains(REQUIRES_CONSENSUS_V2), "{error}");
     assert_eq!(tip_height(&chain), slot - 1);
     let receipts = ratify(6, "export-root-6").expect("at consensus v2");
     assert!(receipts[0].accepted, "{receipts:?}");
-    let governance = NodeStore::new(&chain.data_dir).read_governance().expect("governance");
-    assert_eq!(postfiat_types::external_lane_export_root_activation_height(&chain.genesis, &governance), Some(6));
-    verify_blocks(NodeOptions { data_dir: chain.data_dir.clone() }).expect("replay with the accepted amendment");
+    let governance = NodeStore::new(&chain.data_dir)
+        .read_governance()
+        .expect("governance");
+    assert_eq!(
+        postfiat_types::external_lane_export_root_activation_height(&chain.genesis, &governance),
+        Some(6)
+    );
+    verify_blocks(NodeOptions {
+        data_dir: chain.data_dir.clone(),
+    })
+    .expect("replay with the accepted amendment");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -1953,9 +2738,15 @@ fn external_lane_export_root_governed_activation_at_consensus_v2_replays() {
 #[test]
 fn external_lane_export_root_ratify_command_activates_the_root_at_its_height() {
     let chain = lane_chain_with_genesis("export-root-cli", 86_400, Some(5), 6, |genesis| {
-        genesis.external_lanes.as_mut().expect("lanes")[0].policy.exports_enabled = true;
+        genesis.external_lanes.as_mut().expect("lanes")[0]
+            .policy
+            .exports_enabled = true;
     });
-    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1), "release");
+    let receipt = admit_and_apply(
+        &chain,
+        &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1),
+        "release",
+    );
     assert!(receipt.accepted, "{receipt:?}");
     let validators = local_validator_ids(6).expect("validator ids");
     let slot = tip_height(&chain) + 1;
@@ -1974,43 +2765,91 @@ fn external_lane_export_root_ratify_command_activates_the_root_at_its_height() {
             amendment_file: chain.data_dir.join(file),
         })
     };
-    let error = ratify(5, &validators[1..], "root-five.json").expect_err("five of six").to_string();
+    let error = ratify(5, &validators[1..], "root-five.json")
+        .expect_err("five of six")
+        .to_string();
     assert!(error.contains("need 6"), "{error}");
 
     // A height at the amendment's own block is refused.
     let own_block = u32::try_from(slot).expect("slot");
     let refused = ratify(own_block, &validators, "root-own.json")
-        .and_then(|_| sign_and_apply_governance(&chain, chain.data_dir.join("root-own.json"), &validators, "root-own"))
+        .and_then(|_| {
+            sign_and_apply_governance(
+                &chain,
+                chain.data_dir.join("root-own.json"),
+                &validators,
+                "root-own",
+            )
+        })
         .expect_err("activation at its own block")
         .to_string();
-    assert!(refused.contains("invalid_external_lane_export_root_activation_height"), "{refused}");
+    assert!(
+        refused.contains("invalid_external_lane_export_root_activation_height"),
+        "{refused}"
+    );
     assert_eq!(tip_height(&chain), slot - 1);
 
     let amendment = ratify(5, &validators, "root-5.json").expect("six of six ratified");
-    assert_eq!((amendment.kind.as_str(), amendment.value, amendment.quorum), (kind, 5, 6));
-    let receipts =
-        sign_and_apply_governance(&chain, chain.data_dir.join("root-5.json"), &validators, "root-5").expect("admitted");
+    assert_eq!(
+        (amendment.kind.as_str(), amendment.value, amendment.quorum),
+        (kind, 5, 6)
+    );
+    let receipts = sign_and_apply_governance(
+        &chain,
+        chain.data_dir.join("root-5.json"),
+        &validators,
+        "root-5",
+    )
+    .expect("admitted");
     assert!(receipts[0].accepted, "{receipts:?}");
-    let governance = NodeStore::new(&chain.data_dir).read_governance().expect("governance");
-    assert_eq!(governance.external_lane_export_root_activation_height(), Some(5));
-    assert_eq!(postfiat_types::external_lane_export_root_activation_height(&chain.genesis, &governance), Some(5));
+    let governance = NodeStore::new(&chain.data_dir)
+        .read_governance()
+        .expect("governance");
+    assert_eq!(
+        governance.external_lane_export_root_activation_height(),
+        Some(5)
+    );
+    assert_eq!(
+        postfiat_types::external_lane_export_root_activation_height(&chain.genesis, &governance),
+        Some(5)
+    );
 
     // Block 4, before the height: no root, and an export is refused.
     let early = export_tx(&chain, "base-erc20", 7, &base_recipient());
-    refused_everywhere(&chain, &early, postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_NOT_ACTIVE, "root-early");
-    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 2, 1_000, faucet_sequence(&chain)), "release-4");
+    refused_everywhere(
+        &chain,
+        &early,
+        postfiat_types::EXTERNAL_LANE_EXPORT_ROOT_NOT_ACTIVE,
+        "root-early",
+    );
+    let receipt = admit_and_apply(
+        &chain,
+        &release_tx(&chain, "base-erc20", 2, 1_000, faucet_sequence(&chain)),
+        "release-4",
+    );
     assert!(receipt.accepted, "{receipt:?}");
     assert_eq!(header_at(&chain, 4).external_lane_export_root, None);
 
     // Block 5, at the height: the export is accepted and the header has its root.
-    let receipt = admit_and_apply(&chain, &export_tx(&chain, "base-erc20", 7, &base_recipient()), "export-5");
+    let receipt = admit_and_apply(
+        &chain,
+        &export_tx(&chain, "base-erc20", 7, &base_recipient()),
+        "export-5",
+    );
     assert!(receipt.accepted, "{receipt:?}");
-    let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
-    let leaf = ledger.external_lanes[0].exports[0].export_root_leaf(&chain.genesis.chain_id).expect("leaf");
+    let ledger = NodeStore::new(&chain.data_dir)
+        .read_ledger()
+        .expect("ledger");
+    let leaf = ledger.external_lanes[0].exports[0]
+        .export_root_leaf(&chain.genesis.chain_id)
+        .expect("leaf");
     assert_eq!(
         header_at(&chain, 5).external_lane_export_root,
         Some(postfiat_types::external_lane_export_root_v1(&[leaf]).expect("root"))
     );
-    verify_blocks(NodeOptions { data_dir: chain.data_dir.clone() }).expect("replay verifies the governed root");
+    verify_blocks(NodeOptions {
+        data_dir: chain.data_dir.clone(),
+    })
+    .expect("replay verifies the governed root");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }

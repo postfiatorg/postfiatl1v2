@@ -373,7 +373,11 @@ pub fn history_checkpoint_rebuild_from_archive(
             "history checkpoint backup path must differ from the live checkpoint path",
         ));
     }
-    ensure_output_can_be_written(&options.backup_file, false, "legacy history checkpoint backup")?;
+    ensure_output_can_be_written(
+        &options.backup_file,
+        false,
+        "legacy history checkpoint backup",
+    )?;
     let legacy_bytes = std::fs::read(&checkpoint_file)?;
     let legacy: HistoryCheckpointState =
         serde_json::from_slice(&legacy_bytes).map_err(invalid_data)?;
@@ -472,17 +476,21 @@ pub fn history_checkpoint_rebuild_from_archive(
     }
     atomic_write(&options.backup_file, &legacy_bytes)?;
     let rebuilt_json = serde_json::to_string_pretty(&rebuilt).map_err(invalid_data)?;
-    atomic_write_checked(&checkpoint_file, format!("{rebuilt_json}\n"), |candidate_file| {
-        let candidate: HistoryCheckpointState =
-            read_json_file(candidate_file, "rebuilt history checkpoint candidate")?;
-        if candidate != rebuilt {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "rebuilt history checkpoint changed during atomic write",
-            ));
-        }
-        validate_history_checkpoint_state(&store, &candidate)
-    })?;
+    atomic_write_checked(
+        &checkpoint_file,
+        format!("{rebuilt_json}\n"),
+        |candidate_file| {
+            let candidate: HistoryCheckpointState =
+                read_json_file(candidate_file, "rebuilt history checkpoint candidate")?;
+            if candidate != rebuilt {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rebuilt history checkpoint changed during atomic write",
+                ));
+            }
+            validate_history_checkpoint_state(&store, &candidate)
+        },
+    )?;
     let final_verification = match verify_blocks(NodeOptions {
         data_dir: options.data_dir.clone(),
     }) {
@@ -592,13 +600,8 @@ fn verified_history_archive_prefix(
 
     let all_blocks = BlockLog { blocks };
     let all_archive = BatchArchive { batches };
-    let (selected_blocks, selected_batches, selected_receipts) = select_history_archive_window(
-        &all_blocks,
-        &all_archive,
-        &receipts,
-        1,
-        to_height,
-    )?;
+    let (selected_blocks, selected_batches, selected_receipts) =
+        select_history_archive_window(&all_blocks, &all_archive, &receipts, 1, to_height)?;
     let proof = history_archive_handoff_proof_from_window(HistoryArchiveWindowProofInput {
         chain_id: expected_chain_id,
         genesis_hash: expected_genesis_hash.as_str(),
@@ -657,7 +660,11 @@ fn verify_history_rebuild_shadow(
         shadow_store.write_governance(state.governance)?;
         shadow_store.write_ledger(state.ledger)?;
         shadow_store.write_ordered_batches(state.ordered_batches)?;
-        postfiat_storage::pq_pool::audit(source_store.data_dir(), state.shielded, Some(&shadow_dir))?;
+        postfiat_storage::pq_pool::audit(
+            source_store.data_dir(),
+            state.shielded,
+            Some(&shadow_dir),
+        )?;
         shadow_store.write_shielded(state.shielded)?;
         shadow_store.write_bridge(state.bridge)?;
         shadow_store.write_blocks(state.blocks)?;
@@ -1367,8 +1374,7 @@ fn validate_history_checkpoint_state(
             "history checkpoint state root mismatch",
         ));
     }
-    let checkpoint_native_supply =
-        native_pft_live_total(&checkpoint.ledger, &checkpoint.shielded)?;
+    let checkpoint_native_supply = native_pft_live_total(&checkpoint.ledger, &checkpoint.shielded)?;
     let checkpoint_native_fee_burn = checkpoint.native_fee_burn_total.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1399,9 +1405,18 @@ fn validate_history_checkpoint_state(
         "history checkpoint",
     )?;
     if genesis.validator_profile.is_some() {
-        let (names, registry) = consensus_artifacts::vote_registry_at(&genesis, &checkpoint.governance, &checkpoint.validator_registry, checkpoint.pruned_up_to_height)?;
-        if registry != checkpoint.validator_registry || names != active_validator_ids(&checkpoint.governance)? {
-            return Err(invalid_data("checkpoint registry differs from its effective profile roster"));
+        let (names, registry) = consensus_artifacts::vote_registry_at(
+            &genesis,
+            &checkpoint.governance,
+            &checkpoint.validator_registry,
+            checkpoint.pruned_up_to_height,
+        )?;
+        if registry != checkpoint.validator_registry
+            || names != active_validator_ids(&checkpoint.governance)?
+        {
+            return Err(invalid_data(
+                "checkpoint registry differs from its effective profile roster",
+            ));
         }
         return validate_validator_registry_for_validators(&registry, &names);
     }
@@ -1753,21 +1768,20 @@ fn build_history_checkpoint_state_from_sources(
         bridge = BridgeState::empty();
         registry_update_ids = HashSet::new();
     }
-    let mut ordered_history = if effective_storage_commitment_activation_height(&genesis, &governance)
-        .is_some()
-    {
-        let mut commitment = postfiat_storage::OrderedHistoryCommitment::genesis(
-            &genesis.chain_id,
-            &genesis_hash_hex,
-            genesis.protocol_version,
-        )?;
-        for batch_id in &ordered_batches {
-            commitment = commitment.append(batch_id)?;
-        }
-        Some(commitment)
-    } else {
-        None
-    };
+    let mut ordered_history =
+        if effective_storage_commitment_activation_height(&genesis, &governance).is_some() {
+            let mut commitment = postfiat_storage::OrderedHistoryCommitment::genesis(
+                &genesis.chain_id,
+                &genesis_hash_hex,
+                genesis.protocol_version,
+            )?;
+            for batch_id in &ordered_batches {
+                commitment = commitment.append(batch_id)?;
+            }
+            Some(commitment)
+        } else {
+            None
+        };
     let replay_base_native_supply = native_pft_live_total(&ledger, &shielded)?;
     if !has_existing_checkpoint
         && replay_base_native_supply != u128::from(genesis.expected_native_supply_atoms())
@@ -1831,7 +1845,8 @@ fn build_history_checkpoint_state_from_sources(
                 ),
             ));
         };
-        let parent_numbered_count = crate::solana_exit_governance::numbered_parent_count(&governance);
+        let parent_numbered_count =
+            crate::solana_exit_governance::numbered_parent_count(&governance);
         activate_validator_registry_updates_for_height(
             &genesis,
             &mut validator_registry,
@@ -1905,35 +1920,33 @@ fn build_history_checkpoint_state_from_sources(
         } else if let Some(commitment) = ordered_history.as_mut() {
             *commitment = commitment.append(&block.header.batch_id)?;
         }
-        let replay_state_root = if effective_storage_commitment_activation_height(
-            &genesis,
-            &governance,
-        )
-            .is_some_and(|activation_height| block.header.height >= activation_height)
-        {
-            replicated_state_root_v2(
-                &genesis,
-                &governance,
-                &ledger,
-                ordered_history.as_ref().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "ordered-history checkpoint commitment is missing after activation",
-                    )
-                })?,
-                &shielded,
-                &bridge,
-            )?
-        } else {
-            replicated_state_root(
-                &genesis,
-                &governance,
-                &ledger,
-                &ordered_batches,
-                &shielded,
-                &bridge,
-            )?
-        };
+        let replay_state_root =
+            if effective_storage_commitment_activation_height(&genesis, &governance)
+                .is_some_and(|activation_height| block.header.height >= activation_height)
+            {
+                replicated_state_root_v2(
+                    &genesis,
+                    &governance,
+                    &ledger,
+                    ordered_history.as_ref().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ordered-history checkpoint commitment is missing after activation",
+                        )
+                    })?,
+                    &shielded,
+                    &bridge,
+                )?
+            } else {
+                replicated_state_root(
+                    &genesis,
+                    &governance,
+                    &ledger,
+                    &ordered_batches,
+                    &shielded,
+                    &bridge,
+                )?
+            };
         if replay_state_root != block.header.state_root {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2082,7 +2095,9 @@ fn build_history_archive_handoff_proof(
 }
 
 /// Receipts grouped by transaction id, each group in commit order.
-fn receipts_in_commit_order(receipts: &[Receipt]) -> HashMap<&str, std::collections::VecDeque<&Receipt>> {
+fn receipts_in_commit_order(
+    receipts: &[Receipt],
+) -> HashMap<&str, std::collections::VecDeque<&Receipt>> {
     let mut by_id: HashMap<&str, std::collections::VecDeque<&Receipt>> = HashMap::new();
     for receipt in receipts {
         by_id
@@ -2716,6 +2731,9 @@ mod history_tests {
             selected_receipts: &selected_receipts,
         })
         .expect_err("an unreferenced receipt is refused");
-        assert!(error.to_string().contains("unreferenced receipts"), "{error}");
+        assert!(
+            error.to_string().contains("unreferenced receipts"),
+            "{error}"
+        );
     }
 }

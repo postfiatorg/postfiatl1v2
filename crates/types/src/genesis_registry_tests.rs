@@ -18,12 +18,18 @@ use std::path::PathBuf;
 #[test]
 fn genesis_domain_digest_rejects_overlong_label_without_narrowing() {
     let label = "a".repeat(u16::MAX as usize + 1);
-    assert_eq!(genesis_domain_digest(&label, b"payload"), Err(GenesisRegistryError::InvalidDomainLabelLength));
+    assert_eq!(
+        genesis_domain_digest(&label, b"payload"),
+        Err(GenesisRegistryError::InvalidDomainLabelLength)
+    );
     let short = "domain";
     let mut preimage = (short.len() as u16).to_be_bytes().to_vec();
     preimage.extend_from_slice(short.as_bytes());
     preimage.extend_from_slice(b"payload");
-    assert_eq!(genesis_domain_digest(short, b"payload"), Ok(genesis_sha256(&preimage)));
+    assert_eq!(
+        genesis_domain_digest(short, b"payload"),
+        Ok(genesis_sha256(&preimage))
+    );
     assert!(genesis_domain_digest(&label[..u16::MAX as usize], b"payload").is_ok());
 }
 
@@ -40,8 +46,7 @@ const GR_ROUND_FILES: [&str; 7] = [
     "runtime/execution_manifest.json",
 ];
 const GR_MUTATION_COUNT: usize = 25;
-const GR_RIPPLE_ALPHABET: &[u8; 58] =
-    b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
+const GR_RIPPLE_ALPHABET: &[u8; 58] = b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
 
 fn gr_repo_path(relative: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -110,7 +115,9 @@ fn gr_decode_fork_master_key(encoded: &str) -> [u8; 33] {
 /// `dynamic-unl-scoring/docs/DeterministicFinalScore.md`.
 fn gr_deterministic_final_score(row: &serde_json::Value) -> u64 {
     let sub = |field: &str| -> u64 {
-        let v = row[field].as_u64().unwrap_or_else(|| panic!("sub-score {field}"));
+        let v = row[field]
+            .as_u64()
+            .unwrap_or_else(|| panic!("sub-score {field}"));
         assert!(v <= 100, "sub-score {field} out of range");
         v
     };
@@ -166,7 +173,11 @@ fn gr_selected_unl(round: u64) -> Vec<String> {
 /// `Selected ∩ Receipted` intersection. Sorted by master-key bytes.
 fn gr_fixture_receipts(round: u64) -> Vec<GenesisIdentityReceiptBodyV1> {
     let unl = gr_selected_unl(round);
-    let omit_from = if round == 19 { unl.len() - 2 } else { unl.len() };
+    let omit_from = if round == 19 {
+        unl.len() - 2
+    } else {
+        unl.len()
+    };
     let (deadline_hash, deadline_seq) = gr_fixture_deadline(round);
     let mut receipts: Vec<GenesisIdentityReceiptBodyV1> = unl[..omit_from]
         .iter()
@@ -205,11 +216,18 @@ fn gr_build_registry(round: u64) -> ProposedGenesisRegistryV1 {
     for name in GR_ROUND_FILES {
         let expected = files[name]["sha256"].as_str().expect("manifest sha256");
         let bytes = std::fs::read(round_dir.join(name)).expect("round file");
-        assert_eq!(gr_hex(&genesis_sha256(&bytes)), expected, "digest of {name}");
+        assert_eq!(
+            gr_hex(&genesis_sha256(&bytes)),
+            expected,
+            "digest of {name}"
+        );
         digest_map.insert(name.to_owned(), expected.to_owned());
     }
-    let bundle_digest =
-        genesis_sha256(serde_json::to_string(&digest_map).expect("bundle map json").as_bytes());
+    let bundle_digest = genesis_sha256(
+        serde_json::to_string(&digest_map)
+            .expect("bundle map json")
+            .as_bytes(),
+    );
 
     let execution_manifest = gr_load_json(&round_dir.join("runtime/execution_manifest.json"));
     let cutoff = execution_manifest["code"]["selector"]["parameters"]["score_cutoff"]
@@ -238,8 +256,11 @@ fn gr_build_registry(round: u64) -> ProposedGenesisRegistryV1 {
             .map(|(key, score)| serde_json::json!({"final_score": score, "master_key": key}))
             .collect::<Vec<_>>(),
     });
-    let final_scores_digest =
-        genesis_sha256(serde_json::to_string(&final_scores_json).expect("final scores").as_bytes());
+    let final_scores_digest = genesis_sha256(
+        serde_json::to_string(&final_scores_json)
+            .expect("final scores")
+            .as_bytes(),
+    );
     let score_by_key: std::collections::BTreeMap<String, u64> = score_rows.into_iter().collect();
 
     // Identity evidence from the frozen model request, joined through the
@@ -259,20 +280,36 @@ fn gr_build_registry(round: u64) -> ProposedGenesisRegistryV1 {
     let start = user_content.find(marker).expect("validator data marker") + marker.len();
     let mut stream =
         serde_json::Deserializer::from_str(user_content[start..].trim_start()).into_iter();
-    let evidence_rows: serde_json::Value =
-        stream.next().expect("validator data array").expect("validator data json");
+    let evidence_rows: serde_json::Value = stream
+        .next()
+        .expect("validator data array")
+        .expect("validator data json");
     let evidence_by_id: std::collections::BTreeMap<String, &serde_json::Value> = evidence_rows
         .as_array()
         .expect("evidence array")
         .iter()
-        .map(|row| (row["validator_id"].as_str().expect("validator_id").to_owned(), row))
+        .map(|row| {
+            (
+                row["validator_id"]
+                    .as_str()
+                    .expect("validator_id")
+                    .to_owned(),
+                row,
+            )
+        })
         .collect();
     let evidence_id_by_master: std::collections::BTreeMap<String, String> = validator_map
         .as_object()
         .expect("validator map")
         .iter()
         .map(|(vid, rec)| {
-            (rec["master_key"].as_str().expect("map master_key").to_owned(), vid.clone())
+            (
+                rec["master_key"]
+                    .as_str()
+                    .expect("map master_key")
+                    .to_owned(),
+                vid.clone(),
+            )
         })
         .collect();
 
@@ -343,7 +380,11 @@ fn gr_build_registry(round: u64) -> ProposedGenesisRegistryV1 {
             fork_ledger_seq: deadline_seq,
         },
         entries,
-        template_trust_graph: TemplateTrustGraphV1 { n_s: 0, q_s: 0, t_s: 0 },
+        template_trust_graph: TemplateTrustGraphV1 {
+            n_s: 0,
+            q_s: 0,
+            t_s: 0,
+        },
     };
     let mut registry = registry;
     registry.template_trust_graph =
@@ -405,7 +446,10 @@ fn gr_registry_from_json(value: &serde_json::Value) -> ProposedGenesisRegistryV1
         version: value["version"].as_u64().expect("version"),
         chain_id: value["chain_id"].as_str().expect("chain_id").to_owned(),
         genesis_round: GenesisRoundRefV1 {
-            fork_network: round["fork_network"].as_str().expect("fork_network").to_owned(),
+            fork_network: round["fork_network"]
+                .as_str()
+                .expect("fork_network")
+                .to_owned(),
             round_number: round["round_number"].as_u64().expect("round_number"),
             bundle_cid: round["bundle_cid"].as_str().expect("bundle_cid").to_owned(),
             bundle_digest: gr_fixed_from_hex(&round["bundle_digest_hex"]),
@@ -417,7 +461,9 @@ fn gr_registry_from_json(value: &serde_json::Value) -> ProposedGenesisRegistryV1
         },
         receipt_deadline: GenesisReceiptDeadlineRefV1 {
             fork_ledger_hash: gr_fixed_from_hex(&deadline["fork_ledger_hash_hex"]),
-            fork_ledger_seq: deadline["fork_ledger_seq"].as_u64().expect("fork_ledger_seq"),
+            fork_ledger_seq: deadline["fork_ledger_seq"]
+                .as_u64()
+                .expect("fork_ledger_seq"),
         },
         entries: value["entries"]
             .as_array()
@@ -585,63 +631,102 @@ fn gr_encode_unchecked(registry: &ProposedGenesisRegistryV1) -> Vec<u8> {
 fn gr_mutation_fixtures(base: &ProposedGenesisRegistryV1) -> Vec<(String, String, Vec<u8>)> {
     let canonical = base.canonical_bytes().expect("canonical base");
     let mut fixtures: Vec<(String, String, Vec<u8>)> = Vec::new();
-    let mut value_mutation = |name: &str,
-                              expected: GenesisRegistryError,
-                              mutate: &dyn Fn(&mut ProposedGenesisRegistryV1)| {
-        let mut mutated = base.clone();
-        mutate(&mut mutated);
-        fixtures.push((name.to_owned(), expected.code().to_owned(), gr_encode_unchecked(&mutated)));
-    };
+    let mut value_mutation =
+        |name: &str,
+         expected: GenesisRegistryError,
+         mutate: &dyn Fn(&mut ProposedGenesisRegistryV1)| {
+            let mut mutated = base.clone();
+            mutate(&mut mutated);
+            fixtures.push((
+                name.to_owned(),
+                expected.code().to_owned(),
+                gr_encode_unchecked(&mutated),
+            ));
+        };
 
-    value_mutation("version_unknown", GenesisRegistryError::UnknownVersion, &|r| r.version = 2);
-    value_mutation("chain_id_empty", GenesisRegistryError::InvalidChainId, &|r| {
-        r.chain_id.clear()
-    });
-    value_mutation("fork_network_empty", GenesisRegistryError::InvalidForkNetwork, &|r| {
-        r.genesis_round.fork_network.clear()
-    });
-    value_mutation("round_number_zero", GenesisRegistryError::InvalidRoundNumber, &|r| {
-        r.genesis_round.round_number = 0
-    });
-    value_mutation("bundle_cid_empty", GenesisRegistryError::InvalidBundleCid, &|r| {
-        r.genesis_round.bundle_cid.clear()
-    });
-    value_mutation("ledger_seq_zero", GenesisRegistryError::InvalidLedgerSeq, &|r| {
-        r.receipt_deadline.fork_ledger_seq = 0
-    });
-    value_mutation("entry_score_above_range", GenesisRegistryError::ScoreOutOfRange, &|r| {
-        r.entries[0].final_score = 101
-    });
-    value_mutation("entry_score_below_cutoff", GenesisRegistryError::ScoreBelowCutoff, &|r| {
-        r.entries[0].final_score = r.entries[0].cutoff - 1
-    });
-    value_mutation("entry_cutoff_above_range", GenesisRegistryError::CutoffOutOfRange, &|r| {
-        r.entries[0].cutoff = 101
-    });
-    value_mutation("entry_cutoff_mismatch", GenesisRegistryError::CutoffMismatch, &|r| {
-        r.entries[1].cutoff += 1
-    });
-    value_mutation("entry_master_key_bad_prefix", GenesisRegistryError::InvalidMasterKey, &|r| {
-        r.entries[0].fork_master_key[0] = 0x05
-    });
-    value_mutation("entries_unsorted", GenesisRegistryError::UnsortedEntries, &|r| {
-        r.entries.swap(0, 1)
-    });
-    value_mutation("entry_master_key_duplicate", GenesisRegistryError::DuplicateMasterKey, &|r| {
-        r.entries[1].fork_master_key = r.entries[0].fork_master_key
-    });
+    value_mutation(
+        "version_unknown",
+        GenesisRegistryError::UnknownVersion,
+        &|r| r.version = 2,
+    );
+    value_mutation(
+        "chain_id_empty",
+        GenesisRegistryError::InvalidChainId,
+        &|r| r.chain_id.clear(),
+    );
+    value_mutation(
+        "fork_network_empty",
+        GenesisRegistryError::InvalidForkNetwork,
+        &|r| r.genesis_round.fork_network.clear(),
+    );
+    value_mutation(
+        "round_number_zero",
+        GenesisRegistryError::InvalidRoundNumber,
+        &|r| r.genesis_round.round_number = 0,
+    );
+    value_mutation(
+        "bundle_cid_empty",
+        GenesisRegistryError::InvalidBundleCid,
+        &|r| r.genesis_round.bundle_cid.clear(),
+    );
+    value_mutation(
+        "ledger_seq_zero",
+        GenesisRegistryError::InvalidLedgerSeq,
+        &|r| r.receipt_deadline.fork_ledger_seq = 0,
+    );
+    value_mutation(
+        "entry_score_above_range",
+        GenesisRegistryError::ScoreOutOfRange,
+        &|r| r.entries[0].final_score = 101,
+    );
+    value_mutation(
+        "entry_score_below_cutoff",
+        GenesisRegistryError::ScoreBelowCutoff,
+        &|r| r.entries[0].final_score = r.entries[0].cutoff - 1,
+    );
+    value_mutation(
+        "entry_cutoff_above_range",
+        GenesisRegistryError::CutoffOutOfRange,
+        &|r| r.entries[0].cutoff = 101,
+    );
+    value_mutation(
+        "entry_cutoff_mismatch",
+        GenesisRegistryError::CutoffMismatch,
+        &|r| r.entries[1].cutoff += 1,
+    );
+    value_mutation(
+        "entry_master_key_bad_prefix",
+        GenesisRegistryError::InvalidMasterKey,
+        &|r| r.entries[0].fork_master_key[0] = 0x05,
+    );
+    value_mutation(
+        "entries_unsorted",
+        GenesisRegistryError::UnsortedEntries,
+        &|r| r.entries.swap(0, 1),
+    );
+    value_mutation(
+        "entry_master_key_duplicate",
+        GenesisRegistryError::DuplicateMasterKey,
+        &|r| r.entries[1].fork_master_key = r.entries[0].fork_master_key,
+    );
     value_mutation(
         "entry_selection_index_duplicate",
         GenesisRegistryError::DuplicateSelectionIndex,
         &|r| r.entries[1].selection_index = r.entries[0].selection_index,
     );
-    value_mutation("trust_graph_quorum_wrong", GenesisRegistryError::TrustGraphMismatch, &|r| {
-        r.template_trust_graph.q_s += 1
+    value_mutation(
+        "trust_graph_quorum_wrong",
+        GenesisRegistryError::TrustGraphMismatch,
+        &|r| r.template_trust_graph.q_s += 1,
+    );
+    value_mutation(
+        "trust_graph_size_mismatch",
+        GenesisRegistryError::TrustGraphMismatch,
+        &|r| r.template_trust_graph.n_s += 1,
+    );
+    value_mutation("entries_empty", GenesisRegistryError::EmptyEntries, &|r| {
+        r.entries.clear()
     });
-    value_mutation("trust_graph_size_mismatch", GenesisRegistryError::TrustGraphMismatch, &|r| {
-        r.template_trust_graph.n_s += 1
-    });
-    value_mutation("entries_empty", GenesisRegistryError::EmptyEntries, &|r| r.entries.clear());
 
     for (name, expected, mutation) in [
         (
@@ -670,7 +755,11 @@ fn gr_mutation_fixtures(base: &ProposedGenesisRegistryV1) -> Vec<(String, String
     // Byte-surgery mutations on the canonical encoding. The canonical bytes
     // begin with `A6 01 01` (map(6), key 1, version 1) and `02` (key 2)
     // before the chain-id text.
-    assert_eq!(&canonical[..4], &[0xA6, 0x01, 0x01, 0x02], "canonical prefix");
+    assert_eq!(
+        &canonical[..4],
+        &[0xA6, 0x01, 0x01, 0x02],
+        "canonical prefix"
+    );
     let chain_id_pair_end = 4 + 1 + base.chain_id.len();
 
     let mut noncanonical = vec![0xA6, 0x01, 0x18, 0x01];
@@ -769,7 +858,9 @@ fn genesis_registry_golden_vectors_hash_stability() {
         let hash = registry.proposed_registry_hash().expect("hash");
 
         assert_eq!(
-            golden["proposed_registry_hash_hex"].as_str().expect("hash hex"),
+            golden["proposed_registry_hash_hex"]
+                .as_str()
+                .expect("hash hex"),
             gr_hex(&hash),
             "content hash r{round}"
         );
@@ -778,15 +869,31 @@ fn genesis_registry_golden_vectors_hash_stability() {
             gr_hex(&bytes),
             "canonical cbor r{round}"
         );
-        assert_eq!(golden["registry"], gr_registry_to_json(&registry), "registry json r{round}");
+        assert_eq!(
+            golden["registry"],
+            gr_registry_to_json(&registry),
+            "registry json r{round}"
+        );
 
         let expected_entries = if round == 19 { 18 } else { 20 };
-        assert_eq!(registry.entries.len(), expected_entries, "entry count r{round}");
+        assert_eq!(
+            registry.entries.len(),
+            expected_entries,
+            "entry count r{round}"
+        );
 
         if source_archive_available {
-            assert_eq!(gr_build_registry(round), registry, "source rebuild r{round}");
+            assert_eq!(
+                gr_build_registry(round),
+                registry,
+                "source rebuild r{round}"
+            );
             let committed_receipts = gr_receipts_from_json(&gr_load_json(&gr_receipts_path(round)));
-            assert_eq!(committed_receipts, gr_fixture_receipts(round), "receipts r{round}");
+            assert_eq!(
+                committed_receipts,
+                gr_fixture_receipts(round),
+                "receipts r{round}"
+            );
         }
     }
 }
@@ -824,7 +931,10 @@ fn genesis_registry_template_trust_graph_examples() {
         assert!(graph.t_s >= 1 && 2 * graph.t_s < graph.q_s && graph.t_s < 2 * graph.q_s - n);
     }
     for n in [0, 1, 2] {
-        assert!(template_trust_graph_for(n).is_err(), "n={n} must be rejected");
+        assert!(
+            template_trust_graph_for(n).is_err(),
+            "n={n} must be rejected"
+        );
     }
 }
 
@@ -861,7 +971,10 @@ fn regenerate_genesis_registry_fixtures() {
                 "registry": gr_registry_to_json(&registry),
             }),
         );
-        write(gr_receipts_path(round), &gr_receipts_to_json(round, &gr_fixture_receipts(round)));
+        write(
+            gr_receipts_path(round),
+            &gr_receipts_to_json(round, &gr_fixture_receipts(round)),
+        );
     }
     let base = gr_build_registry(12);
     for (name, expected, bytes) in gr_mutation_fixtures(&base) {

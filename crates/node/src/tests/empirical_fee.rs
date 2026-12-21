@@ -165,8 +165,7 @@ fn asset_orchard() {
         |_| (ledger.clone(), shielded.clone()),
         |(ledger, pool)| {
             let r = apply_asset_orchard_private_egress_action_to_state(
-                &mut false,
-                &genesis, ledger, pool, &payload, false, false, 1, rules,
+                &mut false, &genesis, ledger, pool, &payload, false, false, 1, rules,
             )
             .unwrap();
             assert!(r.accepted, "{r:?}");

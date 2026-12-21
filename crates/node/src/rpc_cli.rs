@@ -377,8 +377,7 @@ struct RpcServeActiveCounterGuard {
     peer_addr: Option<String>,
 }
 
-static RPC_SERVE_SPOOL_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static RPC_SERVE_SPOOL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const RPC_SERVE_SPOOL_DIR_ATTEMPTS: u32 = 128;
 const DEFAULT_RPC_CHILD_DISPATCH_CONCURRENT: u64 = 8;
 const DEFAULT_RPC_CHILD_DISPATCH_PER_PEER: u64 = 4;
@@ -491,10 +490,9 @@ fn wait_for_parent_status_with(
     params: &serde_json::Map<String, serde_json::Value>,
     read: fn(NodeOptions) -> std::io::Result<StatusReport>,
 ) -> Result<(f64, Option<StatusReport>), (String, String)> {
-    let Some(required_height) = rpc_finality_required_u64_param(
-        params,
-        "proxy_required_current_height",
-    )? else {
+    let Some(required_height) =
+        rpc_finality_required_u64_param(params, "proxy_required_current_height")?
+    else {
         // A root or parent-hash pin only means something relative to the
         // pinned height; without it the pin cannot be honoured, so it is
         // rejected instead of being ignored. Null pins stay "no requirement".
@@ -508,8 +506,7 @@ fn wait_for_parent_status_with(
         }
         return Ok((0.0, None));
     };
-    let required_state_root =
-        rpc_finality_required_str_param(params, "proxy_required_state_root")?;
+    let required_state_root = rpc_finality_required_str_param(params, "proxy_required_state_root")?;
     let required_parent_hash =
         rpc_finality_required_str_param(params, "proxy_required_parent_hash")?;
     let timeout_ms = rpc_finality_required_u64_param(params, "proxy_readiness_timeout_ms")?
@@ -557,12 +554,8 @@ fn wait_for_parent_status_with(
             return Ok((monotonic_elapsed_ms(started), Some(local_status)));
         }
         if monotonic_elapsed_ms(started) >= timeout_ms as f64 {
-            let root_requirement = required_state_root
-                .as_deref()
-                .unwrap_or("<any>");
-            let hash_requirement = required_parent_hash
-                .as_deref()
-                .unwrap_or("<any>");
+            let root_requirement = required_state_root.as_deref().unwrap_or("<any>");
+            let hash_requirement = required_parent_hash.as_deref().unwrap_or("<any>");
             let status_error_suffix = last_status_error
                 .as_deref()
                 .map(|error| format!("; last status error: {error}"))
@@ -698,7 +691,11 @@ const RPC_OWNED_SIGN_DECOMPRESSED_MAX_BYTES: u64 = 128 * 1024;
 const RPC_OWNED_SIGN_ENCODED_MAX_BYTES: usize = 256 * 1024;
 
 fn rpc_owned_sign_order_json(request: &RpcRequest, root_accounts: bool) -> Result<String, String> {
-    if let Some(order_json) = request.params.get("order_json").and_then(|value| value.as_str()) {
+    if let Some(order_json) = request
+        .params
+        .get("order_json")
+        .and_then(|value| value.as_str())
+    {
         if !order_json.is_empty() {
             return Ok(order_json.to_string());
         }
@@ -736,15 +733,10 @@ fn rpc_owned_sign_order_json(request: &RpcRequest, root_accounts: bool) -> Resul
     Ok(order_json)
 }
 
-fn rpc_owned_json_response(
-    id: &str,
-    value_json: String,
-    serialization_error: &str,
-) -> RpcResponse {
+fn rpc_owned_json_response(id: &str, value_json: String, serialization_error: &str) -> RpcResponse {
     match serde_json::from_str::<serde_json::Value>(&value_json) {
-        Ok(value) => success_response(id, &value, vec![]).unwrap_or_else(|_| {
-            rpc_serve_error_response(id, "rpc_internal", serialization_error)
-        }),
+        Ok(value) => success_response(id, &value, vec![])
+            .unwrap_or_else(|_| rpc_serve_error_response(id, "rpc_internal", serialization_error)),
         Err(_) => rpc_serve_error_response(id, "rpc_internal", serialization_error),
     }
 }
@@ -821,7 +813,9 @@ fn write_rpc_serve_event_or_degrade(
         readiness.last_telemetry_error = Some(error.clone());
         *event_writer = None;
         if let Err(ready_error) = write_rpc_serve_readiness(ready_file, &readiness) {
-            eprintln!("ERROR rpc serve telemetry failed: {error}; readiness update failed: {ready_error}");
+            eprintln!(
+                "ERROR rpc serve telemetry failed: {error}; readiness update failed: {ready_error}"
+            );
         } else {
             eprintln!("ERROR rpc serve telemetry disabled after write failure: {error}");
         }
@@ -1027,7 +1021,8 @@ fn handle_rpc_serve_connection(
     let request_limit = if fastpay_json {
         Some(postfiat_rpc_sdk::FASTPAY_RPC_JSON_FRAME_LIMIT)
     } else if postfiat_rpc_sdk::is_committee_rpc_method(&method)
-        || postfiat_rpc_sdk::is_large_profile_submission(&method) {
+        || postfiat_rpc_sdk::is_large_profile_submission(&method)
+    {
         None
     } else {
         Some(postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES)
@@ -1035,7 +1030,11 @@ fn handle_rpc_serve_connection(
     let mut response = if let Err(error) = publication {
         rpc_serve_error_response(&id, "storage_unavailable", &error.to_string())
     } else if selected && request_limit.is_some_and(|limit| line.len() > limit) {
-        rpc_serve_error_response(&id, "rpc_request_too_large", "profile request exceeds the method frame limit")
+        rpc_serve_error_response(
+            &id,
+            "rpc_request_too_large",
+            "profile request exceeds the method frame limit",
+        )
     } else if let Err(error) = request.validate_for_profiles(context.root_accounts, selected) {
         rpc_serve_error_response(&id, "rpc_protocol_error", &error.to_string())
     } else if rpc_value_contains_key_material(&request.params) {
@@ -1089,7 +1088,10 @@ fn handle_rpc_serve_connection(
             Ok((report, cache_hit)) => {
                 health_cache_hit = cache_hit;
                 let message = if cache_hit {
-                    format!("cached status at height {} block {}", report.block_height, report.block_tip_hash)
+                    format!(
+                        "cached status at height {} block {}",
+                        report.block_height, report.block_tip_hash
+                    )
                 } else {
                     "status queried".into()
                 };
@@ -1128,21 +1130,21 @@ fn handle_rpc_serve_connection(
             Ok((mempool, cache_hit)) => {
                 health_cache_hit = cache_hit;
                 success_response(
-                &id,
-                &mempool,
-                vec![RpcEvent::new(
-                    "mempool_status",
-                    mempool.len().to_string(),
-                    "mempool queried",
-                )],
-            )
-            .unwrap_or_else(|error| {
-                rpc_serve_error_response(
                     &id,
-                    "rpc_internal",
-                    &format!("mempool serialization failed: {error}"),
+                    &mempool,
+                    vec![RpcEvent::new(
+                        "mempool_status",
+                        mempool.len().to_string(),
+                        "mempool queried",
+                    )],
                 )
-            })
+                .unwrap_or_else(|error| {
+                    rpc_serve_error_response(
+                        &id,
+                        "rpc_internal",
+                        &format!("mempool serialization failed: {error}"),
+                    )
+                })
             }
             Err(error) => {
                 rpc_serve_error_response(&id, "rpc_mempool_status_failed", &error.to_string())
@@ -1156,7 +1158,11 @@ fn handle_rpc_serve_connection(
             .unwrap_or(false)
     {
         match request.params.as_object() {
-            Some(params) => match wait_for_parent_status_with(context, params, postfiat_node::read_admission_status) {
+            Some(params) => match wait_for_parent_status_with(
+                context,
+                params,
+                postfiat_node::read_admission_status,
+            ) {
                 Ok(_) => {
                     if method == "transfer_fee_quote" {
                         run_rpc_serve_transfer_fee_quote(&request, context)
@@ -1166,7 +1172,8 @@ fn handle_rpc_serve_connection(
                         in_process_read_used = true;
                         run_admission_rpc(&request, context)
                     } else {
-                        match run_rpc_request_via_child_limited(context, request_index, &id, &line) {
+                        match run_rpc_request_via_child_limited(context, request_index, &id, &line)
+                        {
                             Ok(response) => response,
                             Err(error) => rpc_serve_child_error_response(&id, &error),
                         }
@@ -1561,7 +1568,9 @@ fn handle_rpc_serve_connection(
                 });
                 match result {
                     Ok(value) => fastswap_success_response(&request, &value),
-                    Err(error) => rpc_serve_error_response(&id, "fastswap_failed", &error.to_string()),
+                    Err(error) => {
+                        rpc_serve_error_response(&id, "fastswap_failed", &error.to_string())
+                    }
                 }
             }
             Err(error) => rpc_serve_error_response(&id, "fastswap_unavailable", &error.to_string()),
@@ -1592,11 +1601,9 @@ fn handle_rpc_serve_connection(
                         vote_json,
                         "FastPay v3 vote serialization failed",
                     ),
-                    Err(error) => rpc_serve_error_response(
-                        &id,
-                        "owned_sign_v3_failed",
-                        &error.to_string(),
-                    ),
+                    Err(error) => {
+                        rpc_serve_error_response(&id, "owned_sign_v3_failed", &error.to_string())
+                    }
                 },
                 Err(error) => rpc_serve_error_response(
                     &id,
@@ -1674,11 +1681,9 @@ fn handle_rpc_serve_connection(
                     ack_json,
                     "FastPay v3 apply acknowledgement serialization failed",
                 ),
-                Err(error) => rpc_serve_error_response(
-                    &id,
-                    "owned_apply_v3_failed",
-                    &error.to_string(),
-                ),
+                Err(error) => {
+                    rpc_serve_error_response(&id, "owned_apply_v3_failed", &error.to_string())
+                }
             }
         }
     } else if method == "owned_unwrap_sign_v3" {
@@ -1775,7 +1780,9 @@ fn handle_rpc_serve_connection(
     } else if method == "fastpay_recovery_committee" {
         let params = request.params.as_object();
         let epoch = params.and_then(|params| params.get("epoch"));
-        if let Some(extra) = params.and_then(|params| params.keys().find(|key| key.as_str() != "epoch")) {
+        if let Some(extra) =
+            params.and_then(|params| params.keys().find(|key| key.as_str() != "epoch"))
+        {
             rpc_serve_error_response(
                 &id,
                 "invalid_params",
@@ -1841,11 +1848,9 @@ fn handle_rpc_serve_connection(
                     certificate_json,
                     "FastPay certificate serialization failed",
                 ),
-                Err(error) => rpc_serve_error_response(
-                    &id,
-                    "owned_certificate_failed",
-                    &error.to_string(),
-                ),
+                Err(error) => {
+                    rpc_serve_error_response(&id, "owned_certificate_failed", &error.to_string())
+                }
             }
         }
     } else if method == "owned_recovery_status" {
@@ -1931,31 +1936,33 @@ fn handle_rpc_serve_connection(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         match rpc_owned_sign_order_json(&request, context.root_accounts) {
-        Ok(order_json) => {
-            match crate::owned_sign(
-                NodeOptions { data_dir: context.data_dir.clone() },
-                &order_json,
-                validator_id,
-            ) {
-                Ok(vote_json) => {
-                    let vote_value: serde_json::Value =
-                        serde_json::from_str(&vote_json)
+            Ok(order_json) => {
+                match crate::owned_sign(
+                    NodeOptions {
+                        data_dir: context.data_dir.clone(),
+                    },
+                    &order_json,
+                    validator_id,
+                ) {
+                    Ok(vote_json) => {
+                        let vote_value: serde_json::Value = serde_json::from_str(&vote_json)
                             .unwrap_or(serde_json::Value::String(vote_json));
-                    success_response(&id, &vote_value, vec![])
-                        .unwrap_or_else(|_| rpc_serve_error_response(&id, "rpc_internal", "vote serialization failed"))
+                        success_response(&id, &vote_value, vec![]).unwrap_or_else(|_| {
+                            rpc_serve_error_response(
+                                &id,
+                                "rpc_internal",
+                                "vote serialization failed",
+                            )
+                        })
+                    }
+                    Err(error) => {
+                        rpc_serve_error_response(&id, "owned_sign_failed", &error.to_string())
+                    }
                 }
-                Err(error) => rpc_serve_error_response(
-                    &id,
-                    "owned_sign_failed",
-                    &error.to_string(),
-                ),
             }
-        }
-        Err(error) => rpc_serve_error_response(
-            &id,
-            "rpc_protocol_error",
-            &format!("owned_sign {error}"),
-        ),
+            Err(error) => {
+                rpc_serve_error_response(&id, "rpc_protocol_error", &format!("owned_sign {error}"))
+            }
         }
     } else if method == "owned_apply" {
         let cert_json = request
@@ -1966,11 +1973,19 @@ fn handle_rpc_serve_connection(
         if cert_json.is_empty() {
             rpc_serve_error_response(&id, "rpc_protocol_error", "owned_apply requires cert_json")
         } else {
-            match crate::owned_apply_report(NodeOptions { data_dir: context.data_dir.clone() }, cert_json) {
-                Ok(report) => success_response(&id, &report, vec![])
-                    .unwrap_or_else(|_| {
-                        rpc_serve_error_response(&id, "rpc_internal", "owned apply serialization failed")
-                    }),
+            match crate::owned_apply_report(
+                NodeOptions {
+                    data_dir: context.data_dir.clone(),
+                },
+                cert_json,
+            ) {
+                Ok(report) => success_response(&id, &report, vec![]).unwrap_or_else(|_| {
+                    rpc_serve_error_response(
+                        &id,
+                        "rpc_internal",
+                        "owned apply serialization failed",
+                    )
+                }),
                 Err(error) => {
                     rpc_serve_error_response(&id, "owned_apply_failed", &error.to_string())
                 }
@@ -1983,31 +1998,37 @@ fn handle_rpc_serve_connection(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         match rpc_owned_sign_order_json(&request, context.root_accounts) {
-        Ok(order_json) => {
-            match crate::owned_unwrap_sign(
-                NodeOptions { data_dir: context.data_dir.clone() },
-                &order_json,
-                validator_id,
-            ) {
-                Ok(vote_json) => {
-                    let vote_value: serde_json::Value =
-                        serde_json::from_str(&vote_json)
+            Ok(order_json) => {
+                match crate::owned_unwrap_sign(
+                    NodeOptions {
+                        data_dir: context.data_dir.clone(),
+                    },
+                    &order_json,
+                    validator_id,
+                ) {
+                    Ok(vote_json) => {
+                        let vote_value: serde_json::Value = serde_json::from_str(&vote_json)
                             .unwrap_or(serde_json::Value::String(vote_json));
-                    success_response(&id, &vote_value, vec![])
-                        .unwrap_or_else(|_| rpc_serve_error_response(&id, "rpc_internal", "unwrap vote serialization failed"))
+                        success_response(&id, &vote_value, vec![]).unwrap_or_else(|_| {
+                            rpc_serve_error_response(
+                                &id,
+                                "rpc_internal",
+                                "unwrap vote serialization failed",
+                            )
+                        })
+                    }
+                    Err(error) => rpc_serve_error_response(
+                        &id,
+                        "owned_unwrap_sign_failed",
+                        &error.to_string(),
+                    ),
                 }
-                Err(error) => rpc_serve_error_response(
-                    &id,
-                    "owned_unwrap_sign_failed",
-                    &error.to_string(),
-                ),
             }
-        }
-        Err(error) => rpc_serve_error_response(
-            &id,
-            "rpc_protocol_error",
-            &format!("owned_unwrap_sign {error}"),
-        ),
+            Err(error) => rpc_serve_error_response(
+                &id,
+                "rpc_protocol_error",
+                &format!("owned_unwrap_sign {error}"),
+            ),
         }
     } else if method == "owned_unwrap_apply" {
         let cert_json = request
@@ -2016,13 +2037,25 @@ fn handle_rpc_serve_connection(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if cert_json.is_empty() {
-            rpc_serve_error_response(&id, "rpc_protocol_error", "owned_unwrap_apply requires cert_json")
+            rpc_serve_error_response(
+                &id,
+                "rpc_protocol_error",
+                "owned_unwrap_apply requires cert_json",
+            )
         } else {
-            match crate::owned_unwrap_apply_report(NodeOptions { data_dir: context.data_dir.clone() }, cert_json) {
-                Ok(report) => success_response(&id, &report, vec![])
-                    .unwrap_or_else(|_| {
-                        rpc_serve_error_response(&id, "rpc_internal", "owned unwrap apply serialization failed")
-                    }),
+            match crate::owned_unwrap_apply_report(
+                NodeOptions {
+                    data_dir: context.data_dir.clone(),
+                },
+                cert_json,
+            ) {
+                Ok(report) => success_response(&id, &report, vec![]).unwrap_or_else(|_| {
+                    rpc_serve_error_response(
+                        &id,
+                        "rpc_internal",
+                        "owned unwrap apply serialization failed",
+                    )
+                }),
                 Err(error) => {
                     rpc_serve_error_response(&id, "owned_unwrap_apply_failed", &error.to_string())
                 }
@@ -2204,7 +2237,11 @@ fn rpc_serve_connection_must_close(event: &RpcServeEventRecord) -> bool {
 /// so the caller reads an error rather than waiting for its idle timeout and
 /// the connection stays usable. Returns the response and whether its whole
 /// line was written.
-fn write_rpc_serve_response<W: Write>(stream: &mut W, response: RpcResponse, limit: u64) -> (RpcResponse, bool) {
+fn write_rpc_serve_response<W: Write>(
+    stream: &mut W,
+    response: RpcResponse,
+    limit: u64,
+) -> (RpcResponse, bool) {
     let size = match serde_json::to_vec(&response) {
         Ok(mut json) if (json.len() as u64) < limit => {
             json.push(b'\n');
@@ -2366,9 +2403,10 @@ fn rpc_serve_cached_status_with(
     read_status: fn(NodeOptions) -> std::io::Result<StatusReport>,
 ) -> Result<(StatusReport, bool), String> {
     if let Ok(cache) = health_cache.lock() {
-        if cache.status_checked_at.is_some_and(|checked_at| {
-            checked_at.elapsed() <= RPC_SERVE_HEALTH_STAMP_MAX_AGE
-        }) {
+        if cache
+            .status_checked_at
+            .is_some_and(|checked_at| checked_at.elapsed() <= RPC_SERVE_HEALTH_STAMP_MAX_AGE)
+        {
             if let Some(report) = cache.status.as_ref() {
                 return Ok((report.clone(), true));
             }
@@ -2413,8 +2451,10 @@ fn rpc_serve_cached_status_with(
         // Only the busy database is answered from the earlier report; any other
         // failure is reported. The earlier report keeps its own read time, so it
         // is not made fresh and stops being used after the bound.
-        (Err(error), Some((read_at, report))) if rpc_serve_storage_writer_busy(&error)
-            && read_at.elapsed() <= RPC_SERVE_STATUS_COMMIT_WINDOW_MAX_AGE => {
+        (Err(error), Some((read_at, report)))
+            if rpc_serve_storage_writer_busy(&error)
+                && read_at.elapsed() <= RPC_SERVE_STATUS_COMMIT_WINDOW_MAX_AGE =>
+        {
             return Ok((report, true));
         }
         (Err(error), _) => return Err(format!("rpc status read failed: {error}")),
@@ -2522,9 +2562,10 @@ fn rpc_serve_cached_mempool(
     context: &RpcServeConnectionContext,
 ) -> Result<(postfiat_types::MempoolState, bool), String> {
     if let Ok(cache) = context.health_cache.lock() {
-        if cache.mempool_checked_at.is_some_and(|checked_at| {
-            checked_at.elapsed() <= RPC_SERVE_HEALTH_STAMP_MAX_AGE
-        }) {
+        if cache
+            .mempool_checked_at
+            .is_some_and(|checked_at| checked_at.elapsed() <= RPC_SERVE_HEALTH_STAMP_MAX_AGE)
+        {
             if let Some((_, mempool)) = cache.mempool.as_ref() {
                 return Ok((mempool.clone(), true));
             }
@@ -2549,7 +2590,10 @@ fn rpc_serve_cached_mempool(
     Ok((mempool, false))
 }
 
-fn rpc_serve_health_stamp(data_dir: &Path, include_status_files: bool) -> Result<RpcServeHealthStamp, String> {
+fn rpc_serve_health_stamp(
+    data_dir: &Path,
+    include_status_files: bool,
+) -> Result<RpcServeHealthStamp, String> {
     let mut names = vec![postfiat_storage::MEMPOOL_FILE];
     if include_status_files {
         names.extend([
@@ -2562,15 +2606,26 @@ fn rpc_serve_health_stamp(data_dir: &Path, include_status_files: bool) -> Result
     for name in names {
         let path = data_dir.join(name);
         let metadata = std::fs::metadata(&path).map_err(|error| {
-            rpc_serve_storage_error(&format!("health stamp `{}` metadata", path.display()), error)
+            rpc_serve_storage_error(
+                &format!("health stamp `{}` metadata", path.display()),
+                error,
+            )
         })?;
         let modified = metadata
             .modified()
             .map_err(|error| {
-                rpc_serve_storage_error(&format!("health stamp `{}` modified time", path.display()), error)
+                rpc_serve_storage_error(
+                    &format!("health stamp `{}` modified time", path.display()),
+                    error,
+                )
             })?
             .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| format!("rpc serve health stamp `{}` predates epoch: {error}", path.display()))?
+            .map_err(|error| {
+                format!(
+                    "rpc serve health stamp `{}` predates epoch: {error}",
+                    path.display()
+                )
+            })?
             .as_nanos();
         stamp.push((metadata.len(), modified));
     }
@@ -2588,7 +2643,10 @@ fn record_rpc_serve_mempool_submit_attempt(
     prune_rpc_serve_rate_limit_window(&mut state, now);
     state.total_timestamps.push_back(now);
     let peer_count = {
-        let peer_timestamps = state.counts_by_peer.entry(peer_addr.to_string()).or_default();
+        let peer_timestamps = state
+            .counts_by_peer
+            .entry(peer_addr.to_string())
+            .or_default();
         peer_timestamps.push_back(now);
         peer_timestamps.len() as u64
     };
@@ -2600,14 +2658,10 @@ fn record_rpc_serve_mempool_submit_attempt(
 }
 
 fn prune_rpc_serve_rate_limit_window(state: &mut RpcServeMempoolSubmitState, now: Instant) {
-    while state
-        .total_timestamps
-        .front()
-        .is_some_and(|timestamp| {
-            now.checked_duration_since(*timestamp)
-                .is_some_and(|age| age > RPC_SERVE_RATE_LIMIT_WINDOW)
-        })
-    {
+    while state.total_timestamps.front().is_some_and(|timestamp| {
+        now.checked_duration_since(*timestamp)
+            .is_some_and(|age| age > RPC_SERVE_RATE_LIMIT_WINDOW)
+    }) {
         state.total_timestamps.pop_front();
     }
 
@@ -2833,16 +2887,19 @@ fn run_rpc_serve_shield_batch_finality_inner(
         ));
     }
 
-    let _finality_guard = context.finality_submit_lock.try_lock().map_err(|error| match error {
-        std::sync::TryLockError::WouldBlock => (
-            "rpc_finality_submit_busy".to_string(),
-            "another finality submit is already in progress".to_string(),
-        ),
-        std::sync::TryLockError::Poisoned(_) => (
-            "rpc_finality_submit_lock_poisoned".to_string(),
-            "finality submit lock poisoned".to_string(),
-        ),
-    })?;
+    let _finality_guard = context
+        .finality_submit_lock
+        .try_lock()
+        .map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => (
+                "rpc_finality_submit_busy".to_string(),
+                "another finality submit is already in progress".to_string(),
+            ),
+            std::sync::TryLockError::Poisoned(_) => (
+                "rpc_finality_submit_lock_poisoned".to_string(),
+                "finality submit lock poisoned".to_string(),
+            ),
+        })?;
     let artifact_dir = context
         .finality_artifact_root
         .join(format!("rpc-shield-batch-finality-{batch_id}"));
@@ -2977,12 +3034,13 @@ fn finish_rpc_serve_shield_batch_finality(
             ),
         ));
     }
-    let certificate_bytes = std::fs::read(&round.certification.certificate_file).map_err(|error| {
-        (
-            "rpc_finality_submit_failed".to_string(),
-            format!("shield finality certificate read failed: {error}"),
-        )
-    })?;
+    let certificate_bytes =
+        std::fs::read(&round.certification.certificate_file).map_err(|error| {
+            (
+                "rpc_finality_submit_failed".to_string(),
+                format!("shield finality certificate read failed: {error}"),
+            )
+        })?;
     let certificate: serde_json::Value =
         serde_json::from_slice(&certificate_bytes).map_err(|error| {
             (
@@ -3129,12 +3187,13 @@ fn run_rpc_serve_mempool_submit_fastlane_primary_finality_inner(
 
     let mempool_submit_start = Instant::now();
     let operation = transaction.operation.clone();
-    let entry = admit_fastlane_primary_to_mempool(&context.data_dir, transaction).map_err(|error| {
-        (
-            "rpc_finality_submit_failed".to_string(),
-            format!("mempool_submit_fastlane_primary_finality admission failed: {error}"),
-        )
-    })?;
+    let entry =
+        admit_fastlane_primary_to_mempool(&context.data_dir, transaction).map_err(|error| {
+            (
+                "rpc_finality_submit_failed".to_string(),
+                format!("mempool_submit_fastlane_primary_finality admission failed: {error}"),
+            )
+        })?;
     let mempool_submit_ms = monotonic_elapsed_ms(mempool_submit_start);
     let tx_id = entry.tx_id;
 
@@ -3311,21 +3370,11 @@ fn run_rpc_serve_transfer_fee_quote_inner(
     let from = params
         .get("from")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            (
-                "rpc_protocol_error".to_string(),
-                "missing from".to_string(),
-            )
-        })?;
+        .ok_or_else(|| ("rpc_protocol_error".to_string(), "missing from".to_string()))?;
     let to = params
         .get("to")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            (
-                "rpc_protocol_error".to_string(),
-                "missing to".to_string(),
-            )
-        })?;
+        .ok_or_else(|| ("rpc_protocol_error".to_string(), "missing to".to_string()))?;
     let amount = params
         .get("amount")
         .and_then(serde_json::Value::as_u64)
@@ -3342,12 +3391,10 @@ fn run_rpc_serve_transfer_fee_quote_inner(
         to: to.to_string(),
         amount,
         sequence,
-        memo_type: transfer_fee_quote_optional_str(params, "memo_type")?
-            .map(ToString::to_string),
+        memo_type: transfer_fee_quote_optional_str(params, "memo_type")?.map(ToString::to_string),
         memo_format: transfer_fee_quote_optional_str(params, "memo_format")?
             .map(ToString::to_string),
-        memo_data: transfer_fee_quote_optional_str(params, "memo_data")?
-            .map(ToString::to_string),
+        memo_data: transfer_fee_quote_optional_str(params, "memo_data")?.map(ToString::to_string),
     })
     .map_err(|error| {
         (
@@ -3461,8 +3508,7 @@ fn committed_signed_transfer_finality_replay(
     total_start: Instant,
     suppressed_error: &str,
 ) -> Option<Result<RpcResponse, (String, String)>> {
-    let signed: postfiat_types::SignedTransfer =
-        serde_json::from_str(signed_transfer_json).ok()?;
+    let signed: postfiat_types::SignedTransfer = serde_json::from_str(signed_transfer_json).ok()?;
     signed.validate().ok()?;
     let tx_id = postfiat_execution::transfer_tx_id(&signed);
     let finality = tx_finality(TxFinalityQueryOptions {
@@ -3606,9 +3652,7 @@ fn run_rpc_serve_mempool_submit_signed_transfer_finality_round(
         .round
         .local_hot_finality
         .iter()
-        .find(|report| {
-            report.tx_id == tx_id && report.confirmed && report.receipt.accepted
-        })
+        .find(|report| report.tx_id == tx_id && report.confirmed && report.receipt.accepted)
         .cloned()
         .ok_or_else(|| {
             (
@@ -4153,8 +4197,7 @@ fn run_rpc_serve_mempool_submit_signed_escrow_transaction_finality_inner(
     })?;
     let round_report_write_ms = monotonic_elapsed_ms(round_report_write_start);
     let result = RpcMempoolSubmitSignedTransferFinalityReport {
-        schema: "postfiat-rpc-mempool-submit-signed-escrow-transaction-finality-v1"
-            .to_string(),
+        schema: "postfiat-rpc-mempool-submit-signed-escrow-transaction-finality-v1".to_string(),
         tx_id: tx_id.clone(),
         finality,
         round_report_file: round_report_file.display().to_string(),
@@ -4239,9 +4282,7 @@ fn validate_rpc_serve_request_line(line: &str) -> Result<(), String> {
 fn validate_rpc_serve_request_line_bounded(line: &str, max_bytes: usize) -> Result<(), String> {
     let request = line.strip_suffix('\n').unwrap_or(line);
     if request.len() > max_bytes {
-        return Err(format!(
-            "rpc request exceeded {max_bytes} bytes"
-        ));
+        return Err(format!("rpc request exceeded {max_bytes} bytes"));
     }
     // Other RPC methods have a larger historical frame limit. Inspect just the
     // method, skipping params without allocating the action or decoding base64.
@@ -4341,11 +4382,10 @@ fn run_rpc_request_via_child(
 ) -> Result<RpcResponse, String> {
     let spool_dir = create_rpc_serve_spool_dir(spool_root, request_index)?;
     let request_file = spool_dir.join("request.json");
-    std::fs::write(&request_file, request_json.as_bytes())
-        .map_err(|error| {
-            let _ = std::fs::remove_dir_all(&spool_dir);
-            format!("rpc serve request spool write failed: {error}")
-        })?;
+    std::fs::write(&request_file, request_json.as_bytes()).map_err(|error| {
+        let _ = std::fs::remove_dir_all(&spool_dir);
+        format!("rpc serve request spool write failed: {error}")
+    })?;
     let exe = match resolve_rpc_child_exe() {
         Ok(exe) => exe,
         Err(error) => {
@@ -4375,7 +4415,9 @@ fn run_rpc_request_via_child(
     response
         .validate_protocol()
         .map_err(|error| format!("rpc serve child response protocol failed: {error}"))?;
-    Ok(rpc_serve_child_response_with_request_id(response, request_id))
+    Ok(rpc_serve_child_response_with_request_id(
+        response, request_id,
+    ))
 }
 
 fn validate_rpc_serve_bind_host(host: &str) -> Result<(), String> {
@@ -4393,8 +4435,7 @@ fn validate_rpc_serve_bind_host_with_override(
 fn create_rpc_serve_spool_dir(base_dir: &Path, request_index: u64) -> Result<PathBuf, String> {
     let mut last_exists_error = None;
     for attempt in 0..RPC_SERVE_SPOOL_DIR_ATTEMPTS {
-        let counter =
-            RPC_SERVE_SPOOL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let counter = RPC_SERVE_SPOOL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -4423,18 +4464,21 @@ fn create_rpc_serve_spool_dir(base_dir: &Path, request_index: u64) -> Result<Pat
 
 fn prepare_rpc_serve_spool_root(path: &Path) -> Result<(), String> {
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err(format!("rpc serve spool root `{}` must not be a symlink", path.display()));
+        return Err(format!(
+            "rpc serve spool root `{}` must not be a symlink",
+            path.display()
+        ));
     }
     if !path.exists() {
         std::fs::create_dir_all(path).map_err(|error| {
-            rpc_serve_storage_error(
-                &format!("spool root `{}` create", path.display()),
-                error,
-            )
+            rpc_serve_storage_error(&format!("spool root `{}` create", path.display()), error)
         })?;
     }
     if !path.is_dir() {
-        return Err(format!("rpc serve spool root `{}` is not a directory", path.display()));
+        return Err(format!(
+            "rpc serve spool root `{}` is not a directory",
+            path.display()
+        ));
     }
     #[cfg(unix)]
     {
@@ -4685,15 +4729,17 @@ fn rpc_serve_owned_lane_admits_legacy_applies(
     allow_orchard_batch_create: bool,
     owned_lane_enabled: bool,
 ) -> bool {
-    ["owned_apply", "owned_unwrap_apply"].into_iter().any(|method| {
-        rpc_serve_method_allowed_with_owned_lane(
-            method,
-            allow_mempool_submit,
-            allow_mempool_submit_finality,
-            allow_orchard_batch_create,
-            owned_lane_enabled,
-        )
-    })
+    ["owned_apply", "owned_unwrap_apply"]
+        .into_iter()
+        .any(|method| {
+            rpc_serve_method_allowed_with_owned_lane(
+                method,
+                allow_mempool_submit,
+                allow_mempool_submit_finality,
+                allow_orchard_batch_create,
+                owned_lane_enabled,
+            )
+        })
 }
 
 /// Keeps a requested `inventory_revision` only where every admitted object
@@ -4879,13 +4925,19 @@ mod proxy_parent_pin_gate_tests {
                 "{key} must route through the parent wait"
             );
         }
-        assert!(rpc_serve_params_carry_proxy_parent_pins(&params_of(json!({
-            "proxy_required_state_root": null,
-        }))));
-        assert!(!rpc_serve_params_carry_proxy_parent_pins(&params_of(json!({}))));
-        assert!(!rpc_serve_params_carry_proxy_parent_pins(&params_of(json!({
-            "proxy_readiness_timeout_ms": 5,
-        }))));
+        assert!(rpc_serve_params_carry_proxy_parent_pins(&params_of(
+            json!({
+                "proxy_required_state_root": null,
+            })
+        )));
+        assert!(!rpc_serve_params_carry_proxy_parent_pins(&params_of(
+            json!({})
+        )));
+        assert!(!rpc_serve_params_carry_proxy_parent_pins(&params_of(
+            json!({
+                "proxy_readiness_timeout_ms": 5,
+            })
+        )));
     }
 }
 
@@ -4927,7 +4979,10 @@ mod proxy_parent_pin_arm_tests {
             message,
             "proxy_required_state_root requires proxy_required_current_height"
         );
-        assert!(!data_dir.exists(), "rejected request must not touch the data directory");
+        assert!(
+            !data_dir.exists(),
+            "rejected request must not touch the data directory"
+        );
 
         let hash_only = params_of(json!({
             "proxy_required_parent_hash": "11".repeat(48),
@@ -4940,7 +4995,10 @@ mod proxy_parent_pin_arm_tests {
             message,
             "proxy_required_parent_hash requires proxy_required_current_height"
         );
-        assert!(!data_dir.exists(), "rejected request must not touch the data directory");
+        assert!(
+            !data_dir.exists(),
+            "rejected request must not touch the data directory"
+        );
 
         let null_pins = params_of(json!({
             "proxy_required_state_root": null,
@@ -4957,14 +5015,18 @@ mod proxy_parent_pin_arm_tests {
                 .expect("pin-free request does not wait"),
             0.0
         );
-        assert!(!data_dir.exists(), "unpinned requests must not touch the data directory");
+        assert!(
+            !data_dir.exists(),
+            "unpinned requests must not touch the data directory"
+        );
 
         let pinned = params_of(json!({
             "proxy_required_current_height": 5,
             "proxy_required_state_root": "22".repeat(48),
         }));
-        let (code, _) = wait_for_rpc_finality_required_parent(&context, &pinned)
-            .expect_err("pinned control reaches the readiness loop and fails on the missing ledger");
+        let (code, _) = wait_for_rpc_finality_required_parent(&context, &pinned).expect_err(
+            "pinned control reaches the readiness loop and fails on the missing ledger",
+        );
         assert_eq!(code, "rpc_finality_parent_wait_failed");
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -4995,8 +5057,7 @@ mod proxy_parent_wait_param_tests {
             None
         );
         assert_eq!(
-            rpc_finality_required_str_param(&null, "proxy_required_state_root")
-                .expect("null root"),
+            rpc_finality_required_str_param(&null, "proxy_required_state_root").expect("null root"),
             None
         );
         assert_eq!(
@@ -5079,7 +5140,10 @@ mod proxy_parent_wait_arm_tests {
             .expect_err("wrong-typed root requirement is an error");
         assert_eq!(code, "rpc_protocol_error");
         assert_eq!(message, "proxy_required_state_root must be a string");
-        assert!(!data_dir.exists(), "rejected request must not touch the data directory");
+        assert!(
+            !data_dir.exists(),
+            "rejected request must not touch the data directory"
+        );
 
         let wrong_hash = params_of(json!({
             "proxy_required_current_height": 5,
@@ -5090,7 +5154,10 @@ mod proxy_parent_wait_arm_tests {
             .expect_err("wrong-typed parent-hash requirement is an error");
         assert_eq!(code, "rpc_protocol_error");
         assert_eq!(message, "proxy_required_parent_hash must be a string");
-        assert!(!data_dir.exists(), "rejected request must not touch the data directory");
+        assert!(
+            !data_dir.exists(),
+            "rejected request must not touch the data directory"
+        );
 
         let control = params_of(json!({
             "proxy_required_current_height": 5,
@@ -5425,7 +5492,9 @@ fn rpc_catch_up_with_audit(
                     from_height: Some(height),
                     limit: Some(1),
                 })
-                .map_err(|error| format!("rpc catch-up local block {height} read failed: {error}"))?;
+                .map_err(|error| {
+                    format!("rpc catch-up local block {height} read failed: {error}")
+                })?;
                 Ok(window
                     .into_iter()
                     .find(|block| block.header.height == height)
@@ -5718,9 +5787,7 @@ fn rpc_catch_up_source_not_ahead(
     }
 }
 
-fn rpc_catch_up_verify_completed_state(
-    data_dir: &Path,
-) -> Result<serde_json::Value, String> {
+fn rpc_catch_up_verify_completed_state(data_dir: &Path) -> Result<serde_json::Value, String> {
     let verification = verify_state(NodeOptions {
         data_dir: data_dir.to_path_buf(),
     })
@@ -5812,9 +5879,9 @@ fn rpc_catch_up_preflight_blocks(
     let mut expected_parent = local_before.block_tip_hash.clone();
     let mut prepared = Vec::with_capacity(missing_count);
     for height in (local_height + 1)..=catch_up_to {
-        let block = blocks_by_height.remove(&height).ok_or_else(|| {
-            format!("rpc catch-up source did not return block height {height}")
-        })?;
+        let block = blocks_by_height
+            .remove(&height)
+            .ok_or_else(|| format!("rpc catch-up source did not return block height {height}"))?;
         if block.header.parent_hash != expected_parent {
             return Err(format!(
                 "rpc catch-up preflight block {} parent hash mismatch",
@@ -5907,9 +5974,14 @@ fn rpc_catch_up_call<T: DeserializeOwned>(
     id: &str,
 ) -> Result<T, String> {
     if let Some(source) = options.transport_source.as_ref() {
-        let result =
-            transport_catch_up_call(&options.data_dir, source, method, params, options.timeout_ms)
-                .map_err(|error| format!("rpc catch-up {method} failed: {error}"))?;
+        let result = transport_catch_up_call(
+            &options.data_dir,
+            source,
+            method,
+            params,
+            options.timeout_ms,
+        )
+        .map_err(|error| format!("rpc catch-up {method} failed: {error}"))?;
         return serde_json::from_value(result)
             .map_err(|error| format!("rpc catch-up {method} failed: {error}"));
     }
@@ -5919,8 +5991,13 @@ fn rpc_catch_up_call<T: DeserializeOwned>(
     set_stream_timeout(&stream, options.timeout_ms)?;
     write_json_line(&mut standalone_transport_writer(&stream)?, &request)?;
     let line = read_transport_line_with_limit(
-        &stream, "rpc catch-up response read", None, None, transport_frame_limit(&options.data_dir),
-    ).map_err(TransportLineReadError::into_message)?;
+        &stream,
+        "rpc catch-up response read",
+        None,
+        None,
+        transport_frame_limit(&options.data_dir),
+    )
+    .map_err(TransportLineReadError::into_message)?;
     let response: RpcResponse = serde_json::from_str(&line)
         .map_err(|error| format!("rpc catch-up response parse failed: {error}"))?;
     response
@@ -6278,7 +6355,8 @@ mod fastswap_optional_param_tests {
             None
         );
         assert_eq!(
-            fastswap_optional_u64(&params, "fastswap_objects", "cursor_version").expect("absent cursor"),
+            fastswap_optional_u64(&params, "fastswap_objects", "cursor_version")
+                .expect("absent cursor"),
             None
         );
         assert_eq!(fastswap_objects_limit(&params).expect("default limit"), 50);
@@ -6297,11 +6375,13 @@ mod fastswap_optional_param_tests {
             Some("ab")
         );
         assert_eq!(
-            fastswap_optional_str(&params, "fastswap_objects", "cursor_object_id").expect("cursor id"),
+            fastswap_optional_str(&params, "fastswap_objects", "cursor_object_id")
+                .expect("cursor id"),
             Some("cd")
         );
         assert_eq!(
-            fastswap_optional_u64(&params, "fastswap_objects", "cursor_version").expect("cursor version"),
+            fastswap_optional_u64(&params, "fastswap_objects", "cursor_version")
+                .expect("cursor version"),
             Some(3)
         );
         assert_eq!(fastswap_objects_limit(&params).expect("limit"), 7);
@@ -6309,7 +6389,14 @@ mod fastswap_optional_param_tests {
 
     #[test]
     fn wrong_typed_limit_is_rejected_not_defaulted() {
-        for bad in [json!("10"), json!(-1), json!(1.5), json!(true), json!(null), json!([10])] {
+        for bad in [
+            json!("10"),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!(null),
+            json!([10]),
+        ] {
             let params = json!({ "limit": bad });
             let error = fastswap_objects_limit(&params).expect_err("wrong-typed limit");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -6323,17 +6410,21 @@ mod fastswap_optional_param_tests {
     #[test]
     fn wrong_typed_selectors_are_rejected_not_dropped() {
         let params = json!({ "asset_id": 5, "cursor_object_id": 7, "cursor_version": "3" });
-        let error = fastswap_optional_str(&params, "fastswap_objects", "asset_id").expect_err("asset");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(error.to_string(), "fastswap_objects asset_id must be a string");
         let error =
-            fastswap_optional_str(&params, "fastswap_objects", "cursor_object_id").expect_err("cursor id");
+            fastswap_optional_str(&params, "fastswap_objects", "asset_id").expect_err("asset");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "fastswap_objects asset_id must be a string"
+        );
+        let error = fastswap_optional_str(&params, "fastswap_objects", "cursor_object_id")
+            .expect_err("cursor id");
         assert_eq!(
             error.to_string(),
             "fastswap_objects cursor_object_id must be a string"
         );
-        let error =
-            fastswap_optional_u64(&params, "fastswap_objects", "cursor_version").expect_err("cursor version");
+        let error = fastswap_optional_u64(&params, "fastswap_objects", "cursor_version")
+            .expect_err("cursor version");
         assert_eq!(
             error.to_string(),
             "fastswap_objects cursor_version must be an unsigned integer"
@@ -6346,14 +6437,20 @@ mod fastswap_optional_param_tests {
         let error = fastswap_optional_str(&params, "fastswap_policy", "policy_hash")
             .expect_err("policy hash");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(error.to_string(), "fastswap_policy policy_hash must be a string");
+        assert_eq!(
+            error.to_string(),
+            "fastswap_policy policy_hash must be a string"
+        );
         assert_eq!(
             fastswap_optional_str(&params, "fastswap_policy", "asset_0").expect("asset_0"),
             Some("ab")
         );
         let error =
             fastswap_optional_str(&params, "fastswap_policy", "asset_1").expect_err("asset_1");
-        assert_eq!(error.to_string(), "fastswap_policy asset_1 must be a string");
+        assert_eq!(
+            error.to_string(),
+            "fastswap_policy asset_1 must be a string"
+        );
 
         let params = json!({ "previous_checkpoint_id": ["ab"] });
         let error = fastswap_optional_str(
@@ -6367,8 +6464,12 @@ mod fastswap_optional_param_tests {
             "fastswap_checkpoint_status previous_checkpoint_id must be a string"
         );
         assert_eq!(
-            fastswap_optional_str(&json!({}), "fastswap_checkpoint_status", "previous_checkpoint_id")
-                .expect("absent previous checkpoint id"),
+            fastswap_optional_str(
+                &json!({}),
+                "fastswap_checkpoint_status",
+                "previous_checkpoint_id"
+            )
+            .expect("absent previous checkpoint id"),
             None
         );
     }
@@ -6383,19 +6484,28 @@ mod fastswap_optional_param_tests {
         let absent = json!({});
         let null = json!({ "previous_checkpoint_id": null, "limit": null, "cursor_version": null });
         assert_eq!(
-            fastswap_optional_str(&absent, "fastswap_checkpoint_status", "previous_checkpoint_id")
-                .expect("absent key"),
+            fastswap_optional_str(
+                &absent,
+                "fastswap_checkpoint_status",
+                "previous_checkpoint_id"
+            )
+            .expect("absent key"),
             None
         );
-        let error = fastswap_optional_str(&null, "fastswap_checkpoint_status", "previous_checkpoint_id")
-            .expect_err("explicit null");
+        let error = fastswap_optional_str(
+            &null,
+            "fastswap_checkpoint_status",
+            "previous_checkpoint_id",
+        )
+        .expect_err("explicit null");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(
             error.to_string(),
             "fastswap_checkpoint_status previous_checkpoint_id must be a string"
         );
         assert_eq!(
-            fastswap_optional_u64(&absent, "fastswap_objects", "cursor_version").expect("absent key"),
+            fastswap_optional_u64(&absent, "fastswap_objects", "cursor_version")
+                .expect("absent key"),
             None
         );
         assert_eq!(
@@ -6406,7 +6516,9 @@ mod fastswap_optional_param_tests {
         );
         assert_eq!(fastswap_objects_limit(&absent).expect("absent limit"), 50);
         assert_eq!(
-            fastswap_objects_limit(&null).expect_err("explicit null limit").to_string(),
+            fastswap_objects_limit(&null)
+                .expect_err("explicit null limit")
+                .to_string(),
             "fastswap_objects limit must be an unsigned integer"
         );
     }
@@ -6460,9 +6572,7 @@ mod child_dispatch_limit_tests {
             max_child_dispatch_per_peer,
             private_submit_state: Arc::default(),
             mempool_submit_state: Arc::new(Mutex::new(RpcServeMempoolSubmitState::default())),
-            orchard_batch_create_state: Arc::new(Mutex::new(
-                RpcServeMempoolSubmitState::default(),
-            )),
+            orchard_batch_create_state: Arc::new(Mutex::new(RpcServeMempoolSubmitState::default())),
             child_dispatch_state: Arc::new(Mutex::new(RpcServeMempoolSubmitState::default())),
             mempool_mutation_lock: Arc::new(Mutex::new(())),
             finality_submit_lock: Arc::new(Mutex::new(())),
@@ -6486,8 +6596,8 @@ mod child_dispatch_limit_tests {
     /// is refused by the form check before `tx_id` decodes it.
     #[test]
     fn finality_submit_refuses_an_inactive_compact_filing_before_decoding() {
-        let root = std::env::temp_dir()
-            .join(format!("postfiat-finality-form-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("postfiat-finality-form-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         postfiat_node::init(postfiat_node::InitOptions {
             data_dir: root.clone(),
@@ -6527,10 +6637,8 @@ mod child_dispatch_limit_tests {
     #[test]
     fn per_peer_child_dispatch_cap_fails_fast() {
         let context = child_dispatch_test_context(8, 2);
-        let first = try_acquire_rpc_serve_child_dispatch(&context)
-            .expect("first dispatch slot");
-        let _second = try_acquire_rpc_serve_child_dispatch(&context)
-            .expect("second dispatch slot");
+        let first = try_acquire_rpc_serve_child_dispatch(&context).expect("first dispatch slot");
+        let _second = try_acquire_rpc_serve_child_dispatch(&context).expect("second dispatch slot");
         let error = try_acquire_rpc_serve_child_dispatch(&context)
             .expect_err("third concurrent dispatch must fail fast");
         assert!(
@@ -6549,12 +6657,12 @@ mod child_dispatch_limit_tests {
     #[test]
     fn global_child_dispatch_cap_fails_fast_across_peers() {
         let context = child_dispatch_test_context(2, 1);
-        let _first = try_acquire_rpc_serve_child_dispatch(&context)
-            .expect("first peer dispatch slot");
+        let _first =
+            try_acquire_rpc_serve_child_dispatch(&context).expect("first peer dispatch slot");
         let mut second_peer = context;
         second_peer.peer_addr = "127.0.0.2".to_string();
-        let _second = try_acquire_rpc_serve_child_dispatch(&second_peer)
-            .expect("second peer dispatch slot");
+        let _second =
+            try_acquire_rpc_serve_child_dispatch(&second_peer).expect("second peer dispatch slot");
         let mut third_peer = second_peer;
         third_peer.peer_addr = "127.0.0.3".to_string();
         let error = try_acquire_rpc_serve_child_dispatch(&third_peer)
@@ -6641,14 +6749,19 @@ mod catch_up_source_not_ahead_tests {
     #[test]
     fn a_source_at_or_below_the_local_height_must_be_on_the_local_chain() {
         let local = at(100, "block-100", "root-100");
-        let unused = |_: u64| -> Result<Option<String>, String> { panic!("no block is read at equal height") };
+        let unused = |_: u64| -> Result<Option<String>, String> {
+            panic!("no block is read at equal height")
+        };
         // The same height, the same block and state: up to date.
         assert_eq!(
             rpc_catch_up_source_not_ahead(&local, &at(100, "block-100", "root-100"), unused),
             Ok("up_to_date")
         );
         // The same height and another block, or the same block and another state: another chain.
-        for source in [at(100, "other-100", "root-100"), at(100, "block-100", "other-root")] {
+        for source in [
+            at(100, "other-100", "root-100"),
+            at(100, "block-100", "other-root"),
+        ] {
             let error = rpc_catch_up_source_not_ahead(&local, &source, unused).unwrap_err();
             assert!(error.contains("another chain tip at height 100"), "{error}");
         }
@@ -6658,10 +6771,12 @@ mod catch_up_source_not_ahead_tests {
             rpc_catch_up_source_not_ahead(&local, &at(97, "block-97", "root-97"), held),
             Ok("source_behind")
         );
-        let error = rpc_catch_up_source_not_ahead(&local, &at(97, "fork-97", "root-97"), held).unwrap_err();
+        let error =
+            rpc_catch_up_source_not_ahead(&local, &at(97, "fork-97", "root-97"), held).unwrap_err();
         assert!(error.contains("behind and on another chain"), "{error}");
         // A block the local node no longer holds cannot be compared, and that is not "up to date".
-        let error = rpc_catch_up_source_not_ahead(&local, &at(50, "block-50", "root-50"), held).unwrap_err();
+        let error = rpc_catch_up_source_not_ahead(&local, &at(50, "block-50", "root-50"), held)
+            .unwrap_err();
         assert!(error.contains("cannot be compared"), "{error}");
     }
 }
@@ -6813,14 +6928,19 @@ mod oversized_reply_tests {
 
         let mut client_reader = BufReader::new(client);
         let first: RpcResponse =
-            serde_json::from_str(&read_transport_line_from(&mut client_reader)).expect("reply json");
+            serde_json::from_str(&read_transport_line_from(&mut client_reader))
+                .expect("reply json");
         assert_eq!(first.id, "remote-1");
         let error = first.error.expect("error");
         assert_eq!(error.code, "rpc_protocol_error");
         assert!(error.message.contains("256"), "{}", error.message);
-        assert_eq!(first_event.error_code.as_deref(), Some("rpc_protocol_error"));
+        assert_eq!(
+            first_event.error_code.as_deref(),
+            Some("rpc_protocol_error")
+        );
         let second: RpcResponse =
-            serde_json::from_str(&read_transport_line_from(&mut client_reader)).expect("reply json");
+            serde_json::from_str(&read_transport_line_from(&mut client_reader))
+                .expect("reply json");
         assert_eq!(second.id, at_bound);
         assert!(second.ok, "{:?}", second.error);
         assert!(second_event.ok);
@@ -6876,7 +6996,10 @@ mod oversized_reply_tests {
     impl Write for FailsHalfWay {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             if self.0 == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "peer gone"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "peer gone",
+                ));
             }
             let taken = buf.len().min(self.0);
             self.0 -= taken;
@@ -6894,32 +7017,70 @@ mod oversized_reply_tests {
         let mut response = rpc_serve_error_response("blocks", "test", "");
         response.ok = true;
         response.error = None;
-        response.result = Some(serde_json::json!({"blocks": ["a".repeat(2_826_861), "b".repeat(2_826_861)]}));
+        response.result =
+            Some(serde_json::json!({"blocks": ["a".repeat(2_826_861), "b".repeat(2_826_861)]}));
         let mut frame = Vec::new();
-        let (returned, written) = write_rpc_serve_response(&mut frame, response, transport_frame_limit_for_profile(true));
+        let (returned, written) = write_rpc_serve_response(
+            &mut frame,
+            response,
+            transport_frame_limit_for_profile(true),
+        );
         assert!(returned.ok && written);
-        let line = super::read_transport_line_from(&frame[..], "profile blocks",
-            postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64).map_err(TransportLineReadError::into_message).unwrap();
-        assert_eq!(serde_json::from_str::<RpcResponse>(&line).unwrap().result, returned.result);
+        let line = super::read_transport_line_from(
+            &frame[..],
+            "profile blocks",
+            postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64,
+        )
+        .map_err(TransportLineReadError::into_message)
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<RpcResponse>(&line).unwrap().result,
+            returned.result
+        );
     }
 
     #[test]
     fn a_write_that_fails_half_way_is_reported_and_closes_the_connection() {
         let response = rpc_serve_error_response("half", "rpc_internal", "x");
-        let (_, written) = write_rpc_serve_response(&mut FailsHalfWay(10), response.clone(), transport_frame_limit_for_profile(false));
+        let (_, written) = write_rpc_serve_response(
+            &mut FailsHalfWay(10),
+            response.clone(),
+            transport_frame_limit_for_profile(false),
+        );
         assert!(!written);
-        let (_, written) = write_rpc_serve_response(&mut Vec::new(), response.clone(), transport_frame_limit_for_profile(false));
+        let (_, written) = write_rpc_serve_response(
+            &mut Vec::new(),
+            response.clone(),
+            transport_frame_limit_for_profile(false),
+        );
         assert!(written);
         let event = |code: &str| {
             let response = rpc_serve_error_response("e", code, "x");
-            rpc_serve_event("n", 1, "p", "e".to_string(), "status", None, None, &response)
+            rpc_serve_event(
+                "n",
+                1,
+                "p",
+                "e".to_string(),
+                "status",
+                None,
+                None,
+                &response,
+            )
         };
         for code in ["rpc_read_error", "rpc_worker_panic"] {
             assert!(rpc_serve_connection_must_close(&event(code)), "{code}");
         }
-        assert!(rpc_serve_connection_must_close(&with_write_outcome(event("rpc_internal"), false)));
-        assert!(!rpc_serve_connection_must_close(&with_write_outcome(event("rpc_internal"), true)));
-        assert!(!rpc_serve_connection_must_close(&event("rpc_response_too_large")));
+        assert!(rpc_serve_connection_must_close(&with_write_outcome(
+            event("rpc_internal"),
+            false
+        )));
+        assert!(!rpc_serve_connection_must_close(&with_write_outcome(
+            event("rpc_internal"),
+            true
+        )));
+        assert!(!rpc_serve_connection_must_close(&event(
+            "rpc_response_too_large"
+        )));
     }
 
     fn at_bound_for_writer() -> String {
@@ -6981,7 +7142,10 @@ mod transfer_fee_quote_param_tests {
         let (code, message) =
             transfer_fee_quote_optional_u64(&params, "sequence").expect_err("string sequence");
         assert_eq!(code, "rpc_protocol_error");
-        assert_eq!(message, "transfer_fee_quote sequence must be an unsigned integer");
+        assert_eq!(
+            message,
+            "transfer_fee_quote sequence must be an unsigned integer"
+        );
         let (code, message) =
             transfer_fee_quote_optional_str(&params, "memo_type").expect_err("numeric memo type");
         assert_eq!(code, "rpc_protocol_error");
@@ -7085,8 +7249,14 @@ mod transfer_fee_quote_arm_tests {
         assert!(!response.ok);
         let error = response.error.expect("wrong-typed memo is an error");
         assert_eq!(error.code, "rpc_protocol_error");
-        assert_eq!(error.message, "transfer_fee_quote memo_data must be a string");
-        assert!(!data_dir.exists(), "rejected request must not touch the data directory");
+        assert_eq!(
+            error.message,
+            "transfer_fee_quote memo_data must be a string"
+        );
+        assert!(
+            !data_dir.exists(),
+            "rejected request must not touch the data directory"
+        );
 
         let control = RpcRequest::new(
             "fee-quote-2",
@@ -7095,7 +7265,9 @@ mod transfer_fee_quote_arm_tests {
         );
         let response = run_rpc_serve_transfer_fee_quote(&control, &context);
         assert!(!response.ok);
-        let error = response.error.expect("control reaches the quote and fails on the missing ledger");
+        let error = response
+            .error
+            .expect("control reaches the quote and fails on the missing ledger");
         assert_eq!(error.code, "rpc_transfer_fee_quote_failed");
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -7114,7 +7286,10 @@ mod rpc_catch_up_window_tests {
             let heights: Vec<u64> = (from..from + limit as u64)
                 .filter(|height| (*height as usize) <= sizes.len())
                 .collect();
-            let total: u64 = heights.iter().map(|height| sizes[*height as usize - 1]).sum();
+            let total: u64 = heights
+                .iter()
+                .map(|height| sizes[*height as usize - 1])
+                .sum();
             if total > cap {
                 return Err(format!(
                     "rpc catch-up blocks failed: rpc_response_too_large: rpc response of {total} bytes exceeds the {cap}-byte frame limit; request less data"
@@ -7131,32 +7306,47 @@ mod rpc_catch_up_window_tests {
         let sizes = [1, 1, 9, 1, 1, 1, 8, 1, 1, 1, 1, 1];
         let mut calls = 0;
         let mut inner = source(&sizes, 10);
-        let fetched = fetch_in_shrinking_windows(1, 12, |height: &u64| *height, |from, limit| {
-            calls += 1;
-            inner(from, limit)
-        })
+        let fetched = fetch_in_shrinking_windows(
+            1,
+            12,
+            |height: &u64| *height,
+            |from, limit| {
+                calls += 1;
+                inner(from, limit)
+            },
+        )
         .unwrap();
-        assert_eq!(fetched.keys().copied().collect::<Vec<_>>(), (1..=12).collect::<Vec<_>>());
+        assert_eq!(
+            fetched.keys().copied().collect::<Vec<_>>(),
+            (1..=12).collect::<Vec<_>>()
+        );
         assert!(calls < 20, "bounded number of calls ({calls})");
 
         // One block larger than the limit cannot be fetched at all: the error
         // comes back as it is, not an endless retry.
-        let error = fetch_in_shrinking_windows(1, 3, |height: &u64| *height, source(&[1, 11, 1], 10))
-            .unwrap_err();
+        let error =
+            fetch_in_shrinking_windows(1, 3, |height: &u64| *height, source(&[1, 11, 1], 10))
+                .unwrap_err();
         assert!(error.contains("rpc_response_too_large"), "{error}");
 
         // Any other error is not retried.
         let mut calls = 0;
-        let error = fetch_in_shrinking_windows(1, 8, |height: &u64| *height, |_, _| {
-            calls += 1;
-            Err::<Vec<u64>, _>("rpc catch-up connect failed".to_string())
-        })
+        let error = fetch_in_shrinking_windows(
+            1,
+            8,
+            |height: &u64| *height,
+            |_, _| {
+                calls += 1;
+                Err::<Vec<u64>, _>("rpc catch-up connect failed".to_string())
+            },
+        )
         .unwrap_err();
         assert_eq!((calls, error.as_str()), (1, "rpc catch-up connect failed"));
 
         // A source that stops short leaves the rest absent; the caller names it.
         let fetched =
-            fetch_in_shrinking_windows(1, 9, |height: &u64| *height, source(&[1, 1, 1], 10)).unwrap();
+            fetch_in_shrinking_windows(1, 9, |height: &u64| *height, source(&[1, 1, 1], 10))
+                .unwrap();
         assert_eq!(fetched.len(), 3);
     }
 }

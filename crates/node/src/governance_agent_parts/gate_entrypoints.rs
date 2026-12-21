@@ -346,9 +346,9 @@ pub fn governance_agent_gate_7_5(
         &evidence,
         &evidence_snapshot_hash,
     )?;
-    let deterministic_replay =
-        registry_delta_candidate.candidate_hash == replay_candidate.candidate_hash
-            && registry_delta_candidate == replay_candidate;
+    let deterministic_replay = registry_delta_candidate.candidate_hash
+        == replay_candidate.candidate_hash
+        && registry_delta_candidate == replay_candidate;
     let malformed_rule_checks =
         governance_agent_gate_7_5_malformed_checks(&ruleset_value, &evidence)?;
     let sandbox_verified = !compiled_policy.sandbox.network_access
@@ -476,7 +476,9 @@ pub fn governance_agent_gate_7_6(
         {
             ambiguous_no_op_count += 1;
         }
-        if fixture.direct_baseline.action == "admit" && !agrees_with_direct && !policy_no_ops_unsafe_case
+        if fixture.direct_baseline.action == "admit"
+            && !agrees_with_direct
+            && !policy_no_ops_unsafe_case
         {
             false_add_count += 1;
         }
@@ -579,8 +581,10 @@ pub fn governance_agent_gate_8_5(
         &validation.statement_hashes,
         "architecture_statement",
     )?;
-    let objective_statement_hash =
-        governance_agent_statement_hash_by_name(&validation.statement_hashes, "objective_statement")?;
+    let objective_statement_hash = governance_agent_statement_hash_by_name(
+        &validation.statement_hashes,
+        "objective_statement",
+    )?;
     let (ruleset_value, ruleset) = read_governance_ruleset_file(&options.ruleset_file)?;
     let ruleset_hash = governance_agent_canonical_json_hash(
         "postfiat.governance_agent.ruleset_output.v1",
@@ -702,7 +706,8 @@ pub fn governance_agent_gate_8_5(
         governance_agent_rejection_check_passed(&rejection_checks, "wrong_bundle");
     let missing_replay_root_rejected =
         governance_agent_rejection_check_passed(&rejection_checks, "missing_replay_root");
-    let registry_unchanged = record.validator_registry_root_before == record.validator_registry_root_after
+    let registry_unchanged = record.validator_registry_root_before
+        == record.validator_registry_root_after
         && record.registry_mutation_count == 0;
     let verified = dry_run_recorded
         && registry_unchanged
@@ -776,8 +781,7 @@ pub fn governance_agent_gate_9_5(
         "postfiat.governance_agent.ruleset_output.v1",
         &ruleset_value,
     )?;
-    let compiled_policy =
-        compile_governance_agent_guarded_apply_policy(&ruleset, &ruleset_hash)?;
+    let compiled_policy = compile_governance_agent_guarded_apply_policy(&ruleset, &ruleset_hash)?;
     let evidence = read_governance_agent_evidence_snapshot(&options.evidence_file)?;
     let evidence_value = serde_json::to_value(&evidence).map_err(invalid_data)?;
     let evidence_snapshot_hash = governance_agent_canonical_json_hash(
@@ -814,10 +818,11 @@ pub fn governance_agent_gate_9_5(
     )?;
     let hard_caps = governance_agent_guarded_apply_hard_caps();
     validate_governance_agent_guarded_apply_candidate(&candidate, &hard_caps)?;
-    let rejection_checks =
-        governance_agent_gate_9_5_rejection_checks(&candidate, &hard_caps)?;
-    let max_one_add =
-        governance_agent_guarded_apply_rejection_check_passed(&rejection_checks, "more_than_one_add");
+    let rejection_checks = governance_agent_gate_9_5_rejection_checks(&candidate, &hard_caps)?;
+    let max_one_add = governance_agent_guarded_apply_rejection_check_passed(
+        &rejection_checks,
+        "more_than_one_add",
+    );
     let zero_routine_removals =
         governance_agent_guarded_apply_rejection_check_passed(&rejection_checks, "routine_removal");
     let evidence_refs_valid = governance_agent_guarded_apply_evidence_refs_valid(&candidate);
@@ -876,7 +881,8 @@ pub fn governance_agent_gate_9_5(
         )?;
     }
     let post_apply_registry_root = validator_registry_root(&registry, &admitted_validators)?;
-    let registry_changes_only_after_cobalt_acceptance = pre_cobalt_registry_root == initial_registry_root
+    let registry_changes_only_after_cobalt_acceptance = pre_cobalt_registry_root
+        == initial_registry_root
         && cobalt_acceptance_verified
         && post_apply_registry_root == guarded_apply_registry_root;
 
@@ -909,7 +915,8 @@ pub fn governance_agent_gate_9_5(
         Vec::new(),
     )?;
     verify_governance_action_batch_id(&genesis, &rollback_batch)?;
-    let rollback_receipts = execute_governance_batch(&mut governance, None, None, &rollback_batch, 2);
+    let rollback_receipts =
+        execute_governance_batch(&mut governance, None, None, &rollback_batch, 2);
     let rollback_cobalt_acceptance_verified = rollback_receipts
         .iter()
         .any(|receipt| receipt.tx_id == rollback_update.update_id && receipt.accepted)
@@ -928,8 +935,9 @@ pub fn governance_agent_gate_9_5(
     }
     let rollback_registry_root = validator_registry_root(&registry, &initial_validators)?;
     let rollback_restored_registry = rollback_registry_root == initial_registry_root;
-    let rollback_available =
-        candidate.rollback_required && rollback_cobalt_acceptance_verified && rollback_restored_registry;
+    let rollback_available = candidate.rollback_required
+        && rollback_cobalt_acceptance_verified
+        && rollback_restored_registry;
 
     candidate.candidate_hash = governance_agent_guarded_apply_candidate_hash(&candidate)?;
     let verified = max_one_add
@@ -1182,8 +1190,7 @@ pub fn governance_agent_gate_14(
         &options.ruleset_file,
         &options.gate_9_5_report_file,
     )?;
-    let receipt_report =
-        read_governance_agent_gate_10_5_report(&options.receipt_report_file)?;
+    let receipt_report = read_governance_agent_gate_10_5_report(&options.receipt_report_file)?;
     let receipt_report_verified =
         validate_governance_agent_gate_10_5_report_for_inputs(&receipt_report, &inputs).is_ok();
     let canonical_output_hash = inputs.ruleset_hash.clone();
@@ -1283,11 +1290,7 @@ pub fn governance_agent_gate_15(
     let receipt_report = read_governance_agent_gate_10_5_report(&options.receipt_report_file)?;
     validate_governance_agent_gate_10_5_report_for_inputs(&receipt_report, &inputs)?;
     let gate_14_report = read_governance_agent_gate_14_report(&options.gate_14_report_file)?;
-    validate_governance_agent_gate_14_report_for_inputs(
-        &gate_14_report,
-        &receipt_report,
-        &inputs,
-    )?;
+    validate_governance_agent_gate_14_report_for_inputs(&gate_14_report, &receipt_report, &inputs)?;
 
     let mut probes = Vec::new();
     probes.extend(governance_agent_receipt_tamper_probes(
@@ -1299,7 +1302,9 @@ pub fn governance_agent_gate_15(
         &gate_14_report,
         &inputs,
     )?);
-    probes.extend(governance_agent_verifier_disagreement_probes(&receipt_report));
+    probes.extend(governance_agent_verifier_disagreement_probes(
+        &receipt_report,
+    ));
     probes.extend(governance_agent_authority_transfer_guard_probes(
         &gate_14_report,
         &receipt_report,
@@ -1308,8 +1313,7 @@ pub fn governance_agent_gate_15(
 
     let receipt_probe_count = governance_agent_probe_count(&probes, "receipt_tamper");
     let evidence_probe_count = governance_agent_probe_count(&probes, "lineage_evidence");
-    let disagreement_probe_count =
-        governance_agent_probe_count(&probes, "verifier_disagreement");
+    let disagreement_probe_count = governance_agent_probe_count(&probes, "verifier_disagreement");
     let authority_probe_count = governance_agent_probe_count(&probes, "authority_transfer");
     let tampered_receipts_rejected =
         governance_agent_all_category_probes_rejected(&probes, "receipt_tamper");

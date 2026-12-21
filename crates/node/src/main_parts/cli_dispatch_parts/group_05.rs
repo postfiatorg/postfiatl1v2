@@ -141,8 +141,9 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 amount_atoms: parse_u64_flag(flags, "--amount-atoms")?,
             })
             .map_err(|error| format!("pfusdc-ingress-preflight failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|error| format!("pfUSDC ingress preflight serialization failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&report).map_err(|error| {
+                format!("pfUSDC ingress preflight serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
@@ -923,19 +924,23 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                         .map_err(|_| "--epoch must be a u64".to_string())
                 })
                 .transpose()?;
-            let report = postfiat_node::vault_bridge_burn_to_redeem_bundle_with_venue(VaultBridgeBurnToRedeemBundleOptions {
-                data_dir: PathBuf::from(data_dir),
-                owner: owner.to_string(),
-                issuer: flag_value(flags, "--issuer").map(str::to_string),
-                asset_id: asset_id.to_string(),
-                bucket_id: flag_value(flags, "--bucket-id").map(str::to_string),
-                amount_atoms,
-                epoch,
-                reserve_packet_hash: flag_value(flags, "--reserve-packet-hash").map(str::to_string),
-                destination_ref: destination_ref.to_string(),
-                bundle_dir: PathBuf::from(bundle_dir),
-                overwrite: flag_present(flags, "--overwrite"),
-            }, flag_value(flags, "--venue-file").map(PathBuf::from))
+            let report = postfiat_node::vault_bridge_burn_to_redeem_bundle_with_venue(
+                VaultBridgeBurnToRedeemBundleOptions {
+                    data_dir: PathBuf::from(data_dir),
+                    owner: owner.to_string(),
+                    issuer: flag_value(flags, "--issuer").map(str::to_string),
+                    asset_id: asset_id.to_string(),
+                    bucket_id: flag_value(flags, "--bucket-id").map(str::to_string),
+                    amount_atoms,
+                    epoch,
+                    reserve_packet_hash: flag_value(flags, "--reserve-packet-hash")
+                        .map(str::to_string),
+                    destination_ref: destination_ref.to_string(),
+                    bundle_dir: PathBuf::from(bundle_dir),
+                    overwrite: flag_present(flags, "--overwrite"),
+                },
+                flag_value(flags, "--venue-file").map(PathBuf::from),
+            )
             .map_err(|error| format!("vault-bridge-burn-to-redeem-bundle failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {
                 format!("vault bridge burn-to-redeem bundle serialization failed: {error}")
@@ -1487,8 +1492,8 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 .filter(|value| !value.is_empty())
                 .map(|value| value.split(',').map(str::to_string).collect())
                 .unwrap_or_default();
-            let report =
-                postfiat_node::create_asset_orchard_private_egress_with_association(AssetOrchardPrivateEgressCreateOptions {
+            let report = postfiat_node::create_asset_orchard_private_egress_with_association(
+                AssetOrchardPrivateEgressCreateOptions {
                     data_dir: PathBuf::from(data_dir),
                     note_file: PathBuf::from(note_file),
                     to,
@@ -1500,8 +1505,10 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     pending_output_commitments,
                     egress_file: PathBuf::from(egress_file),
                     overwrite: flag_present(flags, "--overwrite"),
-                }, flag_value(flags, "--association-file").map(PathBuf::from))
-                .map_err(|error| format!("asset-orchard-private-egress-create failed: {error}"))?;
+                },
+                flag_value(flags, "--association-file").map(PathBuf::from),
+            )
+            .map_err(|error| format!("asset-orchard-private-egress-create failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {
                 format!("AssetOrchard private egress report serialization failed: {error}")
             })?;
@@ -1861,15 +1868,16 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let swap_create_ms = monotonic_elapsed_ms(swap_create_start);
 
             let batch_wrap_start = Instant::now();
-            let batch = postfiat_node::create_verified_asset_orchard_swap_action_batch_with_relayer(
-                data_dir.clone(),
-                &verified_action,
-                batch_file.clone(),
-                flag_value(flags, "--relayer-key-file").map(PathBuf::from),
-            )
-            .map_err(|error| {
-                format!("asset-orchard-swap-live-round batch create failed: {error}")
-            })?;
+            let batch =
+                postfiat_node::create_verified_asset_orchard_swap_action_batch_with_relayer(
+                    data_dir.clone(),
+                    &verified_action,
+                    batch_file.clone(),
+                    flag_value(flags, "--relayer-key-file").map(PathBuf::from),
+                )
+                .map_err(|error| {
+                    format!("asset-orchard-swap-live-round batch create failed: {error}")
+                })?;
             let batch_wrap_ms = monotonic_elapsed_ms(batch_wrap_start);
 
             let transport_start = Instant::now();
@@ -2420,7 +2428,9 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 batch_file: PathBuf::from(batch_file),
             };
             let batch = match flag_value(flags, "--relayer-key-file") {
-                Some(path) => postfiat_node::create_sponsored_swap_batch(options, PathBuf::from(path)),
+                Some(path) => {
+                    postfiat_node::create_sponsored_swap_batch(options, PathBuf::from(path))
+                }
                 None => create_shielded_swap_action_batch(options),
             }
             .map_err(|error| format!("shield-batch-swap failed: {error}"))?;
@@ -2771,28 +2781,25 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
             let activation_height = parse_u64_flag(flags, "--activation-height")?;
-            let record_file = PathBuf::from(
-                flag_value(flags, "--record-file").ok_or("missing --record-file")?,
-            );
-            let report = create_storage_activation_template(
-                StorageActivationTemplateOptions {
-                    data_dir,
-                    activation_height,
-                    record_file,
-                },
-            )
+            let record_file =
+                PathBuf::from(flag_value(flags, "--record-file").ok_or("missing --record-file")?);
+            let report = create_storage_activation_template(StorageActivationTemplateOptions {
+                data_dir,
+                activation_height,
+                record_file,
+            })
             .map_err(|error| format!("storage activation template failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|error| format!("storage activation template serialization failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&report).map_err(|error| {
+                format!("storage activation template serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
         "storage-activation-ratify" => {
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
-            let record_file = PathBuf::from(
-                flag_value(flags, "--record-file").ok_or("missing --record-file")?,
-            );
+            let record_file =
+                PathBuf::from(flag_value(flags, "--record-file").ok_or("missing --record-file")?);
             let validators =
                 split_csv(flag_value(flags, "--validators").ok_or("missing --validators")?);
             let support = split_csv(flag_value(flags, "--support").unwrap_or(""));
@@ -2804,26 +2811,25 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let amendment_file = PathBuf::from(
                 flag_value(flags, "--amendment-file").ok_or("missing --amendment-file")?,
             );
-            let amendment =
-                ratify_storage_activation(StorageActivationRatificationOptions {
-                    data_dir,
-                    record_file,
-                    validators,
-                    support,
-                    amendment_file,
-                })
-                .map_err(|error| format!("storage activation authorization failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&amendment)
-                .map_err(|error| format!("storage activation authorization serialization failed: {error}"))?;
+            let amendment = ratify_storage_activation(StorageActivationRatificationOptions {
+                data_dir,
+                record_file,
+                validators,
+                support,
+                amendment_file,
+            })
+            .map_err(|error| format!("storage activation authorization failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&amendment).map_err(|error| {
+                format!("storage activation authorization serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
         "storage-activation-batch" => {
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
-            let record_file = PathBuf::from(
-                flag_value(flags, "--record-file").ok_or("missing --record-file")?,
-            );
+            let record_file =
+                PathBuf::from(flag_value(flags, "--record-file").ok_or("missing --record-file")?);
             let authorization_amendment_file = PathBuf::from(
                 flag_value(flags, "--authorization-amendment-file")
                     .ok_or("missing --authorization-amendment-file")?,
@@ -2837,8 +2843,9 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 batch_file,
             })
             .map_err(|error| format!("storage activation batch failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&batch)
-                .map_err(|error| format!("storage activation batch serialization failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&batch).map_err(|error| {
+                format!("storage activation batch serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
@@ -2851,29 +2858,26 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let reason = flag_value(flags, "--reason")
                 .ok_or("missing --reason")?
                 .to_owned();
-            let record_file = PathBuf::from(
-                flag_value(flags, "--record-file").ok_or("missing --record-file")?,
-            );
-            let report = create_storage_cancellation_template(
-                StorageCancellationTemplateOptions {
-                    data_dir,
-                    activation_id,
-                    reason,
-                    record_file,
-                },
-            )
+            let record_file =
+                PathBuf::from(flag_value(flags, "--record-file").ok_or("missing --record-file")?);
+            let report = create_storage_cancellation_template(StorageCancellationTemplateOptions {
+                data_dir,
+                activation_id,
+                reason,
+                record_file,
+            })
             .map_err(|error| format!("storage cancellation template failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|error| format!("storage cancellation template serialization failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&report).map_err(|error| {
+                format!("storage cancellation template serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
         "storage-cancellation-ratify" => {
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
-            let record_file = PathBuf::from(
-                flag_value(flags, "--record-file").ok_or("missing --record-file")?,
-            );
+            let record_file =
+                PathBuf::from(flag_value(flags, "--record-file").ok_or("missing --record-file")?);
             let validators =
                 split_csv(flag_value(flags, "--validators").ok_or("missing --validators")?);
             let support = split_csv(flag_value(flags, "--support").unwrap_or(""));
@@ -2885,26 +2889,25 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let amendment_file = PathBuf::from(
                 flag_value(flags, "--amendment-file").ok_or("missing --amendment-file")?,
             );
-            let amendment =
-                ratify_storage_cancellation(StorageCancellationRatificationOptions {
-                    data_dir,
-                    record_file,
-                    validators,
-                    support,
-                    amendment_file,
-                })
-                .map_err(|error| format!("storage cancellation authorization failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&amendment)
-                .map_err(|error| format!("storage cancellation authorization serialization failed: {error}"))?;
+            let amendment = ratify_storage_cancellation(StorageCancellationRatificationOptions {
+                data_dir,
+                record_file,
+                validators,
+                support,
+                amendment_file,
+            })
+            .map_err(|error| format!("storage cancellation authorization failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&amendment).map_err(|error| {
+                format!("storage cancellation authorization serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
         "storage-cancellation-batch" => {
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
-            let record_file = PathBuf::from(
-                flag_value(flags, "--record-file").ok_or("missing --record-file")?,
-            );
+            let record_file =
+                PathBuf::from(flag_value(flags, "--record-file").ok_or("missing --record-file")?);
             let authorization_amendment_file = PathBuf::from(
                 flag_value(flags, "--authorization-amendment-file")
                     .ok_or("missing --authorization-amendment-file")?,
@@ -2918,8 +2921,9 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 batch_file,
             })
             .map_err(|error| format!("storage cancellation batch failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&batch)
-                .map_err(|error| format!("storage cancellation batch serialization failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&batch).map_err(|error| {
+                format!("storage cancellation batch serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
@@ -2942,11 +2946,9 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             }
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
-            let report = configure_storage_backend(StorageBackendConfigureOptions {
-                data_dir,
-                mode,
-            })
-            .map_err(|error| format!("storage backend configure failed: {error}"))?;
+            let report =
+                configure_storage_backend(StorageBackendConfigureOptions { data_dir, mode })
+                    .map_err(|error| format!("storage backend configure failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report)
                 .map_err(|error| format!("storage backend report serialization failed: {error}"))?;
             println!("{json}");
@@ -2959,14 +2961,16 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            let data_dir = PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+            let data_dir =
+                PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
             let store = NodeStore::try_new(&data_dir)
                 .map_err(|error| format!("ordered-history index open failed: {error}"))?;
             let report = store
                 .rebuild_ordered_history_index()
                 .map_err(|error| format!("ordered-history index rebuild failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|error| format!("ordered-history index report serialization failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&report).map_err(|error| {
+                format!("ordered-history index report serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
@@ -2977,10 +2981,10 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            let data_dir = PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
-            let output_dir = PathBuf::from(
-                flag_value(flags, "--output-dir").ok_or("missing --output-dir")?,
-            );
+            let data_dir =
+                PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+            let output_dir =
+                PathBuf::from(flag_value(flags, "--output-dir").ok_or("missing --output-dir")?);
             let expected_tip = flag_value(flags, "--expected-tip")
                 .ok_or("missing --expected-tip")?
                 .to_string();
@@ -2995,8 +2999,9 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 verify_only: flag_present(flags, "--verify-only"),
             })
             .map_err(|error| format!("storage transactional rebuild failed: {error}"))?;
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|error| format!("storage migration report serialization failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&report).map_err(|error| {
+                format!("storage migration report serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
@@ -3007,7 +3012,8 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            let data_dir = PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+            let data_dir =
+                PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
             let store = NodeStore::try_new_for_legacy_migration(&data_dir)
                 .map_err(|error| format!("storage integrity migration open failed: {error}"))?;
             store
@@ -3291,18 +3297,32 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
         }
         #[cfg(feature = "keyed-ledger")]
         "engine-checkpoint-export" | "engine-checkpoint-import" => {
-            let path = |flag| flag_value(flags, flag).map(Path::new).ok_or_else(|| format!("missing {flag}"));
+            let path = |flag| {
+                flag_value(flags, flag)
+                    .map(Path::new)
+                    .ok_or_else(|| format!("missing {flag}"))
+            };
             let data = path("--data-dir")?;
             let snapshot = path("--snapshot-dir")?;
             let cut = if command == "engine-checkpoint-export" {
                 postfiat_node::keyed_ledger::export_checkpoint(data, snapshot)
             } else {
-                postfiat_node::keyed_ledger::import_checkpoint(data, snapshot,
-                    flag_value(flags, "--node-id").ok_or("missing --node-id")?, path("--genesis-file")?,
-                    path("--faucet-account-file")?, path("--genesis-registry-file")?,
-                    flag_value(flags, "--expected-state-root").ok_or("missing --expected-state-root")?)
-            }.map_err(|error| format!("{command} failed: {error}"))?;
-            println!("{}", serde_json::to_string(&cut).map_err(|e| e.to_string())?);
+                postfiat_node::keyed_ledger::import_checkpoint(
+                    data,
+                    snapshot,
+                    flag_value(flags, "--node-id").ok_or("missing --node-id")?,
+                    path("--genesis-file")?,
+                    path("--faucet-account-file")?,
+                    path("--genesis-registry-file")?,
+                    flag_value(flags, "--expected-state-root")
+                        .ok_or("missing --expected-state-root")?,
+                )
+            }
+            .map_err(|error| format!("{command} failed: {error}"))?;
+            println!(
+                "{}",
+                serde_json::to_string(&cut).map_err(|e| e.to_string())?
+            );
             Ok(())
         }
         "snapshot-export" => {
@@ -3360,9 +3380,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 snapshot_dir: PathBuf::from(snapshot_dir),
                 node_id,
             })
-            .map_err(|error| {
-                format!("snapshot-import-finalized-checkpoint failed: {error}")
-            })?;
+            .map_err(|error| format!("snapshot-import-finalized-checkpoint failed: {error}"))?;
             let json = report.to_json().map_err(|error| {
                 format!("finalized checkpoint snapshot import report serialization failed: {error}")
             })?;
@@ -3387,8 +3405,10 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             use postfiat_node::release_upgrade::{
                 host_release_architecture, verify_installed_release, DEFAULT_RELEASE_KEYSET_FILE,
             };
-            let manifest_file = flag_value(flags, "--manifest-file").ok_or("missing --manifest-file")?;
-            let keyset_file = flag_value(flags, "--keyset-file").unwrap_or(DEFAULT_RELEASE_KEYSET_FILE);
+            let manifest_file =
+                flag_value(flags, "--manifest-file").ok_or("missing --manifest-file")?;
+            let keyset_file =
+                flag_value(flags, "--keyset-file").unwrap_or(DEFAULT_RELEASE_KEYSET_FILE);
             let runtime_binary = match flag_value(flags, "--runtime-binary-file") {
                 Some(path) => PathBuf::from(path),
                 None => env::current_exe()
@@ -3417,9 +3437,13 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             // owner-only and never printed.
             let signer_id = flag_value(flags, "--signer-id").ok_or("missing --signer-id")?;
             let role = flag_value(flags, "--role").ok_or("missing --role")?;
-            let out_file = PathBuf::from(flag_value(flags, "--out-file").ok_or("missing --out-file")?);
+            let out_file =
+                PathBuf::from(flag_value(flags, "--out-file").ok_or("missing --out-file")?);
             if out_file.exists() {
-                return Err(format!("`{}` already exists; a key is never overwritten", out_file.display()));
+                return Err(format!(
+                    "`{}` already exists; a key is never overwritten",
+                    out_file.display()
+                ));
             }
             let keypair = postfiat_crypto_provider::ml_dsa_65_keygen()
                 .map_err(|error| format!("release-key-create failed: {error}"))?;
@@ -3461,9 +3485,11 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
         }
         "release-build-info" => {
             // What this binary is: the facts a release manifest states about it.
-            let binary = env::current_exe().map_err(|error| format!("cannot find the running binary: {error}"))?;
-            let (sha256, size_bytes) = postfiat_node::release_upgrade::sha256_file_and_size(&binary)
-                .map_err(|error| format!("read `{}` failed: {error}", binary.display()))?;
+            let binary = env::current_exe()
+                .map_err(|error| format!("cannot find the running binary: {error}"))?;
+            let (sha256, size_bytes) =
+                postfiat_node::release_upgrade::sha256_file_and_size(&binary)
+                    .map_err(|error| format!("read `{}` failed: {error}", binary.display()))?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -3481,15 +3507,19 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
         "release-manifest-create" => {
             // Builds the unsigned manifest of a release from its artifacts.
             use postfiat_node::release_upgrade::{
-                create_release_manifest_v3, ReleaseCheckpointV3, ReleaseKeysetV1, ReleaseManifestInputs,
-                ReleaseRolloutV3,
+                create_release_manifest_v3, ReleaseCheckpointV3, ReleaseKeysetV1,
+                ReleaseManifestInputs, ReleaseRolloutV3,
             };
-            let need = |flag: &str| flag_value(flags, flag).ok_or_else(|| format!("missing {flag}"));
+            let need =
+                |flag: &str| flag_value(flags, flag).ok_or_else(|| format!("missing {flag}"));
             let number = |flag: &str| -> Result<u64, String> {
-                need(flag)?.parse::<u64>().map_err(|_| format!("{flag} must be a number"))
+                need(flag)?
+                    .parse::<u64>()
+                    .map_err(|_| format!("{flag} must be a number"))
             };
             let keyset: ReleaseKeysetV1 = serde_json::from_slice(
-                &fs::read(need("--keyset-file")?).map_err(|error| format!("read --keyset-file failed: {error}"))?,
+                &fs::read(need("--keyset-file")?)
+                    .map_err(|error| format!("read --keyset-file failed: {error}"))?,
             )
             .map_err(|error| format!("invalid release keyset: {error}"))?;
             let rollout = match flag_value(flags, "--activation-height") {
@@ -3526,7 +3556,8 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     .map(str::to_string)
                     .collect(),
                 protocol_version: number("--protocol-version")? as u32,
-                min_compatible_protocol_version: number("--min-compatible-protocol-version")? as u32,
+                min_compatible_protocol_version: number("--min-compatible-protocol-version")?
+                    as u32,
                 rollout,
                 checkpoint: ReleaseCheckpointV3 {
                     height: number("--checkpoint-height")?,
@@ -3543,28 +3574,41 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 sbom: PathBuf::from(need("--sbom")?),
                 checksums: PathBuf::from(need("--checksums")?),
                 swap_circuit_metadata: PathBuf::from(need("--swap-circuit-metadata")?),
-                private_egress_circuit_metadata: PathBuf::from(need("--private-egress-circuit-metadata")?),
+                private_egress_circuit_metadata: PathBuf::from(need(
+                    "--private-egress-circuit-metadata",
+                )?),
             };
             let output = PathBuf::from(need("--output")?);
             if output.exists() {
-                return Err(format!("`{}` already exists; a manifest is never overwritten", output.display()));
+                return Err(format!(
+                    "`{}` already exists; a manifest is never overwritten",
+                    output.display()
+                ));
             }
             let manifest = create_release_manifest_v3(&inputs, &keyset)?;
             let json = serde_json::to_string_pretty(&manifest)
                 .map_err(|error| format!("serialization failed: {error}"))?;
             fs::write(&output, format!("{json}\n"))
                 .map_err(|error| format!("write `{}` failed: {error}", output.display()))?;
-            println!("unsigned manifest of `{}` (sequence {}) written to {}", manifest.release_id, manifest.release_sequence, output.display());
+            println!(
+                "unsigned manifest of `{}` (sequence {}) written to {}",
+                manifest.release_id,
+                manifest.release_sequence,
+                output.display()
+            );
             Ok(())
         }
         "release-manifest-sign" => {
             // Adds this signer's signature to a manifest. Run once per signer,
             // each on its own machine; two signatures make a release.
             use postfiat_node::release_upgrade::{sign_release_manifest_v3, ReleaseManifestV3};
-            let manifest_file = PathBuf::from(flag_value(flags, "--manifest-file").ok_or("missing --manifest-file")?);
+            let manifest_file = PathBuf::from(
+                flag_value(flags, "--manifest-file").ok_or("missing --manifest-file")?,
+            );
             let key_file = flag_value(flags, "--key-file").ok_or("missing --key-file")?;
             let key: serde_json::Value = serde_json::from_slice(
-                &fs::read(key_file).map_err(|error| format!("read `{key_file}` failed: {error}"))?,
+                &fs::read(key_file)
+                    .map_err(|error| format!("read `{key_file}` failed: {error}"))?,
             )
             .map_err(|error| format!("invalid release signer key file: {error}"))?;
             let field = |name: &str| -> Result<String, String> {
@@ -3573,14 +3617,16 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     .map(str::to_string)
                     .ok_or_else(|| format!("release signer key file has no `{name}`"))
             };
-            let mut manifest: ReleaseManifestV3 = serde_json::from_slice(
-                &fs::read(&manifest_file)
-                    .map_err(|error| format!("read `{}` failed: {error}", manifest_file.display()))?,
-            )
-            .map_err(|error| format!("invalid release manifest: {error}"))?;
+            let mut manifest: ReleaseManifestV3 =
+                serde_json::from_slice(&fs::read(&manifest_file).map_err(|error| {
+                    format!("read `{}` failed: {error}", manifest_file.display())
+                })?)
+                .map_err(|error| format!("invalid release manifest: {error}"))?;
             let signer_id = field("signer_id")?;
             if manifest.signatures.iter().any(|s| s.signer_id == signer_id) {
-                return Err(format!("the manifest already carries a signature of `{signer_id}`"));
+                return Err(format!(
+                    "the manifest already carries a signature of `{signer_id}`"
+                ));
             }
             let signature = sign_release_manifest_v3(
                 &manifest,
@@ -3597,7 +3643,10 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 .map_err(|error| format!("serialization failed: {error}"))?;
             fs::write(&manifest_file, format!("{json}\n"))
                 .map_err(|error| format!("write `{}` failed: {error}", manifest_file.display()))?;
-            println!("signed by `{signer_id}`: {} signature(s)", manifest.signatures.len());
+            println!(
+                "signed by `{signer_id}`: {} signature(s)",
+                manifest.signatures.len()
+            );
             Ok(())
         }
         "release-keyset-rotation-sign" => {
@@ -3607,24 +3656,29 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 sign_release_keyset_rotation, ReleaseKeysetRotationV1, ReleaseKeysetV1,
                 RELEASE_KEYSET_ROTATION_SCHEMA,
             };
-            let rotation_file = PathBuf::from(flag_value(flags, "--rotation-file").ok_or("missing --rotation-file")?);
+            let rotation_file = PathBuf::from(
+                flag_value(flags, "--rotation-file").ok_or("missing --rotation-file")?,
+            );
             let key_file = flag_value(flags, "--key-file").ok_or("missing --key-file")?;
             let key: serde_json::Value = serde_json::from_slice(
-                &fs::read(key_file).map_err(|error| format!("read `{key_file}` failed: {error}"))?,
+                &fs::read(key_file)
+                    .map_err(|error| format!("read `{key_file}` failed: {error}"))?,
             )
             .map_err(|error| format!("invalid release signer key file: {error}"))?;
-            let signer_id = key["signer_id"].as_str().ok_or("release signer key file has no `signer_id`")?;
+            let signer_id = key["signer_id"]
+                .as_str()
+                .ok_or("release signer key file has no `signer_id`")?;
             let private_key_hex = key["private_key_hex"]
                 .as_str()
                 .ok_or("release signer key file has no `private_key_hex`")?;
             let mut rotation: ReleaseKeysetRotationV1 = if rotation_file.exists() {
-                serde_json::from_slice(
-                    &fs::read(&rotation_file)
-                        .map_err(|error| format!("read `{}` failed: {error}", rotation_file.display()))?,
-                )
+                serde_json::from_slice(&fs::read(&rotation_file).map_err(|error| {
+                    format!("read `{}` failed: {error}", rotation_file.display())
+                })?)
                 .map_err(|error| format!("invalid keyset rotation: {error}"))?
             } else {
-                let new_keyset_file = flag_value(flags, "--new-keyset-file").ok_or("missing --new-keyset-file")?;
+                let new_keyset_file =
+                    flag_value(flags, "--new-keyset-file").ok_or("missing --new-keyset-file")?;
                 let new_keyset: ReleaseKeysetV1 = serde_json::from_slice(
                     &fs::read(new_keyset_file)
                         .map_err(|error| format!("read `{new_keyset_file}` failed: {error}"))?,
@@ -3640,16 +3694,23 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 }
             };
             if rotation.signatures.iter().any(|s| s.signer_id == signer_id) {
-                return Err(format!("the rotation already carries a signature of `{signer_id}`"));
+                return Err(format!(
+                    "the rotation already carries a signature of `{signer_id}`"
+                ));
             }
-            rotation
-                .signatures
-                .push(sign_release_keyset_rotation(&rotation.new_keyset, signer_id, private_key_hex)?);
+            rotation.signatures.push(sign_release_keyset_rotation(
+                &rotation.new_keyset,
+                signer_id,
+                private_key_hex,
+            )?);
             let json = serde_json::to_string_pretty(&rotation)
                 .map_err(|error| format!("serialization failed: {error}"))?;
             fs::write(&rotation_file, format!("{json}\n"))
                 .map_err(|error| format!("write `{}` failed: {error}", rotation_file.display()))?;
-            println!("signed by `{signer_id}`: {} signature(s)", rotation.signatures.len());
+            println!(
+                "signed by `{signer_id}`: {} signature(s)",
+                rotation.signatures.len()
+            );
             Ok(())
         }
         "tasknode-bind" => {
@@ -3659,20 +3720,30 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             // challenge and handing in the proof is the caller's part.
             unsafe {
                 // No core dump of a process that may hold a key.
-                let limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                let limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
                 libc::setrlimit(libc::RLIMIT_CORE, &limit);
                 libc::prctl(libc::PR_SET_DUMPABLE, 0);
             }
-            let validator_id = flag_value(flags, "--validator-id").ok_or("missing --validator-id")?;
+            let validator_id =
+                flag_value(flags, "--validator-id").ok_or("missing --validator-id")?;
             let mut challenge = String::new();
-            std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin(), 514), &mut challenge)
-                .map_err(|_| "the challenge on stdin is not UTF-8".to_string())?;
+            std::io::Read::read_to_string(
+                &mut std::io::Read::take(std::io::stdin(), 514),
+                &mut challenge,
+            )
+            .map_err(|_| "the challenge on stdin is not UTF-8".to_string())?;
             // One trailing newline is what a shell adds; nothing else is changed.
             let challenge = challenge.strip_suffix('\n').unwrap_or(&challenge);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_secs());
-            let proof = match (flag_value(flags, "--signer-socket"), flag_value(flags, "--key-file")) {
+            let proof = match (
+                flag_value(flags, "--signer-socket"),
+                flag_value(flags, "--key-file"),
+            ) {
                 (Some(socket), None) => {
                     postfiat_node::validate_tasknode_challenge(challenge, now)
                         .map_err(|reason| format!("tasknode-bind refused: {reason}"))?;
@@ -3689,12 +3760,18 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     challenge,
                     now,
                 ),
-                _ => return Err("tasknode-bind needs exactly one of --signer-socket and --key-file".to_string()),
+                _ => {
+                    return Err(
+                        "tasknode-bind needs exactly one of --signer-socket and --key-file"
+                            .to_string(),
+                    )
+                }
             }
             .map_err(|error| format!("tasknode-bind failed: {error}"))?;
             println!(
                 "{}",
-                serde_json::to_string(&proof).map_err(|error| format!("proof serialization failed: {error}"))?
+                serde_json::to_string(&proof)
+                    .map_err(|error| format!("proof serialization failed: {error}"))?
             );
             Ok(())
         }
@@ -3702,15 +3779,18 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             use postfiat_node::rpc_http_edge::{run_rpc_http_edge, RpcHttpEdgeOptions};
             let parse_port = |flag: &str, default: u16| -> Result<u16, String> {
                 match flag_value(flags, flag) {
-                    Some(raw) => raw.parse::<u16>().map_err(|_| format!("{flag} must be a u16")),
+                    Some(raw) => raw
+                        .parse::<u16>()
+                        .map_err(|_| format!("{flag} must be a u16")),
                     None => Ok(default),
                 }
             };
             let validator_profile = match flag_value(flags, "--genesis-file") {
                 Some(path) => {
                     let genesis: postfiat_types::Genesis = serde_json::from_reader(
-                        std::fs::File::open(path).map_err(|e| e.to_string())?
-                    ).map_err(|e| e.to_string())?;
+                        std::fs::File::open(path).map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
                     genesis.validate()?;
                     genesis.validator_profile.is_some()
                 }
@@ -3718,11 +3798,18 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let options = RpcHttpEdgeOptions {
                 validator_profile,
-                listen_host: flag_value(flags, "--listen-host").unwrap_or("127.0.0.1").to_string(),
+                listen_host: flag_value(flags, "--listen-host")
+                    .unwrap_or("127.0.0.1")
+                    .to_string(),
                 listen_port: parse_port("--listen-port", 8650)?,
-                upstream_host: flag_value(flags, "--upstream-host").unwrap_or("127.0.0.1").to_string(),
+                upstream_host: flag_value(flags, "--upstream-host")
+                    .unwrap_or("127.0.0.1")
+                    .to_string(),
                 upstream_port: parse_port("--upstream-port", 27651)?,
-                allow_private_action_admission: flag_present(flags, "--allow-private-action-admission"),
+                allow_private_action_admission: flag_present(
+                    flags,
+                    "--allow-private-action-admission",
+                ),
                 max_connections: flag_value(flags, "--max-connections")
                     .unwrap_or("64")
                     .parse::<usize>()
@@ -3810,11 +3897,9 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             run_validator_top(&options)
         }
         "observer-key-create" => {
-            let key_file = PathBuf::from(
-                flag_value(flags, "--key-file").ok_or("missing --key-file")?,
-            );
-            let observer_id =
-                flag_value(flags, "--observer-id").ok_or("missing --observer-id")?;
+            let key_file =
+                PathBuf::from(flag_value(flags, "--key-file").ok_or("missing --key-file")?);
+            let observer_id = flag_value(flags, "--observer-id").ok_or("missing --observer-id")?;
             let region = flag_value(flags, "--region").ok_or("missing --region")?;
             let operator_group =
                 flag_value(flags, "--operator-group").ok_or("missing --operator-group")?;
@@ -3856,7 +3941,8 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             )
             .map_err(|error| format!("parse --key-file failed: {error}"))?;
             let unsigned: UnsignedObserverAttestationV1 = serde_json::from_slice(
-                &fs::read(input_file).map_err(|error| format!("read --input-file failed: {error}"))?,
+                &fs::read(input_file)
+                    .map_err(|error| format!("read --input-file failed: {error}"))?,
             )
             .map_err(|error| format!("parse --input-file failed: {error}"))?;
             let attestation = sign_observer_attestation(&key, &unsigned)?;
@@ -3887,12 +3973,16 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     .map_or(0, |elapsed| elapsed.as_secs() as i64),
             };
             let keyset: ObserverKeysetV1 = parse_observer_keyset(
-                &fs::read(keyset_file).map_err(|error| format!("read --keyset-file failed: {error}"))?,
+                &fs::read(keyset_file)
+                    .map_err(|error| format!("read --keyset-file failed: {error}"))?,
             )
             .map_err(|error| format!("parse --keyset-file failed: {error}"))?;
             let mut envelopes = Vec::new();
             let mut unreadable = std::collections::BTreeMap::new();
-            for pair in flags.windows(2).filter(|pair| pair[0] == "--attestation-file") {
+            for pair in flags
+                .windows(2)
+                .filter(|pair| pair[0] == "--attestation-file")
+            {
                 // One unreadable file is one missing observer, not a failed bundle.
                 match fs::read(&pair[1])
                     .map_err(|error| error.to_string())
@@ -3945,19 +4035,22 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             // Observer id to the last `observed_at` this consumer accepted from it.
             let last_accepted: std::collections::BTreeMap<String, String> =
                 match flag_value(flags, "--last-accepted-file") {
-                    Some(path) if Path::new(path).exists() => serde_json::from_slice(
-                        &fs::read(path)
-                            .map_err(|error| format!("read --last-accepted-file failed: {error}"))?,
-                    )
-                    .map_err(|error| format!("parse --last-accepted-file failed: {error}"))?,
+                    Some(path) if Path::new(path).exists() => {
+                        serde_json::from_slice(&fs::read(path).map_err(|error| {
+                            format!("read --last-accepted-file failed: {error}")
+                        })?)
+                        .map_err(|error| format!("parse --last-accepted-file failed: {error}"))?
+                    }
                     _ => std::collections::BTreeMap::new(),
                 };
             let feed: ValidatorUptimeFeedV1 = serde_json::from_slice(
-                &fs::read(feed_file).map_err(|error| format!("read --feed-file failed: {error}"))?,
+                &fs::read(feed_file)
+                    .map_err(|error| format!("read --feed-file failed: {error}"))?,
             )
             .map_err(|error| format!("schema: {error}"))?;
             let keyset: ObserverKeysetV1 = parse_observer_keyset(
-                &fs::read(keyset_file).map_err(|error| format!("read --keyset-file failed: {error}"))?,
+                &fs::read(keyset_file)
+                    .map_err(|error| format!("read --keyset-file failed: {error}"))?,
             )
             .map_err(|error| format!("parse --keyset-file failed: {error}"))?;
             let report = verify_validator_uptime_feed(&feed, &keyset, now_unix, &last_accepted)?;

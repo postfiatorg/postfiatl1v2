@@ -36,10 +36,8 @@ pub const MARKET_OPS_POLICY_REGISTER_TRANSACTION_KIND: &str = "market_ops_policy
 pub const MARKET_OPS_FINALIZE_TRANSACTION_KIND: &str = "market_ops_finalize";
 pub const FX_FIX_REGISTER_TRANSACTION_KIND_V1: &str = "fx_fix_register_v1";
 pub const FX_FIX_PAUSE_TRANSACTION_KIND_V1: &str = "fx_fix_pause_v1";
-pub const FX_FIX_RESERVATION_CREATE_TRANSACTION_KIND_V1: &str =
-    "fx_fix_reservation_create_v1";
-pub const FX_FIX_RESERVATION_RELEASE_TRANSACTION_KIND_V1: &str =
-    "fx_fix_reservation_release_v1";
+pub const FX_FIX_RESERVATION_CREATE_TRANSACTION_KIND_V1: &str = "fx_fix_reservation_create_v1";
+pub const FX_FIX_RESERVATION_RELEASE_TRANSACTION_KIND_V1: &str = "fx_fix_reservation_release_v1";
 pub const NAV_MINT_AT_NAV_TRANSACTION_KIND: &str = "nav_mint_at_nav";
 pub const NAV_REDEEM_AT_NAV_TRANSACTION_KIND: &str = "nav_redeem_at_nav";
 pub const NAV_HALT_TRANSACTION_KIND: &str = "nav_halt";
@@ -70,8 +68,7 @@ pub const PFTL_UNISWAP_ORDER_RESERVE_TRANSACTION_KIND: &str = "pftl_uniswap_orde
 pub const PFTL_UNISWAP_ORDER_RELEASE_TRANSACTION_KIND: &str = "pftl_uniswap_order_release";
 pub const PFTL_UNISWAP_PRIMARY_SUBSCRIBE_V2_TRANSACTION_KIND: &str =
     "pftl_uniswap_primary_subscribe_v2";
-pub const PFTL_UNISWAP_REDEMPTION_FUND_TRANSACTION_KIND: &str =
-    "pftl_uniswap_redemption_fund";
+pub const PFTL_UNISWAP_REDEMPTION_FUND_TRANSACTION_KIND: &str = "pftl_uniswap_redemption_fund";
 pub const PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND: &str = "pftl_uniswap_primary_redeem";
 pub const PFTL_UNISWAP_ROUTE_EPOCH_ADVANCE_TRANSACTION_KIND: &str =
     "pftl_uniswap_route_epoch_advance";
@@ -196,49 +193,38 @@ pub const NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1: &str = "sp1-nav-reserve-v1";
 /// Dedicated verifier kind for a proof that follows Ethereum finality through
 /// an Arbitrum assertion and proves one exact successful vault-deposit log.
 /// This is deliberately distinct from the NAV aggregate-reserve program.
-pub const NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1: &str =
-    "sp1-arbitrum-finality-v1";
+pub const NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1: &str = "sp1-arbitrum-finality-v1";
 /// Proof-verified ingress rooted in an Ethereum-finalized, still-pending
 /// bonded Arbitrum assertion. This deliberately does not claim settled
 /// Arbitrum finality and coexists with the confirmed-assertion verifier.
-pub const NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1: &str =
-    "sp1-arbitrum-bonded-v1";
+pub const NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1: &str = "sp1-arbitrum-bonded-v1";
 /// Proof kind for an Ethereum-finalized execution-state deposit proof. The
 /// profile verifier remains `sp1-groth16`; this route-specific discriminator
 /// prevents Arbitrum/Ethereum vkey and public-value reuse.
-pub const SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1: &str =
-    "sp1-ethereum-finality-v1";
+pub const SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1: &str = "sp1-ethereum-finality-v1";
 pub const ETHEREUM_MAINNET_CHAIN_ID: u64 = 1;
 pub const ETHEREUM_SEPOLIA_CHAIN_ID: u64 = 11_155_111;
 pub const ARBITRUM_ONE_CHAIN_ID: u64 = 42_161;
-pub const ETHEREUM_MAINNET_USDC_ADDRESS: &str =
-    "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
-pub const ETHEREUM_SEPOLIA_USDC_ADDRESS: &str =
-    "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238";
-pub const ARBITRUM_ONE_USDC_ADDRESS: &str =
-    "0xaf88d065e77c8cc2239327c5edb3a432268e5831";
-pub const ETHEREUM_MAINNET_WETH9_ADDRESS: &str =
-    "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+pub const ETHEREUM_MAINNET_USDC_ADDRESS: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+pub const ETHEREUM_SEPOLIA_USDC_ADDRESS: &str = "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238";
+pub const ARBITRUM_ONE_USDC_ADDRESS: &str = "0xaf88d065e77c8cc2239327c5edb3a432268e5831";
+pub const ETHEREUM_MAINNET_WETH9_ADDRESS: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
 pub const ETHEREUM_MAINNET_WETH9_RUNTIME_CODE_HASH: &str =
     "0xd0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23";
 pub const PFETH_ASSET_CODE: &str = "PFETH";
 pub const PFETH_ASSET_VERSION: u32 = 1;
 pub const PFETH_ASSET_PRECISION: u8 = 9;
 pub const WETH_WEI_PER_PFETH_ATOM: u64 = 1_000_000_000;
-pub const VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1: &str =
-    "ethereum-mainnet-usdc-v1";
-pub const VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_WETH_V1: &str =
-    "ethereum-mainnet-weth-v1";
-pub const VAULT_BRIDGE_ROUTE_ETHEREUM_SEPOLIA_USDC_V1: &str =
-    "ethereum-sepolia-usdc-v1";
+pub const VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_USDC_V1: &str = "ethereum-mainnet-usdc-v1";
+pub const VAULT_BRIDGE_ROUTE_ETHEREUM_MAINNET_WETH_V1: &str = "ethereum-mainnet-weth-v1";
+pub const VAULT_BRIDGE_ROUTE_ETHEREUM_SEPOLIA_USDC_V1: &str = "ethereum-sepolia-usdc-v1";
 /// Banked P0 Sepolia verifier identity. This is test-route material only; a
 /// mainnet deployment must register a separately built and audited program.
 pub const SP1_ETHEREUM_FINALITY_SEPOLIA_P0_PROGRAM_VKEY: &str =
     "0x0077f479ed28535dbb5035f455a875334bae7d5a1eaa7c22c6f070a404eab31f";
 pub const SP1_ETHEREUM_FINALITY_SEPOLIA_P0_MANIFEST_HASH: &str =
     "dc409b424e7627b936d81a16d2fc8f4c17e21a108d654be6b992e552d7b0c6d3";
-pub const VAULT_BRIDGE_ROUTE_ARBITRUM_ONE_USDC_V1: &str =
-    "arbitrum-one-usdc-v1";
+pub const VAULT_BRIDGE_ROUTE_ARBITRUM_ONE_USDC_V1: &str = "arbitrum-one-usdc-v1";
 pub const PROOF_BOUNDED_NAV_CAP_CHECKPOINT_DOMAIN_V1: &str =
     "postfiat.nav.proof_bounded_cap_checkpoint.v1";
 /// Dedicated verifier kind for an Arc consensus certificate plus an exact
@@ -578,7 +564,8 @@ pub fn fee_schedule_v1_activation_height(
     genesis: &Genesis,
     governance: &GovernanceState,
 ) -> Option<u64> {
-    genesis.fee_schedule_v1_activation_height
+    genesis
+        .fee_schedule_v1_activation_height
         .into_iter()
         .chain(governance.fee_schedule_v1_activation_height())
         .filter(|&height| height > 0)
@@ -708,7 +695,11 @@ impl Genesis {
     pub fn initial_governance(&self) -> GovernanceState {
         let mut state = GovernanceState::new(self.validator_count);
         if let Some(profile) = &self.validator_profile {
-            state.active_validators = profile.validators.iter().map(|r| r.binding.validator_id.clone()).collect();
+            state.active_validators = profile
+                .validators
+                .iter()
+                .map(|r| r.binding.validator_id.clone())
+                .collect();
         }
         state
     }
@@ -887,7 +878,10 @@ impl Genesis {
         self
     }
 
-    pub fn account_signature_scheme(&self, root_control: bool) -> postfiat_crypto_provider::signature::SignatureScheme {
+    pub fn account_signature_scheme(
+        &self,
+        root_control: bool,
+    ) -> postfiat_crypto_provider::signature::SignatureScheme {
         if self.root_account_hash.is_none() {
             postfiat_crypto_provider::signature::SignatureScheme::MlDsa65
         } else if root_control {
@@ -917,16 +911,26 @@ impl Genesis {
             return Err("root accounts require an independent governance roster at genesis".into());
         }
         if let Some(roster) = &self.account_governance {
-            if self.root_account_hash.is_none() || self.replicated_state_v2_activation_height != Some(0) {
-                return Err("account governance requires root accounts and state commitment v2 at genesis".into());
+            if self.root_account_hash.is_none()
+                || self.replicated_state_v2_activation_height != Some(0)
+            {
+                return Err(
+                    "account governance requires root accounts and state commitment v2 at genesis"
+                        .into(),
+                );
             }
-            if !root_accounts::governance_work_fits(usize::from(roster.threshold), self.account_verification_units) {
+            if !root_accounts::governance_work_fits(
+                usize::from(roster.threshold),
+                self.account_verification_units,
+            ) {
                 return Err("governance quorum exceeds genesis verification budget".into());
             }
             roster.validate()?;
         }
         if let Some(limit) = self.account_verification_units {
-            if self.root_account_hash.is_none() || u64::from(limit.get()) < 8 * root_accounts::ROOT_VERIFY_FEE {
+            if self.root_account_hash.is_none()
+                || u64::from(limit.get()) < 8 * root_accounts::ROOT_VERIFY_FEE
+            {
                 return Err("account verification budget must fit both a ticket-funded and a paid account edit".into());
             }
         }
@@ -977,12 +981,19 @@ impl Genesis {
                     .to_string(),
             );
         }
-        match (self.ledger_engine_activation_height, self.ledger_engine_row_version) {
+        match (
+            self.ledger_engine_activation_height,
+            self.ledger_engine_row_version,
+        ) {
             (None, None) => {}
             (Some(1), Some(1)) => {
                 // Profile validators sign the replicated state from genesis. Legacy
                 // engine chains activate it with the first ordered block.
-                let replicated_height = if self.validator_profile.is_some() { 0 } else { 1 };
+                let replicated_height = if self.validator_profile.is_some() {
+                    0
+                } else {
+                    1
+                };
                 if self.ordered_history_v2_activation_height != Some(1)
                     || self.replicated_state_v2_activation_height != Some(replicated_height)
                     || self.chain_id.len() > 64
@@ -993,7 +1004,9 @@ impl Genesis {
             _ => return Err("unsupported ledger engine activation height or row version".into()),
         }
         if self.ordered_history_v2_activation_height == Some(0) {
-            return Err("genesis ordered_history_v2_activation_height must be positive".to_string());
+            return Err(
+                "genesis ordered_history_v2_activation_height must be positive".to_string(),
+            );
         }
         if self.governance_bft_quorum_v1_activation_height == Some(0) {
             return Err(
@@ -1001,7 +1014,9 @@ impl Genesis {
             );
         }
         if self.dex_fill_budget_v1_activation_height == Some(0) {
-            return Err("genesis dex_fill_budget_v1_activation_height must be positive".to_string());
+            return Err(
+                "genesis dex_fill_budget_v1_activation_height must be positive".to_string(),
+            );
         }
         if self.orchard_deposit_binding_v1_activation_height == Some(0) {
             return Err(
@@ -1009,7 +1024,9 @@ impl Genesis {
             );
         }
         if self.fastpay_recovery_v2_activation_height == Some(0) {
-            return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());
+            return Err(
+                "genesis fastpay_recovery_v2_activation_height must be positive".to_string(),
+            );
         }
         if let Some(height) = self.fastpay_compact_recovery_activation_height {
             if height == 0 || self.root_account_hash.is_none() {
@@ -1020,10 +1037,15 @@ impl Genesis {
             return Err("genesis fee_schedule_v1_activation_height must be positive".to_string());
         }
         if self.fastpay_pruning_v1_activation_height == Some(0) {
-            return Err("genesis fastpay_pruning_v1_activation_height must be positive".to_string());
+            return Err(
+                "genesis fastpay_pruning_v1_activation_height must be positive".to_string(),
+            );
         }
         if self.asset_orchard_sound_circuits_v1_activation_height == Some(0) {
-            return Err("genesis asset_orchard_sound_circuits_v1_activation_height must be positive".to_string());
+            return Err(
+                "genesis asset_orchard_sound_circuits_v1_activation_height must be positive"
+                    .to_string(),
+            );
         }
         if self.orchard_ingress_binding_v1_activation_height == Some(0) {
             return Err(
@@ -1715,10 +1737,21 @@ fn account_envelope_schemes(_algorithm: &str) -> postfiat_crypto_provider::Allow
     account_operation_schemes(_algorithm, false)
 }
 
-fn account_operation_schemes(algorithm: &str, root_control: bool) -> postfiat_crypto_provider::AllowedSchemes {
-    let scheme = if root_control { root_accounts::ROOT } else { root_accounts::everyday_scheme(algorithm).unwrap_or(root_accounts::EVERYDAY) };
-    if cfg!(feature = "new-devnet-accounts") && scheme.is_built() && algorithm == scheme.algorithm_id() {
-        return postfiat_crypto_provider::AllowedSchemes::new(scheme, &[]).expect("scheme is built");
+fn account_operation_schemes(
+    algorithm: &str,
+    root_control: bool,
+) -> postfiat_crypto_provider::AllowedSchemes {
+    let scheme = if root_control {
+        root_accounts::ROOT
+    } else {
+        root_accounts::everyday_scheme(algorithm).unwrap_or(root_accounts::EVERYDAY)
+    };
+    if cfg!(feature = "new-devnet-accounts")
+        && scheme.is_built()
+        && algorithm == scheme.algorithm_id()
+    {
+        return postfiat_crypto_provider::AllowedSchemes::new(scheme, &[])
+            .expect("scheme is built");
     }
     postfiat_crypto_provider::AllowedSchemes::default()
 }

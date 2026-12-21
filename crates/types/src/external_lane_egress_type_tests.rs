@@ -781,7 +781,11 @@ fn external_lane_export_root_proof_refuses_an_index_at_or_above_the_leaf_count()
 fn external_lane_export_proof_relabelled_index_keeps_the_replay_commitments() {
     let (lane, packet, checkpoint) = sample_egress_inputs();
     let chain_id = checkpoint.pftl_chain_id.clone();
-    let leaves = [[1_u8; 48], [2_u8; 48], packet.export_root_leaf(&chain_id).expect("leaf")];
+    let leaves = [
+        [1_u8; 48],
+        [2_u8; 48],
+        packet.export_root_leaf(&chain_id).expect("leaf"),
+    ];
     let root = external_lane_export_root_v1(&leaves).expect("root");
     let proof = external_lane_export_root_proof_v1(&leaves, 2).expect("proof");
     verify_external_lane_export_root_proof_v1(&root, &proof).expect("index 2 of 3");
@@ -804,5 +808,8 @@ fn external_lane_export_proof_relabelled_index_keeps_the_replay_commitments() {
     assert_eq!(first.withdrawal_id, second.withdrawal_id);
     assert_eq!(first.burn_tx_id, second.burn_tx_id);
     assert_eq!(first.proof_nullifier, second.proof_nullifier);
-    assert_eq!(first.withdrawal_packet_digest, second.withdrawal_packet_digest);
+    assert_eq!(
+        first.withdrawal_packet_digest,
+        second.withdrawal_packet_digest
+    );
 }

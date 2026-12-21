@@ -129,9 +129,10 @@ pub fn destination_address_rejection_for_genesis(
         if postfiat_types::root_accounts::RootAddress::is_canonical(value) {
             None
         } else {
-            Some(("invalid_recipient_address", format!(
-                "{name} requires a canonical 32-byte root account address"
-            )))
+            Some((
+                "invalid_recipient_address",
+                format!("{name} requires a canonical 32-byte root account address"),
+            ))
         }
     })
 }
@@ -165,10 +166,15 @@ pub fn execute_escrow_transaction_with_compatibility(
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     let compatibility = compatibility.without_bridge_bindings();
-    if compatibility.recipient_format_active(block_height) && transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
-        if let Some((code, message)) =
-            destination_address_rejection_for_genesis(genesis, &escrow_transaction_destination_addresses(transaction))
-        {
+    if compatibility.recipient_format_active(block_height)
+        && transaction
+            .validate_with_allowed_schemes(&account_schemes(genesis, false))
+            .is_ok()
+    {
+        if let Some((code, message)) = destination_address_rejection_for_genesis(
+            genesis,
+            &escrow_transaction_destination_addresses(transaction),
+        ) {
             return Receipt::rejected(escrow_transaction_tx_id(transaction), code, message);
         }
     }
@@ -184,10 +190,15 @@ pub fn execute_nft_transaction_with_compatibility(
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     let compatibility = compatibility.without_bridge_bindings();
-    if compatibility.recipient_format_active(block_height) && transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
-        if let Some((code, message)) =
-            destination_address_rejection_for_genesis(genesis, &nft_transaction_destination_addresses(transaction))
-        {
+    if compatibility.recipient_format_active(block_height)
+        && transaction
+            .validate_with_allowed_schemes(&account_schemes(genesis, false))
+            .is_ok()
+    {
+        if let Some((code, message)) = destination_address_rejection_for_genesis(
+            genesis,
+            &nft_transaction_destination_addresses(transaction),
+        ) {
             return Receipt::rejected(nft_transaction_tx_id(transaction), code, message);
         }
     }

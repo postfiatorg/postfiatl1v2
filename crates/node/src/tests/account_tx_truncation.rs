@@ -68,7 +68,10 @@ fn two_transfer_chain(label: &str) -> (PathBuf, String, String) {
         certificate_file: None,
     })
     .expect("apply batch");
-    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
     let sender = pending[0].transfer.unsigned.from.clone();
     let recipient = pending[1].transfer.unsigned.to.clone();
     (data_dir, sender, recipient)
@@ -189,7 +192,10 @@ fn account_tx_scan_and_index_return_the_same_transaction_kinds() {
         certificate_file: None,
     })
     .expect("apply asset batch");
-    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
 
     let scan = account_tx_all(&data_dir, &sender);
     assert!(!scan.index_used);

@@ -1,5 +1,5 @@
-pub use BridgeCodecError as FastSwapCodecError;
 pub use BridgeChainDomain as FastSwapChainDomainV1;
+pub use BridgeCodecError as FastSwapCodecError;
 pub use BridgeCommitteeRoot as FastSwapCommitteeRootV1;
 pub use BridgeOpaqueHash48 as FastSwapOpaqueHashV1;
 pub const FASTSWAP_MAX_INTENT_BYTES: usize = 128 * 1024;
@@ -30,8 +30,7 @@ pub const FASTLANE_DEPOSIT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/deposit
 pub const OWNED_DEPOSIT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/owned-deposit/v1";
 pub const FASTLANE_CHECKPOINT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/checkpoint/v1";
 pub const FASTLANE_CONTROL_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/control/v1";
-pub const FASTLANE_ASSET_CONTROL_CONTEXT_V1: &[u8] =
-    b"postfiat-l1-v2/fastlane/asset-control/v1";
+pub const FASTLANE_ASSET_CONTROL_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/asset-control/v1";
 pub const FASTLANE_EXIT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/exit/v1";
 pub const FASTLANE_EXIT_VOTE_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/exit-vote/v1";
 pub const FASTSWAP_GOVERNANCE_BOOTSTRAP_KIND_PREFIX_V1: &str = "fastswap_v1_bootstrap:";
@@ -66,9 +65,7 @@ impl FastAssetIdV1 {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FastObjectIdV1(pub [u8; 32]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -138,8 +135,17 @@ impl FastSwapCommitteeV1 {
         Ok(())
     }
 
-    pub fn verify_member_signature(&self, key: &[u8], message: &[u8], signature: &[u8], context: &[u8]) -> bool {
-        self.domain.signature_scheme().is_ok_and(|scheme| postfiat_crypto_provider::signature::verify(scheme, key, context, message, signature).is_ok())
+    pub fn verify_member_signature(
+        &self,
+        key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+        context: &[u8],
+    ) -> bool {
+        self.domain.signature_scheme().is_ok_and(|scheme| {
+            postfiat_crypto_provider::signature::verify(scheme, key, context, message, signature)
+                .is_ok()
+        })
     }
 
     pub fn state_commitment_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
@@ -157,7 +163,9 @@ impl FastSwapCommitteeV1 {
 }
 
 impl FastSwapCommitteeDomainV1 {
-    pub fn signature_scheme(&self) -> Result<postfiat_crypto_provider::SignatureScheme, FastSwapCodecError> {
+    pub fn signature_scheme(
+        &self,
+    ) -> Result<postfiat_crypto_provider::SignatureScheme, FastSwapCodecError> {
         match self.fastswap_schema_version {
             FASTSWAP_SCHEMA_VERSION_V1 => Ok(postfiat_crypto_provider::SignatureScheme::MlDsa65),
             #[cfg(feature = "new-devnet-accounts")]
@@ -178,16 +186,12 @@ impl FastSwapCommitteeDomainV1 {
 
     pub fn validate(&self) -> Result<(), FastSwapCodecError> {
         self.signature_scheme()?;
-        if self.chain.chain_id.is_empty()
-            || self.chain.chain_id.len() > FASTSWAP_MAX_STRING_BYTES
-        {
+        if self.chain.chain_id.is_empty() || self.chain.chain_id.len() > FASTSWAP_MAX_STRING_BYTES {
             return Err(FastSwapCodecError::LengthExceeded("chain_id"));
         }
         let n = usize::from(self.validator_count);
         let expected = (2 * n) / 3 + 1;
-        if !(4..=FASTSWAP_MAX_VALIDATORS).contains(&n)
-            || usize::from(self.quorum) != expected
-        {
+        if !(4..=FASTSWAP_MAX_VALIDATORS).contains(&n) || usize::from(self.quorum) != expected {
             return Err(FastSwapCodecError::NonCanonical("committee quorum"));
         }
         Ok(())
@@ -301,8 +305,12 @@ pub struct FastHolderPermitV1 {
 impl FastHolderPermitV1 {
     fn encode_recovery_owner(&self, encoder: &mut Encoder) -> Result<(), FastSwapCodecError> {
         if let Some(address) = &self.recovery_address {
-            if !cfg!(feature = "new-devnet-accounts") || !crate::root_accounts::RootAddress::is_canonical(address) {
-                return Err(FastSwapCodecError::NonCanonical("holder permit recovery address"));
+            if !cfg!(feature = "new-devnet-accounts")
+                || !crate::root_accounts::RootAddress::is_canonical(address)
+            {
+                return Err(FastSwapCodecError::NonCanonical(
+                    "holder permit recovery address",
+                ));
             }
             encoder.fixed(b"PFPERMITOWNER2")?;
             encoder.string(address)?;
@@ -414,7 +422,10 @@ impl FastAssetControlCommandV1 {
 pub struct SignedFastAssetControlCommandV1 {
     pub command: FastAssetControlCommandV1,
     pub algorithm_id: String,
-    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
+    #[cfg_attr(
+        feature = "new-devnet-accounts",
+        serde(with = "crate::root_accounts::deposit::wire_signature")
+    )]
     pub signature: Vec<u8>,
 }
 
@@ -507,7 +518,9 @@ impl FastLaneDepositV1 {
         encoder.u64(self.amount_atoms);
         encoder.fixed(&self.nonce)?;
         let mut bytes = encoder.finish();
-        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut bytes); }
+        if let Some(intent) = self.everyday_intent {
+            intent.append_signed(&mut bytes);
+        }
         Ok(bytes)
     }
 
@@ -523,7 +536,10 @@ impl FastLaneDepositV1 {
 pub struct SignedFastLaneDepositV1 {
     pub deposit: FastLaneDepositV1,
     pub algorithm_id: String,
-    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
+    #[cfg_attr(
+        feature = "new-devnet-accounts",
+        serde(with = "crate::root_accounts::deposit::wire_signature")
+    )]
     pub signature: Vec<u8>,
 }
 
@@ -564,7 +580,9 @@ impl OwnedDepositV1 {
         encoder.u64(self.valid_through_height);
         encoder.fixed(&self.nonce)?;
         let mut bytes = encoder.finish();
-        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut bytes); }
+        if let Some(intent) = self.everyday_intent {
+            intent.append_signed(&mut bytes);
+        }
         Ok(bytes)
     }
 }
@@ -573,7 +591,10 @@ impl OwnedDepositV1 {
 pub struct SignedOwnedDepositV1 {
     pub deposit: OwnedDepositV1,
     pub algorithm_id: String,
-    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
+    #[cfg_attr(
+        feature = "new-devnet-accounts",
+        serde(with = "crate::root_accounts::deposit::wire_signature")
+    )]
     pub signature: Vec<u8>,
 }
 
@@ -702,7 +723,10 @@ impl FastLaneExitIntentV1 {
 pub struct SignedFastLaneExitIntentV1 {
     pub intent: FastLaneExitIntentV1,
     pub algorithm_id: String,
-    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
+    #[cfg_attr(
+        feature = "new-devnet-accounts",
+        serde(with = "crate::root_accounts::deposit::wire_signature")
+    )]
     pub signature: Vec<u8>,
 }
 
@@ -805,10 +829,17 @@ pub const FASTLANE_ISSUER_INSTRUCTION_CONTEXT: &[u8] = b"postfiat.fastlane.issue
 
 impl FastLaneIssuerInstruction {
     pub fn signing_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
-        if !cfg!(feature = "new-devnet-accounts") || self.authority.epoch() == 0 || self.inclusion_height == 0
+        if !cfg!(feature = "new-devnet-accounts")
+            || self.authority.epoch() == 0
+            || self.inclusion_height == 0
             || !crate::root_accounts::RootAddress::is_canonical(&self.issuer)
-            || !matches!(self.action, FastLaneControlActionV1::RegisterAssetRule { .. }
-                | FastLaneControlActionV1::RegisterHolderPermit { .. } | FastLaneControlActionV1::RevokeHolderPermit { .. }) {
+            || !matches!(
+                self.action,
+                FastLaneControlActionV1::RegisterAssetRule { .. }
+                    | FastLaneControlActionV1::RegisterHolderPermit { .. }
+                    | FastLaneControlActionV1::RevokeHolderPermit { .. }
+            )
+        {
             return Err(FastSwapCodecError::NonCanonical("issuer instruction"));
         }
         let mut encoder = Encoder::new();
@@ -817,7 +848,11 @@ impl FastLaneIssuerInstruction {
         encoder.bytes(&self.action.canonical_bytes()?)?;
         encoder.string(&self.issuer)?;
         encoder.bytes(&self.public_key)?;
-        encoder.u8(match self.authority { FastSwapOwnerAuthority::Everyday { .. } => 0, FastSwapOwnerAuthority::Dual { .. } => 1, FastSwapOwnerAuthority::Recovery { .. } => 2 });
+        encoder.u8(match self.authority {
+            FastSwapOwnerAuthority::Everyday { .. } => 0,
+            FastSwapOwnerAuthority::Dual { .. } => 1,
+            FastSwapOwnerAuthority::Recovery { .. } => 2,
+        });
         encoder.u64(self.authority.epoch());
         encoder.u64(self.inclusion_height);
         Ok(encoder.finish())
@@ -829,7 +864,10 @@ impl FastLaneIssuerInstruction {
 pub struct SignedFastLaneIssuerInstruction {
     pub instruction: FastLaneIssuerInstruction,
     pub algorithm_id: String,
-    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
+    #[cfg_attr(
+        feature = "new-devnet-accounts",
+        serde(with = "crate::root_accounts::deposit::wire_signature")
+    )]
     pub signature: Vec<u8>,
 }
 
@@ -864,7 +902,8 @@ pub fn fee_payer_address_v1(hash: Option<root_accounts::ChainHash>, key: &[u8]) 
         None => postfiat_crypto_provider::address_from_public_key(key),
         Some(hash) => {
             let digest = hash.digest(&[b"postfiat.address.v2\0ML-DSA-65\0", key]);
-            root_accounts::RootAddress(digest[..32].try_into().expect("fixed hash prefix")).to_string()
+            root_accounts::RootAddress(digest[..32].try_into().expect("fixed hash prefix"))
+                .to_string()
         }
     }
 }
@@ -872,8 +911,12 @@ pub fn fee_payer_address_v1(hash: Option<root_accounts::ChainHash>, key: &[u8]) 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FastLanePrimaryOperationV1 {
-    Deposit { signed: SignedFastLaneDepositV1 },
-    OwnedDeposit { signed: SignedOwnedDepositV1 },
+    Deposit {
+        signed: SignedFastLaneDepositV1,
+    },
+    OwnedDeposit {
+        signed: SignedOwnedDepositV1,
+    },
     Redeem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         submission_fee: Option<FastLaneSubmissionFeeV1>,
@@ -919,10 +962,18 @@ pub enum FastLanePrimaryOperationV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FastLaneControlActionV1 {
-    RegisterAssetRule { rule: FastAssetRuleV1 },
-    RegisterHolderPermit { permit: FastHolderPermitV1 },
-    RegisterPolicy { policy: FastSwapPolicySnapshotV1 },
-    StopPrepare { fence: FastLanePrepareFenceV1 },
+    RegisterAssetRule {
+        rule: FastAssetRuleV1,
+    },
+    RegisterHolderPermit {
+        permit: FastHolderPermitV1,
+    },
+    RegisterPolicy {
+        policy: FastSwapPolicySnapshotV1,
+    },
+    StopPrepare {
+        fence: FastLanePrepareFenceV1,
+    },
     ActivateCommittee {
         committee: FastSwapCommitteeV1,
         final_checkpoint: FastLaneCheckpointCertificateV1,
@@ -942,8 +993,10 @@ impl FastLaneControlActionV1 {
         match self {
             Self::RegisterAssetRule { rule } => rule.asset_id == FastAssetIdV1::native_pft(),
             Self::RegisterHolderPermit { .. } | Self::RevokeHolderPermit { .. } => false,
-            Self::RegisterPolicy { .. } | Self::StopPrepare { .. }
-            | Self::ActivateCommittee { .. } | Self::ActivateProtocol { .. } => true,
+            Self::RegisterPolicy { .. }
+            | Self::StopPrepare { .. }
+            | Self::ActivateCommittee { .. }
+            | Self::ActivateProtocol { .. } => true,
         }
     }
 
@@ -1123,9 +1176,15 @@ impl FastLanePrimaryTransactionV1 {
                 encoder.u8(3);
                 encode_checkpoint_certificate(&mut encoder, certificate)?;
             }
-            FastLanePrimaryOperationV1::Control { certificate, .. } | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
-                if let FastLanePrimaryOperationV1::IssuerControl { approval, .. } = &self.operation {
-                    if !cfg!(feature = "new-devnet-accounts") || approval.instruction.action != certificate.action { return Err(FastSwapCodecError::NonCanonical("issuer control domain")); }
+            FastLanePrimaryOperationV1::Control { certificate, .. }
+            | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
+                if let FastLanePrimaryOperationV1::IssuerControl { approval, .. } = &self.operation
+                {
+                    if !cfg!(feature = "new-devnet-accounts")
+                        || approval.instruction.action != certificate.action
+                    {
+                        return Err(FastSwapCodecError::NonCanonical("issuer control domain"));
+                    }
                     encoder.u8(8);
                     encoder.bytes(&approval.instruction.signing_bytes()?)?;
                     encoder.string(&approval.algorithm_id)?;
@@ -1152,15 +1211,23 @@ impl FastLanePrimaryTransactionV1 {
                 // Tags 6 and 7 keep the bounds of the rules before the
                 // compact recovery activation height, so their bytes and ids
                 // are exactly main's.
-                encoder.bytes(&certificate.canonical_bytes_for(crate::FastPayProfileRules::LEGACY).map_err(|_| {
-                    FastSwapCodecError::NonCanonical("FastPay recovery certificate")
-                })?)?;
+                encoder.bytes(
+                    &certificate
+                        .canonical_bytes_for(crate::FastPayProfileRules::LEGACY)
+                        .map_err(|_| {
+                            FastSwapCodecError::NonCanonical("FastPay recovery certificate")
+                        })?,
+                )?;
             }
             FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
                 encoder.u8(7);
-                encoder.bytes(&request.canonical_bytes_for(crate::FastPayProfileRules::LEGACY).map_err(|_| {
-                    FastSwapCodecError::NonCanonical("FastPay recovery decision")
-                })?)?;
+                encoder.bytes(
+                    &request
+                        .canonical_bytes_for(crate::FastPayProfileRules::LEGACY)
+                        .map_err(|_| {
+                            FastSwapCodecError::NonCanonical("FastPay recovery decision")
+                        })?,
+                )?;
             }
             // The compact bytes are their own canonical form (tags 9 and 10):
             // valid only when they expand to a filing of the named kind.
@@ -1176,7 +1243,11 @@ impl FastLanePrimaryTransactionV1 {
             encoder.u64(fee.sequence);
             encoder.u64(fee.fee_pft);
             encoder.bytes(fee.public_key_hex.as_bytes())?;
-            encoder.bytes(if signed_fee { fee.signature_hex.as_bytes() } else { &[] })?;
+            encoder.bytes(if signed_fee {
+                fee.signature_hex.as_bytes()
+            } else {
+                &[]
+            })?;
         }
         Ok(encoder.finish())
     }
@@ -1254,13 +1325,25 @@ impl FastLanePrimaryTransactionV1 {
         {
             use crate::root_accounts::{deposit::DepositWitness, ROOT};
             let everyday = match &self.operation {
-                FastLanePrimaryOperationV1::Deposit { signed } => signed.deposit.everyday_intent
-                    .unwrap_or_default().id(&signed.deposit.source_address, &signed.algorithm_id, &signed.deposit.signing_bytes()?),
-                FastLanePrimaryOperationV1::OwnedDeposit { signed } => signed.deposit.everyday_intent
-                    .unwrap_or_default().id(&signed.deposit.source_address, &signed.algorithm_id, &signed.deposit.signing_bytes()?),
+                FastLanePrimaryOperationV1::Deposit { signed } => {
+                    signed.deposit.everyday_intent.unwrap_or_default().id(
+                        &signed.deposit.source_address,
+                        &signed.algorithm_id,
+                        &signed.deposit.signing_bytes()?,
+                    )
+                }
+                FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
+                    signed.deposit.everyday_intent.unwrap_or_default().id(
+                        &signed.deposit.source_address,
+                        &signed.algorithm_id,
+                        &signed.deposit.signing_bytes()?,
+                    )
+                }
                 _ => None,
             };
-            if let Some(id) = everyday { return Ok(FastSwapOpaqueHashV1(id)); }
+            if let Some(id) = everyday {
+                return Ok(FastSwapOpaqueHashV1(id));
+            }
             if let FastLanePrimaryOperationV1::Deposit { signed } = &self.operation {
                 if signed.algorithm_id == ROOT.algorithm_id() {
                     let body = signed.deposit.signing_bytes()?;
@@ -1320,8 +1403,7 @@ impl FastSwapPartyV1 {
         if self.fee_inputs.len() > FASTSWAP_MAX_FEE_INPUTS_PER_PARTY {
             return Err(FastSwapCodecError::LengthExceeded("fee_inputs"));
         }
-        if !strictly_sorted_unique(&self.asset_inputs)
-            || !strictly_sorted_unique(&self.fee_inputs)
+        if !strictly_sorted_unique(&self.asset_inputs) || !strictly_sorted_unique(&self.fee_inputs)
         {
             return Err(FastSwapCodecError::NonCanonical("input order"));
         }
@@ -1339,7 +1421,9 @@ pub enum FastSwapOwnerAuthority {
 
 impl FastSwapOwnerAuthority {
     pub fn epoch(self) -> u64 {
-        match self { Self::Everyday {epoch} | Self::Dual {epoch} | Self::Recovery {epoch} => epoch }
+        match self {
+            Self::Everyday { epoch } | Self::Dual { epoch } | Self::Recovery { epoch } => epoch,
+        }
     }
 }
 
@@ -1361,7 +1445,9 @@ pub struct FastSwapIntentV1 {
 
 impl FastSwapIntentV1 {
     pub fn validate_canonical_shape(&self) -> Result<(), FastSwapCodecError> {
-        if self.owner_authorities.is_some_and(|roles| !cfg!(feature = "new-devnet-accounts") || roles.iter().any(|role| role.epoch() == 0)) {
+        if self.owner_authorities.is_some_and(|roles| {
+            !cfg!(feature = "new-devnet-accounts") || roles.iter().any(|role| role.epoch() == 0)
+        }) {
             return Err(FastSwapCodecError::NonCanonical("owner authorities"));
         }
         self.domain.validate()?;
@@ -1394,7 +1480,11 @@ impl FastSwapIntentV1 {
         if let Some(roles) = self.owner_authorities {
             encoder.fixed(b"PFA1")?;
             for role in roles {
-                encoder.u8(match role { FastSwapOwnerAuthority::Everyday {..} => 0, FastSwapOwnerAuthority::Dual {..} => 1, FastSwapOwnerAuthority::Recovery {..} => 2 });
+                encoder.u8(match role {
+                    FastSwapOwnerAuthority::Everyday { .. } => 0,
+                    FastSwapOwnerAuthority::Dual { .. } => 1,
+                    FastSwapOwnerAuthority::Recovery { .. } => 2,
+                });
                 encoder.u64(role.epoch());
             }
         }
@@ -1420,20 +1510,23 @@ impl FastSwapIntentV1 {
         let nonce = decoder.array()?;
         let party_0 = decode_party(&mut decoder)?;
         let party_1 = decode_party(&mut decoder)?;
-        let owner_authorities = if cfg!(feature = "new-devnet-accounts") && decoder.offset < bytes.len() {
-            decoder.expect_fixed(b"PFA1")?;
-            let mut role = || {
-                let tag = decoder.u8()?;
-                let epoch = decoder.u64()?;
-                match tag {
-                    0 => Ok(FastSwapOwnerAuthority::Everyday {epoch}),
-                    1 => Ok(FastSwapOwnerAuthority::Dual {epoch}),
-                    2 => Ok(FastSwapOwnerAuthority::Recovery {epoch}),
-                    _ => Err(FastSwapCodecError::NonCanonical("owner authority")),
-                }
+        let owner_authorities =
+            if cfg!(feature = "new-devnet-accounts") && decoder.offset < bytes.len() {
+                decoder.expect_fixed(b"PFA1")?;
+                let mut role = || {
+                    let tag = decoder.u8()?;
+                    let epoch = decoder.u64()?;
+                    match tag {
+                        0 => Ok(FastSwapOwnerAuthority::Everyday { epoch }),
+                        1 => Ok(FastSwapOwnerAuthority::Dual { epoch }),
+                        2 => Ok(FastSwapOwnerAuthority::Recovery { epoch }),
+                        _ => Err(FastSwapCodecError::NonCanonical("owner authority")),
+                    }
+                };
+                Some([role()?, role()?])
+            } else {
+                None
             };
-            Some([role()?, role()?])
-        } else { None };
         decoder.finish()?;
         let value = Self {
             owner_authorities,
@@ -1455,9 +1548,13 @@ impl FastSwapIntentV1 {
     }
 
     pub fn owner_signing_bytes(&self, role: u8) -> Result<Vec<u8>, FastSwapCodecError> {
-        if role > 1 { return Err(FastSwapCodecError::NonCanonical("owner role")); }
+        if role > 1 {
+            return Err(FastSwapCodecError::NonCanonical("owner role"));
+        }
         let mut bytes = self.canonical_bytes()?;
-        if self.owner_authorities.is_some() { bytes.push(role); }
+        if self.owner_authorities.is_some() {
+            bytes.push(role);
+        }
         Ok(bytes)
     }
 
@@ -1474,7 +1571,10 @@ pub struct FastSwapAuthorizationV1 {
     pub role: u8,
     pub algorithm_id: String,
     pub public_key: Vec<u8>,
-    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
+    #[cfg_attr(
+        feature = "new-devnet-accounts",
+        serde(with = "crate::root_accounts::deposit::wire_signature")
+    )]
     pub signature: Vec<u8>,
 }
 
@@ -1487,8 +1587,9 @@ pub struct SignedFastSwapIntentV1 {
 
 impl SignedFastSwapIntentV1 {
     pub fn swap_id(&self) -> Result<FastSwapIdV1, FastSwapCodecError> {
-        let mut bytes = Vec::with_capacity(48 + self.authorization_0.public_key.len()
-            + self.authorization_1.public_key.len());
+        let mut bytes = Vec::with_capacity(
+            48 + self.authorization_0.public_key.len() + self.authorization_1.public_key.len(),
+        );
         bytes.extend_from_slice(&self.intent.intent_id()?.0);
         append_len_bytes(&mut bytes, &self.authorization_0.public_key)?;
         append_len_bytes(&mut bytes, &self.authorization_1.public_key)?;
@@ -1767,7 +1868,9 @@ pub struct FastSwapProposalV1 {
 fn read_fastswap_price<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u128, D::Error> {
     serde_json::Number::deserialize(input)?
         .as_u128()
-        .ok_or_else(|| serde::de::Error::custom("FastSwap price must be an unsigned 128-bit integer"))
+        .ok_or_else(|| {
+            serde::de::Error::custom("FastSwap price must be an unsigned 128-bit integer")
+        })
 }
 
 #[cfg(all(test, feature = "new-devnet-accounts"))]
@@ -1776,7 +1879,10 @@ fn tagged_policy_prices_retain_the_complete_unsigned_range() {
     #[derive(Debug, Deserialize, PartialEq, Serialize)]
     #[serde(tag = "kind")]
     enum Control {
-        Register { #[serde(deserialize_with = "read_fastswap_price")] price: u128 },
+        Register {
+            #[serde(deserialize_with = "read_fastswap_price")]
+            price: u128,
+        },
     }
     for price in [0, u64::MAX.into(), u128::from(u64::MAX) + 1, u128::MAX] {
         let control = Control::Register { price };
@@ -1784,7 +1890,12 @@ fn tagged_policy_prices_retain_the_complete_unsigned_range() {
         assert_eq!(serde_json::from_str::<Control>(&encoded).unwrap(), control);
         assert_eq!(encoded, format!(r#"{{"kind":"Register","price":{price}}}"#));
     }
-    for price in ["-1", "1.5", "1e2", "340282366920938463463374607431768211456"] {
+    for price in [
+        "-1",
+        "1.5",
+        "1e2",
+        "340282366920938463463374607431768211456",
+    ] {
         let encoded = format!(r#"{{"kind":"Register","price":{price}}}"#);
         assert!(serde_json::from_str::<Control>(&encoded).is_err());
     }
@@ -1799,9 +1910,15 @@ pub struct FastSwapPolicySnapshotV1 {
     pub pair_asset_1: FastAssetIdV1,
     pub asset_rule_hash_0: FastAssetRuleHashV1,
     pub asset_rule_hash_1: FastAssetRuleHashV1,
-    #[cfg_attr(feature = "new-devnet-accounts", serde(deserialize_with = "read_fastswap_price"))]
+    #[cfg_attr(
+        feature = "new-devnet-accounts",
+        serde(deserialize_with = "read_fastswap_price")
+    )]
     pub price_numerator: u128,
-    #[cfg_attr(feature = "new-devnet-accounts", serde(deserialize_with = "read_fastswap_price"))]
+    #[cfg_attr(
+        feature = "new-devnet-accounts",
+        serde(deserialize_with = "read_fastswap_price")
+    )]
     pub price_denominator: u128,
     pub rounding: FastSwapQuoteRoundingV1,
     pub nav_epoch: u64,
@@ -1945,9 +2062,7 @@ impl FastSwapGovernanceBootstrapPayloadV1 {
             (pair[0].policy_epoch, pair[0].policy_hash)
                 < (pair[1].policy_epoch, pair[1].policy_hash)
         }) {
-            return Err(FastSwapCodecError::NonCanonical(
-                "bootstrap policy order",
-            ));
+            return Err(FastSwapCodecError::NonCanonical("bootstrap policy order"));
         }
         Ok(())
     }
@@ -2202,8 +2317,14 @@ impl FastLaneHandoffV1 {
     /// Same framing and domains as the historical root-only checkpoint.
     pub fn roots(&self) -> Result<[FastSwapOpaqueHashV1; 4], FastSwapCodecError> {
         if !self.objects.windows(2).all(|p| p[0].key < p[1].key)
-            || !self.exit_claims.windows(2).all(|p| p[0].exit_claim_id < p[1].exit_claim_id)
-            || !self.terminals.windows(2).all(|p| p[0].swap_id < p[1].swap_id)
+            || !self
+                .exit_claims
+                .windows(2)
+                .all(|p| p[0].exit_claim_id < p[1].exit_claim_id)
+            || !self
+                .terminals
+                .windows(2)
+                .all(|p| p[0].swap_id < p[1].swap_id)
             || !strictly_sorted_unique(&self.imported_deposits)
         {
             return Err(FastSwapCodecError::NonCanonical("handoff ordering"));
@@ -2234,7 +2355,8 @@ impl FastLaneHandoffV1 {
     }
 
     pub fn contains_claim(&self, claim: &FastLaneExitClaimV1) -> bool {
-        self.exit_claims.binary_search_by_key(&claim.exit_claim_id, |row| row.exit_claim_id)
+        self.exit_claims
+            .binary_search_by_key(&claim.exit_claim_id, |row| row.exit_claim_id)
             .is_ok_and(|index| self.exit_claims[index] == *claim)
     }
 }
@@ -2316,7 +2438,10 @@ impl FastLaneCheckpointV1 {
         encoder.fixed(&self.imported_deposit_root.0)?;
         encoder.fixed(&self.redeemed_exit_claim_root.0)?;
         encoder.boolean(self.drain_ready);
-        encoder.u16(len_u16(self.fenced_policy_epochs.len(), "fenced policy epochs")?);
+        encoder.u16(len_u16(
+            self.fenced_policy_epochs.len(),
+            "fenced policy epochs",
+        )?);
         for epoch in &self.fenced_policy_epochs {
             encoder.u64(*epoch);
         }
@@ -2613,10 +2738,7 @@ fn decode_domain(
     Ok(domain)
 }
 
-fn encode_party(
-    encoder: &mut Encoder,
-    party: &FastSwapPartyV1,
-) -> Result<(), FastSwapCodecError> {
+fn encode_party(encoder: &mut Encoder, party: &FastSwapPartyV1) -> Result<(), FastSwapCodecError> {
     party.validate_bounds()?;
     encoder.string(&party.owner_address)?;
     encoder.bytes(&party.owner_pubkey)?;
@@ -2969,7 +3091,10 @@ mod fastswap_types_tests {
     #[test]
     fn duplicate_or_unsorted_inputs_fail_closed() {
         let mut duplicate = intent();
-        duplicate.party_0.asset_inputs.push(duplicate.party_0.asset_inputs[0]);
+        duplicate
+            .party_0
+            .asset_inputs
+            .push(duplicate.party_0.asset_inputs[0]);
         assert_eq!(
             duplicate.canonical_bytes(),
             Err(FastSwapCodecError::NonCanonical("input order"))

@@ -167,8 +167,7 @@ fn sign_atomic_swap(
             algorithm_id: fixture_algorithm().into(),
             public_key_hex: fixture_public(owner_0_key),
             signature_hex: bytes_to_hex(
-                &fixture_sign(owner_0_key, &signing_bytes)
-                    .expect("final sign atomic owner 0"),
+                &fixture_sign(owner_0_key, &signing_bytes).expect("final sign atomic owner 0"),
             ),
         },
         authorization_1: AtomicSwapAuthorization {
@@ -177,8 +176,7 @@ fn sign_atomic_swap(
             algorithm_id: fixture_algorithm().into(),
             public_key_hex: fixture_public(owner_1_key),
             signature_hex: bytes_to_hex(
-                &fixture_sign(owner_1_key, &signing_bytes)
-                    .expect("final sign atomic owner 1"),
+                &fixture_sign(owner_1_key, &signing_bytes).expect("final sign atomic owner 1"),
             ),
         },
     }
@@ -190,12 +188,10 @@ fn resign_atomic_swap(
     owner_1_key: &MlDsa65KeyPair,
 ) {
     let signing_bytes = transaction.unsigned.signing_bytes();
-    transaction.authorization_0.signature_hex = bytes_to_hex(
-        &fixture_sign(owner_0_key, &signing_bytes).expect("resign atomic owner 0"),
-    );
-    transaction.authorization_1.signature_hex = bytes_to_hex(
-        &fixture_sign(owner_1_key, &signing_bytes).expect("resign atomic owner 1"),
-    );
+    transaction.authorization_0.signature_hex =
+        bytes_to_hex(&fixture_sign(owner_0_key, &signing_bytes).expect("resign atomic owner 0"));
+    transaction.authorization_1.signature_hex =
+        bytes_to_hex(&fixture_sign(owner_1_key, &signing_bytes).expect("resign atomic owner 1"));
 }
 
 fn atomic_market_envelope_record(
@@ -260,7 +256,8 @@ fn configure_pf_usdc_a651_market_binding(
     let envelope = atomic_market_envelope_record(&a651_leg, 1, &"ab".repeat(48));
 
     fixture.ledger.nav_assets = postfiat_types::ledger_vec(vec![pf_usdc, a651]);
-    fixture.ledger.market_ops_policies = postfiat_types::ledger_vec(vec![market_ops_policy_fixture()]);
+    fixture.ledger.market_ops_policies =
+        postfiat_types::ledger_vec(vec![market_ops_policy_fixture()]);
     fixture.ledger.market_ops_envelopes = postfiat_types::ledger_vec(vec![envelope.clone()]);
     fixture.transaction.unsigned.nav_epoch = envelope.epoch;
     fixture.transaction.unsigned.market_envelope_hash = envelope.envelope_hash;
@@ -291,16 +288,8 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
         (asset_b, asset_a)
     };
     let mut ledger = LedgerState::new(vec![
-        fixture_account(
-            owner_0.clone(),
-            10_000,
-            Some(fixture_public(&owner_0_key)),
-        ),
-        fixture_account(
-            owner_1.clone(),
-            10_000,
-            Some(fixture_public(&owner_1_key)),
-        ),
+        fixture_account(owner_0.clone(), 10_000, Some(fixture_public(&owner_0_key))),
+        fixture_account(owner_1.clone(), 10_000, Some(fixture_public(&owner_1_key))),
         fixture_account(
             asset_0.issuer.clone(),
             10_000,

@@ -8,9 +8,9 @@ use postfiat_privacy_orchard::{
     verify_serialized_asset_orchard_swap_action_with_cutover, AssetOrchardActionPublicFields,
     AssetOrchardBoundedBytes, AssetOrchardFieldElement, AssetOrchardPricingClaim,
     AssetOrchardPricingPublicFields, AssetOrchardPrivateEgressAction,
-    AssetOrchardPrivateEgressVerifyingKey, AssetOrchardProofBytes,
-    AssetOrchardSpendAuthSignature, AssetOrchardSwapAction, AssetOrchardSwapBindingHash,
-    AssetOrchardSwapVerifyingKey, RandomizedVerificationKeyFields, ASSET_ORCHARD_ACTION_SCHEMA_V1,
+    AssetOrchardPrivateEgressVerifyingKey, AssetOrchardProofBytes, AssetOrchardSpendAuthSignature,
+    AssetOrchardSwapAction, AssetOrchardSwapBindingHash, AssetOrchardSwapVerifyingKey,
+    RandomizedVerificationKeyFields, ASSET_ORCHARD_ACTION_SCHEMA_V1,
     ASSET_ORCHARD_ACTION_VERSION_V1, ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY,
     ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY, ASSET_ORCHARD_CIRCUIT_ID_V5,
     ASSET_ORCHARD_ENCRYPTED_OUTPUT_MAX_BYTES, ASSET_ORCHARD_POOL_ID_V1,
@@ -358,7 +358,9 @@ fn set_governed_sound_circuits_height_for_test(
         GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
         activation_height,
     );
-    store.write_governance(&governance).expect("write governance");
+    store
+        .write_governance(&governance)
+        .expect("write governance");
     let mut tip = store.read_chain_tip().expect("read tip");
     tip.height = tip_height;
     tip.state_root = current_replicated_state_root(store, &genesis).expect("state root");
@@ -506,8 +508,8 @@ fn atomic_assembly_checks_every_orchard_circuit_at_the_next_height() {
 }
 
 #[test]
-fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_and_replay_identically()
-{
+fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_and_replay_identically(
+) {
     let fixture = pricing_read_fixture(700, |ledger, _| {
         let base = ledger.nav_assets[0].asset_id.clone();
         let quote = ledger
@@ -726,7 +728,10 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
             true,
             governed,
         );
-        assert_eq!(live, replay, "swap live vs replay mismatch at H for {circuit_id}");
+        assert_eq!(
+            live, replay,
+            "swap live vs replay mismatch at H for {circuit_id}"
+        );
     }
 
     // --- 2. Private egress live + archive replay ---
@@ -903,7 +908,10 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
             true,
             governed,
         );
-        assert_eq!(live, replay, "egress live vs replay mismatch at H for {circuit_id}");
+        assert_eq!(
+            live, replay,
+            "egress live vs replay mismatch at H for {circuit_id}"
+        );
     }
 
     // --- 3. Private primary issue & redeem live + archive replay ---
@@ -1158,19 +1166,18 @@ fn unset_activation_height_differential_table_matches_public_main_field_for_fiel
     let shielded = store.read_shielded().expect("shielded");
     let bridge = store.read_bridge().expect("bridge");
     let route = ledger.pftl_uniswap_routes[0].clone();
-    let baseline_state_root = replicated_state_root_of_parts(
-        &store,
-        &genesis,
-        &governance,
-        &ledger,
-        &shielded,
-        &bridge,
-    )
-    .expect("baseline state root");
+    let baseline_state_root =
+        replicated_state_root_of_parts(&store, &genesis, &governance, &ledger, &shielded, &bridge)
+            .expect("baseline state root");
     let unset = AssetExecutionCompatibility::strict();
-    assert_eq!(unset.asset_orchard_sound_circuits_v1_activation_height, None);
+    assert_eq!(
+        unset.asset_orchard_sound_circuits_v1_activation_height,
+        None
+    );
 
-    let run_single_action_batch = |action: ShieldedAction, archive_replay: bool| -> (String, Receipt, String) {
+    let run_single_action_batch = |action: ShieldedAction,
+                                   archive_replay: bool|
+     -> (String, Receipt, String) {
         let batch = build_shielded_action_batch(&genesis, vec![action]).expect("shielded batch");
         let batch_id = batch.batch_id.clone();
         let mut trial_ledger = ledger.clone();
@@ -1205,7 +1212,8 @@ fn unset_activation_height_differential_table_matches_public_main_field_for_fiel
     let mut malformed_new_swap_action = cutover_swap_action(&genesis, ASSET_ORCHARD_CIRCUIT_ID_V5);
     malformed_new_swap_action.fee = 1;
     malformed_new_swap_action.nullifiers[1] = malformed_new_swap_action.nullifiers[0].clone();
-    malformed_new_swap_action.swap_binding_hash = AssetOrchardSwapBindingHash::from_bytes(&[0u8; 64]);
+    malformed_new_swap_action.swap_binding_hash =
+        AssetOrchardSwapBindingHash::from_bytes(&[0u8; 64]);
     let malformed_new_swap = ShieldedSwapActionPayload {
         relayer: None,
         swap_json: serde_json::to_string(&malformed_new_swap_action).expect("malformed v5 swap"),
@@ -1551,7 +1559,9 @@ fn unset_activation_height_differential_table_matches_public_main_field_for_fiel
         let (batch_id, receipt, state_root) =
             run_single_action_batch(action.clone(), archive_replay);
         let expected_tx_id = match expected_tx_id_kind {
-            ExpectedTxId::ShieldedRejection(code) => shielded_action_rejection_id(&batch_id, 0, code),
+            ExpectedTxId::ShieldedRejection(code) => {
+                shielded_action_rejection_id(&batch_id, 0, code)
+            }
             ExpectedTxId::EgressReceipt(suffix) => {
                 asset_orchard_private_egress_receipt_id(&genesis, &oldest_egress, suffix)
                     .expect("egress receipt id")
@@ -1623,12 +1633,16 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
     assert!(AssetOrchardSwapVerifyingKey::is_cached_for_circuit(
         ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
     ));
-    assert!(AssetOrchardPrivateEgressVerifyingKey::is_cached_for_circuit(
-        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3
-    ));
-    assert!(AssetOrchardPrivateEgressVerifyingKey::is_cached_for_circuit(
-        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
-    ));
+    assert!(
+        AssetOrchardPrivateEgressVerifyingKey::is_cached_for_circuit(
+            ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3
+        )
+    );
+    assert!(
+        AssetOrchardPrivateEgressVerifyingKey::is_cached_for_circuit(
+            ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+        )
+    );
 
     // 2. Scheduled before H=12 (tip=10 => next=11 < 12): active=Some(false).
     set_governed_sound_circuits_height_for_test(&store, Some(12), 10);
@@ -1847,7 +1861,13 @@ pub(super) fn primary_pricing_fixture(
         if let Some(index) = ledger.everyday_key_owners.as_mut() {
             let key = hex_to_bytes(holder_record.public_key_hex.as_ref().unwrap()).unwrap();
             let fingerprint = postfiat_types::root_accounts::everyday_key_fingerprint(&key);
-            index.insert(fingerprint, postfiat_types::root_accounts::KeyAppointment { owner: holder.clone(), epoch: 1 });
+            index.insert(
+                fingerprint,
+                postfiat_types::root_accounts::KeyAppointment {
+                    owner: holder.clone(),
+                    epoch: 1,
+                },
+            );
         }
         ledger.accounts.push(holder_record);
         // Set 1:1 atom NAV per unit (precision = 8 => 10^8 == NAV_USD_E8_UNIT) finalized at
@@ -1909,8 +1929,8 @@ pub(super) fn primary_pricing_fixture(
             funding_sequence: None,
             route_schema_version: postfiat_types::PFTL_UNISWAP_ROUTE_SCHEMA_V2,
             route_epoch: 2,
-            outbound_verification_class: postfiat_types::PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY
-                .to_string(),
+            outbound_verification_class:
+                postfiat_types::PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY.to_string(),
             return_verification_class: postfiat_types::PFTL_UNISWAP_TRUST_CLASS_BFT_CHECKPOINT
                 .to_string(),
             primary_market_policy: policy,
@@ -1925,8 +1945,8 @@ pub(super) fn primary_pricing_fixture(
         ledger.pftl_uniswap_routes.push(route);
         // Credit holder trustlines for both assets so egress/primary have a valid recipient trustline.
         for asset_id in [&base, &quote] {
-            let mut line =
-                TrustLine::new(&holder, &issuer, asset_id.clone(), 1_000_000, 0).expect("trustline");
+            let mut line = TrustLine::new(&holder, &issuer, asset_id.clone(), 1_000_000, 0)
+                .expect("trustline");
             line.balance = 50;
             ledger.trustlines.push(line);
         }
@@ -2115,7 +2135,10 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
     let swap_v4_json = fs::read_to_string(&swap_v4_file).expect("read v4 swap");
     let swap_v4_action: AssetOrchardSwapAction =
         serde_json::from_str(&swap_v4_json).expect("parse v4 swap");
-    assert_eq!(swap_v4_action.circuit_id, ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY);
+    assert_eq!(
+        swap_v4_action.circuit_id,
+        ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+    );
     let swap_v4_batch_file = data_dir.join("swap-v4.batch.json");
     let swap_v4_batch = create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
         data_dir: data_dir.clone(),
@@ -2390,30 +2413,38 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
 
     // --- Phase C: BEFORE H (tip=H-2 => next=H-1 < H): batch wrappers accept v4/v2 & refuse v5/v3 ---
     set_governed_sound_circuits_height_for_test(&store, Some(H), H - 2);
-    assert!(create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
-        data_dir: data_dir.clone(),
-        swap_file: swap_v4_file.clone(),
-        batch_file: data_dir.join("swap-v4-before-h.batch.json"),
-    })
-    .is_ok());
-    assert!(create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
-        data_dir: data_dir.clone(),
-        swap_file: swap_v5_file.clone(),
-        batch_file: data_dir.join("swap-v5-before-h-rejected.batch.json"),
-    })
-    .is_err());
-    assert!(create_asset_orchard_private_egress_batch(AssetOrchardPrivateEgressBatchOptions {
-        data_dir: data_dir.clone(),
-        egress_file: egress_v2_file.clone(),
-        batch_file: data_dir.join("egress-v2-before-h.batch.json"),
-    })
-    .is_ok());
-    assert!(create_asset_orchard_private_egress_batch(AssetOrchardPrivateEgressBatchOptions {
-        data_dir: data_dir.clone(),
-        egress_file: egress_v3_file.clone(),
-        batch_file: data_dir.join("egress-v3-before-h-rejected.batch.json"),
-    })
-    .is_err());
+    assert!(
+        create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
+            data_dir: data_dir.clone(),
+            swap_file: swap_v4_file.clone(),
+            batch_file: data_dir.join("swap-v4-before-h.batch.json"),
+        })
+        .is_ok()
+    );
+    assert!(
+        create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
+            data_dir: data_dir.clone(),
+            swap_file: swap_v5_file.clone(),
+            batch_file: data_dir.join("swap-v5-before-h-rejected.batch.json"),
+        })
+        .is_err()
+    );
+    assert!(
+        create_asset_orchard_private_egress_batch(AssetOrchardPrivateEgressBatchOptions {
+            data_dir: data_dir.clone(),
+            egress_file: egress_v2_file.clone(),
+            batch_file: data_dir.join("egress-v2-before-h.batch.json"),
+        })
+        .is_ok()
+    );
+    assert!(
+        create_asset_orchard_private_egress_batch(AssetOrchardPrivateEgressBatchOptions {
+            data_dir: data_dir.clone(),
+            egress_file: egress_v3_file.clone(),
+            batch_file: data_dir.join("egress-v3-before-h-rejected.batch.json"),
+        })
+        .is_err()
+    );
     assert!(create_asset_orchard_private_primary_issue_batch(
         AssetOrchardPrivatePrimaryIssueBatchOptions {
             data_dir: data_dir.clone(),
@@ -2449,30 +2480,38 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
 
     // --- Phase D: AFTER H (tip=H+2 => next=H+3 > H): batch wrappers accept v5/v3 & refuse v4/v2 ---
     set_governed_sound_circuits_height_for_test(&store, Some(H), H + 2);
-    assert!(create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
-        data_dir: data_dir.clone(),
-        swap_file: swap_v5_file,
-        batch_file: data_dir.join("swap-v5-after-h.batch.json"),
-    })
-    .is_ok());
-    assert!(create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
-        data_dir: data_dir.clone(),
-        swap_file: swap_v4_file,
-        batch_file: data_dir.join("swap-v4-after-h-rejected.batch.json"),
-    })
-    .is_err());
-    assert!(create_asset_orchard_private_egress_batch(AssetOrchardPrivateEgressBatchOptions {
-        data_dir: data_dir.clone(),
-        egress_file: egress_v3_file,
-        batch_file: data_dir.join("egress-v3-after-h.batch.json"),
-    })
-    .is_ok());
-    assert!(create_asset_orchard_private_egress_batch(AssetOrchardPrivateEgressBatchOptions {
-        data_dir: data_dir.clone(),
-        egress_file: egress_v2_file,
-        batch_file: data_dir.join("egress-v2-after-h-rejected.batch.json"),
-    })
-    .is_err());
+    assert!(
+        create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
+            data_dir: data_dir.clone(),
+            swap_file: swap_v5_file,
+            batch_file: data_dir.join("swap-v5-after-h.batch.json"),
+        })
+        .is_ok()
+    );
+    assert!(
+        create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
+            data_dir: data_dir.clone(),
+            swap_file: swap_v4_file,
+            batch_file: data_dir.join("swap-v4-after-h-rejected.batch.json"),
+        })
+        .is_err()
+    );
+    assert!(
+        create_asset_orchard_private_egress_batch(AssetOrchardPrivateEgressBatchOptions {
+            data_dir: data_dir.clone(),
+            egress_file: egress_v3_file,
+            batch_file: data_dir.join("egress-v3-after-h.batch.json"),
+        })
+        .is_ok()
+    );
+    assert!(
+        create_asset_orchard_private_egress_batch(AssetOrchardPrivateEgressBatchOptions {
+            data_dir: data_dir.clone(),
+            egress_file: egress_v2_file,
+            batch_file: data_dir.join("egress-v2-after-h-rejected.batch.json"),
+        })
+        .is_err()
+    );
     assert!(create_asset_orchard_private_primary_issue_batch(
         AssetOrchardPrivatePrimaryIssueBatchOptions {
             data_dir: data_dir.clone(),
@@ -2512,17 +2551,12 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
     let governance = store.read_governance().expect("governance");
     let shielded = store.read_shielded().expect("shielded");
     let bridge = store.read_bridge().expect("bridge");
-    let baseline_root = replicated_state_root_of_parts(
-        &store,
-        &genesis,
-        &governance,
-        &ledger,
-        &shielded,
-        &bridge,
-    )
-    .expect("baseline root");
+    let baseline_root =
+        replicated_state_root_of_parts(&store, &genesis, &governance, &ledger, &shielded, &bridge)
+            .expect("baseline root");
     let unset = AssetExecutionCompatibility::strict().with_account_profile(&genesis);
-    let governed = AssetExecutionCompatibility::strict().with_account_profile(&genesis)
+    let governed = AssetExecutionCompatibility::strict()
+        .with_account_profile(&genesis)
         .with_asset_orchard_sound_circuits_v1_activation_height(Some(H));
     let domain = orchard_authorizing_domain(&genesis, ASSET_ORCHARD_POOL_ID_V1).expect("domain");
     let verified_v4_swap =
@@ -2562,8 +2596,16 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
     // 1. With height UNSET: real valid old (v4/v2) batches ACCEPT field-for-field identically
     //    to public/main (and live == replay state root & receipt)!
     for (label, batch, expected_receipt) in [
-        ("unset real v4 swap", &swap_v4_batch, &expected_v4_swap_receipt),
-        ("unset real v2 egress", &egress_v2_batch, &expected_v2_egress_receipt),
+        (
+            "unset real v4 swap",
+            &swap_v4_batch,
+            &expected_v4_swap_receipt,
+        ),
+        (
+            "unset real v2 egress",
+            &egress_v2_batch,
+            &expected_v2_egress_receipt,
+        ),
         (
             "unset real v2 primary issue",
             &primary_issue_v2_batch,
@@ -2627,12 +2669,19 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
             "UNSET REAL VALID OLD RECEIPT MISMATCH [{label}]"
         );
         if genesis.root_account_hash.is_some() {
-            assert_eq!(live_ledger.account(&holder), ledger.account(&holder), "{label}");
+            assert_eq!(
+                live_ledger.account(&holder),
+                ledger.account(&holder),
+                "{label}"
+            );
             assert_eq!(live_receipts[0].fee_charged, 0, "{label}");
         }
         assert_eq!(live_receipts, replay_receipts, "live != replay [{label}]");
         assert_eq!(live_root, replay_root, "live root != replay root [{label}]");
-        assert_ne!(live_root, baseline_root, "accepted action must advance state_root [{label}]");
+        assert_ne!(
+            live_root, baseline_root,
+            "accepted action must advance state_root [{label}]"
+        );
     }
 
     // 2. With height UNSET: real cryptographically valid NEW (v5/v3) batches are REFUSED
@@ -2756,7 +2805,11 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
         .expect("replay root");
         assert!(live_receipts[0].accepted, "{label}: {live_receipts:?}");
         if genesis.root_account_hash.is_some() {
-            assert_eq!(live_ledger.account(&holder), ledger.account(&holder), "{label}");
+            assert_eq!(
+                live_ledger.account(&holder),
+                ledger.account(&holder),
+                "{label}"
+            );
             assert_eq!(live_receipts[0].fee_charged, 0, "{label}");
         }
         assert_eq!(live_receipts, replay_receipts, "{label} live != replay");
@@ -2766,8 +2819,14 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
     for (label, batch) in [
         ("at-H real v4 swap refused", &swap_v4_batch),
         ("at-H real v2 egress refused", &egress_v2_batch),
-        ("at-H real v2 primary issue refused", &primary_issue_v2_batch),
-        ("at-H real v2 primary redeem refused", &primary_redeem_v2_batch),
+        (
+            "at-H real v2 primary issue refused",
+            &primary_issue_v2_batch,
+        ),
+        (
+            "at-H real v2 primary redeem refused",
+            &primary_redeem_v2_batch,
+        ),
     ] {
         let mut live_ledger = ledger.clone();
         let mut live_shielded = shielded.clone();
@@ -2817,12 +2876,22 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
         .expect("replay root");
         assert!(!live_receipts[0].accepted, "{label} must be refused at H");
         if genesis.root_account_hash.is_some() {
-            assert_eq!(live_ledger.account(&holder), ledger.account(&holder), "{label}");
+            assert_eq!(
+                live_ledger.account(&holder),
+                ledger.account(&holder),
+                "{label}"
+            );
             assert_eq!(live_receipts[0].fee_charged, 0, "{label}");
         }
         assert_eq!(live_receipts, replay_receipts, "{label} live != replay");
-        assert_eq!(live_root, baseline_root, "{label} must not mutate live state_root");
-        assert_eq!(replay_root, baseline_root, "{label} must not mutate replay state_root");
+        assert_eq!(
+            live_root, baseline_root,
+            "{label} must not mutate live state_root"
+        );
+        assert_eq!(
+            replay_root, baseline_root,
+            "{label} must not mutate replay state_root"
+        );
     }
 
     fs::remove_dir_all(data_dir).expect("cleanup");
@@ -2848,17 +2917,17 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
         |name: &str, height: u32, paused: bool| -> io::Result<(PathBuf, GovernanceAmendment)> {
             let amendment_file = data_dir.join(format!("{name}.amendment.json"));
             ratify_governance(RatifyGovernanceOptions {
-                data_dir: data_dir.clone(),
-                validators: validators.clone(),
-                support: validators.clone(),
-                kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
-                    .to_string(),
-                value: height,
-                activation_height: if paused { 10 } else { 0 },
-                veto_until_height: 0,
-                paused,
-                amendment_file: amendment_file.clone(),
-            })?;
+            data_dir: data_dir.clone(),
+            validators: validators.clone(),
+            support: validators.clone(),
+            kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+                .to_string(),
+            value: height,
+            activation_height: if paused { 10 } else { 0 },
+            veto_until_height: 0,
+            paused,
+            amendment_file: amendment_file.clone(),
+        })?;
             let slot = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?
                 .height
                 .saturating_add(1);
@@ -2877,15 +2946,14 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
                 auth_files.push(auth_file);
             }
             let signed_file = data_dir.join(format!("{name}.signed.json"));
-            let signed_amendment = assemble_signed_governance_amendment(
-                GovernanceAmendmentAssembleOptions {
+            let signed_amendment =
+                assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
                     data_dir: data_dir.clone(),
                     amendment_file,
                     authorization_files: auth_files,
                     proposal_slot: slot,
                     output_file: signed_file.clone(),
-                },
-            )?;
+                })?;
             Ok((signed_file, signed_amendment))
         };
 
@@ -2919,8 +2987,8 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
     );
 
     // Zero activation height is refused at ratification.
-    let zero_err = apply_signed_height("zero", 0, false)
-        .expect_err("zero activation height must be refused");
+    let zero_err =
+        apply_signed_height("zero", 0, false).expect_err("zero activation height must be refused");
     assert!(
         zero_err.to_string().contains("positive")
             || zero_err.to_string().contains("nonzero")
@@ -2929,10 +2997,12 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
     );
 
     // Paused amendment is refused with governance_amendment_paused.
-    let paused_err = apply_signed_height("paused", 500, true)
-        .expect_err("paused amendment must be refused");
+    let paused_err =
+        apply_signed_height("paused", 500, true).expect_err("paused amendment must be refused");
     assert!(
-        paused_err.to_string().contains("governance_amendment_paused"),
+        paused_err
+            .to_string()
+            .contains("governance_amendment_paused"),
         "{paused_err}"
     );
 
@@ -3024,8 +3094,7 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
         );
         assert!(!direct_receipts[0].accepted, "{tag}: {direct_receipts:?}");
         assert_eq!(
-            direct_receipts[0].code,
-            "asset_orchard_sound_circuits_v1_activation_not_earlier",
+            direct_receipts[0].code, "asset_orchard_sound_circuits_v1_activation_not_earlier",
             "{tag}: {direct_receipts:?}"
         );
         assert_eq!(trial_governance, before_trial);
@@ -3108,12 +3177,9 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
             "{tag}: {commit_err}"
         );
     }
-    let two_good_batch = build_governance_action_batch(
-        &genesis,
-        vec![signed_400, signed_350],
-        Vec::new(),
-    )
-    .expect("build two-amendment earlier pair");
+    let two_good_batch =
+        build_governance_action_batch(&genesis, vec![signed_400, signed_350], Vec::new())
+            .expect("build two-amendment earlier pair");
     crate::execution_actions::ensure_asset_orchard_sound_circuits_v1_activation_earlier(
         &genesis,
         &gov_at_500,
@@ -3189,9 +3255,15 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
         "third earlier height must pull activation forward"
     );
     assert_eq!(governance.amendment_supersession_records.len(), 2);
-    assert_eq!(governance.amendment_supersession_records[0].previous_value, 500);
+    assert_eq!(
+        governance.amendment_supersession_records[0].previous_value,
+        500
+    );
     assert_eq!(governance.amendment_supersession_records[0].new_value, 300);
-    assert_eq!(governance.amendment_supersession_records[1].previous_value, 300);
+    assert_eq!(
+        governance.amendment_supersession_records[1].previous_value,
+        300
+    );
     assert_eq!(governance.amendment_supersession_records[1].new_value, 100);
     let gov_report = verify_governance(NodeOptions {
         data_dir: data_dir.clone(),
@@ -3308,10 +3380,17 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
         );
     }
     assert_eq!(synthetic.amendment_supersession_records.len(), 2);
-    assert_eq!(synthetic.amendment_supersession_records[0].previous_value, 200);
-    assert_eq!(synthetic.amendment_supersession_records[1].previous_value, 200);
-    verify_governance_amendment_supersession_records(&genesis, &synthetic)
-        .expect("supersession verification must track replayed earliest-wins value across 3 amendments");
+    assert_eq!(
+        synthetic.amendment_supersession_records[0].previous_value,
+        200
+    );
+    assert_eq!(
+        synthetic.amendment_supersession_records[1].previous_value,
+        200
+    );
+    verify_governance_amendment_supersession_records(&genesis, &synthetic).expect(
+        "supersession verification must track replayed earliest-wins value across 3 amendments",
+    );
 
     // Rollback-record and replay-bundle rollback verification (500 -> 300 -> 500):
     // live consensus blocks non-earlier heights, but replay-bundle rollback helpers
@@ -3378,8 +3457,14 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
     assert_eq!(expected_rollbacks[0].0.value, 400);
     assert_eq!(expected_rollbacks[0].3, 300);
     assert_eq!(rollback_state.amendment_rollback_records.len(), 1);
-    assert_eq!(rollback_state.amendment_rollback_records[0].previous_value, 300);
-    assert_eq!(rollback_state.amendment_rollback_records[0].restored_value, 500);
+    assert_eq!(
+        rollback_state.amendment_rollback_records[0].previous_value,
+        300
+    );
+    assert_eq!(
+        rollback_state.amendment_rollback_records[0].restored_value,
+        500
+    );
     let rollback_bundle = GovernanceAmendmentReplayBundle {
         schema: "postfiat-cobalt-amendment-replay-bundle-v0".to_string(),
         ordered_amendment_count: rollback_state.amendments.len(),
@@ -3496,7 +3581,10 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
         certificate_file: None,
     })
     .expect("apply height-1 transfer batch");
-    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert!(
+        receipts.iter().all(|receipt| receipt.accepted),
+        "{receipts:?}"
+    );
 
     let report = status(NodeOptions {
         data_dir: data_dir.clone(),
@@ -3590,15 +3678,22 @@ fn wave_c_orchard_block_budget() {
     let mut actions = vec![native; 8];
     actions.extend(vec![swap; 4]);
     let batch = build_shielded_action_batch(&genesis, actions).unwrap();
-    let check = || consensus_artifacts::check_orchard_block_budget(
-        std::hint::black_box(&genesis), std::hint::black_box(&batch),
-    ).unwrap();
+    let check = || {
+        consensus_artifacts::check_orchard_block_budget(
+            std::hint::black_box(&genesis),
+            std::hint::black_box(&batch),
+        )
+        .unwrap()
+    };
     check();
     let start = std::time::Instant::now();
     for _ in 0..1_000_000 {
         check();
     }
-    eprintln!("orchard_budget n=1000000 total_ns={}", start.elapsed().as_nanos());
+    eprintln!(
+        "orchard_budget n=1000000 total_ns={}",
+        start.elapsed().as_nanos()
+    );
 }
 
 #[test]
@@ -3622,7 +3717,10 @@ fn orchard_new_chain_enforces_cutovers_and_mixed_block_budget_before_verificatio
     verify_shielded_action_batch_id(&genesis, &batch).unwrap();
     batch.actions.push(native);
     let error = verify_shielded_action_batch_id(&genesis, &batch).unwrap_err();
-    assert_eq!(error.to_string(), "orchard_block_verification_budget_exceeded");
+    assert_eq!(
+        error.to_string(),
+        "orchard_block_verification_budget_exceeded"
+    );
     batch.atomic = true;
     assert!(consensus_artifacts::check_orchard_block_budget(&genesis, &batch).is_err());
     let historical = Genesis::new("postfiat-local");
@@ -3634,7 +3732,10 @@ fn orchard_root_fifo_prunes_only_expired_anchors() {
     let mut pool = OrchardPoolState::empty(ASSET_ORCHARD_POOL_ID_V1);
     let cap = crate::lifecycle_queries::DEFAULT_ORCHARD_ROOT_RETENTION;
     for i in 0..=cap {
-        pool.root_history.push(OrchardRootRecord { root: i.to_string(), output_count: i });
+        pool.root_history.push(OrchardRootRecord {
+            root: i.to_string(),
+            output_count: i,
+        });
     }
     pool.accepted_anchors = vec!["0".to_owned(), "1".to_owned()];
     retain_recent_orchard_roots(&mut pool, cap as usize);

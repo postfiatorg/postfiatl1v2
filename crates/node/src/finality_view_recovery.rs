@@ -328,14 +328,10 @@ fn rpc_finality_timeout_vote_params_for_test(
     votes: &[BlockTimeoutVoteFile],
 ) -> serde_json::Map<String, serde_json::Value> {
     let votes_json = serde_json::to_vec(votes).expect("serialize timeout votes");
-    let mut encoder =
-        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::Write::write_all(&mut encoder, &votes_json).expect("compress timeout votes");
     let compressed = encoder.finish().expect("finish timeout vote compression");
-    let encoded = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        compressed,
-    );
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, compressed);
     let chunks = encoded.as_bytes().chunks(4_000).collect::<Vec<_>>();
     let mut params = serde_json::Map::new();
     params.insert(
@@ -360,12 +356,13 @@ fn create_rpc_finality_timeout_vote(
     params: &serde_json::Map<String, serde_json::Value>,
     artifact_dir: &Path,
 ) -> Result<BlockTimeoutVoteFile, (String, String)> {
-    let block_height = rpc_finality_required_u64_param(params, "block_height")?.ok_or_else(|| {
-        (
-            "rpc_protocol_error".to_string(),
-            "consensus_v2_timeout_vote requires block_height".to_string(),
-        )
-    })?;
+    let block_height =
+        rpc_finality_required_u64_param(params, "block_height")?.ok_or_else(|| {
+            (
+                "rpc_protocol_error".to_string(),
+                "consensus_v2_timeout_vote requires block_height".to_string(),
+            )
+        })?;
     let view = rpc_finality_required_u64_param(params, "view")?.ok_or_else(|| {
         (
             "rpc_protocol_error".to_string(),
@@ -442,16 +439,20 @@ fn run_rpc_serve_consensus_v2_timeout_vote(
                 "consensus_v2_timeout_vote params must be an object".to_string(),
             )
         })?;
-        let _finality_guard = context.finality_submit_lock.try_lock().map_err(|error| match error {
-            std::sync::TryLockError::WouldBlock => (
-                "rpc_finality_submit_busy".to_string(),
-                "another finality operation is already in progress".to_string(),
-            ),
-            std::sync::TryLockError::Poisoned(_) => (
-                "rpc_finality_submit_lock_poisoned".to_string(),
-                "finality submit lock poisoned".to_string(),
-            ),
-        })?;
+        let _finality_guard =
+            context
+                .finality_submit_lock
+                .try_lock()
+                .map_err(|error| match error {
+                    std::sync::TryLockError::WouldBlock => (
+                        "rpc_finality_submit_busy".to_string(),
+                        "another finality operation is already in progress".to_string(),
+                    ),
+                    std::sync::TryLockError::Poisoned(_) => (
+                        "rpc_finality_submit_lock_poisoned".to_string(),
+                        "finality submit lock poisoned".to_string(),
+                    ),
+                })?;
         wait_for_rpc_finality_required_parent(context, params)?;
         let request_component = transport_artifact_component(&request.id);
         let artifact_dir = context.finality_artifact_root.join(format!(

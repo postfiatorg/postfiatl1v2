@@ -97,7 +97,11 @@ fn certified_subject_rotation_update(
     (update, update_file)
 }
 
-fn commit_governance_registry_update(data_dir: &std::path::Path, label: &str, update_file: PathBuf) {
+fn commit_governance_registry_update(
+    data_dir: &std::path::Path,
+    label: &str,
+    update_file: PathBuf,
+) {
     let batch_file = data_dir.join(format!("{label}.governance.json"));
     create_governance_batch(GovernanceBatchOptions {
         data_dir: data_dir.to_path_buf(),
@@ -218,8 +222,11 @@ fn superseded_registry_rotation_history_continues_to_next_certified_height() {
         .expect("root after drill"),
         drill_root
     );
-    write_validator_key_file(&keys_path, &keys_with_subject_record(&original_keys, &drill_key))
-        .expect("stage drill signing key");
+    write_validator_key_file(
+        &keys_path,
+        &keys_with_subject_record(&original_keys, &drill_key),
+    )
+    .expect("stage drill signing key");
 
     // Height 2: signed rollback to the original key.
     let (_, rollback_update_file) = certified_subject_rotation_update(
@@ -265,8 +272,11 @@ fn superseded_registry_rotation_history_continues_to_next_certified_height() {
         .expect("root after final rotation"),
         final_root
     );
-    write_validator_key_file(&keys_path, &keys_with_subject_record(&original_keys, &final_key))
-        .expect("stage final signing key");
+    write_validator_key_file(
+        &keys_path,
+        &keys_with_subject_record(&original_keys, &final_key),
+    )
+    .expect("stage final signing key");
     assert_eq!(chain_tip_height(&data_dir), 3);
 
     // Height 4: the first certified round after the superseding history must
@@ -300,9 +310,8 @@ fn superseded_registry_rotation_history_continues_to_next_certified_height() {
     // applied with no further changes.
     let governance = store.read_governance().expect("governance");
     assert_eq!(governance.validator_registry_updates.len(), 3);
-    let live_update =
-        live_validator_registry_after_due_updates(&store, &genesis, &governance, 5)
-            .expect("live activation scan over superseded history");
+    let live_update = live_validator_registry_after_due_updates(&store, &genesis, &governance, 5)
+        .expect("live activation scan over superseded history");
     assert!(live_update.is_none(), "superseded history must not reapply");
 
     fs::remove_dir_all(data_dir).expect("cleanup superseded rotation continuation data");
@@ -501,8 +510,7 @@ fn live_registry_activation_treats_superseded_rotations_as_applied_history() {
         .expect("pending update must apply");
     assert_eq!(
         validator_registry_root(&advanced, &fixture.validators).expect("advanced root"),
-        validator_registry_root(&fixture.third_registry, &fixture.validators)
-            .expect("third root"),
+        validator_registry_root(&fixture.third_registry, &fixture.validators).expect("third root"),
     );
 
     // A duplicated already-applied record stays inert.
@@ -512,7 +520,10 @@ fn live_registry_activation_treats_superseded_rotations_as_applied_history() {
         fixture.first_update.clone(),
     ]);
     let duplicate = fixture.live_scan(3).expect("duplicated history scan");
-    assert!(duplicate.is_none(), "duplicated applied history must stay inert");
+    assert!(
+        duplicate.is_none(),
+        "duplicated applied history must stay inert"
+    );
 
     fixture.cleanup();
 }
@@ -558,9 +569,8 @@ fn live_registry_activation_fails_closed_on_wrong_root_reordered_or_missing_hist
     // the current registry. It must fail closed without durable mutation
     // instead of being silently absorbed.
     fixture.write_registry(&fixture.second_registry);
-    let second_root =
-        validator_registry_root(&fixture.second_registry, &fixture.validators)
-            .expect("second root");
+    let second_root = validator_registry_root(&fixture.second_registry, &fixture.validators)
+        .expect("second root");
     fixture.write_recorded_updates(vec![
         fixture.second_update.clone(),
         fixture.first_update.clone(),
@@ -721,8 +731,8 @@ fn superseded_unapplied_rotation_history_replays_for_checkpoint_export() {
     let final_root = validator_registry_root(&final_registry, &validators).expect("final root");
     let subject_original_root =
         validator_registry_root(&original_registry, &subject_validators).expect("subject root");
-    let subject_drill_root = validator_registry_root(&drill_registry, &subject_validators)
-        .expect("subject drill root");
+    let subject_drill_root =
+        validator_registry_root(&drill_registry, &subject_validators).expect("subject drill root");
     let original_entry = continuation_registry_entry(
         &original_record.node_id,
         &original_record.algorithm_id,
@@ -811,8 +821,11 @@ fn superseded_unapplied_rotation_history_replays_for_checkpoint_export() {
         .expect("root after final rotation"),
         final_root
     );
-    write_validator_key_file(&keys_path, &keys_with_subject_record(&original_keys, &final_key))
-        .expect("stage final signing key");
+    write_validator_key_file(
+        &keys_path,
+        &keys_with_subject_record(&original_keys, &final_key),
+    )
+    .expect("stage final signing key");
 
     // Height 3: continuation past the superseded history.
     let transfer_batch_file = data_dir.join("export-continuation-transfer.batch.json");

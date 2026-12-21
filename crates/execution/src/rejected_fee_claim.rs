@@ -150,11 +150,30 @@ fn family_fee_claim_debit(
     if claim.fee < claim.minimum_fee || account.balance < claim.fee {
         return None;
     }
-    verify_account_signature(genesis, ledger, claim.payer, scheme, &public_key, claim.signing_bytes, &signature, Some(block_height)).ok()?;
+    verify_account_signature(
+        genesis,
+        ledger,
+        claim.payer,
+        scheme,
+        &public_key,
+        claim.signing_bytes,
+        &signature,
+        Some(block_height),
+    )
+    .ok()?;
     if auth.is_some() && account.root_authority.as_ref().is_none_or(|a| a.epoch == 0) {
         return None;
     }
-    let expected_sequence = family_signer_counter(ledger, account, claim.public_key_hex, auth, block_height, body).ok()?.checked_add(1)?;
+    let expected_sequence = family_signer_counter(
+        ledger,
+        account,
+        claim.public_key_hex,
+        auth,
+        block_height,
+        body,
+    )
+    .ok()?
+    .checked_add(1)?;
     if claim.sequence != expected_sequence || claim.fee < claim.minimum_fee {
         return None;
     }
@@ -218,7 +237,16 @@ fn claim_single_signer_fee(
     state_expansion_fee: u64,
     block_height: u64,
 ) -> Receipt {
-    claim_family_fee(genesis, ledger, receipt, claim, state_expansion_fee, block_height, None, Vec::new)
+    claim_family_fee(
+        genesis,
+        ledger,
+        receipt,
+        claim,
+        state_expansion_fee,
+        block_height,
+        None,
+        Vec::new,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,17 +262,28 @@ fn claim_family_fee(
 ) -> Receipt {
     let fee = claim.fee;
     let minimum_fee = claim.minimum_fee;
-    let Some(debit) = family_fee_claim_debit(genesis, ledger, claim, block_height, auth, body) else {
+    let Some(debit) = family_fee_claim_debit(genesis, ledger, claim, block_height, auth, body)
+    else {
         return receipt;
     };
     if auth.is_some() {
-        let payer = ledger.account_mut(&debit.payer).expect("verified fee payer");
-        commit_family_signer(payer, true, &debit.public_key_hex, block_height, debit.sequence);
+        let payer = ledger
+            .account_mut(&debit.payer)
+            .expect("verified fee payer");
+        commit_family_signer(
+            payer,
+            true,
+            &debit.public_key_hex,
+            block_height,
+            debit.sequence,
+        );
         payer.balance = debit.balance_after_fee;
         return fee_claimed_receipt(receipt, fee, minimum_fee, state_expansion_fee);
     }
     if genesis.root_account_hash.is_some() {
-        let Some(account) = ledger.account_mut(&debit.payer) else { return receipt; };
+        let Some(account) = ledger.account_mut(&debit.payer) else {
+            return receipt;
+        };
         if meter_native_debit(genesis, account, Some(block_height), u128::from(fee)).is_err() {
             return receipt;
         }
@@ -266,10 +305,21 @@ pub fn claim_rejected_transfer_fee(
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     let compatibility = compatibility.without_bridge_bindings();
-    if !everyday_intent_matches(transfer.unsigned.everyday_intent, genesis.root_account_hash, ledger,
-        &transfer.unsigned.from, &transfer.algorithm_id) { return receipt; }
+    if !everyday_intent_matches(
+        transfer.unsigned.everyday_intent,
+        genesis.root_account_hash,
+        ledger,
+        &transfer.unsigned.from,
+        &transfer.algorithm_id,
+    ) {
+        return receipt;
+    }
     if genesis.root_account_hash.is_some()
-        && destination_address_rejection_for_genesis(genesis, &transfer_destination_addresses(transfer)).is_some()
+        && destination_address_rejection_for_genesis(
+            genesis,
+            &transfer_destination_addresses(transfer),
+        )
+        .is_some()
     {
         return receipt;
     }
@@ -286,10 +336,14 @@ pub fn claim_rejected_transfer_fee(
     let unsigned = &transfer.unsigned;
     let state_expansion_fee = transfer_state_expansion_fee(ledger, transfer);
     let minimum_fee = if compatibility.fee_schedule_v1_for_genesis(genesis, block_height) {
-        let Some(fee) = signed_fee_v1(serde_json::to_vec(transfer),
-            TxFamily::TransparentTransfer, &transfer.algorithm_id,
+        let Some(fee) = signed_fee_v1(
+            serde_json::to_vec(transfer),
+            TxFamily::TransparentTransfer,
+            &transfer.algorithm_id,
             false,
-            state_expansion_fee, state_expansion_fee > 0) else {
+            state_expansion_fee,
+            state_expansion_fee > 0,
+        ) else {
             return receipt;
         };
         fee
@@ -333,24 +387,43 @@ pub fn claim_rejected_payment_v2_fee(
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     let compatibility = compatibility.without_bridge_bindings();
-    if !everyday_intent_matches(payment.unsigned.everyday_intent, genesis.root_account_hash, ledger,
-        &payment.unsigned.from, &payment.algorithm_id) { return receipt; }
+    if !everyday_intent_matches(
+        payment.unsigned.everyday_intent,
+        genesis.root_account_hash,
+        ledger,
+        &payment.unsigned.from,
+        &payment.algorithm_id,
+    ) {
+        return receipt;
+    }
     if genesis.root_account_hash.is_some()
-        && destination_address_rejection_for_genesis(genesis, &payment_v2_destination_addresses(payment)).is_some()
+        && destination_address_rejection_for_genesis(
+            genesis,
+            &payment_v2_destination_addresses(payment),
+        )
+        .is_some()
     {
         return receipt;
     }
 
-    if !fee_claim_requested(&receipt, block_height, compatibility) || payment.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_err() {
+    if !fee_claim_requested(&receipt, block_height, compatibility)
+        || payment
+            .validate_with_allowed_schemes(&account_schemes(genesis, false))
+            .is_err()
+    {
         return receipt;
     }
     let unsigned = &payment.unsigned;
     let state_expansion_fee = payment_v2_state_expansion_fee(ledger, payment);
     let minimum_fee = if compatibility.fee_schedule_v1_for_genesis(genesis, block_height) {
-        let Some(fee) = signed_fee_v1(serde_json::to_vec(payment),
-            TxFamily::TransparentTransfer, &payment.algorithm_id,
+        let Some(fee) = signed_fee_v1(
+            serde_json::to_vec(payment),
+            TxFamily::TransparentTransfer,
+            &payment.algorithm_id,
             false,
-            state_expansion_fee, state_expansion_fee > 0) else {
+            state_expansion_fee,
+            state_expansion_fee > 0,
+        ) else {
             return receipt;
         };
         fee
@@ -395,15 +468,27 @@ pub fn claim_rejected_asset_transaction_fee(
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     let compatibility = compatibility.without_bridge_bindings();
-    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
-        &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
+    if !everyday_intent_matches(
+        transaction.unsigned.everyday_intent,
+        genesis.root_account_hash,
+        ledger,
+        &transaction.unsigned.source,
+        &transaction.algorithm_id,
+    ) {
+        return receipt;
+    }
 
-    if matches!(&transaction.unsigned.operation, AssetTransactionOperation::AssetBurn(burn) if burn.orchard_delivery.is_some()) {
+    if matches!(&transaction.unsigned.operation, AssetTransactionOperation::AssetBurn(burn) if burn.orchard_delivery.is_some())
+    {
         // Bound burns execute only in the matching atomic shielded entry.
         return receipt;
     }
     if genesis.root_account_hash.is_some()
-        && destination_address_rejection_for_genesis(genesis, &asset_transaction_destination_addresses(transaction)).is_some()
+        && destination_address_rejection_for_genesis(
+            genesis,
+            &asset_transaction_destination_addresses(transaction),
+        )
+        .is_some()
     {
         return receipt;
     }
@@ -414,41 +499,74 @@ pub fn claim_rejected_asset_transaction_fee(
         if asset_fee_family_v1(&transaction.unsigned.operation) == Some(TxFamily::Sp1Groth16Asset) {
             // Only a verifier failure may trigger the proof claim. In particular an
             // admission, precondition or authentication failure is a free skip.
-            if receipt.code != "invalid_proof" || receipt.tx_id != asset_transaction_tx_id(transaction) {
+            if receipt.code != "invalid_proof"
+                || receipt.tx_id != asset_transaction_tx_id(transaction)
+            {
                 return receipt;
             }
-            compatibility = compatibility.with_rejected_tx_fee_activation_height(Some(block_height));
+            compatibility =
+                compatibility.with_rejected_tx_fee_activation_height(Some(block_height));
         }
         let reserve = asset_transaction_state_expansion_fee_with_compatibility(
-            ledger, transaction, block_height, compatibility,
+            ledger,
+            transaction,
+            block_height,
+            compatibility,
         );
         if asset_fee_v1(transaction, reserve).is_none_or(|floor| transaction.unsigned.fee < floor) {
             return receipt;
         }
     }
-    if !fee_claim_requested(&receipt, block_height, compatibility) || verify_settlement_fee_observers(genesis, ledger, transaction, block_height, compatibility).is_err() {
+    if !fee_claim_requested(&receipt, block_height, compatibility)
+        || verify_settlement_fee_observers(
+            genesis,
+            ledger,
+            transaction,
+            block_height,
+            compatibility,
+        )
+        .is_err()
+    {
         return receipt;
     }
     #[cfg(feature = "new-devnet-accounts")]
     if transaction.unsigned.root_business.is_some()
-        || matches!(transaction.unsigned.operation, AssetTransactionOperation::RootPayment(_) | AssetTransactionOperation::RecoverOwnedObject(_)) {
+        || matches!(
+            transaction.unsigned.operation,
+            AssetTransactionOperation::RootPayment(_)
+                | AssetTransactionOperation::RecoverOwnedObject(_)
+        )
+    {
         if !fee_claim_requested(&receipt, block_height, compatibility) {
             return receipt;
         }
-        return match root_accounts::claim_business_fee(genesis, ledger, transaction, block_height, compatibility) {
-            Some((minimum, expansion)) => fee_claimed_receipt(receipt, transaction.unsigned.fee, minimum, expansion),
+        return match root_accounts::claim_business_fee(
+            genesis,
+            ledger,
+            transaction,
+            block_height,
+            compatibility,
+        ) {
+            Some((minimum, expansion)) => {
+                fee_claimed_receipt(receipt, transaction.unsigned.fee, minimum, expansion)
+            }
             None => receipt,
         };
     }
     if genesis.root_account_hash.is_some()
-        && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled())
-        && everyday_asset_needs_root(ledger, &transaction.unsigned.operation, block_height) {
+        && ledger
+            .account(&transaction.unsigned.source)
+            .is_some_and(|a| a.spending_guard_enabled())
+        && everyday_asset_needs_root(ledger, &transaction.unsigned.operation, block_height)
+    {
         return receipt;
     }
-    if transaction.unsigned.uses_root_authority() || !fee_claim_requested(&receipt, block_height, compatibility)
+    if transaction.unsigned.uses_root_authority()
+        || !fee_claim_requested(&receipt, block_height, compatibility)
         || transaction
             .validate_for_account_schemes(
-                !compatibility.bridge_verification_rules_active(block_height), &account_schemes(genesis, false),
+                !compatibility.bridge_verification_rules_active(block_height),
+                &account_schemes(genesis, false),
             )
             .is_err()
     {
@@ -456,10 +574,25 @@ pub fn claim_rejected_asset_transaction_fee(
     }
     let unsigned = &transaction.unsigned;
     let (minimum_fee, state_expansion_fee) = if v1 || genesis.root_account_hash.is_some() {
-        (minimum_asset_transaction_fee_for_ledger_with_compatibility(ledger, transaction, block_height, compatibility),
-         asset_transaction_state_expansion_fee_with_compatibility(ledger, transaction, block_height, compatibility))
+        (
+            minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            ),
+            asset_transaction_state_expansion_fee_with_compatibility(
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            ),
+        )
     } else {
-        (minimum_asset_transaction_fee_for_ledger(ledger, transaction), asset_transaction_state_expansion_fee(ledger, transaction))
+        (
+            minimum_asset_transaction_fee_for_ledger(ledger, transaction),
+            asset_transaction_state_expansion_fee(ledger, transaction),
+        )
     };
     let signing_bytes = unsigned.signing_bytes();
     claim_single_signer_fee(
@@ -498,18 +631,36 @@ pub fn claim_rejected_escrow_transaction_fee(
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     let compatibility = compatibility.without_bridge_bindings();
-    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
-        &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
+    if !everyday_intent_matches(
+        transaction.unsigned.everyday_intent,
+        genesis.root_account_hash,
+        ledger,
+        &transaction.unsigned.source,
+        &transaction.algorithm_id,
+    ) {
+        return receipt;
+    }
 
     if genesis.root_account_hash.is_some()
-        && destination_address_rejection_for_genesis(genesis, &escrow_transaction_destination_addresses(transaction)).is_some()
+        && destination_address_rejection_for_genesis(
+            genesis,
+            &escrow_transaction_destination_addresses(transaction),
+        )
+        .is_some()
     {
         return receipt;
     }
 
-    if transaction.unsigned.root_business.is_none() && genesis.root_account_hash.is_some()
-        && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled())
-        && !matches!(transaction.unsigned.operation, EscrowTransactionOperation::EscrowFinish(_)) {
+    if transaction.unsigned.root_business.is_none()
+        && genesis.root_account_hash.is_some()
+        && ledger
+            .account(&transaction.unsigned.source)
+            .is_some_and(|a| a.spending_guard_enabled())
+        && !matches!(
+            transaction.unsigned.operation,
+            EscrowTransactionOperation::EscrowFinish(_)
+        )
+    {
         return receipt;
     }
     if !fee_claim_requested(&receipt, block_height, compatibility)
@@ -520,10 +671,18 @@ pub fn claim_rejected_escrow_transaction_fee(
     let unsigned = &transaction.unsigned;
     let state_expansion_fee = escrow_transaction_state_expansion_fee(ledger, transaction);
     let minimum_fee = if compatibility.fee_schedule_v1_for_genesis(genesis, block_height) {
-        let Some(fee) = signed_fee_v1(serde_json::to_vec(transaction),
-            TxFamily::TransparentTransfer, &transaction.algorithm_id,
-            transaction.unsigned.root_business.as_ref().is_some_and(|a| a.everyday_approval.is_some()),
-            state_expansion_fee, false) else {
+        let Some(fee) = signed_fee_v1(
+            serde_json::to_vec(transaction),
+            TxFamily::TransparentTransfer,
+            &transaction.algorithm_id,
+            transaction
+                .unsigned
+                .root_business
+                .as_ref()
+                .is_some_and(|a| a.everyday_approval.is_some()),
+            state_expansion_fee,
+            false,
+        ) else {
             return receipt;
         };
         fee
@@ -569,17 +728,32 @@ pub fn claim_rejected_nft_transaction_fee(
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     let compatibility = compatibility.without_bridge_bindings();
-    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
-        &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
+    if !everyday_intent_matches(
+        transaction.unsigned.everyday_intent,
+        genesis.root_account_hash,
+        ledger,
+        &transaction.unsigned.source,
+        &transaction.algorithm_id,
+    ) {
+        return receipt;
+    }
 
     if genesis.root_account_hash.is_some()
-        && destination_address_rejection_for_genesis(genesis, &nft_transaction_destination_addresses(transaction)).is_some()
+        && destination_address_rejection_for_genesis(
+            genesis,
+            &nft_transaction_destination_addresses(transaction),
+        )
+        .is_some()
     {
         return receipt;
     }
 
-    if transaction.unsigned.root_business.is_none() && genesis.root_account_hash.is_some()
-        && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled()) {
+    if transaction.unsigned.root_business.is_none()
+        && genesis.root_account_hash.is_some()
+        && ledger
+            .account(&transaction.unsigned.source)
+            .is_some_and(|a| a.spending_guard_enabled())
+    {
         return receipt;
     }
     if !fee_claim_requested(&receipt, block_height, compatibility)
@@ -590,10 +764,18 @@ pub fn claim_rejected_nft_transaction_fee(
     let unsigned = &transaction.unsigned;
     let state_expansion_fee = nft_transaction_state_expansion_fee(ledger, transaction);
     let minimum_fee = if compatibility.fee_schedule_v1_for_genesis(genesis, block_height) {
-        let Some(fee) = signed_fee_v1(serde_json::to_vec(transaction),
-            nft_fee_family_v1(&transaction.unsigned.operation), &transaction.algorithm_id,
-            transaction.unsigned.root_business.as_ref().is_some_and(|a| a.everyday_approval.is_some()),
-            state_expansion_fee, false) else {
+        let Some(fee) = signed_fee_v1(
+            serde_json::to_vec(transaction),
+            nft_fee_family_v1(&transaction.unsigned.operation),
+            &transaction.algorithm_id,
+            transaction
+                .unsigned
+                .root_business
+                .as_ref()
+                .is_some_and(|a| a.everyday_approval.is_some()),
+            state_expansion_fee,
+            false,
+        ) else {
             return receipt;
         };
         fee
@@ -638,16 +820,33 @@ pub fn claim_rejected_offer_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
-    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
-        &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
-
-    if transaction.unsigned.root_business.is_none() && genesis.root_account_hash.is_some()
-        && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled())
-        && !matches!(transaction.unsigned.operation, OfferTransactionOperation::OfferPruneIneligible(_)) {
+    if !everyday_intent_matches(
+        transaction.unsigned.everyday_intent,
+        genesis.root_account_hash,
+        ledger,
+        &transaction.unsigned.source,
+        &transaction.algorithm_id,
+    ) {
         return receipt;
     }
-    if !fee_claim_requested(&receipt, block_height, compatibility.without_bridge_bindings())
-        || transaction.validate().is_err()
+
+    if transaction.unsigned.root_business.is_none()
+        && genesis.root_account_hash.is_some()
+        && ledger
+            .account(&transaction.unsigned.source)
+            .is_some_and(|a| a.spending_guard_enabled())
+        && !matches!(
+            transaction.unsigned.operation,
+            OfferTransactionOperation::OfferPruneIneligible(_)
+        )
+    {
+        return receipt;
+    }
+    if !fee_claim_requested(
+        &receipt,
+        block_height,
+        compatibility.without_bridge_bindings(),
+    ) || transaction.validate().is_err()
     {
         return receipt;
     }
@@ -656,7 +855,13 @@ pub fn claim_rejected_offer_transaction_fee(
         state_expansion_fee,
         minimum_fee,
         ..
-    } = offer_fee_estimate_with_compatibility(genesis, ledger, transaction, block_height, compatibility);
+    } = offer_fee_estimate_with_compatibility(
+        genesis,
+        ledger,
+        transaction,
+        block_height,
+        compatibility,
+    );
     let signing_bytes = unsigned.signing_bytes();
     claim_family_fee(
         genesis,
@@ -718,12 +923,18 @@ pub fn claim_rejected_atomic_swap_fee(
     let Ok(scheme) = account_schemes(genesis, false).parse(&unsigned.signature_algorithm_id) else {
         return receipt;
     };
-    let minimum_fee_0 =
-        effective_atomic_leg_fee(ledger, transaction, &transaction.unsigned.leg_0,
-        compatibility.fee_schedule_v1_for_genesis(genesis, block_height));
-    let minimum_fee_1 =
-        effective_atomic_leg_fee(ledger, transaction, &transaction.unsigned.leg_1,
-        compatibility.fee_schedule_v1_for_genesis(genesis, block_height));
+    let minimum_fee_0 = effective_atomic_leg_fee(
+        ledger,
+        transaction,
+        &transaction.unsigned.leg_0,
+        compatibility.fee_schedule_v1_for_genesis(genesis, block_height),
+    );
+    let minimum_fee_1 = effective_atomic_leg_fee(
+        ledger,
+        transaction,
+        &transaction.unsigned.leg_1,
+        compatibility.fee_schedule_v1_for_genesis(genesis, block_height),
+    );
     let (Some(minimum_fee), Some(state_expansion_fee), Some(fee_charged)) = (
         minimum_fee_0.checked_add(minimum_fee_1),
         atomic_swap_leg_state_expansion_fee(ledger, &unsigned.leg_0)
@@ -733,14 +944,19 @@ pub fn claim_rejected_atomic_swap_fee(
         return receipt;
     };
     if [&unsigned.leg_0, &unsigned.leg_1].iter().any(|leg| {
-        leg.root_authority.is_some() && ledger.account(&leg.owner).and_then(|a| a.root_authority.as_ref()).is_none_or(|a| a.epoch == 0)
+        leg.root_authority.is_some()
+            && ledger
+                .account(&leg.owner)
+                .and_then(|a| a.root_authority.as_ref())
+                .is_none_or(|a| a.epoch == 0)
     }) {
         return receipt;
     }
     let signing_bytes = unsigned.signing_bytes();
     let (Ok(prepared_0), Ok(prepared_1)) = (
         prepare_atomic_swap_owner(
-            genesis, ledger,
+            genesis,
+            ledger,
             &unsigned.leg_0,
             &transaction.authorization_0,
             scheme,
@@ -749,7 +965,8 @@ pub fn claim_rejected_atomic_swap_fee(
             minimum_fee_0,
         ),
         prepare_atomic_swap_owner(
-            genesis, ledger,
+            genesis,
+            ledger,
             &unsigned.leg_1,
             &transaction.authorization_1,
             scheme,

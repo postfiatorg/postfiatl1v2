@@ -1384,16 +1384,33 @@ fn vault_bridge_deposit_claim_mints_swappable_erc20_bridge_to_recipient() {
         }),
     );
     if genesis.root_account_hash.is_some() {
-        let AssetTransactionOperation::VaultBridgeDepositClaim(mut fields) = claim.unsigned.operation.clone() else { unreachable!() };
+        let AssetTransactionOperation::VaultBridgeDepositClaim(mut fields) =
+            claim.unsigned.operation.clone()
+        else {
+            unreachable!()
+        };
         fields.claimer = buyer.clone();
         let relay = signed_asset_transaction_with_minimum_fee(
-            &genesis, &ledger, &buyer_key, VAULT_BRIDGE_DEPOSIT_CLAIM_TRANSACTION_KIND,
-            ledger.account(&buyer).unwrap().sequence + 1, AssetTransactionOperation::VaultBridgeDepositClaim(fields.clone()));
-        assert!(!crate::everyday_asset_needs_root(&ledger, &relay.unsigned.operation, 10));
+            &genesis,
+            &ledger,
+            &buyer_key,
+            VAULT_BRIDGE_DEPOSIT_CLAIM_TRANSACTION_KIND,
+            ledger.account(&buyer).unwrap().sequence + 1,
+            AssetTransactionOperation::VaultBridgeDepositClaim(fields.clone()),
+        );
+        assert!(!crate::everyday_asset_needs_root(
+            &ledger,
+            &relay.unsigned.operation,
+            10
+        ));
         let receipt = execute_asset_transaction(&genesis, &mut ledger.clone(), &relay, 10);
         assert!(receipt.accepted, "{}", receipt.message);
         fields.recipient = buyer.clone();
-        assert!(crate::everyday_asset_needs_root(&ledger, &AssetTransactionOperation::VaultBridgeDepositClaim(fields), 10));
+        assert!(crate::everyday_asset_needs_root(
+            &ledger,
+            &AssetTransactionOperation::VaultBridgeDepositClaim(fields),
+            10
+        ));
     }
     let claim_receipt = execute_asset_transaction(&genesis, &mut ledger, &claim, 10);
     assert!(claim_receipt.accepted, "{claim_receipt:?}");
@@ -2139,7 +2156,11 @@ pub(crate) fn arc_real_proof_propose_fixture(
         source_public_values: public_values,
         expires_at_height: 1_000,
     };
-    (fixture_genesis("postfiat-arc-real-proof-test"), ledger, operation)
+    (
+        fixture_genesis("postfiat-arc-real-proof-test"),
+        ledger,
+        operation,
+    )
 }
 
 #[test]
@@ -2151,21 +2172,41 @@ fn pfusdc_arc_header_sync_activation_and_proof_domain_fail_closed() {
     public_values.extend((state.latest_block_height + 1).to_be_bytes());
     public_values.extend([7; 96]);
     let op = postfiat_types::ArcHeaderSyncOperation {
-        submitter: "any-relayer".into(), policy_hash: state.route_profile_hash.clone(), route_epoch: state.route_epoch,
-        proof: propose.source_proof_bytes, public_values,
+        submitter: "any-relayer".into(),
+        policy_hash: state.route_profile_hash.clone(),
+        route_epoch: state.route_epoch,
+        proof: propose.source_proof_bytes,
+        public_values,
     };
     let rules = AssetExecutionCompatibility::strict()
         .with_pfusdc_arc_recovery_v1_activation_height(Some(10), None);
-    assert_eq!(apply_arc_header_sync(&mut ledger, &op, 9, rules).unwrap_err().0, "arc_recovery_inactive");
+    assert_eq!(
+        apply_arc_header_sync(&mut ledger, &op, 9, rules)
+            .unwrap_err()
+            .0,
+        "arc_recovery_inactive"
+    );
     // A real deposit proof cannot authenticate this distinct statement.
-    assert_eq!(apply_arc_header_sync(&mut ledger, &op, 10, rules).unwrap_err().0, "sp1_proof_invalid");
+    assert_eq!(
+        apply_arc_header_sync(&mut ledger, &op, 10, rules)
+            .unwrap_err()
+            .0,
+        "sp1_proof_invalid"
+    );
     assert_eq!(ledger.arc_finality_states[0], state);
 }
 
 #[test]
 fn pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal() {
     let (genesis, mut ledger, mut propose) = arc_real_proof_propose_fixture();
-    let mut asset = AssetDefinition::new(&genesis.chain_id, &ledger.nav_assets[0].issuer, "PFUSDC", 1, 6).unwrap();
+    let mut asset = AssetDefinition::new(
+        &genesis.chain_id,
+        &ledger.nav_assets[0].issuer,
+        "PFUSDC",
+        1,
+        6,
+    )
+    .unwrap();
     asset.max_supply = Some(propose.evidence.amount_atoms - 1);
     ledger.nav_assets[0].asset_id = asset.asset_id.clone();
     propose.asset_id = asset.asset_id.clone();
@@ -2173,23 +2214,52 @@ fn pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal() {
     let rules = AssetExecutionCompatibility::strict()
         .with_pfusdc_arc_recovery_v1_activation_height(Some(10), Some(10))
         .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
-    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 8, rules).unwrap();
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 8, rules)
+        .unwrap();
     let cancel = postfiat_types::ArcDepositCancelOperation {
         unadmitted: None,
-        submitter: "independent-relayer".into(), asset_id: propose.asset_id.clone(), evidence_root: propose.evidence_root.clone()
+        submitter: "independent-relayer".into(),
+        asset_id: propose.asset_id.clone(),
+        evidence_root: propose.evidence_root.clone(),
     };
-    assert_eq!(apply_arc_deposit_cancel(&mut ledger, &cancel, 9, rules, &[]).unwrap_err().0, "arc_recovery_inactive");
-    assert_eq!(apply_arc_deposit_cancel(&mut ledger, &cancel, 10, rules, &[]).unwrap_err().0, "arc_deposit_not_refundable");
+    assert_eq!(
+        apply_arc_deposit_cancel(&mut ledger, &cancel, 9, rules, &[])
+            .unwrap_err()
+            .0,
+        "arc_recovery_inactive"
+    );
+    assert_eq!(
+        apply_arc_deposit_cancel(&mut ledger, &cancel, 10, rules, &[])
+            .unwrap_err()
+            .0,
+        "arc_deposit_not_refundable"
+    );
     ledger.arc_finality_states[0].deposit_refunds_enabled = true;
     let mut fits = ledger.clone();
     fits.asset_definitions[0].max_supply = None;
-    assert_eq!(apply_arc_deposit_cancel(&mut fits, &cancel, 10, rules, &[]).unwrap_err().0, "arc_deposit_not_rejected");
+    assert_eq!(
+        apply_arc_deposit_cancel(&mut fits, &cancel, 10, rules, &[])
+            .unwrap_err()
+            .0,
+        "arc_deposit_not_rejected"
+    );
     let evidence = &propose.evidence;
     let mut counted = VaultBridgeReceipt::new(
-        &genesis.chain_id, propose.asset_id.clone(), evidence.source_domain(), evidence.source_asset_ref(),
-        VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT, evidence.amount_atoms, evidence.source_tx_or_attestation(),
-        evidence.finality_ref(), evidence.vault_id(), propose.policy_hash.clone(), 8, 1000, Some(evidence.clone())
-    ).unwrap();
+        &genesis.chain_id,
+        propose.asset_id.clone(),
+        evidence.source_domain(),
+        evidence.source_asset_ref(),
+        VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT,
+        evidence.amount_atoms,
+        evidence.source_tx_or_attestation(),
+        evidence.finality_ref(),
+        evidence.vault_id(),
+        propose.policy_hash.clone(),
+        8,
+        1000,
+        Some(evidence.clone()),
+    )
+    .unwrap();
     counted.counted_at_height = 9;
     counted.finalized_at_height = 9;
     counted.counted_value_atoms = evidence.amount_atoms;
@@ -2197,9 +2267,15 @@ fn pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal() {
     let mut used = fits.clone();
     used.vault_bridge_receipts.push(counted);
     let abandon = postfiat_types::ArcDepositCancelOperation {
-        submitter: evidence.pftl_recipient.clone(), ..cancel.clone()
+        submitter: evidence.pftl_recipient.clone(),
+        ..cancel.clone()
     };
-    assert_eq!(apply_arc_deposit_cancel(&mut used, &abandon, 10, rules, &[]).unwrap_err().0, "arc_deposit_already_used");
+    assert_eq!(
+        apply_arc_deposit_cancel(&mut used, &abandon, 10, rules, &[])
+            .unwrap_err()
+            .0,
+        "arc_deposit_already_used"
+    );
     apply_arc_deposit_cancel(&mut fits, &abandon, 10, rules, &[]).unwrap();
     assert_eq!(fits.vault_bridge_deposits[0].status, "cancelled");
     assert!(fits.vault_bridge_allocations.is_empty() && fits.trustlines.is_empty());
@@ -2208,15 +2284,40 @@ fn pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal() {
     assert_eq!(ledger.vault_bridge_deposits[0].status, "cancelled");
     assert!(apply_arc_deposit_cancel(&mut ledger, &cancel, 11, rules, &[]).is_err());
     let claim = VaultBridgeDepositClaimOperation {
-        claimer: propose.evidence.pftl_recipient.clone(), recipient: propose.evidence.pftl_recipient.clone(),
-        asset_id: propose.asset_id.clone(), evidence_root: propose.evidence_root.clone(), policy_hash: propose.policy_hash.clone(),
-        amount_atoms: propose.evidence.amount_atoms, route_epoch: 0,
+        claimer: propose.evidence.pftl_recipient.clone(),
+        recipient: propose.evidence.pftl_recipient.clone(),
+        asset_id: propose.asset_id.clone(),
+        evidence_root: propose.evidence_root.clone(),
+        policy_hash: propose.policy_hash.clone(),
+        amount_atoms: propose.evidence.amount_atoms,
+        route_epoch: 0,
     };
-    assert_eq!(apply_vault_bridge_deposit_claim_with_orchard(&genesis, &mut ledger, &claim, 11, rules, &[]).unwrap_err().0,
-        "vault_bridge_deposit_not_finalized");
+    assert_eq!(
+        apply_vault_bridge_deposit_claim_with_orchard(
+            &genesis,
+            &mut ledger,
+            &claim,
+            11,
+            rules,
+            &[]
+        )
+        .unwrap_err()
+        .0,
+        "vault_bridge_deposit_not_finalized"
+    );
     propose.expires_at_height = 2000;
-    assert_eq!(apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 1001, rules).unwrap_err().0,
-        "arc_deposit_cancelled");
+    assert_eq!(
+        apply_vault_bridge_deposit_propose_with_genesis(
+            &genesis,
+            &mut ledger,
+            &propose,
+            1001,
+            rules
+        )
+        .unwrap_err()
+        .0,
+        "arc_deposit_cancelled"
+    );
     assert!(ledger.vault_bridge_allocations.is_empty());
 }
 
@@ -2233,7 +2334,14 @@ fn arc_recovery_kinds_execute_as_signed_account_transactions() {
         1_000_000,
         Some(bytes_to_hex(&relayer_key.public_key)),
     ));
-    let mut asset = AssetDefinition::new(&genesis.chain_id, &ledger.nav_assets[0].issuer, "PFUSDC", 1, 6).unwrap();
+    let mut asset = AssetDefinition::new(
+        &genesis.chain_id,
+        &ledger.nav_assets[0].issuer,
+        "PFUSDC",
+        1,
+        6,
+    )
+    .unwrap();
     asset.max_supply = Some(propose.evidence.amount_atoms - 1);
     ledger.nav_assets[0].asset_id = asset.asset_id.clone();
     propose.asset_id = asset.asset_id.clone();
@@ -2241,7 +2349,8 @@ fn arc_recovery_kinds_execute_as_signed_account_transactions() {
     let rules = AssetExecutionCompatibility::strict()
         .with_pfusdc_arc_recovery_v1_activation_height(Some(10), Some(10))
         .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
-    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 8, rules).unwrap();
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 8, rules)
+        .unwrap();
     ledger.arc_finality_states[0].deposit_refunds_enabled = true;
 
     let state = ledger.arc_finality_states[0].clone();
@@ -2263,7 +2372,8 @@ fn arc_recovery_kinds_execute_as_signed_account_transactions() {
             public_values,
         }),
     );
-    let receipt = execute_asset_transaction_with_compatibility(&genesis, &mut ledger, &sync, 10, rules);
+    let receipt =
+        execute_asset_transaction_with_compatibility(&genesis, &mut ledger, &sync, 10, rules);
     assert!(!receipt.accepted);
     assert_eq!(receipt.code, "sp1_proof_invalid", "{receipt:?}");
     assert_eq!(ledger.arc_finality_states[0], state);
@@ -2281,7 +2391,8 @@ fn arc_recovery_kinds_execute_as_signed_account_transactions() {
             evidence_root: propose.evidence_root.clone(),
         }),
     );
-    let receipt = execute_asset_transaction_with_compatibility(&genesis, &mut ledger, &cancel, 10, rules);
+    let receipt =
+        execute_asset_transaction_with_compatibility(&genesis, &mut ledger, &cancel, 10, rules);
     assert!(receipt.accepted, "{receipt:?}");
     assert_eq!(ledger.vault_bridge_deposits[0].status, "cancelled");
 }
@@ -2310,8 +2421,14 @@ fn arc_deposit_in_the_pinned_or_an_older_block_is_proposable_from_the_liveness_g
     for compatibility in [legacy, liveness] {
         let mut ledger = bootstrap_ledger.clone();
         propose(&mut ledger, 10, compatibility).expect("a newer Arc block advances finality");
-        assert_eq!(ledger.arc_finality_states[0].latest_block_height, values.arc_block_height);
-        assert_eq!(ledger.arc_finality_states[0].latest_block_hash, values.arc_block_hash);
+        assert_eq!(
+            ledger.arc_finality_states[0].latest_block_height,
+            values.arc_block_height
+        );
+        assert_eq!(
+            ledger.arc_finality_states[0].latest_block_hash,
+            values.arc_block_hash
+        );
         assert_eq!(ledger.vault_bridge_deposits.len(), 1);
         // The deposit_id stays single-use under both rules.
         let before = ledger.clone();
@@ -2372,8 +2489,14 @@ fn arc_expired_unclaimed_deposit_is_renewed_with_its_real_proof_from_the_livenes
     let (genesis, mut ledger, operation) = arc_real_proof_propose_fixture();
     let liveness = AssetExecutionCompatibility::strict()
         .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
-    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &operation, 10, liveness)
-        .expect("first proposal");
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &operation,
+        10,
+        liveness,
+    )
+    .expect("first proposal");
     let finality = ledger.arc_finality_states[0].clone();
     let first = ledger.vault_bridge_deposits[0].clone();
 
@@ -2440,8 +2563,14 @@ fn arc_deposit_is_single_use_across_assets_sharing_the_arc_route() {
     )
     .expect("the route proof is valid for either asset");
 
-    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &operation, 10, liveness)
-        .expect("first asset records the deposit");
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &operation,
+        10,
+        liveness,
+    )
+    .expect("first asset records the deposit");
     let before = ledger.clone();
     let err = apply_vault_bridge_deposit_propose_with_genesis(
         &genesis,
@@ -2482,7 +2611,10 @@ fn arc_deposit_is_single_use_across_assets_sharing_the_arc_route() {
     .expect("renewal on the original asset");
     assert_eq!(ledger.vault_bridge_deposits.len(), 1);
     assert_eq!(ledger.vault_bridge_deposits[0].asset_id, operation.asset_id);
-    assert_eq!(ledger.vault_bridge_deposits[0].submitted_at_height, expired_height);
+    assert_eq!(
+        ledger.vault_bridge_deposits[0].submitted_at_height,
+        expired_height
+    );
     let err = apply_vault_bridge_deposit_propose_with_genesis(
         &genesis,
         &mut ledger,
@@ -2500,9 +2632,17 @@ fn arc_expired_deposit_is_renewed_after_a_later_validator_set_rotation() {
     let (genesis, mut ledger, operation) = arc_real_proof_propose_fixture();
     let liveness = AssetExecutionCompatibility::strict()
         .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
-    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &operation, 10, liveness)
-        .expect("admitted under validator set A");
-    let set_a = ledger.arc_finality_states[0].validator_set_commitment.clone();
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &operation,
+        10,
+        liveness,
+    )
+    .expect("admitted under validator set A");
+    let set_a = ledger.arc_finality_states[0]
+        .validator_set_commitment
+        .clone();
 
     // A later Arc block rotated the validator set A -> B.
     let state = &mut ledger.arc_finality_states[0];
@@ -2789,8 +2929,7 @@ fn ethereum_backed_claim_grows_cap_and_converges_across_six_replicas() {
         pftl_recipient: issuer.clone(),
         amount_atoms,
         nonce: "44".repeat(32),
-        route_binding: vault_bridge_route_binding(&route_policy_hash, 6)
-            .expect("route binding"),
+        route_binding: vault_bridge_route_binding(&route_policy_hash, 6).expect("route binding"),
         deposit_id: String::new(),
         block_hash: "66".repeat(32),
         tx_hash: "77".repeat(32),
@@ -2929,8 +3068,11 @@ fn ethereum_backed_claim_grows_cap_and_converges_across_six_replicas() {
     apply_vault_bridge_deposit_claim(&genesis, &mut legacy, &claim, 10)
         .expect("legacy claim still executes ledger-only");
     assert_eq!(legacy.nav_assets[0].circulating_supply, checkpoint_atoms);
-    assert!(issued_asset_supply(&legacy, &asset.asset_id).expect("legacy supply") + orchard_supply_atoms
-        > legacy.nav_assets[0].circulating_supply);
+    assert!(
+        issued_asset_supply(&legacy, &asset.asset_id).expect("legacy supply")
+            + orchard_supply_atoms
+            > legacy.nav_assets[0].circulating_supply
+    );
 
     let mut source_claim = claim.clone();
     source_claim.route_epoch = 6;
@@ -2977,7 +3119,10 @@ fn ethereum_backed_claim_grows_cap_and_converges_across_six_replicas() {
             .asset_definition(&expected_source_series_id)
             .expect("source-series definition");
         assert_eq!(source_definition.asset_family_id, asset.asset_id);
-        assert_eq!(source_definition.source_series_id, expected_source_series_id);
+        assert_eq!(
+            source_definition.source_series_id,
+            expected_source_series_id
+        );
         replicas.push(replica);
     }
     assert!(replicas.windows(2).all(|pair| pair[0] == pair[1]));
@@ -2999,8 +3144,7 @@ fn ethereum_backed_claim_grows_cap_and_converges_across_six_replicas() {
         reserve_packet_hash: redemption_replica.nav_assets[0]
             .finalized_reserve_packet_hash
             .clone(),
-        destination_ref: "evm-erc20:1:0x4444444444444444444444444444444444444444"
-            .to_string(),
+        destination_ref: "evm-erc20:1:0x4444444444444444444444444444444444444444".to_string(),
     };
     let burn_transaction = signed_asset_transaction_with_minimum_fee(
         &genesis,
@@ -4114,10 +4258,13 @@ fn run_pftl_uniswap_consensus_scenarios() {
     // Exercise the complete primary-market and wrapper lifecycle with the
     // independently reproducible, provider-neutral qNAV qualification
     // identity. This is deliberately not an A666/legacy-profile fixture.
-    let mut genesis = fixture_profile(Genesis::new_with_validator_count("postfiat-wan-devnet-2", 6));
+    let mut genesis = fixture_profile(Genesis::new_with_validator_count(
+        "postfiat-wan-devnet-2",
+        6,
+    ));
     genesis.consensus_v2_activation_height = Some(1);
     if !root_fixture_enabled() {
-    assert_eq!(
+        assert_eq!(
         genesis_hash(&genesis),
         "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9"
     );
@@ -4131,10 +4278,8 @@ fn run_pftl_uniswap_consensus_scenarios() {
         "66".repeat(32),
     ))
     .expect("serialize deterministic qualification issuer derivation");
-    let issuer_digest = postfiat_crypto_provider::hash_bytes(
-        "postfiat.wallet.seed.v1",
-        &issuer_derivation_payload,
-    );
+    let issuer_digest =
+        postfiat_crypto_provider::hash_bytes("postfiat.wallet.seed.v1", &issuer_derivation_payload);
     let mut issuer_seed = [0_u8; 32];
     issuer_seed.copy_from_slice(&issuer_digest[..32]);
     let issuer_key = ml_dsa_65_keygen_from_seed(&issuer_seed);
@@ -4143,7 +4288,9 @@ fn run_pftl_uniswap_consensus_scenarios() {
     let issuer = fixture_address(&issuer_key.public_key);
     let operator = fixture_address(&operator_key.public_key);
     let subscriber = fixture_address(&subscriber_key.public_key);
-    if !root_fixture_enabled() { assert_eq!(issuer, "pf0fae169e4293feebc8c9119febb4fd995a667b37"); }
+    if !root_fixture_enabled() {
+        assert_eq!(issuer, "pf0fae169e4293feebc8c9119febb4fd995a667b37");
+    }
     let mut ledger = LedgerState::new(vec![
         fixture_account(
             issuer.clone(),
@@ -4360,16 +4507,13 @@ fn run_pftl_uniswap_consensus_scenarios() {
     );
 
     let pricing_reserve_packet_hash = "55".repeat(48);
-    let reserve_proof = hex_to_bytes(include_str!(
-        "../testdata/nav-reserve-v1-qualified-proof-calldata.hex"
+    let reserve_proof = hex_to_bytes(
+        include_str!("../testdata/nav-reserve-v1-qualified-proof-calldata.hex").trim(),
     )
-    .trim())
     .expect("decode provider-neutral qNAV proof");
-    let reserve_public_values = hex_to_bytes(include_str!(
-        "../testdata/nav-reserve-v1-qualified-public-values.hex"
-    )
-    .trim())
-    .expect("decode provider-neutral qNAV public values");
+    let reserve_public_values =
+        hex_to_bytes(include_str!("../testdata/nav-reserve-v1-qualified-public-values.hex").trim())
+            .expect("decode provider-neutral qNAV public values");
     let reserve_submit = signed_asset_transaction_with_minimum_fee(
         &genesis,
         &ledger,
@@ -4417,10 +4561,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
         5,
     );
     assert!(!understated_receipt.accepted);
-    assert_eq!(
-        understated_receipt.code,
-        "nav_reserve_nav_floor_mismatch"
-    );
+    assert_eq!(understated_receipt.code, "nav_reserve_nav_floor_mismatch");
     assert_eq!(understated_ledger, ledger);
     let receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
         &genesis,
@@ -4811,12 +4952,8 @@ fn run_pftl_uniswap_consensus_scenarios() {
             ethereum_packet_schema_version: Some(PFTL_UNISWAP_EXTERNAL_PACKET_SCHEMA_V1),
         }),
     );
-    let verified_export_receipt = execute_asset_transaction(
-        &genesis,
-        &mut verified_route_ledger,
-        &verified_export,
-        10,
-    );
+    let verified_export_receipt =
+        execute_asset_transaction(&genesis, &mut verified_route_ledger, &verified_export, 10);
     assert!(
         verified_export_receipt.accepted,
         "{verified_export_receipt:?}"
@@ -4915,8 +5052,18 @@ fn run_pftl_uniswap_consensus_scenarios() {
         handoff_controller_code_hash: [0x71; 32],
         wrapped_navcoin_code_hash: [0x72; 32],
     };
-    check_cancel_guardrails(&genesis, &ledger, &operator_key, &subscriber_key, &authority,
-        &authority_keys, &verified_route_init, &verified_subscription, &verified_export, &checkpoint);
+    check_cancel_guardrails(
+        &genesis,
+        &ledger,
+        &operator_key,
+        &subscriber_key,
+        &authority,
+        &authority_keys,
+        &verified_route_init,
+        &verified_subscription,
+        &verified_export,
+        &checkpoint,
+    );
     let certificate =
         p0_ethereum_checkpoint_certificate(&authority, &authority_keys, checkpoint.clone());
     let consume = signed_asset_transaction_with_minimum_fee(
@@ -5086,8 +5233,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
         }),
     );
     let mut refunded_ledger = verified_route_ledger.clone();
-    let refund_receipt =
-        execute_asset_transaction(&genesis, &mut refunded_ledger, &refund, 13);
+    let refund_receipt = execute_asset_transaction(&genesis, &mut refunded_ledger, &refund, 13);
     assert!(refund_receipt.accepted, "{refund_receipt:?}");
     assert_eq!(
         refunded_ledger
@@ -5244,18 +5390,31 @@ fn run_pftl_uniswap_consensus_scenarios() {
     };
     #[cfg(feature = "new-devnet-accounts")]
     if std::env::var_os("PFT_TEST_REPLAY_ACCOUNT_FIXTURES").is_some() {
-        let recipient = appointed_fixture::actor(&subscriber_key.public_key).address.clone();
+        let recipient = appointed_fixture::actor(&subscriber_key.public_key)
+            .address
+            .clone();
         let (signed, _) = return_for(&recipient);
         let mut before = verified_route_ledger.clone();
-        before.account_mut(&subscriber).unwrap().address.clone_from(&recipient);
+        before
+            .account_mut(&subscriber)
+            .unwrap()
+            .address
+            .clone_from(&recipient);
         for line in &mut before.trustlines {
             if line.account == subscriber {
                 line.account.clone_from(&recipient);
-                line.trustline_id = postfiat_types::trustline_id(&recipient, &line.issuer, &line.asset_id).unwrap();
+                line.trustline_id =
+                    postfiat_types::trustline_id(&recipient, &line.issuer, &line.asset_id).unwrap();
             }
         }
-        probe_asset_fixture(&genesis, &before, &signed, 10, AssetExecutionCompatibility::strict(),
-            |g, l, tx| crate::execute_asset_transaction(g, l, tx, 10));
+        probe_asset_fixture(
+            &genesis,
+            &before,
+            &signed,
+            10,
+            AssetExecutionCompatibility::strict(),
+            |g, l, tx| crate::execute_asset_transaction(g, l, tx, 10),
+        );
     }
     let (return_import, return_burn_id) = return_for(&subscriber);
     let mut returned_ledger = verified_route_ledger.clone();
@@ -5765,8 +5924,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
         ),
     );
     let before_capped_subscribe = capped_ledger.clone();
-    let receipt =
-        execute_asset_transaction(&genesis, &mut capped_ledger, &capped_subscribe, 10);
+    let receipt = execute_asset_transaction(&genesis, &mut capped_ledger, &capped_subscribe, 10);
     assert!(!receipt.accepted);
     assert_eq!(receipt.code, "pftl_uniswap_route_supply_cap_exceeded");
     assert_eq!(capped_ledger, before_capped_subscribe);
@@ -5951,20 +6109,33 @@ fn run_pftl_uniswap_consensus_scenarios() {
     local.live_value_enabled = false;
     local.ethereum_verification_policy = None;
     rehearsal.block_pftl_receipt_root().unwrap();
-    let gated = AssetExecutionCompatibility::strict()
-        .with_bridge_cancel_v2_activation_height(Some(13));
+    let gated =
+        AssetExecutionCompatibility::strict().with_bridge_cancel_v2_activation_height(Some(13));
     let before = rehearsal.clone();
     let denied = crate::execute_asset_transaction_with_compatibility(
-        &genesis, &mut rehearsal, &refund, 13, gated,
+        &genesis,
+        &mut rehearsal,
+        &refund,
+        13,
+        gated,
     );
     assert_eq!(denied.code, "bridge_guardrail_prerequisite_missing");
     assert_eq!(rehearsal, before);
     let accepted = crate::execute_asset_transaction_with_compatibility(
-        &genesis, &mut rehearsal, &refund, 13,
+        &genesis,
+        &mut rehearsal,
+        &refund,
+        13,
         gated.with_bridge_quorum_policy_v2_activation_height(Some(1)),
     );
     assert!(accepted.accepted, "{accepted:?}");
-    assert_eq!(rehearsal.pftl_uniswap_route(&route_id).unwrap().outstanding_bridge_claims_atoms, 0);
+    assert_eq!(
+        rehearsal
+            .pftl_uniswap_route(&route_id)
+            .unwrap()
+            .outstanding_bridge_claims_atoms,
+        0
+    );
 
     let live_refund_receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
         &genesis,
@@ -6456,25 +6627,20 @@ fn run_pftl_uniswap_consensus_scenarios() {
             .expect("subscriber")
             .sequence
             + 1,
-        AssetTransactionOperation::PftlUniswapExportDebit(
-            PftlUniswapExportDebitOperation {
-                owner: subscriber.clone(),
-                route_id: opening_operation.route_id.clone(),
-                packet_hash: "c0".repeat(48),
-                export_nonce: "c1".repeat(32),
-                ethereum_recipient: "0x4444444444444444444444444444444444444444"
-                    .to_string(),
-                amount_atoms: 99,
-                reservation_id: None,
-                settlement_value_atoms: Some(697),
-                destination_deadline_seconds: 1_800,
-                refund_delay_blocks: 3,
-                ethereum_packet_digest: Some("c2".repeat(32)),
-                ethereum_packet_schema_version: Some(
-                    PFTL_UNISWAP_EXTERNAL_PACKET_SCHEMA_V2,
-                ),
-            },
-        ),
+        AssetTransactionOperation::PftlUniswapExportDebit(PftlUniswapExportDebitOperation {
+            owner: subscriber.clone(),
+            route_id: opening_operation.route_id.clone(),
+            packet_hash: "c0".repeat(48),
+            export_nonce: "c1".repeat(32),
+            ethereum_recipient: "0x4444444444444444444444444444444444444444".to_string(),
+            amount_atoms: 99,
+            reservation_id: None,
+            settlement_value_atoms: Some(697),
+            destination_deadline_seconds: 1_800,
+            refund_delay_blocks: 3,
+            ethereum_packet_digest: Some("c2".repeat(32)),
+            ethereum_packet_schema_version: Some(PFTL_UNISWAP_EXTERNAL_PACKET_SCHEMA_V2),
+        }),
     );
     let receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
         &genesis,
@@ -6483,15 +6649,11 @@ fn run_pftl_uniswap_consensus_scenarios() {
         24,
     );
     assert!(!receipt.accepted);
-    assert_eq!(
-        receipt.code,
-        "pftl_uniswap_export_entitlement_required"
-    );
+    assert_eq!(receipt.code, "pftl_uniswap_export_entitlement_required");
 
     let opening_packet_hash = "c3".repeat(48);
     let opening_export_nonce = "c4".repeat(32);
-    let opening_export_recipient =
-        "0x4444444444444444444444444444444444444444".to_string();
+    let opening_export_recipient = "0x4444444444444444444444444444444444444444".to_string();
     let opening_export_digest = {
         let route = opening_inventory_ledger
             .pftl_uniswap_route(&opening_operation.route_id)
@@ -6535,24 +6697,20 @@ fn run_pftl_uniswap_consensus_scenarios() {
             .expect("subscriber")
             .sequence
             + 1,
-        AssetTransactionOperation::PftlUniswapExportDebit(
-            PftlUniswapExportDebitOperation {
-                owner: subscriber.clone(),
-                route_id: opening_operation.route_id.clone(),
-                packet_hash: opening_packet_hash.clone(),
-                export_nonce: opening_export_nonce,
-                ethereum_recipient: opening_export_recipient,
-                amount_atoms: 100,
-                reservation_id: None,
-                settlement_value_atoms: Some(704),
-                destination_deadline_seconds: 1_800,
-                refund_delay_blocks: 3,
-                ethereum_packet_digest: Some(opening_export_digest),
-                ethereum_packet_schema_version: Some(
-                    PFTL_UNISWAP_EXTERNAL_PACKET_SCHEMA_V2,
-                ),
-            },
-        ),
+        AssetTransactionOperation::PftlUniswapExportDebit(PftlUniswapExportDebitOperation {
+            owner: subscriber.clone(),
+            route_id: opening_operation.route_id.clone(),
+            packet_hash: opening_packet_hash.clone(),
+            export_nonce: opening_export_nonce,
+            ethereum_recipient: opening_export_recipient,
+            amount_atoms: 100,
+            reservation_id: None,
+            settlement_value_atoms: Some(704),
+            destination_deadline_seconds: 1_800,
+            refund_delay_blocks: 3,
+            ethereum_packet_digest: Some(opening_export_digest),
+            ethereum_packet_schema_version: Some(PFTL_UNISWAP_EXTERNAL_PACKET_SCHEMA_V2),
+        }),
     );
     // A pre-activation immutable primary controller continues to admit exports.
     let mut gated_primary = opening_inventory_ledger.clone();
@@ -6560,10 +6718,18 @@ fn run_pftl_uniswap_consensus_scenarios() {
         .with_bridge_quorum_policy_v2_activation_height(Some(1))
         .with_bridge_cancel_v2_activation_height(Some(25));
     let result = crate::execute_asset_transaction_with_compatibility(
-        &genesis, &mut gated_primary, &opening_export, 25, gate_rules,
+        &genesis,
+        &mut gated_primary,
+        &opening_export,
+        25,
+        gate_rules,
     );
     assert!(result.accepted, "{result:?}");
-    check_primary_cancellation_bindings(&gated_primary, &opening_operation.route_id, &opening_packet_hash);
+    check_primary_cancellation_bindings(
+        &gated_primary,
+        &opening_operation.route_id,
+        &opening_packet_hash,
+    );
     let receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
         &genesis,
         &mut opening_inventory_ledger,
@@ -6633,10 +6799,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
         24,
     );
     assert!(!receipt.accepted);
-    assert_eq!(
-        receipt.code,
-        "pftl_uniswap_opening_inventory_double_count"
-    );
+    assert_eq!(receipt.code, "pftl_uniswap_opening_inventory_double_count");
 
     let v2_route_init = signed_asset_transaction_with_minimum_fee(
         &genesis,
@@ -6655,22 +6818,19 @@ fn run_pftl_uniswap_consensus_scenarios() {
         &subscriber_key,
         PFTL_UNISWAP_ORDER_RESERVE_TRANSACTION_KIND,
         ledger.account(&subscriber).expect("subscriber").sequence + 1,
-        AssetTransactionOperation::PftlUniswapOrderReserve(
-            PftlUniswapOrderReserveOperation {
-                settlement_source_asset_id: None,
-                subscriber: subscriber.clone(),
-                route_id: v2_route_id.clone(),
-                reservation_id: "b0".repeat(48),
-                ethereum_recipient: "0x4444444444444444444444444444444444444444"
-                    .to_string(),
-                route_epoch: 1,
-                policy_epoch: 1,
-                policy_hash: primary_policy.policy_hash.clone(),
-                mint_amount_atoms: 40,
-                max_settlement_value_atoms: 282,
-                expires_at_height: 30,
-            },
-        ),
+        AssetTransactionOperation::PftlUniswapOrderReserve(PftlUniswapOrderReserveOperation {
+            settlement_source_asset_id: None,
+            subscriber: subscriber.clone(),
+            route_id: v2_route_id.clone(),
+            reservation_id: "b0".repeat(48),
+            ethereum_recipient: "0x4444444444444444444444444444444444444444".to_string(),
+            route_epoch: 1,
+            policy_epoch: 1,
+            policy_hash: primary_policy.policy_hash.clone(),
+            mint_amount_atoms: 40,
+            max_settlement_value_atoms: 282,
+            expires_at_height: 30,
+        }),
     );
     let receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
         &genesis,
@@ -6690,16 +6850,14 @@ fn run_pftl_uniswap_consensus_scenarios() {
         &operator_key,
         PFTL_UNISWAP_REDEMPTION_FUND_TRANSACTION_KIND,
         ledger.account(&operator).expect("operator").sequence + 1,
-        AssetTransactionOperation::PftlUniswapRedemptionFund(
-            PftlUniswapRedemptionFundOperation {
-                funding_sequence: None,
-                funder: operator.clone(),
-                route_id: v2_route_id.clone(),
-                settlement_asset_id: settlement_asset_id.clone(),
-                funding_nonce: "b5".repeat(32),
-                amount_atoms: 800,
-            },
-        ),
+        AssetTransactionOperation::PftlUniswapRedemptionFund(PftlUniswapRedemptionFundOperation {
+            funding_sequence: None,
+            funder: operator.clone(),
+            route_id: v2_route_id.clone(),
+            settlement_asset_id: settlement_asset_id.clone(),
+            funding_nonce: "b5".repeat(32),
+            amount_atoms: 800,
+        }),
     );
     let receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
         &genesis,
@@ -6720,8 +6878,8 @@ fn run_pftl_uniswap_consensus_scenarios() {
         ledger.account(&operator).expect("operator").sequence + 1,
         AssetTransactionOperation::PftlUniswapRouteEpochAdvance(
             PftlUniswapRouteEpochAdvanceOperation {
-                                settlement_source_asset_ids: None,
-operator: operator.clone(),
+                settlement_source_asset_ids: None,
+                operator: operator.clone(),
                 route_id: v2_route_id.clone(),
                 prior_route_epoch: 1,
                 next_route_epoch: 2,
@@ -6746,22 +6904,19 @@ operator: operator.clone(),
         &subscriber_key,
         PFTL_UNISWAP_ORDER_RESERVE_TRANSACTION_KIND,
         ledger.account(&subscriber).expect("subscriber").sequence + 1,
-        AssetTransactionOperation::PftlUniswapOrderReserve(
-            PftlUniswapOrderReserveOperation {
-                settlement_source_asset_id: None,
-                subscriber: subscriber.clone(),
-                route_id: v2_route_id.clone(),
-                reservation_id: reservation_id.clone(),
-                ethereum_recipient: "0x4444444444444444444444444444444444444444"
-                    .to_string(),
-                route_epoch: 2,
-                policy_epoch: 2,
-                policy_hash: primary_policy.policy_hash.clone(),
-                mint_amount_atoms: 40,
-                max_settlement_value_atoms: 282,
-                expires_at_height: 30,
-            },
-        ),
+        AssetTransactionOperation::PftlUniswapOrderReserve(PftlUniswapOrderReserveOperation {
+            settlement_source_asset_id: None,
+            subscriber: subscriber.clone(),
+            route_id: v2_route_id.clone(),
+            reservation_id: reservation_id.clone(),
+            ethereum_recipient: "0x4444444444444444444444444444444444444444".to_string(),
+            route_epoch: 2,
+            policy_epoch: 2,
+            policy_hash: primary_policy.policy_hash.clone(),
+            mint_amount_atoms: 40,
+            max_settlement_value_atoms: 282,
+            expires_at_height: 30,
+        }),
     );
     ledger
         .pftl_uniswap_routes
@@ -6864,13 +7019,12 @@ operator: operator.clone(),
             .find(|route| route.route_id == v2_route_id)
             .expect("wrong-settlement route"),
     );
-    let wrong_settlement_error =
-        super::apply_asset_orchard_private_primary_issue_route_transition(
-            &mut wrong_settlement_ledger,
-            &wrong_settlement,
-            26,
-        )
-        .expect_err("noncanonical private issue settlement must reject");
+    let wrong_settlement_error = super::apply_asset_orchard_private_primary_issue_route_transition(
+        &mut wrong_settlement_ledger,
+        &wrong_settlement,
+        26,
+    )
+    .expect_err("noncanonical private issue settlement must reject");
     assert_eq!(
         wrong_settlement_error.0,
         "pftl_uniswap_subscription_slippage"
@@ -6995,22 +7149,20 @@ operator: operator.clone(),
     let mut wrong_output_ledger = private_redeem_ledger.clone();
     let mut wrong_output = private_redeem.clone();
     wrong_output.settlement_value_atoms += 1;
-    let wrong_output_before =
-        pftl_uniswap_route_state_hash(
-            wrong_output_ledger
-                .pftl_uniswap_routes
-                .iter()
-                .find(|route| route.route_id == v2_route_id)
-                .expect("wrong-output route"),
-        );
-    let wrong_output_error =
-        super::apply_asset_orchard_private_primary_redeem_route_transition(
-            &mut wrong_output_ledger,
-            &wrong_output,
-            26,
-            AssetExecutionCompatibility::strict(),
-        )
-        .expect_err("noncanonical redemption output must reject");
+    let wrong_output_before = pftl_uniswap_route_state_hash(
+        wrong_output_ledger
+            .pftl_uniswap_routes
+            .iter()
+            .find(|route| route.route_id == v2_route_id)
+            .expect("wrong-output route"),
+    );
+    let wrong_output_error = super::apply_asset_orchard_private_primary_redeem_route_transition(
+        &mut wrong_output_ledger,
+        &wrong_output,
+        26,
+        AssetExecutionCompatibility::strict(),
+    )
+    .expect_err("noncanonical redemption output must reject");
     assert_eq!(
         wrong_output_error.0,
         "pftl_uniswap_private_redemption_unavailable"
@@ -7166,23 +7318,21 @@ operator: operator.clone(),
         &subscriber_key,
         PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
         ledger.account(&subscriber).expect("subscriber").sequence + 1,
-        AssetTransactionOperation::PftlUniswapPrimaryRedeem(
-            PftlUniswapPrimaryRedeemOperation {
-                settlement_source_asset_id: None,
-                owner: subscriber.clone(),
-                settlement_recipient: subscriber.clone(),
-                route_id: v2_route_id.clone(),
-                redemption_nonce: "b8".repeat(32),
-                nav_amount_atoms: 10,
-                min_settlement_value_atoms: 69,
-                route_epoch: 2,
-                policy_epoch: 2,
-                policy_hash: primary_policy.policy_hash.clone(),
-                pricing_nav_epoch: 7,
-                pricing_reserve_packet_hash: pricing_reserve_packet_hash.clone(),
-                expires_at_height: 30,
-            },
-        ),
+        AssetTransactionOperation::PftlUniswapPrimaryRedeem(PftlUniswapPrimaryRedeemOperation {
+            settlement_source_asset_id: None,
+            owner: subscriber.clone(),
+            settlement_recipient: subscriber.clone(),
+            route_id: v2_route_id.clone(),
+            redemption_nonce: "b8".repeat(32),
+            nav_amount_atoms: 10,
+            min_settlement_value_atoms: 69,
+            route_epoch: 2,
+            policy_epoch: 2,
+            policy_hash: primary_policy.policy_hash.clone(),
+            pricing_nav_epoch: 7,
+            pricing_reserve_packet_hash: pricing_reserve_packet_hash.clone(),
+            expires_at_height: 30,
+        }),
     );
     let pause_route = signed_asset_transaction_with_minimum_fee(
         &genesis,
@@ -7240,7 +7390,9 @@ operator: operator.clone(),
         assert_eq!(v2.redeem_capacity_used_atoms, 10);
         assert_eq!(v2.non_nav_spread_atoms, 3);
         assert_eq!(
-            v2.terminal_reservations.get(&reservation_id).map(String::as_str),
+            v2.terminal_reservations
+                .get(&reservation_id)
+                .map(String::as_str),
             Some(PFTL_UNISWAP_ORDER_STATUS_CONSUMED)
         );
     }
@@ -7487,8 +7639,7 @@ fn pftl_uniswap_v2_state_binds_directional_trust_capacity_and_non_nav_spread() {
             funding_sequence: None,
             route_schema_version: PFTL_UNISWAP_ROUTE_SCHEMA_V2,
             route_epoch: 1,
-            outbound_verification_class:
-                PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY.to_string(),
+            outbound_verification_class: PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY.to_string(),
             return_verification_class: PFTL_UNISWAP_TRUST_CLASS_BFT_CHECKPOINT.to_string(),
             primary_market_policy: policy,
             issue_capacity_used_atoms: 0,
@@ -7503,27 +7654,22 @@ fn pftl_uniswap_v2_state_binds_directional_trust_capacity_and_non_nav_spread() {
     route.validate().expect("valid governed v2 route");
     let baseline_hash = pftl_uniswap_route_state_hash(&route);
 
-    route
-        .v2
-        .as_mut()
-        .expect("v2")
-        .active_reservations
-        .insert(
-            "96".repeat(48),
-            PftlUniswapOrderReservationV2 {
-                reservation_id: "96".repeat(48),
-                subscriber: "bob".to_string(),
-                ethereum_recipient: "0x4444444444444444444444444444444444444444".to_string(),
-                route_epoch: 1,
-                policy_epoch: 1,
-                policy_hash,
-                mint_amount_atoms: 1_000_000_000_000,
-                max_settlement_value_atoms: 1_005_000_000_000,
-                created_at_height: 10,
-                expires_at_height: 20,
-                status: PFTL_UNISWAP_ORDER_STATUS_RESERVED.to_string(),
-            },
-        );
+    route.v2.as_mut().expect("v2").active_reservations.insert(
+        "96".repeat(48),
+        PftlUniswapOrderReservationV2 {
+            reservation_id: "96".repeat(48),
+            subscriber: "bob".to_string(),
+            ethereum_recipient: "0x4444444444444444444444444444444444444444".to_string(),
+            route_epoch: 1,
+            policy_epoch: 1,
+            policy_hash,
+            mint_amount_atoms: 1_000_000_000_000,
+            max_settlement_value_atoms: 1_005_000_000_000,
+            created_at_height: 10,
+            expires_at_height: 20,
+            status: PFTL_UNISWAP_ORDER_STATUS_RESERVED.to_string(),
+        },
+    );
     route.validate().expect("one maximum order fits");
     assert_ne!(baseline_hash, pftl_uniswap_route_state_hash(&route));
 
@@ -7624,12 +7770,9 @@ fn ar11_issued_asset_supply_counts_non_nav_spread_custody() {
         "settlement reserve and accumulated non-NAV spread are both live \
          settlement-asset custody"
     );
-    let historical_supply = super::issued_asset_supply_with_non_nav_spread(
-        &ledger,
-        &settlement_asset_id,
-        false,
-    )
-    .expect("historical supply without post-AR-11 spread custody");
+    let historical_supply =
+        super::issued_asset_supply_with_non_nav_spread(&ledger, &settlement_asset_id, false)
+            .expect("historical supply without post-AR-11 spread custody");
     assert_eq!(
         historical_supply, 896_246,
         "the identity-bound archive compatibility path reproduces pre-AR-11 supply"
@@ -7643,7 +7786,10 @@ fn ar11_issued_asset_supply_counts_non_nav_spread_custody() {
 /// 2026-08-03, where a 500_000-atom redemption was submitted against the
 /// production minimum order of 1_000_000 atoms.
 fn primary_redeem_source_fixture(source_mode: bool) {
-    let mut genesis = fixture_profile(Genesis::new_with_validator_count("postfiat-wan-devnet-2", 6));
+    let mut genesis = fixture_profile(Genesis::new_with_validator_count(
+        "postfiat-wan-devnet-2",
+        6,
+    ));
     genesis.consensus_v2_activation_height = Some(1);
     // The qualified reserve-proof fixture binds the deterministic qNAV asset
     // identity, so the issuer must use the same deterministic derivation as
@@ -7657,10 +7803,8 @@ fn primary_redeem_source_fixture(source_mode: bool) {
         "66".repeat(32),
     ))
     .expect("serialize deterministic AR-09 issuer derivation");
-    let issuer_digest = postfiat_crypto_provider::hash_bytes(
-        "postfiat.wallet.seed.v1",
-        &issuer_derivation_payload,
-    );
+    let issuer_digest =
+        postfiat_crypto_provider::hash_bytes("postfiat.wallet.seed.v1", &issuer_derivation_payload);
     let mut issuer_seed = [0_u8; 32];
     issuer_seed.copy_from_slice(&issuer_digest[..32]);
     let issuer_key = ml_dsa_65_keygen_from_seed(&issuer_seed);
@@ -7688,11 +7832,11 @@ fn primary_redeem_source_fixture(source_mode: bool) {
     ]);
 
     let submit = |ledger: &mut LedgerState,
-                      key: &postfiat_crypto_provider::MlDsa65KeyPair,
-                      address: &str,
-                      kind: &str,
-                      operation: AssetTransactionOperation,
-                      height: u64|
+                  key: &postfiat_crypto_provider::MlDsa65KeyPair,
+                  address: &str,
+                  kind: &str,
+                  operation: AssetTransactionOperation,
+                  height: u64|
      -> Receipt {
         let transaction = signed_asset_transaction_with_minimum_fee(
             &genesis,
@@ -7845,10 +7989,9 @@ fn primary_redeem_source_fixture(source_mode: bool) {
         include_str!("../testdata/nav-reserve-v1-qualified-proof-calldata.hex").trim(),
     )
     .expect("decode AR-09 qualification proof");
-    let reserve_public_values = hex_to_bytes(
-        include_str!("../testdata/nav-reserve-v1-qualified-public-values.hex").trim(),
-    )
-    .expect("decode AR-09 qualification public values");
+    let reserve_public_values =
+        hex_to_bytes(include_str!("../testdata/nav-reserve-v1-qualified-public-values.hex").trim())
+            .expect("decode AR-09 qualification public values");
     let receipt = submit(
         &mut ledger,
         &operator_key,
@@ -7991,83 +8134,172 @@ fn primary_redeem_source_fixture(source_mode: bool) {
 
     let mut source_id = None;
     if source_mode {
-        let family = ledger.asset_definition(&settlement_asset_id).unwrap().clone();
-        let available = family.max_supply.unwrap() - issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap();
+        let family = ledger
+            .asset_definition(&settlement_asset_id)
+            .unwrap()
+            .clone();
+        let available = family.max_supply.unwrap()
+            - issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap();
         let domain = "erc20_bridge_vault:1:0x1111111111111111111111111111111111111111:0x2222222222222222222222222222222222222222";
-        let mut bucket = VaultBridgeBucketState::new(settlement_asset_id.clone(), domain, "11".repeat(48), 24).unwrap();
+        let mut bucket =
+            VaultBridgeBucketState::new(settlement_asset_id.clone(), domain, "11".repeat(48), 24)
+                .unwrap();
         bucket.gross_receipt_atoms = available;
         bucket.counted_value_atoms = available;
         bucket.outstanding_vault_bridge_atoms = available;
-        let id = postfiat_types::pfusdc_source_series_id(&genesis.chain_id, &settlement_asset_id, 1,
-            "0x1111111111111111111111111111111111111111", "0x2222222222222222222222222222222222222222", 6, &bucket.policy_hash).unwrap();
-        let asset = AssetDefinition::new_source_series(&family, &id, &bucket.bucket_id, "Ethereum pfUSDC").unwrap();
+        let id = postfiat_types::pfusdc_source_series_id(
+            &genesis.chain_id,
+            &settlement_asset_id,
+            1,
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+            6,
+            &bucket.policy_hash,
+        )
+        .unwrap();
+        let asset =
+            AssetDefinition::new_source_series(&family, &id, &bucket.bucket_id, "Ethereum pfUSDC")
+                .unwrap();
         ledger.asset_definitions.push(asset);
-        let mut source_line = TrustLine::new(subscriber.clone(), family.issuer.clone(), id.clone(),100_000_000,0).unwrap();
+        let mut source_line = TrustLine::new(
+            subscriber.clone(),
+            family.issuer.clone(),
+            id.clone(),
+            100_000_000,
+            0,
+        )
+        .unwrap();
         source_line.balance = available;
         ledger.trustlines.push(source_line);
         ledger.vault_bridge_bucket_states.push(bucket);
         policy.policy_epoch = 2;
         policy.policy_hash = policy.computed_hash();
-        let receipt = submit(&mut ledger,&operator_key,&operator,
+        let receipt = submit(
+            &mut ledger,
+            &operator_key,
+            &operator,
             postfiat_types::PFTL_UNISWAP_ROUTE_EPOCH_ADVANCE_TRANSACTION_KIND,
-            AssetTransactionOperation::PftlUniswapRouteEpochAdvance(postfiat_types::PftlUniswapRouteEpochAdvanceOperation {
-                settlement_source_asset_ids: Some(vec![id.clone()]), operator:operator.clone(),route_id:route_id.clone(),prior_route_epoch:1,next_route_epoch:2,
-                next_route_config_digest:"c1".repeat(48),live_value_enabled:true,next_primary_market_policy:policy.clone(),
-            }),24);
-        assert!(receipt.accepted,"govern source: {receipt:?}");
+            AssetTransactionOperation::PftlUniswapRouteEpochAdvance(
+                postfiat_types::PftlUniswapRouteEpochAdvanceOperation {
+                    settlement_source_asset_ids: Some(vec![id.clone()]),
+                    operator: operator.clone(),
+                    route_id: route_id.clone(),
+                    prior_route_epoch: 1,
+                    next_route_epoch: 2,
+                    next_route_config_digest: "c1".repeat(48),
+                    live_value_enabled: true,
+                    next_primary_market_policy: policy.clone(),
+                },
+            ),
+            24,
+        );
+        assert!(receipt.accepted, "govern source: {receipt:?}");
         source_id = Some(id);
     }
-    let family_balance_before = ledger.trustline_for_account_asset(&subscriber,&settlement_asset_id).unwrap().balance;
-    let family_supply_before = issued_asset_family_supply(&ledger,&settlement_asset_id).unwrap();
+    let family_balance_before = ledger
+        .trustline_for_account_asset(&subscriber, &settlement_asset_id)
+        .unwrap()
+        .balance;
+    let family_supply_before = issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap();
     // Fund the route reserve and the holder's NAV balance through a real
     // subscription: 2_000_000 atoms at 7 settlement atoms per NAV atom.
     let reservation_id = "c2".repeat(48);
     if let Some(id) = &source_id {
         let reserve = |tag: &str| PftlUniswapOrderReserveOperation {
-            settlement_source_asset_id: Some(id.clone()), subscriber: subscriber.clone(),
-            route_id: route_id.clone(), reservation_id: tag.repeat(48),
+            settlement_source_asset_id: Some(id.clone()),
+            subscriber: subscriber.clone(),
+            route_id: route_id.clone(),
+            reservation_id: tag.repeat(48),
             ethereum_recipient: "0x4444444444444444444444444444444444444444".to_string(),
-            route_epoch: policy.policy_epoch, policy_epoch: policy.policy_epoch,
-            policy_hash: policy.policy_hash.clone(), mint_amount_atoms: 2_000_000,
-            max_settlement_value_atoms: 14_070_000, expires_at_height: 30,
+            route_epoch: policy.policy_epoch,
+            policy_epoch: policy.policy_epoch,
+            policy_hash: policy.policy_hash.clone(),
+            mint_amount_atoms: 2_000_000,
+            max_settlement_value_atoms: 14_070_000,
+            expires_at_height: 30,
         };
         // A failed debit must roll back the source escrow inserted before it.
-        let line = ledger.trustlines.iter().position(|l| l.account == subscriber && l.asset_id == *id).unwrap();
+        let line = ledger
+            .trustlines
+            .iter()
+            .position(|l| l.account == subscriber && l.asset_id == *id)
+            .unwrap();
         let balance = ledger.trustlines[line].balance;
         ledger.trustlines[line].balance = 0;
         let before = ledger.clone();
-        let receipt = submit(&mut ledger, &subscriber_key, &subscriber,
+        let receipt = submit(
+            &mut ledger,
+            &subscriber_key,
+            &subscriber,
             PFTL_UNISWAP_ORDER_RESERVE_TRANSACTION_KIND,
-            AssetTransactionOperation::PftlUniswapOrderReserve(reserve("a1")), 24);
-        assert!(!receipt.accepted, "insufficient source balance: {receipt:?}");
+            AssetTransactionOperation::PftlUniswapOrderReserve(reserve("a1")),
+            24,
+        );
+        assert!(
+            !receipt.accepted,
+            "insufficient source balance: {receipt:?}"
+        );
         assert_eq!(ledger, before);
         ledger.trustlines[line].balance = balance;
         // Disabling issuance cannot leave a new reservation behind.
         ledger.pftl_uniswap_source_custody[0].enabled_for_issue = false;
         let before = ledger.clone();
-        let receipt = submit(&mut ledger, &subscriber_key, &subscriber,
+        let receipt = submit(
+            &mut ledger,
+            &subscriber_key,
+            &subscriber,
             PFTL_UNISWAP_ORDER_RESERVE_TRANSACTION_KIND,
-            AssetTransactionOperation::PftlUniswapOrderReserve(reserve("a2")), 24);
+            AssetTransactionOperation::PftlUniswapOrderReserve(reserve("a2")),
+            24,
+        );
         assert_eq!(receipt.code, "pftl_source_not_governed");
         assert_eq!(ledger, before);
         ledger.pftl_uniswap_source_custody[0].enabled_for_issue = true;
         // Cancelled reservations return exactly the asset placed in custody.
-        let receipt = submit(&mut ledger, &subscriber_key, &subscriber,
+        let receipt = submit(
+            &mut ledger,
+            &subscriber_key,
+            &subscriber,
             PFTL_UNISWAP_ORDER_RESERVE_TRANSACTION_KIND,
-            AssetTransactionOperation::PftlUniswapOrderReserve(reserve("a3")), 24);
+            AssetTransactionOperation::PftlUniswapOrderReserve(reserve("a3")),
+            24,
+        );
         assert!(receipt.accepted, "source reserve: {receipt:?}");
-        assert_eq!(issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap(), family_supply_before);
+        assert_eq!(
+            issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap(),
+            family_supply_before
+        );
         ledger.validate_pftl_source_custody().unwrap();
-        let receipt = submit(&mut ledger, &subscriber_key, &subscriber,
+        let receipt = submit(
+            &mut ledger,
+            &subscriber_key,
+            &subscriber,
             postfiat_types::PFTL_UNISWAP_ORDER_RELEASE_TRANSACTION_KIND,
-            AssetTransactionOperation::PftlUniswapOrderRelease(postfiat_types::PftlUniswapOrderReleaseOperation {
-                releaser: subscriber.clone(), route_id: route_id.clone(), reservation_id: "a3".repeat(48),
-            }), 24);
+            AssetTransactionOperation::PftlUniswapOrderRelease(
+                postfiat_types::PftlUniswapOrderReleaseOperation {
+                    releaser: subscriber.clone(),
+                    route_id: route_id.clone(),
+                    reservation_id: "a3".repeat(48),
+                },
+            ),
+            24,
+        );
         assert!(receipt.accepted, "source refund: {receipt:?}");
         assert_eq!(ledger.trustlines[line].balance, balance);
-        assert_eq!(issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap(), family_supply_before);
-        assert_eq!(ledger.trustline_for_account_asset(&subscriber, &settlement_asset_id).unwrap().balance, family_balance_before);
-        assert!(ledger.pftl_uniswap_source_custody[0].reservation_escrows.is_empty());
+        assert_eq!(
+            issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap(),
+            family_supply_before
+        );
+        assert_eq!(
+            ledger
+                .trustline_for_account_asset(&subscriber, &settlement_asset_id)
+                .unwrap()
+                .balance,
+            family_balance_before
+        );
+        assert!(ledger.pftl_uniswap_source_custody[0]
+            .reservation_escrows
+            .is_empty());
     }
     let receipt = submit(
         &mut ledger,
@@ -8127,31 +8359,30 @@ fn primary_redeem_source_fixture(source_mode: bool) {
         expires_at_height: 100,
     };
 
-    let expect_policy_mismatch = |ledger: &mut LedgerState,
-                                      label: &str,
-                                      operation: PftlUniswapPrimaryRedeemOperation| {
-        let before = ledger.clone();
-        let transaction = signed_asset_transaction_with_minimum_fee(
-            &genesis,
-            ledger,
-            &subscriber_key,
-            PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
-            ledger.account(&subscriber).expect("subscriber").sequence + 1,
-            AssetTransactionOperation::PftlUniswapPrimaryRedeem(operation),
-        );
-        let receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
-            &genesis,
-            ledger,
-            &transaction,
-            26,
-        );
-        assert!(!receipt.accepted, "{label}: {receipt:?}");
-        assert_eq!(
-            receipt.code, "pftl_uniswap_redemption_policy_mismatch",
-            "{label}: {receipt:?}"
-        );
-        assert_eq!(*ledger, before, "{label}: rejection must not mutate state");
-    };
+    let expect_policy_mismatch =
+        |ledger: &mut LedgerState, label: &str, operation: PftlUniswapPrimaryRedeemOperation| {
+            let before = ledger.clone();
+            let transaction = signed_asset_transaction_with_minimum_fee(
+                &genesis,
+                ledger,
+                &subscriber_key,
+                PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
+                ledger.account(&subscriber).expect("subscriber").sequence + 1,
+                AssetTransactionOperation::PftlUniswapPrimaryRedeem(operation),
+            );
+            let receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
+                &genesis,
+                ledger,
+                &transaction,
+                26,
+            );
+            assert!(!receipt.accepted, "{label}: {receipt:?}");
+            assert_eq!(
+                receipt.code, "pftl_uniswap_redemption_policy_mismatch",
+                "{label}: {receipt:?}"
+            );
+            assert_eq!(*ledger, before, "{label}: rejection must not mutate state");
+        };
 
     // Retry-6 reproduction: 500_000 atoms is below the production minimum
     // order of 1_000_000 atoms and must fail closed.
@@ -8181,22 +8412,40 @@ fn primary_redeem_source_fixture(source_mode: bool) {
     expect_policy_mismatch(&mut ledger, "expired redemption", expired);
 
     if let Some(id) = &source_id {
-        assert_eq!(issued_asset_family_supply(&ledger,&settlement_asset_id).unwrap(),family_supply_before);
-        assert_eq!(ledger.trustline_for_account_asset(&subscriber,&settlement_asset_id).unwrap().balance,family_balance_before);
+        assert_eq!(
+            issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap(),
+            family_supply_before
+        );
+        assert_eq!(
+            ledger
+                .trustline_for_account_asset(&subscriber, &settlement_asset_id)
+                .unwrap()
+                .balance,
+            family_balance_before
+        );
         ledger.validate_pftl_source_custody().unwrap();
         let source = &ledger.pftl_uniswap_source_custody[0];
-        assert_eq!(source.principal_atoms,14_000_000);
-        assert_eq!(source.spread_atoms,70_000);
+        assert_eq!(source.principal_atoms, 14_000_000);
+        assert_eq!(source.spread_atoms, 70_000);
         assert!(source.reservation_escrows.is_empty());
-        assert_eq!(source.asset_id,*id);
+        assert_eq!(source.asset_id, *id);
         let before = ledger.clone();
         let mut pooled = valid_redeem("ee".repeat(32));
         pooled.settlement_source_asset_id = None;
-        let receipt = submit(&mut ledger,&subscriber_key,&subscriber,PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
-            AssetTransactionOperation::PftlUniswapPrimaryRedeem(pooled),26);
-        assert!(!receipt.accepted,"pooled redemption must not drain source reserves");
-        assert_eq!(receipt.code,"pftl_legacy_reserve_unavailable");
-        assert_eq!(ledger,before);
+        let receipt = submit(
+            &mut ledger,
+            &subscriber_key,
+            &subscriber,
+            PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
+            AssetTransactionOperation::PftlUniswapPrimaryRedeem(pooled),
+            26,
+        );
+        assert!(
+            !receipt.accepted,
+            "pooled redemption must not drain source reserves"
+        );
+        assert_eq!(receipt.code, "pftl_legacy_reserve_unavailable");
+        assert_eq!(ledger, before);
     }
     if source_mode {
         ledger.pftl_uniswap_source_custody[0].enabled_for_issue = false;
@@ -8218,7 +8467,10 @@ fn primary_redeem_source_fixture(source_mode: bool) {
         &transaction,
         26,
     );
-    assert!(receipt.accepted, "valid production-shaped redeem: {receipt:?}");
+    assert!(
+        receipt.accepted,
+        "valid production-shaped redeem: {receipt:?}"
+    );
     {
         let route = ledger.pftl_uniswap_route(&route_id).expect("AR-09 route");
         let v2 = route.v2.as_ref().expect("v2 state");
@@ -8227,12 +8479,21 @@ fn primary_redeem_source_fixture(source_mode: bool) {
     }
 
     if source_mode {
-        assert_eq!(issued_asset_family_supply(&ledger,&settlement_asset_id).unwrap(),family_supply_before);
-        assert_eq!(ledger.trustline_for_account_asset(&subscriber,&settlement_asset_id).unwrap().balance,family_balance_before);
+        assert_eq!(
+            issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap(),
+            family_supply_before
+        );
+        assert_eq!(
+            ledger
+                .trustline_for_account_asset(&subscriber, &settlement_asset_id)
+                .unwrap()
+                .balance,
+            family_balance_before
+        );
         ledger.validate_pftl_source_custody().unwrap();
-        let row=&ledger.pftl_uniswap_source_custody[0];
-        assert_eq!(row.principal_atoms,7_000_000);
-        assert_eq!(row.spread_atoms,73_500);
+        let row = &ledger.pftl_uniswap_source_custody[0];
+        assert_eq!(row.principal_atoms, 7_000_000);
+        assert_eq!(row.spread_atoms, 73_500);
     }
     // Nonce replay of the accepted redemption must fail closed.
     expect_policy_mismatch(&mut ledger, "nonce replay", valid_redeem(accepted_nonce));
@@ -8389,21 +8650,19 @@ fn ar01_pfusdc_reserve_account_identity_and_balance_matches_production_fixture()
         &observer_key,
         &observer,
         VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND,
-        AssetTransactionOperation::VaultBridgeDepositPropose(
-            VaultBridgeDepositProposeOperation {
-                proposer: observer.clone(),
-                asset_id: asset_id.clone(),
-                evidence_root: evidence_root.clone(),
-                evidence: evidence.clone(),
-                policy_hash: policy_hash.clone(),
-                source_proof_kind: String::new(),
-                source_proof_hash: String::new(),
-                source_public_values_hash: String::new(),
-                source_proof_bytes: Vec::new(),
-                source_public_values: Vec::new(),
-                expires_at_height: 1_000,
-            },
-        ),
+        AssetTransactionOperation::VaultBridgeDepositPropose(VaultBridgeDepositProposeOperation {
+            proposer: observer.clone(),
+            asset_id: asset_id.clone(),
+            evidence_root: evidence_root.clone(),
+            evidence: evidence.clone(),
+            policy_hash: policy_hash.clone(),
+            source_proof_kind: String::new(),
+            source_proof_hash: String::new(),
+            source_public_values_hash: String::new(),
+            source_proof_bytes: Vec::new(),
+            source_public_values: Vec::new(),
+            expires_at_height: 1_000,
+        }),
         5,
     );
     assert!(receipt.accepted, "{receipt:?}");
@@ -8416,16 +8675,14 @@ fn ar01_pfusdc_reserve_account_identity_and_balance_matches_production_fixture()
         &observer_key,
         &observer,
         VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND,
-        AssetTransactionOperation::VaultBridgeDepositAttest(
-            VaultBridgeDepositAttestOperation {
-                attestor: observer.clone(),
-                asset_id: asset_id.clone(),
-                evidence_root: evidence_root.clone(),
-                pass: true,
-                observation_root,
-                observation: Some(observation),
-            },
-        ),
+        AssetTransactionOperation::VaultBridgeDepositAttest(VaultBridgeDepositAttestOperation {
+            attestor: observer.clone(),
+            asset_id: asset_id.clone(),
+            evidence_root: evidence_root.clone(),
+            pass: true,
+            observation_root,
+            observation: Some(observation),
+        }),
         6,
     );
     assert!(receipt.accepted, "{receipt:?}");
@@ -8561,7 +8818,9 @@ fn ar01_pfusdc_reserve_account_identity_and_balance_matches_production_fixture()
         11,
     );
     assert!(receipt.accepted, "{receipt:?}");
-    let finalized = ledger.nav_asset(&asset_id).expect("finalized pfUSDC NAV asset");
+    let finalized = ledger
+        .nav_asset(&asset_id)
+        .expect("finalized pfUSDC NAV asset");
     assert_eq!(finalized.finalized_reserve_packet_hash, reserve_packet_hash);
     assert_eq!(finalized.circulating_supply, deposit_amount);
 }
@@ -8769,10 +9028,7 @@ fn ar05_active_export_entitlement_blocks_route_epoch_advance_until_closed() {
         settlement_reserve_atoms: 0,
         primary_subscription_nonces: std::collections::BTreeMap::new(),
         export_packets: std::collections::BTreeMap::from([(packet_hash.clone(), export_packet)]),
-        export_nonces: std::collections::BTreeMap::from([(
-            "b6".repeat(32),
-            packet_hash.clone(),
-        )]),
+        export_nonces: std::collections::BTreeMap::from([("b6".repeat(32), packet_hash.clone())]),
         return_imports: std::collections::BTreeMap::new(),
         paused: false,
         v2: Some(PftlUniswapRouteV2State {
@@ -8801,8 +9057,8 @@ fn ar05_active_export_entitlement_blocks_route_epoch_advance_until_closed() {
     next_policy.policy_epoch = 2;
     next_policy.policy_hash = next_policy.computed_hash();
     let epoch_advance = PftlUniswapRouteEpochAdvanceOperation {
-                settlement_source_asset_ids: None,
-operator: operator.clone(),
+        settlement_source_asset_ids: None,
+        operator: operator.clone(),
         route_id: route_id.clone(),
         prior_route_epoch: 1,
         next_route_epoch: 2,
@@ -8819,7 +9075,10 @@ operator: operator.clone(),
         AssetTransactionOperation::PftlUniswapRouteEpochAdvance(epoch_advance.clone()),
         6,
     );
-    assert!(!receipt.accepted, "active entitlement must block epoch advance");
+    assert!(
+        !receipt.accepted,
+        "active entitlement must block epoch advance"
+    );
     assert_eq!(receipt.code, "pftl_uniswap_route_epoch_advance_blocked");
     assert_eq!(ledger, before_blocked);
 
@@ -9015,13 +9274,19 @@ fn ar06_duplicate_submission_returns_typed_admission_or_finalized_rejection() {
         .account(&issuer)
         .expect("AR-06 issuer after original")
         .sequence;
-    let supply_after_original = issued_asset_supply(&ledger, &asset_id)
-        .expect("AR-06 issued supply after original");
+    let supply_after_original =
+        issued_asset_supply(&ledger, &asset_id).expect("AR-06 issued supply after original");
 
     let duplicate = execute_asset_transaction(&genesis, &mut ledger, &reserve_submit, 4);
-    assert!(!duplicate.accepted, "duplicate replay must never report success");
+    assert!(
+        !duplicate.accepted,
+        "duplicate replay must never report success"
+    );
     assert_eq!(duplicate.code, "bad_sequence");
-    assert_eq!(ledger, state_after_original, "typed admission rejection must not mutate state");
+    assert_eq!(
+        ledger, state_after_original,
+        "typed admission rejection must not mutate state"
+    );
     assert_eq!(
         ledger
             .nav_reserve_packets
@@ -9086,8 +9351,7 @@ fn ar06_duplicate_submission_returns_typed_admission_or_finalized_rejection() {
         "finalized duplicate must retain exactly one original packet effect"
     );
     assert_eq!(
-        issued_asset_supply(&ledger, &asset_id)
-            .expect("AR-06 supply after finalized rejection"),
+        issued_asset_supply(&ledger, &asset_id).expect("AR-06 supply after finalized rejection"),
         supply_after_original,
         "finalized duplicate must not drift supply"
     );
@@ -9102,7 +9366,10 @@ struct Ar07ReserveFixture {
 }
 
 fn ar07_reserve_fixture() -> Ar07ReserveFixture {
-    let mut genesis = fixture_profile(Genesis::new_with_validator_count("postfiat-wan-devnet-2", 6));
+    let mut genesis = fixture_profile(Genesis::new_with_validator_count(
+        "postfiat-wan-devnet-2",
+        6,
+    ));
     genesis.consensus_v2_activation_height = Some(1);
     let issuer_derivation_payload = serde_json::to_vec(&(
         "postfiat.wallet.seed.v1",
@@ -9113,10 +9380,8 @@ fn ar07_reserve_fixture() -> Ar07ReserveFixture {
         "66".repeat(32),
     ))
     .expect("serialize deterministic AR-07 issuer derivation");
-    let issuer_digest = postfiat_crypto_provider::hash_bytes(
-        "postfiat.wallet.seed.v1",
-        &issuer_derivation_payload,
-    );
+    let issuer_digest =
+        postfiat_crypto_provider::hash_bytes("postfiat.wallet.seed.v1", &issuer_derivation_payload);
     let mut issuer_seed = [0_u8; 32];
     issuer_seed.copy_from_slice(&issuer_digest[..32]);
     let issuer_key = ml_dsa_65_keygen_from_seed(&issuer_seed);
@@ -9251,10 +9516,9 @@ fn ar07_reserve_fixture() -> Ar07ReserveFixture {
         include_str!("../testdata/nav-reserve-v1-qualified-proof-calldata.hex").trim(),
     )
     .expect("decode AR-07 proof");
-    let public_values = hex_to_bytes(
-        include_str!("../testdata/nav-reserve-v1-qualified-public-values.hex").trim(),
-    )
-    .expect("decode AR-07 public values");
+    let public_values =
+        hex_to_bytes(include_str!("../testdata/nav-reserve-v1-qualified-public-values.hex").trim())
+            .expect("decode AR-07 public values");
     let operation = NavReserveSubmitOperation {
         source_provenance: Vec::new(),
         issuer,
@@ -9346,9 +9610,7 @@ fn ar07_wrong_profile_fails_closed() {
     assert_eq!(fixture.ledger, before);
 }
 
-fn ar07_supply_nav_context_operation(
-    fixture: &Ar07ReserveFixture,
-) -> NavReserveSubmitOperation {
+fn ar07_supply_nav_context_operation(fixture: &Ar07ReserveFixture) -> NavReserveSubmitOperation {
     let mut operation = fixture.operation.clone();
     operation.circulating_supply = 1;
     operation.nav_per_unit = 1_100_000_000;
@@ -9586,9 +9848,15 @@ fn arc_non_admission_and_claim_are_mutually_exclusive_after_multiple_rotations()
     skipped.arc_finality_states[0].authenticated_headers.clear();
     let before = skipped.clone();
     assert_eq!(
-        apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut skipped, &propose, 11, rules)
-            .unwrap_err()
-            .0,
+        apply_vault_bridge_deposit_propose_with_genesis(
+            &genesis,
+            &mut skipped,
+            &propose,
+            11,
+            rules
+        )
+        .unwrap_err()
+        .0,
         "pfusdc_arc_finality_state_rejected"
     );
     assert_eq!(skipped, before);

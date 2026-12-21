@@ -83,7 +83,11 @@ pub fn external_lane_committee_binding(lane_id: &str, epoch: u64, root: &[u8; 48
 
 /// The committee move kind of `lane_id` to the committee of `epoch` and
 /// `root`; its amendment value is `epoch`.
-pub fn external_lane_committee_amendment_kind(lane_id: &str, epoch: u64, root: &[u8; 48]) -> String {
+pub fn external_lane_committee_amendment_kind(
+    lane_id: &str,
+    epoch: u64,
+    root: &[u8; 48],
+) -> String {
     format!(
         "{GOVERNANCE_KIND_EXTERNAL_LANE_COMMITTEE_EPOCH_PREFIX_V1}:{lane_id}:{}",
         external_lane_committee_binding(lane_id, epoch, root)
@@ -118,15 +122,14 @@ pub fn external_lane_release_cap_amendment_lane(kind: &str) -> Option<&str> {
 pub fn external_lane_amendment_refusal(kind: &str, value: u32) -> Option<(&'static str, String)> {
     let family = kind.split(':').next()?;
     if family == GOVERNANCE_KIND_EXTERNAL_LANE_COMMITTEE_EPOCH_PREFIX_V1 {
-        let well_formed = external_lane_committee_amendment_parts(kind).is_some_and(
-            |(lane_id, binding)| {
+        let well_formed =
+            external_lane_committee_amendment_parts(kind).is_some_and(|(lane_id, binding)| {
                 validate_external_lane_id(lane_id).is_ok()
                     && binding.len() == EXTERNAL_LANE_COMMITTEE_ROOT_HEX_LEN
                     && binding
                         .bytes()
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            },
-        );
+            });
         return (!well_formed).then(|| {
             (
                 EXTERNAL_LANE_COMMITTEE_MOVE_INVALID,
@@ -175,9 +178,7 @@ pub const EXTERNAL_LANE_COMMITTEE_MOVE_SLOT_INVALID: &str =
 
 /// The governed lane amendment `kind` names, `None` for any other kind:
 /// its lane, its label, and its lane, authority and slot refusal codes.
-fn governed_lane_amendment(
-    kind: &str,
-) -> Option<(&str, &'static str, [&'static str; 3])> {
+fn governed_lane_amendment(kind: &str) -> Option<(&str, &'static str, [&'static str; 3])> {
     if let Some(lane_id) = external_lane_release_cap_amendment_lane(kind) {
         return Some((
             lane_id,
@@ -235,7 +236,10 @@ pub fn external_lane_amendment_authority_refusal(
     let validators = active_validators.unwrap_or(&amendment.validators);
     let threshold = external_lane_amendment_threshold(validators.len());
     if amendment.validators != validators {
-        return Some((code, format!("{label} must declare the active validator set")));
+        return Some((
+            code,
+            format!("{label} must declare the active validator set"),
+        ));
     }
     // `support.len()` alone is compared with the threshold: distinct in-set
     // support is enforced by the set equality above and by the
@@ -266,7 +270,9 @@ pub fn external_lane_amendment_slot_refusal(
     .then(|| {
         (
             code,
-            format!("{label} must name its proposal slot as its activation height and not be paused"),
+            format!(
+                "{label} must name its proposal slot as its activation height and not be paused"
+            ),
         )
     })
 }
@@ -679,17 +685,16 @@ impl ExternalLaneCommittees {
 
     /// The committee the lane at `lane_index` requires at `height`.
     pub fn selector_at(&self, lane_index: usize, height: u64) -> ExternalLaneCommitteeSelector {
-        self.rules
-            .get(lane_index)
-            .copied()
-            .flatten()
-            .map_or(ExternalLaneCommitteeSelector::Genesis, |rule| {
+        self.rules.get(lane_index).copied().flatten().map_or(
+            ExternalLaneCommitteeSelector::Genesis,
+            |rule| {
                 if height >= rule.from_height {
                     rule.after
                 } else {
                     rule.before
                 }
-            })
+            },
+        )
     }
 }
 
@@ -719,7 +724,9 @@ pub fn external_lane_committee_epoch_refusal(
     let Some(lane) = genesis_lanes.iter().find(|lane| lane.id == lane_id) else {
         return Some((
             EXTERNAL_LANE_NOT_CONFIGURED,
-            format!("committee move names external lane `{lane_id}`, which genesis never configured"),
+            format!(
+                "committee move names external lane `{lane_id}`, which genesis never configured"
+            ),
         ));
     };
     let epoch = u64::from(value);
@@ -758,10 +765,16 @@ pub fn external_lane_committee_move_refusal(
         return Some(refusal);
     }
     let (lane_id, binding) = external_lane_committee_amendment_parts(kind)?;
-    if !ledger.external_lanes.iter().any(|lane| lane.lane_id == lane_id) {
+    if !ledger
+        .external_lanes
+        .iter()
+        .any(|lane| lane.lane_id == lane_id)
+    {
         return Some((
             EXTERNAL_LANE_NOT_CONFIGURED,
-            format!("committee move names external lane `{lane_id}`, which genesis never configured"),
+            format!(
+                "committee move names external lane `{lane_id}`, which genesis never configured"
+            ),
         ));
     }
     let epoch = u64::from(value);
@@ -786,7 +799,9 @@ pub fn external_lane_committee_move_refusal(
     if !current {
         return Some((
             EXTERNAL_LANE_COMMITTEE_NOT_CURRENT,
-            format!("committee epoch {epoch} must be the newest registered committee and not fenced"),
+            format!(
+                "committee epoch {epoch} must be the newest registered committee and not fenced"
+            ),
         ));
     }
     external_lane_committee_epoch_refusal(genesis_lanes, committed, kind, value)
@@ -856,16 +871,18 @@ impl GenesisExternalLane {
             .max()
             .unwrap_or(0);
         let selector = |schedule: ExternalLaneCommitteeSchedule| {
-            schedule.active.map_or(ExternalLaneCommitteeSelector::Genesis, |change| {
-                ExternalLaneCommitteeSelector::Moved {
-                    epoch: change.committee_epoch,
-                    // Fail closed: a committed binding is 96 lowercase hex
-                    // digits (`external_lane_amendment_refusal`); one that did
-                    // not parse would become the all-zero binding, which no
-                    // committee root hashes to, so every release is refused.
-                    binding: lane_hex_bytes::<48>(&change.binding).unwrap_or([0; 48]),
-                }
-            })
+            schedule
+                .active
+                .map_or(ExternalLaneCommitteeSelector::Genesis, |change| {
+                    ExternalLaneCommitteeSelector::Moved {
+                        epoch: change.committee_epoch,
+                        // Fail closed: a committed binding is 96 lowercase hex
+                        // digits (`external_lane_amendment_refusal`); one that did
+                        // not parse would become the all-zero binding, which no
+                        // committee root hashes to, so every release is refused.
+                        binding: lane_hex_bytes::<48>(&change.binding).unwrap_or([0; 48]),
+                    }
+                })
         };
         ExternalLaneCommitteeRule {
             before: selector(self.committee_schedule_at(amendments, last)),
@@ -1522,7 +1539,10 @@ impl ExternalLaneState {
         }
         for (field, root) in [
             ("export_history_root", &self.export_history_root),
-            ("pruned_export_history_root", &self.pruned_export_history_root),
+            (
+                "pruned_export_history_root",
+                &self.pruned_export_history_root,
+            ),
         ] {
             if let Some(root) = root {
                 validate_lane_hex(field, root, EXTERNAL_LANE_RELEASE_HISTORY_ROOT_HEX_LEN)?;
@@ -1610,8 +1630,7 @@ impl ExternalLaneState {
             // stores its latest release. The pruned atoms are checked by the
             // exact sum below, the pruned count by the nonce count and the
             // pruned root by the chain to `release_history_root`.
-            self.pruned_release_history_root.is_some()
-                && !self.releases.is_empty()
+            self.pruned_release_history_root.is_some() && !self.releases.is_empty()
         };
         if !pruned_fields_consistent {
             return Err(format!(
@@ -1632,7 +1651,10 @@ impl ExternalLaneState {
                 ));
             }
             released = released.checked_add(record.amount_atoms).ok_or_else(|| {
-                format!("external lane `{}` recorded releases overflow", self.lane_id)
+                format!(
+                    "external lane `{}` recorded releases overflow",
+                    self.lane_id
+                )
             })?;
         }
         if pruned == 0 && nonces != self.released_lock_nonces {
@@ -1690,7 +1712,6 @@ impl ExternalLaneState {
         cap_amendments: &[ExternalLaneReleaseCapAmendment],
         committee_amendments: &[ExternalLaneCommitteeAmendment],
     ) -> Result<(), String> {
-
         self.validate()?;
         self.validate_recorded_releases()?;
         self.validate_recorded_exports()?;
@@ -1791,7 +1812,13 @@ impl ExternalLaneState {
         amount_atoms: u64,
         height: u64,
     ) -> Result<(), (&'static str, String)> {
-        self.check_release_capped(lane, lock_nonce, amount_atoms, height, lane.window_cap_atoms())
+        self.check_release_capped(
+            lane,
+            lock_nonce,
+            amount_atoms,
+            height,
+            lane.window_cap_atoms(),
+        )
     }
 
     /// [`Self::check_release`] under a window cap of `cap_atoms`, the cap a
@@ -1846,19 +1873,25 @@ impl ExternalLaneState {
         }
         // Net form of design section 4: the new released total, less the
         // exported atoms, stays within the reserve.
-        let released = self.released_atoms.checked_add(amount_atoms).ok_or_else(|| {
-            (
-                EXTERNAL_LANE_COUNTER_OVERFLOW,
-                format!(
-                    "external lane `{}` released atoms overflow with {amount_atoms} more",
-                    self.lane_id
-                ),
-            )
-        })?;
+        let released = self
+            .released_atoms
+            .checked_add(amount_atoms)
+            .ok_or_else(|| {
+                (
+                    EXTERNAL_LANE_COUNTER_OVERFLOW,
+                    format!(
+                        "external lane `{}` released atoms overflow with {amount_atoms} more",
+                        self.lane_id
+                    ),
+                )
+            })?;
         let net_released = released.checked_sub(self.exported_atoms).ok_or_else(|| {
             (
                 EXTERNAL_LANE_STATE_CORRUPT,
-                format!("external lane `{}` exported above its releases", self.lane_id),
+                format!(
+                    "external lane `{}` exported above its releases",
+                    self.lane_id
+                ),
             )
         })?;
         if net_released > self.reserved_atoms {
@@ -1959,8 +1992,9 @@ impl ExternalLaneState {
             cap,
             max_records,
         )?;
-        let root = external_lane_release_history_root(self.release_history_root.as_deref(), &record)
-            .map_err(|error| (EXTERNAL_LANE_PROOF_INVALID, error))?;
+        let root =
+            external_lane_release_history_root(self.release_history_root.as_deref(), &record)
+                .map_err(|error| (EXTERNAL_LANE_PROOF_INVALID, error))?;
         let window_index = lane.window_index_at(record.released_at_height);
         let prune = self
             .release_prune(lane, record.released_at_height, window_index)
@@ -1993,7 +2027,12 @@ impl ExternalLaneState {
         amount_atoms: u64,
         height: u64,
     ) -> Result<(), (&'static str, String)> {
-        self.check_export_within(lane, amount_atoms, height, EXTERNAL_LANE_MAX_RELEASE_RECORDS)
+        self.check_export_within(
+            lane,
+            amount_atoms,
+            height,
+            EXTERNAL_LANE_MAX_RELEASE_RECORDS,
+        )
     }
 
     fn check_export_within(
@@ -2091,7 +2130,12 @@ impl ExternalLaneState {
         packet: ExternalLaneExportPacket,
         max_records: usize,
     ) -> Result<(), (&'static str, String)> {
-        self.check_export_within(lane, packet.amount_atoms, packet.exported_at_height, max_records)?;
+        self.check_export_within(
+            lane,
+            packet.amount_atoms,
+            packet.exported_at_height,
+            max_records,
+        )?;
         if packet.lane_id != self.lane_id || packet.export_nonce != self.next_export_nonce {
             return Err((
                 EXTERNAL_LANE_STATE_CORRUPT,
