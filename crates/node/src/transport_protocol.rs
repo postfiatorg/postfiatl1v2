@@ -188,7 +188,10 @@ fn open_link_key_file(path: &Path) -> Result<(std::fs::File, Option<LinkKeyFileI
         .metadata()
         .map_err(|error| format!("link key inspect `{}` failed: {error}", path.display()))?;
     if !m.is_file() {
-        return Err(format!("link key `{}` is not a regular file", path.display()));
+        return Err(format!(
+            "link key `{}` is not a regular file",
+            path.display()
+        ));
     }
     let mode = m.permissions().mode() & 0o777;
     if mode != 0o600 {
@@ -240,7 +243,8 @@ thread_local! {
 const LINK_KEY_CACHE_ENTRIES: usize = 8;
 
 #[cfg(feature = "new-devnet-accounts")]
-pub(super) type LinkKeyCache = BTreeMap<(PathBuf, String), (LinkKeyFileIdentity, Arc<CachedLinkKey>)>;
+pub(super) type LinkKeyCache =
+    BTreeMap<(PathBuf, String), (LinkKeyFileIdentity, Arc<CachedLinkKey>)>;
 
 #[cfg(feature = "new-devnet-accounts")]
 fn link_key_cache() -> std::sync::MutexGuard<'static, LinkKeyCache> {
@@ -250,7 +254,8 @@ fn link_key_cache() -> std::sync::MutexGuard<'static, LinkKeyCache> {
     #[cfg(not(test))]
     let cache = &CACHE;
     cache
-        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(all(test, feature = "new-devnet-accounts"))]
@@ -312,7 +317,8 @@ fn load_link_signing_key(
             .entry(path.to_path_buf())
             .or_default() += 1;
     }
-    let raw = read_bounded_transport_handle(file, path, MAX_TRANSPORT_LOCAL_JSON_BYTES, "link key")?;
+    let raw =
+        read_bounded_transport_handle(file, path, MAX_TRANSPORT_LOCAL_JSON_BYTES, "link key")?;
     let keys: ValidatorKeyFile = serde_json::from_str(&raw)
         .map_err(|error| format!("link key parse `{}` failed: {error}", path.display()))?;
     let record = transport_validator_key_record(&keys, signer)?;
@@ -610,10 +616,9 @@ pub(super) fn sign_transport_envelope_auth(
                 key.public_key_hex,
                 {
                     super::validator_loop::send_path::signature_may_start()?;
-                    socket
-                        .sign(signer, context, &message)
+                    socket.sign(signer, context, &message)
                 }
-                    .map_err(|e| e.to_string())?,
+                .map_err(|e| e.to_string())?,
             )
         } else {
             let path = data_dir.join("validator_link_keys.json");
@@ -1964,6 +1969,15 @@ pub(super) fn active_transport_targets(
 ) -> Result<Vec<String>, String> {
     let active_validators = active_validator_ids_for_block(data_dir, block_height)
         .map_err(|error| format!("{context} active validator read failed: {error}"))?;
+    targets_for_validators(topology, local_status, active_validators, context)
+}
+
+pub(super) fn targets_for_validators(
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    active_validators: Vec<String>,
+    context: &str,
+) -> Result<Vec<String>, String> {
     if !active_validators
         .iter()
         .any(|validator| validator == &local_status.node_id)
@@ -2505,7 +2519,10 @@ pub(super) fn validate_transport_block_vote_response(
     topology: &NetworkTopology,
     local_status: &StatusReport,
     to: &str,
-    envelope: &TransportBlockVoteRequestEnvelope,
+    frame: &FramedMessage,
+    block_height: u64,
+    view: u64,
+    consensus_v2: Option<&TransportConsensusV2VoteRequest>,
 ) -> Result<(), String> {
     if response.schema != TRANSPORT_BLOCK_VOTE_RESPONSE_SCHEMA {
         return Err(format!(
@@ -2519,19 +2536,14 @@ pub(super) fn validate_transport_block_vote_response(
     if response.from != to || response.to != local_status.node_id {
         return Err("transport block vote response route mismatch".to_string());
     }
-    if response.message_id != envelope.frame.message_id
-        || response.payload_hash != envelope.frame.payload_hash
-    {
+    if response.message_id != frame.message_id || response.payload_hash != frame.payload_hash {
         return Err("transport block vote response message mismatch".to_string());
     }
-    if response.block_height != envelope.block_height || response.view != envelope.view {
+    if response.block_height != block_height || response.view != view {
         return Err("transport block vote response round mismatch".into());
     }
     if profile {
-        if response.vote.is_some()
-            || !response.vote_file.is_empty()
-            || envelope.consensus_v2.is_none()
-        {
+        if response.vote.is_some() || !response.vote_file.is_empty() || consensus_v2.is_none() {
             return Err("profile vote response requires only a V2 vote".into());
         }
     } else {
@@ -2539,12 +2551,10 @@ pub(super) fn validate_transport_block_vote_response(
             .vote
             .as_ref()
             .ok_or("missing block certificate vote")?;
-        if response.block_height != envelope.block_height
-            || vote.block_height != envelope.block_height
-        {
+        if response.block_height != block_height || vote.block_height != block_height {
             return Err("transport block vote response height mismatch".to_string());
         }
-        if response.view != envelope.view || vote.view != envelope.view {
+        if response.view != view || vote.view != view {
             return Err("transport block vote response view mismatch".to_string());
         }
         if vote.chain_id != local_status.chain_id
@@ -2569,10 +2579,7 @@ pub(super) fn validate_transport_block_vote_response(
             return Err("transport block vote response vote validator mismatch".to_string());
         }
     }
-    match (
-        envelope.consensus_v2.as_ref(),
-        response.consensus_v2_vote.as_ref(),
-    ) {
+    match (consensus_v2, response.consensus_v2_vote.as_ref()) {
         (None, None) => {}
         (Some(request), Some(vote))
             if vote.validator == to
