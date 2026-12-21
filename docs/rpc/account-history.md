@@ -58,6 +58,16 @@ owner's. The owner's balance does not change at a finish, so the finish does
 not appear in the owner's history. An owner watches `account_escrows` or
 `escrow_info` for the escrow's end.
 
+On root-account chains an accepted Solana USDC deposit proof keeps its
+submitter row and adds a `solana_deposit` row for each credit. Its
+`tx_role` is `bridge_credit`, `from` is `solana`, `to` is the recipient and
+`amount` is in millionths of USDC. The journal does not carry the series ID.
+The credit has zero fee and sequence. Use `tx_id` and the zero-based journal
+`fill_index` to distinguish credits, including multiple credits to one
+recipient. Rejected proofs and held receipts produce no credit.
+A `vault_bridge_burn_to_redeem` with a Solana destination carries
+`tx_role` `solana_withdrawal`. Acceptance confirms the burn only.
+
 Every row carries `accepted` and `receipt_code` from the receipt. A row with
 `accepted: false` did not transfer its `amount`; a `tec_` receipt may still
 have charged its fee (see below). Credit a deposit only from a row with
@@ -233,10 +243,10 @@ postfiat-node account-tx-index-build --data-dir <validator-data>
 The build extends a current index from its tip, or rebuilds it from every
 retained block when it cannot be extended.
 
-At `d288ff67`, schema `postfiat-account-tx-index-v6` adds confirmed FastPay v3
-effects to the v5 public PQ payment rows. It retains the
+Schema `postfiat-account-tx-index-v7` adds Solana credits and withdrawal roles to
+the v6 confirmed FastPay v3 and v5 public PQ payment rows. It retains the
 v3 chunk layout and the v4 attribution of `escrow_finish` to the recipient who
-signed it. After upgrading from v1–v5, run `account-tx-index-build` once to
+signed it. After upgrading from v1–v6, run `account-tx-index-build` once to
 rebuild from retained blocks. Until then,
 `account_tx_index_status` reports the index unusable with
 `unsupported account_tx index schema`, and `account_tx` answers from the

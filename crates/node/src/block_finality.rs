@@ -1495,6 +1495,37 @@ fn is_lower_hex_of_len(value: &str, len: usize) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+// The submitter pays once for the proof. Each settled receipt credits its
+// own recipient, including when one proof contains several deposits for them.
+// Use the journal ordinal even if an earlier receipt went to a bridge hold.
+fn solana_deposit_rows(
+    proof: &AccountTxRow,
+    receipt: &Receipt,
+    public_values: &[u8],
+) -> io::Result<Vec<AccountTxRow>> {
+    let journal = postfiat_types::SolanaDepositPublicValues::decode(public_values)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut rows = Vec::new();
+    for (index, deposit) in journal.receipts.into_iter().enumerate() {
+        let reference = format!("solana_deposit:{}", deposit.deposit_id);
+        if receipt.bridge_hold_events.iter().any(|event| event.source_reference == reference) {
+            continue;
+        }
+        rows.push(AccountTxRow {
+            transaction_kind: "solana_deposit".into(),
+            tx_role: Some("bridge_credit".into()),
+            fill_index: Some(index as u64),
+            from_address: "solana".into(),
+            to_address: deposit.recipient,
+            amount: deposit.amount_atoms,
+            fee: 0,
+            sequence: 0,
+            ..proof.clone()
+        });
+    }
+    Ok(rows)
+}
+
 fn account_tx_rows_for_transparent_batch(
     account_profile: bool,
     block: &BlockRecord,
@@ -2250,7 +2281,7 @@ fn account_tx_rows_for_transparent_batch(
             _ => (None, None, None),
         };
         let receipt = receipt_by_tx.get(tx_id.as_str()).copied();
-        rows.push(AccountTxRow {
+        let mut row = AccountTxRow {
             tx_id: tx_id.clone(),
             block_height: block.header.height,
             batch_kind: block.header.batch_kind.clone(),
@@ -2287,7 +2318,28 @@ fn account_tx_rows_for_transparent_batch(
             fastpay_lock_id: None,
             accepted: receipt.map(|receipt| receipt.accepted),
             receipt_code: receipt.map(|receipt| receipt.code.clone()),
-        });
+        };
+        if account_profile {
+            match &unsigned.operation {
+                AssetTransactionOperation::SolanaBridgeProof(op)
+                    if op.proof_kind == postfiat_types::SOLANA_DEPOSIT_PROOF =>
+                {
+                    if let Some(receipt) = receipt.filter(|r| r.accepted) {
+                        let credits = solana_deposit_rows(&row, receipt, &op.public_values)?;
+                        rows.push(row);
+                        rows.extend(credits);
+                        continue;
+                    }
+                }
+                AssetTransactionOperation::VaultBridgeBurnToRedeem(op)
+                    if op.destination_ref.starts_with("solana-spl:") =>
+                {
+                    row.tx_role = Some("solana_withdrawal".into());
+                }
+                _ => {}
+            }
+        }
+        rows.push(row);
     }
     for (swap_index, transaction) in batch.atomic_swap_transactions.iter().enumerate() {
         let transaction_index = batch
