@@ -407,9 +407,13 @@ fn orchard_deposit_funding_transfer_stays_on_plain_execute_transfer() {
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
+    let compact = source
+        .split_ascii_whitespace()
+        .collect::<String>()
+        .replace(",)", ")");
     assert_eq!(
-        source
-            .matches("execute_orchard_deposit_funding_transfer(genesis, &mut trial_ledger, &payload.funding_transfer)")
+        compact
+            .matches("execute_orchard_deposit_funding_transfer(genesis,&muttrial_ledger,&payload.funding_transfer)")
             .count(),
         1,
         "the Orchard deposit funding transfer must execute through the ungoverned funding entry point"
