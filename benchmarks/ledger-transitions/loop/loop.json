@@ -1,0 +1,23 @@
+{
+  "command": [
+    "cargo",
+    "run",
+    "--release",
+    "--locked",
+    "-j6",
+    "-p",
+    "postfiat-execution",
+    "--features",
+    "keyed-ledger",
+    "--example",
+    "signed"
+  ],
+  "hashes": {
+    "instrument.py": "572cb3972542acf9987608eee9f046116ca889818dc79dac154e1795cc6dc239",
+    "loop.csv": "a3c7f70002c66fa5a044bdf990cd6189a5a4dc98d054ca0c3d75b22eec688995",
+    "loop_probe.py": "7479a6d09556e802faf502b9b23454deeacefff0ddd098ed9eaf5740684e6042",
+    "signed.rs": "f430d110e29852a50660d6370594a8e231d74f9753d530accccda458ad2d0d29"
+  },
+  "rev": "78a043b6970813dc95d2fddc7556e5e291b92f8c",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.95.0\nLLVM version: 22.1.2"
+}
