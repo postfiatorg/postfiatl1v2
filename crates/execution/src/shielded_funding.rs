@@ -38,11 +38,15 @@ fn policy<'a>(
     }
 }
 
+/// A correctly encoded observation may have been signed for a different
+/// height or root. Verification alone cannot distinguish that from forgery.
+pub const STALE_OR_INVALID_OBSERVATION: &str = "stale or invalid observation";
+
 fn authenticate(key: &[u8; 32], signature: &[u8], message: &[u8]) -> Result<(), &'static str> {
     let key = VerifyingKey::from_bytes(key).map_err(|_| "bad observer")?;
     let signature = Signature::from_slice(signature).map_err(|_| "bad observer signature")?;
     key.verify_strict(message, &signature)
-        .map_err(|_| "stale or invalid observation")
+        .map_err(|_| STALE_OR_INVALID_OBSERVATION)
 }
 
 pub fn association_message(genesis: &Genesis, height: u64, root: &str) -> Vec<u8> {

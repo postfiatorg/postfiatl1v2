@@ -1826,6 +1826,18 @@ fn apply_asset_orchard_private_egress_action_to_state(
     let association = postfiat_execution::shielded_funding::approved_tree(
         genesis, code, payload, block_height,
     );
+    // The proposer controls inclusion height. Reject an unauthenticated
+    // root before proof work, leaving the staged relayer debit uncommitted.
+    if matches!(
+        association,
+        Err(postfiat_execution::shielded_funding::STALE_OR_INVALID_OBSERVATION)
+    ) {
+        finish_receipt!(Receipt::rejected(
+            asset_orchard_private_egress_receipt_id(genesis, payload, "association_stale")?,
+            "shielded_funding_association_stale",
+            "funding root signature does not match this block height and root".to_string(),
+        ));
+    }
     let (verified_anchor, verified_nullifier) = if archived_pre_repin && matches!(association, Ok(None)) {
         // The caller admits this only for an immutable chain/height/batch tuple
         // whose original certificate is verified by archive replay.  New and
@@ -3291,4 +3303,159 @@ fn asset_orchard_private_primary_receipt_id(
             code,
         ),
     )
+}
+
+#[cfg(test)]
+mod orchard_state_application_tests {
+    use super::*;
+
+    #[test]
+    fn late_funding_exit_preserves_relayer_fee() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use postfiat_execution::shielded_funding::association_message;
+        use postfiat_types::{AssetDefinition, AssociationProof, ShieldedFundingPolicy, TrustLine};
+
+        let mut genesis = Genesis::for_new_chain("funded-exit", 1);
+        let issuer = address_from_public_key(&[1; 1952]);
+        let to = address_from_public_key(&[2; 1952]);
+        let asset = AssetDefinition::new(&genesis.chain_id, &issuer, "AAA", 1, 6).unwrap();
+        let id = asset.asset_id.clone();
+        let observer = SigningKey::from_bytes(&[9; 32]);
+        genesis.shielded_funding = Some(ShieldedFundingPolicy {
+            asset_id: id.clone(),
+            association_key: observer.verifying_key().to_bytes(),
+            venue_key: [7; 32],
+            dex: "dex".into(),
+            market: "AAA".into(),
+        });
+        let hash = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis)).unwrap();
+        let version = genesis.protocol_version;
+        let note = build_asset_orchard_wallet_note(
+            &genesis.chain_id,
+            hash,
+            version,
+            &id,
+            10,
+            &"1a".repeat(32),
+        )
+        .unwrap();
+        let mut pool = OrchardPoolState::empty(ASSET_ORCHARD_POOL_ID_V1);
+        ensure_orchard_root_history_for_apply(&mut pool).unwrap();
+        let output =
+            encrypt_asset_orchard_wallet_note(&genesis.chain_id, hash, version, &note).unwrap();
+        let commitment = note.output_commitment.as_hex().to_owned();
+        pool.output_commitments.push(commitment.clone());
+        pool.asset_orchard_outputs
+            .push(AssetOrchardEncryptedOutputRecord {
+                output_commitment: commitment,
+                encrypted_output: bytes_to_hex(&output.to_bytes().unwrap()),
+            });
+        credit_asset_orchard_balance(&mut pool, &id, 10).unwrap();
+        append_orchard_root_for_genesis(&genesis, &mut pool).unwrap();
+        let policy = "shielded-funding.v1";
+        let disclosure = "bb".repeat(32);
+        let exit = build_asset_orchard_private_egress_action_with_cutover(
+            &genesis.chain_id,
+            hash,
+            version,
+            note,
+            &to,
+            &id,
+            10,
+            0,
+            policy,
+            &disclosure,
+            &pool.output_commitments,
+            true,
+        )
+        .unwrap()
+        .action;
+        let mut payload = asset_orchard_private_egress_payload_from_action(
+            &exit,
+            to.clone(),
+            id.clone(),
+            policy.into(),
+            disclosure,
+        );
+        // The pool contains exactly one note and the observer approved it.
+        // Both membership paths therefore use the same root and proof.
+        payload.association = Some(AssociationProof {
+            root: payload.anchor.clone(),
+            root_signature: observer
+                .sign(&association_message(&genesis, 7, &payload.anchor))
+                .to_bytes()
+                .to_vec(),
+            proof: payload.proof.clone(),
+            randomized_verification_key: payload.randomized_verification_key.clone(),
+            spend_authorization_signature: payload.spend_authorization_signature.clone(),
+        });
+        let key = ml_dsa_65_keygen_from_seed(&[42; 32]);
+        let payer = address_from_public_key(&key.public_key);
+        let mut ledger = LedgerState::new(vec![
+            Account::new(&payer, 1_000_000, None),
+            Account::new(&issuer, 100_000, None),
+            Account::new(&to, 100_000, None),
+        ]);
+        ledger.trustlines.push(
+            TrustLine::new(
+                &to,
+                &issuer,
+                &id,
+                100,
+                postfiat_execution::TRUSTLINE_STATE_EXPANSION_FEE,
+            )
+            .unwrap(),
+        );
+        ledger.asset_definitions.push(asset);
+        let mut shielded = ShieldedState::empty();
+        shielded.orchard = Some(pool);
+        let gov = genesis.initial_governance();
+        let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &gov);
+        let sign = |payload| {
+            let mut action = ShieldedAction::AssetOrchardPrivateEgressV1(payload);
+            let fee = sign_orchard_relayer_fee(
+                &genesis.chain_id,
+                &mut action,
+                1,
+                &key.public_key,
+                &key.private_key,
+                None,
+            )
+            .unwrap();
+            (
+                build_shielded_action_batch(&genesis, vec![action]).unwrap(),
+                fee,
+            )
+        };
+        let run = |batch, height| {
+            let mut state = ledger.clone();
+            let mut pool = shielded.clone();
+            let receipt = crate::execution_actions::execute_shielded_batch(
+                &genesis, &mut state, &mut pool, batch, height, rules, false, None, &gov, false,
+            )
+            .remove(0);
+            (receipt, state, pool)
+        };
+        let (batch, fee) = sign(payload.clone());
+        assert!(fee >= 84_000);
+        let (on_time, _, _) = run(&batch, 7);
+        assert!(on_time.accepted, "{on_time:?}");
+        assert_eq!(on_time.fee_burned, fee);
+        let (late, state, pool) = run(&batch, 8);
+        assert!(!late.accepted);
+        assert_eq!(late.code, "shielded_funding_association_stale");
+        assert_eq!((late.fee_charged, late.fee_burned), (0, 0));
+        assert_eq!(state, ledger);
+        assert_eq!(pool, shielded);
+
+        // Keep the height signature valid and reauthorize a bad membership proof.
+        let proof = &mut payload.association.as_mut().unwrap().proof;
+        *proof = "00".repeat(proof.len() / 2);
+        let (bad, amount) = sign(payload);
+        let (invalid, state, pool) = run(&bad, 7);
+        assert_eq!(invalid.code, "tec_invalid_proof");
+        assert_eq!(invalid.fee_burned, amount);
+        assert_eq!(state.account(&payer).unwrap().balance, 1_000_000 - amount);
+        assert_eq!(pool, shielded);
+    }
 }
