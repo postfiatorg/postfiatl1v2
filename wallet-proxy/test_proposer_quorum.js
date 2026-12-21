@@ -7,6 +7,26 @@ const { create } = require('./rpc-routing');
 const SUBMIT = 'mempool_submit_signed_transfer_finality';
 const VALIDATOR_IDS = ['v0', 'v1', 'v2', 'v3'];
 
+async function testDuplicateFleetAddress(runtime) {
+  const [first, second] = runtime.RPC_FLEET;
+  const fleet = [first, second];
+  const proxy = create({ ...runtime, RPC_FLEET: fleet });
+  try {
+    // Exercise the quorum check independently of startup validation.
+    fleet[1] = { ...first, validatorId: second.validatorId };
+    await proxy.rpcTcpRequest(first.host, first.port, { id: 'one-report', method: 'status' });
+    const choice = async () => (await proxy.resolveRpcTarget(SUBMIT)).endpoint.validatorId;
+    assert.notEqual(await choice(), await choice(), 'one report must not count twice');
+  } finally {
+    proxy.stopUpstreamRpc();
+  }
+  const duplicate = /invalid RPC_FLEET entry: v1 duplicates validator endpoint/;
+  assert.throws(() => create({ ...runtime, RPC_FLEET: fleet }), duplicate);
+  const sameHost = [{ ...first, host: 'Validator.example' }, { ...fleet[1], host: 'validator.example' }];
+  assert.throws(() => create({ ...runtime, RPC_FLEET: sameHost }), duplicate);
+  console.log('PASS one validator address cannot count twice toward the proposer quorum');
+}
+
 async function main() {
   let now = 0;
   const statusHeights = new Map(VALIDATOR_IDS.map(id => [id, 10]));
@@ -36,6 +56,7 @@ async function main() {
     return seen.size === fleet.length;
   };
   try {
+    await testDuplicateFleetAddress(runtime);
     const refresh = proxy.startProposerRefresh();
     await refresh.initial;
     // A quorum (3 of 4) at 10: next height 11 -> 11 % 4 = 3.

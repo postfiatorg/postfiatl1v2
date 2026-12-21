@@ -1615,6 +1615,11 @@ wss } = runtime;
         }
     }
 
+    function validatorAddressKey(endpoint) {
+        // DNS names are case-insensitive.
+        return endpointAddressKey(endpoint).toLowerCase();
+    }
+
     function isFleetValidatorEndpoint(endpoint) {
         if (!RPC_FLEET_CONFIGURED || !Array.isArray(RPC_FLEET)) return false;
         return RPC_FLEET.some((entry) => entry && entry.host === endpoint.host && entry.port === endpoint.port);
@@ -1626,7 +1631,7 @@ wss } = runtime;
         pruneStaleValidatorTips(now);
         if (typeof height !== 'bigint' || height < 0n) return;
         if (!isFleetValidatorEndpoint(endpoint)) return;
-        const key = endpointAddressKey(endpoint);
+        const key = validatorAddressKey(endpoint);
         const previous = validatorTipHeights.get(key);
         if (!previous || height >= previous.height) {
             validatorTipHeights.set(key, { height, observedAtMs: now });
@@ -1642,8 +1647,8 @@ wss } = runtime;
     function quorumObservedTipHeight(fleet, now) {
         pruneStaleValidatorTips(now);
         const heights = [];
-        for (const entry of fleet) {
-            const observation = validatorTipHeights.get(endpointAddressKey(entry));
+        for (const key of new Set(fleet.map(validatorAddressKey))) {
+            const observation = validatorTipHeights.get(key);
             if (observation) heights.push(observation.height);
         }
         const quorum = bftQuorumThreshold(fleet.length);
@@ -1738,6 +1743,17 @@ wss } = runtime;
         lastRoundRobinEndpointKey = null;
         replicaRoundRobinIndex = 0;
         validatorTipHeights.clear();
+    }
+
+    if (RPC_FLEET_CONFIGURED && Array.isArray(RPC_FLEET)) {
+        const addresses = new Set();
+        for (const entry of RPC_FLEET) {
+            const key = validatorAddressKey(entry);
+            if (addresses.has(key)) {
+                throw new Error(`invalid RPC_FLEET entry: ${entry.validatorId} duplicates validator endpoint ${key}`);
+            }
+            addresses.add(key);
+        }
     }
 
     // Read replicas (RPC_READ_REPLICAS, same form as RPC_FLEET): non-voting
