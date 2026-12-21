@@ -1914,11 +1914,14 @@ pub(super) mod release_path {
         })
         .expect("export checkpoint snapshot of the pruned lane");
         assert_eq!(manifest.state_root, source.state_root);
-        let restored = import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-            data_dir: restored_dir.clone(),
-            snapshot_dir: snapshot_dir.clone(),
-            node_id: Some("validator-restored".to_string()),
-        })
+        let restored = import_snapshot_from_finalized_checkpoint(
+            SnapshotImportOptions {
+                data_dir: restored_dir.clone(),
+                snapshot_dir: snapshot_dir.clone(),
+                node_id: Some("validator-restored".to_string()),
+            },
+            &sha256_file_hex(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap(),
+        )
         .expect("import checkpoint snapshot of the pruned lane");
         assert_eq!(restored.state_root, source.state_root);
         let restored_ledger = NodeStore::new(&restored_dir).read_ledger().expect("ledger");

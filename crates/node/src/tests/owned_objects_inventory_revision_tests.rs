@@ -185,11 +185,14 @@ fn owned_inventory_revision_follows_the_restored_view_after_snapshot_restore() {
     let mut incarnations = vec![incarnation(&source).to_string()];
     for (name, node_id) in [("same-id", None), ("new-id", Some("validator-restored"))] {
         let restored = root.join(format!("restored-{name}"));
-        import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-            data_dir: restored.clone(),
-            snapshot_dir: snapshot_dir.clone(),
-            node_id: node_id.map(str::to_string),
-        })
+        import_snapshot_from_finalized_checkpoint(
+            SnapshotImportOptions {
+                data_dir: restored.clone(),
+                snapshot_dir: snapshot_dir.clone(),
+                node_id: node_id.map(str::to_string),
+            },
+            &sha256_file_hex(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap(),
+        )
         .unwrap();
         let answer = owned_objects(read(&restored, &recipient_hex, None)).unwrap();
         assert_eq!(
@@ -246,11 +249,14 @@ fn owned_inventory_revision_follows_the_restored_view_after_snapshot_restore() {
     // the older revision, a new incarnation, so a client never orders the
     // restored answers against the earlier ones.
     let older = root.join("restored-older");
-    import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-        data_dir: older.clone(),
-        snapshot_dir: snapshot_dir.clone(),
-        node_id: None,
-    })
+    import_snapshot_from_finalized_checkpoint(
+        SnapshotImportOptions {
+            data_dir: older.clone(),
+            snapshot_dir: snapshot_dir.clone(),
+            node_id: None,
+        },
+        &sha256_file_hex(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap(),
+    )
     .unwrap();
     let rolled_back = owned_objects(read(&older, &recipient_hex, None)).unwrap();
     assert_eq!(rolled_back.node_id, second.node_id);
