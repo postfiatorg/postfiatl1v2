@@ -109,3 +109,17 @@ Still open from before: questions 4 and 5 of 18 December (the submission limit p
 ## On the map
 
 Checked at 13:59 UTC. #847, #797, #816, #796, #817 and #815 show on the map, each tied to its parts and to a task. #846 shows under `bridge-core` without a task, because it is a small repair. The three tasks of today show with their parts. #810, #824 and #835 are your pull requests and are not in the map's last 500 feed items.
+
+## End of session
+
+After the meeting I merged the open pull requests myself, as I lead L1 again. Questions 1 and 2 above are closed by this.
+
+- [#846](https://github.com/postfiatorg/postfiatl1v2/pull/846) merged as `65e0cf7a3`. Main's lane export identity check passes again: on main `4fa3047e9` the recorded and the rebuilt program hash and verification key are the same. The merge installs nothing; the scripts that read the verification key from that file use the recorded one from now on.
+- [#815](https://github.com/postfiatorg/postfiatl1v2/pull/815) merged as `c8708c59e`. GitHub's checks passed on `b98fb3d64` before the merge. How often the test race hits on main is still not measured.
+- [#796](https://github.com/postfiatorg/postfiatl1v2/pull/796) merged as `4fa3047e9`.
+- [#817](https://github.com/postfiatorg/postfiatl1v2/pull/817) merged as `212affae7`, with main merged in first (head `7498e11c6`, all checks passed).
+- [#816](https://github.com/postfiatorg/postfiatl1v2/pull/816) merged as `5b214f7d4`, with main merged in after #815 (head `a79b437b1`, all checks passed). The test file the two share is resolved and holds 15 tests. The whole `-p postfiat-node --lib` run passed on our build server (1,090 passed, 0 failed, 58 ignored).
+
+None of these merges installs anything on a validator. What each change needs when it is installed stands in its pull request.
+
+The order of my next steps above changes after the meeting: I start from your stress test documents and from the Task Node on the new chain. The three repairs of the private note are not started.
