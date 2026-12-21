@@ -103,6 +103,7 @@ fn payment(
     input: &OwnedObject,
     height: u64,
     nonce: u64,
+    fee: u64,
 ) -> OwnedTransferCertificateV3 {
     let mut order = OwnedTransferOrderV3 {
         domain: committee.certificate_domain(),
@@ -121,10 +122,10 @@ fn payment(
         }],
         outputs: vec![OwnedOutputSpec {
             owner_pubkey_hex: input.owner_pubkey_hex.clone(),
-            value: input.value - 1,
+            value: input.value - fee,
             asset: input.asset.clone(),
         }],
-        fee: 1,
+        fee,
         nonce,
         memos: vec![],
     };
@@ -218,6 +219,10 @@ fn fixture() -> io::Result<Fixture> {
 
 /// `transactional: false` keeps legacy JSON storage (no ordered history v2).
 fn fixture_with(transactional: bool) -> io::Result<Fixture> {
+    fixture_with_fee(transactional, 1)
+}
+
+fn fixture_with_fee(transactional: bool, fee: u64) -> io::Result<Fixture> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("validator");
     let mut genesis = Genesis::new_with_validator_count("vote-order", 6);
@@ -241,7 +246,7 @@ fn fixture_with(transactional: bool) -> io::Result<Fixture> {
             &faucet,
             owner.public_key.clone(),
             sequence,
-            101,
+            100 + fee,
             nonce,
         );
         assert!(
@@ -253,12 +258,28 @@ fn fixture_with(transactional: bool) -> io::Result<Fixture> {
     }
     let parent = store.read_ledger()?;
     let height = store.read_chain_tip()?.height;
-    let reversed = reversed_votes(payment(&committee, &keys, &owner, &parent.owned_objects[0], height, 1));
+    let reversed = reversed_votes(payment(
+        &committee,
+        &keys,
+        &owner,
+        &parent.owned_objects[0],
+        height,
+        1,
+        fee,
+    ));
     let mut reversed_unwrap = unwrap(&reversed, &keys, &owner, &parent.owned_objects[0]);
     reversed_unwrap
         .votes
         .sort_by(|a, b| b.validator_id.cmp(&a.validator_id));
-    let other = payment(&committee, &keys, &owner, &parent.owned_objects[1], height, 3);
+    let other = payment(
+        &committee,
+        &keys,
+        &owner,
+        &parent.owned_objects[1],
+        height,
+        3,
+        fee,
+    );
     assert!(is_sorted(&other.votes));
     assert_eq!(store.transactional_storage_active()?, transactional);
     Ok(Fixture {
@@ -1031,5 +1052,52 @@ fn fastpay_late_unwrap_through_governance_mempool_commit_and_replay() -> io::Res
     assert!(admit_fastlane_primary_to_mempool(dir, tx).is_err());
     verify_blocks(options.clone())?;
     verify_state(options)?;
+    Ok(())
+}
+
+#[test]
+fn fastlane_primary_native_recovery_without_root_accounts_replays() -> io::Result<()> {
+    use super::fastpay_payment_safety::commit_fastlane_primary_for_test;
+    let f = fixture_with_fee(true, 500)?;
+    let cert = sorted_votes(f.reversed);
+    let close = cert.order.recovery.recovery_closes_at_height;
+    let signed_order = FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+        order: cert.order.clone(),
+        owner_pubkey_hex: cert.owner_pubkey_hex.clone(),
+        owner_signature_hex: cert.owner_signature_hex.clone(),
+    });
+    while f.store.read_chain_tip()?.height < cert.order.recovery.expires_at_height {
+        apply_block(&f.dir, &transfer_batch(&f.dir, "advance")?, None, false)?;
+    }
+    let reveal = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(cert),
+        },
+    };
+    let revealed = commit_fastlane_primary_for_test(&f.dir, "reveal", reveal);
+    assert_eq!(revealed.code, "fastpay_recovery_certificate_revealed");
+    assert_eq!(revealed.fee_burned, 0);
+    let ledger = f.store.read_ledger()?;
+    assert!(ledger.everyday_key_owners.is_none());
+    let shielded = f.store.read_shielded()?;
+    let before = crate::block_replay_wallet::native_pft_live_total(&ledger, &shielded)?;
+    let decision = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: close,
+                signed_order,
+                cancel_attestations: vec![],
+            },
+        },
+    };
+    let receipt = commit_fastlane_primary_for_test(&f.dir, "confirm", decision);
+    assert_eq!(receipt.code, "fastpay_recovery_confirmed");
+    let after =
+        crate::block_replay_wallet::native_pft_live_total(&f.store.read_ledger()?, &shielded)?;
+    assert_eq!(before - after, 500);
+    assert_eq!(u128::from(receipt.fee_burned), before - after);
+    assert_eq!(receipt.fee_charged, receipt.fee_burned);
+    assert!(verify_blocks(NodeOptions { data_dir: f.dir })?.verified);
     Ok(())
 }

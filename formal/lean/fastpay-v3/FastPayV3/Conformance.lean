@@ -49,8 +49,9 @@ def actions : List (Nat × Action) :=
 
 def locks (ns : List Nat) := ns.map fun n => (cert n).order.lockId
 
-def confirmed (a h : Nat) (c : FastPayCertificateV3) :=
-  let fee := if redemptionActive (some a) h then c.order.fee else 0
+-- The fixture uses native orders. An idempotent decision burns nothing.
+def confirmed (s t : LedgerState) :=
+  let fee := t.burnedFees - s.burnedFees
   s!"fastpay_recovery_confirmed:{fee}:{fee}"
 
 def step (a h : Nat) (s : LedgerState) : Action → String × String × LedgerState
@@ -63,13 +64,13 @@ def step (a h : Nat) (s : LedgerState) : Action → String × String × LedgerSt
     let label := s!"file {n}"
     match fileCertificate (some a) false s (cert n) ctx h with
     | .ok (t, none) => (label, "fastpay_recovery_certificate_revealed:0:0", t)
-    | .ok (t, some _) => (label, confirmed a h (cert n), t)
+    | .ok (t, some _) => (label, confirmed s t, t)
     | .error _ => (label, "fastpay_recovery_reveal_rejected:0:0", s)
   | .decide n =>
     let c := cert n
     let label := s!"decide {n}"
     match confirmRevealed (some a) s ⟨c.order, c.ownerPubkey, c.ownerSig⟩ ctx h with
-    | .ok (t, _) => (label, confirmed a h c, t)
+    | .ok (t, _) => (label, confirmed s t, t)
     | .error _ => (label, "fastpay_recovery_decision_rejected:0:0", s)
   | .beginBlock ns =>
     (s!"begin {ns}", "ok", FastPayV3.beginBlock s (some 121) (some a) h (locks ns))

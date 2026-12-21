@@ -761,9 +761,9 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                     *ledger = prospective;
                     match fence.decision {
                         postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. } => {
-                            let newly_charged = (permanent || ledger.everyday_key_owners.is_some())
-                                && ledger.fastpay_version_fences.len() > fence_count;
-                            let certificate = if newly_charged {
+                            // Only the first confirmation debits the inputs. The
+                            // receipt distinguishes native and issued fees.
+                            let certificate = if ledger.fastpay_version_fences.len() > fence_count {
                                 fence.certificate.as_ref()
                             } else {
                                 None
@@ -1427,6 +1427,7 @@ mod tests {
         let replay = execute_fastlane_primary_transaction(&mut ledger, &decision, 110);
         assert!(replay.accepted);
         assert_eq!(replay.code, "fastpay_recovery_confirmed");
+        assert_eq!((replay.fee_charged, replay.fee_burned), (0, 0));
         assert_eq!(ledger, terminal);
     }
 
