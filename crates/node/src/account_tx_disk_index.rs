@@ -1,4 +1,4 @@
-// Disk layout of the `account_tx` history index (schema v7). Included from
+// Disk layout of the `account_tx` history index (schema v8). Included from
 // lib.rs next to block_finality.rs, which computes the rows.
 //
 // <data-dir>/account_tx_index_meta.json      disk index metadata (counts, ranges)
@@ -26,10 +26,11 @@ const ACCOUNT_TX_ACCOUNT_HEAD_FILE: &str = "head.json";
 // v5 also indexes the public account effects of PQ payments.
 // v6 also indexes confirmed FastPay v3 effects from `block.fastpay_pre_state_effects`.
 // v7 adds Solana deposit credits and labels Solana burns on root-account chains.
-const ACCOUNT_TX_INDEX_SCHEMA: &str = "postfiat-account-tx-index-v7";
-const ACCOUNT_TX_DISK_INDEX_SCHEMA: &str = "postfiat-account-tx-disk-index-v7";
-const ACCOUNT_TX_ACCOUNT_HEAD_SCHEMA: &str = "postfiat-account-tx-account-head-v7";
-const ACCOUNT_TX_ACCOUNT_CHUNK_SCHEMA: &str = "postfiat-account-tx-account-chunk-v7";
+// v8 resolves independent FastPay keys and preserves the asset of each output and unwrap.
+const ACCOUNT_TX_INDEX_SCHEMA: &str = "postfiat-account-tx-index-v8";
+const ACCOUNT_TX_DISK_INDEX_SCHEMA: &str = "postfiat-account-tx-disk-index-v8";
+const ACCOUNT_TX_ACCOUNT_HEAD_SCHEMA: &str = "postfiat-account-tx-account-head-v8";
+const ACCOUNT_TX_ACCOUNT_CHUNK_SCHEMA: &str = "postfiat-account-tx-account-chunk-v8";
 /// Rows per account chunk written by `account-tx-index-build`. Commits use the
 /// value recorded in the metadata.
 pub(crate) const ACCOUNT_TX_CHUNK_ROWS: u64 = 64;

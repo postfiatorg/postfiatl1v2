@@ -31,12 +31,15 @@ Wallets, explorers, custodians, and operators need a way to ask:
 ## Rows
 
 A row is listed for an account when the account is the row's `from` or `to`.
-Rows come from two block kinds:
+The `batch_kind` field identifies the source of each row.
 
 - `batch_kind: "transparent"`: transfers, `payment_v2`, asset, atomic swap,
   escrow, NFT and offer operations, including offer fills.
 - `batch_kind: "shielded"`: shielded withdrawals that credit a transparent
   account (see below).
+- `batch_kind: "fastpay"` covers confirmed `owned_transfer_v3` outputs and
+  `owned_unwrap_v3` orders. Independent object keys resolve to the account
+  in the descriptor. Issued amounts include `asset_id`. Native PFT omits it.
 
 Escrow rows name the account that signed and paid:
 
@@ -243,10 +246,11 @@ postfiat-node account-tx-index-build --data-dir <validator-data>
 The build extends a current index from its tip, or rebuilds it from every
 retained block when it cannot be extended.
 
-Schema `postfiat-account-tx-index-v7` adds Solana credits and withdrawal roles to
-the v6 confirmed FastPay v3 and v5 public PQ payment rows. It retains the
-v3 chunk layout and the v4 attribution of `escrow_finish` to the recipient who
-signed it. After upgrading from v1–v6, run `account-tx-index-build` once to
+Schema `postfiat-account-tx-index-v8` records FastPay asset IDs and resolves
+independent object keys. Earlier versions added Solana credits and withdrawal
+roles (v7), confirmed FastPay v3 rows (v6), public PQ payment rows (v5),
+`escrow_finish` attribution to the signing recipient (v4) and chunked storage (v3).
+After upgrading from v1–v7, run `account-tx-index-build` once to
 rebuild from retained blocks. Until then,
 `account_tx_index_status` reports the index unusable with
 `unsupported account_tx index schema`, and `account_tx` answers from the

@@ -1112,15 +1112,24 @@ fn account_tx_rows_for_fastpay_effect(
     let Some(certificate) = effect.certificate.as_ref() else {
         return Ok(Vec::new());
     };
-    // The appointment index retains every fingerprint after rotation. Read
-    // it only for epoch-bound orders, including when rebuilding old history.
-
     let address_for = |hex: &str| -> io::Result<String> {
         if certificate.recovery().owner_key_epoch.is_some() {
             let ledger = ledger.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing FastPay account ledger")
             })?;
             let key = hex_to_bytes(hex).map_err(invalid_data)?;
+            // Certified object descriptors carry their owner. Ordinary keys
+            // use the historical appointment index, even after rotation.
+            if let Some(descriptor) =
+                postfiat_types::root_accounts::object_key::ObjectKey::decode(&key)
+            {
+                postfiat_crypto_provider::signature::validate_public_key(
+                    descriptor.scheme,
+                    descriptor.public_key,
+                )
+                .map_err(invalid_data)?;
+                return Ok(descriptor.owner.to_string());
+            }
             let fingerprint = postfiat_types::root_accounts::everyday_key_fingerprint(&key);
             return ledger
                 .everyday_key_owners
@@ -1175,7 +1184,8 @@ fn account_tx_rows_for_fastpay_effect(
                     memo_count,
                     memo_bytes,
                     memos: memos.clone(),
-                    asset_id: None,
+                    asset_id: (output.asset != postfiat_types::NATIVE_PFT_ASSET)
+                        .then(|| output.asset.clone()),
                     issuer: None,
                     trustline_authorized: None,
                     trustline_frozen: None,
@@ -1226,7 +1236,8 @@ fn account_tx_rows_for_fastpay_effect(
                 memo_count,
                 memo_bytes,
                 memos,
-                asset_id: None,
+                asset_id: (cert.order.asset != postfiat_types::NATIVE_PFT_ASSET)
+                    .then(|| cert.order.asset.clone()),
                 issuer: None,
                 trustline_authorized: None,
                 trustline_frozen: None,

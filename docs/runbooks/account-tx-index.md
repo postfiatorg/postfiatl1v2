@@ -121,10 +121,11 @@ block; the metadata is written last, so reads use the archive scan until then.
 ## Upgrade Backfill
 
 Use the schema of the installed binary. In `crates/node/src/account_tx_disk_index.rs`,
-index schema `postfiat-account-tx-index-v7` (disk index
-`postfiat-account-tx-disk-index-v7`, account files
-`postfiat-account-tx-account-head-v7` and `postfiat-account-tx-account-chunk-v7`)
-adds Solana deposit credits and withdrawal roles on root-account chains.
+index schema `postfiat-account-tx-index-v8` (disk index
+`postfiat-account-tx-disk-index-v8`, account files
+`postfiat-account-tx-account-head-v8` and `postfiat-account-tx-account-chunk-v8`)
+records FastPay asset IDs and resolves independent object keys.
+v7 added Solana deposit credits and withdrawal roles on root-account chains.
 v6 added confirmed FastPay v3 effects and v5 added public PQ deposits and exit credits.
 v4 changed attribution of the
 `escrow_finish` row, whose `from` is now the recipient who signed and paid it
@@ -138,8 +139,8 @@ postfiat-node account-tx-index-build --data-dir "$DATA"
 postfiat-node account-tx-index-status --data-dir "$DATA"
 ```
 
-An older index (v1 through v6) is never read or extended, so this build re-reads
-every retained block and writes the v7 files. For a v1 index that also
+An older index (v1 through v7) is never read or extended, so this build re-reads
+every retained block and writes the v8 files. For a v1 index that also
 backfills memo contents and historical shielded withdrawals. Before the
 rebuild, status reports `index_usable: false` with
 `unsupported account_tx index schema` (and `disk_index_reason` with the disk
@@ -163,7 +164,7 @@ cargo build --locked --release -p postfiat-storage --bin postfiat-storage-verify
 sha256sum target/release/postfiat-storage-verify
 ```
 
-The schema checks below assume the v7 build. On each validator, run as
+The schema checks below assume the v8 build. On each validator, run as
 the service account with its existing data directory.
 Set `NODE` to the deployed validator executable, `VERIFY` to the maintenance
 executable and `DATA` to that validator's data directory. Set `EVIDENCE` to
@@ -187,8 +188,8 @@ jq -e --arg c "$CHAIN" --arg g "$GENESIS" --arg n "$VALIDATOR" \
 "$NODE" status --data-dir "$DATA" > "$EVIDENCE/after.json"
 date -u +%FT%TZ > "$EVIDENCE/end-utc"
 
-jq -e '.schema == "postfiat-account-tx-index-v7"' "$DATA/account_tx_index.json"
-jq -e '.schema == "postfiat-account-tx-disk-index-v7"' "$DATA/account_tx_index_meta.json"
+jq -e '.schema == "postfiat-account-tx-index-v8"' "$DATA/account_tx_index.json"
+jq -e '.schema == "postfiat-account-tx-disk-index-v8"' "$DATA/account_tx_index_meta.json"
 jq -e -n --slurpfile before "$EVIDENCE/before.json" --slurpfile after "$EVIDENCE/after.json" \
   --slurpfile i "$EVIDENCE/index-status.json" --slurpfile v "$EVIDENCE/integrity.json" '
   $after[0] as $a | $i[0] as $i | $v[0] as $v |
