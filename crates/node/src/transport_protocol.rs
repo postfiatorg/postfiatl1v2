@@ -188,7 +188,10 @@ fn open_link_key_file(path: &Path) -> Result<(std::fs::File, Option<LinkKeyFileI
         .metadata()
         .map_err(|error| format!("link key inspect `{}` failed: {error}", path.display()))?;
     if !m.is_file() {
-        return Err(format!("link key `{}` is not a regular file", path.display()));
+        return Err(format!(
+            "link key `{}` is not a regular file",
+            path.display()
+        ));
     }
     let mode = m.permissions().mode() & 0o777;
     if mode != 0o600 {
@@ -240,7 +243,8 @@ thread_local! {
 const LINK_KEY_CACHE_ENTRIES: usize = 8;
 
 #[cfg(feature = "new-devnet-accounts")]
-pub(super) type LinkKeyCache = BTreeMap<(PathBuf, String), (LinkKeyFileIdentity, Arc<CachedLinkKey>)>;
+pub(super) type LinkKeyCache =
+    BTreeMap<(PathBuf, String), (LinkKeyFileIdentity, Arc<CachedLinkKey>)>;
 
 #[cfg(feature = "new-devnet-accounts")]
 fn link_key_cache() -> std::sync::MutexGuard<'static, LinkKeyCache> {
@@ -250,7 +254,8 @@ fn link_key_cache() -> std::sync::MutexGuard<'static, LinkKeyCache> {
     #[cfg(not(test))]
     let cache = &CACHE;
     cache
-        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(all(test, feature = "new-devnet-accounts"))]
@@ -312,7 +317,8 @@ fn load_link_signing_key(
             .entry(path.to_path_buf())
             .or_default() += 1;
     }
-    let raw = read_bounded_transport_handle(file, path, MAX_TRANSPORT_LOCAL_JSON_BYTES, "link key")?;
+    let raw =
+        read_bounded_transport_handle(file, path, MAX_TRANSPORT_LOCAL_JSON_BYTES, "link key")?;
     let keys: ValidatorKeyFile = serde_json::from_str(&raw)
         .map_err(|error| format!("link key parse `{}` failed: {error}", path.display()))?;
     let record = transport_validator_key_record(&keys, signer)?;
@@ -610,10 +616,9 @@ pub(super) fn sign_transport_envelope_auth(
                 key.public_key_hex,
                 {
                     super::validator_loop::send_path::signature_may_start()?;
-                    socket
-                        .sign(signer, context, &message)
+                    socket.sign(signer, context, &message)
                 }
-                    .map_err(|e| e.to_string())?,
+                .map_err(|e| e.to_string())?,
             )
         } else {
             let path = data_dir.join("validator_link_keys.json");
