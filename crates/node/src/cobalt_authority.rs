@@ -1082,6 +1082,56 @@ pub(crate) mod tests {
     }
     #[cfg(feature = "new-devnet-accounts")]
     #[test]
+    fn cutover_keeps_a_postponed_latest_wins_gate_postponed() {
+        let (g, _) = network();
+        let mut s = g.initial_governance();
+        let ids = active_validator_ids(&s).unwrap();
+        let kind = postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT;
+        let schedule = |value| {
+            ratify_governance_amendment_with_lifecycle(
+                &cobalt_domain(&g),
+                &EssentialSubsetConfig {
+                    validators: ids.clone(),
+                    quorum: 5,
+                },
+                kind,
+                value,
+                ids[..5].to_vec(),
+                GovernanceAmendmentLifecycle {
+                    activation_height: 0,
+                    veto_until_height: 0,
+                    paused: false,
+                },
+            )
+            .unwrap()
+        };
+        // Height 6 is scheduled at 3 and postponed to 20 at 4, before it starts.
+        for (value, at) in [(6, 3), (20, 4)] {
+            crate::execution_actions::apply_governance_amendment_with_lifecycle_records(
+                &mut s,
+                schedule(value),
+                "fixture",
+                at,
+            );
+        }
+        assert_eq!(s.require_memo_v2_activation_height(), Some(20));
+        TEST_RELEASE.set(Some(10));
+        assert!(crate::policy_cutover::project(
+            &g,
+            &mut s,
+            &mut LedgerState::default(),
+            10,
+            &"aa".repeat(48)
+        ));
+        TEST_RELEASE.set(None);
+        let gate = s.require_memo_v2_activation_height();
+        assert!(
+            gate.is_none_or(|h| h > 10),
+            "the H-1 state had the rule off until 20; after the switch it starts at {gate:?}"
+        );
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
     fn cutover_schedules_and_keyed_replay() {
         use crate::execution_actions::*;
         use postfiat_types::{
@@ -1445,5 +1495,247 @@ pub(crate) mod tests {
         assert_eq!(state.profile_governance_nonce, 1);
         assert_eq!(state.account_governance_nonce, 0);
         TEST_RELEASE.set(None);
+    }
+
+    /// FastPay installs through the real execution step, as a governance block
+    /// would: the committee row, the policy row and the amendment record.
+    #[cfg(feature = "new-devnet-accounts")]
+    struct FastPayChain {
+        g: Genesis,
+        ids: Vec<String>,
+        s: GovernanceState,
+        l: LedgerState,
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    impl FastPayChain {
+        const SWITCH: u64 = 5_000;
+
+        fn new() -> Self {
+            let (g, _) = network();
+            let mut ids = active_validator_ids(&g.initial_governance()).unwrap();
+            ids.sort();
+            let mut l = LedgerState::empty();
+            l.everyday_key_owners = Some(Default::default());
+            let s = g.initial_governance();
+            Self { g, ids, s, l }
+        }
+
+        fn committee(
+            &self,
+            epoch: u64,
+            from: u64,
+            through: u64,
+        ) -> postfiat_types::FastPayRecoveryCommitteeV1 {
+            postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
+                self.g.chain_id.clone(),
+                genesis_hash(&self.g),
+                self.g.protocol_version,
+                epoch,
+                from,
+                through,
+                self.g
+                    .validator_profile
+                    .as_ref()
+                    .unwrap()
+                    .validators
+                    .iter()
+                    .map(|m| (m.binding.validator_id.clone(), m.binding.vote_key.clone()))
+                    .collect(),
+                postfiat_types::validator_profile::ACTIVE,
+            )
+            .unwrap()
+        }
+
+        fn install(
+            &mut self,
+            policy: postfiat_types::FastPayRecoveryPolicyV1,
+            committee: postfiat_types::FastPayRecoveryCommitteeV1,
+            at: u64,
+            rules: bool,
+        ) -> Result<String, String> {
+            let payload = postfiat_types::FastPayRecoveryGovernancePayloadV1 { policy, committee };
+            let kind = format!(
+                "{}{}",
+                postfiat_types::FASTPAY_RECOVERY_GOVERNANCE_KIND_PREFIX_V1,
+                payload.payload_id()?
+            );
+            let amendment = postfiat_consensus_cobalt::ratify_governance_amendment(
+                &cobalt_domain(&self.g),
+                &EssentialSubsetConfig::all_of(self.ids.clone()),
+                &kind,
+                postfiat_types::FASTPAY_RECOVERY_GOVERNANCE_VERSION_V1,
+                self.ids.clone(),
+            )?;
+            let bootstrap = postfiat_types::FastPayRecoveryGovernanceBootstrapV1 {
+                amendment: amendment.clone(),
+                payload,
+            };
+            postfiat_execution::execute_fastpay_recovery_governance_update_with_profile_rules_v1(
+                &mut self.l,
+                &bootstrap,
+                at,
+                rules,
+                self.g.fastpay_profile_rules_at(at),
+            )?;
+            crate::execution_actions::apply_governance_amendment_with_lifecycle_records(
+                &mut self.s,
+                amendment,
+                "fixture",
+                at,
+            );
+            Ok(kind)
+        }
+
+        fn bootstrap(&mut self, through: u64) -> String {
+            let policy = postfiat_types::FastPayRecoveryPolicyV1 {
+                schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
+                activation_height: 2_000,
+                max_validity_blocks: 10,
+                max_recovery_blocks: 10,
+                retired_schemes: Default::default(),
+            };
+            let first = self.committee(1, 2_000, through);
+            self.install(policy, first, 1_000, true).unwrap()
+        }
+
+        fn rotate(&mut self, from: u64, at: u64, rules: bool) -> Result<String, String> {
+            let last = self.l.fastpay_recovery_committees.last().unwrap();
+            let next = self.committee(last.committee_epoch + 1, from, from + 1_999);
+            let policy = self.l.fastpay_recovery_policy.clone().unwrap();
+            self.install(policy, next, at, rules)
+        }
+
+        /// What execute_authorized_governance writes for an accepted
+        /// account decision with retire_everyday_at.
+        fn retire_everyday_at(&mut self, stop: u64) {
+            self.s.everyday_retirement_height = Some(stop);
+            self.l.everyday_retirement_height = Some(stop);
+            self.l
+                .fastpay_recovery_policy
+                .as_mut()
+                .unwrap()
+                .retired_schemes
+                .insert(
+                    postfiat_types::root_accounts::EVERYDAY
+                        .algorithm_id()
+                        .into(),
+                    stop,
+                );
+        }
+
+        fn project(&mut self) {
+            assert!(crate::policy_cutover::project(
+                &self.g,
+                &mut self.s,
+                &mut self.l,
+                Self::SWITCH,
+                &"11".repeat(48),
+            ));
+        }
+
+        fn admits(&self, height: u64) -> bool {
+            self.l
+                .fastpay_recovery_committees
+                .iter()
+                .any(|c| c.valid_from_height <= height && height <= c.new_orders_through_height)
+        }
+    }
+
+    /// A rotation installed before H under a retirement that falls at or after
+    /// H keeps its committee in the ledger. Its amendment must stay effective
+    /// too, or the pending list offers an active committee for dismissal.
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn switch_keeps_the_record_of_a_retained_fastpay_rotation() {
+        let h = FastPayChain::SWITCH;
+        TEST_RELEASE.set(Some(h));
+        let mut lost = Vec::new();
+        for stop in [h - 1, h, h + 1, h + 10] {
+            let mut chain = FastPayChain::new();
+            let first = chain.bootstrap(3_999);
+            chain.retire_everyday_at(stop);
+            let rotation = chain.rotate(4_000, 1_500, true).unwrap();
+            chain.project();
+            let epochs = chain
+                .l
+                .fastpay_recovery_committees
+                .iter()
+                .map(|c| c.committee_epoch)
+                .collect::<Vec<_>>();
+            assert_eq!(epochs, [1, 2], "both committees start before H");
+            assert!(chain.admits(h), "epoch 2 signs every new order after H");
+            let kinds = chain
+                .s
+                .amendments
+                .iter()
+                .map(|a| a.kind.clone())
+                .collect::<Vec<_>>();
+            assert!(kinds.contains(&first));
+            if !kinds.contains(&rotation) {
+                lost.push(format!(
+                    "retirement at H{:+}: rotation record pending {:?}",
+                    stop as i64 - h as i64,
+                    chain.s.policy_cutover.as_ref().unwrap().pending
+                ));
+            }
+        }
+        TEST_RELEASE.set(None);
+        assert!(
+            lost.is_empty(),
+            "the committee that admits orders at H lost its record: {lost:#?}"
+        );
+    }
+
+    /// A real rotation whose successor would start at H-1, H or H+1, with the
+    /// committee rules v1 on and off. After the switch, either a committee
+    /// admits orders at H, or a quorum can install the next one in block H.
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn switch_leaves_fastpay_a_committee_or_a_way_to_install_one() {
+        let h = FastPayChain::SWITCH;
+        TEST_RELEASE.set(Some(h));
+        let mut seen = Vec::new();
+        let mut stuck = Vec::new();
+        for rules in [true, false] {
+            for start in [h - 1, h, h + 1] {
+                let mut chain = FastPayChain::new();
+                chain.bootstrap(start - 1);
+                chain.rotate(start, 1_500, rules).unwrap();
+                chain.project();
+                let kept = chain.l.fastpay_recovery_committees.len();
+                let admits = [h, h + 1].map(|at| chain.admits(at));
+                let last = chain.l.fastpay_recovery_committees.last().unwrap().clone();
+                let from =
+                    postfiat_execution::fastpay_next_committee_start_height_v1(&last, h, rules)
+                        .unwrap();
+                let fresh = chain.rotate(from, h, rules);
+                // Without the rules, the only way back: a separate decision
+                // turns them on, then the lapse rule starts at install + 1.
+                let after_rules = (fresh.is_err() && !rules).then(|| {
+                    let from = postfiat_execution::fastpay_next_committee_start_height_v1(
+                        &last,
+                        h + 1,
+                        true,
+                    )
+                    .unwrap();
+                    chain.rotate(from, h + 1, true).is_ok()
+                });
+                let shift = |at: u64| at as i64 - h as i64;
+                let fresh_at_h = fresh.as_ref().map(|_| format!("from H{:+}", shift(from)));
+                let line = format!(
+                    "rules_v1={rules} successor_start=H{:+} kept={kept} \
+                     admits[H,H+1]={admits:?} fresh_at_H={fresh_at_h:?} \
+                     at_H+1_once_rules_v1_on={after_rules:?}",
+                    shift(start),
+                );
+                if !admits[0] && fresh.is_err() {
+                    stuck.push(line.clone());
+                }
+                seen.push(line);
+            }
+        }
+        TEST_RELEASE.set(None);
+        assert!(stuck.is_empty(), "stuck: {stuck:#?}\nall: {seen:#?}");
     }
 }

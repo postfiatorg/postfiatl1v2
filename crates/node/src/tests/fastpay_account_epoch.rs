@@ -3933,3 +3933,671 @@ fn exercise_two_object_orders(
         crate::keyed_ledger::forget_test_parent(dir).unwrap();
     }
 }
+
+mod switch_replay {
+    use super::*;
+    use crate::{block_replay_wallet as replay, cobalt_authority::TEST_RELEASE, policy};
+    use postfiat_crypto_provider::signature::SignatureKeyPair;
+    use postfiat_types::validator_profile::{
+        Approval, GovernanceBatchApproval, GOVERNANCE_CONTEXT,
+    };
+
+    const SEATS: u32 = 6;
+    const QUORUM: usize = 5;
+    const MEMO: &str = GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT;
+
+    struct Chain {
+        tmp: tempfile::TempDir,
+        dir: PathBuf,
+        genesis: Genesis,
+        ids: Vec<String>,
+        council: SignatureKeyPair,
+        policy_keys: Vec<SignatureKeyPair>,
+    }
+
+    impl Chain {
+        fn new(keyed: bool) -> Self {
+            TEST_RELEASE.set(None);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("source");
+            let mut genesis = Genesis::new_with_validator_count("switch-replay", SEATS);
+            genesis.root_account_hash = Some(ChainHash::Sha3_384);
+            genesis.heartbeat_block_activation_height = Some(1);
+            if keyed {
+                genesis.ledger_engine_activation_height = Some(1);
+                genesis.ledger_engine_row_version = Some(1);
+                genesis.ordered_history_v2_activation_height = Some(1);
+            }
+            let (council, members) = registrations::register(&mut genesis).unwrap();
+            genesis.validate().unwrap();
+            init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone()).unwrap();
+            let ids = local_validator_ids(SEATS).unwrap();
+            let keys = ValidatorKeyFile {
+                validators: ids
+                    .iter()
+                    .zip(members)
+                    .map(|(id, (key, _, _))| ValidatorKeyRecord {
+                        node_id: id.clone(),
+                        algorithm_id: key.scheme.algorithm_id().into(),
+                        public_key_hex: bytes_to_hex(&key.public_key),
+                        private_key_hex: bytes_to_hex(&key.private_key),
+                    })
+                    .collect(),
+            };
+            write_validator_key_file(&dir.join(VALIDATOR_KEYS_FILE), &keys).unwrap();
+            let policy_keys = policy::test_keys(&ids);
+            Self {
+                tmp,
+                dir,
+                genesis,
+                ids,
+                council,
+                policy_keys,
+            }
+        }
+
+        fn store(&self) -> NodeStore {
+            NodeStore::new(&self.dir)
+        }
+
+        fn amendment(&self, kind: &str, value: u32) -> GovernanceAmendment {
+            postfiat_consensus_cobalt::ratify_governance_amendment(
+                &cobalt_domain(&self.genesis),
+                &EssentialSubsetConfig::all_of(self.ids.clone()),
+                kind,
+                value,
+                self.ids.clone(),
+            )
+            .unwrap()
+        }
+
+        fn legacy(&self, mut batch: GovernanceActionBatch) {
+            let store = self.store();
+            let mut approval = GovernanceBatchApproval {
+                nonce: store.read_governance().unwrap().profile_governance_nonce + 1,
+                inclusion_height: store.read_chain_tip().unwrap().height + 1,
+                signatures: vec![],
+            };
+            let message = approval
+                .signing_message(
+                    &self.genesis,
+                    &genesis_hash(&self.genesis),
+                    &batch,
+                    "council-0",
+                )
+                .unwrap();
+            approval.signatures.push(Approval {
+                position: 0,
+                signature: bytes_to_hex(
+                    &signature::sign(
+                        self.council.scheme,
+                        &self.council.private_key,
+                        GOVERNANCE_CONTEXT,
+                        &message,
+                    )
+                    .unwrap(),
+                ),
+            });
+            batch.profile_approval = Some(approval);
+            self.commit(BATCH_KIND_GOVERNANCE, &batch);
+        }
+
+        fn schedule(&self, value: u32) {
+            self.legacy(
+                build_governance_action_batch(
+                    &self.genesis,
+                    vec![self.amendment(MEMO, value)],
+                    vec![],
+                )
+                .unwrap(),
+            );
+        }
+
+        fn heartbeat(&self) -> TransactionBatch {
+            let height = self.store().read_chain_tip().unwrap().height + 1;
+            postfiat_mempool_dag::build_heartbeat_batch(
+                &mempool_batch_domain(&self.genesis),
+                height,
+            )
+            .unwrap()
+            .batch
+        }
+
+        fn commit(&self, kind: &str, batch: &impl serde::Serialize) {
+            let file = self.dir.join("next.json");
+            atomic_write(&file, serde_json::to_vec(batch).unwrap()).unwrap();
+            let cert = certify(&self.dir, &file, kind);
+            let rows = apply(kind, &self.dir, &file, &cert);
+            assert!(rows.iter().all(|r| r.accepted), "{rows:?}");
+        }
+
+        fn projected(&self) -> GovernanceState {
+            let store = self.store();
+            let tip = store.read_chain_tip().unwrap();
+            let mut gov = store.read_governance().unwrap();
+            let mut ledger = store.read_ledger().unwrap();
+            policy::project_tip(
+                &self.genesis,
+                &mut gov,
+                &mut ledger,
+                tip.height + 1,
+                &tip.block_hash,
+            );
+            gov
+        }
+
+        fn decision(
+            &self,
+            mut batch: GovernanceActionBatch,
+            control: Option<BridgeAction>,
+            reference: Option<String>,
+        ) -> GovernanceActionBatch {
+            let tip = self.store().read_chain_tip().unwrap();
+            let height = tip.height + 1;
+            let gov = self.projected();
+            let marker = gov.policy_cutover.as_ref().unwrap();
+            batch.validator_decision_v2 = Some(ValidatorDecisionV2 {
+                ancestor: marker.parent.clone(),
+                first: marker.height,
+                last: height,
+                nonce: gov.profile_governance_nonce + 1,
+                approvals: vec![],
+                reference,
+                bridge_control: control,
+                route_action: None,
+            });
+            let statement =
+                policy::statement(&self.genesis, &gov, &batch, height, &tip.block_hash).unwrap();
+            let votes = self
+                .policy_keys
+                .iter()
+                .take(QUORUM)
+                .enumerate()
+                .map(|(i, key)| {
+                    let position = i as u16;
+                    let message = statement.message(position, &self.ids[i]).unwrap();
+                    Approval {
+                        position,
+                        signature: bytes_to_hex(
+                            &signature::sign(
+                                key.scheme,
+                                &key.private_key,
+                                statement.context(),
+                                &message,
+                            )
+                            .unwrap(),
+                        ),
+                    }
+                })
+                .collect();
+            policy::assemble(&self.genesis, &gov, batch, height, &tip.block_hash, votes).unwrap()
+        }
+
+        fn storage_template(&self, activation_height: u64) -> StorageCommitmentActivationRecordV1 {
+            let tip = self.store().read_chain_tip().unwrap();
+            rebuild_transactional_storage(StorageMigrationOptions {
+                data_dir: self.dir.clone(),
+                output_dir: self.tmp.path().join("migration"),
+                expected_tip: tip.block_hash,
+                expected_state_root: tip.state_root,
+                verify_only: false,
+            })
+            .unwrap();
+            create_storage_activation_template(StorageActivationTemplateOptions {
+                data_dir: self.dir.clone(),
+                activation_height,
+                record_file: self.dir.join("activation.json"),
+            })
+            .unwrap()
+            .record
+        }
+    }
+
+    fn apply(kind: &str, dir: &Path, file: &Path, cert: &Path) -> Vec<Receipt> {
+        let options = ApplyBatchOptions {
+            data_dir: dir.to_owned(),
+            batch_file: file.to_owned(),
+            certificate_file: Some(cert.to_owned()),
+        };
+        match kind {
+            BATCH_KIND_TRANSPARENT => apply_batch(options),
+            BATCH_KIND_GOVERNANCE => apply_governance_batch(options),
+            BATCH_KIND_SHIELDED => apply_shielded_batch(options),
+            _ => unreachable!(),
+        }
+        .unwrap()
+    }
+
+    #[test]
+    fn superseded_start_never_becomes_effective() {
+        on_large_stack(|| {
+            let chain = Chain::new(true);
+            TEST_RELEASE.set(Some(4));
+            chain.schedule(3);
+            chain.schedule(6);
+            chain.commit(BATCH_KIND_TRANSPARENT, &chain.heartbeat());
+            let store = chain.store();
+            let before = store.read_governance().unwrap();
+            assert_eq!(before.require_memo_v2_activation_height(), Some(6));
+            assert_eq!(before.amendment_supersession_records.len(), 1);
+            chain.commit(BATCH_KIND_TRANSPARENT, &chain.heartbeat());
+            let after = store.read_governance().unwrap();
+            let replayed = verify_blocks(NodeOptions {
+                data_dir: chain.dir.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                replayed.state_root,
+                store.read_chain_tip().unwrap().state_root
+            );
+            assert_eq!(after.policy_cutover.as_ref().unwrap().height, 4);
+            assert_eq!(after.profile_governance_nonce, 2);
+            crate::keyed_ledger::forget_test_parent(&chain.dir).unwrap();
+            assert_eq!(
+                after.require_memo_v2_activation_height(),
+                None,
+                "the date 3 was replaced at 2, before it could ever take effect"
+            );
+        });
+    }
+
+    #[test]
+    fn start_moved_past_the_switch_stays_off() {
+        on_large_stack(|| {
+            let chain = Chain::new(true);
+            TEST_RELEASE.set(Some(6));
+            chain.schedule(3);
+            chain.commit(BATCH_KIND_TRANSPARENT, &chain.heartbeat());
+            chain.commit(BATCH_KIND_TRANSPARENT, &chain.heartbeat());
+            chain.schedule(9);
+            chain.commit(BATCH_KIND_TRANSPARENT, &chain.heartbeat());
+            let store = chain.store();
+            assert_eq!(store.read_chain_tip().unwrap().height, 5);
+            assert_eq!(
+                store
+                    .read_governance()
+                    .unwrap()
+                    .require_memo_v2_activation_height(),
+                Some(9),
+                "moving the start to 9 switched require-memo v2 off again before the switch"
+            );
+            chain.commit(BATCH_KIND_TRANSPARENT, &chain.heartbeat());
+            let after = store.read_governance().unwrap();
+            assert_eq!(after.policy_cutover.as_ref().unwrap().height, 6);
+            crate::keyed_ledger::forget_test_parent(&chain.dir).unwrap();
+            assert_eq!(after.require_memo_v2_activation_height(), None,
+                "the start at 3 was replaced at 4; the pending start at 9 was removed at the switch");
+        });
+    }
+
+    #[test]
+    fn storage_switch_discards_due_schedule_before_proposal() {
+        on_large_stack(|| {
+            let chain = Chain::new(false);
+            TEST_RELEASE.set(Some(3));
+            chain.commit(BATCH_KIND_TRANSPARENT, &chain.heartbeat());
+            let mut record = chain.storage_template(3);
+            let a = chain.amendment(&record.authorization_kind(), 3);
+            record.authorization_amendment_id = a.amendment_id.clone();
+            chain.legacy(
+                crate::consensus_artifacts::build_storage_commitment_activation_batch(
+                    &chain.genesis,
+                    a,
+                    record,
+                )
+                .unwrap(),
+            );
+            let store = chain.store();
+            assert_eq!(
+                store
+                    .read_governance()
+                    .unwrap()
+                    .storage_commitment_activation_height(),
+                Some(3)
+            );
+            let projected = chain.projected();
+            assert_eq!(projected.storage_commitment_activation_height(), None);
+            assert!(projected
+                .policy_cutover
+                .unwrap()
+                .pending
+                .values()
+                .any(|source| source == "storage_commitment_activations"));
+            let file = chain.dir.join("heartbeat.json");
+            atomic_write(&file, serde_json::to_vec(&chain.heartbeat()).unwrap()).unwrap();
+            let propose = || {
+                crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+                    &store,
+                    BATCH_KIND_TRANSPARENT,
+                    &file,
+                    Some(0),
+                    None,
+                )
+            };
+            TEST_RELEASE.set(None);
+            propose().expect("without a switch height the same block is proposed");
+            TEST_RELEASE.set(Some(3));
+            let result = propose();
+            assert!(result.is_ok(), "proposal at the switch: {:?}", result.err());
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum Payload {
+        Heartbeat,
+        Payment,
+        Orchard,
+        BridgeDomain,
+        Retirement,
+    }
+
+    /// A keyed second node is imported from an H-1 engine checkpoint; a plain
+    /// one is a copy of the first node's directory at H-1, as after a restart.
+    fn check_boundary(payload: Payload, keyed: bool) {
+        use postfiat_rpc_sdk::root_accounts::{approve_payment, sign_root_payment};
+        const HEIGHT: u64 = 3;
+        const FEE: u64 = 5000;
+        let chain = Chain::new(keyed);
+        let dir = &chain.dir;
+        let genesis = &chain.genesis;
+        let store = chain.store();
+        let domain = Domain {
+            chain_hash: ChainHash::Sha3_384,
+            chain_id: genesis.chain_id.clone(),
+            genesis: hex_to_bytes(&genesis_hash(genesis))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            protocol_version: genesis.protocol_version,
+        };
+        let root: RootBackup =
+            serde_json::from_slice(&fs::read(dir.join(FAUCET_KEY_FILE)).unwrap()).unwrap();
+        let day = EverydayBackup::generate().unwrap();
+        let appoint = sign_control(
+            &root,
+            &domain,
+            Operation::Appoint(day.consent(&domain, root.address, 0).unwrap()),
+            1,
+            0,
+            FEE,
+        )
+        .unwrap();
+        commit_control(dir, std::str::from_utf8(&appoint).unwrap());
+        chain.schedule(HEIGHT as u32);
+        let parent = store.read_chain_tip().unwrap();
+        assert_eq!(parent.height, HEIGHT - 1);
+        let source = NodeOptions {
+            data_dir: dir.clone(),
+        };
+        assert_eq!(
+            verify_blocks(source.clone()).unwrap().state_root,
+            parent.state_root
+        );
+
+        TEST_RELEASE.set(Some(HEIGHT));
+        assert_eq!(
+            verify_blocks(source.clone()).unwrap().state_root,
+            parent.state_root
+        );
+        let projected = chain.projected();
+        let pending = projected.policy_cutover.as_ref().unwrap();
+        assert_eq!(pending.pending.len(), 1);
+        assert_eq!(pending.parent, parent.block_hash);
+        let id = pending.pending.keys().next().unwrap().clone();
+        assert!(projected.require_memo_v2_activation_height().is_none());
+
+        let cold = chain.tmp.path().join("receiver");
+        let voter = if keyed { "validator-1" } else { "validator-0" };
+        if keyed {
+            let snapshot = chain.tmp.path().join("checkpoint");
+            let genesis_file = chain.tmp.path().join("genesis.json");
+            fs::write(&genesis_file, genesis.to_json().unwrap()).unwrap();
+            assert_eq!(
+                crate::keyed_ledger::export_checkpoint(dir, &snapshot).unwrap(),
+                parent
+            );
+            let imported = crate::keyed_ledger::import_checkpoint(
+                &cold,
+                &snapshot,
+                voter,
+                &genesis_file,
+                &dir.join(FAUCET_ACCOUNT_FILE),
+                &dir.join(VALIDATOR_REGISTRY_GENESIS_FILE),
+                &parent.state_root,
+            )
+            .unwrap();
+            assert_eq!(imported, parent);
+        } else {
+            copy_fastpay_node_dir(dir, &cold);
+            assert_eq!(NodeStore::new(&cold).read_chain_tip().unwrap(), parent);
+        }
+        let file = dir.join("switch.json");
+        let kind = match payload {
+            Payload::Heartbeat => {
+                atomic_write(&file, serde_json::to_vec(&chain.heartbeat()).unwrap()).unwrap();
+                BATCH_KIND_TRANSPARENT
+            }
+            Payload::Payment => {
+                let mut payment = RootPayment {
+                    account: root.address.to_string(),
+                    epoch: 1,
+                    recipient: RootBackup::generate(&domain).unwrap().address.to_string(),
+                    amount: 1_000_000,
+                    memos: vec![],
+                    everyday_approval: None,
+                };
+                approve_payment(&day, &domain, &mut payment, 2, FEE).unwrap();
+                let signed = sign_root_payment(&root, &domain, payment, 2, FEE).unwrap();
+                submit_signed_asset_transaction_json_to_mempool(
+                    SignedAssetTransactionJsonSubmitOptions {
+                        data_dir: dir.clone(),
+                        signed_asset_transaction_json: String::from_utf8(signed).unwrap(),
+                    },
+                )
+                .unwrap();
+                create_mempool_batch(MempoolBatchOptions {
+                    data_dir: dir.clone(),
+                    batch_file: file.clone(),
+                    max_transactions: 1,
+                })
+                .unwrap();
+                BATCH_KIND_TRANSPARENT
+            }
+            Payload::Orchard => {
+                let action = test_orchard_action_for_genesis(genesis);
+                let batch = crate::consensus_artifacts::build_shielded_action_batch(
+                    genesis,
+                    vec![ShieldedAction::OrchardV1(OrchardActionPayload {
+                        action_json: serde_json::to_string(&action).unwrap(),
+                    })],
+                )
+                .unwrap();
+                atomic_write(&file, serde_json::to_vec(&batch).unwrap()).unwrap();
+                BATCH_KIND_SHIELDED
+            }
+            Payload::BridgeDomain => {
+                let action = BridgeAction::Domain(BridgeDomainAction {
+                    domain_id: "switch-bridge".into(),
+                    name: "Local bridge".into(),
+                    source_chain: String::new(),
+                    target_chain: String::new(),
+                    bridge_id: String::new(),
+                    door_account: String::new(),
+                    inbound_cap: 100,
+                    outbound_cap: 100,
+                });
+                let raw = crate::consensus_artifacts::build_bridge_action_batch(
+                    genesis,
+                    vec![action.clone()],
+                )
+                .unwrap();
+                atomic_write(&file, serde_json::to_vec(&raw).unwrap()).unwrap();
+                let refused = crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+                    &store,
+                    BATCH_KIND_BRIDGE,
+                    &file,
+                    Some(0),
+                    None,
+                )
+                .err()
+                .unwrap();
+                assert!(
+                    refused.to_string().contains("raw bridge batch"),
+                    "{refused}"
+                );
+                let batch =
+                    chain.decision(GovernanceActionBatch::new("", vec![]), Some(action), None);
+                atomic_write(&file, serde_json::to_vec(&batch).unwrap()).unwrap();
+                BATCH_KIND_GOVERNANCE
+            }
+            Payload::Retirement => {
+                let mut batch = GovernanceActionBatch::new("", vec![]);
+                batch.root_approval = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "nonce": projected.profile_governance_nonce + 1,
+                        "inclusion_height": HEIGHT, "retire_everyday_at": HEIGHT + 10
+                    }))
+                    .unwrap(),
+                );
+                let batch = chain.decision(batch, None, None);
+                atomic_write(&file, serde_json::to_vec(&batch).unwrap()).unwrap();
+                BATCH_KIND_GOVERNANCE
+            }
+        };
+        let cert = certify(dir, &file, kind);
+        let proposal_file = dir.join("epoch.proposal.json");
+        validate_profile_vote_target(&cold, voter, &file, &proposal_file, None, HEIGHT).unwrap();
+        let proposal =
+            read_block_proposal_file(&proposal_file, genesis.large_block_files()).unwrap();
+        let rows = apply(kind, dir, &file, &cert);
+        assert_eq!(
+            rows.len(),
+            usize::from(!matches!(payload, Payload::Heartbeat))
+        );
+        assert!(rows.iter().all(|r| r.accepted), "{rows:?}");
+        assert_eq!(rows, apply(kind, &cold, &file, &cert));
+        let tip = store.read_chain_tip().unwrap();
+        assert_eq!(tip.height, HEIGHT);
+        assert_eq!(tip.state_root, proposal.state_root);
+        let committed = store.read_governance().unwrap();
+        assert_eq!(committed.policy_cutover.as_ref().unwrap(), pending);
+        if matches!(payload, Payload::Retirement) {
+            assert_eq!(
+                store.read_ledger().unwrap().everyday_retirement_height,
+                Some(HEIGHT + 10)
+            );
+        }
+        let proof = create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+            data_dir: dir.clone(),
+            from_height: 1,
+            to_height: HEIGHT,
+            output_file: dir.join("handoff.json"),
+            archive_uri: None,
+            overwrite: false,
+        })
+        .unwrap();
+        let checkpoint = build_history_checkpoint_state(&store, HEIGHT, &proof).unwrap();
+        assert_eq!(checkpoint.checkpoint_state_root, tip.state_root);
+        assert_eq!(checkpoint.governance, committed);
+        for path in [dir, &cold] {
+            if keyed {
+                crate::keyed_ledger::forget_test_parent(path).unwrap();
+                crate::keyed_ledger::recover_before_service(path).unwrap();
+            }
+            let reopened = NodeStore::new(path);
+            assert_eq!(reopened.read_chain_tip().unwrap(), tip);
+            assert_eq!(reopened.read_governance().unwrap(), committed);
+            assert_eq!(reopened.read_ledger().unwrap(), checkpoint.ledger);
+            let replayed = replay::verify_replayed_blocks(
+                &reopened,
+                genesis,
+                &reopened.read_blocks().unwrap(),
+                &reopened.read_batch_archive().unwrap(),
+                &reopened.read_receipts().unwrap(),
+                replay::RegistryReplayPolicy::Historical,
+            )
+            .unwrap();
+            assert_eq!(replayed, tip.state_root);
+            assert_eq!(
+                verify_state(NodeOptions {
+                    data_dir: path.clone()
+                })
+                .unwrap()
+                .block_log
+                .state_root,
+                tip.state_root
+            );
+            if keyed {
+                crate::keyed_ledger::forget_test_parent(path).unwrap();
+            }
+        }
+        let dismiss = chain.decision(GovernanceActionBatch::new("", vec![]), None, Some(id));
+        chain.commit(BATCH_KIND_GOVERNANCE, &dismiss);
+        let after = store.read_governance().unwrap();
+        assert_eq!(
+            after.profile_governance_nonce,
+            committed.profile_governance_nonce + 1
+        );
+        assert!(after.policy_cutover.unwrap().pending.is_empty());
+        assert_eq!(
+            verify_blocks(source).unwrap().state_root,
+            store.read_chain_tip().unwrap().state_root
+        );
+        if keyed {
+            crate::keyed_ledger::forget_test_parent(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn heartbeat_at_switch() {
+        on_large_stack(|| check_boundary(Payload::Heartbeat, true));
+    }
+
+    #[test]
+    fn plain_heartbeat_at_switch() {
+        on_large_stack(|| check_boundary(Payload::Heartbeat, false));
+    }
+
+    #[test]
+    fn payment_at_switch() {
+        on_large_stack(|| check_boundary(Payload::Payment, true));
+    }
+
+    #[test]
+    fn plain_payment_at_switch() {
+        on_large_stack(|| check_boundary(Payload::Payment, false));
+    }
+
+    #[test]
+    fn orchard_at_switch() {
+        on_large_stack(|| check_boundary(Payload::Orchard, true));
+    }
+
+    #[test]
+    fn plain_orchard_at_switch() {
+        on_large_stack(|| check_boundary(Payload::Orchard, false));
+    }
+
+    #[test]
+    fn bridge_domain_at_switch() {
+        on_large_stack(|| check_boundary(Payload::BridgeDomain, true));
+    }
+
+    #[test]
+    fn plain_bridge_domain_at_switch() {
+        on_large_stack(|| check_boundary(Payload::BridgeDomain, false));
+    }
+
+    #[test]
+    fn retirement_at_switch() {
+        on_large_stack(|| check_boundary(Payload::Retirement, true));
+    }
+
+    #[test]
+    fn plain_retirement_at_switch() {
+        on_large_stack(|| check_boundary(Payload::Retirement, false));
+    }
+}
+
+#[path = "policy_upgrade.rs"]
+mod policy_upgrade;

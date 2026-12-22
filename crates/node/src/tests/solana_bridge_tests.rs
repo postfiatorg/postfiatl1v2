@@ -965,4 +965,423 @@ mod renewal {
             .push(postfiat_types::VaultBridgeRouteProfileRecordV1::new(&a, 132).unwrap());
         assert!(prepare(&g, &s, pins, 232).is_err());
     }
+
+    /// Signed renewals through the same verifier and executor that blocks use.
+    #[cfg(feature = "new-devnet-accounts")]
+    mod authority {
+        use super::*;
+        use crate::{cobalt_authority, execution_actions, policy};
+        use postfiat_crypto_provider::signature::{sign, SignatureKeyPair};
+        use postfiat_types::{
+            root_accounts::ChainHash, validator_profile, RouteAction, SolanaRoutePins,
+            ValidatorDecisionV2,
+        };
+
+        const SWITCH: u64 = 100;
+        const FIRST: u64 = 132;
+        const LAST: u64 = 195;
+        const QUORUM: usize = 5;
+
+        struct Net {
+            g: Genesis,
+            state: GovernanceState,
+            ledger: LedgerState,
+            voters: Vec<SignatureKeyPair>,
+            offline: Vec<SignatureKeyPair>,
+            old: VaultBridgeRouteProfileV1,
+            pins: SolanaRoutePins,
+        }
+
+        fn net() -> Net {
+            let (mut g, _, mut ledger) = initial(&ml_dsa_65_keygen().unwrap());
+            g.validator_count = 6;
+            g.root_account_hash = Some(ChainHash::Sha3_384);
+            g.governance_bft_quorum_v1_activation_height = Some(1);
+            let (_, members) =
+                crate::tests::fastpay_account_epoch::registrations::register(&mut g).unwrap();
+            let voters = members.into_iter().map(|(vote, _, _)| vote).collect();
+            let mut state = g.initial_governance();
+            let offline = policy::test_keys(&state.active_validators);
+            for kind in [
+                GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+                SOLANA_ACTIVATION_HEIGHT,
+            ] {
+                execution_actions::apply_governance_amendment_with_lifecycle_records(
+                    &mut state,
+                    amendment(kind, 10, 0),
+                    "fixture",
+                    1,
+                );
+            }
+            let old = registered_key_profile();
+            assert!(activate_route(&mut state, &mut ledger, &old).accepted);
+            cobalt_authority::TEST_RELEASE.set(Some(SWITCH));
+            validator_profile::POLICY_RELEASE_FOR_TESTS.set(Some(SWITCH));
+            assert!(policy::project_tip(
+                &g,
+                &mut state,
+                &mut ledger,
+                SWITCH,
+                &"11".repeat(48)
+            ));
+            let mut pins = old.solana.clone().unwrap();
+            pins.anchor.epoch += 1;
+            pins.anchor_slot = pins.slots_per_epoch;
+            Net {
+                g,
+                state,
+                ledger,
+                voters,
+                offline,
+                old,
+                pins,
+            }
+        }
+
+        fn parent(height: u64) -> String {
+            format!("{:096x}", height - 1)
+        }
+
+        /// Signs the statement of `batch` at its first height with `keys` under `context`.
+        fn certify(
+            n: &Net,
+            state: &GovernanceState,
+            batch: GovernanceActionBatch,
+            keys: &[SignatureKeyPair],
+            context: &[u8],
+        ) -> std::io::Result<GovernanceActionBatch> {
+            let first = batch.validator_decision_v2.as_ref().unwrap().first;
+            let statement = policy::statement(&n.g, state, &batch, first, &parent(first))?;
+            let votes = keys
+                .iter()
+                .take(QUORUM)
+                .enumerate()
+                .map(|(i, key)| {
+                    let position = i as u16;
+                    let message = statement.message(position, &state.active_validators[i])?;
+                    let proof = sign(key.scheme, &key.private_key, context, &message)
+                        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+                    Ok(validator_profile::Approval {
+                        position,
+                        signature: bytes_to_hex(&proof),
+                    })
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            policy::assemble(&n.g, state, batch, first, &parent(first), votes)
+        }
+
+        fn verify(
+            g: &Genesis,
+            state: &GovernanceState,
+            batch: &GovernanceActionBatch,
+            height: u64,
+        ) -> std::io::Result<()> {
+            let registry = ValidatorRegistry { validators: vec![] };
+            cobalt_authority::verify_at(g, state, &registry, batch, height, &parent(height))
+                .map(|_| ())
+        }
+
+        fn execute(
+            g: &Genesis,
+            state: &mut GovernanceState,
+            ledger: &mut LedgerState,
+            batch: &GovernanceActionBatch,
+            height: u64,
+        ) -> Receipt {
+            let registry = ValidatorRegistry { validators: vec![] };
+            let permit =
+                cobalt_authority::verify_at(g, state, &registry, batch, height, &parent(height))
+                    .unwrap();
+            let mut receipts = execution_actions::execute_authorized_governance(
+                state,
+                Some(ledger),
+                Some(g),
+                batch,
+                height,
+                false,
+                &[],
+                Some(&registry),
+                &parent(height),
+                permit,
+            );
+            assert_eq!(receipts.len(), 1);
+            receipts.remove(0)
+        }
+
+        fn reset() {
+            cobalt_authority::TEST_RELEASE.set(None);
+            validator_profile::POLICY_RELEASE_FOR_TESTS.set(None);
+        }
+
+        #[test]
+        fn renewal_votes_cover_one_window_one_route_epoch_and_their_own_context() {
+            let n = net();
+            let draft = prepare(&n.g, &n.state, &n.pins, FIRST).unwrap();
+            let signed = certify(&n, &n.state, draft.clone(), &n.voters, policy::RENEWAL).unwrap();
+            verify(&n.g, &n.state, &signed, FIRST).unwrap();
+            verify(&n.g, &n.state, &signed, LAST).unwrap();
+            for height in [FIRST - 1, LAST + 1] {
+                assert!(verify(&n.g, &n.state, &signed, height).is_err(), "{height}");
+            }
+
+            // The same vote keys under another context, offline keys under the
+            // renewal context, and an ordinary decision signed with vote keys.
+            for (keys, context) in [
+                (
+                    &n.voters,
+                    postfiat_crypto_provider::BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                ),
+                (&n.voters, cobalt_authority::CONTEXT),
+                (&n.voters, policy::POLICY),
+                (&n.offline, policy::RENEWAL),
+            ] {
+                let error = certify(&n, &n.state, draft.clone(), keys, context).unwrap_err();
+                assert!(error.to_string().contains("signature"), "{error}");
+            }
+            let mut ordinary = draft.clone();
+            let decision = ordinary.validator_decision_v2.as_mut().unwrap();
+            decision.route_action = None;
+            decision.nonce = n.state.profile_governance_nonce + 1;
+            let error = certify(&n, &n.state, ordinary, &n.voters, policy::POLICY).unwrap_err();
+            assert!(error.to_string().contains("signature"), "{error}");
+            let mut relabelled = signed.clone();
+            relabelled
+                .validator_decision_v2
+                .as_mut()
+                .unwrap()
+                .route_action = None;
+            assert!(verify(&n.g, &n.state, &relabelled, FIRST).is_err());
+
+            // A second action, a reference or the disable flag beside the renewal.
+            let mut extra = signed.clone();
+            extra.amendments.push(
+                extra.vault_bridge_route_profile_activations[0]
+                    .amendment
+                    .clone(),
+            );
+            let mut referenced = signed.clone();
+            referenced.validator_decision_v2.as_mut().unwrap().reference = Some("12".repeat(48));
+            let mut flagged = signed.clone();
+            flagged.validator_decision_v2.as_mut().unwrap().route_action =
+                Some(RouteAction::DisableRenewal);
+            for (name, batch) in [
+                ("extra", extra),
+                ("reference", referenced),
+                ("flag", flagged),
+            ] {
+                assert!(verify(&n.g, &n.state, &batch, FIRST).is_err(), "{name}");
+            }
+            let mut other_chain = n.g.clone();
+            other_chain.chain_id = "postfiat-other".into();
+            assert!(verify(&other_chain, &n.state, &signed, FIRST).is_err());
+            let mut unmarked = n.state.clone();
+            unmarked.policy_cutover = None;
+            assert!(verify(&n.g, &unmarked, &signed, FIRST).is_err());
+
+            // An offline disable signed before the renewal stays valid after it,
+            // because the renewal does not consume the decision nonce.
+            let mut disable = GovernanceActionBatch::new("", vec![]);
+            disable.validator_decision_v2 = Some(ValidatorDecisionV2 {
+                route_action: Some(RouteAction::DisableRenewal),
+                ancestor: "11".repeat(48),
+                first: FIRST,
+                last: LAST,
+                nonce: n.state.profile_governance_nonce + 1,
+                ..Default::default()
+            });
+            let disable = certify(&n, &n.state, disable, &n.offline, policy::POLICY).unwrap();
+
+            let (mut renewed, mut ledger) = (n.state.clone(), n.ledger.clone());
+            let receipt = execute(&n.g, &mut renewed, &mut ledger, &signed, FIRST);
+            assert!(receipt.accepted, "{}", receipt.message);
+            assert_eq!(
+                renewed.profile_governance_nonce,
+                n.state.profile_governance_nonce
+            );
+            // Twice inside the same window, after the route epoch moved.
+            assert!(verify(&n.g, &renewed, &signed, FIRST + 1).is_err());
+
+            let receipt = execute(&n.g, &mut renewed, &mut ledger, &disable, FIRST + 1);
+            assert!(receipt.accepted, "{}", receipt.message);
+            assert!(renewed.policy_cutover.as_ref().unwrap().renewal_disabled);
+
+            // After the latch, a renewal signed before it is refused.
+            let mut latched = n.state.clone();
+            latched.policy_cutover.as_mut().unwrap().renewal_disabled = true;
+            assert!(verify(&n.g, &latched, &signed, FIRST).is_err());
+            reset();
+        }
+
+        #[test]
+        fn signed_renewal_at_last_height_and_offline_recovery_after_expiry() {
+            const LIFETIME: u64 = 4096;
+
+            let n = net();
+            let draft = prepare(&n.g, &n.state, &n.pins, FIRST).unwrap();
+            assert_eq!(draft.validator_decision_v2.as_ref().unwrap().last, LAST);
+            let run = |batch: &GovernanceActionBatch, height: u64, replay: bool| {
+                let mut s = n.state.clone();
+                let mut l = n.ledger.clone();
+                let registry = ValidatorRegistry { validators: vec![] };
+                let permit = cobalt_authority::verify_at(
+                    &n.g,
+                    &s,
+                    &registry,
+                    batch,
+                    height,
+                    &parent(height),
+                )
+                .unwrap();
+                let receipts = execution_actions::execute_authorized_governance(
+                    &mut s,
+                    Some(&mut l),
+                    Some(&n.g),
+                    batch,
+                    height,
+                    replay,
+                    &[],
+                    Some(&registry),
+                    &parent(height),
+                    permit,
+                );
+                assert_eq!(receipts.len(), 1);
+                assert!(receipts[0].accepted, "{}", receipts[0].message);
+                let row = s.vault_bridge_route_profiles.last().unwrap();
+                assert_eq!(row.authorized_height, height);
+                assert_eq!(
+                    row.profile,
+                    batch.vault_bridge_route_profile_activations[0].profile
+                );
+                let installed = &l.additional_solana_routes[&row.profile_hash];
+                assert_eq!(installed.profile, row.profile);
+                assert_eq!(installed.client, n.pins.anchor);
+                (s, l, receipts)
+            };
+
+            let signed = certify(&n, &n.state, draft.clone(), &n.voters, policy::RENEWAL).unwrap();
+            let committed = run(&signed, LAST, false);
+            assert!(
+                committed == run(&signed, LAST, true),
+                "replay differs from execution"
+            );
+            let (committed, installed, _) = committed;
+            assert_eq!(
+                committed.profile_governance_nonce,
+                n.state.profile_governance_nonce
+            );
+            let renewed = &committed
+                .vault_bridge_route_profiles
+                .last()
+                .unwrap()
+                .profile;
+            assert_eq!(renewed.activation_height, FIRST);
+            assert_eq!(renewed.expires_at_height, FIRST + LIFETIME);
+            let latest = installed
+                .solana_clients()
+                .max_by_key(|r| r.profile.route_epoch)
+                .unwrap();
+            assert_eq!(&latest.profile, renewed);
+            let mut next = n.pins.clone();
+            next.anchor.epoch += 1;
+            next.anchor_slot += next.slots_per_epoch;
+            let next_first = LAST + next.safety.as_ref().unwrap().window_blocks;
+            let following = prepare(&n.g, &committed, &next, next_first).unwrap();
+            assert_eq!(
+                following.vault_bridge_route_profile_activations[0]
+                    .profile
+                    .route_epoch,
+                renewed.route_epoch + 1
+            );
+
+            // Independent outcome from the same parent if no renewal was included.
+            let recovery = n.old.expires_at_height + 1;
+            assert!(prepare(&n.g, &n.state, &n.pins, recovery).is_err());
+            let mut activation = draft.vault_bridge_route_profile_activations[0].clone();
+            activation.profile.activation_height = recovery;
+            activation.profile.expires_at_height = recovery + LIFETIME;
+            activation.amendment.activation_height = recovery;
+            activation.amendment.kind =
+                vault_bridge_route_amendment_kind(&activation.profile).unwrap();
+            let mut manual =
+                GovernanceActionBatch::with_vault_bridge_route_profile_activation("", activation);
+            manual.validator_decision_v2 = Some(ValidatorDecisionV2 {
+                ancestor: "11".repeat(48),
+                first: recovery,
+                last: recovery,
+                nonce: n.state.profile_governance_nonce + 1,
+                ..Default::default()
+            });
+            let approved = certify(&n, &n.state, manual, &n.offline, policy::POLICY).unwrap();
+            let (recovered, _, _) = run(&approved, recovery, false);
+            assert_eq!(
+                recovered.profile_governance_nonce,
+                n.state.profile_governance_nonce + 1
+            );
+            reset();
+        }
+
+        #[test]
+        fn renewal_must_not_replace_the_client_proven_for_its_epoch() {
+            let n = net();
+            let mut ledger = n.ledger.clone();
+            let route = if ledger
+                .solana_route
+                .as_ref()
+                .is_some_and(|r| r.profile == n.old)
+            {
+                ledger.solana_route.as_mut().unwrap()
+            } else {
+                ledger
+                    .additional_solana_routes
+                    .get_mut(&n.old.profile_hash().unwrap())
+                    .unwrap()
+            };
+            // The journal of a handoff proof for the renewal's epoch. apply_proof
+            // runs this transition after the Groth16 check of the governed key.
+            let old = n.old.solana.as_ref().unwrap();
+            let trusted = route.client.clone();
+            let mut journal = b"PFSOLHP3".to_vec();
+            journal.extend(postfiat_crypto_provider::hex_to_bytes(&old.recorder_program).unwrap());
+            journal.extend(n.pins.anchor_slot.to_le_bytes());
+            journal.extend(old.shred_version.to_le_bytes());
+            journal.extend(old.slots_per_epoch.to_le_bytes());
+            journal.push(u8::from(old.epoch_warmup));
+            journal.extend(n.pins.anchor.epoch.to_le_bytes());
+            journal.extend(
+                postfiat_crypto_provider::hex_to_bytes(&trusted.validator_set_hash).unwrap(),
+            );
+            journal.extend([7; 32]);
+            let stake: u64 = trusted.total_stake.parse().unwrap();
+            journal.extend(stake.to_le_bytes());
+            journal.extend(stake.to_le_bytes());
+            journal.extend(
+                postfiat_crypto_provider::hex_to_bytes(&trusted.known_key_table_hash).unwrap(),
+            );
+            route
+                .apply_verified_handoff_with_bounds(&journal, true)
+                .unwrap();
+            let proven = route.client.clone();
+            assert_eq!(proven.epoch, n.pins.anchor.epoch);
+            assert_eq!(proven.total_stake, n.pins.anchor.total_stake);
+            assert_ne!(proven.validator_set_hash, n.pins.anchor.validator_set_hash);
+
+            // Five vote keys sign an observation of the same epoch with another set.
+            let draft = prepare(&n.g, &n.state, &n.pins, FIRST).unwrap();
+            let signed = certify(&n, &n.state, draft, &n.voters, policy::RENEWAL).unwrap();
+            let mut state = n.state.clone();
+            let receipt = execute(&n.g, &mut state, &mut ledger, &signed, FIRST);
+            let installed = ledger
+                .solana_clients()
+                .max_by_key(|r| r.profile.route_epoch)
+                .unwrap()
+                .client
+                .clone();
+            reset();
+            assert!(
+                !receipt.accepted,
+                "renewal replaced the epoch {} set {} proven by handoff with the observed set {}",
+                proven.epoch, proven.validator_set_hash, installed.validator_set_hash
+            );
+        }
+    }
 }
