@@ -1,0 +1,17 @@
+import MarketPolicy.Limits
+import MarketPolicy.Controls
+
+#print axioms postfiat_execution.mul_div_floor_exact
+#print axioms postfiat_execution.mul_div_ceil_exact
+#print axioms postfiat_execution.check_bps_exact
+#print axioms postfiat_execution.invariant_exact
+#print axioms postfiat_execution.invariant_default_scale
+#print axioms postfiat_execution.capacity_values
+#print axioms postfiat_execution.capacity_never_breaks_backing
+#print axioms postfiat_execution.nav_floor_exact
+#print axioms postfiat_execution.mint_cap_exact
+#print axioms postfiat_execution.mint_cap_never_breaks_backing
+#print axioms postfiat_execution.safe_reports_zero
+#print axioms postfiat_execution.legacy_reports_1e10
+#print axioms postfiat_execution.legacy_two_refused
+#print axioms postfiat_execution.safe_reports_one_unit
