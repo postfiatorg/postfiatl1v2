@@ -617,6 +617,9 @@ pub(super) fn apply_transport_batch_with_timings(
         batch_file,
         certificate_file,
     };
+    if batch_kind == "bridge" {
+        postfiat_node::policy::check_bridge_at_tip(data_dir).map_err(|e| e.to_string())?;
+    }
     let result = match batch_kind {
         "transparent" => apply_batch_with_replay(options, replay_block_file).map(|report| {
             TransportBatchApplyResult {

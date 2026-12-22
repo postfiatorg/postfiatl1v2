@@ -150,11 +150,13 @@ fn governance_bft_draft_quorum(
     validators: usize,
 ) -> io::Result<Option<usize>> {
     let next_height = next_block_height_from_chain_tip(store, genesis)?;
-    if !postfiat_types::governance_bft_quorum_v1_active(
-        genesis,
-        &store.read_governance()?,
-        next_height,
-    ) {
+    if !crate::cobalt_authority::active(genesis, next_height)
+        && !postfiat_types::governance_bft_quorum_v1_active(
+            genesis,
+            &store.read_governance()?,
+            next_height,
+        )
+    {
         return Ok(None);
     }
     bft_quorum_threshold(validators)
@@ -171,6 +173,13 @@ fn solana_exit_draft_quorum(
     validators: usize,
     activation_height: u64,
 ) -> io::Result<Option<usize>> {
+    if crate::cobalt_authority::active(genesis, next_block_height_from_chain_tip(store, genesis)?)
+        && postfiat_types::solana_exit::is_decision(kind, true)
+    {
+        return bft_quorum_threshold(validators)
+            .map(Some)
+            .map_err(invalid_data);
+    }
     // From the second release, closing Solana burns, settling a payout, setting the
     // minimum and re-opening after a close need the same threshold; the first opening
     // stays unanimous. Before it every first-release decision stays unanimous, even
@@ -863,7 +872,9 @@ pub fn create_vault_bridge_route_profile_governance(
     let mut config = EssentialSubsetConfig::all_of(options.validators);
     let is_solana_exit_registration = kind.ends_with(postfiat_types::solana_exit::custody(&genesis.chain_id).profile_hash)
         && profile == postfiat_types::solana_exit::custody(&genesis.chain_id).descriptor();
-    if !is_solana_exit_registration {
+    if !is_solana_exit_registration
+        || crate::cobalt_authority::active(&genesis, next_block_height_from_chain_tip(&store, &genesis)?)
+    {
         if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())?
         {
             config.quorum = quorum;
@@ -2844,14 +2855,20 @@ fn apply_governance_batch_internal(
     let mut governance = store.read_governance()?;
     let mut ledger = read_fastpay_ledger(&store)?;
     let shielded = store.read_shielded()?;
-    let bridge = store.read_bridge()?;
+    let mut bridge = store.read_bridge()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
-    crate::policy_cutover::project(&genesis,&mut governance,&mut ledger,chain_tip.height.saturating_add(1),&chain_tip.block_hash);
     let block_height = chain_tip
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
+    crate::policy_cutover::project(
+        &genesis,
+        &mut governance,
+        &mut ledger,
+        block_height,
+        &parent_hash,
+    );
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(&store, &genesis, &batch.batch_id, block_height)?;
     let mut ordered_batches = proposed_ordered_batches.clone();
@@ -2933,7 +2950,20 @@ fn apply_governance_batch_internal(
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
     ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
     ensure_asset_orchard_sound_circuits_v1_activation_earlier(&genesis, &governance, &batch)?;
-    let receipts = crate::account_direct::governance(&genesis, &mut ledger, &shielded, &mut governance, &batch, verified_registry.as_ref(), &fastpay_pre_state_effects, block_height, false, &parent_hash,decision)?;
+    let receipts = crate::account_direct::governance(
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &mut governance,
+        &mut bridge,
+        &batch,
+        verified_registry.as_ref(),
+        &fastpay_pre_state_effects,
+        block_height,
+        false,
+        &parent_hash,
+        decision,
+    )?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,
@@ -2993,7 +3023,7 @@ fn apply_governance_batch_internal(
             ledger: Some(ledger),
             governance: Some(governance),
             shielded: None,
-            bridge: None,
+            bridge: crate::policy::bridge_control(&batch).map(|_| bridge),
             commit,
             validator_registry: live_registry_update.or(due_activations.registry),
         },

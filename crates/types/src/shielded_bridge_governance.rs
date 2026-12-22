@@ -1742,6 +1742,8 @@ impl StorageCommitmentCancellationRecordV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyCutover {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub renewal_disabled: bool,
     pub height: u64,
     pub parent: String,
     pub pending: std::collections::BTreeMap<String, String>,
@@ -3029,8 +3031,19 @@ pub struct ValidatorDecisionV1 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteAction {
+    Renew,
+    DisableRenewal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ValidatorDecisionV2 {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_action: Option<RouteAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_control: Option<BridgeAction>,
     pub ancestor: String,
     pub first: u64,
     pub last: u64,

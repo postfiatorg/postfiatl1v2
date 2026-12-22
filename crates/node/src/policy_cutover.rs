@@ -60,6 +60,7 @@ pub fn project(
         revoked_fast_lane_holder_permits, ethereum_arbitrum_finality_states, arc_finality_states,
         beacon_finality_states, solana_route, additional_solana_routes]);
     let mut c = PolicyCutover {
+        renewal_disabled: false,
         height: h,
         parent: parent.into(),
         pending: BTreeMap::new(),

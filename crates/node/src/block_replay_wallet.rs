@@ -797,6 +797,7 @@ fn verify_archived_payload_at(
             verify_archived_payload_receipt_count(block, (batch.actions.len() + direct) as u64)
         }
         "bridge" => {
+            crate::policy::check_bridge(genesis, block.header.height)?;
             let batch: BridgeActionBatch = parse_archived_payload(block, archive_entry)?;
             crate::account_block_budget::check_batch(
                 genesis,
@@ -4519,6 +4520,7 @@ pub(super) fn execute_block_payload(
                 state.ledger,
                 state.shielded,
                 state.governance,
+                state.bridge,
                 &batch,
                 Some(state.validator_registry),
                 &block.fastpay_pre_state_effects,
@@ -4591,6 +4593,7 @@ pub(super) fn execute_block_payload(
             )
         }
         "bridge" => {
+            crate::policy::check_bridge(genesis, block.header.height)?;
             let batch: BridgeActionBatch = parse_archived_payload(block, archive_entry)?;
             crate::account_direct::bridge(
                 genesis,

@@ -1,19 +1,12 @@
 //! Validator authorization is independent of block finality. The release pin is
 //! compiled into the client. No configuration or transaction can set it.
 use super::*;
-use postfiat_types::{
-    solana_exit::{TESTNET_CHAIN, TESTNET_GENESIS},
-    validator_profile::{Approval, ValidatorEpoch},
-};
+use postfiat_types::validator_profile::{Approval, ValidatorEpoch};
 
-const RELEASE: Option<u64> = None;
 pub const CONTEXT: &[u8] = b"postfiat-l1-v2/validator-decision/v1";
-
-fn selected(chain: &str, digest: &str, height: u64, release: Option<u64>) -> bool {
-    release.is_some_and(|h| h != 0 && height >= h)
-        && chain == TESTNET_CHAIN
-        && digest == TESTNET_GENESIS
-}
+#[cfg(test)]
+use postfiat_types::validator_profile::selected;
+use postfiat_types::validator_profile::{policy_release_at, RELEASE};
 
 #[derive(PartialEq, Eq)]
 enum Mode {
@@ -27,7 +20,7 @@ pub fn release_height(g: &Genesis) -> Option<u64> {
     if let Some(h) = TEST_RELEASE.get() {
         return Some(h);
     }
-    RELEASE.filter(|h| selected(&g.chain_id, &genesis_hash(g), *h, RELEASE))
+    RELEASE.and_then(|_| policy_release_at(&g.chain_id, &genesis_hash(g)))
 }
 
 pub fn active(g: &Genesis, height: u64) -> bool {
@@ -542,6 +535,18 @@ pub(super) fn record(
     b: &GovernanceActionBatch,
     h: u64,
 ) -> Result<(), String> {
+    // A renewal has its own monotonic route epoch. Never consume the nonce
+    // of an outstanding offline decision, including the disable action.
+    if crate::policy::renews(b) {
+        return Ok(());
+    }
+    if crate::policy::disables(b) {
+        state
+            .policy_cutover
+            .as_mut()
+            .ok_or("missing policy marker")?
+            .renewal_disabled = true;
+    }
     let nonce = state
         .profile_governance_nonce
         .checked_add(1)
@@ -594,6 +599,7 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use postfiat_types::solana_exit::{TESTNET_CHAIN, TESTNET_GENESIS};
 
     #[test]
     fn release_is_exact_and_disabled_by_default() {
@@ -690,17 +696,12 @@ mod tests {
             GovernanceAmendmentLifecycle,
         };
         use postfiat_types::solana_exit as sx;
-        let (g, keys) = network();
+        let (g, _) = network();
         let mut state = g.initial_governance();
         let ids = active_validator_ids(&state).unwrap();
+        let keys = crate::policy::test_keys(&ids);
         let r = ValidatorRegistry { validators: vec![] };
         let parent = "ab".repeat(48);
-        let epoch = g
-            .validator_profile
-            .as_ref()
-            .unwrap()
-            .epoch_at(&[], 3000)
-            .unwrap();
         let amendment = |kind: &str, value, h, q| {
             ratify_governance_amendment_with_lifecycle(
                 &cobalt_domain(&g),
@@ -720,42 +721,35 @@ mod tests {
             .unwrap()
         };
         let check = |s: &GovernanceState, b: &mut GovernanceActionBatch, h, q| {
-            let statement = Statement::new(&g, s, h, &parent, b, &epoch, Purpose::Approve).unwrap();
-            let proofs = keys
-                .iter()
-                .enumerate()
-                .map(|(i, (key, _, _))| {
-                    let position = i as u16;
-                    Approval {
-                        position,
-                        signature: bytes_to_hex(
-                            &postfiat_crypto_provider::signature::sign(
-                                key.scheme,
-                                &key.private_key,
-                                CONTEXT,
-                                &statement.message(position).unwrap(),
-                            )
-                            .unwrap(),
-                        ),
-                    }
-                })
-                .collect::<Vec<_>>();
-            for n in [q - 1, q] {
-                b.validator_decision_v1 = Some(postfiat_types::ValidatorDecisionV1 {
-                    approvals: proofs[..n].to_vec(),
-                    readiness: vec![],
-                    handover: None,
-                });
-                let result = verify_at(&g, s, &r, b, h, &parent);
-                if n < q {
-                    assert!(result.is_err());
-                } else {
-                    assert!(result.unwrap().is_some());
-                }
-            }
+            b.validator_decision_v2 = Some(postfiat_types::ValidatorDecisionV2 {
+                route_action: None,
+                bridge_control: None,
+                ancestor: parent.clone(),
+                nonce: 1,
+                reference: None,
+                first: 2999,
+                last: 3010,
+                approvals: vec![],
+            });
+            let st = crate::policy::statement(&g, s, b, h, &parent).unwrap();
+            let proofs = test_votes(&st, &ids, &keys, 0..q);
+            *b = crate::policy::assemble(&g, s, b.clone(), h, &parent, proofs).unwrap();
+            let mut short = b.clone();
+            short
+                .validator_decision_v2
+                .as_mut()
+                .unwrap()
+                .approvals
+                .pop();
+            assert!(
+                verify_at(&g, s, &r, &short, h, &parent).is_err(),
+                "four signatures must be refused"
+            );
+            assert!(verify_at(&g, s, &r, b, h, &parent).unwrap().is_some());
         };
-        TEST_JOINT.set(true);
         TEST_RELEASE.set(Some(2999));
+        postfiat_types::validator_profile::POLICY_RELEASE_FOR_TESTS.set(Some(2999));
+        crate::policy_cutover::project(&g, &mut state, &mut LedgerState::default(), 2999, &parent);
         sx::set_first_release_for_tests(Some(3000));
         sx::set_second_release_for_tests(Some(3000));
         for kind in [
@@ -791,7 +785,7 @@ mod tests {
         }
         let profile = sx::TESTNET.descriptor();
         let kind = postfiat_types::vault_bridge_route_amendment_kind(&profile).unwrap();
-        let a = amendment(&kind, profile.route_epoch, profile.activation_height, 6);
+        let a = amendment(&kind, profile.route_epoch, profile.activation_height, 5);
         let act = postfiat_types::VaultBridgeRouteProfileActivationV1 {
             schema: postfiat_types::VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V1.into(),
             profile,
@@ -801,7 +795,7 @@ mod tests {
             beacon_finality_bootstrap: None,
         };
         let mut b = consensus_artifacts::build_governance_action_batch_with_vault_bridge_route_profile_activation(&g,act.clone()).unwrap();
-        check(&state, &mut b, 3000, 6);
+        check(&state, &mut b, 3000, 5);
         state.vault_bridge_route_profiles.push(
             postfiat_types::VaultBridgeRouteProfileRecordV1::new_for_replay(&act, 3000).unwrap(),
         );
@@ -835,11 +829,11 @@ mod tests {
             )
         };
         for (h, kind, q) in [
-            (3001, sx::OPEN, 6),
+            (3001, sx::OPEN, 5),
             (3002, sx::CLOSE, 5),
             (3003, sx::OPEN, 5),
             (3004, sx::CLOSE, 5),
-            (3005, sx::RETIRE, 6),
+            (3005, sx::RETIRE, 5),
         ] {
             assert!(interlock(&state).is_err());
             if h == 3004 {
@@ -882,7 +876,7 @@ mod tests {
         interlock(&state).unwrap();
         sx::set_first_release_for_tests(None);
         sx::set_second_release_for_tests(None);
-        TEST_JOINT.set(false);
+        postfiat_types::validator_profile::POLICY_RELEASE_FOR_TESTS.set(None);
         TEST_RELEASE.set(None);
     }
     #[cfg(feature = "new-devnet-accounts")]
@@ -994,6 +988,8 @@ mod tests {
             .clone();
         let mut b = GovernanceActionBatch::new("", vec![a]);
         b.validator_decision_v2 = Some(postfiat_types::ValidatorDecisionV2 {
+            route_action: None,
+            bridge_control: None,
             ancestor: anchor.clone(),
             first: 10,
             last: 13,
@@ -1250,6 +1246,145 @@ mod tests {
                 assert_eq!(copy, s);
             }
         }
+        TEST_RELEASE.set(None);
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn policy_controls() {
+        let (g, _) = network();
+        let mut state = g.initial_governance();
+        let ids = active_validator_ids(&state).unwrap();
+        let keys = crate::policy::test_keys(&ids);
+        let parent = "bc".repeat(48);
+        TEST_RELEASE.set(Some(10));
+        assert!(crate::policy::check_bridge(&g, 9).is_ok());
+        assert!(
+            crate::policy::check_bridge(&g, 10).is_err(),
+            "raw batches must be refused"
+        );
+        let mut ledger = LedgerState::default();
+        crate::policy_cutover::project(&g, &mut state, &mut ledger, 10, &parent);
+        let mut batch = GovernanceActionBatch::new("", vec![]);
+        batch.root_approval = Some(postfiat_types::root_accounts::GovernanceApproval {
+            nonce: 1,
+            inclusion_height: 0,
+            next_roster: None,
+            retire_everyday_at: Some(20),
+            witnesses: vec![],
+            lane_control: None,
+            relay_fee: None,
+            successor: None,
+            cancel_parameter_nonce: None,
+            roster_effective_height: None,
+            cancel_roster_nonce: None,
+        });
+        batch.validator_decision_v2 = Some(postfiat_types::ValidatorDecisionV2 {
+            route_action: None,
+            bridge_control: None,
+            ancestor: parent.clone(),
+            nonce: 1,
+            reference: None,
+            first: 10,
+            last: 15,
+            approvals: vec![],
+        });
+        let id = "cc".repeat(48);
+        state
+            .policy_cutover
+            .as_mut()
+            .unwrap()
+            .pending
+            .insert(id.clone(), "validator_changes".into());
+        let signed = |batch: GovernanceActionBatch| {
+            let st = crate::policy::statement(&g, &state, &batch, 10, &parent).unwrap();
+            let votes = test_votes(&st, &ids, &keys, 1..6);
+            crate::policy::assemble(&g, &state, batch, 11, &parent, votes).unwrap()
+        };
+        let reg = ValidatorRegistry { validators: vec![] };
+        let mut control = batch.clone();
+        control.root_approval = None;
+        control
+            .validator_decision_v2
+            .as_mut()
+            .unwrap()
+            .bridge_control = Some(BridgeAction::Pause(postfiat_types::BridgePauseAction {
+            domain_id: "fixture".into(),
+            paused: true,
+        }));
+        let mut pause = signed(control.clone());
+        assert_eq!(
+            crate::cobalt_handoff::governance_batch_expected_receipt_count(&pause),
+            1
+        );
+        verify_at(&g, &state, &reg, &pause, 11, &parent)
+            .unwrap()
+            .unwrap();
+        let Some(BridgeAction::Pause(action)) = pause
+            .validator_decision_v2
+            .as_mut()
+            .unwrap()
+            .bridge_control
+            .as_mut()
+        else {
+            unreachable!()
+        };
+        action.paused = false;
+        assert!(
+            verify_at(&g, &state, &reg, &pause, 11, &parent).is_err(),
+            "a changed bridge control must be refused"
+        );
+        let v = control.validator_decision_v2.as_mut().unwrap();
+        v.bridge_control = None;
+        v.reference = Some(id);
+        let dismiss = signed(control);
+        assert_eq!(
+            crate::cobalt_handoff::governance_batch_expected_receipt_count(&dismiss),
+            1
+        );
+        let mut other = state.clone();
+        let permit = verify_at(&g, &other, &reg, &dismiss, 11, &parent).unwrap();
+        let receipts = crate::execution_actions::execute_authorized_governance(
+            &mut other,
+            None,
+            Some(&g),
+            &dismiss,
+            11,
+            false,
+            &[],
+            Some(&reg),
+            &parent,
+            permit,
+        );
+        assert!(receipts[0].accepted);
+        assert!(other.policy_cutover.as_ref().unwrap().pending.is_empty());
+        assert!(
+            verify_at(&g, &other, &reg, &dismiss, 11, &parent).is_err(),
+            "a second dismissal must be refused"
+        );
+        let b = signed(batch);
+        let mut invalid = b.clone();
+        invalid.root_approval.as_mut().unwrap().next_roster = g.account_governance.clone();
+        assert!(
+            verify_at(&g, &state, &reg, &invalid, 11, &parent).is_err(),
+            "roster edits must be refused"
+        );
+        let permit = verify_at(&g, &state, &reg, &b, 11, &parent).unwrap();
+        let receipts = crate::execution_actions::execute_authorized_governance(
+            &mut state,
+            Some(&mut ledger),
+            Some(&g),
+            &b,
+            11,
+            false,
+            &[],
+            Some(&reg),
+            &parent,
+            permit,
+        );
+        assert!(receipts[0].accepted, "{receipts:?}");
+        assert_eq!(ledger.everyday_retirement_height, Some(20));
+        assert_eq!(state.profile_governance_nonce, 1);
+        assert_eq!(state.account_governance_nonce, 0);
         TEST_RELEASE.set(None);
     }
 }

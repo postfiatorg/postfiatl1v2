@@ -106,12 +106,33 @@ fn profile_support(
     Ok(())
 }
 
+fn policy_support(
+    a: &GovernanceAmendment,
+    validators: &[String],
+    verified: bool,
+) -> Result<(), String> {
+    let q = solana_exit::policy_quorum(validators.len());
+    if !verified
+        || a.validators != validators
+        || a.quorum != q
+        || a.support.len() != q
+        || !a.signed_authorizations.is_empty()
+    {
+        return Err("Solana decision requires verified validator policy".into());
+    }
+    Ok(())
+}
+
 pub(super) fn require_registration(
     genesis: &Genesis,
     amendment: &GovernanceAmendment,
     validators: &[String],
     profile_approval: bool,
+    policy: bool,
 ) -> Result<(), String> {
+    if policy {
+        return policy_support(amendment, validators, profile_approval);
+    }
     if genesis.chain_id == solana_exit::TESTNET_CHAIN {
         return profile_support(
             genesis,
@@ -217,7 +238,13 @@ pub(super) fn validate_decision(
                 .into(),
         );
     }
-    if genesis.chain_id == solana_exit::TESTNET_CHAIN {
+    if governance.policy_cutover.is_some() && crate::cobalt_authority::active(genesis, height) {
+        policy_support(
+            amendment,
+            &active_validator_ids(governance).map_err(|e| e.to_string())?,
+            profile_approval,
+        )?;
+    } else if genesis.chain_id == solana_exit::TESTNET_CHAIN {
         let active = active_validator_ids(governance).map_err(|e| e.to_string())?;
         let required = solana_exit::required_quorum(
             &amendment.kind,

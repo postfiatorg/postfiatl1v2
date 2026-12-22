@@ -2039,6 +2039,17 @@ pub(super) fn verify_account_governance(
     batch: &GovernanceActionBatch,
     height: u64,
 ) -> Result<(), String> {
+    let policy = crate::cobalt_authority::active(genesis, height);
+    if !policy
+        && batch.root_approval.as_ref().is_some_and(|a| {
+            matches!(
+                a.lane_control,
+                Some(postfiat_types::root_accounts::LaneControlChange::StopPrepare { .. })
+            )
+        })
+    {
+        return Err("prepare stop requires validator policy".into());
+    }
     let Some(initial) = &genesis.account_governance else {
         if genesis.root_account_hash.is_some() || batch.root_approval.is_some() {
             return Err("root account governance requires a genesis roster".into());
@@ -2111,6 +2122,35 @@ pub(super) fn verify_account_governance(
         cutoff,
         height,
     )?;
+    if policy {
+        if !approval.witnesses.is_empty()
+            || approval.next_roster.is_some()
+            || approval.roster_effective_height.is_some()
+            || approval.cancel_roster_nonce.is_some()
+            || batch
+                .validator_decision_v2
+                .as_ref()
+                .is_none_or(|v| v.nonce != approval.nonce)
+            || approval.inclusion_height != height
+            || state.profile_governance_nonce.checked_add(1) != Some(approval.nonce)
+        {
+            return Err("account policy requires the next validator decision".into());
+        }
+        if let Some(fee) = &approval.relay_fee {
+            let mut payer = batch.clone();
+            payer.batch_id.clear();
+            payer
+                .validator_decision_v2
+                .as_mut()
+                .unwrap()
+                .approvals
+                .clear();
+            payer.root_approval.as_mut().unwrap().inclusion_height = 0;
+            let body = postfiat_types::root_accounts::governance_body(hash, &digest, &payer)?;
+            fee.verify(&body)?;
+        }
+        return Ok(());
+    }
     approval.validate_schedule(state.scheduled_account_roster.as_ref(), height)?;
     let roster = state
         .scheduled_account_roster
@@ -2283,7 +2323,19 @@ pub(super) fn execute_authorized_governance(
             let state = shadow_ledger
                 .as_mut()
                 .expect("lane schedule has an account ledger");
-            if let Err(reason) = change.apply(state, approval.nonce, block_height) {
+            let applied = match change {
+                postfiat_types::root_accounts::LaneControlChange::StopPrepare {
+                    committee,
+                    policy_epoch,
+                } if active => postfiat_execution::fastswap_control::stop_prepares(
+                    state,
+                    committee,
+                    *policy_epoch,
+                    block_height,
+                ),
+                _ => change.apply(state, approval.nonce, block_height),
+            };
+            if let Err(reason) = applied {
                 return vec![Receipt::rejected(
                     batch.batch_id.clone(),
                     "account_governance_refused",
@@ -2379,7 +2431,9 @@ pub(super) fn execute_authorized_governance(
                 governance_relay_minimum(batch, v1).expect("validated governance relay minimum");
             receipt.account_reserve = postfiat_execution::ACCOUNT_RESERVE;
         }
-        shadow.account_governance_nonce = approval.nonce;
+        if !active {
+            shadow.account_governance_nonce = approval.nonce;
+        }
         *governance = shadow;
         if let (Some(state), Some(after)) = (ledger, shadow_ledger) {
             *state = after;
@@ -2673,6 +2727,12 @@ fn execute_governance_actions(
                 batch.batch_id.clone(),
                 "validator_decision_refused",
                 message,
+            )];
+        }
+        if crate::policy::disables(batch) {
+            return vec![Receipt::accepted(
+                batch.batch_id.clone(),
+                "automatic renewal disabled",
             )];
         }
         if crate::policy::dismissal(batch) {
@@ -3404,6 +3464,7 @@ fn execute_governance_actions(
                     batch.profile_approval.is_some()
                         || (batch.validator_decision_v1.is_some()
                             || batch.validator_decision_v2.is_some()),
+                    batch.validator_decision_v2.is_some(),
                 )?;
                 if activation.beacon_finality_bootstrap.is_some()
                     || postfiat_types::solana_exit::registered(governance).is_some()

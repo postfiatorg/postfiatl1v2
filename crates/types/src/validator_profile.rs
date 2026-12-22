@@ -225,6 +225,25 @@ pub fn validate_profile_bounds_schedule(
     Ok(())
 }
 
+/// Compiled for a single release domain. Also used by stateless amendment validation.
+pub const RELEASE: Option<u64> = None;
+pub fn selected(chain: &str, digest: &str, height: u64, release: Option<u64>) -> bool {
+    release.is_some_and(|h| h != 0 && height >= h)
+        && chain == crate::solana_exit::TESTNET_CHAIN
+        && digest == crate::solana_exit::TESTNET_GENESIS
+}
+#[cfg(any(test, feature = "test-second-release"))]
+thread_local! {
+    pub static POLICY_RELEASE_FOR_TESTS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+pub fn policy_release_at(chain: &str, digest: &str) -> Option<u64> {
+    #[cfg(any(test, feature = "test-second-release"))]
+    if let Some(h) = POLICY_RELEASE_FOR_TESTS.get() {
+        return Some(h);
+    }
+    RELEASE.filter(|h| selected(chain, digest, *h, RELEASE))
+}
+
 pub const ACTIVE: SignatureScheme = SignatureScheme::MlDsa87;
 pub const EMERGENCY: SignatureScheme = SignatureScheme::SlhDsaSha2_256s;
 pub const LINK_ENVELOPE_CONTEXT: &[u8] = b"postfiat-l1-v2/validator-link-envelope/v1";
