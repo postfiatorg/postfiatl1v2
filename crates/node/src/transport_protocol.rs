@@ -131,8 +131,8 @@ fn profile_link_key(
             )
             .any(|r| r.validator_id == signer && r.link_key == presented);
         if !registered {
-            if crate::cobalt_authority::active(&genesis, u64::MAX)
-                && crate::cobalt_authority::active(
+            if postfiat_node::cobalt_authority::active(&genesis, u64::MAX)
+                && postfiat_node::cobalt_authority::active(
                     &genesis,
                     store
                         .read_chain_tip()

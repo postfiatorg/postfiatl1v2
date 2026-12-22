@@ -4213,6 +4213,7 @@ pub(super) fn requires_pq_registry(
             && governance.pq_fee_schedule_in_force(height))
 }
 
+#[cfg(test)]
 pub(super) use verify_signed_governance_batch as verify_live_signed_governance_batch;
 
 /// With the FastPay committee rules v1 in force, a batch carrying a FastPay
