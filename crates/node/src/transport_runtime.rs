@@ -767,10 +767,6 @@ fn transport_batch_send(
         .map_err(|e| e.to_string())?;
         let store = postfiat_storage::NodeStore::try_new(&data_dir).map_err(|e| e.to_string())?;
         let genesis = store.read_genesis().map_err(|e| e.to_string())?;
-        let rules = genesis
-            .validator_profile
-            .as_ref()
-            .ok_or("expected validator profile")?;
         let journal = store.read_governance().map_err(|e| e.to_string())?;
         let next = store
             .read_chain_tip()
@@ -779,8 +775,7 @@ fn transport_batch_send(
             .checked_add(1)
             .ok_or("height exhausted")?;
         let member_at = |h| {
-            rules
-                .epoch_at(&journal.validator_changes, h)
+            postfiat_node::cobalt_authority::effective_epoch(&genesis, &journal, h)
                 .map(|epoch| epoch.members.iter().any(|m| m.validator_id == to))
         };
         if member_at(next)? {

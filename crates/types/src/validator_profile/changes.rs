@@ -211,6 +211,13 @@ fn proof_bytes(text: &str, size: usize) -> Result<Vec<u8>, String> {
 }
 
 impl ValidatorChange {
+    /// Ignore cancelled and superseded schedules when checking a release boundary.
+    pub fn has_legacy_schedule(journal: &[Self], from: u64) -> bool {
+        effective_schedule(journal)
+            .iter()
+            .any(|row| row.first_effective >= from && !row.governance.is_empty())
+    }
+
     /// The genesis hash is computed by the verifier from its authenticated genesis.
     pub fn signing_body(&self, genesis_hash: &str) -> Result<Vec<u8>, String> {
         let mut msg = b"postfiat.validator.change.v2".to_vec();

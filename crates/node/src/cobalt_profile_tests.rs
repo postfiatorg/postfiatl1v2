@@ -307,6 +307,32 @@ fn update(
     standalone.batch_id = validator_change_batch_id(g, &standalone).unwrap();
     verify_governance_action_batch_id(g, &standalone).unwrap();
     assert!(authority::verify_at(g, s, r, &standalone, h, parent).is_err());
+    if h == 3 {
+        // Simulate a pre-release signed rotation scheduled exactly at cutover.
+        let mut pending = s.clone();
+        pending
+            .validator_changes
+            .push(standalone.validator_change.unwrap());
+        authority::TEST_RELEASE.set(Some(h + 1));
+        for at in [h, h + 1, h + 2] {
+            let (_, current) = consensus_artifacts::vote_registry_at(g, &pending, r, at).unwrap();
+            assert_eq!(&current, r);
+            assert_eq!(
+                consensus_artifacts::lane_registry_at(g, &pending, r, at)
+                    .unwrap()
+                    .as_ref(),
+                r
+            );
+        }
+        authority::TEST_RELEASE.set(Some(h + 2));
+        assert_ne!(
+            consensus_artifacts::vote_registry_at(g, &pending, r, h + 2)
+                .unwrap()
+                .1,
+            *r
+        );
+        authority::TEST_RELEASE.set(Some(2));
+    }
     let mut journal = s.validator_changes.clone();
     journal.push(v.clone());
     let mut scratch = s.clone();

@@ -23,6 +23,35 @@ pub fn active(g: &Genesis, height: u64) -> bool {
     RELEASE.is_some_and(|h| height >= h && selected(&g.chain_id, &genesis_hash(g), height, RELEASE))
 }
 
+// A scheduled change made under earlier rules cannot change membership at
+// or beyond the release boundary. Preserve the journal and keep the last
+// committee until a reviewed resolution. Ordinary policy remains available.
+fn frozen_height(g: &Genesis, state: &GovernanceState, height: u64) -> Option<u64> {
+    if state.validator_changes.is_empty() || !active(g, height) {
+        return None;
+    }
+    #[cfg(test)]
+    let first = TEST_RELEASE.get().or(RELEASE)?;
+    #[cfg(not(test))]
+    let first = RELEASE?;
+    ValidatorChange::has_legacy_schedule(&state.validator_changes, first)
+        .then(|| first.saturating_sub(1))
+}
+
+pub fn effective_epoch(
+    g: &Genesis,
+    state: &GovernanceState,
+    height: u64,
+) -> Result<ValidatorEpoch, String> {
+    g.validator_profile
+        .as_ref()
+        .ok_or("missing validator profile")?
+        .epoch_at(
+            &state.validator_changes,
+            frozen_height(g, state, height).unwrap_or(height),
+        )
+}
+
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Purpose {
@@ -181,13 +210,7 @@ pub(super) fn verify_at<'a>(
     }
     crate::fee_schedule_v1::governance_gate(batch).map_err(invalid_data)?;
     verify_governance_action_batch_id(g, batch)?;
-    let profile = g
-        .validator_profile
-        .as_ref()
-        .ok_or_else(|| invalid_data("missing validator profile"))?;
-    let epoch = profile
-        .epoch_at(&state.validator_changes, height)
-        .map_err(invalid_data)?;
+    let epoch = effective_epoch(g, state, height).map_err(invalid_data)?;
     let (ids, registry) = consensus_artifacts::vote_registry_at(g, state, registry, height)?;
     if ids != active_validator_ids(state)? {
         return Err(invalid_data(
@@ -360,10 +383,11 @@ fn verify_trust(
     parent: &str,
     unsigned: &GovernanceActionBatch,
 ) -> io::Result<()> {
-    if state
-        .validator_changes
-        .iter()
-        .any(|v| v.first_effective > h)
+    if frozen_height(g, state, h).is_some()
+        || state
+            .validator_changes
+            .iter()
+            .any(|v| v.first_effective > h)
     {
         return Err(invalid_data("pending profile change"));
     }
@@ -737,6 +761,28 @@ mod tests {
             0,
             6,
         ));
+        let mut change = GovernanceActionBatch::new("", vec![]);
+        change.validator_change = Some(ValidatorChange {
+            nonce: 1,
+            first_effective: 3007,
+            previous_roster: String::new(),
+            change: Change::Remove {
+                validator_id: ids[5].clone(),
+            },
+            replacement_proof: None,
+            fallback_approval: None,
+            governance: vec![],
+        });
+        let interlock = |s: &GovernanceState| {
+            crate::solana_exit_governance::verify_rotation_interlock(
+                &g,
+                s,
+                &LedgerState::default(),
+                None,
+                &change,
+                3006,
+            )
+        };
         for (h, kind, q) in [
             (3001, sx::OPEN, 6),
             (3002, sx::CLOSE, 5),
@@ -744,6 +790,7 @@ mod tests {
             (3004, sx::CLOSE, 5),
             (3005, sx::RETIRE, 6),
         ] {
+            assert!(interlock(&state).is_err());
             let a = amendment(kind, 1, h, q);
             let mut b = build_governance_action_batch(&g, vec![a.clone()], vec![]).unwrap();
             check(&state, &mut b, h, q);
@@ -757,6 +804,7 @@ mod tests {
             state.amendment_activation_records.push(rec);
             state.amendments.push(a);
         }
+        interlock(&state).unwrap();
         sx::set_first_release_for_tests(None);
         sx::set_second_release_for_tests(None);
         TEST_RELEASE.set(None);

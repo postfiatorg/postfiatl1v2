@@ -6881,11 +6881,10 @@ pub(super) fn lane_registry_at<'a>(
     registry: &'a ValidatorRegistry,
     height: u64,
 ) -> io::Result<std::borrow::Cow<'a, ValidatorRegistry>> {
-    let Some(profile) = &genesis.validator_profile else {
+    if genesis.validator_profile.is_none() {
         return Ok(std::borrow::Cow::Borrowed(registry));
-    };
-    let epoch = profile
-        .epoch_at(&governance.validator_changes, height)
+    }
+    let epoch = crate::cobalt_authority::effective_epoch(genesis, governance, height)
         .map_err(invalid_data)?;
     let validators = epoch
         .members

@@ -447,11 +447,7 @@ mod pricing_v1 {
         ) -> io::Result<Self> {
             let root_profile = genesis.root_account_hash.is_some();
             let active_scheme = if pricing_v1_active && root_profile {
-                genesis
-                    .validator_profile
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing validator profile"))?
-                    .epoch_at(&governance.validator_changes, height)
+                crate::cobalt_authority::effective_epoch(genesis, governance, height)
                     .map_err(invalid)?
                     .scheme
             } else {
