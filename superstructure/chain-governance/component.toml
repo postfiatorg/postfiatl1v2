@@ -1,0 +1,47 @@
+id = "chain-governance"
+layer = "consensus"
+stage = "research"
+title = "Chain governance"
+kind = "module"
+core = true
+visibility = "community"
+owner = ""
+summary = "Who approves rule and validator changes, how the chain checks them and what evidence survives replay."
+depends_on = ["consensus", "validator-service", "signatures"]
+
+[spec]
+path = "docs/specs/chain-governance-v1.md"
+
+[code]
+paths = [
+    "crates/types/src/validator_profile/changes.rs",
+    "crates/types/src/root_accounts/governance.rs",
+    "crates/node/src/governance.rs",
+    "crates/node/src/solana_exit_governance.rs",
+    "scripts/chain_governance.py",
+    "scripts/chain_governance.tsv",
+    "scripts/test_chain_governance.py",
+]
+
+[assurance]
+required = ["spec-fact-check", "code-review", "model-proof", "replay"]
+
+[[docs]]
+path = "docs/governance/cobalt-research-spec.md"
+
+[[docs]]
+path = "docs/validators/emergency-key-rotation.md"
+
+[[proofs]]
+package = "formal/lean/consensus-v2"
+covers = "ConsensusV2/Governance.lean models approval counts and roster overlap. It assumes authenticated signers and does not verify Rust."
+
+[[proofs.rules_out]]
+says = "Two qualifying signer sets share an honest member."
+detail = "The fixed committee uses the block threshold. A handoff must also pass the union size test."
+needs = "Distinct authenticated identities and a bound on all dishonest members throughout the transition."
+theorems = ["ConsensusV2.governance_honest_overlap", "ConsensusV2.handoff_honest_overlap"]
+
+[[verification]]
+path = "scripts/test_chain_governance.py"
+kind = "harness"

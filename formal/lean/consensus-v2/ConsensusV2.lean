@@ -1,5 +1,6 @@
 import ConsensusV2.Types
 import ConsensusV2.Quorum
+import ConsensusV2.Governance
 import ConsensusV2.StateMachine
 import ConsensusV2.TimeoutQc
 import ConsensusV2.Invariants

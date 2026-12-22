@@ -1,0 +1,13 @@
+name: Governance inventory
+on: [pull_request, push]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 scripts/chain_governance.py
+      - run: python3 scripts/test_chain_governance.py

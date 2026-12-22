@@ -1,0 +1,145 @@
+# action	authority	threshold	scheme	earliest	undo	unit	drill	live
+batch.profile_approval	Council	1	SLH	S	Spent	N	–	25,5431
+batch.amendments	Council	1 + q declared	SLH	S	By kind	Q	–	2478
+batch.validator_change	Council	1	SLH	H	Retire or new	P	–	–
+profile.remove	Council	1	SLH	H	Retire or new	P	–	–
+profile.admit	Council	1 + proofs	SLH + vote/link	H	Retire or remove	P	–	–
+profile.rotate	Council	1 + 2 proofs	SLH + ML87 + fallback	H	Retire or rotate	P	Six	–
+profile.retire	Council	1 + digest	SLH	H	No	P	Six	–
+batch.root_approval	Account roster	r	SLH	S	Spent	R	–	–
+root.relay_fee	Account roster	r + payer	SLH + payer	S	Spent	auto	–	–
+root.next_roster	Account roster	r	SLH	H	Cancel at retirement	auto	–	–
+root.successor	Account roster	r	SLH	H	Cancel at retirement	auto	–	–
+lane.schedule	Account roster	r	SLH	H	Cancel pending	A	–	–
+root.cancel_parameter_nonce	Account roster	r	SLH	S with retirement	Reschedule	auto	–	–
+root.cancel_roster_nonce	Account roster	r	SLH	S with retirement	Reschedule	auto	–	–
+lane.cancel	Account roster	r	SLH	S	Reschedule	A	–	–
+root.retire_everyday_at	Account roster	r	SLH	H	Earlier only	auto	–	–
+batch.fastpay_recovery_bootstraps	Council	1 + q declared	SLH	Committee start > S	Next epoch	B	–	25
+fastpay_recovery_bootstrap_v1:	Council	1 + q declared	SLH	Committee start > S	Next epoch	B	–	25
+batch.fastswap_bootstraps	Council	1 + q declared + issued rules	SLH + issuer if issued	Payload H	Next epoch	B	–	2501
+fastswap_v1_bootstrap:	Council	1 + q declared + issued rules	SLH + issuer if issued	Payload H	Next epoch	B	–	2501
+batch.vault_bridge_route_profile_activations	Council	1 + q or n declared	SLH	S within validity	Replace or expire	E	–	2562,3013,3789,5431
+vault_bridge_route_v1	Council	1 + q or n declared	SLH	S within validity	Replace or expire	E	–	2562,3013,3789,5431
+batch.storage_commitment_activations	Council	1 + q declared	SLH	H	Cancel before H	S	–	–
+storage_commitment_activation	Council	1 + q declared	SLH	H	Cancel before H	S	–	–
+batch.storage_commitment_cancellations	Council	1 + q declared	SLH	S	Reschedule	S	–	–
+storage_commitment_cancellation	Council	1 + q declared	SLH	S	Reschedule	S	–	–
+batch.governance_agent_dry_runs	Pre-gate only	0	None	Record only	No effect	Q	–	–
+authority_mode	Refused	–	–	Never	–	auto	–	–
+validator_set	Legacy	declared ≥ q	ML65	S	New	auto	–	–
+batch.cobalt_authority_transitions	Legacy voters	q	Registry	Transition S	Forward only	C	E5	–
+activate_cobalt	Legacy voters	q	Registry	Transition S	Forward only	C	E5	–
+rollback_to_foundation	Legacy voters	q	Registry	Transition S	Forward only	C	E5	–
+batch.validator_registry_updates	Legacy trust	q	Registry	H	New	C	E5	–
+registry.rotate_key	Legacy trust	q	Registry	H	New	C	E5	–
+registry.admit	Legacy trust	q	Registry	H	New	auto	–	–
+registry.remove	Legacy trust	q	Registry	H	New	auto	–	–
+registry.suspend	Legacy trust	q	Registry	H	New	auto	–	–
+registry.reactivate	Legacy trust	q	Registry	H	New	auto	–	–
+solana_exit_r8_open	Council	1 + n first, q reopen declared	SLH	S	Close	E	–	3071,3723
+solana_exit_r8_retire	Council	1 + n declared	SLH	S	No	E	–	–
+solana_exit_r8_close	Council	1 + q declared	SLH	S	Reopen	E	–	3096
+solana_exit_min_withdrawal:	Council	1 + q declared	SLH	S	New	E	–	3057,3105,3712
+solana_exit_r8_paid:	Council	1 + q declared	SLH	S	Final	E	–	3087,3759,4069
+solana_exit_refund:	Council	1 + q declared	SLH	S	Final	E	–	–
+pq_quota_v1_activation_height	PQ domain	q	ML65	S+64 or later	No cancel	F	–	–
+pq_congestion_pricing_v1_activation_height	PQ domain	q	ML65	S+64 or later	No cancel	F	–	–
+pq_max_proofs_per_block_v1	PQ domain	q	ML65	S+64	New	F	–	–
+pq_max_verify_units_per_block_v1	PQ domain	q	ML65	S+64	New	F	–	–
+pq_exit_freeze_until_v1	PQ domain	⌊5n/6⌋+1	ML65	S	Lift or expire	auto	–	–
+pq_payment_rehearsal_v1	PQ domain	q	ML65	H or pause S	New	auto	–	–
+pq_payment_rehearsal_v1:fee:	PQ domain	q	ML65	H or pause S	New	auto	–	–
+pq_private_fee_withdraw_v1:	PQ domain	q	ML65	S	Final	auto	–	–
+external_lane_release_cap_v1	Council	1 + q declared	SLH	S cut, +7 windows raise	Replace	L	–	–
+external_lane_committee_epoch_v1	Council	1 + q declared	SLH	S, lane epoch	Next epoch	L	–	–
+dex_tick_lot_v1:	Council	1 + q declared	SLH	H	New	Q	–	–
+bridge_quorum_v2:	Council	1 + q declared	SLH	S	New epoch	auto	–	–
+asset_orchard_egress_policy_v1	Council	1 + q declared	SLH	H	New	auto	–	–
+crypto_policy	Council	1 + q declared	SLH	S	New	auto	–	–
+bridge_witness_epoch	Council	1 + q declared	SLH	S	New	auto	–	–
+asset_orchard_pricing_max_nav_age_blocks	Council	1 + q declared	SLH	S	New	auto	–	–
+atomic_swap_pause	Council	1 + q declared	SLH	S	Resume	auto	–	–
+orchard_pool_pause	Council	1 + q declared	SLH	S	Resume	auto	–	–
+rejected_tx_fee_v2_activation_height	Council	1 + q declared	SLH	H	Supersede	auto	–	–
+require_memo_v2_activation_height	Council	1 + q declared	SLH	H	Supersede	auto	–	–
+recipient_format_v2_activation_height	Council	1 + q declared	SLH	H	Supersede	auto	–	–
+bridge_verification_activation_height	Council	1 + q declared	SLH	Value gate	No cancel	auto	–	–
+atomic_swap_activation_height	Council	1 + q declared	SLH	Value gate	No cancel	auto	–	–
+vault_bridge_route_authority_activation_height	Council	1 + q declared	SLH	Value gate	No cancel	auto	–	2478
+solana_bridge_activation_height	Council	1 + q declared	SLH	Value gate	No cancel	auto	–	2478
+asset_gate_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	2478
+asset_orchard_egress_policy_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+asset_orchard_pricing_enforcement_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+asset_orchard_sound_circuits_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+bridge_cancel_v2_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+bridge_exit_root_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	3006
+bridge_quorum_policy_v2_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+consensus_v2_timeout_qc_merge_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+dex_fill_budget_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+dex_limit_price_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+escrow_security_v2_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+external_lane_export_root_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+fastpay_committee_rules_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+fastpay_fee_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+fastpay_pruning_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+fastpay_recovery_v2_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+fastpay_redemption_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+fee_schedule_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+fee_schedule_v2_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+governance_bft_quorum_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+navcoin_overlay_guardrails_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+navcoin_valuation_scale_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+navcoin_vault_safety_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	2484
+nft_scaling_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+orchard_aware_bridge_claim_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+orchard_deposit_binding_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+orchard_ingress_binding_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+pfusdc_arc_recovery_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+pfusdc_source_series_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+recipient_format_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+rejected_tx_fee_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+replicated_state_v2_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+require_memo_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+shielded_atomic_batch_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+solana_epoch_history_bounds_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+vault_bridge_deposit_liveness_v1_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+yolo_target_activation_height	Council	1 + q declared	SLH	H	No cancel	auto	–	–
+tx.appoint_everyday_key	Root	1 + consent	SLH + appointed	S	Next epoch	auto	–	5558
+tx.replace_everyday_key	Root	1 + consent	SLH + appointed	S	Next epoch	A	–	–
+tx.set_fastpay_guard	Root	1	SLH	S	New	auto	–	–
+tx.recover_owned_object_v1	Root	1	SLH	S	Final	auto	–	–
+tx.asset_create	Issuer	1	Account	S	No	–	–	2490
+tx.nav_asset_register	Issuer	1	Account	S	No	M	–	2494
+tx.market_ops_policy_register	Issuer	1	Account	S	No	O	–	–
+tx.nav_profile_register	Registrant	1	Account	S	No	–	–	2493
+tx.yolo_target_register_v1	Registrant	1	Account	S	No	–	–	–
+tx.nav_attestor_register	Attestor	1	Account	S	No	M	–	3037
+tx.nav_halt	Issuer	1	Account	S	Resume	M	–	–
+tx.trust_set	Holder or issuer	1	Account	S	Edit	–	–	–
+tx.asset_clawback	Issuer	1	Account	S	Final	X	–	–
+tx.account_set	Owner	1	Account	S	Per flag	–	–	–
+tx.fx_fix_register_v1	FX operator	1	Account	S	No	–	–	–
+tx.fx_fix_pause_v1	FX operator	1	Account	S	Resume	–	–	–
+tx.pftl_uniswap_route_init	Issuer or reserve	1	Account	S	No	–	–	–
+tx.pftl_uniswap_route_init_v2	Issuer or reserve	1	Account	S	No	–	–	–
+tx.pftl_uniswap_route_epoch_advance	Issuer or reserve	1	Account	S	Next epoch	M	–	–
+tx.pftl_uniswap_route_pause	Issuer or reserve	1	Account	S	Conditional resume	–	–	–
+tx.pftl_uniswap_route_bridge_policy_update	Issuer	1	Account	S	New policy	I	Six	–
+tx.vault_bridge_bucket_impair	Issuer or reserve	1	Account	S	Conditional recovery	–	–	–
+tx.vault_bridge_fast_ingress_lifecycle	Operator + proof	1	Account	S	Per proof	–	–	–
+bridge_domain	Simulation block	q block	Vote	S	Update	D	–	–
+bridge_pause	Simulation block	q block	Vote	S	Resume	D	–	–
+primary.anchor_checkpoint	Committee	q lane	ML	S	Next checkpoint	T	–	–
+primary.control	Committee + schedule	q lane + r if scheduled	ML + SLH	By kind	By kind	T	–	–
+primary.issuer_control	Committee + issuer	q lane + 1	ML + account	S	By kind	T	–	–
+fastlane.register_asset_rule	Committee + native schedule or issuer	q lane + r or 1	ML + SLH or account	S or scheduled H	Per rule	T	–	–
+fastlane.register_holder_permit	Committee + issuer	q lane + 1	ML + account	S	Revoke	T	–	–
+fastlane.revoke_holder_permit	Committee + issuer	q lane + 1	ML + account	Revocation height	New permit	T	–	–
+fastlane.register_policy	Committee + schedule	q lane + r	ML + SLH	Scheduled H	Next policy	T	–	–
+fastlane.stop_prepare	Committee + schedule	q lane + r	ML + SLH	Scheduled H	New epoch	T	–	–
+fastlane.activate_committee	Outgoing committee + schedule	q lane + r + checkpoint	ML + SLH	Scheduled H	Next epoch	T	Six	–
+fastlane.activate_protocol	Committee + schedule	q lane + r	ML + SLH	After scheduled control	No	T	–	–
+fastasset.freeze	Issuer + committee	1 + q lane	Account + ML	Confirm certificate	Unfreeze	U	–	–
+fastasset.unfreeze	Issuer + committee	1 + q lane	Account + ML	Confirm certificate	Freeze	U	–	–
+fastasset.clawback	Issuer + committee	1 + q lane	Account + ML	Confirm certificate	Final	U	–	–

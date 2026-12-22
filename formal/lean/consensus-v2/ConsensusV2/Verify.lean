@@ -1,5 +1,6 @@
 import ConsensusV2.Types
 import ConsensusV2.Quorum
+import ConsensusV2.Governance
 import ConsensusV2.StateMachine
 import ConsensusV2.TimeoutQc
 import ConsensusV2.Invariants
@@ -72,6 +73,11 @@ axioms `propext`, `Classical.choice` and `Quot.sound`.
 #print axioms ConsensusV2.quorum_intersection_honest
 #print axioms ConsensusV2.quorum_has_honest
 #print axioms ConsensusV2.bft_quorum_intersection_honest
+#print axioms ConsensusV2.governance_limits
+#print axioms ConsensusV2.governance_honest_overlap
+#print axioms ConsensusV2.handoff_honest_overlap
+#print axioms ConsensusV2.cover_budget
+#print axioms ConsensusV2.handoff_examples
 
 -- StateMachine.lean: State-machine helpers
 #print axioms ConsensusV2.isStrictlyAscending_tail
