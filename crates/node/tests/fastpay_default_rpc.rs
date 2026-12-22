@@ -924,6 +924,22 @@ fn everyday_public_key_read_requests() {
             (method, rpc_call(port, &request))
         });
         assert!(server.wait().unwrap().success());
+        if !enabled {
+            // The default envelope must refuse the larger key before dispatch.
+            let (_, inventory) = responses
+                .iter()
+                .find(|(method, _)| *method == "owned_objects")
+                .unwrap();
+            inventory
+                .validate_protocol()
+                .expect("valid refusal envelope");
+            let error = inventory
+                .error
+                .as_ref()
+                .expect("expected inventory refusal");
+            assert_eq!(error.code, "rpc_protocol_error");
+            assert!(error.message.contains("4096"));
+        }
         let outcomes = responses.map(|(method, r)| (method, r.ok, r.error));
         assert!(
             outcomes.iter().all(|(_, ok, _)| *ok == enabled),

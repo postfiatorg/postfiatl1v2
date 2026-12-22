@@ -276,7 +276,7 @@ pub const MAX_RPC_READ_QUERY_LIMIT: usize = 512;
 /// (crates/types core_chain.rs), not the generic read-query limit.
 pub const OWNED_OBJECTS_MAX_LIMIT: usize = 2048;
 /// Hex length of an ML-DSA-65 public key (1952 bytes, FIPS 204), the
-/// owner identity the node requires for `owned_objects`.
+/// default owner identity for `owned_objects`.
 pub const OWNED_OWNER_PUBLIC_KEY_HEX_LEN: usize = 3904;
 /// Hex length of a FastPay lock id, as the node's `owned_recovery_status_v3`
 /// requires (`validate_hex_string(.., Some(96))`, lowercase only).
@@ -2202,7 +2202,7 @@ pub fn validate_request_for_profile(
                 found: request.method.clone(),
             });
         }
-        validate_request_params(request, expected_kind)?;
+        validate_request_params(request, expected_kind, root_accounts)?;
     }
     if contains_key_material_field(&request.params) {
         return Err(invalid_request_params(
@@ -2943,12 +2943,7 @@ fn validate_protocol_string_len(field: &'static str, value: &str) -> Result<(), 
 }
 
 fn max_rpc_param_string_bytes(method: &str, key: &str) -> usize {
-    if cfg!(feature = "new-devnet-accounts")
-        && method == "owned_objects"
-        && key == "owner_public_key_hex"
-    {
-        postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2
-    } else if key == "operation_json" {
+    if key == "operation_json" {
         MAX_RPC_ASSET_OPERATION_JSON_BYTES
     } else if key == "signed_asset_transaction_json" {
         MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES
@@ -3272,6 +3267,7 @@ fn request_kind_method(kind: RpcRequestKind) -> &'static str {
 fn validate_request_params(
     request: &RpcRequest,
     kind: RpcRequestKind,
+    root_accounts: bool,
 ) -> Result<(), RpcRequestValidationError> {
     match kind {
         RpcRequestKind::Status
@@ -3443,7 +3439,9 @@ fn validate_request_params(
         RpcRequestKind::MarketOpsStatus => {
             validate_market_ops_status_request_params(&request.params)
         }
-        RpcRequestKind::OwnedObjects => validate_owned_objects_request_params(&request.params),
+        RpcRequestKind::OwnedObjects => {
+            validate_owned_objects_request_params(&request.params, root_accounts)
+        }
         RpcRequestKind::OwnedRecoveryStatus => {
             validate_owned_recovery_status_request_params(&request.params)
         }
@@ -5035,7 +5033,10 @@ fn owned_key_hex_width(received: usize) -> usize {
     }
 }
 
-fn validate_owned_objects_request_params(params: &Value) -> Result<(), RpcRequestValidationError> {
+fn validate_owned_objects_request_params(
+    params: &Value,
+    root_accounts: bool,
+) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(
         params,
@@ -5053,16 +5054,25 @@ fn validate_owned_objects_request_params(params: &Value) -> Result<(), RpcReques
         .get("owner_public_key_hex")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_request_params("owner_public_key_hex", "expected string value"))?;
-    if owner_public_key_hex.len() != owned_key_hex_width(owner_public_key_hex.len())
+    // The successor key and its descriptor fit under the default string limit,
+    // but the inventory reader only recognizes them on root-account networks.
+    let expected = if root_accounts {
+        owned_key_hex_width(owner_public_key_hex.len())
+    } else {
+        OWNED_OWNER_PUBLIC_KEY_HEX_LEN
+    };
+    if owner_public_key_hex.len() != expected
         || !owner_public_key_hex
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
     {
         return Err(invalid_request_params(
             "owner_public_key_hex",
-            format!(
-                "expected a hex-encoded ML-DSA-65 public key ({OWNED_OWNER_PUBLIC_KEY_HEX_LEN} characters)"
-            ),
+            if root_accounts {
+                "expected a hex-encoded owner key or receive descriptor of a supported width".into()
+            } else {
+                format!("expected a hex-encoded ML-DSA-65 public key ({OWNED_OWNER_PUBLIC_KEY_HEX_LEN} characters)")
+            },
         ));
     }
     if params.contains_key("asset") {

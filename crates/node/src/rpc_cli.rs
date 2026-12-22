@@ -1037,7 +1037,16 @@ fn handle_rpc_serve_connection(
     } else if selected && request_limit.is_some_and(|limit| line.len() > limit) {
         rpc_serve_error_response(&id, "rpc_request_too_large", "profile request exceeds the method frame limit")
     } else if let Err(error) = request.validate_for_profiles(context.root_accounts, selected) {
-        rpc_serve_error_response(&id, "rpc_protocol_error", &error.to_string())
+        // The literal parameter name contains a marker forbidden in RPC error messages.
+        let message = match error {
+            postfiat_rpc_sdk::RpcProtocolError::ParamStringTooLong { key, max_bytes }
+                if method == "owned_objects" && key == "owner_public_key_hex" =>
+            {
+                format!("owned_objects owner key must not exceed {max_bytes} bytes")
+            }
+            other => other.to_string(),
+        };
+        rpc_serve_error_response(&id, "rpc_protocol_error", &message)
     } else if rpc_value_contains_key_material(&request.params) {
         rpc_serve_error_response(
             &id,

@@ -2432,14 +2432,15 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         validator_count: 1,
     })
     .expect("initialize existing-chain cancellation source");
-    check_storage_cancellation(data_dir, |_, _, _, _, _| {});
+    check_storage_cancellation(data_dir.clone(), |_, _, _, _, _| {});
+    fs::remove_dir_all(data_dir).expect("remove cancellation source");
 }
 
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn guarded_storage_schedule_and_cancellation_replay() {
     use postfiat_rpc_sdk::root_accounts::{Domain, GovernanceBackup};
-    use postfiat_types::root_accounts::{ChainHash, GovernanceRoster};
+    use postfiat_types::root_accounts::{account_policy_batch_id, ChainHash, GovernanceRoster};
 
     let data_dir = unique_test_dir("postfiat-guarded-storage-cancellation");
     let signer = GovernanceBackup::generate().unwrap();
@@ -2459,7 +2460,7 @@ fn guarded_storage_schedule_and_cancellation_replay() {
             .unwrap(),
         protocol_version: genesis.protocol_version,
     };
-    check_storage_cancellation(data_dir, |genesis, governance, ledger, batch, height| {
+    check_storage_cancellation(data_dir.clone(), |genesis, governance, ledger, batch, height| {
         let mut guarded = batch.clone();
         guarded.root_approval = Some(
             serde_json::from_value(serde_json::json!({
@@ -2520,6 +2521,51 @@ fn guarded_storage_schedule_and_cancellation_replay() {
             height,
         );
     });
+
+    // Storage amendments require council approval. Commit account policy on
+    // the same chain so replay must also advance the independent root nonce.
+    let store = NodeStore::new(&data_dir);
+    for (height, nonce, retirement) in [(5, 1, 12), (6, 2, 11), (7, 3, 10)] {
+        let approval = serde_json::from_value(serde_json::json!({
+            "nonce": nonce, "inclusion_height": height, "retire_everyday_at": retirement,
+        }))
+        .unwrap();
+        let id = account_policy_batch_id(domain.chain_hash, &domain.genesis, &approval).unwrap();
+        let mut batch = GovernanceActionBatch::new(id, vec![]);
+        batch.root_approval = Some(approval);
+        signer.approve(&domain, &mut batch, "member", 0).unwrap();
+        let batch_file = data_dir.join(format!("policy-{height}.json"));
+        fs::write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+        let certificate = super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+            &data_dir,
+            &batch_file,
+            &format!("policy-{height}"),
+            BATCH_KIND_GOVERNANCE,
+            &data_dir.join(VALIDATOR_KEYS_FILE),
+        );
+        let receipts = apply_governance_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: Some(certificate),
+        })
+        .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        let persisted = store.read_governance().unwrap();
+        assert_eq!(persisted.account_governance_nonce, nonce);
+        assert_eq!(persisted.everyday_retirement_height, Some(retirement));
+        let archive = store.read_batch_archive().unwrap();
+        let entry = archive.find(BATCH_KIND_GOVERNANCE, &batch.batch_id).unwrap();
+        let saved: GovernanceActionBatch = serde_json::from_str(&entry.payload_json).unwrap();
+        assert_eq!(saved, batch);
+    }
+    let report = verify_blocks(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("replay storage cancellation and account policy");
+    assert!(report.verified);
+    assert_eq!(report.block_count, 7);
+    fs::remove_dir_all(data_dir).expect("remove guarded cancellation source");
 }
 
 fn check_storage_cancellation(
@@ -2740,7 +2786,6 @@ fn check_storage_cancellation(
     .expect("replay cancelled storage activation");
     assert!(report.verified);
 
-    std::fs::remove_dir_all(data_dir).expect("remove cancellation source");
     std::fs::remove_dir_all(output_dir).expect("remove cancellation generation");
 }
 

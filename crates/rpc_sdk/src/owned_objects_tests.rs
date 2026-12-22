@@ -107,17 +107,47 @@ mod owned_objects {
     #[cfg(feature = "new-devnet-accounts")]
     #[test]
     fn inventory_rpc_accepts_the_exact_everyday_public_key_width() {
-        let request = owned_objects_request("account-inventory", OwnedObjectsParams {
-            owner_public_key_hex: "ab".repeat(postfiat_types::root_accounts::EVERYDAY.public_key_len()),
-            asset: None, limit: None, cursor: None, omit_owner_keys: true,
-            include_inventory_revision: false,
-        });
-        validate_request(&request, None, Some(RpcRequestKind::OwnedObjects)).unwrap();
-        let successor = request.clone().with_param_value("owner_public_key_hex",
-            string_value("ab".repeat(postfiat_types::root_accounts::SUCCESSOR.public_key_len())));
-        validate_request(&successor, None, Some(RpcRequestKind::OwnedObjects)).unwrap();
-        let invalid = request.with_param_value("owner_public_key_hex", string_value("ab".repeat(2593)));
-        assert!(validate_request(&invalid, None, Some(RpcRequestKind::OwnedObjects)).is_err());
+        use postfiat_types::root_accounts::{object_key, EVERYDAY, SUCCESSOR};
+
+        let request = owned_objects_request(
+            "account-inventory",
+            OwnedObjectsParams {
+                owner_public_key_hex: owner(),
+                asset: None,
+                limit: None,
+                cursor: None,
+                omit_owner_keys: true,
+                include_inventory_revision: false,
+            },
+        );
+        let kind = Some(RpcRequestKind::OwnedObjects);
+        validate_request(&request, None, kind).unwrap();
+        validate_request_for_profile(&request, None, kind, true).unwrap();
+
+        // The node checks genesis for both everyday schemes, including the
+        // shorter successor key. Building with account support alone is insufficient.
+        let header = object_key::max_descriptor_bytes() - EVERYDAY.public_key_len();
+        for scheme in [EVERYDAY, SUCCESSOR] {
+            for bytes in [scheme.public_key_len(), header + scheme.public_key_len()] {
+                let profile = request
+                    .clone()
+                    .with_param("owner_public_key_hex", "ab".repeat(bytes))
+                    .unwrap();
+                assert!(validate_request(&profile, None, kind).is_err());
+                validate_request_for_profile(&profile, None, kind, true).unwrap();
+            }
+        }
+        let invalid = request
+            .with_param(
+                "owner_public_key_hex",
+                "ab".repeat(EVERYDAY.public_key_len() + 1),
+            )
+            .unwrap();
+        assert!(validate_request(&invalid, None, kind).is_err());
+        assert!(matches!(
+            validate_request_for_profile(&invalid, None, kind, true),
+            Err(RpcRequestValidationError::InvalidParams { field, .. }) if field == "owner_public_key_hex"
+        ));
     }
 
     #[test]
