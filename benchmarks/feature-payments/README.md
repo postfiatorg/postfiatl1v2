@@ -59,6 +59,14 @@ The [25-machine results](https://github.com/postfiatorg/postfiatl1v2/tree/main/b
 - In `sends.jsonl`, `first`, `repeat` and `other` group attempts as on 18 December. Each attempt is `[ok, key_lookup_ms, sign_ms, connect_ms, write_ms, answer_ms, path, attempt, queue_wait_ms, gate_wait_ms, total_ms, sent, received]`. The last two flags indicate matching send and receive logs.
 - `empty-rounds.jsonl` contains the 20 scheduled heartbeats. For both empty and payment rounds, `round_ms` ends at return and `phase_split` ends at logging.
 
+## Normal payment speed on 22 December 2026
+
+The [25-machine results](https://github.com/postfiatorg/postfiatl1v2/tree/main/benchmarks/feature-payments/results/2026-12-22/spread-25-payment-speed) follow the [report](../../docs/status/payment-speed-25-validators-20261222.md) in run order. The `note` in `measurements.jsonl` identifies each series (`BASE1`, `BOTH1`, `A2`, `BOTH2`, `BASE2`, `E`). Session copies were on throughout. Pool individual waits for main (`BASE`) and for #853 and #854 together (`BOTH`) separately. Use nearest rank for the median and percentiles. I ran #853 alone (`A2`) once.
+
+- Join `samples.jsonl`, `timeline.jsonl` and `sends.jsonl` by payment number `id` (1–125). Add `clock_offset_ms` to the client start time in milliseconds to compare it with proposer timestamps.
+- In `sends.jsonl`, `first`, `repeat` and `other` use the same groups and fields as on 21 December.
+- `empty-rounds.jsonl` contains 20 scheduled heartbeats (`E`) with both changes. For both empty and payment rounds, `round_ms` ends at return and `phase_split` ends at logging.
+
 ## Durable FastPay clock
 
 Add `--cert` for transfers on a proxy with `FASTPAY_CERTIFY_ENABLED=true`.
