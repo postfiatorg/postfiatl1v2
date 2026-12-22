@@ -131,7 +131,10 @@ mod export_v2 {
     /// height, parent, batch, state root and receipt root. A block at or above
     /// the genesis's compact vote activation height is signed in the compact
     /// form, every other one in the legacy form. Returns `extra` re-signed.
-    fn resign_export(input: &mut ExportProofInput, extra: &[BlockRecord]) -> Vec<BlockRecord> {
+    pub(super) fn resign_export(
+        input: &mut ExportProofInput,
+        extra: &[BlockRecord],
+    ) -> Vec<BlockRecord> {
         use postfiat_pfusdc_proofs::test_support::{
             committee_records, seeded_committee, signed_archived_block, signing_form,
         };
@@ -729,6 +732,299 @@ mod export_v2 {
         // From the activation block, the new committee's first block verifies.
         let values = delayed_update_after().verify().unwrap();
         assert_eq!(values.len(), 12 * 32);
+    }
+}
+
+/// One test per clause that ties the finalized receipt, the route's export
+/// record and the mint packet together. Each test breaks one binding of
+/// `export.json`. Whatever the binding feeds (packet digest, route state hash,
+/// receipt hash, receipt root) is recomputed and every block is signed again,
+/// so the clause under test is the only one left to refuse the export.
+mod bindings {
+    use super::*;
+    use crate::v2::ExportProofInput;
+
+    const DEBIT: &str = "receipt is not the exact finalized export debit";
+    const ROUTE: &str = "export receipt does not bind the supplied route state";
+    const MINT: &str = "mint packet does not exactly match the finalized route export";
+    const OTHER_ADDRESS: &str = "0x5555555555555555555555555555555555555555";
+
+    type Witness = PftlUniswapReceiptProofWitnessV1;
+
+    fn receipt() -> ExportProofInput {
+        serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/export.json"
+        ))
+        .unwrap()
+    }
+
+    fn witness(input: &mut ExportProofInput) -> &mut Witness {
+        let ExportProofInput::Receipt { witness, .. } = input else {
+            unreachable!()
+        };
+        witness
+    }
+
+    fn export(witness: &mut Witness) -> &mut postfiat_types::PftlUniswapConsensusExportPacket {
+        let packet_hash = "26".repeat(48);
+        witness
+            .route_state_after
+            .export_packets
+            .get_mut(&packet_hash)
+            .unwrap()
+    }
+
+    /// Writes the digest of the mint packet into the export record.
+    fn commit_digest(witness: &mut Witness) {
+        let digest = witness.mint_packet.evm_digest().unwrap();
+        export(witness).ethereum_packet_digest = Some(digest);
+    }
+
+    /// Carries the route state through the receipt to the receipt root of the
+    /// block, and signs every block again.
+    fn seal(input: &mut ExportProofInput) {
+        let w = witness(input);
+        w.receipt.state_after_hash = pftl_uniswap_route_state_hash(&w.route_state_after);
+        w.receipt.receipt_hash = pftl_uniswap_consensus_receipt_computed_hash(&w.receipt);
+        let root =
+            postfiat_types::pftl_uniswap_consensus_receipt_root(std::slice::from_ref(&w.receipt))
+                .unwrap();
+        w.mint_packet.source_receipt_hash = w.receipt.receipt_hash.clone();
+        w.mint_packet.source_receipt_root = root.clone();
+        w.block.header.pftl_uniswap_receipt_root = Some(root);
+        export_v2::resign_export(input, &[]);
+    }
+
+    fn refused(message: &str, change: fn(&mut Witness)) {
+        let mut input = receipt();
+        change(witness(&mut input));
+        commit_digest(witness(&mut input));
+        seal(&mut input);
+        assert_eq!(input.verify().unwrap_err(), message);
+    }
+
+    /// The control: sealed the same way with nothing changed, it is accepted.
+    #[test]
+    fn unchanged_export_is_accepted() {
+        let mut input = receipt();
+        commit_digest(witness(&mut input));
+        seal(&mut input);
+        input.verify().unwrap();
+    }
+
+    #[test]
+    fn receipt_transition() {
+        refused(DEBIT, |w| {
+            w.receipt.transition = "route_paused".into();
+        });
+    }
+
+    #[test]
+    fn receipt_height_above_block() {
+        refused(DEBIT, |w| {
+            w.receipt.block_height = w.block.header.height + 1;
+            export(w).source_height = w.receipt.block_height;
+        });
+    }
+
+    #[test]
+    fn receipt_packet_hash() {
+        refused(DEBIT, |w| {
+            w.receipt.packet_hash = Some("ab".repeat(48));
+        });
+    }
+
+    #[test]
+    fn receipt_amount() {
+        refused(DEBIT, |w| {
+            w.receipt.amount_atoms = Some(w.mint_packet.mint_amount_atoms - 1);
+        });
+    }
+
+    #[test]
+    fn receipt_route_id() {
+        refused(ROUTE, |w| {
+            w.receipt.route_id.push('x');
+        });
+    }
+
+    #[test]
+    fn export_status() {
+        refused(MINT, |w| {
+            export(w).status = "destination_consumed".into();
+            let route = &mut w.route_state_after;
+            route.ethereum_spendable_supply_atoms = route.outstanding_bridge_claims_atoms;
+            route.outstanding_bridge_claims_atoms = 0;
+        });
+    }
+
+    #[test]
+    fn export_packet_schema() {
+        refused(MINT, |w| {
+            export(w).ethereum_packet_schema_version = Some(1);
+        });
+    }
+
+    #[test]
+    fn export_route_epoch() {
+        refused(MINT, |w| {
+            export(w).route_epoch = Some(3);
+        });
+    }
+
+    #[test]
+    fn export_policy_hash() {
+        refused(MINT, |w| {
+            export(w).policy_hash = Some("ab".repeat(48));
+        });
+    }
+
+    #[test]
+    fn export_packet_digest() {
+        let mut input = receipt();
+        export(witness(&mut input)).ethereum_packet_digest = Some("ab".repeat(32));
+        seal(&mut input);
+        assert_eq!(input.verify().unwrap_err(), MINT);
+    }
+
+    #[test]
+    fn export_reservation() {
+        refused(MINT, |w| {
+            export(w).reservation_id = Some("ab".repeat(48));
+        });
+    }
+
+    #[test]
+    fn export_nonce() {
+        refused(MINT, |w| {
+            export(w).nonce = "ab".repeat(32);
+        });
+    }
+
+    #[test]
+    fn export_recipient() {
+        refused(MINT, |w| {
+            export(w).ethereum_recipient = OTHER_ADDRESS.into();
+        });
+    }
+
+    #[test]
+    fn export_amount() {
+        refused(MINT, |w| {
+            export(w).amount_atoms -= 1;
+            w.route_state_after.outstanding_bridge_claims_atoms -= 1;
+            w.route_state_after.authorized_valid_supply_atoms -= 1;
+        });
+    }
+
+    #[test]
+    fn export_settlement_value() {
+        refused(MINT, |w| {
+            export(w).settlement_value_atoms = Some(1);
+        });
+    }
+
+    #[test]
+    fn export_source_height() {
+        refused(MINT, |w| {
+            export(w).source_height -= 1;
+        });
+    }
+
+    #[test]
+    fn export_deadline() {
+        refused(MINT, |w| {
+            export(w).destination_deadline_seconds -= 1;
+        });
+    }
+
+    #[test]
+    fn mint_route_config_digest() {
+        refused(MINT, |w| {
+            w.mint_packet.route_config_digest = "ab".repeat(48);
+        });
+    }
+
+    #[test]
+    fn mint_settlement_asset_id() {
+        refused(MINT, |w| {
+            w.mint_packet.settlement_asset_id = "ab".repeat(48);
+        });
+    }
+
+    #[test]
+    fn mint_native_nav_asset_id() {
+        refused(MINT, |w| {
+            w.mint_packet.native_nav_asset_id = "ab".repeat(48);
+        });
+    }
+
+    #[test]
+    fn mint_pricing_reserve_packet_hash() {
+        refused(MINT, |w| {
+            w.mint_packet.pricing_reserve_packet_hash = "ab".repeat(48);
+        });
+    }
+
+    #[test]
+    fn mint_policy_hash_commitment() {
+        refused(MINT, |w| {
+            w.mint_packet.policy_hash_commitment = "ab".repeat(32);
+        });
+    }
+
+    #[test]
+    fn mint_route_epoch() {
+        refused(MINT, |w| {
+            w.mint_packet.route_epoch = 3;
+        });
+    }
+
+    #[test]
+    fn mint_pricing_nav_epoch() {
+        refused(MINT, |w| {
+            w.mint_packet.pricing_nav_epoch = 2;
+        });
+    }
+
+    #[test]
+    fn mint_destination_chain_id() {
+        refused(MINT, |w| {
+            w.mint_packet.destination_chain_id = 1;
+        });
+    }
+
+    #[test]
+    fn mint_destination_controller() {
+        refused(MINT, |w| {
+            w.mint_packet.destination_controller = OTHER_ADDRESS.into();
+        });
+    }
+
+    #[test]
+    fn mint_wrapped_token() {
+        refused(MINT, |w| {
+            w.mint_packet.wrapped_token = OTHER_ADDRESS.into();
+        });
+    }
+
+    // The proof reads the two fields below only to compare them. They are outside
+    // the packet digest and the signed block, and `seal` writes them, so these
+    // tests change them after it.
+    #[test]
+    fn mint_source_receipt_hash() {
+        let mut input = receipt();
+        seal(&mut input);
+        witness(&mut input).mint_packet.source_receipt_hash = "ab".repeat(48);
+        assert_eq!(input.verify().unwrap_err(), MINT);
+    }
+
+    #[test]
+    fn mint_source_receipt_root() {
+        let mut input = receipt();
+        seal(&mut input);
+        witness(&mut input).mint_packet.source_receipt_root = "ab".repeat(48);
+        assert_eq!(input.verify().unwrap_err(), MINT);
     }
 }
 
