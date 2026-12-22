@@ -822,7 +822,9 @@ def backup_drill():
                     break
                 time.sleep(0.05)
             assert len(request(height+1)["signature_hex"]) == 9254
-            assert request(height)["error"]["code"] == "validator_signer_stale_round"
+            error = request(height)["error"]
+            assert error["code"] == "validator_signer_sign_failed"
+            assert error["message"].startswith("validator_signer_stale_round:")
         finally:
             server.terminate()
             server.wait(timeout=15)
