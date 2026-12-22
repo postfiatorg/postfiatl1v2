@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 460" width="630" height="690" role="img" aria-labelledby="title desc">
+<title id="title">Challenging a decision</title><desc id="desc">A reviewer follows signed evidence through the model and compares the output byte for byte. A challenge sends disputed evidence back for correction. The authorized decision identifies the version used.</desc>
+<style>
+svg{--paper:#f6f3eb;--ink:#10191d;--faint:#555d5f;--rule:#b9b6ac;--teal:#035f61;--wash:#deebe5;--red:#822d25}
+@media(prefers-color-scheme:dark){svg{--paper:#131d21;--ink:#f4f0e7;--faint:#c3c6c1;--rule:#516164;--teal:#8be1d5;--wash:#20383a;--red:#ffa499}}
+text{fill:var(--ink);font:17px Georgia,serif}.small{font:15px Arial,sans-serif;fill:var(--faint)}
+.tag,.num{font:600 14px monospace;letter-spacing:1px;fill:var(--teal)}.num{fill:var(--paper);letter-spacing:0}
+.title{font:23px Georgia,serif}.bold{font-weight:bold}.note{font:600 15px Arial,sans-serif;fill:var(--red)}
+.rule,.line,.arrow,.dash,.outline{fill:none;stroke:var(--rule);stroke-width:1.2}
+.line,.arrow,.dash{stroke:var(--teal);stroke-width:1.8}.dash{stroke-dasharray:4 4}.outline{stroke:var(--ink);stroke-width:1.5}
+.paper{fill:var(--paper)}.wash{fill:var(--wash)}.ink{fill:var(--ink)}.teal{fill:var(--teal)}.red{fill:var(--red)}
+</style>
+<defs><marker id="tip" orient="auto" refX="5" refY="4" markerWidth="7" markerHeight="8"><path d="M0 0 6 4 0 8 1.5 4Z" class="teal"/></marker></defs>
+<rect x="0" y="0" width="420" height="460" class="paper"/>
+<text x="18" y="29" class="tag" text-anchor="start">FIG. 04</text>
+<text x="401" y="30" class="title" text-anchor="end">Challenging a decision</text>
+<path d="M18 46H402" class="outline"/>
+<path d="M34 103v35" class="arrow" marker-end="url(#tip)"/>
+<circle cx="34" cy="84" r="15" class="teal"/>
+<text x="34" y="89" class="num" text-anchor="middle">1</text>
+<text x="66" y="81" class="bold" text-anchor="start">Evidence</text>
+<text x="66" y="103" class="small" text-anchor="start">Sign the question and source records.</text>
+<path d="M34 176v35" class="arrow" marker-end="url(#tip)"/>
+<circle cx="34" cy="157" r="15" class="teal"/>
+<text x="34" y="162" class="num" text-anchor="middle">2</text>
+<text x="66" y="154" class="bold" text-anchor="start">Model</text>
+<text x="66" y="176" class="small" text-anchor="start">Record the settings and output.</text>
+<path d="M34 249v35" class="arrow" marker-end="url(#tip)"/>
+<circle cx="34" cy="230" r="15" class="teal"/>
+<text x="34" y="235" class="num" text-anchor="middle">3</text>
+<text x="66" y="227" class="bold" text-anchor="start">Replay</text>
+<text x="66" y="249" class="small" text-anchor="start">Compare every byte and rerun the rule.</text>
+<path d="M34 322v35" class="arrow" marker-end="url(#tip)"/>
+<circle cx="34" cy="303" r="15" class="teal"/>
+<text x="34" y="308" class="num" text-anchor="middle">4</text>
+<text x="66" y="300" class="bold" text-anchor="start">Challenge</text>
+<text x="66" y="322" class="small" text-anchor="start">Trace a disputed input to its source.</text>
+<circle cx="34" cy="376" r="15" class="ink"/>
+<text x="34" y="381" class="num" text-anchor="middle">5</text>
+<text x="66" y="373" class="bold" text-anchor="start">Decision</text>
+<text x="66" y="395" class="small" text-anchor="start">Apply the authorized version.</text>
+<path d="M167 299H381V77H163" class="arrow" marker-end="url(#tip)"/>
+<path d="M18 412H402" class="rule"/>
+<text x="210" y="440" class="note" text-anchor="middle">Keep both versions and replay any correction.</text>
+</svg>

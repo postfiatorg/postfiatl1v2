@@ -109,6 +109,9 @@ theme:
       primary: black
       accent: teal
 
+hooks:
+  - docs_site/whitepaper.py
+
 markdown_extensions:
   - admonition
   - attr_list

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 408" width="630" height="612" role="img" aria-labelledby="title desc">
+<title id="title">Three kinds of protection</title><desc id="desc">The owner appoints a spending key without changing address. Separate signatures protect payments and votes. Encryption protects private notes. Reserve and bridge proofs still need separate upgrades.</desc>
+<style>
+svg{--paper:#f6f3eb;--ink:#10191d;--faint:#555d5f;--rule:#b9b6ac;--teal:#035f61;--wash:#deebe5;--red:#822d25}
+@media(prefers-color-scheme:dark){svg{--paper:#131d21;--ink:#f4f0e7;--faint:#c3c6c1;--rule:#516164;--teal:#8be1d5;--wash:#20383a;--red:#ffa499}}
+text{fill:var(--ink);font:17px Georgia,serif}.small{font:15px Arial,sans-serif;fill:var(--faint)}
+.tag,.num{font:600 14px monospace;letter-spacing:1px;fill:var(--teal)}.num{fill:var(--paper);letter-spacing:0}
+.title{font:23px Georgia,serif}.bold{font-weight:bold}.note{font:600 15px Arial,sans-serif;fill:var(--red)}
+.rule,.line,.arrow,.dash,.outline{fill:none;stroke:var(--rule);stroke-width:1.2}
+.line,.arrow,.dash{stroke:var(--teal);stroke-width:1.8}.dash{stroke-dasharray:4 4}.outline{stroke:var(--ink);stroke-width:1.5}
+.paper{fill:var(--paper)}.wash{fill:var(--wash)}.ink{fill:var(--ink)}.teal{fill:var(--teal)}.red{fill:var(--red)}
+</style>
+<defs><marker id="tip" orient="auto" refX="5" refY="4" markerWidth="7" markerHeight="8"><path d="M0 0 6 4 0 8 1.5 4Z" class="teal"/></marker></defs>
+<rect x="0" y="0" width="420" height="408" class="paper"/>
+<text x="18" y="29" class="tag" text-anchor="start">FIG. 05</text>
+<text x="401" y="30" class="title" text-anchor="end">Three kinds of protection</text>
+<path d="M18 46H402" class="outline"/>
+<text x="98" y="78" class="bold" text-anchor="start">Account control</text>
+<text x="98" y="103" class="tag" text-anchor="start">LONG-TERM KEY</text>
+<text x="98" y="128" class="small" text-anchor="start">Appoint a signer. Keep the address.</text>
+<path d="M18 147H402" class="rule"/>
+<text x="98" y="180" class="bold" text-anchor="start">Routine authority</text>
+<text x="98" y="205" class="tag" text-anchor="start">EVERYDAY KEY</text>
+<text x="98" y="230" class="small" text-anchor="start">Sign payments and validator votes.</text>
+<path d="M18 249H402" class="rule"/>
+<text x="98" y="282" class="bold" text-anchor="start">Private payment</text>
+<text x="98" y="307" class="tag" text-anchor="start">ENCRYPTION</text>
+<text x="98" y="332" class="small" text-anchor="start">Share a secret to protect the record.</text>
+<path d="M18 351H402" class="rule"/>
+<circle cx="49" cy="81" r="9" class="teal"/>
+<path d="M49 89v13m-24 15v-15h48v15" class="line"/>
+<circle cx="25" cy="119" r="6" class="outline"/>
+<circle cx="49" cy="119" r="6" class="outline"/>
+<circle cx="73" cy="119" r="6" class="outline"/>
+<path d="M21 181l5 5 10-11m5 7h36" class="line"/>
+<path d="M21 199l5 5 10-11m5 7h36" class="line"/>
+<path d="M21 217l5 5 10-11m5 7h36" class="line"/>
+<rect x="20" y="280" width="58" height="42" class="wash"/>
+<path d="M20 280h58v42H20zM20 280l29 23 29-23" class="line"/>
+<circle cx="49" cy="303" r="7" class="teal"/>
+<text x="210" y="376" class="note" text-anchor="middle">Reserve and bridge proofs still rely</text>
+<text x="210" y="395" class="small" text-anchor="middle">on classical cryptography.</text>
+</svg>
