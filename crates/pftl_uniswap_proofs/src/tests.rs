@@ -898,3 +898,260 @@ mod compact_votes {
         }
     }
 }
+
+/// One test per refusal clause of the witness bounds checks, the receipt hash check and the route
+/// state hash check. Each starts from the witness in `export.json`, which verifies, and breaks
+/// only what its clause reads.
+mod refusals {
+    use super::*;
+    use crate::v2::ExportProofInput;
+
+    const RECEIPT_BOUNDS: &str = "PFTL-Uniswap receipt witness bounds are invalid";
+    const CHECKPOINT_BOUNDS: &str = "PFTL-Uniswap checkpoint witness bounds are invalid";
+    const ANCESTRY_BOUNDS: &str = "PFTL-Uniswap finality ancestry bounds are invalid";
+
+    fn receipt() -> PftlUniswapReceiptProofWitnessV1 {
+        let ExportProofInput::Receipt { witness, .. } = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/export.json"
+        ))
+        .unwrap() else {
+            unreachable!()
+        };
+        *witness
+    }
+
+    fn checkpoint() -> PftlUniswapCheckpointProofWitnessV1 {
+        let w = receipt();
+        PftlUniswapCheckpointProofWitnessV1 {
+            schema: PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.into(),
+            chain_id: w.chain_id,
+            genesis_hash: w.genesis_hash,
+            genesis: w.genesis,
+            protocol_version: w.protocol_version,
+            prior_checkpoint_block_id: w.prior_checkpoint_block_id,
+            finality_ancestry: w.finality_ancestry,
+            block: w.block,
+            committee_epoch: w.committee_epoch,
+            committee: w.committee,
+        }
+    }
+
+    fn receipt_refused(message: &str, change: fn(&mut PftlUniswapReceiptProofWitnessV1)) {
+        let mut witness = receipt();
+        verify_pftl_uniswap_receipt_witness_v2(&witness).expect("the unchanged witness");
+        change(&mut witness);
+        assert_eq!(
+            verify_pftl_uniswap_receipt_witness_v2(&witness).unwrap_err(),
+            message
+        );
+    }
+
+    fn checkpoint_refused(message: &str, change: fn(&mut PftlUniswapCheckpointProofWitnessV1)) {
+        let mut witness = checkpoint();
+        verify_pftl_uniswap_checkpoint_witness_v1(&witness).expect("the unchanged witness");
+        change(&mut witness);
+        assert_eq!(
+            verify_pftl_uniswap_checkpoint_witness_v1(&witness).unwrap_err(),
+            message
+        );
+    }
+
+    #[test]
+    fn receipt_wrong_schema() {
+        receipt_refused("wrong PFTL-Uniswap receipt witness schema", |w| {
+            w.schema.push('x');
+        });
+    }
+
+    #[test]
+    fn receipt_empty_chain_id() {
+        receipt_refused(RECEIPT_BOUNDS, |w| {
+            w.chain_id.clear();
+        });
+    }
+
+    #[test]
+    fn receipt_empty_genesis_hash() {
+        receipt_refused(RECEIPT_BOUNDS, |w| {
+            w.genesis_hash.clear();
+        });
+    }
+
+    #[test]
+    fn receipt_zero_protocol_version() {
+        receipt_refused(RECEIPT_BOUNDS, |w| {
+            w.protocol_version = 0;
+        });
+    }
+
+    #[test]
+    fn receipt_empty_prior_checkpoint() {
+        receipt_refused(RECEIPT_BOUNDS, |w| {
+            w.prior_checkpoint_block_id.clear();
+        });
+    }
+
+    #[test]
+    fn receipt_zero_committee_epoch() {
+        receipt_refused(RECEIPT_BOUNDS, |w| {
+            w.committee_epoch = 0;
+        });
+    }
+
+    #[test]
+    fn receipt_empty_committee() {
+        receipt_refused(RECEIPT_BOUNDS, |w| {
+            w.committee.clear();
+        });
+    }
+
+    #[test]
+    fn receipt_oversized_committee() {
+        receipt_refused(RECEIPT_BOUNDS, |w| {
+            let member = w.committee[0].clone();
+            w.committee = vec![member; MAX_COMMITTEE_MEMBERS + 1];
+        });
+    }
+
+    #[test]
+    fn receipt_too_many_ancestry_steps() {
+        receipt_refused(RECEIPT_BOUNDS, |w| {
+            let step = w.finality_ancestry[0].clone();
+            w.finality_ancestry = vec![step; MAX_FINALITY_ANCESTRY_STEPS + 1];
+        });
+    }
+
+    #[test]
+    fn checkpoint_wrong_schema() {
+        checkpoint_refused("wrong PFTL-Uniswap checkpoint witness schema", |w| {
+            w.schema.push('x');
+        });
+    }
+
+    #[test]
+    fn checkpoint_empty_chain_id() {
+        checkpoint_refused(CHECKPOINT_BOUNDS, |w| {
+            w.chain_id.clear();
+        });
+    }
+
+    #[test]
+    fn checkpoint_zero_protocol_version() {
+        checkpoint_refused(CHECKPOINT_BOUNDS, |w| {
+            w.protocol_version = 0;
+        });
+    }
+
+    #[test]
+    fn checkpoint_zero_committee_epoch() {
+        checkpoint_refused(CHECKPOINT_BOUNDS, |w| {
+            w.committee_epoch = 0;
+        });
+    }
+
+    #[test]
+    fn checkpoint_empty_committee() {
+        checkpoint_refused(CHECKPOINT_BOUNDS, |w| {
+            w.committee.clear();
+        });
+    }
+
+    #[test]
+    fn checkpoint_oversized_committee() {
+        checkpoint_refused(CHECKPOINT_BOUNDS, |w| {
+            let member = w.committee[0].clone();
+            w.committee = vec![member; MAX_COMMITTEE_MEMBERS + 1];
+        });
+    }
+
+    #[test]
+    fn checkpoint_too_many_ancestry_steps() {
+        checkpoint_refused(CHECKPOINT_BOUNDS, |w| {
+            let step = w.finality_ancestry[0].clone();
+            w.finality_ancestry = vec![step; MAX_FINALITY_ANCESTRY_STEPS + 1];
+        });
+    }
+
+    #[test]
+    fn ancestry_zero_committee_epoch() {
+        receipt_refused(ANCESTRY_BOUNDS, |w| {
+            w.finality_ancestry[0].committee_epoch = 0;
+        });
+    }
+
+    #[test]
+    fn ancestry_empty_committee() {
+        receipt_refused(ANCESTRY_BOUNDS, |w| {
+            w.finality_ancestry[0].committee.clear();
+        });
+    }
+
+    #[test]
+    fn ancestry_oversized_committee() {
+        receipt_refused(ANCESTRY_BOUNDS, |w| {
+            let step = &mut w.finality_ancestry[0];
+            let member = step.committee[0].clone();
+            step.committee = vec![member; MAX_COMMITTEE_MEMBERS + 1];
+        });
+    }
+
+    #[test]
+    fn ancestry_oversized_next_committee() {
+        receipt_refused(ANCESTRY_BOUNDS, |w| {
+            let step = &mut w.finality_ancestry[0];
+            let member = step.committee[0].clone();
+            step.next_committee = vec![member; MAX_COMMITTEE_MEMBERS + 1];
+            step.next_committee_epoch = 1;
+            step.governance_payload_json = "[]".into();
+        });
+    }
+
+    #[test]
+    fn ancestry_oversized_governance_payload() {
+        receipt_refused(ANCESTRY_BOUNDS, |w| {
+            w.finality_ancestry[0].governance_payload_json = "a".repeat(1_048_577);
+        });
+    }
+
+    #[test]
+    fn ancestry_next_epoch_without_next_committee() {
+        receipt_refused(ANCESTRY_BOUNDS, |w| {
+            let step = &mut w.finality_ancestry[0];
+            step.next_committee.clear();
+            step.next_committee_epoch = 1;
+        });
+    }
+
+    #[test]
+    fn ancestry_next_committee_without_payload() {
+        receipt_refused(ANCESTRY_BOUNDS, |w| {
+            let step = &mut w.finality_ancestry[0];
+            step.next_committee = step.committee.clone();
+            step.next_committee_epoch = 1;
+            step.governance_payload_json.clear();
+        });
+    }
+
+    #[test]
+    fn receipt_hash_not_recomputed() {
+        receipt_refused("receipt hash does not match its canonical fields", |w| {
+            let amount = w.receipt.amount_atoms.as_mut().unwrap();
+            *amount += 1;
+        });
+    }
+
+    #[test]
+    fn route_state_changed_after_receipt() {
+        receipt_refused(
+            "export receipt does not bind the supplied route state",
+            |w| {
+                let packets = &mut w.route_state_after.export_packets;
+                packets
+                    .values_mut()
+                    .next()
+                    .unwrap()
+                    .destination_deadline_seconds += 1;
+            },
+        );
+    }
+}
