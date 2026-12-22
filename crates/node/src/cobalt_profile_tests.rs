@@ -537,6 +537,15 @@ fn keyed_profile_decisions() {
                 .unwrap()
                 .len()
         );
+        if h == 2 {
+            let before = s.clone();
+            assert!(
+                authority::verify_at(&g, &s, &r, &b, h, &parent).is_err(),
+                "handover must be refused"
+            );
+            assert_eq!(s, before);
+            authority::TEST_JOINT.set(true);
+        }
         let mut short = b.clone();
         let proof = short.validator_decision_v1.as_mut().unwrap();
         if h == 2 {
@@ -618,6 +627,7 @@ fn keyed_profile_decisions() {
     }
     let (ids, _) = consensus_artifacts::vote_registry_at(&g, &s, &r, 6).unwrap();
     assert!(ids.len() == 6 && ids[5] == "validator-6");
+    authority::TEST_JOINT.set(false);
     authority::TEST_RELEASE.set(None);
 }
 

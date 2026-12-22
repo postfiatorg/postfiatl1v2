@@ -2163,7 +2163,8 @@ pub(super) fn execute_authorized_governance(
 ) -> Vec<Receipt> {
     let active = genesis.is_some_and(|g| crate::cobalt_authority::active(g, block_height));
     if active != decision.is_some()
-        || active != batch.validator_decision_v1.is_some()
+        || active
+            != (batch.validator_decision_v1.is_some() || batch.validator_decision_v2.is_some())
         || decision
             .as_ref()
             .is_some_and(|d| !d.matches(governance, batch, block_height))
@@ -2567,7 +2568,9 @@ fn apply_governance_amendments(
                     orchard_balances,
                     amendment,
                     block_height,
-                    batch.profile_approval.is_some() || batch.validator_decision_v1.is_some(),
+                    batch.profile_approval.is_some()
+                        || (batch.validator_decision_v1.is_some()
+                            || batch.validator_decision_v2.is_some()),
                 ) {
                     receipts.push(Receipt::rejected(
                         amendment.amendment_id.clone(),
@@ -2635,11 +2638,12 @@ fn execute_governance_actions(
         let mut other_governance = governance.clone();
         let run = |g: &mut GovernanceState, l: Option<&mut LedgerState>| {
             // Replay the already authorized action on both ledger representations.
-            let execute = if batch.validator_decision_v1.is_some() {
-                execute_governance_actions
-            } else {
-                execute_governance_batch_with_replay
-            };
+            let execute =
+                if batch.validator_decision_v1.is_some() || batch.validator_decision_v2.is_some() {
+                    execute_governance_actions
+                } else {
+                    execute_governance_batch_with_replay
+                };
             execute(
                 g,
                 l,
@@ -2661,7 +2665,7 @@ fn execute_governance_actions(
         return receipts;
     }
 
-    if batch.validator_decision_v1.is_some() {
+    if batch.validator_decision_v1.is_some() || batch.validator_decision_v2.is_some() {
         if let Err(message) = crate::cobalt_authority::record(governance, batch, block_height) {
             return vec![Receipt::rejected(
                 batch.batch_id.clone(),
@@ -2706,6 +2710,7 @@ fn execute_governance_actions(
     }
     if let Some(genesis) = genesis.filter(|g| {
         batch.validator_decision_v1.is_none()
+            && batch.validator_decision_v2.is_none()
             && ((g.validator_profile.is_some() && batch.root_approval.is_none())
                 || batch.profile_approval.is_some())
     }) {
@@ -3388,7 +3393,9 @@ fn execute_governance_actions(
                     genesis,
                     amendment,
                     &active_validator_ids(governance).map_err(|e| e.to_string())?,
-                    batch.profile_approval.is_some() || batch.validator_decision_v1.is_some(),
+                    batch.profile_approval.is_some()
+                        || (batch.validator_decision_v1.is_some()
+                            || batch.validator_decision_v2.is_some()),
                 )?;
                 if activation.beacon_finality_bootstrap.is_some()
                     || postfiat_types::solana_exit::registered(governance).is_some()

@@ -295,6 +295,7 @@ pub mod cobalt_shadow;
 pub mod cobalt_shadow_runtime;
 pub mod halt_rescue;
 pub mod operator_attestations;
+pub mod policy;
 pub use operator_attestations::*;
 mod yolo_target_queries;
 pub use yolo_target_queries::*;

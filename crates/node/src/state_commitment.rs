@@ -2749,6 +2749,7 @@ fn assert_governance_state_commitment_inventory_complete(governance: &Governance
         validator_registry_updates: _,
         validator_changes: _,
         profile_governance_nonce: _,
+        policy_cutover: _,
         decision_history_v1: _,
         cobalt_authority_transitions: _,
         amendment_activation_records: _,

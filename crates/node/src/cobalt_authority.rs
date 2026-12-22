@@ -15,12 +15,34 @@ fn selected(chain: &str, digest: &str, height: u64, release: Option<u64>) -> boo
         && digest == TESTNET_GENESIS
 }
 
-pub fn active(g: &Genesis, height: u64) -> bool {
+#[derive(PartialEq, Eq)]
+enum Mode {
+    Disabled,
+    PolicyOnly,
+    Joint,
+}
+
+pub fn release_height(g: &Genesis) -> Option<u64> {
     #[cfg(test)]
     if let Some(h) = TEST_RELEASE.get() {
-        return height >= h;
+        return Some(h);
     }
-    RELEASE.is_some_and(|h| height >= h && selected(&g.chain_id, &genesis_hash(g), height, RELEASE))
+    RELEASE.filter(|h| selected(&g.chain_id, &genesis_hash(g), *h, RELEASE))
+}
+
+pub fn active(g: &Genesis, height: u64) -> bool {
+    release_height(g).is_some_and(|h| height >= h)
+}
+
+fn mode(g: &Genesis, height: u64) -> Mode {
+    if !active(g, height) {
+        return Mode::Disabled;
+    }
+    #[cfg(test)]
+    if TEST_JOINT.get() {
+        return Mode::Joint;
+    }
+    Mode::PolicyOnly
 }
 
 // A scheduled change made under earlier rules cannot change membership at
@@ -159,6 +181,7 @@ impl<'a> Statement<'a> {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static TEST_JOINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static TEST_RELEASE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
@@ -192,9 +215,26 @@ pub(super) fn verify_at<'a>(
     height: u64,
     parent: &str,
 ) -> io::Result<Option<Verified<'a>>> {
-    if !active(g, height) {
-        consensus_artifacts::verify_signed_governance_batch(g, state, registry, batch, height)?;
+    if mode(g, height) == Mode::Disabled {
+        consensus_artifacts::verify_live_signed_governance_batch(
+            g, state, registry, batch, height,
+        )?;
         return Ok(None);
+    }
+    if mode(g, height) != Mode::Joint {
+        let (ids, registry) = consensus_artifacts::vote_registry_at(g, state, registry, height)?;
+        if ids != active_validator_ids(state)? {
+            return Err(invalid_data("effective policy roster mismatch"));
+        }
+        crate::fee_schedule_v1::governance_gate(batch).map_err(invalid_data)?;
+        crate::policy::verify(g, state, batch, height, parent, &registry)?;
+        verify_governance_action_batch_id(g, batch)?;
+        return Ok(Some(Verified {
+            batch,
+            height,
+            nonce: state.profile_governance_nonce,
+            registry,
+        }));
     }
     let witness = batch
         .validator_decision_v1
@@ -705,6 +745,7 @@ mod tests {
                 }
             }
         };
+        TEST_JOINT.set(true);
         TEST_RELEASE.set(Some(2999));
         sx::set_first_release_for_tests(Some(3000));
         sx::set_second_release_for_tests(Some(3000));
@@ -831,6 +872,7 @@ mod tests {
         interlock(&state).unwrap();
         sx::set_first_release_for_tests(None);
         sx::set_second_release_for_tests(None);
+        TEST_JOINT.set(false);
         TEST_RELEASE.set(None);
     }
 }

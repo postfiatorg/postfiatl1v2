@@ -2907,24 +2907,30 @@ mod validator_signer_tests {
                 .sign("validator-0", BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, message)
                 .expect("identical retry")
         );
-        let refused = raw_request(
-            &socket,
-            serde_json::to_vec(&ValidatorSignerRequest {
-                schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
-                method: "sign".to_string(),
-                validator_id: Some("validator-0".to_string()),
-                context: Some("postfiat-l1-v2/tx/v1".to_string()),
-                message_hex: Some(bytes_to_hex(message)),
-                payload_json: None,
-            })
-            .expect("json")
-            .as_slice(),
-        );
-        assert_eq!(
-            refused.error.expect("refusal").code,
-            "validator_signer_context_refused"
-        );
-        assert!(refused.signature_hex.is_none());
+        for context in [
+            crate::policy::POLICY,
+            crate::policy::RELEASE,
+            b"postfiat-l1-v2/tx/v1",
+        ] {
+            let refused = raw_request(
+                &socket,
+                serde_json::to_vec(&ValidatorSignerRequest {
+                    schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
+                    method: "sign".to_string(),
+                    validator_id: Some("validator-0".to_string()),
+                    context: Some(std::str::from_utf8(context).unwrap().into()),
+                    message_hex: Some(bytes_to_hex(message)),
+                    payload_json: None,
+                })
+                .expect("json")
+                .as_slice(),
+            );
+            assert_eq!(
+                refused.error.expect("refusal").code,
+                "validator_signer_context_refused"
+            );
+            assert!(refused.signature_hex.is_none());
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
