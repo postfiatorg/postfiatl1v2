@@ -15,6 +15,7 @@ pub(super) fn prepare(
     genesis: &Genesis,
     genesis_hash: &str,
     names: &[String],
+    height: u64,
 ) -> Result<GovernanceActionBatch> {
     let draft = dir.join("route-draft");
     init_chain_from_genesis_file(
@@ -38,8 +39,15 @@ pub(super) fn prepare(
         serde_json::from_str(include_str!("../../testdata/solana-bridge/profile.json"))?;
     route.asset_id =
         AssetDefinition::new(&genesis.chain_id, &faucet.address, "TEST", 1, 6)?.asset_id;
-    route.activation_height = 127;
+    route.activation_height = height;
     let pins = route.solana.as_mut().ok_or("missing public Solana pins")?;
+    if std::env::args().nth(2).as_deref() == Some("--policy") {
+        load_ranks(pins, 5)?;
+        // Synthetic predecessor immediately before three archived epochs.
+        pins.anchor.epoch -= 1;
+        pins.anchor_slot -= pins.slots_per_epoch;
+        pins.safety.as_mut().unwrap().window_blocks = 1;
+    }
     pins.route_binding = solana_deposit_route_binding(
         &genesis.chain_id,
         genesis_hash,
@@ -70,4 +78,27 @@ pub(super) fn prepare(
         })?;
     fs::remove_dir_all(draft)?;
     Ok(batch)
+}
+
+/// Take only the public anchor and its witness from an archived Solana route.
+pub(super) fn load_ranks(pins: &mut postfiat_types::SolanaRoutePins, index: usize) -> Result<()> {
+    let path = std::env::args_os()
+        .nth(index)
+        .ok_or("supply two public Solana pin files")?;
+    let ranked: postfiat_types::SolanaRoutePins = serde_json::from_slice(&fs::read(path)?)?;
+    if ranked
+        .safety
+        .as_ref()
+        .is_none_or(|s| s.ranked_keys_hex.len() < 642 * 112)
+    {
+        return Err("expected a full ranked table".into());
+    }
+    pins.genesis_hash = ranked.genesis_hash;
+    pins.slots_per_epoch = ranked.slots_per_epoch;
+    pins.epoch_warmup = ranked.epoch_warmup;
+    pins.anchor_slot = ranked.anchor_slot;
+    pins.anchor = ranked.anchor;
+    pins.safety = ranked.safety;
+    postfiat_execution::verify_solana_anchor(pins, "fixture", 4096)?;
+    Ok(())
 }
