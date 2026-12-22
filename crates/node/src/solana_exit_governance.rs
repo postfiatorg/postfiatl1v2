@@ -589,6 +589,7 @@ pub(super) fn verify_rotation_interlock(
     batch: &GovernanceActionBatch,
     height: u64,
 ) -> io::Result<()> {
+    crate::policy::payout::check_parent(genesis, ledger, batch, height)?;
     if batch.validator_change.is_some()
         && genesis.chain_id == solana_exit::TESTNET_CHAIN
         && solana_exit::registered(governance).is_some()

@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn sign(secret: &Path, statement: Statement, position: u16, member: &str) -> Result<Approval> {
-    if statement.context() == policy::RENEWAL {
-        return Err("automatic renewal must be refused by the policy device".into());
+    if matches!(statement.context(), policy::RENEWAL | policy::PAYOUT) {
+        return Err("automatic actions must be refused by the policy device".into());
     }
     let bytes = statement.message(position, member)?;
     let key = statement.signing_key(position, member)?;
@@ -26,6 +26,9 @@ fn sign(secret: &Path, statement: Statement, position: u16, member: &str) -> Res
         .ok_or("missing key directory")?
         .to_owned();
     let slot = match statement.action {
+        Action::Release {
+            recovery: Some(_), ..
+        } => format!("recovery-{}", statement.ancestor_height),
         Action::Release { .. } => format!("release-{}", statement.switch),
         Action::Execute { nonce, .. } => format!("policy-{nonce}"),
     };
@@ -81,17 +84,22 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn read(path: &str) -> Result<Self> {
+    fn read(path: &str, replay: bool) -> Result<Self> {
         let dir = Path::new(path);
-        let report = verify_state(NodeOptions {
-            data_dir: dir.to_path_buf(),
-        })?;
+        let report = replay
+            .then(|| {
+                verify_state(NodeOptions {
+                    data_dir: dir.to_path_buf(),
+                })
+            })
+            .transpose()?;
         let store = NodeStore::try_new_read_only(dir)?;
         let tip = store.read_chain_tip()?;
-        if !report.verified
-            || report.block_log.tip_hash != tip.block_hash
-            || report.block_log.state_root != tip.state_root
-            || tip.height == 0
+        if report.is_some_and(|r| {
+            !r.verified
+                || r.block_log.tip_hash != tip.block_hash
+                || r.block_log.state_root != tip.state_root
+        }) || tip.height == 0
         {
             return Err("require an independently verified finalized snapshot".into());
         }
@@ -102,18 +110,22 @@ impl Snapshot {
         if epoch.scheme != ACTIVE {
             return Err("ML-DSA-87 required".into());
         }
+        let ledger = store.read_ledger()?;
+        if store.read_chain_tip()?.block_hash != tip.block_hash {
+            return Err("finalized tip changed, retry".into());
+        }
         Ok(Self {
             genesis,
             governance,
             epoch,
-            ledger: store.read_ledger()?,
+            ledger,
             height: tip.height,
             block: tip.block_hash,
         })
     }
 
-    fn for_decision(path: &str) -> Result<Self> {
-        let mut tip = Self::read(path)?;
+    fn for_decision(path: &str, replay: bool) -> Result<Self> {
+        let mut tip = Self::read(path, replay)?;
         let next = tip.height.checked_add(1).ok_or("height overflow")?;
         if cobalt_authority::release_height(&tip.genesis) == Some(next) {
             policy::project_tip(
@@ -133,11 +145,21 @@ impl Snapshot {
         binary: &str,
         operator: &str,
         timing: &str,
+        manifest: Option<&str>,
     ) -> Result<Statement> {
         let g = &self.genesis;
         let switch =
             cobalt_authority::release_height(g).ok_or("no release selected for this genesis")?;
-        if switch <= self.height {
+        if let Some(file) = manifest {
+            let m: serde_json::Value = serde_json::from_reader(File::open(file)?)?;
+            if self.height < switch
+                || m["height"] != self.height
+                || m["block"] != self.block
+                || m["genesis"] != postfiat_execution::genesis_hash(g)
+            {
+                return Err("recovery must match finalized checkpoint".into());
+            }
+        } else if switch <= self.height {
             return Err("ancestor must precede the switch".into());
         }
         Ok(Statement {
@@ -159,6 +181,7 @@ impl Snapshot {
                 binary: hash_file(binary)?,
                 operator: hash_file(operator)?,
                 timing: hash_file(timing)?,
+                recovery: manifest.map(hash_file).transpose()?,
             },
         })
     }
@@ -168,12 +191,14 @@ impl Snapshot {
         let h = self.height.checked_add(1).ok_or("height overflow")?;
         let s = &self.governance;
         let anchor = s.policy_cutover.as_ref().map_or(&self.block, |c| &c.parent);
+        policy::payout::check_parent(&self.genesis, &self.ledger, &b, h)?;
+        let automatic = policy::automatic(&b);
         let v = b.validator_decision_v2.get_or_insert_with(Default::default);
         if !v.approvals.is_empty() {
             return Err("supply unsigned terms and detached votes".into());
         }
         v.ancestor.clone_from(anchor);
-        if v.route_action == Some(postfiat_types::RouteAction::Renew) {
+        if automatic {
             if votes.is_empty() {
                 return Err("use route-renewer".into());
             }
@@ -188,12 +213,13 @@ impl Snapshot {
         if let Some(account) = &mut b.root_approval {
             account.nonce = v.nonce;
         }
-        let statement = policy::statement(&self.genesis, s, &b, h, &self.block)?;
         if votes.is_empty() {
+            let statement = policy::statement(&self.genesis, s, &b, h, &self.block)?;
             println!(
                 "{}",
                 serde_json::to_string(&Request {
                     statement,
+                    seats: vec![],
                     payload: Some(policy::normalized(&b)),
                     hash: self.genesis.root_account_hash
                 })?
@@ -201,9 +227,11 @@ impl Snapshot {
         } else {
             let assembled =
                 policy::assemble(&self.genesis, s, b, h, &self.block, approvals(votes)?)?;
-            let names = policy::check_decision(&self.genesis, s, &assembled, h, &self.block)?;
-            eprintln!("Verified voters {}", serde_json::to_string(&names)?);
-            println!("{}", serde_json::to_string(&assembled)?);
+            let wire = serde_json::to_string(&assembled)?;
+            if wire.len() > 262144 {
+                return Err("governance size limit exceeded".into());
+            }
+            println!("{wire}");
         }
         Ok(())
     }
@@ -214,12 +242,19 @@ fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     match args.as_slice() {
-        [cmd @ ("release" | "check-release"), dir, source, binary, operator, timing, votes @ ..] => {
-            if *cmd == "check-release" && votes.is_empty() {
+        [cmd @ ("release" | "check-release" | "recovery" | "check-recovery"), dir, source, binary, operator, timing, files @ ..] =>
+        {
+            let (manifest, votes) = if cmd.ends_with("recovery") {
+                let (file, votes) = files.split_first().ok_or("missing recovery manifest")?;
+                (Some(*file), votes)
+            } else {
+                (None, files)
+            };
+            if cmd.starts_with("check-") && votes.is_empty() {
                 return Err("missing release signatures".into());
             }
-            let snapshot = Snapshot::read(dir)?;
-            let statement = snapshot.release(source, binary, operator, timing)?;
+            let snapshot = Snapshot::read(dir, true)?;
+            let statement = snapshot.release(source, binary, operator, timing, manifest)?;
             if !votes.is_empty() {
                 let names = statement.verify(&snapshot.epoch, &approvals(votes)?)?;
                 eprintln!("Verified voters {}", serde_json::to_string(&names)?);
@@ -227,6 +262,7 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string(&Request {
+                    seats: statement.release_seats()?,
                     statement,
                     payload: None,
                     hash: None
@@ -234,18 +270,29 @@ fn main() -> Result<()> {
             );
         }
         ["decision", dir, batch, first, last, votes @ ..] => {
-            Snapshot::for_decision(dir)?.decision(batch, first.parse()?, last.parse()?, votes)?;
+            Snapshot::for_decision(dir, false)?.decision(
+                batch,
+                first.parse()?,
+                last.parse()?,
+                votes,
+            )?;
         }
 
         ["inspect", dir] => {
-            let snapshot = Snapshot::for_decision(dir)?;
+            let snapshot = Snapshot::for_decision(dir, true)?;
             let ledger = &snapshot.ledger;
             let output = serde_json::json!({"height":snapshot.height,"block":snapshot.block,"governance":snapshot.governance,"ledger":ledger});
             println!("{}", serde_json::to_string(&output)?);
         }
         ["check", dir, batch] => {
-            let snapshot = Snapshot::for_decision(dir)?;
+            let snapshot = Snapshot::for_decision(dir, false)?;
             let b = serde_json::from_reader(File::open(batch)?)?;
+            policy::payout::check_parent(
+                &snapshot.genesis,
+                &snapshot.ledger,
+                &b,
+                snapshot.height.checked_add(1).ok_or("height overflow")?,
+            )?;
             let names = policy::check_decision(
                 &snapshot.genesis,
                 &snapshot.governance,

@@ -2910,6 +2910,8 @@ mod validator_signer_tests {
         for context in [
             crate::policy::POLICY,
             crate::policy::RELEASE,
+            crate::policy::RENEWAL,
+            crate::policy::PAYOUT,
             b"postfiat-l1-v2/tx/v1",
         ] {
             let refused = raw_request(

@@ -1744,6 +1744,8 @@ impl StorageCommitmentCancellationRecordV1 {
 pub struct PolicyCutover {
     #[serde(default, skip_serializing_if = "is_false")]
     pub renewal_disabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub payouts_disabled: bool,
     pub height: u64,
     pub parent: String,
     pub pending: std::collections::BTreeMap<String, String>,
@@ -3035,6 +3037,8 @@ pub struct ValidatorDecisionV1 {
 pub enum RouteAction {
     Renew,
     DisableRenewal,
+    RecordPayouts,
+    DisablePayouts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

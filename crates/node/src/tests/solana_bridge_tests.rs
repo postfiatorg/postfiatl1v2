@@ -855,7 +855,7 @@ mod renewal {
         s.policy_cutover = Some(postfiat_types::PolicyCutover {
             height: 100,
             parent: "11".repeat(48),
-            renewal_disabled: false,
+            renewal_disabled: false, payouts_disabled: false,
             pending: Default::default(),
         });
         let profile = registered_key_profile();
@@ -872,8 +872,24 @@ mod renewal {
                 arc_bootstrap_hash: None,
             });
         let b = prepare(&g, &s, &pins, 132).unwrap();
-        validate(&g, &s, &b, 132).unwrap();
+        validate(&g, &s, &b).unwrap();
         (g, s, b)
+    }
+
+    #[test]
+    fn full_snapshot_can_cross_one_missed_epoch_only(){
+        let (g,s,b)=fixture();
+        let profile=&b.vault_bridge_route_profile_activations[0].profile;
+        assert_eq!(profile.expires_at_height,132+8192);
+        let mut pins=profile.solana.clone().unwrap();
+        pins.anchor.epoch+=1;
+        pins.anchor_slot+=pins.slots_per_epoch;
+        prepare(&g,&s,&pins,132).unwrap();
+        pins.anchor_slot+=1;
+        assert!(prepare(&g,&s,&pins,132).is_err());
+        pins.anchor_slot+=pins.slots_per_epoch-1;
+        pins.anchor.epoch+=1;
+        assert!(prepare(&g,&s,&pins,132).is_err());
     }
 
     macro_rules! immutable {
@@ -896,7 +912,7 @@ mod renewal {
                     a.amendment.value=a.profile.route_epoch;
                     a.amendment.activation_height=a.profile.activation_height;
                 }
-                assert!(validate(&g,&s,&batch,132).is_err(),concat!($path," change must be refused"));
+                assert!(validate(&g,&s,&batch).is_err(),concat!($path," change must be refused"));
             }
         )+};
     }
@@ -924,9 +940,9 @@ mod renewal {
         let a = b.vault_bridge_route_profile_activations[0].clone();
         let pins = a.profile.solana.as_ref().unwrap();
         assert!(prepare(&g, &s, pins, 131).is_err());
-        assert!(validate(&g, &s, &b, 196).is_err());
+        assert!(prepare(&g, &s, pins, 133).is_err());
         b.amendments.push(a.amendment.clone());
-        assert!(validate(&g, &s, &b, 132).is_err());
+        assert!(validate(&g, &s, &b).is_err());
         b.amendments.clear();
         b.vault_bridge_route_profile_activations[0]
             .profile
@@ -939,7 +955,7 @@ mod renewal {
             predecessor_key_table_hash: "bb".repeat(32),
             listed_stake: 100,
         });
-        assert!(validate(&g, &s, &b, 132).is_err());
+        assert!(validate(&g, &s, &b).is_err());
         s.policy_cutover.as_mut().unwrap().renewal_disabled = true;
         assert!(prepare(&g, &s, pins, 132).is_err());
         s.policy_cutover.as_mut().unwrap().renewal_disabled = false;
