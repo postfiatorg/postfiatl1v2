@@ -324,9 +324,13 @@ fn dry_run_fastpay_committee_batch(
     ledger: &LedgerState,
     batch: &GovernanceActionBatch,
     height: u64,
+    authorization: Option<(&str, crate::cobalt_authority::Verified<'_>)>,
 ) -> io::Result<String> {
     let mut ledger = ledger.clone();
-    if genesis.validator_profile.is_some() && batch.profile_approval.is_none() {
+    if genesis.validator_profile.is_some()
+        && batch.profile_approval.is_none()
+        && batch.validator_decision_v2.is_none()
+    {
         // A preview precedes the council signing ceremony. Exercise the lane
         // transition on scratch state without submitting an unsigned batch.
         let [bootstrap] = batch.fastpay_recovery_bootstraps.as_slice() else {
@@ -366,7 +370,8 @@ fn dry_run_fastpay_committee_batch(
     }
     let mut governance = governance.clone();
     let shielded = store.read_shielded()?;
-    let receipts = crate::execution_actions::execute_governance_batch_with_replay(
+    let (parent, permit) = authorization.map_or(("", None), |(p, v)| (p, Some(v)));
+    let receipts = crate::execution_actions::execute_authorized_governance(
         &mut governance,
         Some(&mut ledger),
         Some(genesis),
@@ -375,6 +380,8 @@ fn dry_run_fastpay_committee_batch(
         false,
         shielded.asset_orchard_balances(),
         None,
+        parent,
+        permit,
     );
     match receipts.as_slice() {
         [receipt] if receipt.accepted && receipt.code == "fastpay_recovery_committee_rotated" => {
@@ -457,6 +464,8 @@ fn verify_fastpay_committee_batch(
             active.len()
         )));
     }
+    let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(store, genesis)?;
+    let mut permit = None;
     let signatures_checked = if signatures == 0 && independent.is_none() && decision.is_none() {
         false
     } else {
@@ -469,8 +478,7 @@ fn verify_fastpay_committee_batch(
             bootstrap,
             min_window_blocks,
         )?;
-        let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(store, genesis)?;
-        crate::cobalt_authority::verify_at(
+        permit = crate::cobalt_authority::verify_at(
             genesis,
             governance,
             registry,
@@ -491,8 +499,15 @@ fn verify_fastpay_committee_batch(
             expired.validator, expired.expires_at_height
         )));
     }
-    let dry_run =
-        dry_run_fastpay_committee_batch(store, genesis, governance, ledger, &batch, slot)?;
+    let dry_run = dry_run_fastpay_committee_batch(
+        store,
+        genesis,
+        governance,
+        ledger,
+        &batch,
+        slot,
+        permit.map(|v| (tip.block_hash.as_str(), v)),
+    )?;
     Ok(serde_json::json!({
         "batch_file": batch_file.display().to_string(),
         "batch_id": batch.batch_id,
@@ -527,13 +542,19 @@ pub fn fastpay_committee_prepare(
 ) -> io::Result<serde_json::Value> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let ledger = store.read_ledger()?;
+    let mut ledger = store.read_ledger()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
     let next_block = tip
         .height
         .checked_add(1)
         .ok_or_else(|| refused("block height overflow"))?;
-    let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_block)?;
+    let (governance, registry) = crate::block_replay_wallet::validator_set_with_ledger(
+        &store,
+        &genesis,
+        next_block,
+        None,
+        Some(&mut ledger),
+    )?;
     let rules_active = governance.fastpay_committee_rules_v1_active(next_block);
     let active = active_validator_ids(&governance)?;
     let lane_registry = lane_registry_at(&genesis, &governance, &registry, next_block)?;
@@ -609,6 +630,7 @@ pub fn fastpay_committee_prepare(
         &ledger,
         &batch,
         next_block,
+        None,
     )?;
     let mut rotated = ledger.clone();
     postfiat_execution::execute_fastpay_recovery_governance_update_with_profile_rules_v1(

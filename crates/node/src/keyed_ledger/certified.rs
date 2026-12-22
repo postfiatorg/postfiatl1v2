@@ -211,8 +211,16 @@ pub(super) fn execute(
             "engine block does not extend the authenticated parent",
         ));
     }
+    let mut post = parent.clone();
+    crate::policy_cutover::project(
+        genesis,
+        &mut post.governance,
+        &mut ledger,
+        height,
+        &block.header.parent_hash,
+    );
     if let Some(gate) =
-        postfiat_types::navcoin_overlay_guardrails_v1_activation_height(genesis, &parent.governance)
+        postfiat_types::navcoin_overlay_guardrails_v1_activation_height(genesis, &post.governance)
             .filter(|&g| g != 0 && view.height() >= g && !ledger.nav_assets.is_empty())
     {
         let cached = verifier.parent_root.lock().unwrap().clone();
@@ -238,7 +246,6 @@ pub(super) fn execute(
             gate,
         );
     }
-    let mut post = parent.clone();
     let parent_numbered_count =
         crate::solana_exit_governance::numbered_parent_count(&post.governance);
     let due = replay::activate_committed_registry(

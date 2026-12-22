@@ -157,6 +157,7 @@ pub(super) fn governance(
     effects: &[FastPayVersionFenceV1],
     height: u64,
     archive: bool,
+    parent: &str,
     decision: Option<crate::cobalt_authority::Verified<'_>>,
 ) -> io::Result<Vec<Receipt>> {
     if crate::fee_schedule_v1::active(genesis, governance, height) {
@@ -192,7 +193,7 @@ pub(super) fn governance(
                         genesis, state, batch, height,
                     )
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    Ok(super::execution_actions::execute_authorized_governance(
+                    let receipts = super::execution_actions::execute_authorized_governance(
                         governance,
                         Some(state),
                         Some(genesis),
@@ -201,8 +202,17 @@ pub(super) fn governance(
                         archive,
                         shielded.asset_orchard_balances(),
                         registry,
+                        parent,
                         decision,
-                    ))
+                    );
+                    if batch.validator_decision_v2.is_some()
+                        && (receipts.len() != 1 || !receipts[0].accepted)
+                    {
+                        return Err(crate::invalid_data(format!(
+                            "policy execution refused: {receipts:?}"
+                        )));
+                    }
+                    Ok(receipts)
                 },
             )
         },

@@ -240,7 +240,9 @@ pub(super) fn verify_blocks_from_store(
         // A hash-governed batch may depend on a fee payer, issued custody or an
         // installed committee. Its accepted state is available after full block replay.
         if let Some(parent) = parent {
-            if index > 0 && blocks.blocks[index - 1].header.batch_kind == "governance" {
+            if crate::cobalt_authority::release_height(&genesis) == Some(block.header.height)
+                || (index > 0 && blocks.blocks[index - 1].header.batch_kind == "governance")
+            {
                 certificate_governance.clone_from(parent);
             }
         }
@@ -1695,6 +1697,7 @@ pub(super) fn update_governance_for_certificate_replay(
         true,
         &[],
         None,
+        &block.header.parent_hash,
         decision,
     );
     Ok(())
@@ -2055,7 +2058,34 @@ pub(super) fn validator_set_state_for_block_from(
     block_height: u64,
     committed_registry: Option<&ValidatorRegistry>,
 ) -> io::Result<(GovernanceState, ValidatorRegistry)> {
+    validator_set_with_ledger(store, genesis, block_height, committed_registry, None)
+}
+
+pub(super) fn validator_set_with_ledger(
+    store: &NodeStore,
+    genesis: &Genesis,
+    block_height: u64,
+    committed_registry: Option<&ValidatorRegistry>,
+    ledger: Option<&mut LedgerState>,
+) -> io::Result<(GovernanceState, ValidatorRegistry)> {
     let mut governance = store.read_governance()?;
+    if crate::cobalt_authority::release_height(genesis) == Some(block_height) {
+        let mut loaded;
+        let state = match ledger {
+            Some(l) => l,
+            None => {
+                loaded = store.read_ledger()?;
+                &mut loaded
+            }
+        };
+        crate::policy_cutover::project(
+            genesis,
+            &mut governance,
+            state,
+            block_height,
+            &store.read_chain_tip()?.block_hash,
+        );
+    }
     if genesis.compact_votes_at(block_height) {
         crate::solana_exit_governance::verify_checker_activation(
             genesis,
@@ -2221,13 +2251,19 @@ pub(super) fn activate_committed_registry(
     if genesis.validator_profile.is_some() {
         let (names, next) =
             consensus_artifacts::vote_registry_at(genesis, governance, &registry, block_height)?;
+        // Preserve the exact parent encoding when only the cutover marker changes.
         let changed = active_validator_ids(governance)? != names;
+        let persist = changed
+            || governance
+                .policy_cutover
+                .as_ref()
+                .is_some_and(|c| c.height == block_height);
         if changed {
             set_active_validator_ids(governance, names)?;
         }
         return Ok(DueValidatorRegistryActivations {
             registry: (next != registry).then_some(next),
-            governance_changed: changed,
+            governance_changed: persist,
         });
     }
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
@@ -2631,6 +2667,13 @@ fn verify_replayed_blocks_observing(
     let mut replay_state_root;
 
     for (index, block) in blocks.blocks.iter().enumerate() {
+        crate::policy_cutover::project(
+            genesis,
+            &mut governance,
+            &mut ledger,
+            block.header.height,
+            &block.header.parent_hash,
+        );
         before_block(index, block, &governance)?;
         // Seal the parent once before cloning any transaction trials, even
         // when a legacy-only prefix has no header field.
@@ -4481,6 +4524,7 @@ pub(super) fn execute_block_payload(
                 &block.fastpay_pre_state_effects,
                 block.header.height,
                 historical,
+                &block.header.parent_hash,
                 decision,
             )
         }

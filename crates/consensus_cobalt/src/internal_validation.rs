@@ -1773,10 +1773,38 @@ fn build_cobalt_safety_witness_report(
     Ok(report)
 }
 
-fn validate_domain_amendment_kind(domain: &CobaltDomain, kind: &str) -> Result<(), String> {
+/// Timing is part of kind admission. Every successful branch must classify
+/// its payload, including the domain-specific and structured kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmendmentTiming {
+    Immediate, Inclusion, ValueHeight, QuotaParameter, Lane, Storage, Route, FastPay, FastSwap,
+}
+
+fn quota_timing(kind: &str) -> Result<AmendmentTiming, String> {
+    use postfiat_types::pq_proof_quota::*;
+    match kind {
+        GOVERNANCE_KIND_PQ_QUOTA_V1_ACTIVATION_HEIGHT
+        | GOVERNANCE_KIND_PQ_CONGESTION_PRICING_V1_ACTIVATION_HEIGHT => Ok(AmendmentTiming::ValueHeight),
+        GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1
+        | GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1 => Ok(AmendmentTiming::QuotaParameter),
+        _ => Err("unsupported quota timing".into()),
+    }
+}
+
+fn fee_timing(kind: &str) -> Result<AmendmentTiming, String> {
+    if postfiat_types::is_pq_rehearsal_kind(kind) {
+        Ok(AmendmentTiming::ValueHeight)
+    } else if kind == postfiat_types::PQ_EXIT_FREEZE_UNTIL_V1 || postfiat_types::pq_fee_withdraw_recipient(kind).is_some() {
+        Ok(AmendmentTiming::Immediate)
+    } else {
+        Err("unsupported fee timing".into())
+    }
+}
+
+fn validate_domain_amendment_kind(domain: &CobaltDomain, kind: &str) -> Result<AmendmentTiming, String> {
     if postfiat_types::is_pq_quota_governance_kind(kind) {
         return if postfiat_types::pq_rehearsal_domain(&domain.chain_id, &domain.genesis_hash) {
-            Ok(())
+            quota_timing(kind)
         } else {
             Err("pq_governance_domain".into())
         };
@@ -1784,7 +1812,7 @@ fn validate_domain_amendment_kind(domain: &CobaltDomain, kind: &str) -> Result<(
     if postfiat_types::pq_rehearsal_domain(&domain.chain_id, &domain.genesis_hash)
         && postfiat_types::pq_fee_governance_kind(kind)
     {
-        return Ok(());
+        return fee_timing(kind);
     }
     validate_amendment_kind(kind)
 }
@@ -1792,11 +1820,11 @@ fn validate_domain_amendment_kind(domain: &CobaltDomain, kind: &str) -> Result<(
 /// Kinds a validator may ratify and certify. The second Solana exit release's minimum
 /// withdrawal is signable only where that release is active at the activation height; elsewhere
 /// it is refused as the first release refuses any unknown kind.
-pub(crate) fn validate_signing_kind(
+pub fn validate_signing_kind(
     domain: &CobaltDomain,
     kind: &str,
     activation_height: u64,
-) -> Result<(), String> {
+) -> Result<AmendmentTiming, String> {
     if kind.starts_with(postfiat_types::solana_exit::MIN_WITHDRAWAL)
         && postfiat_types::solana_exit::second_release_active(
             &domain.chain_id,
@@ -1804,7 +1832,7 @@ pub(crate) fn validate_signing_kind(
             activation_height,
         )
     {
-        return postfiat_types::solana_exit::minimum_withdrawal(kind).map(|_| ());
+        return postfiat_types::solana_exit::minimum_withdrawal(kind).map(|_| AmendmentTiming::Inclusion);
     }
     if kind.starts_with(postfiat_types::solana_exit::REFUND)
         && postfiat_types::solana_exit::second_release_active(
@@ -1813,19 +1841,19 @@ pub(crate) fn validate_signing_kind(
             activation_height,
         )
     {
-        return postfiat_types::solana_exit::refund_fields(kind).map(|_| ());
+        return postfiat_types::solana_exit::refund_fields(kind).map(|_| AmendmentTiming::Inclusion);
     }
     validate_domain_amendment_kind(domain, kind)
 }
 
-fn validate_amendment_kind(kind: &str) -> Result<(), String> {
+fn validate_amendment_kind(kind: &str) -> Result<AmendmentTiming, String> {
     if kind.starts_with(postfiat_types::DEX_GRID_PREFIX) {
-        return postfiat_types::DexGrid::parse(kind).map(|_| ());
+        return postfiat_types::DexGrid::parse(kind).map(|_| AmendmentTiming::ValueHeight);
     }
     if kind == "bridge_quorum_v2" || kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX) {
         // Validate just the kind here. The epoch is checked with the amendment value.
         return postfiat_types::BridgeQuorumBinding::parse(kind, 1)
-            .map(|_| ())
+            .map(|_| AmendmentTiming::Immediate)
             .ok_or_else(|| postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING.to_string());
     }
     if matches!(
@@ -1834,10 +1862,10 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
             | postfiat_types::solana_exit::CLOSE
             | postfiat_types::solana_exit::RETIRE
     ) {
-        return Ok(());
+        return Ok(AmendmentTiming::Inclusion);
     }
     if kind.starts_with(postfiat_types::solana_exit::PAID) {
-        return postfiat_types::solana_exit::payout_fields(kind).map(|_| ());
+        return postfiat_types::solana_exit::payout_fields(kind).map(|_| AmendmentTiming::Inclusion);
     }
     // Value 0 is in range, so this checks the kind alone; the value is
     // checked by `validate_amendment_value`.
@@ -1847,7 +1875,7 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
     if postfiat_types::external_lane_release_cap_amendment_lane(kind).is_some()
         || postfiat_types::external_lane_committee_amendment_parts(kind).is_some()
     {
-        return Ok(());
+        return Ok(AmendmentTiming::Lane);
     }
     for (prefix, label) in [
         (
@@ -1865,7 +1893,7 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             {
-                return Ok(());
+                return Ok(AmendmentTiming::Storage);
             }
             return Err(format!(
                 "{label} governance kind must bind one lowercase SHA3-384 record id"
@@ -1878,7 +1906,7 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         {
-            return Ok(());
+            return Ok(AmendmentTiming::FastPay);
         }
         return Err(
             "FastPay recovery governance kind must bind one lowercase 48-byte payload hash"
@@ -1891,7 +1919,7 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         {
-            return Ok(());
+            return Ok(AmendmentTiming::FastSwap);
         }
         return Err(
             "FastSwap bootstrap governance kind must bind one lowercase 48-byte payload hash"
@@ -1902,7 +1930,7 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
         "{}:",
         postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_PREFIX_V1
     )) {
-        return postfiat_types::validate_asset_orchard_egress_policy_kind(kind);
+        return postfiat_types::validate_asset_orchard_egress_policy_kind(kind).map(|_| AmendmentTiming::ValueHeight);
     }
     if let Some(route) =
         kind.strip_prefix(&format!("{GOVERNANCE_VAULT_BRIDGE_ROUTE_KIND_PREFIX_V1}:"))
@@ -1943,7 +1971,7 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
             manifest_hash
         };
         if canonical_hash(asset_id) && canonical_hash(manifest_hash) {
-            return Ok(());
+            return Ok(AmendmentTiming::Route);
         }
         return Err(
             "vault bridge route governance kind must bind lowercase 48-byte asset and manifest hashes"
@@ -1955,7 +1983,10 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
         | GOVERNANCE_KIND_CRYPTO_POLICY
         | GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH
         | GOVERNANCE_KIND_AUTHORITY_MODE
-        | GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT
+        | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS
+        | GOVERNANCE_KIND_ORCHARD_POOL_PAUSE
+        | GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE => Ok(AmendmentTiming::Immediate),
+        GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT
         | postfiat_types::SOLANA_ACTIVATION_HEIGHT
         | postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT
@@ -1992,7 +2023,6 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
         | postfiat_types::PQ_REHEARSAL_V1
         | GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT
-        | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS
         | postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT
@@ -2000,9 +2030,7 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
         | postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT
-        | GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT
-        | GOVERNANCE_KIND_ORCHARD_POOL_PAUSE
-        | GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE => Ok(()),
+        | GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT => Ok(AmendmentTiming::ValueHeight),
         other => Err(format!("unsupported governance amendment kind `{other}`")),
     }
 }

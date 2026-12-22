@@ -2146,6 +2146,7 @@ pub(super) fn execute_governance_batch_with_replay(
         historical_replay,
         orchard_balances,
         registry,
+        "",
         None,
     )
 }
@@ -2159,6 +2160,7 @@ pub(super) fn execute_authorized_governance(
     historical_replay: bool,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
     registry: Option<&ValidatorRegistry>,
+    parent: &str,
     decision: Option<crate::cobalt_authority::Verified<'_>>,
 ) -> Vec<Receipt> {
     let active = genesis.is_some_and(|g| crate::cobalt_authority::active(g, block_height));
@@ -2167,7 +2169,7 @@ pub(super) fn execute_authorized_governance(
             != (batch.validator_decision_v1.is_some() || batch.validator_decision_v2.is_some())
         || decision
             .as_ref()
-            .is_some_and(|d| !d.matches(governance, batch, block_height))
+            .is_some_and(|d| !d.matches(governance, batch, block_height, parent))
     {
         return vec![Receipt::rejected(
             batch.batch_id.clone(),
@@ -2671,6 +2673,12 @@ fn execute_governance_actions(
                 batch.batch_id.clone(),
                 "validator_decision_refused",
                 message,
+            )];
+        }
+        if crate::policy::dismissal(batch) {
+            return vec![Receipt::accepted(
+                batch.batch_id.clone(),
+                "policy record dismissed",
             )];
         }
         if crate::cobalt_authority::is_trust_batch(batch) {

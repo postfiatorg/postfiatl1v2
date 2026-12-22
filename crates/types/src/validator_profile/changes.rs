@@ -180,7 +180,7 @@ impl ValidatorGenesis {
 
 /// Superseded pending rows stay in the authenticated history. Removing a
 /// pending row cannot change a committee that already signed a block.
-fn effective_schedule(journal: &[ValidatorChange]) -> Vec<&ValidatorChange> {
+pub fn effective_schedule(journal: &[ValidatorChange]) -> Vec<&ValidatorChange> {
     let mut rows: Vec<&ValidatorChange> = Vec::new();
     for change in journal {
         if let Change::Retire {

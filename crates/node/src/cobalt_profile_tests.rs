@@ -300,6 +300,7 @@ fn update(
         pending
             .validator_changes
             .push(standalone.validator_change.unwrap());
+        authority::TEST_JOINT.set(false);
         authority::TEST_RELEASE.set(Some(h + 1));
         for at in [h, h + 1, h + 2] {
             let (_, current) = consensus_artifacts::vote_registry_at(g, &pending, r, at).unwrap();
@@ -319,6 +320,7 @@ fn update(
             *r
         );
         authority::TEST_RELEASE.set(Some(2));
+        authority::TEST_JOINT.set(true);
     }
     let mut journal = s.validator_changes.clone();
     journal.push(v.clone());
@@ -603,6 +605,7 @@ fn keyed_profile_decisions() {
             false,
             &[],
             Some(&r),
+            &parent,
             permit,
         );
         assert!(receipts.len() == 1 && receipts[0].accepted, "{receipts:?}");
@@ -726,6 +729,7 @@ fn prepare_loopback_batch() {
             false,
             &[],
             Some(&r),
+            &parent,
             permit,
         );
         assert_eq!(receipts.len(), 3);

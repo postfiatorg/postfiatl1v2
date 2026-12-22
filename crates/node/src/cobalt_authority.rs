@@ -45,21 +45,6 @@ fn mode(g: &Genesis, height: u64) -> Mode {
     Mode::PolicyOnly
 }
 
-// A scheduled change made under earlier rules cannot change membership at
-// or beyond the release boundary. Preserve the journal and keep the last
-// committee until a reviewed resolution. Ordinary policy remains available.
-fn frozen_height(g: &Genesis, state: &GovernanceState, height: u64) -> Option<u64> {
-    if state.validator_changes.is_empty() || !active(g, height) {
-        return None;
-    }
-    #[cfg(test)]
-    let first = TEST_RELEASE.get().or(RELEASE)?;
-    #[cfg(not(test))]
-    let first = RELEASE?;
-    ValidatorChange::has_legacy_schedule(&state.validator_changes, first)
-        .then(|| first.saturating_sub(1))
-}
-
 pub fn effective_epoch(
     g: &Genesis,
     state: &GovernanceState,
@@ -70,7 +55,16 @@ pub fn effective_epoch(
         .ok_or("missing validator profile")?
         .epoch_at(
             &state.validator_changes,
-            frozen_height(g, state, height).unwrap_or(height),
+            match release_height(g) {
+                Some(h)
+                    if height >= h
+                        && state.policy_cutover.is_none()
+                        && mode(g, height) == Mode::PolicyOnly =>
+                {
+                    h - 1
+                }
+                _ => height,
+            },
         )
 }
 
@@ -191,6 +185,7 @@ pub(super) struct Verified<'a> {
     batch: &'a GovernanceActionBatch,
     height: u64,
     nonce: u64,
+    parent: String,
     pub(super) registry: ValidatorRegistry,
 }
 
@@ -200,8 +195,10 @@ impl Verified<'_> {
         state: &GovernanceState,
         batch: &GovernanceActionBatch,
         height: u64,
+        parent: &str,
     ) -> bool {
-        self.height == height
+        self.parent == parent
+            && self.height == height
             && self.nonce == state.profile_governance_nonce
             && std::ptr::eq(self.batch, batch)
     }
@@ -233,6 +230,7 @@ pub(super) fn verify_at<'a>(
             batch,
             height,
             nonce: state.profile_governance_nonce,
+            parent: parent.to_owned(),
             registry,
         }));
     }
@@ -313,6 +311,7 @@ pub(super) fn verify_at<'a>(
         batch,
         height,
         nonce: state.profile_governance_nonce,
+        parent: parent.to_owned(),
         registry,
     }))
 }
@@ -423,11 +422,10 @@ fn verify_trust(
     parent: &str,
     unsigned: &GovernanceActionBatch,
 ) -> io::Result<()> {
-    if frozen_height(g, state, h).is_some()
-        || state
-            .validator_changes
-            .iter()
-            .any(|v| v.first_effective > h)
+    if state
+        .validator_changes
+        .iter()
+        .any(|v| v.first_effective > h)
     {
         return Err(invalid_data("pending profile change"));
     }
@@ -548,6 +546,17 @@ pub(super) fn record(
         .profile_governance_nonce
         .checked_add(1)
         .ok_or("governance nonce overflow")?;
+    if let Some(id) = b
+        .validator_decision_v2
+        .as_ref()
+        .and_then(|v| v.reference.as_ref())
+    {
+        state
+            .policy_cutover
+            .as_mut()
+            .and_then(|c| c.pending.remove(id))
+            .ok_or("unknown quarantine reference")?;
+    }
     let previous = state
         .decision_history_v1
         .as_ref()
@@ -773,6 +782,7 @@ mod tests {
                 false,
                 &[],
                 Some(&r),
+                &parent,
                 verified,
             );
             assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
@@ -873,6 +883,373 @@ mod tests {
         sx::set_first_release_for_tests(None);
         sx::set_second_release_for_tests(None);
         TEST_JOINT.set(false);
+        TEST_RELEASE.set(None);
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    fn test_votes(
+        st: &crate::policy::Statement,
+        ids: &[String],
+        keys: &[postfiat_crypto_provider::signature::SignatureKeyPair],
+        positions: std::ops::Range<usize>,
+    ) -> Vec<Approval> {
+        positions
+            .map(|i| {
+                let key = &keys[i];
+                let msg = st.message(i as u16, &ids[i]).unwrap();
+                let proof = postfiat_crypto_provider::signature::sign(
+                    key.scheme,
+                    &key.private_key,
+                    st.context(),
+                    &msg,
+                )
+                .unwrap();
+                Approval {
+                    position: i as u16,
+                    signature: bytes_to_hex(&proof),
+                }
+            })
+            .collect()
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn projection_window_and_parent_permit() {
+        let (mut g, _) = network();
+        g.ordered_history_v2_activation_height = None;
+        let mut s = g.initial_governance();
+        let ids = active_validator_ids(&s).unwrap();
+        let keys = crate::policy::test_keys(&ids);
+        let a = ratify_governance_amendment_with_lifecycle(
+            &cobalt_domain(&g),
+            &EssentialSubsetConfig {
+                validators: ids.clone(),
+                quorum: 5,
+            },
+            postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+            55,
+            ids[..5].to_vec(),
+            GovernanceAmendmentLifecycle {
+                activation_height: 0,
+                veto_until_height: 0,
+                paused: false,
+            },
+        )
+        .unwrap();
+        let mut freeze = a.clone();
+        freeze.kind =
+            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS.into();
+        freeze.amendment_id = "bb".repeat(48);
+        for row in [freeze.clone(), a.clone()] {
+            crate::execution_actions::apply_governance_amendment_with_lifecycle_records(
+                &mut s, row, "fixture", 9,
+            );
+        }
+        s.everyday_retirement_height = Some(10);
+        let mut ledger = LedgerState {
+            everyday_retirement_height: Some(10),
+            ..Default::default()
+        };
+        let anchor = "aa".repeat(48);
+        s.storage_commitment_activations.push(
+            postfiat_types::StorageCommitmentActivationRecordV1 {
+                schema: postfiat_types::STORAGE_COMMITMENT_ACTIVATION_SCHEMA_V1.into(),
+                feature_id: postfiat_types::STORAGE_COMMITMENT_FEATURE_ID_V1.into(),
+                activation_id: String::new(),
+                authorization_amendment_id: String::new(),
+                chain_id: g.chain_id.clone(),
+                genesis_hash: genesis_hash(&g),
+                protocol_version: g.protocol_version,
+                scheduling_block_height: 10,
+                activation_height: 50,
+                legacy_commitment_version: postfiat_types::STORAGE_COMMITMENT_LEGACY_VERSION_V1
+                    .into(),
+                new_commitment_version: postfiat_types::STORAGE_COMMITMENT_NEW_VERSION_V1.into(),
+                pre_activation_finalized_height: 9,
+                pre_activation_block_hash: anchor.clone(),
+                pre_activation_state_root: "ab".repeat(48),
+                pre_activation_ordered_count: 9,
+                pre_activation_ordered_accumulator: "bc".repeat(48),
+                migration_packet_root: "cd".repeat(48),
+                required_verifier_version: postfiat_types::STORAGE_COMMITMENT_VERIFIER_VERSION_V2
+                    .into(),
+            },
+        );
+        let record = s.storage_commitment_activations[0].clone();
+        TEST_RELEASE.set(Some(10));
+        assert!(crate::policy_cutover::project(
+            &g,
+            &mut s,
+            &mut ledger,
+            10,
+            &anchor
+        ));
+        assert!(ledger.everyday_retirement_height.is_none() && s.amendments == vec![freeze]);
+        let c = s.policy_cutover.as_ref().unwrap();
+        assert_eq!(c.pending.len(), 3);
+        let id = c
+            .pending
+            .iter()
+            .find(|(_, source)| *source == "storage_commitment_activations")
+            .unwrap()
+            .0
+            .clone();
+        let mut b = GovernanceActionBatch::new("", vec![a]);
+        b.validator_decision_v2 = Some(postfiat_types::ValidatorDecisionV2 {
+            ancestor: anchor.clone(),
+            first: 10,
+            last: 13,
+            nonce: 1,
+            reference: Some(id),
+            approvals: vec![],
+        });
+        b.storage_commitment_activations.push(record);
+        let mut wrong = b.clone();
+        wrong.validator_decision_v2.as_mut().unwrap().reference = Some(
+            c.pending
+                .iter()
+                .find(|(_, source)| *source == "amendments")
+                .unwrap()
+                .0
+                .clone(),
+        );
+        assert!(
+            crate::policy::statement(&g, &s, &wrong, 10, &anchor).is_err(),
+            "unrelated reference must be refused"
+        );
+        let st = crate::policy::statement(&g, &s, &b, 10, &anchor).unwrap();
+        let sign = |st: &crate::policy::Statement| test_votes(st, &ids, &keys, 0..5);
+        let approvals = sign(&st);
+        for kind in [
+            postfiat_types::external_lane_release_cap_amendment_kind("base-erc20"),
+            postfiat_types::external_lane_committee_amendment_kind("base-erc20", 2, &[3; 48]),
+        ] {
+            let mut lane = b.clone();
+            lane.storage_commitment_activations.clear();
+            lane.validator_decision_v2.as_mut().unwrap().reference = None;
+            lane.amendments[0].kind = kind;
+            lane.amendments[0].value = 2;
+            lane.amendments[0].activation_height = 10;
+            let vote = crate::policy::statement(&g, &s, &lane, 10, &anchor).unwrap();
+            let moved = crate::policy::assemble(&g, &s, lane, 13, &anchor, sign(&vote)).unwrap();
+            assert_eq!(moved.amendments[0].activation_height, 13);
+            assert_eq!(
+                crate::policy::statement(&g, &s, &moved, 13, &anchor).unwrap(),
+                vote
+            );
+        }
+        let parent = "ff".repeat(48);
+        b.storage_commitment_activations[0].pre_activation_ordered_count = 12;
+        let b = crate::policy::assemble(&g, &s, b, 13, &parent, approvals).unwrap();
+        let r = ValidatorRegistry { validators: vec![] };
+        let permit = verify_at(&g, &s, &r, &b, 13, &parent).unwrap().unwrap();
+        assert!(!permit.matches(&s, &b, 13, &anchor));
+        assert!(verify_at(&g, &s, &r, &b, 14, &parent).is_err());
+        let receipts = crate::execution_actions::execute_authorized_governance(
+            &mut s,
+            None,
+            Some(&g),
+            &b,
+            13,
+            false,
+            &[],
+            Some(&r),
+            &parent,
+            Some(permit),
+        );
+        assert!(receipts[0].accepted, "{receipts:?}");
+        assert_eq!(s.policy_cutover.as_ref().unwrap().pending.len(), 2);
+        assert!(verify_at(&g, &s, &r, &b, 13, &parent).is_err());
+        TEST_RELEASE.set(None);
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn cutover_schedules_and_keyed_replay() {
+        use crate::execution_actions::*;
+        use postfiat_types::{
+            keyed_ledger::{entries, Mirror},
+            root_accounts as ra, FastAssetDefinitionHashV1, FastAssetIdV1, FastAssetRuleV1,
+        };
+        let (g, _) = network();
+        let ids = active_validator_ids(&g.initial_governance()).unwrap();
+        let signed = |kind: &str, value| {
+            postfiat_consensus_cobalt::ratify_governance_amendment(
+                &cobalt_domain(&g),
+                &EssentialSubsetConfig::all_of(ids.clone()),
+                kind,
+                value,
+                ids.clone(),
+            )
+            .unwrap()
+        };
+        let gate = postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT;
+        let asset = "a".repeat(96);
+        let grid = format!("dex_tick_lot_v1:PFT:{asset}:10:2");
+        let egress = format!(
+            "asset_orchard_egress_policy_v1:{asset}:{}:local",
+            "b".repeat(96)
+        );
+        let committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
+            g.chain_id.clone(),
+            genesis_hash(&g),
+            g.protocol_version,
+            2,
+            100,
+            10000,
+            g.validator_profile
+                .as_ref()
+                .unwrap()
+                .validators
+                .iter()
+                .map(|m| (m.binding.validator_id.clone(), m.binding.vote_key.clone()))
+                .collect(),
+            postfiat_types::validator_profile::ACTIVE,
+        )
+        .unwrap();
+        let payload = postfiat_types::FastPayRecoveryGovernancePayloadV1 {
+            committee,
+            policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
+                activation_height: 1,
+                max_validity_blocks: 10,
+                max_recovery_blocks: 10,
+                retired_schemes: Default::default(),
+            },
+        };
+        let rotation = format!(
+            "{}{}",
+            postfiat_types::FASTPAY_RECOVERY_GOVERNANCE_KIND_PREFIX_V1,
+            payload.payload_id().unwrap()
+        );
+        let mut seed = 0x8a61_ebf1u32;
+        TEST_RELEASE.set(Some(10));
+        for height in 7..=9 {
+            for trial in 0..16 {
+                let mut include = || {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    trial == 0 || seed >> 31 != 0
+                };
+                let mut s = g.initial_governance();
+                let mut l = LedgerState::empty();
+                let mut file = |kind: &str, value, at| {
+                    apply_governance_amendment_with_lifecycle_records(
+                        &mut s,
+                        signed(kind, value),
+                        "fixture",
+                        at,
+                    )
+                };
+                if include() {
+                    file(gate, 6, 4);
+                }
+                file(gate, 100, height);
+                if include() {
+                    file(gate, 9, 9);
+                }
+                if include() {
+                    file(&grid, 10, height);
+                }
+                if include() {
+                    file(&egress, 11, height);
+                }
+                if include() {
+                    file(&rotation, 1, height);
+                    l.fastpay_recovery_committees
+                        .push(payload.committee.clone());
+                    let mut p = payload.policy.clone();
+                    p.retired_schemes
+                        .insert(ra::EVERYDAY.algorithm_id().into(), 10);
+                    l.fastpay_recovery_policy = Some(p);
+                    s.everyday_retirement_height = Some(10);
+                    l.everyday_retirement_height = Some(10);
+                }
+                if include() {
+                    let parameters = ra::ScheduledAccountParameters {
+                        nonce: height,
+                        successor: ra::EverydaySuccessor {
+                            scheme: "fixture".into(),
+                            effective_height: 11,
+                        },
+                    };
+                    s.account_parameters = Some(parameters.clone());
+                    l.account_parameters = Some(parameters);
+                }
+                if include() {
+                    l.fastswap_activation_height = Some(if include() { 1 } else { 10 });
+                    l.fast_lane_asset_rules.push(FastAssetRuleV1 {
+                        asset_id: FastAssetIdV1::native_pft(),
+                        asset_definition_hash: FastAssetDefinitionHashV1::ZERO,
+                        issuer_address: "native".into(),
+                        issuer_control_pubkey: vec![1],
+                        requires_authorization: false,
+                        freeze_enabled: false,
+                        clawback_enabled: false,
+                        fast_lane_enabled: true,
+                        valid_from_height: 100,
+                        valid_through_height: 200,
+                    });
+                }
+                use postfiat_types::{
+                    FastSwapChainDomainV1, FastSwapCommitteeDomainV1, FastSwapCommitteeRootV1,
+                    FastSwapOpaqueHashV1,
+                };
+                let outstanding = include();
+                let due = if include() { 10 } else { 9 };
+                s.scheduled_lane_control = Some(ra::ScheduledLaneControl {
+                    governance_nonce: height,
+                    effective_height: due,
+                    action_digest: FastSwapOpaqueHashV1::ZERO,
+                    committee: FastSwapCommitteeDomainV1 {
+                        chain: FastSwapChainDomainV1 {
+                            chain_id: g.chain_id.clone(),
+                            genesis_hash: FastSwapOpaqueHashV1::ZERO,
+                            protocol_version: g.protocol_version,
+                        },
+                        committee_root: FastSwapCommitteeRootV1::ZERO,
+                        committee_epoch: 1,
+                        validator_count: 6,
+                        quorum: 5,
+                        fastswap_schema_version: postfiat_types::FASTSWAP_SCHEMA_VERSION_ML_DSA_87,
+                    },
+                });
+                if outstanding {
+                    l.scheduled_lane_control = s.scheduled_lane_control.clone();
+                }
+                let parent = "11".repeat(48);
+                let (mut keyed, mut mirror) = Mirror::from_rows(entries(&l).unwrap()).unwrap();
+                let mut copy = s.clone();
+                assert!(!crate::policy_cutover::project(
+                    &g, &mut s, &mut l, 9, &parent
+                ));
+                assert!(crate::policy_cutover::project(
+                    &g, &mut s, &mut l, 10, &parent
+                ));
+                assert!(!crate::policy_cutover::project(
+                    &g, &mut s, &mut l, 10, &parent
+                ));
+                assert_eq!(
+                    s.policy_cutover
+                        .as_ref()
+                        .unwrap()
+                        .pending
+                        .values()
+                        .any(|v| v == "scheduled_lane_control"),
+                    outstanding && due >= 10
+                );
+                assert!(s.amendments.iter().all(|a| a.kind == gate && a.value < 10));
+                assert!(
+                    l.fast_lane_asset_rules.is_empty()
+                        && l.fastpay_recovery_committees.is_empty()
+                        && l.everyday_retirement_height.is_none()
+                        && l.account_parameters.is_none()
+                );
+                verify_governance_amendment_activation_records(&g, &s).unwrap();
+                verify_governance_amendment_supersession_records(&g, &s).unwrap();
+                verify_governance_amendment_rollback_records(&g, &s).unwrap();
+                crate::policy_cutover::project(&g, &mut copy, &mut keyed, 10, &parent);
+                mirror.advance(&mut keyed).unwrap();
+                assert_eq!(mirror.rows(), &entries(&l).unwrap());
+                assert_eq!(copy, s);
+            }
+        }
         TEST_RELEASE.set(None);
     }
 }
