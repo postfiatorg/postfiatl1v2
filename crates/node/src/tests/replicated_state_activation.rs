@@ -2572,7 +2572,6 @@ fn check_storage_cancellation(
     data_dir: PathBuf,
     sign: impl Fn(&Genesis, &GovernanceState, &LedgerState, &mut GovernanceActionBatch, u64),
 ) {
-    let output_dir = unique_test_dir("postfiat-existing-chain-cancel-generation");
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("read cancellation genesis");
     let mut governance = store
@@ -2621,7 +2620,9 @@ fn check_storage_cancellation(
         .expect("read cancellation frozen tip");
     rebuild_transactional_storage(StorageMigrationOptions {
         data_dir: data_dir.clone(),
-        output_dir: output_dir.clone(),
+        // Cancellation leaves the generation pointer in place. Keep its
+        // database until the caller finishes committing and replaying blocks.
+        output_dir: data_dir.join("transactional-generation-v1"),
         expected_tip: frozen_tip.block_hash.clone(),
         expected_state_root: frozen_tip.state_root.clone(),
         verify_only: false,
@@ -2785,8 +2786,6 @@ fn check_storage_cancellation(
     })
     .expect("replay cancelled storage activation");
     assert!(report.verified);
-
-    std::fs::remove_dir_all(output_dir).expect("remove cancellation generation");
 }
 
 #[test]
