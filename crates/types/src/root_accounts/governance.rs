@@ -257,6 +257,8 @@ pub fn governance_body(
         .ok_or("missing governance authorization")?;
     let mut unsigned = batch.clone();
     unsigned.root_approval = None;
+    // Account consent precedes the validator signatures over the complete envelope.
+    unsigned.validator_decision_v1 = None;
     let mut bytes = serde_json::to_vec(&(
         auth.nonce,
         auth.inclusion_height,

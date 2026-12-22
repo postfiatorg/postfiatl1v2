@@ -5944,7 +5944,9 @@ fn build_governance_batch_proposal(
         &batch,
         block_height,
     )?;
-    verify_live_signed_governance_batch(&genesis, &governance, &registry, &batch, block_height)?;
+    let decision = crate::cobalt_authority::verify_at(
+        &genesis, &governance, &registry, &batch, block_height, &parent_hash,
+    )?;
 
     verify_storage_commitment_action_readiness(store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
@@ -5960,6 +5962,7 @@ fn build_governance_batch_proposal(
         &fastpay_pre_state_effects,
         block_height,
         false,
+        decision,
     )?;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;

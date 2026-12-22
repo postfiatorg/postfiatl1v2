@@ -1896,6 +1896,7 @@ pub(super) fn execute_archived_governance_batch(
 /// replay does: the genesis lanes stand in for the ledger's lanes, so a release
 /// cap amendment for a lane genesis does not configure is refused as at block
 /// execution and both governance states agree.
+#[cfg(test)]
 pub(super) fn execute_ledgerless_archived_governance_batch(
     governance: &mut GovernanceState,
     genesis: &Genesis,
@@ -2136,13 +2137,35 @@ pub(super) fn execute_governance_batch_with_replay(
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
     registry: Option<&ValidatorRegistry>,
 ) -> Vec<Receipt> {
+    execute_authorized_governance(governance, ledger, genesis, batch, block_height,
+        historical_replay, orchard_balances, registry, None)
+}
+
+pub(super) fn execute_authorized_governance(
+    governance: &mut GovernanceState,
+    ledger: Option<&mut LedgerState>,
+    genesis: Option<&Genesis>,
+    batch: &GovernanceActionBatch,
+    block_height: u64,
+    historical_replay: bool,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    registry: Option<&ValidatorRegistry>,
+    decision: Option<crate::cobalt_authority::Verified<'_>>,
+) -> Vec<Receipt> {
+    let active = genesis.is_some_and(|g| crate::cobalt_authority::active(g, block_height));
+    if active != decision.is_some() || active != batch.validator_decision_v1.is_some()
+        || decision.as_ref().is_some_and(|d| !d.matches(governance, batch, block_height))
+    {
+        return vec![Receipt::rejected(batch.batch_id.clone(), "governance_approval_refused", "missing or stale validator approval")];
+    }
+    let registry = decision.as_ref().map(|d| &d.registry).or(registry);
     if genesis.is_some_and(|g| fee_schedule_v1::active(g, governance, block_height)) {
         if let Err(code) = fee_schedule_v1::governance_gate(batch) {
             return vec![Receipt::rejected(batch.batch_id.clone(), code, code)];
         }
     }
     let uses_profile_governance =
-        batch.validator_change.is_some() || batch.profile_approval.is_some();
+        active || batch.validator_change.is_some() || batch.profile_approval.is_some();
     if batch.validator_change.is_some() && batch.root_approval.is_some() {
         return vec![Receipt::rejected(
             batch.batch_id.clone(),
@@ -2528,7 +2551,7 @@ fn apply_governance_amendments(
                     orchard_balances,
                     amendment,
                     block_height,
-                    batch.profile_approval.is_some(),
+                    batch.profile_approval.is_some() || batch.validator_decision_v1.is_some(),
                 ) {
                     receipts.push(Receipt::rejected(
                         amendment.amendment_id.clone(),
@@ -2645,7 +2668,10 @@ fn execute_governance_actions(
         };
         return vec![receipt];
     }
-    if let Some(genesis) = genesis.filter(|g| {
+    if batch.validator_decision_v1.is_some() {
+        // The outer executor checked the parent-bound decision and nonce.
+        governance.profile_governance_nonce += 1;
+    } else if let Some(genesis) = genesis.filter(|g| {
         (g.validator_profile.is_some() && batch.root_approval.is_none())
             || batch.profile_approval.is_some()
     }) {
@@ -3328,7 +3354,7 @@ fn execute_governance_actions(
                     genesis,
                     amendment,
                     &active_validator_ids(governance).map_err(|e| e.to_string())?,
-                    batch.profile_approval.is_some(),
+                    batch.profile_approval.is_some() || batch.validator_decision_v1.is_some(),
                 )?;
                 if activation.beacon_finality_bootstrap.is_some()
                     || postfiat_types::solana_exit::registered(governance).is_some()

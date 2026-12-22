@@ -2997,6 +2997,12 @@ pub struct ValidatorRegistryUpdateRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatorDecisionV1 {
+    pub approvals: Vec<crate::validator_profile::Approval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceActionBatch {
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3010,6 +3016,8 @@ pub struct GovernanceActionBatch {
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_approval: Option<crate::validator_profile::GovernanceBatchApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_decision_v1: Option<ValidatorDecisionV1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3046,6 +3054,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -3068,6 +3077,7 @@ impl GovernanceActionBatch {
             validator_registry_updates,
             validator_change: None,
             profile_approval: None,
+            validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -3091,6 +3101,7 @@ impl GovernanceActionBatch {
             validator_registry_updates,
             validator_change: None,
             profile_approval: None,
+            validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs,
             fastswap_bootstraps: Vec::new(),
@@ -3112,6 +3123,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: vec![bootstrap],
@@ -3133,6 +3145,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -3154,6 +3167,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -3175,6 +3189,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v1: None,
             cobalt_authority_transitions: vec![transition],
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -3197,6 +3212,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -3219,6 +3235,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),

@@ -1656,6 +1656,7 @@ pub(super) fn update_governance_for_certificate_replay(
         return Ok(());
     }
     let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
+    let mut decision = None;
     if (crate::cobalt_handoff::requires_cobalt_admission(governance, &batch)
         && !archived_pre_witness_cobalt_batch(genesis, &batch, block.header.height)?)
         || genesis.validator_profile.is_some()
@@ -1670,12 +1671,8 @@ pub(super) fn update_governance_for_certificate_replay(
             block.header.height,
         )
     {
-        verify_live_signed_governance_batch(
-            genesis,
-            governance,
-            registry,
-            &batch,
-            block.header.height,
+        decision = crate::cobalt_authority::verify_at(
+            genesis, governance, registry, &batch, block.header.height, &block.header.parent_hash,
         )?;
     }
     // Without a ledger a committee move is refused here
@@ -1684,11 +1681,8 @@ pub(super) fn update_governance_for_certificate_replay(
     // with the ledger, keeps. That is harmless: this copy only checks the
     // certificates and registry of later blocks, which a lane move does not
     // change, and the state root check reads the state-replay copy.
-    let _ = crate::execution_actions::execute_ledgerless_archived_governance_batch(
-        governance,
-        genesis,
-        &batch,
-        block.header.height,
+    let _ = crate::execution_actions::execute_authorized_governance(
+        governance, None, Some(genesis), &batch, block.header.height, true, &[], None, decision,
     );
     Ok(())
 }
@@ -4426,6 +4420,7 @@ pub(super) fn execute_block_payload(
                         state.validator_registry,
                         &batch,
                     )?;
+            let mut decision = None;
             if !historical
                 || (committee_check
                     && !archived_pre_witness_cobalt_batch(genesis, &batch, block.header.height)?)
@@ -4454,12 +4449,13 @@ pub(super) fn execute_block_payload(
                     block.header.height,
                 )
             {
-                crate::consensus_artifacts::verify_signed_governance_batch(
+                decision = crate::cobalt_authority::verify_at(
                     genesis,
                     state.governance,
                     state.validator_registry,
                     &batch,
                     block.header.height,
+                    &block.header.parent_hash,
                 )?;
             }
             crate::account_direct::governance(
@@ -4472,6 +4468,7 @@ pub(super) fn execute_block_payload(
                 &block.fastpay_pre_state_effects,
                 block.header.height,
                 historical,
+                decision,
             )
         }
         "shielded" => {
