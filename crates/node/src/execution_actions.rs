@@ -3479,7 +3479,11 @@ fn execute_governance_actions(
                         .into(),
                     );
                 }
-                crate::solana_exit_governance::verify_checkpoint_history(genesis, governance, block_height)?;
+                crate::solana_exit_governance::verify_checkpoint_history(
+                    genesis,
+                    governance,
+                    block_height,
+                )?;
                 crate::solana_exit_governance::require_reconciled_bucket(
                     genesis,
                     ledger

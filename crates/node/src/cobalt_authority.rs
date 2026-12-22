@@ -617,7 +617,10 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "new-devnet-accounts")]
-    type SwitchFixture = (Genesis, Vec<postfiat_crypto_provider::signature::SignatureKeyPair>);
+    type SwitchFixture = (
+        Genesis,
+        Vec<postfiat_crypto_provider::signature::SignatureKeyPair>,
+    );
 
     #[cfg(feature = "new-devnet-accounts")]
     pub(crate) fn switch_network() -> &'static SwitchFixture {

@@ -80,8 +80,7 @@ impl LoopTestNet {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let genesis_file = root.join("test-genesis.json");
-        let mut genesis =
-            postfiat_types::Genesis::new_with_validator_count(CHAIN_ID, count as u32);
+        let mut genesis = postfiat_types::Genesis::new_with_validator_count(CHAIN_ID, count as u32);
         genesis.consensus_v2_activation_height = Some(1);
         genesis.heartbeat_block_activation_height = Some(1);
         genesis.compact_vote_activation_height = compact_height;

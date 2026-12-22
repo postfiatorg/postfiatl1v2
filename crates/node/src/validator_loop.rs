@@ -475,7 +475,11 @@ fn blocking_timeouts(n: usize, quorum: usize, reports: usize) -> bool {
 /// views at this height get progressively more time before acceleration.
 /// The normal timer, timeout certificates and high-QC rules are unchanged.
 fn acceleration_ready(view: u64, elapsed: Duration) -> bool {
-    let delay = if view == 0 { 0 } else { 1u64 << (view - 1).min(3) };
+    let delay = if view == 0 {
+        0
+    } else {
+        1u64 << (view - 1).min(3)
+    };
     elapsed >= Duration::from_secs(delay)
 }
 
@@ -1746,7 +1750,10 @@ impl PeerWorkers {
     ) -> Self {
         #[cfg(test)]
         if data_dir.join("in-process-timeouts").is_file() {
-            let dirs = peers.iter().map(|id| data_dir.parent().unwrap().join(id)).collect();
+            let dirs = peers
+                .iter()
+                .map(|id| data_dir.parent().unwrap().join(id))
+                .collect();
             return Self {
                 in_process: Some((local_node_id.to_owned(), dirs)),
                 ..Default::default()
