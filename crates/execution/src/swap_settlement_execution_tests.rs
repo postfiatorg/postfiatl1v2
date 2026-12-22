@@ -172,6 +172,7 @@ fn burn6_redeem_fixture(
         return_imports: Default::default(),
         paused: true,
         v2: Some(PftlUniswapRouteV2State {
+            locked_owner_atoms: None,
             funding_sequence: None,
             route_schema_version: PFTL_UNISWAP_ROUTE_SCHEMA_V2,
             route_epoch: 1,

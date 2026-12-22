@@ -59,6 +59,30 @@ pub fn project(
         fastswap_policy_snapshots, fastswap_committees, fastswap_activation_height,
         revoked_fast_lane_holder_permits, ethereum_arbitrum_finality_states, arc_finality_states,
         beacon_finality_states, solana_route, additional_solana_routes]);
+    // Route initialization and rolls are issuer transactions. Inventory and
+    // owner principal are settled ledger entries, never scheduled decisions.
+    use postfiat_types::{PftlUniswapConsensusRouteState, PftlUniswapRouteV2State};
+    for route in l.pftl_uniswap_routes.iter() {
+        inventory!(route, PftlUniswapConsensusRouteState, finalized [
+            route_id, route_family, route_config_digest, route_trust_class, native_nav_asset_id,
+            settlement_asset_id, handoff_controller, settlement_adapter, wrapped_navcoin_token,
+            ethereum_chain_id, route_supply_cap_atoms, packet_notional_cap_atoms,
+            latest_finalized_nav_epoch, return_finality_blocks, live_value_enabled,
+            ethereum_verification_policy, authorized_valid_supply_atoms,
+            pftl_spendable_supply_atoms, native_spendable_balances_atoms,
+            ethereum_spendable_supply_atoms, other_registered_venue_supply_atoms,
+            outstanding_bridge_claims_atoms, pending_return_import_claims_atoms,
+            settlement_reserve_atoms, primary_subscription_nonces, export_packets,
+            export_nonces, return_imports, paused, v2], schedules []);
+        if let Some(v2) = &route.v2 {
+            inventory!(v2, PftlUniswapRouteV2State, finalized [
+                locked_owner_atoms, funding_sequence, route_schema_version, route_epoch,
+                outbound_verification_class, return_verification_class, primary_market_policy,
+                issue_capacity_used_atoms, redeem_capacity_used_atoms, non_nav_spread_atoms,
+                active_reservations, export_entitlements, terminal_reservations,
+                redemption_nonces], schedules []);
+        }
+    }
     let mut c = PolicyCutover {
         renewal_disabled: false,
         payouts_disabled: false,

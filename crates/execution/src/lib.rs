@@ -90,3 +90,6 @@ include!("pftl_source_settlement.rs");
 #[cfg(all(test, feature = "new-devnet-accounts"))]
 #[path = "../tests/lean/account_trace.rs"]
 mod account_conformance;
+
+#[cfg(test)]
+mod native_pilot_tests;
