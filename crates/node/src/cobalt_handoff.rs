@@ -439,6 +439,11 @@ pub(super) fn verify_governance_authority_batch(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<GovernanceAuthorityBatchKind> {
+    if crate::cobalt_authority::active(genesis, proposal_slot)
+        || batch.validator_decision_v2.is_some()
+    {
+        return Err(permission("validator policy requires the finalized parent"));
+    }
     if (genesis.validator_profile.is_some() && batch.root_approval.is_none())
         || batch.profile_approval.is_some()
     {
@@ -1393,7 +1398,11 @@ pub(super) fn governance_batch_action_count(batch: &GovernanceActionBatch) -> us
 /// cancellation are skipped in the amendment loop so the paired record emits
 /// one literal receipt.
 pub(super) fn governance_batch_expected_receipt_count(batch: &GovernanceActionBatch) -> usize {
-    if batch.validator_change.is_some() {
+    if batch.validator_change.is_some()
+        || crate::policy::disables(batch)
+        || crate::policy::dismissal(batch)
+        || crate::policy::bridge_control(batch).is_some()
+    {
         return 1;
     }
     let paired_auth_ids: std::collections::HashSet<&str> = batch

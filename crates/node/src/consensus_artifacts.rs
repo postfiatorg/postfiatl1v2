@@ -4813,6 +4813,7 @@ pub(super) fn verify_policy(
                 amendment,
                 &validators,
                 independent,
+                batch.validator_decision_v2.is_some(),
             )
             .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
         }

@@ -1,6 +1,40 @@
 //! The signed record is independent of the proposer, voting subset and tip.
 use super::*;
+use postfiat_types::RouteAction;
+pub mod renewal;
+pub const RENEWAL: &[u8] = b"postfiat.solana.renew.v1";
+
+pub(super) fn renews(b: &GovernanceActionBatch) -> bool {
+    b.validator_decision_v2
+        .as_ref()
+        .and_then(|v| v.route_action.as_ref())
+        == Some(&RouteAction::Renew)
+}
+pub(super) fn disables(b: &GovernanceActionBatch) -> bool {
+    b.validator_decision_v2
+        .as_ref()
+        .and_then(|v| v.route_action.as_ref())
+        == Some(&RouteAction::DisableRenewal)
+}
 use postfiat_types::validator_profile::{Approval, ValidatorEpoch, ACTIVE};
+
+pub fn check_bridge(g: &Genesis, h: u64) -> io::Result<()> {
+    if cobalt_authority::active(g, h) {
+        return Err(invalid_data(
+            "raw bridge batch must be refused under validator policy",
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_bridge_at_tip(dir: &Path) -> io::Result<()> {
+    let store = NodeStore::new(dir);
+    let g = store.read_genesis()?;
+    if cobalt_authority::release_height(&g).is_some() {
+        check_bridge(&g, next_block_height_from_chain_tip(&store, &g)?)?;
+    }
+    Ok(())
+}
 
 // Compiled release manifest. Seats are in the exact epoch order.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -112,6 +146,8 @@ pub struct Statement {
 #[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Execute {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_action: Option<RouteAction>,
         nonce: u64,
         terms: String,
         reference: Option<String>,
@@ -168,6 +204,10 @@ impl Statement {
 
     pub fn context(&self) -> &'static [u8] {
         match self.action {
+            Action::Execute {
+                route_action: Some(RouteAction::Renew),
+                ..
+            } => RENEWAL,
             Action::Execute { .. } => POLICY,
             Action::Release { .. } => RELEASE,
         }
@@ -194,6 +234,7 @@ impl Statement {
         out.extend(digest(&self.ancestor)?);
         match &self.action {
             Action::Execute {
+                route_action,
                 nonce,
                 terms,
                 reference,
@@ -208,7 +249,11 @@ impl Statement {
                     return Err(invalid_data("invalid decision nonce or window"));
                 }
                 out.extend(nonce.to_be_bytes());
-                out.push(1);
+                out.push(match route_action {
+                    None => 1,
+                    Some(RouteAction::Renew) => 3,
+                    Some(RouteAction::DisableRenewal) => 4,
+                });
                 out.extend(digest(terms)?);
                 out.push(u8::from(reference.is_some()));
                 if let Some(r) = reference {
@@ -258,7 +303,12 @@ impl Statement {
             }
             postfiat_crypto_provider::signature::verify(
                 ACTIVE,
-                &hex_to_bytes(&pins.seats[usize::from(vote.position)].1).map_err(invalid_data)?,
+                &hex_to_bytes(if self.context() == RENEWAL {
+                    &member.vote_key
+                } else {
+                    &pins.seats[usize::from(vote.position)].1
+                })
+                .map_err(invalid_data)?,
                 self.context(),
                 &self.message(vote.position, &member.validator_id)?,
                 &hex_to_bytes(&vote.signature).map_err(invalid_data)?,
@@ -293,10 +343,14 @@ fn actions(b: &mut GovernanceActionBatch) -> impl Iterator<Item = &mut Governanc
 }
 
 /// Commit the typed payload and proofs, stripping the derived certificate and receipt ids.
-fn terms(g: &Genesis, b: &GovernanceActionBatch) -> io::Result<String> {
+pub type Terms = (GovernanceActionBatch, Option<BridgeAction>);
+pub fn normalized(b: &GovernanceActionBatch) -> Terms {
     let mut body = b.clone();
     body.validator_decision_v2 = None;
     body.batch_id.clear();
+    if let Some(a) = &mut body.root_approval {
+        a.inclusion_height = 0;
+    }
     for r in &mut body.storage_commitment_activations {
         r.activation_id.clear();
         r.authorization_amendment_id.clear();
@@ -332,12 +386,16 @@ fn terms(g: &Genesis, b: &GovernanceActionBatch) -> io::Result<String> {
         a.votes.clear();
         a.quorum = 0;
     }
-    let hash = g
-        .root_account_hash
-        .ok_or_else(|| invalid_data("missing chain hash"))?;
+    (body, bridge_control(b).cloned())
+}
+
+pub fn digest_terms(
+    hash: postfiat_types::root_accounts::ChainHash,
+    terms: &Terms,
+) -> io::Result<String> {
     Ok(bytes_to_hex(&hash.digest(&[
         b"postfiat.policy.terms.v2",
-        &serde_json::to_vec(&body)?,
+        &serde_json::to_vec(terms)?,
     ])))
 }
 
@@ -387,24 +445,34 @@ pub fn statement(
         None if height == switch => (parent, switch - 1),
         _ => return Err(invalid_data("missing finalized policy ancestor")),
     };
+    if v.route_action.is_some() {
+        renewal::validate(g, s, b, height)?;
+    }
     if v.ancestor != anchor
         || anchor_height != switch - 1
         || !(v.first..=v.last).contains(&height)
-        || s.profile_governance_nonce.checked_add(1) != Some(v.nonce)
+        || (!renews(b) && s.profile_governance_nonce.checked_add(1) != Some(v.nonce))
+        || matches!(bridge_control(b), Some(BridgeAction::Transfer(_)))
         || b.validator_change.is_some()
         || b.validator_decision_v1.is_some()
         || b.profile_approval.is_some()
         || !b.validator_registry_updates.is_empty()
         || !b.cobalt_authority_transitions.is_empty()
         || !b.governance_agent_dry_runs.is_empty()
-        || b.root_approval.is_some()
+        || b.root_approval.as_ref().is_some_and(|a| {
+            !a.witnesses.is_empty()
+                || a.next_roster.is_some()
+                || a.cancel_roster_nonce.is_some()
+                || a.roster_effective_height.is_some()
+                || a.nonce != v.nonce
+        })
         || b.amendments.iter().any(|a| {
             matches!(
                 a.kind.as_str(),
                 GOVERNANCE_KIND_AUTHORITY_MODE | GOVERNANCE_KIND_VALIDATOR_SET
             )
         })
-        || (!dismissal(b) && handoff_count(b) != 1)
+        || (!dismissal(b) && !disables(b) && handoff_count(b) != 1)
         || v.reference.as_ref().is_some_and(|id| {
             s.policy_cutover
                 .as_ref()
@@ -431,8 +499,9 @@ pub fn statement(
         ancestor_height: anchor_height,
         ancestor: anchor.into(),
         action: Action::Execute {
+            route_action: v.route_action.clone(),
             nonce: v.nonce,
-            terms: terms(g, b)?,
+            terms: digest_terms(hash, &normalized(b))?,
             reference: v.reference.clone(),
             first: v.first,
             last: v.last,
@@ -440,8 +509,12 @@ pub fn statement(
     })
 }
 
+pub(super) fn bridge_control(b: &GovernanceActionBatch) -> Option<&BridgeAction> {
+    b.validator_decision_v2.as_ref()?.bridge_control.as_ref()
+}
 fn handoff_count(b: &GovernanceActionBatch) -> usize {
     crate::cobalt_handoff::governance_batch_action_count(b)
+        + usize::from(bridge_control(b).is_some())
         - b.storage_commitment_activations.len()
         - b.storage_commitment_cancellations.len()
 }
@@ -463,6 +536,7 @@ pub(super) fn dismissal(b: &GovernanceActionBatch) -> bool {
         .is_some_and(|v| v.reference.is_some())
         && crate::cobalt_handoff::governance_batch_action_count(b) == 0
         && b.root_approval.is_none()
+        && bridge_control(b).is_none()
 }
 
 /// Reconstruct all fields that depend on inclusion or the selected voters.
@@ -478,6 +552,9 @@ pub fn assemble(
     let epoch = cobalt_authority::effective_epoch(g, s, h).map_err(invalid_data)?;
     let support = statement(g, s, &b, h, parent)?.verify(&epoch, &votes)?;
     b.validator_decision_v2.as_mut().unwrap().approvals = votes;
+    if let Some(a) = &mut b.root_approval {
+        a.inclusion_height = h;
+    }
     if let [r] = b.storage_commitment_activations.as_mut_slice() {
         r.scheduling_block_height = h;
         r.pre_activation_finalized_height = h - 1;
@@ -564,6 +641,9 @@ pub(super) fn verify(
             return Err(invalid_data("elapsed policy schedule"));
         }
     }
+    if b.root_approval.is_some() {
+        crate::execution_actions::verify_account_governance(g, s, b, h).map_err(invalid_data)?;
+    }
     consensus_artifacts::verify_policy(g, s, registry, b, h, true)
 }
 
@@ -612,6 +692,7 @@ mod tests {
             ancestor_height: 9,
             ancestor: "12".repeat(48),
             action: Action::Execute {
+                route_action: None,
                 nonce: 2,
                 terms: "13".repeat(48),
                 reference: None,
@@ -673,7 +754,12 @@ mod tests {
             *last += 1;
         }
         assert!(statement.verify(&epoch, &votes).is_err());
-        for context in [POLICY, RELEASE, b"postfiat-l1-v2/validator-decision/v1"] {
+        for context in [
+            POLICY,
+            RELEASE,
+            RENEWAL,
+            b"postfiat-l1-v2/validator-decision/v1",
+        ] {
             assert_eq!(validator_signer_key_for_context(context), None);
         }
     }

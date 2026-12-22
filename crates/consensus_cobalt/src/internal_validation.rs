@@ -1491,7 +1491,15 @@ pub fn verify_governance_amendment(
             .is_none_or(|h| amendment.activation_height < h)
             || amendment.value != 1
             || amendment.paused
-            || if second {
+            || if postfiat_types::validator_profile::policy_release_at(
+                &domain.chain_id,
+                &domain.genesis_hash,
+            )
+            .is_some_and(|h| amendment.activation_height >= h)
+            {
+                amendment.quorum
+                    != postfiat_types::solana_exit::policy_quorum(amendment.validators.len())
+            } else if second {
                 amendment.quorum > amendment.validators.len()
                     || amendment.quorum
                         < postfiat_types::solana_exit::signer_floor(

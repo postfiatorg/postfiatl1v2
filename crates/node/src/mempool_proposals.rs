@@ -5907,7 +5907,7 @@ fn build_governance_batch_proposal(
     verify_governance_action_batch_id(&genesis, &batch)?;
 
     let shielded = store.read_shielded()?;
-    let bridge = store.read_bridge()?;
+    let mut bridge = store.read_bridge()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     crate::policy_cutover::project(
         &genesis,
@@ -5976,6 +5976,7 @@ fn build_governance_batch_proposal(
         &mut ledger,
         &shielded,
         &mut governance,
+        &mut bridge,
         &batch,
         Some(&registry),
         &fastpay_pre_state_effects,
@@ -6210,6 +6211,7 @@ fn build_bridge_batch_proposal(
     view: Option<u64>,
     supplied_fastpay_effects: Option<&[postfiat_types::FastPayVersionFenceV1]>,
 ) -> io::Result<BlockProposalFile> {
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let genesis = store.read_genesis()?;
     let mut ledger = read_fastpay_ledger(&store)?;
     let mut governance = store.read_governance()?;

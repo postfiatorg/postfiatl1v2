@@ -118,6 +118,7 @@ pub(super) fn bridge(
     effects: &[FastPayVersionFenceV1],
     height: u64,
 ) -> io::Result<Vec<Receipt>> {
+    crate::policy::check_bridge(genesis, height)?;
     super::execution_actions::with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
@@ -152,6 +153,7 @@ pub(super) fn governance(
     ledger: &mut LedgerState,
     shielded: &ShieldedState,
     governance: &mut GovernanceState,
+    bridge: &mut BridgeState,
     batch: &GovernanceActionBatch,
     registry: Option<&ValidatorRegistry>,
     effects: &[FastPayVersionFenceV1],
@@ -205,6 +207,25 @@ pub(super) fn governance(
                         parent,
                         decision,
                     );
+                    if let Some(control) = crate::policy::bridge_control(batch) {
+                        if !receipts.is_empty() {
+                            return Err(crate::invalid_data("unexpected bridge policy receipt"));
+                        }
+                        let actions =
+                            BridgeActionBatch::new(&batch.batch_id, vec![control.clone()]);
+                        let receipts = super::execute_bridge_batch(
+                            genesis,
+                            bridge,
+                            &actions,
+                            governance.bridge_witness_epoch,
+                            registry
+                                .ok_or_else(|| crate::invalid_data("missing bridge registry"))?,
+                        );
+                        if receipts.len() != 1 || !receipts[0].accepted {
+                            return Err(crate::invalid_data("invalid bridge control"));
+                        }
+                        return Ok(receipts);
+                    }
                     if batch.validator_decision_v2.is_some()
                         && (receipts.len() != 1 || !receipts[0].accepted)
                     {

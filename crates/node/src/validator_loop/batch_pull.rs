@@ -44,6 +44,9 @@ pub(super) fn check(dir: &Path, height: u64, hash: &str, item: &Retained) -> Res
     let genesis = postfiat_storage::NodeStore::new(dir)
         .read_genesis()
         .map_err(|e| e.to_string())?;
+    if block.batch_kind == "bridge" {
+        postfiat_node::policy::check_bridge(&genesis, height).map_err(|e| e.to_string())?;
+    }
     if block.block_height != height
         || item.batch.len() as u64 > transport_frame_limit(dir)
         || postfiat_node::batch_archive_payload_hash(
