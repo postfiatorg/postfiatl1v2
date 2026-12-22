@@ -791,6 +791,30 @@ mod tests {
             (3005, sx::RETIRE, 6),
         ] {
             assert!(interlock(&state).is_err());
+            if h == 3004 {
+                // Signature checks on independent successors of the reopened state.
+                // No payout, refund or burn is executed by this fixture.
+                for kind in [
+                    format!("{}12345", sx::MIN_WITHDRAWAL),
+                    format!(
+                        "{}{}:12345:0:{}",
+                        sx::PAID,
+                        "11".repeat(48),
+                        "ab".repeat(64)
+                    ),
+                    format!(
+                        "{}{}:473300000:{}",
+                        sx::REFUND,
+                        "ab".repeat(48),
+                        "cd".repeat(64)
+                    ),
+                ] {
+                    let mut decision =
+                        build_governance_action_batch(&g, vec![amendment(&kind, 1, h, 5)], vec![])
+                            .unwrap();
+                    check(&state, &mut decision, h, 5);
+                }
+            }
             let a = amendment(kind, 1, h, q);
             let mut b = build_governance_action_batch(&g, vec![a.clone()], vec![]).unwrap();
             check(&state, &mut b, h, q);
