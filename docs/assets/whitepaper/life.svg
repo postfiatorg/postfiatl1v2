@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 400" width="630" height="600" role="img" aria-labelledby="title desc">
+<title id="title">The life of a share</title><desc id="desc">Subscription adds money and shares. Trading changes the owner without changing supply. Redemption retires shares and leaves a claim until the holder receives payment.</desc>
+<style>
+svg{--paper:#f6f3eb;--ink:#10191d;--faint:#555d5f;--rule:#b9b6ac;--teal:#035f61;--wash:#deebe5;--red:#822d25}
+@media(prefers-color-scheme:dark){svg{--paper:#131d21;--ink:#f4f0e7;--faint:#c3c6c1;--rule:#516164;--teal:#8be1d5;--wash:#20383a;--red:#ffa499}}
+text{fill:var(--ink);font:17px Georgia,serif}.small{font:15px Arial,sans-serif;fill:var(--faint)}
+.tag,.num{font:600 14px monospace;letter-spacing:1px;fill:var(--teal)}.num{fill:var(--paper);letter-spacing:0}
+.title{font:23px Georgia,serif}.bold{font-weight:bold}.note{font:600 15px Arial,sans-serif;fill:var(--red)}
+.rule,.line,.arrow,.dash,.outline{fill:none;stroke:var(--rule);stroke-width:1.2}
+.line,.arrow,.dash{stroke:var(--teal);stroke-width:1.8}.dash{stroke-dasharray:4 4}.outline{stroke:var(--ink);stroke-width:1.5}
+.paper{fill:var(--paper)}.wash{fill:var(--wash)}.ink{fill:var(--ink)}.teal{fill:var(--teal)}.red{fill:var(--red)}
+</style>
+<defs><marker id="tip" orient="auto" refX="5" refY="4" markerWidth="7" markerHeight="8"><path d="M0 0 6 4 0 8 1.5 4Z" class="teal"/></marker></defs>
+<rect x="0" y="0" width="420" height="400" class="paper"/>
+<text x="18" y="29" class="tag" text-anchor="start">FIG. 02</text>
+<text x="401" y="30" class="title" text-anchor="end">The life of a share</text>
+<path d="M18 46H402" class="outline"/>
+<text x="18" y="82" class="bold" text-anchor="start">Subscribe</text>
+<text x="18" y="107" class="small" text-anchor="start">Principal enters the reserve.</text>
+<text x="18" y="134" class="tag" text-anchor="start">+ 1 share</text>
+<path d="M18 158H402" class="rule"/>
+<text x="18" y="187" class="bold" text-anchor="start">Trade</text>
+<text x="18" y="212" class="small" text-anchor="start">A buyer pays the seller.</text>
+<text x="18" y="239" class="tag" text-anchor="start">Same supply</text>
+<path d="M18 263H402" class="rule"/>
+<text x="18" y="292" class="bold" text-anchor="start">Redeem</text>
+<text x="18" y="317" class="small" text-anchor="start">The holder returns a share.</text>
+<text x="18" y="344" class="tag" text-anchor="start">− 1 share</text>
+<circle cx="267" cy="103" r="10" class="teal"/>
+<text x="267" y="108" class="num" text-anchor="middle">1</text>
+<circle cx="291" cy="103" r="10" class="teal"/>
+<text x="291" y="108" class="num" text-anchor="middle">1</text>
+<path d="M307 103h23" class="arrow" marker-end="url(#tip)"/>
+<circle cx="343" cy="103" r="10" class="teal"/>
+<text x="343" y="108" class="num" text-anchor="middle">1</text>
+<circle cx="367" cy="103" r="10" class="teal"/>
+<text x="367" y="108" class="num" text-anchor="middle">1</text>
+<circle cx="391" cy="103" r="10" class="teal"/>
+<text x="391" y="108" class="num" text-anchor="middle">1</text>
+<circle cx="267" cy="208" r="10" class="teal"/>
+<text x="267" y="213" class="num" text-anchor="middle">1</text>
+<circle cx="291" cy="208" r="10" class="teal"/>
+<text x="291" y="213" class="num" text-anchor="middle">1</text>
+<circle cx="315" cy="208" r="10" class="teal"/>
+<text x="315" y="213" class="num" text-anchor="middle">1</text>
+<path d="M330 208h25" class="arrow" marker-end="url(#tip)"/>
+<circle cx="380" cy="208" r="17" class="ink"/>
+<text x="380" y="213" class="num" text-anchor="middle">B</text>
+<circle cx="267" cy="313" r="10" class="teal"/>
+<text x="267" y="318" class="num" text-anchor="middle">1</text>
+<circle cx="291" cy="313" r="10" class="teal"/>
+<text x="291" y="318" class="num" text-anchor="middle">1</text>
+<circle cx="315" cy="313" r="10" class="teal"/>
+<text x="315" y="318" class="num" text-anchor="middle">1</text>
+<path d="M330 313h22" class="arrow" marker-end="url(#tip)"/>
+<circle cx="367" cy="313" r="10" class="teal"/>
+<text x="367" y="318" class="num" text-anchor="middle">1</text>
+<circle cx="391" cy="313" r="10" class="teal"/>
+<text x="391" y="318" class="num" text-anchor="middle">1</text>
+<text x="330" y="81" class="tag" text-anchor="middle">SUPPLY</text>
+<text x="330" y="186" class="tag" text-anchor="middle">NEW OWNER</text>
+<text x="330" y="291" class="tag" text-anchor="middle">SUPPLY</text>
+<path d="M18 365H402" class="rule"/>
+<text x="210" y="387" class="note" text-anchor="middle">Payment settles the redemption claim.</text>
+</svg>

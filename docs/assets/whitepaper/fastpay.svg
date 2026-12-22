@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 405" width="630" height="607.5" role="img" aria-labelledby="title desc">
+<title id="title">When funds can move</title><desc id="desc">An ordinary payment waits for ordering. FastPay reserves a previously funded coin and collects signatures directly. The recipient checks certified settlement before spending.</desc>
+<style>
+svg{--paper:#f6f3eb;--ink:#10191d;--faint:#555d5f;--rule:#b9b6ac;--teal:#035f61;--wash:#deebe5;--red:#822d25}
+@media(prefers-color-scheme:dark){svg{--paper:#131d21;--ink:#f4f0e7;--faint:#c3c6c1;--rule:#516164;--teal:#8be1d5;--wash:#20383a;--red:#ffa499}}
+text{fill:var(--ink);font:17px Georgia,serif}.small{font:15px Arial,sans-serif;fill:var(--faint)}
+.tag,.num{font:600 14px monospace;letter-spacing:1px;fill:var(--teal)}.num{fill:var(--paper);letter-spacing:0}
+.title{font:23px Georgia,serif}.bold{font-weight:bold}.note{font:600 15px Arial,sans-serif;fill:var(--red)}
+.rule,.line,.arrow,.dash,.outline{fill:none;stroke:var(--rule);stroke-width:1.2}
+.line,.arrow,.dash{stroke:var(--teal);stroke-width:1.8}.dash{stroke-dasharray:4 4}.outline{stroke:var(--ink);stroke-width:1.5}
+.paper{fill:var(--paper)}.wash{fill:var(--wash)}.ink{fill:var(--ink)}.teal{fill:var(--teal)}.red{fill:var(--red)}
+</style>
+<defs><marker id="tip" orient="auto" refX="5" refY="4" markerWidth="7" markerHeight="8"><path d="M0 0 6 4 0 8 1.5 4Z" class="teal"/></marker></defs>
+<rect x="0" y="0" width="420" height="405" class="paper"/>
+<text x="18" y="29" class="tag" text-anchor="start">FIG. 03</text>
+<text x="401" y="30" class="title" text-anchor="end">When funds can move</text>
+<path d="M18 46H402" class="outline"/>
+<text x="108" y="76" class="tag" text-anchor="middle">ORDINARY</text>
+<path d="M108 120V293" class="arrow" marker-end="url(#tip)"/>
+<rect x="20" y="96" width="176" height="48" class="wash"/>
+<text x="108" y="125" class="bold" text-anchor="middle">Sign payment</text>
+<text x="312" y="76" class="tag" text-anchor="middle">FASTPAY</text>
+<path d="M312 120V293" class="arrow" marker-end="url(#tip)"/>
+<rect x="224" y="96" width="176" height="48" class="wash"/>
+<text x="312" y="125" class="bold" text-anchor="middle">Sign for the coin</text>
+<text x="312" y="93" class="small" text-anchor="middle">After prior deposit</text>
+<path d="M210 88V285" class="rule"/>
+<rect x="20" y="178" width="176" height="62" class="paper"/>
+<text x="108" y="202" class="" text-anchor="middle">Wait for the</text>
+<text x="108" y="224" class="" text-anchor="middle">proposer to order</text>
+<rect x="224" y="178" width="176" height="62" class="wash"/>
+<text x="312" y="202" class="bold" text-anchor="middle">Five votes of six</text>
+<text x="312" y="225" class="note" text-anchor="middle">Await settlement</text>
+<rect x="20" y="296" width="380" height="53" class="wash"/>
+<text x="210" y="318" class="bold" text-anchor="middle">Certified block</text>
+<text x="210" y="338" class="small" text-anchor="middle">Check settlement before spending</text>
+<path d="M210 349v18" class="arrow" marker-end="url(#tip)"/>
+<text x="210" y="390" class="bold" text-anchor="middle">Recipient can spend</text>
+</svg>

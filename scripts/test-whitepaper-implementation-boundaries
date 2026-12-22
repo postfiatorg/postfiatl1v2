@@ -9,9 +9,10 @@ if rg -Fq 'while ML-DSA signs the outer transaction envelope' docs/whitepaper.md
   exit 1
 fi
 
-rg -Fq 'the batch that carries them has no account-level ML-DSA outer envelope' docs/whitepaper.md
+rg -Fq 'Orchard uses classical signatures and note encryption. Its action batch has no account-level ML-DSA outer envelope.' docs/whitepaper.md
 rg -Fq 'pub struct ShieldedActionBatch {' crates/types/src/shielded_bridge_governance.rs
 rg -Fq 'pub batch_id: String' crates/types/src/shielded_bridge_governance.rs
 rg -Fq 'pub actions: Vec<ShieldedAction>' crates/types/src/shielded_bridge_governance.rs
 
+cmp docs/whitepaper.md docs/assets/raw/whitepaper.md.txt
 echo 'whitepaper implementation-boundary checks passed'

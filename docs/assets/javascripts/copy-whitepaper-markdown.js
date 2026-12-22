@@ -100,6 +100,12 @@
     } else {
       content.insertAdjacentElement("afterbegin", toolbar);
     }
+
+    // Material replaces the article during instant navigation. Realign the
+    // requested heading after the toolbar and whitepaper layout take effect.
+    if (window.location.hash) {
+      requestAnimationFrame(() => content.querySelector(":target")?.scrollIntoView());
+    }
   }
 
   if (window.document$ && typeof window.document$.subscribe === "function") {
