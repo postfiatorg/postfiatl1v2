@@ -77,6 +77,17 @@ class AccountTxReportMemoTests(unittest.TestCase):
         report["endpoints"][0]["private_key"] = "redacted"
         self.assertTrue(self.scan(report))
 
+    def test_memos_field_that_is_not_a_memo_list_is_still_scanned(self) -> None:
+        report = _account_tx_report("invoice 42")
+        report["endpoints"][0]["memos"] = "fetched from 10.0.0.6"
+        self.assertTrue(self.scan(report))
+
+    def test_memo_object_key_names_are_skipped_like_the_cli(self) -> None:
+        report = _account_tx_report("invoice 42")
+        report["endpoints"][0]["rows"][0]["memos"][0]["private_key_text"] = "x"
+        self.assertFalse(self.scan(report))
+        self.assertFalse(cli.report_has_sensitive_text(report))
+
 
 class RpcQueryReportMemoTests(unittest.TestCase):
     def test_memo_text_is_not_sensitive(self) -> None:
@@ -88,6 +99,16 @@ class RpcQueryReportMemoTests(unittest.TestCase):
         for error in ("10.0.0.1 timed out", "secret file missing"):
             with self.subTest(error=error):
                 report = _query_report("invoice 42", error=error)
+                self.assertTrue(cli.report_has_sensitive_text(report))
+
+    def test_memos_field_that_is_not_a_memo_list_is_still_scanned(self) -> None:
+        for where in ("top", "endpoint"):
+            with self.subTest(where=where):
+                report = _query_report("invoice 42")
+                if where == "top":
+                    report["memos"] = "fetched from 10.0.0.6"
+                else:
+                    report["endpoints"] = [{"memos": "fetched from 10.0.0.6"}]
                 self.assertTrue(cli.report_has_sensitive_text(report))
 
 
