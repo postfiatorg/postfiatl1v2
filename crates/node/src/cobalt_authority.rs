@@ -172,9 +172,6 @@ pub(super) fn verify_at<'a>(
         .as_ref()
         .ok_or_else(|| invalid_data("missing validator decision"))?;
     if batch.profile_approval.is_some()
-        || batch.validator_change.is_some()
-        || !batch.cobalt_authority_transitions.is_empty()
-        || !batch.validator_registry_updates.is_empty()
         || !batch.governance_agent_dry_runs.is_empty()
         || batch.amendments.iter().any(|a| {
             a.kind == GOVERNANCE_KIND_AUTHORITY_MODE || a.kind == GOVERNANCE_KIND_VALIDATOR_SET
@@ -239,13 +236,286 @@ pub(super) fn verify_at<'a>(
         crate::execution_actions::verify_account_governance(g, state, batch, height)
             .map_err(invalid_data)?;
     }
-    consensus_artifacts::verify_policy(g, state, &registry, batch, height, true)?;
+    if is_trust_batch(batch) {
+        verify_trust(
+            g, state, &registry, &epoch, batch, witness, height, parent, &unsigned,
+        )?;
+    } else {
+        if !witness.readiness.is_empty() || witness.handover.is_some() {
+            return Err(invalid_data("unexpected Cobalt evidence on policy batch"));
+        }
+        consensus_artifacts::verify_policy(g, state, &registry, batch, height, true)?;
+    }
     Ok(Some(Verified {
         batch,
         height,
         nonce: state.profile_governance_nonce,
         registry,
     }))
+}
+
+use crate::{cobalt_authority_certificate as certificate, cobalt_handoff as handoff};
+use postfiat_types::{
+    validator_profile::{Change, ValidatorChange},
+    CobaltValidatorUpdateDecisionCertificateV1 as Certificate, ValidatorDecisionV1,
+};
+
+pub(super) fn is_trust_batch(b: &GovernanceActionBatch) -> bool {
+    b.validator_decision_v1.is_some()
+        && (b.validator_change.is_some()
+            || !b.validator_registry_updates.is_empty()
+            || !b.cobalt_authority_transitions.is_empty())
+}
+
+pub(super) fn isolated_certificate(b: &GovernanceActionBatch) -> Option<&Certificate> {
+    let witness = b.validator_decision_v1.as_ref()?;
+    if b.root_approval.is_some() || b.profile_approval.is_some() {
+        return None;
+    }
+    match (
+        b.cobalt_authority_transitions.as_slice(),
+        b.validator_registry_updates.as_slice(),
+        &b.validator_change,
+        handoff::governance_batch_action_count(b),
+    ) {
+        ([_], [], None, 1) => witness.handover.as_ref(),
+        ([], [update], Some(_), 2) if witness.handover.is_none() => {
+            update.cobalt_decision_certificate.as_ref()
+        }
+        _ => None,
+    }
+}
+
+pub fn trust_batch_id(g: &Genesis, b: &GovernanceActionBatch) -> io::Result<String> {
+    isolated_certificate(b).ok_or_else(|| invalid_data("expected one certified Cobalt action"))?;
+    consensus_artifacts::chain_bound_action_batch_id(
+        g,
+        "postfiat.cobalt.profile.v1",
+        "governance",
+        &(
+            &b.validator_change,
+            &b.validator_registry_updates,
+            &b.cobalt_authority_transitions,
+            b.validator_decision_v1
+                .as_ref()
+                .and_then(|v| v.handover.as_ref()),
+        ),
+    )
+}
+
+/// Both the transcript and the outgoing committee bind all key proofs and
+/// the same certified parent. The old registry update alone omits link keys.
+pub fn profile_payload(
+    parent: &str,
+    change: &ValidatorChange,
+    update: &ValidatorRegistryUpdateRecord,
+) -> io::Result<String> {
+    Ok(hash_hex(
+        "postfiat.cobalt.profile-update.v1",
+        &serde_json::to_vec(&(
+            parent,
+            change,
+            certificate::cobalt_validator_update_payload_hash(update)?,
+        ))?,
+    ))
+}
+
+pub fn handover_payload(
+    parent: &str,
+    state: &GovernanceState,
+    height: u64,
+    root: &str,
+    graph: &str,
+) -> io::Result<String> {
+    Ok(hash_hex(
+        "postfiat.cobalt.profile-handover.v1",
+        &serde_json::to_vec(&(
+            parent,
+            height,
+            root,
+            graph,
+            state.profile_governance_nonce,
+            state.authority_mode,
+            state
+                .cobalt_authority_transitions
+                .last()
+                .map(|t| &t.transition_id),
+            state
+                .validator_registry_updates
+                .last()
+                .map(|u| &u.update_id),
+        ))?,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_trust(
+    g: &Genesis,
+    state: &GovernanceState,
+    registry: &ValidatorRegistry,
+    epoch: &ValidatorEpoch,
+    b: &GovernanceActionBatch,
+    witness: &ValidatorDecisionV1,
+    h: u64,
+    parent: &str,
+    unsigned: &GovernanceActionBatch,
+) -> io::Result<()> {
+    if state
+        .validator_changes
+        .iter()
+        .any(|v| v.first_effective > h)
+    {
+        return Err(invalid_data("pending profile change"));
+    }
+    let cert = isolated_certificate(b).ok_or_else(|| invalid_data("missing Cobalt decision"))?;
+    if let [t] = b.cobalt_authority_transitions.as_slice() {
+        if !witness.readiness.is_empty()
+            || t.to_authority_mode != postfiat_types::GOVERNANCE_AUTHORITY_MODE_COBALT_RATIFIED
+            || !state.cobalt_authority_transitions.is_empty()
+            || t.amendment_sequence != 1
+            || g.protocol_version.checked_add(1) != Some(t.cobalt_protocol_version)
+        {
+            return Err(invalid_data("expected initial Cobalt handover"));
+        }
+        handoff::verify_cobalt_authority_transition(g, state, registry, t, h)?;
+        let domain = cobalt_domain(g);
+        let graph = handoff::foundation_graph(&domain, &t.old_registry_root, &t.validators, h)?;
+        let digest = handover_payload(parent, state, h, &t.old_registry_root, &t.trust_graph_root)?;
+        let decision = certificate::verify_cobalt_validator_update_decision_certificate(
+            cert,
+            &domain,
+            registry,
+            &t.validators,
+            &t.old_registry_root,
+            &graph.trust_graph_root,
+            &digest,
+            certificate::next_cobalt_decision_round(h, None)?,
+            h,
+            None,
+        )?;
+        if t.cobalt_lock_hash != decision.decision_id {
+            return Err(invalid_data("handover lock differs from decided lock"));
+        }
+        return Ok(());
+    }
+    let (Some(change), [update]) = (&b.validator_change, b.validator_registry_updates.as_slice())
+    else {
+        return Err(invalid_data("missing paired Cobalt profile update"));
+    };
+    if state.authority_mode != postfiat_types::GOVERNANCE_AUTHORITY_MODE_COBALT_RATIFIED
+        || !change.governance.is_empty()
+        || h.checked_add(1) != Some(change.first_effective)
+        || state
+            .validator_registry_updates
+            .iter()
+            .any(|prior| prior.update_id == update.update_id)
+        || (postfiat_types::solana_exit::registered(state).is_some()
+            && postfiat_types::solana_exit::retirement_height(state).is_none())
+    {
+        return Err(invalid_data("Cobalt profile update unavailable"));
+    }
+    let (op, id) = match &change.change {
+        Change::Admit { binding, .. } => ("admit", &binding.validator_id),
+        Change::Rotate { validator_id, .. } => ("rotate_key", validator_id),
+        Change::Remove { validator_id } => ("remove", validator_id),
+        Change::Retire { .. } => return Err(invalid_data("unsupported Cobalt profile change")),
+    };
+    let next = change
+        .check_proofs(
+            g,
+            &genesis_hash(g),
+            &state.validator_changes,
+            h,
+            state.profile_governance_nonce,
+        )
+        .map_err(invalid_data)?;
+    let ids = next
+        .members
+        .iter()
+        .map(|m| m.validator_id.clone())
+        .collect::<Vec<_>>();
+    let projected = ValidatorRegistry {
+        validators: next
+            .members
+            .iter()
+            .map(|m| ValidatorRegistryRecord {
+                node_id: m.validator_id.clone(),
+                algorithm_id: next.scheme.algorithm_id().into(),
+                public_key_hex: m.key(next.scheme).clone(),
+            })
+            .collect(),
+    };
+    if update.operation != op
+        || update.subject_node_id != *id
+        || update.new_validators != ids
+        || update.new_registry_root != validator_registry_root(&projected, &ids)?
+    {
+        return Err(invalid_data("Cobalt and profile successors differ"));
+    }
+    // Treat replacement keys as different identities across the transition.
+    let n = epoch.members.len();
+    let m = ids.len();
+    let old_q = bft_quorum_threshold(n).map_err(invalid_data)?;
+    let new_q = bft_quorum_threshold(m).map_err(invalid_data)?;
+    let union = n.max(m) + usize::from(op == "rotate_key");
+    if old_q + new_q <= union + (n - old_q).max(m - new_q) {
+        return Err(invalid_data("insufficient cross-committee overlap"));
+    }
+    Statement::new(g, state, h, parent, unsigned, &next, Purpose::Ready)?
+        .verify(&witness.readiness, new_q)?;
+    handoff::verify_bound_update(
+        g,
+        state,
+        registry,
+        update,
+        h,
+        Some(&profile_payload(parent, change, update)?),
+    )
+}
+
+/// All fallible checks precede journal writes. The registry record is evidence.
+/// Only the profile journal changes membership at the next block.
+pub(super) fn record(
+    state: &mut GovernanceState,
+    b: &GovernanceActionBatch,
+    h: u64,
+) -> Result<(), String> {
+    let nonce = state
+        .profile_governance_nonce
+        .checked_add(1)
+        .ok_or("governance nonce overflow")?;
+    let previous = state
+        .decision_history_v1
+        .as_ref()
+        .map(|history| &history.root);
+    let root = hash_hex(
+        "postfiat.validator.decisions.v1",
+        &serde_json::to_vec(&(previous, h, nonce, b)).map_err(|e| e.to_string())?,
+    );
+    if let [t] = b.cobalt_authority_transitions.as_slice() {
+        handoff::apply_cobalt_authority_transition(state, t, h)?;
+    }
+    if let (Some(change), [update]) = (&b.validator_change, b.validator_registry_updates.as_slice())
+    {
+        state.validator_changes.push(change.clone());
+        state.validator_registry_updates.push(update.clone());
+    }
+    let history = state.decision_history_v1.get_or_insert_with(|| {
+        postfiat_types::ValidatorDecisionHistoryV1 {
+            root: String::new(),
+            handover: None,
+        }
+    });
+    history.root = root;
+    if let Some(cert) = b
+        .validator_decision_v1
+        .as_ref()
+        .and_then(|v| v.handover.as_ref())
+    {
+        history.handover = Some(cert.clone());
+    }
+    state.profile_governance_nonce = nonce;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -400,6 +670,8 @@ mod tests {
             for n in [q - 1, q] {
                 b.validator_decision_v1 = Some(postfiat_types::ValidatorDecisionV1 {
                     approvals: proofs[..n].to_vec(),
+                    readiness: vec![],
+                    handover: None,
                 });
                 let result = verify_at(&g, s, &r, b, h, &parent);
                 if n < q {

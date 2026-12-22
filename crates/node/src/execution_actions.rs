@@ -2634,7 +2634,13 @@ fn execute_governance_actions(
         let mut other = ledger.as_deref().map(audit::reload);
         let mut other_governance = governance.clone();
         let run = |g: &mut GovernanceState, l: Option<&mut LedgerState>| {
-            execute_governance_batch_with_replay(
+            // Replay the already authorized action on both ledger representations.
+            let execute = if batch.validator_decision_v1.is_some() {
+                execute_governance_actions
+            } else {
+                execute_governance_batch_with_replay
+            };
+            execute(
                 g,
                 l,
                 genesis,
@@ -2655,7 +2661,21 @@ fn execute_governance_actions(
         return receipts;
     }
 
-    if let Some(change) = &batch.validator_change {
+    if batch.validator_decision_v1.is_some() {
+        if let Err(message) = crate::cobalt_authority::record(governance, batch, block_height) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "validator_decision_refused",
+                message,
+            )];
+        }
+        if crate::cobalt_authority::is_trust_batch(batch) {
+            return vec![Receipt::accepted(
+                batch.batch_id.clone(),
+                "Cobalt decision recorded",
+            )];
+        }
+    } else if let Some(change) = &batch.validator_change {
         let result = genesis
             .ok_or_else(|| invalid_data("missing validator change genesis"))
             .and_then(|genesis| {
@@ -2684,12 +2704,10 @@ fn execute_governance_actions(
         };
         return vec![receipt];
     }
-    if batch.validator_decision_v1.is_some() {
-        // The outer executor checked the parent-bound decision and nonce.
-        governance.profile_governance_nonce += 1;
-    } else if let Some(genesis) = genesis.filter(|g| {
-        (g.validator_profile.is_some() && batch.root_approval.is_none())
-            || batch.profile_approval.is_some()
+    if let Some(genesis) = genesis.filter(|g| {
+        batch.validator_decision_v1.is_none()
+            && ((g.validator_profile.is_some() && batch.root_approval.is_none())
+                || batch.profile_approval.is_some())
     }) {
         if let Err(error) = postfiat_types::validator_profile::verify_batch_approval(
             genesis,

@@ -3256,6 +3256,12 @@ pub fn verify_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    if crate::cobalt_authority::is_trust_batch(batch) {
+        if crate::cobalt_authority::trust_batch_id(genesis, batch)? != batch.batch_id {
+            return Err(invalid_data("Cobalt profile batch ID mismatch"));
+        }
+        return Ok(());
+    }
     check_quota_domains(genesis, batch)?;
     postfiat_types::validator_profile::check_batch_roster_domain(genesis, batch)
         .map_err(invalid_data)?;

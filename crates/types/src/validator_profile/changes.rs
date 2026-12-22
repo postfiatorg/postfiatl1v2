@@ -312,6 +312,25 @@ impl ValidatorChange {
         included: u64,
         last_nonce: u64,
     ) -> Result<(), String> {
+        self.check_proofs(genesis, genesis_hash, journal, included, last_nonce)?;
+        genesis
+            .validator_profile
+            .as_ref()
+            .ok_or("missing validator profile")?
+            .verify_approvals(&self.governance, |id| {
+                self.approval_message(genesis_hash, id)
+            })
+    }
+
+    /// Project the exact successor. The caller must separately verify authority.
+    pub fn check_proofs(
+        &self,
+        genesis: &Genesis,
+        genesis_hash: &str,
+        journal: &[Self],
+        included: u64,
+        last_nonce: u64,
+    ) -> Result<ValidatorEpoch, String> {
         let profile = genesis
             .validator_profile
             .as_ref()
@@ -439,9 +458,7 @@ impl ValidatorChange {
                 .committee_cap(),
         )?;
         epoch.digest(hash)?;
-        profile.verify_approvals(&self.governance, |id| {
-            self.approval_message(genesis_hash, id)
-        })
+        Ok(epoch)
     }
 }
 

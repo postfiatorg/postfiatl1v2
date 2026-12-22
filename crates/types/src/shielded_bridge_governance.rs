@@ -1778,6 +1778,8 @@ pub struct GovernanceState {
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub profile_governance_nonce: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_history_v1: Option<ValidatorDecisionHistoryV1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1817,6 +1819,7 @@ impl GovernanceState {
             atomic_swap_paused: false,
             validator_changes: Vec::new(),
             profile_governance_nonce: 0,
+            decision_history_v1: None,
             validator_registry_updates: Vec::new(),
             cobalt_authority_transitions: Vec::new(),
             amendment_activation_records: Vec::new(),
@@ -2998,7 +3001,19 @@ pub struct ValidatorRegistryUpdateRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ValidatorDecisionHistoryV1 {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<CobaltValidatorUpdateDecisionCertificateV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ValidatorDecisionV1 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readiness: Vec<crate::validator_profile::Approval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<CobaltValidatorUpdateDecisionCertificateV1>,
     pub approvals: Vec<crate::validator_profile::Approval>,
 }
 

@@ -131,6 +131,18 @@ fn profile_link_key(
             )
             .any(|r| r.validator_id == signer && r.link_key == presented);
         if !registered {
+            if crate::cobalt_authority::active(&genesis, u64::MAX)
+                && crate::cobalt_authority::active(
+                    &genesis,
+                    store
+                        .read_chain_tip()
+                        .map_err(|e| e.to_string())?
+                        .height
+                        .saturating_add(1),
+                )
+            {
+                return Err("history reader needs an admission in certified history".into());
+            }
             let proof = admission
                 .ok_or("history reader has no known link registration or council admission")?;
             profile.verify_catch_up_admission(&topology.genesis_hash, proof, signer, presented)?;

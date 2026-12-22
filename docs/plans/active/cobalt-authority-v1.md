@@ -13,7 +13,7 @@ execution and replay. Consensus v2 still orders and finalizes blocks.
   approval from the new path. Require at least floor(2n/3)+1 validator
   signatures even while waiting for handover. Preserve higher thresholds,
   owner approvals, account consent and resource limits.
-- [ ] **3. Transfer trust.** Verify handover and paired Cobalt decisions in
+- [x] **3. Transfer trust.** Verify handover and paired Cobalt decisions in
   `cobalt_handoff.rs`. Reuse proof checks in `validator_profile/changes.rs`.
   Remove standalone membership writes and a second registry application from
   the new path. Record one atomic change effective next block. Use the same
