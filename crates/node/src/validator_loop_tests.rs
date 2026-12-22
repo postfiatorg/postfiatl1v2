@@ -515,6 +515,11 @@ fn submit_locally(net: &LoopTestNet, index: usize, signed: &SignedTransfer) -> S
                 last_error = Some(error);
                 thread::sleep(Duration::from_millis(100));
             }
+            // Another admission won the race and the node asks the sender to try again.
+            Err(error) if error.to_string().contains("retry submission") => {
+                last_error = Some(error);
+                thread::sleep(Duration::from_millis(100));
+            }
             Err(error) => panic!("admit transfer on validator-{index}: {error}"),
         }
     }

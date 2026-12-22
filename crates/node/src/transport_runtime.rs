@@ -4716,10 +4716,10 @@ fn handle_transport_block_vote_line(
             && request.proposal.round.view == envelope.view
             && request.proposal.valid_qc.is_none()
             && request.prepare_qc.is_none()
-            && !request
+            && request
                 .timeout_certificate
                 .as_ref()
-                .is_some_and(|tc| tc.high_qc.is_some())
+                .is_none_or(|tc| tc.high_qc.is_none())
             && check_signed_request(
                 data_dir,
                 envelope.block_height,
