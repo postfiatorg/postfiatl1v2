@@ -1672,7 +1672,12 @@ pub(super) fn update_governance_for_certificate_replay(
         )
     {
         decision = crate::cobalt_authority::verify_at(
-            genesis, governance, registry, &batch, block.header.height, &block.header.parent_hash,
+            genesis,
+            governance,
+            registry,
+            &batch,
+            block.header.height,
+            &block.header.parent_hash,
         )?;
     }
     // Without a ledger a committee move is refused here
@@ -1682,7 +1687,15 @@ pub(super) fn update_governance_for_certificate_replay(
     // certificates and registry of later blocks, which a lane move does not
     // change, and the state root check reads the state-replay copy.
     let _ = crate::execution_actions::execute_authorized_governance(
-        governance, None, Some(genesis), &batch, block.header.height, true, &[], None, decision,
+        governance,
+        None,
+        Some(genesis),
+        &batch,
+        block.header.height,
+        true,
+        &[],
+        None,
+        decision,
     );
     Ok(())
 }

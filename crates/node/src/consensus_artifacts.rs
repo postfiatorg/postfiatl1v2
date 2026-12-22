@@ -4395,8 +4395,12 @@ pub(super) fn verify_signed_governance_batch(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
-    if batch.validator_decision_v1.is_some() || crate::cobalt_authority::active(genesis, proposal_slot) {
-        return Err(invalid_data("validator decisions require the finalized parent"));
+    if batch.validator_decision_v1.is_some()
+        || crate::cobalt_authority::active(genesis, proposal_slot)
+    {
+        return Err(invalid_data(
+            "validator decisions require the finalized parent",
+        ));
     }
     if crate::fee_schedule_v1::active(genesis, governance, proposal_slot) {
         crate::fee_schedule_v1::governance_gate(batch).map_err(invalid_data)?;
@@ -4438,8 +4442,12 @@ pub(super) fn verify_governance_action_authorizations(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
-    if crate::cobalt_authority::active(genesis, proposal_slot) || batch.validator_decision_v1.is_some() {
-        return Err(invalid_data("validator decisions require the finalized parent"));
+    if crate::cobalt_authority::active(genesis, proposal_slot)
+        || batch.validator_decision_v1.is_some()
+    {
+        return Err(invalid_data(
+            "validator decisions require the finalized parent",
+        ));
     }
     verify_policy(genesis, governance, registry, batch, proposal_slot, false)
 }
@@ -4550,10 +4558,7 @@ pub(super) fn verify_policy(
     // authorization-set check below then requires that many distinct valid
     // signatures from them, one per supporter.
     let require_bft = |label: &str, declared: usize, signed: usize| -> io::Result<()> {
-        if bft_quorum_v1
-            && (declared < bft_required
-                || (!independent && signed < bft_required))
-        {
+        if bft_quorum_v1 && (declared < bft_required || (!independent && signed < bft_required)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(

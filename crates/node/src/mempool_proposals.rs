@@ -5945,7 +5945,12 @@ fn build_governance_batch_proposal(
         block_height,
     )?;
     let decision = crate::cobalt_authority::verify_at(
-        &genesis, &governance, &registry, &batch, block_height, &parent_hash,
+        &genesis,
+        &governance,
+        &registry,
+        &batch,
+        block_height,
+        &parent_hash,
     )?;
 
     verify_storage_commitment_action_readiness(store, &genesis, &batch, &chain_tip)?;

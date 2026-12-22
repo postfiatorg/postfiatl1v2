@@ -2137,8 +2137,17 @@ pub(super) fn execute_governance_batch_with_replay(
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
     registry: Option<&ValidatorRegistry>,
 ) -> Vec<Receipt> {
-    execute_authorized_governance(governance, ledger, genesis, batch, block_height,
-        historical_replay, orchard_balances, registry, None)
+    execute_authorized_governance(
+        governance,
+        ledger,
+        genesis,
+        batch,
+        block_height,
+        historical_replay,
+        orchard_balances,
+        registry,
+        None,
+    )
 }
 
 pub(super) fn execute_authorized_governance(
@@ -2153,10 +2162,17 @@ pub(super) fn execute_authorized_governance(
     decision: Option<crate::cobalt_authority::Verified<'_>>,
 ) -> Vec<Receipt> {
     let active = genesis.is_some_and(|g| crate::cobalt_authority::active(g, block_height));
-    if active != decision.is_some() || active != batch.validator_decision_v1.is_some()
-        || decision.as_ref().is_some_and(|d| !d.matches(governance, batch, block_height))
+    if active != decision.is_some()
+        || active != batch.validator_decision_v1.is_some()
+        || decision
+            .as_ref()
+            .is_some_and(|d| !d.matches(governance, batch, block_height))
     {
-        return vec![Receipt::rejected(batch.batch_id.clone(), "governance_approval_refused", "missing or stale validator approval")];
+        return vec![Receipt::rejected(
+            batch.batch_id.clone(),
+            "governance_approval_refused",
+            "missing or stale validator approval",
+        )];
     }
     let registry = decision.as_ref().map(|d| &d.registry).or(registry);
     if genesis.is_some_and(|g| fee_schedule_v1::active(g, governance, block_height)) {

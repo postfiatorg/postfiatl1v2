@@ -192,19 +192,17 @@ pub(super) fn governance(
                         genesis, state, batch, height,
                     )
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    Ok(
-                        super::execution_actions::execute_authorized_governance(
-                            governance,
-                            Some(state),
-                            Some(genesis),
-                            batch,
-                            height,
-                            archive,
-                            shielded.asset_orchard_balances(),
-                            registry,
-                            decision,
-                        ),
-                    )
+                    Ok(super::execution_actions::execute_authorized_governance(
+                        governance,
+                        Some(state),
+                        Some(genesis),
+                        batch,
+                        height,
+                        archive,
+                        shielded.asset_orchard_balances(),
+                        registry,
+                        decision,
+                    ))
                 },
             )
         },

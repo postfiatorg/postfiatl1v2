@@ -96,7 +96,10 @@ impl BatchAccountWork for TransactionBatch {
 }
 
 pub(super) fn governance_work(batch: &GovernanceActionBatch) -> u64 {
-    let votes = batch.validator_decision_v1.as_ref().map_or(0, |v| v.approvals.len() as u64);
+    let votes = batch
+        .validator_decision_v1
+        .as_ref()
+        .map_or(0, |v| v.approvals.len() as u64);
     let Some(approval) = &batch.root_approval else {
         return votes;
     };

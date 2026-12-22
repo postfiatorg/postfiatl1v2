@@ -470,7 +470,14 @@ fn verify_fastpay_committee_batch(
             min_window_blocks,
         )?;
         let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(store, genesis)?;
-        crate::cobalt_authority::verify_at(genesis, governance, registry, &batch, slot, &tip.block_hash)?;
+        crate::cobalt_authority::verify_at(
+            genesis,
+            governance,
+            registry,
+            &batch,
+            slot,
+            &tip.block_hash,
+        )?;
         true
     };
     if let Some(expired) = bootstrap
