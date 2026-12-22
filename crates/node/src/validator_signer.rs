@@ -2018,25 +2018,22 @@ fn next_signer_identity(data_dir: &Path, node_id: &str) -> io::Result<ExpectedSi
                 next_height,
             )?;
             let registry_record = validator_registry_record(&next, node_id)?.clone();
-            let link_key = crate::cobalt_authority::effective_epoch(
-                &genesis,
-                &governance,
-                next_height,
-            )
-            .map_err(invalid_data)?
-            .members
-            .into_iter()
-            .find(|member| member.validator_id == node_id)
-            .map(|member| member.link_key)
-            .ok_or_else(|| {
-                signer_error(
-                    io::ErrorKind::InvalidData,
-                    "validator_signer_key_mismatch",
-                    format!(
+            let link_key =
+                crate::cobalt_authority::effective_epoch(&genesis, &governance, next_height)
+                    .map_err(invalid_data)?
+                    .members
+                    .into_iter()
+                    .find(|member| member.validator_id == node_id)
+                    .map(|member| member.link_key)
+                    .ok_or_else(|| {
+                        signer_error(
+                            io::ErrorKind::InvalidData,
+                            "validator_signer_key_mismatch",
+                            format!(
                         "validator `{node_id}` is not registered in the active validator profile"
                     ),
-                )
-            })?;
+                        )
+                    })?;
             return Ok(ExpectedSignerIdentity {
                 registry_record,
                 profile_link_key: Some(link_key),
