@@ -2902,6 +2902,7 @@ fn apply_governance_batch_internal(
                 &batch,
                 block_height,
             )?);
+    let mut decision = None;
     let verified_registry = if cobalt_admission
         || genesis.validator_profile.is_some()
         || crate::solana_exit_governance::needs_signatures(&genesis, &batch, block_height)
@@ -2920,12 +2921,8 @@ fn apply_governance_batch_internal(
         let registry = due_activations.registry.clone().unwrap_or(
             read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
         );
-        verify_live_signed_governance_batch(
-            &genesis,
-            &governance,
-            &registry,
-            &batch,
-            block_height,
+        decision = crate::cobalt_authority::verify_at(
+            &genesis, &governance, &registry, &batch, block_height, &parent_hash,
         )?;
         Some(registry)
     } else {
@@ -2935,7 +2932,7 @@ fn apply_governance_batch_internal(
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
     ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
     ensure_asset_orchard_sound_circuits_v1_activation_earlier(&genesis, &governance, &batch)?;
-    let receipts = crate::account_direct::governance(&genesis, &mut ledger, &shielded, &mut governance, &batch, verified_registry.as_ref(), &fastpay_pre_state_effects, block_height, false)?;
+    let receipts = crate::account_direct::governance(&genesis, &mut ledger, &shielded, &mut governance, &batch, verified_registry.as_ref(), &fastpay_pre_state_effects, block_height, false, decision)?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,

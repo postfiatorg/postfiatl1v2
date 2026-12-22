@@ -96,10 +96,14 @@ impl BatchAccountWork for TransactionBatch {
 }
 
 pub(super) fn governance_work(batch: &GovernanceActionBatch) -> u64 {
+    let votes = batch
+        .validator_decision_v1
+        .as_ref()
+        .map_or(0, |v| v.approvals.len() as u64);
     let Some(approval) = &batch.root_approval else {
-        return 0;
+        return votes;
     };
-    let quorum = approval.witnesses.len() as u64 * root_accounts::ROOT_VERIFY_FEE;
+    let quorum = votes + approval.witnesses.len() as u64 * root_accounts::ROOT_VERIFY_FEE;
     let relay = approval
         .relay_fee
         .as_ref()

@@ -427,10 +427,12 @@ fn verify_fastpay_committee_batch(
         .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(refused)?;
     let independent = batch.profile_approval.as_ref();
+    let decision = batch.validator_decision_v1.as_ref();
     let signatures = independent.map_or(
         bootstrap.amendment.signed_authorizations.len(),
         |approval| approval.signatures.len(),
     );
+    let signatures = decision.map_or(signatures, |v| v.approvals.len());
     let slot = match proposal_slot {
         Some(slot) => slot,
         None if signatures == 0 => next_block,
@@ -455,19 +457,27 @@ fn verify_fastpay_committee_batch(
             active.len()
         )));
     }
-    let signatures_checked = if signatures == 0 && independent.is_none() {
+    let signatures_checked = if signatures == 0 && independent.is_none() && decision.is_none() {
         false
     } else {
         let lane = lane_registry_at(genesis, governance, registry, slot)?;
         crate::consensus_artifacts::verify_fastpay_committee_rules_v1_with_min_window(
-            independent.is_some(),
+            independent.is_some() || decision.is_some(),
             active,
             &lane,
             &crate::consensus_artifacts::lane_validator_ids(genesis, &lane, active),
             bootstrap,
             min_window_blocks,
         )?;
-        verify_live_signed_governance_batch(genesis, governance, registry, &batch, slot)?;
+        let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(store, genesis)?;
+        crate::cobalt_authority::verify_at(
+            genesis,
+            governance,
+            registry,
+            &batch,
+            slot,
+            &tip.block_hash,
+        )?;
         true
     };
     if let Some(expired) = bootstrap
@@ -490,9 +500,15 @@ fn verify_fastpay_committee_batch(
         "payload_matches_prepared": true,
         "amendment_quorum": bootstrap.amendment.quorum,
         "signatures": signatures,
-        "signatures_required": genesis.validator_profile.as_ref().map_or(required, |profile| usize::from(profile.governance_threshold)),
+        "signatures_required": if crate::cobalt_authority::active(genesis, slot) {
+            required.max(bootstrap.amendment.quorum)
+        } else {
+            genesis.validator_profile.as_ref().map_or(required, |profile| usize::from(profile.governance_threshold))
+        },
         "signatures_checked": signatures_checked,
-        "signers": if let (Some(approval), Some(profile)) = (independent, &genesis.validator_profile) {
+        "signers": if let Some(v) = decision {
+            v.approvals.iter().filter_map(|p| active.get(usize::from(p.position))).cloned().collect::<Vec<_>>()
+        } else if let (Some(approval), Some(profile)) = (independent, &genesis.validator_profile) {
             approval.signatures.iter().filter_map(|signature| profile.governance.get(usize::from(signature.position))).map(|key|key.member_id.clone()).collect::<Vec<_>>()
         } else {
             bootstrap.amendment.signed_authorizations.iter().map(|authorization|authorization.validator.clone()).collect()

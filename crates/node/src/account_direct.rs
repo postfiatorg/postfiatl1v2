@@ -157,6 +157,7 @@ pub(super) fn governance(
     effects: &[FastPayVersionFenceV1],
     height: u64,
     archive: bool,
+    decision: Option<crate::cobalt_authority::Verified<'_>>,
 ) -> io::Result<Vec<Receipt>> {
     if crate::fee_schedule_v1::active(genesis, governance, height) {
         crate::fee_schedule_v1::governance_gate(batch).map_err(crate::invalid_data)?;
@@ -191,18 +192,17 @@ pub(super) fn governance(
                         genesis, state, batch, height,
                     )
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    Ok(
-                        super::execution_actions::execute_governance_batch_with_replay(
-                            governance,
-                            Some(state),
-                            Some(genesis),
-                            batch,
-                            height,
-                            archive,
-                            shielded.asset_orchard_balances(),
-                            registry,
-                        ),
-                    )
+                    Ok(super::execution_actions::execute_authorized_governance(
+                        governance,
+                        Some(state),
+                        Some(genesis),
+                        batch,
+                        height,
+                        archive,
+                        shielded.asset_orchard_balances(),
+                        registry,
+                        decision,
+                    ))
                 },
             )
         },

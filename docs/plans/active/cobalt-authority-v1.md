@@ -8,7 +8,7 @@ execution and replay. Consensus v2 still orders and finalizes blocks.
   witness in the node using profile types. Bind the exact parent, slot, nonce,
   committee, action and signer. Derive approval from distinct effective voters.
   Remove duplicate quorum arithmetic by using the block threshold.
-- [ ] **2. Enforce policy.** Use one authorization decision in
+- [x] **2. Enforce policy.** Use one authorization decision in
   `consensus_artifacts.rs`, execution and archive verification. Remove council
   approval from the new path. Require at least floor(2n/3)+1 validator
   signatures even while waiting for handover. Preserve higher thresholds,
