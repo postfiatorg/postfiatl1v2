@@ -2062,6 +2062,7 @@ fn apply_asset_operation<'a>(
         return Err((postfiat_types::BRIDGE_GUARDRAIL_PREREQUISITE_MISSING,
             "dependent bridge or NAV guardrails are not active".into()));
     }
+    pilot_preflight(prior, op, block_height)?;
     let price = match nav_gate {
         Some(gate) => nav_overlay::prepare(prior, op, block_height, gate, orchard_balances)?,
         None => None,
@@ -4611,6 +4612,11 @@ fn apply_asset_operation<'a>(
                     "pftl_uniswap_route_init_v2 transaction kind mismatch".to_string(),
                 ));
             }
+            if operation.route_id.starts_with("NATIVE_ONLY-") && require_native_market(genesis, block_height).is_ok() {
+                let native = native_initialization(ledger, operation)?;
+                apply_pftl_uniswap_route_init_v2(genesis, ledger, &native, block_height)?;
+                return pilot_inventory(ledger);
+            }
             if hardened
                 || genesis.inbound_required(block_height)
                 || !compatibility.allow_unverified_pftl_uniswap_bridge_replay
@@ -4690,7 +4696,7 @@ fn apply_asset_operation<'a>(
                     format!("PFTL-Uniswap route `{}` is missing", operation.route_id),
                 )
             })?;
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if !route.native_only() && !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 crate::pftl_uniswap_ethereum_verification::verify_live_route_reference(
                     genesis, ledger, &bridge_rules, block_height, route,
                 )?;
@@ -5152,7 +5158,7 @@ fn apply_asset_operation<'a>(
     if nav_gate.is_some() {
         nav_overlay::account(prior, ledger, op, block_height, price, orchard_balances)?;
     }
-    Ok(())
+    pilot_inventory(ledger)
 }
 
 fn orchard_balances_for_bridge_claim(

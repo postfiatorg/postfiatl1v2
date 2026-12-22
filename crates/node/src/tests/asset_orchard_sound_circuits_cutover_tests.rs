@@ -1906,6 +1906,7 @@ pub(super) fn primary_pricing_fixture(
             .insert(holder.clone(), 100);
         route.settlement_reserve_atoms = 100;
         route.v2 = Some(postfiat_types::PftlUniswapRouteV2State {
+            locked_owner_atoms: None,
             funding_sequence: None,
             route_schema_version: postfiat_types::PFTL_UNISWAP_ROUTE_SCHEMA_V2,
             route_epoch: 2,

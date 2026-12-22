@@ -5364,7 +5364,10 @@ fn validate_navcoin_bridge_supply_status_result(
         }
         let outbound = string_field(result, "outbound_verification_class")?;
         let return_class = string_field(result, "return_verification_class")?;
-        if outbound != "TRUSTLESS_FINALITY" || return_class != "BFT_CHECKPOINT" {
+        if string_field(result, "route_trust_class")? == "NATIVE_ONLY" {
+            expect_string_eq(result, "outbound_verification_class", "NATIVE_ONLY")?;
+            expect_string_eq(result, "return_verification_class", "NATIVE_ONLY")?;
+        } else if outbound != "TRUSTLESS_FINALITY" || return_class != "BFT_CHECKPOINT" {
             return Err(invalid_result(
                 "directional_verification_class",
                 "v2 a666 route requires TRUSTLESS_FINALITY outbound and BFT_CHECKPOINT return",
@@ -5396,9 +5399,22 @@ fn validate_navcoin_bridge_supply_status_result(
     clean_string_field(result, "route_trust_class")?;
     lower_hex_field(result, "native_nav_asset_id", 96)?;
     lower_hex_field(result, "settlement_asset_id", ISSUED_ASSET_ID_HEX_LEN)?;
-    validate_evm_address_field(result, "handoff_controller")?;
-    validate_evm_address_field(result, "wrapped_navcoin_token")?;
-    nonzero_u64_field(result, "ethereum_chain_id")?;
+    if string_field(result, "route_trust_class")? == "NATIVE_ONLY" {
+        expect_string_eq(result, "wrapped_navcoin_token", "")?;
+        expect_string_eq(result, "handoff_controller", "")?;
+        expect_string_eq(result, "schema", "postfiat-pftl-uniswap-supply-status-v2")?;
+        for field in ["ethereum_chain_id", "packet_notional_cap_atoms",
+            "available_export_capacity_atoms", "export_entitlement_count", "ethereum_spendable_supply_atoms", "outstanding_bridge_claims_atoms", "pending_return_import_claims_atoms"] {
+            if u64_field(result, field)? != 0 {
+                return Err(invalid_result("native_only", "unexpected bridge state"));
+            }
+        }
+    } else {
+        validate_evm_address_field(result, "handoff_controller")?;
+        validate_evm_address_field(result, "wrapped_navcoin_token")?;
+        nonzero_u64_field(result, "ethereum_chain_id")?;
+        nonzero_u64_field(result, "packet_notional_cap_atoms")?;
+    }
     let live_value_enabled = bool_field(result, "live_value_enabled")?;
     let paused = bool_field(result, "paused")?;
     let authorized = u64_field(result, "authorized_valid_supply_atoms")?;
@@ -5510,7 +5526,7 @@ fn validate_navcoin_bridge_supply_status_result(
     let live_sum = u64_field(result, "live_supply_sum_atoms")?;
     let route_cap = nonzero_u64_field(result, "route_supply_cap_atoms")?;
     u64_field(result, "supply_cap_remaining_atoms")?;
-    nonzero_u64_field(result, "packet_notional_cap_atoms")?;
+
     u64_field(result, "settlement_reserve_atoms")?;
     let invariant_holds = bool_field(result, "invariant_holds")?;
     let recomputed = pftl
@@ -5670,7 +5686,9 @@ fn validate_navcoin_bridge_route_status_row(
     clean_string_field(route, "route_id")?;
     validate_navcoin_bridge_route_family_field(route, "route_family")?;
     lower_hex_field(route, "route_config_digest", 96)?;
-    validate_route_trust_class_field(route, "route_trust_class")?;
+    if string_field(route, "route_trust_class")? != "NATIVE_ONLY" {
+        validate_route_trust_class_field(route, "route_trust_class")?;
+    }
     let trust_class = string_field(route, "route_trust_class")?;
     expect_string_eq(route, "movement_model", "burn_mint")?;
     clean_string_field(route, "refund_model")?;
@@ -5691,13 +5709,26 @@ fn validate_navcoin_bridge_route_status_row(
     }
     lower_hex_field(route, "native_nav_asset_id", 96)?;
     lower_hex_field(route, "settlement_asset_id", ISSUED_ASSET_ID_HEX_LEN)?;
-    validate_evm_address_field(route, "wrapped_navcoin_token")?;
-    validate_evm_address_field(route, "handoff_controller")?;
-    validate_evm_address_field(route, "settlement_adapter")?;
-    nonzero_u64_field(route, "ethereum_chain_id")?;
+    if string_field(route, "route_trust_class")? == "NATIVE_ONLY" {
+        expect_string_eq(route, "wrapped_navcoin_token", "")?;
+        expect_string_eq(route, "handoff_controller", "")?;
+        expect_string_eq(route, "settlement_adapter", "")?;
+        for field in ["ethereum_chain_id", "packet_notional_cap_atoms",
+            "export_packet_count", "return_burn_count", "outstanding_bridge_claims_atoms", "pending_return_import_claims_atoms"] {
+            if u64_field(route, field)? != 0 {
+                return Err(invalid_result("native_only", "unexpected bridge state"));
+            }
+        }
+    } else {
+        validate_evm_address_field(route, "wrapped_navcoin_token")?;
+        validate_evm_address_field(route, "handoff_controller")?;
+        validate_evm_address_field(route, "settlement_adapter")?;
+        nonzero_u64_field(route, "ethereum_chain_id")?;
+        nonzero_u64_field(route, "packet_notional_cap_atoms")?;
+    }
     nonzero_u64_field(route, "latest_finalized_nav_epoch")?;
     let route_cap = nonzero_u64_field(route, "route_supply_cap_atoms")?;
-    nonzero_u64_field(route, "packet_notional_cap_atoms")?;
+
     let authorized = u64_field(route, "authorized_valid_supply_atoms")?;
     u64_field(route, "supply_cap_remaining_atoms")?;
     if authorized > route_cap {
