@@ -3256,6 +3256,12 @@ pub fn verify_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    if crate::cobalt_authority::is_trust_batch(batch) {
+        if crate::cobalt_authority::trust_batch_id(genesis, batch)? != batch.batch_id {
+            return Err(invalid_data("Cobalt profile batch ID mismatch"));
+        }
+        return Ok(());
+    }
     check_quota_domains(genesis, batch)?;
     postfiat_types::validator_profile::check_batch_roster_domain(genesis, batch)
         .map_err(invalid_data)?;
@@ -4207,6 +4213,7 @@ pub(super) fn requires_pq_registry(
             && governance.pq_fee_schedule_in_force(height))
 }
 
+#[cfg(test)]
 pub(super) use verify_signed_governance_batch as verify_live_signed_governance_batch;
 
 /// With the FastPay committee rules v1 in force, a batch carrying a FastPay
@@ -6874,11 +6881,10 @@ pub(super) fn lane_registry_at<'a>(
     registry: &'a ValidatorRegistry,
     height: u64,
 ) -> io::Result<std::borrow::Cow<'a, ValidatorRegistry>> {
-    let Some(profile) = &genesis.validator_profile else {
+    if genesis.validator_profile.is_none() {
         return Ok(std::borrow::Cow::Borrowed(registry));
-    };
-    let epoch = profile
-        .epoch_at(&governance.validator_changes, height)
+    }
+    let epoch = crate::cobalt_authority::effective_epoch(genesis, governance, height)
         .map_err(invalid_data)?;
     let validators = epoch
         .members

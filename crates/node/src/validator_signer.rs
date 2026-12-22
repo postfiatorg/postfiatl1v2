@@ -1997,7 +1997,7 @@ fn next_signer_identity(data_dir: &Path, node_id: &str) -> io::Result<ExpectedSi
     #[cfg(feature = "new-devnet-accounts")]
     if data_dir.join(postfiat_storage::GENESIS_FILE).try_exists()? {
         let genesis = NodeStore::try_new_read_only(data_dir)?.read_genesis()?;
-        if let Some(profile) = &genesis.validator_profile {
+        if genesis.validator_profile.is_some() {
             // Use a live store with the bounded transactional writer lease rather
             // than `try_new_read_only`: read-only redb opens fail immediately on
             // sibling-process contention during concurrent startup and readiness.
@@ -2018,22 +2018,22 @@ fn next_signer_identity(data_dir: &Path, node_id: &str) -> io::Result<ExpectedSi
                 next_height,
             )?;
             let registry_record = validator_registry_record(&next, node_id)?.clone();
-            let link_key = profile
-                .epoch_at(&governance.validator_changes, next_height)
-                .map_err(invalid_data)?
-                .members
-                .into_iter()
-                .find(|member| member.validator_id == node_id)
-                .map(|member| member.link_key)
-                .ok_or_else(|| {
-                    signer_error(
-                        io::ErrorKind::InvalidData,
-                        "validator_signer_key_mismatch",
-                        format!(
-                            "validator `{node_id}` is not registered in the active validator profile"
-                        ),
-                    )
-                })?;
+            let link_key =
+                crate::cobalt_authority::effective_epoch(&genesis, &governance, next_height)
+                    .map_err(invalid_data)?
+                    .members
+                    .into_iter()
+                    .find(|member| member.validator_id == node_id)
+                    .map(|member| member.link_key)
+                    .ok_or_else(|| {
+                        signer_error(
+                            io::ErrorKind::InvalidData,
+                            "validator_signer_key_mismatch",
+                            format!(
+                        "validator `{node_id}` is not registered in the active validator profile"
+                    ),
+                        )
+                    })?;
             return Ok(ExpectedSignerIdentity {
                 registry_record,
                 profile_link_key: Some(link_key),

@@ -96,10 +96,16 @@ impl BatchAccountWork for TransactionBatch {
 }
 
 pub(super) fn governance_work(batch: &GovernanceActionBatch) -> u64 {
-    let votes = batch
-        .validator_decision_v1
-        .as_ref()
-        .map_or(0, |v| v.approvals.len() as u64);
+    let votes = batch.validator_decision_v1.as_ref().map_or(0, |v| {
+        let signatures = (v.approvals.len() + v.readiness.len()) as u64;
+        // Reserve the full nested transcript, binding and key-proof work
+        // before verifying a trust decision. Keep room for anchored effects.
+        if crate::cobalt_authority::is_trust_batch(batch) {
+            signatures + 3072
+        } else {
+            signatures
+        }
+    });
     let Some(approval) = &batch.root_approval else {
         return votes;
     };
@@ -441,11 +447,7 @@ mod pricing_v1 {
         ) -> io::Result<Self> {
             let root_profile = genesis.root_account_hash.is_some();
             let active_scheme = if pricing_v1_active && root_profile {
-                genesis
-                    .validator_profile
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing validator profile"))?
-                    .epoch_at(&governance.validator_changes, height)
+                crate::cobalt_authority::effective_epoch(genesis, governance, height)
                     .map_err(invalid)?
                     .scheme
             } else {

@@ -3033,10 +3033,9 @@ pub fn verify_governance_with_options(
             CobaltGovernanceMode::Canonical,
         )?;
     }
-    if let Some(profile) = &genesis.validator_profile {
+    if genesis.validator_profile.is_some() {
         let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
-        let epoch = profile
-            .epoch_at(&governance.validator_changes, tip.height)
+        let epoch = crate::cobalt_authority::effective_epoch(&genesis, &governance, tip.height)
             .map_err(invalid_data)?;
         if epoch.members.len() != governance.active_validator_count as usize
             || !epoch.members.iter().map(|member| &member.validator_id)

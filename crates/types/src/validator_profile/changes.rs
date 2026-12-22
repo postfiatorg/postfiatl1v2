@@ -211,6 +211,13 @@ fn proof_bytes(text: &str, size: usize) -> Result<Vec<u8>, String> {
 }
 
 impl ValidatorChange {
+    /// Ignore cancelled and superseded schedules when checking a release boundary.
+    pub fn has_legacy_schedule(journal: &[Self], from: u64) -> bool {
+        effective_schedule(journal)
+            .iter()
+            .any(|row| row.first_effective >= from && !row.governance.is_empty())
+    }
+
     /// The genesis hash is computed by the verifier from its authenticated genesis.
     pub fn signing_body(&self, genesis_hash: &str) -> Result<Vec<u8>, String> {
         let mut msg = b"postfiat.validator.change.v2".to_vec();
@@ -312,6 +319,25 @@ impl ValidatorChange {
         included: u64,
         last_nonce: u64,
     ) -> Result<(), String> {
+        self.check_proofs(genesis, genesis_hash, journal, included, last_nonce)?;
+        genesis
+            .validator_profile
+            .as_ref()
+            .ok_or("missing validator profile")?
+            .verify_approvals(&self.governance, |id| {
+                self.approval_message(genesis_hash, id)
+            })
+    }
+
+    /// Project the exact successor. The caller must separately verify authority.
+    pub fn check_proofs(
+        &self,
+        genesis: &Genesis,
+        genesis_hash: &str,
+        journal: &[Self],
+        included: u64,
+        last_nonce: u64,
+    ) -> Result<ValidatorEpoch, String> {
         let profile = genesis
             .validator_profile
             .as_ref()
@@ -439,9 +465,7 @@ impl ValidatorChange {
                 .committee_cap(),
         )?;
         epoch.digest(hash)?;
-        profile.verify_approvals(&self.governance, |id| {
-            self.approval_message(genesis_hash, id)
-        })
+        Ok(epoch)
     }
 }
 

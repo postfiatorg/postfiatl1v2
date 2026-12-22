@@ -2731,17 +2731,16 @@ fn check_fastpay_signing_height(
     ledger: &LedgerState,
     height: u64,
 ) -> io::Result<()> {
-    let Some(profile) = &genesis.validator_profile else {
+    if genesis.validator_profile.is_none() {
         return Ok(());
-    };
+    }
     let scheme = postfiat_types::root_accounts::EVERYDAY;
     let policy = fastpay_recovery_policy(ledger)?;
     if policy
         .retired_schemes
         .get(scheme.algorithm_id())
         .is_some_and(|stop| height >= *stop)
-        || profile
-            .epoch_at(&store.read_governance()?.validator_changes, height)
+        || crate::cobalt_authority::effective_epoch(genesis, &store.read_governance()?, height)
             .map_err(fastpay_invalid_data)?
             .scheme
             != scheme

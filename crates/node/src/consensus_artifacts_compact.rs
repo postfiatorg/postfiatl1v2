@@ -218,9 +218,8 @@ pub(crate) fn vote_registry_at(
     registry: &ValidatorRegistry,
     height: u64,
 ) -> io::Result<(Vec<String>, ValidatorRegistry)> {
-    if let Some(profile) = &genesis.validator_profile {
-        let epoch = profile
-            .epoch_at(&governance.validator_changes, height)
+    if genesis.validator_profile.is_some() {
+        let epoch = crate::cobalt_authority::effective_epoch(genesis, governance, height)
             .map_err(invalid_data)?;
         let validators = epoch
             .members
@@ -322,12 +321,7 @@ pub(crate) fn validator_set_for_height(
         .collect::<io::Result<Vec<_>>>()?;
     #[cfg(feature = "new-devnet-accounts")]
     if let Some(hash) = genesis.root_account_hash {
-        let profile = genesis
-            .validator_profile
-            .as_ref()
-            .ok_or_else(|| invalid_data("missing validator registrations"))?;
-        let epoch = profile
-            .epoch_at(&governance.validator_changes, height)
+        let epoch = crate::cobalt_authority::effective_epoch(genesis, governance, height)
             .map_err(invalid_data)?;
         if records.len() != epoch.members.len() {
             return Err(invalid_data("profile validator count mismatch"));
@@ -502,9 +496,8 @@ fn compact_registry_response(
         "genesis_hash":domain.genesis_hash,"protocol_version":domain.protocol_version,
         "validator_count":names.len(),"registry_root":root,"committee_root":domain.committee_root,
         "source_file":VALIDATOR_REGISTRY_FILE,"validators":registry.validators});
-    if let Some(profile) = &genesis.validator_profile {
-        let epoch = profile
-            .epoch_at(&governance.validator_changes, height)
+    if genesis.validator_profile.is_some() {
+        let epoch = crate::cobalt_authority::effective_epoch(genesis, &governance, height)
             .map_err(invalid_data)?;
         response["schema"] = "postfiat-validators-v2".into();
         response["bindings"] = serde_json::to_value(epoch.members).map_err(invalid_data)?;
