@@ -1,0 +1,17 @@
+name = "spending-meter-extraction"
+defaultTargets = ["SpendExtraction"]
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/AeneasVerif/aeneas"
+rev = "nightly-2026.12.21-6aaefc2"
+subDir = "backends/lean"
+
+# The repository's own model file, compiled in place and unedited.
+[[lean_lib]]
+name = "AccountGovV1"
+srcDir = "../../lean/account-gov-v1"
+roots = ["AccountGovV1.Types"]
+
+[[lean_lib]]
+name = "SpendExtraction"
