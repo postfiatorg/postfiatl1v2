@@ -923,6 +923,38 @@
       "program_vkey": "0x001b8f2fc4bdc4b0292a0cd48daa2e9a8f92ce3668f62d185313f16be40de724",
       "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261222",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "9e991db4268a53198b23ba560d6951194fb571e9",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Record the lane export identity after #856 gated fee corrections by governance height",
+      "runs": [
+        {
+          "run_id": 51026390117,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "9e991db4268a53198b23ba560d6951194fb571e9",
+          "artifact_id": 17535086154,
+          "artifact_digest": "sha256:8f732de93a0823190a2039285bea8aac8a97aa5c323a2309186fbc04836c357d"
+        },
+        {
+          "run_id": 51029160989,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "9e991db4268a53198b23ba560d6951194fb571e9",
+          "artifact_id": 17534464025,
+          "artifact_digest": "sha256:c887e46c1bb4758b121c325615d5aa43a3af700208418c5ecfbff49bf2b51afd"
+        }
+      ],
+      "elf_sha256": "ac028ed8e134583de41240d423e64a7e802e6d2c8b1e695a68a5a891fdd23427",
+      "program_vkey": "0x008330d8186808a2fcd70dc49d72b35af106325ab54ff040c347124b2681b639",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
