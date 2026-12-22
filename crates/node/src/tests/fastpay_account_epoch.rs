@@ -157,9 +157,17 @@ fn tampered_governance_receipts_are_refused_before_the_keyed_commit() {
     }
 }
 
+#[test]
+fn switch_with_fastpay_anchor_replays_through_checkpoint() {
+    for offset in 1..=3 {
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(1), Anchor::Switch(offset)));
+    }
+}
+
 /// The block that anchors the keyed fixture's direct unwrap.
 #[derive(Clone, Copy, PartialEq)]
 enum Anchor {
+    Switch(u64),
     /// An empty transparent batch.
     Transparent,
     /// A governance batch scheduling a future everyday-key retirement.
@@ -413,6 +421,62 @@ fn exercise_epoch_mode(
         let receipt = commit_fastlane_primary_for_test(&first, "second-deposit", second_deposit);
         assert!(receipt.accepted, "{receipt:?}");
     }
+    if let Anchor::Switch(file_at) = anchor {
+        let store = NodeStore::new(&first);
+        let base = store.read_chain_tip().unwrap().height;
+        crate::cobalt_authority::TEST_RELEASE.set(Some(base+4));
+        for offset in 1..=3 {
+            let h = base + offset;
+            let batch = if offset == file_at {
+                let action = serde_json::from_value(serde_json::json!({
+                    "nonce":1, "inclusion_height":h, "retire_everyday_at":h+10
+                })).unwrap();
+                let id = root_accounts::account_policy_batch_id(domain.chain_hash, &domain.genesis, &action).unwrap();
+                let mut batch = GovernanceActionBatch::new(id, vec![]);
+                batch.root_approval = Some(action);
+                governor.approve(&domain, &mut batch, "account-governor", 0).unwrap();
+                batch
+            } else {
+                let gate = |kind:&str, value| postfiat_consensus_cobalt::ratify_governance_amendment(
+                    &cobalt_domain(&genesis), &EssentialSubsetConfig::all_of(validators.clone()), kind, value, validators.clone()
+                ).unwrap();
+                let value = if offset==2 && file_at==3 {h+1} else {h+10};
+                let actions = vec![
+                    gate(GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT, value as u32),
+                    gate(&format!("dex_tick_lot_v1:PFT:{}:10:2", "a".repeat(96)), (h+6) as u32),
+                    gate(&format!("asset_orchard_egress_policy_v1:{}:{}:local", "a".repeat(96),"b".repeat(96)),(h+7) as u32)
+                ];
+                let mut batch = build_governance_action_batch(&genesis,actions,vec![]).unwrap();
+                let nonce = store.read_governance().unwrap().profile_governance_nonce+1;
+                let mut vote = validator_profile::GovernanceBatchApproval {nonce, inclusion_height:h, signatures:vec![]};
+                let bytes = vote.signing_message(&genesis,&genesis_hash(&genesis),&batch,"council-0").unwrap();
+                vote.signatures.push(validator_profile::Approval{position:0,signature:bytes_to_hex(
+                    &signature::sign(council.scheme,&council.private_key,validator_profile::GOVERNANCE_CONTEXT,&bytes).unwrap()
+                )});
+                batch.profile_approval=Some(vote);
+                batch
+            };
+            let batch_file = root_dir.join(format!("filing-{h}"));
+            atomic_write(&batch_file,serde_json::to_vec(&batch).unwrap()).unwrap();
+            let certificate_file = Some(certify(&first,&batch_file,BATCH_KIND_GOVERNANCE));
+            let rows = apply_governance_batch(ApplyBatchOptions{data_dir:first.clone(),batch_file,certificate_file}).unwrap();
+            assert!(rows.iter().all(|r|r.accepted),"{rows:?}");
+        }
+        crate::policy_cutover::fixture::FILED.set(Some(base+file_at));
+        let mut parent = store.read_governance().unwrap();
+        let mut ledger = store.read_ledger().unwrap();
+        let tip = store.read_chain_tip().unwrap();
+        assert!(crate::policy_cutover::project(&genesis,&mut parent,&mut ledger,tip.height+1,&tip.block_hash));
+        assert!(parent.everyday_retirement_height.is_none() && ledger.everyday_retirement_height.is_none());
+        let marker=parent.policy_cutover.unwrap();
+        for kind in ["amendments","everyday_retirement_height","validator_changes","scheduled_account_roster",
+            "account_parameters","scheduled_lane_control","validator_registry_updates","cobalt_authority_transitions",
+            "vault_bridge_route_profiles","solana_route","additional_solana_routes","storage_commitment_activations",
+            "fastswap_bootstrap","fast_lane_asset_rules","fast_lane_holder_permits","revoked_fast_lane_holder_permits",
+            "fastswap_policy_snapshots","fastpay_retirement","fastpay_recovery_committees"] {
+            assert!(marker.pending.values().any(|v|v==kind), "pending inventory must match {kind}");
+        }
+    }
     let store = NodeStore::new(&first);
     let tip = store.read_chain_tip().unwrap().height;
     let input = store.read_ledger().unwrap().owned_objects[0].clone();
@@ -512,7 +576,7 @@ fn exercise_epoch_mode(
         }
         let batch_file = first.join("keyed-fee.batch.json");
         // The governance receipt: its id, whether it is accepted, and its code if not.
-        let governance = if anchor == Anchor::Transparent {
+        let governance = if matches!(anchor, Anchor::Transparent | Anchor::Switch(_)) {
             let batch = postfiat_mempool_dag::build_transaction_batch(
                 &mempool_batch_domain(&genesis),
                 vec![],
@@ -713,6 +777,16 @@ fn exercise_epoch_mode(
                 data_dir: dir.clone(),
             })
             .unwrap();
+            if matches!(anchor, Anchor::Switch(_)) {
+                let proof = create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+                    data_dir:dir.clone(),from_height:1,to_height:tip+1,
+                    output_file:dir.join("handoff.json"),archive_uri:None,overwrite:false,
+                }).unwrap();
+                let checkpoint = build_history_checkpoint_state(&store,tip+1,&proof).unwrap();
+                assert_eq!(checkpoint.checkpoint_state_root, verified.state_root);
+                assert_eq!(checkpoint.governance, store.read_governance().unwrap());
+                assert_eq!(checkpoint.ledger, ledger);
+            }
             let root = crate::keyed_ledger::full_root(&ledger).unwrap();
             results.push((receipts, ledger.clone(), root));
             crate::keyed_ledger::forget_test_parent(dir).unwrap();

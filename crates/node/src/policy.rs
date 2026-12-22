@@ -270,6 +270,12 @@ impl Statement {
     }
 }
 
+fn inclusion_height(kind: &str) -> bool {
+    postfiat_types::solana_exit::is_decision(kind, true)
+        || postfiat_types::external_lane_release_cap_amendment_lane(kind).is_some()
+        || postfiat_types::external_lane_committee_amendment_parts(kind).is_some()
+}
+
 fn actions(b: &mut GovernanceActionBatch) -> impl Iterator<Item = &mut GovernanceAmendment> {
     b.amendments
         .iter_mut()
@@ -291,7 +297,31 @@ fn terms(g: &Genesis, b: &GovernanceActionBatch) -> io::Result<String> {
     let mut body = b.clone();
     body.validator_decision_v2 = None;
     body.batch_id.clear();
+    for r in &mut body.storage_commitment_activations {
+        r.activation_id.clear();
+        r.authorization_amendment_id.clear();
+        r.scheduling_block_height = 0;
+        r.pre_activation_finalized_height = 0;
+        r.pre_activation_block_hash.clear();
+        r.pre_activation_state_root.clear();
+        r.pre_activation_ordered_count = 0;
+        r.pre_activation_ordered_accumulator.clear();
+    }
+    for r in &mut body.storage_commitment_cancellations {
+        r.cancellation_id.clear();
+        r.authorization_amendment_id.clear();
+        r.cancellation_height = 0;
+    }
+    let storage = !body.storage_commitment_activations.is_empty()
+        || !body.storage_commitment_cancellations.is_empty();
     for a in actions(&mut body) {
+        if storage {
+            a.kind.clear();
+            a.value = 0;
+        }
+        if inclusion_height(&a.kind) {
+            a.activation_height = 0;
+        }
         a.amendment_id.clear();
         a.instance_id.clear();
         a.proposal_id.clear();
@@ -309,6 +339,29 @@ fn terms(g: &Genesis, b: &GovernanceActionBatch) -> io::Result<String> {
         b"postfiat.policy.terms.v2",
         &serde_json::to_vec(&body)?,
     ])))
+}
+
+// A reference can only be spent on a dismissal or a fresh action in its
+// own family. Membership and roster rows have no reissue path in this mode.
+fn reissue(source: &str, b: &GovernanceActionBatch) -> bool {
+    let account = b.root_approval.as_ref();
+    match source {
+        "scheduled_lane_control" => account.is_some_and(|a| a.lane_control.is_some()),
+        "account_parameters" => account.is_some_and(|a| a.successor.is_some()),
+        "everyday_retirement_height" => account.is_some_and(|a| a.retire_everyday_at.is_some()),
+        "storage_commitment_activations" => b.storage_commitment_activations.len() == 1,
+        "vault_bridge_route_profiles" => b.vault_bridge_route_profile_activations.len() == 1,
+        "fastswap_bootstrap" | "fastswap_policy_snapshots" => b.fastswap_bootstraps.len() == 1,
+        "fastpay_recovery_committees" | "fastpay_retirement" => {
+            b.fastpay_recovery_bootstraps.len() == 1
+        }
+        "amendments" => {
+            b.amendments.len() == 1
+                && b.storage_commitment_activations.is_empty()
+                && b.storage_commitment_cancellations.is_empty()
+        }
+        _ => false,
+    }
 }
 
 pub fn statement(
@@ -351,7 +404,13 @@ pub fn statement(
                 GOVERNANCE_KIND_AUTHORITY_MODE | GOVERNANCE_KIND_VALIDATOR_SET
             )
         })
-        || handoff_count(b) != 1
+        || (!dismissal(b) && handoff_count(b) != 1)
+        || v.reference.as_ref().is_some_and(|id| {
+            s.policy_cutover
+                .as_ref()
+                .and_then(|c| c.pending.get(id))
+                .is_none_or(|source| !dismissal(b) && !reissue(source, b))
+        })
     {
         return Err(invalid_data(
             "invalid policy decision scope, ancestor, nonce or window",
@@ -387,6 +446,96 @@ fn handoff_count(b: &GovernanceActionBatch) -> usize {
         - b.storage_commitment_cancellations.len()
 }
 
+pub fn batch_id(g: &Genesis, b: &GovernanceActionBatch) -> io::Result<String> {
+    let mut body = b.clone();
+    body.batch_id.clear();
+    consensus_artifacts::chain_bound_action_batch_id(
+        g,
+        "postfiat.policy.batch.v2",
+        "governance",
+        &body,
+    )
+}
+
+pub(super) fn dismissal(b: &GovernanceActionBatch) -> bool {
+    b.validator_decision_v2
+        .as_ref()
+        .is_some_and(|v| v.reference.is_some())
+        && crate::cobalt_handoff::governance_batch_action_count(b) == 0
+        && b.root_approval.is_none()
+}
+
+/// Reconstruct all fields that depend on inclusion or the selected voters.
+/// For storage, supply the freshly verified migration snapshot of S-1.
+pub fn assemble(
+    g: &Genesis,
+    s: &GovernanceState,
+    mut b: GovernanceActionBatch,
+    h: u64,
+    parent: &str,
+    votes: Vec<Approval>,
+) -> io::Result<GovernanceActionBatch> {
+    let epoch = cobalt_authority::effective_epoch(g, s, h).map_err(invalid_data)?;
+    let support = statement(g, s, &b, h, parent)?.verify(&epoch, &votes)?;
+    b.validator_decision_v2.as_mut().unwrap().approvals = votes;
+    if let [r] = b.storage_commitment_activations.as_mut_slice() {
+        r.scheduling_block_height = h;
+        r.pre_activation_finalized_height = h - 1;
+        r.pre_activation_block_hash = parent.to_owned();
+        r.activation_id = r.expected_activation_id().map_err(invalid_data)?;
+        let a = b
+            .amendments
+            .first_mut()
+            .ok_or_else(|| invalid_data("missing storage action"))?;
+        a.kind = r.authorization_kind();
+        a.value = u32::try_from(r.activation_height).map_err(invalid_data)?;
+    }
+    if let [r] = b.storage_commitment_cancellations.as_mut_slice() {
+        r.cancellation_height = h;
+        r.cancellation_id = r.expected_cancellation_id().map_err(invalid_data)?;
+        let a = b
+            .amendments
+            .first_mut()
+            .ok_or_else(|| invalid_data("missing storage cancellation"))?;
+        a.kind = r.authorization_kind();
+        a.value = u32::try_from(h).map_err(invalid_data)?;
+    }
+    let config = EssentialSubsetConfig {
+        validators: active_validator_ids(s)?,
+        quorum: support.len(),
+    };
+    for a in actions(&mut b) {
+        let activation_height = if inclusion_height(&a.kind) {
+            h
+        } else {
+            a.activation_height
+        };
+        *a = ratify_governance_amendment_with_lifecycle(
+            &cobalt_domain(g),
+            &config,
+            &a.kind,
+            a.value,
+            support.clone(),
+            GovernanceAmendmentLifecycle {
+                activation_height,
+                veto_until_height: a.veto_until_height,
+                paused: a.paused,
+            },
+        )
+        .map_err(invalid_data)?;
+    }
+    if let [a] = b.amendments.as_slice() {
+        for r in &mut b.storage_commitment_activations {
+            r.authorization_amendment_id = a.amendment_id.clone();
+        }
+        for r in &mut b.storage_commitment_cancellations {
+            r.authorization_amendment_id = a.amendment_id.clone();
+        }
+    }
+    b.batch_id = batch_id(g, &b)?;
+    Ok(b)
+}
+
 pub(super) fn verify(
     g: &Genesis,
     s: &GovernanceState,
@@ -395,25 +544,24 @@ pub(super) fn verify(
     parent: &str,
     registry: &ValidatorRegistry,
 ) -> io::Result<()> {
-    let statement = statement(g, s, b, h, parent)?;
-    let v = b.validator_decision_v2.as_ref().unwrap();
-    let epoch = cobalt_authority::effective_epoch(g, s, h).map_err(invalid_data)?;
-    let support = statement.verify(&epoch, &v.approvals)?;
-    let mut checked = b.clone();
-    for a in actions(&mut checked) {
-        if a.quorum != support.len()
-            || a.support.len() != support.len()
-            || support.iter().any(|id| !a.support.contains(id))
-            || !a.signed_authorizations.is_empty()
-            || a.validators != active_validator_ids(s)?
-            || matches!(
-                a.kind.as_str(),
-                GOVERNANCE_KIND_AUTHORITY_MODE | GOVERNANCE_KIND_VALIDATOR_SET
-            )
+    let v = b
+        .validator_decision_v2
+        .as_ref()
+        .ok_or_else(|| invalid_data("missing validator decision"))?;
+    if assemble(g, s, b.clone(), h, parent, v.approvals.clone())? != *b {
+        return Err(invalid_data(
+            "policy action differs from signed terms or derived evidence",
+        ));
+    }
+    let domain = cobalt_domain(g);
+    for a in &b.amendments {
+        use postfiat_consensus_cobalt::{validate_signing_kind, AmendmentTiming};
+        if validate_signing_kind(&domain, &a.kind, a.activation_height).map_err(invalid_data)?
+            == AmendmentTiming::ValueHeight
+            && a.value != 0
+            && u64::from(a.value) <= h
         {
-            return Err(invalid_data(
-                "policy evidence must match the verified voters",
-            ));
+            return Err(invalid_data("elapsed policy schedule"));
         }
     }
     consensus_artifacts::verify_policy(g, s, registry, b, h, true)

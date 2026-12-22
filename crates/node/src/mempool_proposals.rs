@@ -5810,6 +5810,13 @@ fn build_transparent_batch_proposal(
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    crate::policy_cutover::project(
+        &genesis,
+        &mut governance,
+        &mut ledger,
+        chain_tip.height.saturating_add(1),
+        &chain_tip.block_hash,
+    );
     crate::state_commitment::checkpoint_nav_parent(
         &store,
         &chain_tip,
@@ -5902,6 +5909,13 @@ fn build_governance_batch_proposal(
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    crate::policy_cutover::project(
+        &genesis,
+        &mut governance,
+        &mut ledger,
+        chain_tip.height.saturating_add(1),
+        &chain_tip.block_hash,
+    );
     crate::state_commitment::checkpoint_nav_parent(
         &store,
         &chain_tip,
@@ -5967,6 +5981,7 @@ fn build_governance_batch_proposal(
         &fastpay_pre_state_effects,
         block_height,
         false,
+        &parent_hash,
         decision,
     )?;
     let (proposed_ordered_batches, ordered_history) =
@@ -6044,6 +6059,13 @@ fn build_shielded_batch_proposal_with_timings(
 
     let stage_start = std::time::Instant::now();
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    crate::policy_cutover::project(
+        &genesis,
+        &mut governance,
+        &mut ledger,
+        chain_tip.height.saturating_add(1),
+        &chain_tip.block_hash,
+    );
     let block_height = chain_tip
         .height
         .checked_add(1)

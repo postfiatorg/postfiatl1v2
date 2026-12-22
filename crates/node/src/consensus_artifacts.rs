@@ -3379,6 +3379,12 @@ pub fn verify_governance_action_batch_id(
         verify_governance_amendment_evidence(genesis, &activation.amendment)?;
     }
     verify_storage_commitment_action_bindings(genesis, batch)?;
+    if batch.validator_decision_v2.is_some() {
+        if batch.batch_id != crate::policy::batch_id(genesis, batch)? {
+            return Err(invalid_data("policy batch id mismatch"));
+        }
+        return Ok(());
+    }
     if batch.amendments.is_empty()
         && batch.validator_registry_updates.is_empty()
         && batch.cobalt_authority_transitions.is_empty()
@@ -3542,6 +3548,9 @@ pub(super) fn verify_archived_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    if batch.validator_decision_v2.is_some() {
+        return verify_governance_action_batch_id(genesis, batch);
+    }
     if batch.validator_change.is_some() {
         return verify_validator_change_id(genesis, batch);
     }

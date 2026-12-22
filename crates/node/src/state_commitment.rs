@@ -1671,6 +1671,13 @@ pub(super) fn append_governance_state(
             );
         }
     }
+    if let Some(c) = &governance.policy_cutover {
+        append_canonical_bytes_commitment(
+            bytes,
+            "policy_cutover.v2",
+            &serde_json::to_vec(c).expect("cutover serializes"),
+        );
+    }
     if let Some(history) = &governance.decision_history_v1 {
         append_canonical_bytes_commitment(
             bytes,

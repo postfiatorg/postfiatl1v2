@@ -2846,6 +2846,7 @@ fn apply_governance_batch_internal(
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
+    crate::policy_cutover::project(&genesis,&mut governance,&mut ledger,chain_tip.height.saturating_add(1),&chain_tip.block_hash);
     let block_height = chain_tip
         .height
         .checked_add(1)
@@ -2932,7 +2933,7 @@ fn apply_governance_batch_internal(
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
     ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
     ensure_asset_orchard_sound_circuits_v1_activation_earlier(&genesis, &governance, &batch)?;
-    let receipts = crate::account_direct::governance(&genesis, &mut ledger, &shielded, &mut governance, &batch, verified_registry.as_ref(), &fastpay_pre_state_effects, block_height, false, decision)?;
+    let receipts = crate::account_direct::governance(&genesis, &mut ledger, &shielded, &mut governance, &batch, verified_registry.as_ref(), &fastpay_pre_state_effects, block_height, false, &parent_hash,decision)?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,
