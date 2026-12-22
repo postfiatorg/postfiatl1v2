@@ -535,17 +535,23 @@ pub(super) fn record(
     b: &GovernanceActionBatch,
     h: u64,
 ) -> Result<(), String> {
-    // A renewal has its own monotonic route epoch. Never consume the nonce
+    // Route epochs and pending packet hashes provide replay protection. Preserve the nonce
     // of an outstanding offline decision, including the disable action.
-    if crate::policy::renews(b) {
+    if crate::policy::automatic(b) {
         return Ok(());
     }
     if crate::policy::disables(b) {
-        state
+        let marker = state
             .policy_cutover
             .as_mut()
-            .ok_or("missing policy marker")?
-            .renewal_disabled = true;
+            .ok_or("missing policy marker")?;
+        if b.validator_decision_v2.as_ref().unwrap().route_action
+            == Some(postfiat_types::RouteAction::DisablePayouts)
+        {
+            marker.payouts_disabled = true;
+        } else {
+            marker.renewal_disabled = true;
+        }
     }
     let nonce = state
         .profile_governance_nonce
@@ -1311,6 +1317,41 @@ mod tests {
             domain_id: "fixture".into(),
             paused: true,
         }));
+        for action in [
+            postfiat_types::RouteAction::DisablePayouts,
+            postfiat_types::RouteAction::DisableRenewal,
+        ] {
+            let mut disable = batch.clone();
+            disable.root_approval = None;
+            disable.validator_decision_v2.as_mut().unwrap().route_action = Some(action.clone());
+            let disable = signed(disable);
+            let mut other = state.clone();
+            let permit = verify_at(&g, &other, &reg, &disable, 11, &parent).unwrap();
+            let receipts = crate::execution_actions::execute_authorized_governance(
+                &mut other,
+                None,
+                Some(&g),
+                &disable,
+                11,
+                false,
+                &[],
+                Some(&reg),
+                &parent,
+                permit,
+            );
+            assert_eq!(receipts.len(), 1);
+            assert!(receipts[0].accepted);
+            let marker = other.policy_cutover.as_ref().unwrap();
+            assert_eq!(
+                marker.payouts_disabled,
+                action == postfiat_types::RouteAction::DisablePayouts
+            );
+            assert_eq!(
+                marker.renewal_disabled,
+                action == postfiat_types::RouteAction::DisableRenewal
+            );
+            assert_eq!(other.profile_governance_nonce, 1);
+        }
         let mut pause = signed(control.clone());
         assert_eq!(
             crate::cobalt_handoff::governance_batch_expected_receipt_count(&pause),

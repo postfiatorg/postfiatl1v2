@@ -2732,7 +2732,7 @@ fn execute_governance_actions(
         if crate::policy::disables(batch) {
             return vec![Receipt::accepted(
                 batch.batch_id.clone(),
-                "automatic renewal disabled",
+                "automatic Solana action disabled",
             )];
         }
         if crate::policy::dismissal(batch) {

@@ -12,10 +12,14 @@ fn successor(old: &Profile, source: &SolanaRoutePins, first: u64) -> io::Result<
     let pins = next.solana.as_mut().ok_or_else(bad)?;
     let safety = pins.safety.as_mut().ok_or_else(bad)?;
     let witness = source.safety.as_ref().ok_or_else(bad)?;
+    // The full target bank opens both commitments independently. Neither
+    // case accepts a partial transition through a skipped epoch.
     if old.route_id != SOLANA_USDC_ROUTE
         || first <= old.activation_height
-        || first >= old.expires_at_height
-        || pins.anchor.epoch.checked_add(1) != Some(source.anchor.epoch)
+        || !matches!(
+            source.anchor.epoch.checked_sub(pins.anchor.epoch),
+            Some(1 | 2)
+        )
         || source.anchor_slot <= pins.anchor_slot
         || source.slot_epoch(source.anchor_slot) != Some(source.anchor.epoch)
         || source.slot_epoch(source.anchor_slot - 1) == Some(source.anchor.epoch)
@@ -26,7 +30,7 @@ fn successor(old: &Profile, source: &SolanaRoutePins, first: u64) -> io::Result<
     }
     next.route_epoch = old.route_epoch.checked_add(1).ok_or_else(bad)?;
     next.activation_height = first;
-    next.expires_at_height = first.checked_add(4096).ok_or_else(bad)?;
+    next.expires_at_height = first.checked_add(8192).ok_or_else(bad)?;
     pins.anchor_slot = source.anchor_slot;
     pins.anchor.epoch = source.anchor.epoch;
     pins.anchor
@@ -46,6 +50,51 @@ fn successor(old: &Profile, source: &SolanaRoutePins, first: u64) -> io::Result<
     Ok(next)
 }
 
+/// Partition eligible heights into disjoint windows. A timer may join the
+/// current window at any height. Near a boundary the collector can request
+/// the next window from a seat one block behind.
+pub fn boundary(base: u64, width: u64, next: u64, requested: Option<u64>) -> io::Result<u64> {
+    let bad = || invalid_data("outside automatic signing window");
+    let height = requested.unwrap_or(next);
+    if width == 0 || height < base || height > next.saturating_add(1) {
+        return Err(bad());
+    }
+    let first = height - (height - base) % width;
+    if requested.is_some_and(|r| r != first) || next.saturating_sub(first) >= width {
+        return Err(bad());
+    }
+    Ok(first)
+}
+
+pub fn first(s: &GovernanceState, next: u64, requested: Option<u64>) -> io::Result<u64> {
+    let r = current(s)?;
+    let window = r
+        .profile
+        .solana
+        .as_ref()
+        .and_then(|p| p.safety.as_ref())
+        .ok_or_else(|| invalid_data("missing safety"))?
+        .window_blocks;
+    let base = r
+        .authorized_height
+        .checked_add(window)
+        .ok_or_else(|| invalid_data("renewal height overflow"))?;
+    let switched = s
+        .policy_cutover
+        .as_ref()
+        .and_then(|c| c.height.checked_add(1))
+        .ok_or_else(|| invalid_data("automatic renewal unavailable"))?;
+    boundary(base.max(switched), window.min(64), next, requested)
+}
+
+fn current(s: &GovernanceState) -> io::Result<&postfiat_types::VaultBridgeRouteProfileRecordV1> {
+    s.vault_bridge_route_profiles
+        .iter()
+        .filter(|r| r.profile.route_id == SOLANA_USDC_ROUTE && r.profile.solana.is_some())
+        .max_by_key(|r| r.profile.route_epoch)
+        .ok_or_else(|| invalid_data("no current Solana route"))
+}
+
 pub fn prepare(
     g: &Genesis,
     s: &GovernanceState,
@@ -57,20 +106,14 @@ pub fn prepare(
         .as_ref()
         .filter(|c| !c.renewal_disabled)
         .ok_or_else(|| invalid_data("automatic renewal unavailable"))?;
-    let current = s
-        .vault_bridge_route_profiles
-        .iter()
-        .filter(|r| r.profile.route_id == SOLANA_USDC_ROUTE && r.profile.solana.is_some())
-        .max_by_key(|r| r.profile.route_epoch)
-        .ok_or_else(|| invalid_data("no current Solana route"))?;
+    self::first(s, first, Some(first))?;
+    let current = current(s)?;
     let profile = successor(&current.profile, source, first)?;
     let window = source.safety.as_ref().unwrap().window_blocks;
     let last = first
         .checked_add(window.min(64) - 1)
         .ok_or_else(|| invalid_data("renewal height overflow"))?;
-    if first.saturating_sub(current.authorized_height) < window
-        || last >= current.profile.expires_at_height
-    {
+    if last >= current.profile.expires_at_height {
         return Err(invalid_data("outside Solana renewal window"));
     }
     postfiat_execution::verify_solana_anchor(source, &g.chain_id, first).map_err(invalid_data)?;
@@ -113,15 +156,17 @@ pub(crate) fn validate(
     g: &Genesis,
     s: &GovernanceState,
     b: &GovernanceActionBatch,
-    height: u64,
 ) -> io::Result<()> {
     let v = b.validator_decision_v2.as_ref().unwrap();
     let bad = || invalid_data("expected one exact Solana route action");
     let mut expected = if disables(b) {
-        if s.policy_cutover.as_ref().is_none_or(|c| c.renewal_disabled)
-            || v.reference.is_some()
-            || v.bridge_control.is_some()
-        {
+        let c = s.policy_cutover.as_ref().ok_or_else(bad)?;
+        let disabled = if v.route_action == Some(RouteAction::DisablePayouts) {
+            c.payouts_disabled
+        } else {
+            c.renewal_disabled
+        };
+        if disabled || v.reference.is_some() || v.bridge_control.is_some() {
             return Err(bad());
         }
         let mut empty = GovernanceActionBatch::new("", vec![]);
@@ -136,7 +181,7 @@ pub(crate) fn validate(
         // derived fields may differ between the draft and the signed batch.
         let row = &mut exact.vault_bridge_route_profile_activations[0];
         a.validate().map_err(invalid_data)?;
-        if a.amendment.veto_until_height != 0 || !(v.first..=v.last).contains(&height) {
+        if a.amendment.veto_until_height != 0 {
             return Err(bad());
         }
         row.amendment.clone_from(&a.amendment);
@@ -153,4 +198,17 @@ pub(crate) fn validate(
         return Err(bad());
     }
     Ok(())
+}
+
+#[test]
+fn disjoint_windows_tolerate_skew_and_retry() {
+    let base = 5431 + 1440;
+    assert!(boundary(base, 64, base - 1, None).is_err());
+    assert_eq!(boundary(base, 64, base - 1, Some(base)).unwrap(), base);
+    for h in base..base + 64 {
+        assert_eq!(boundary(base, 64, h, None).unwrap(), base);
+    }
+    assert!(boundary(base, 64, base + 64, Some(base)).is_err());
+    assert!(boundary(base, 64, base + 64, Some(base + 1)).is_err());
+    assert_eq!(boundary(base, 64, base + 64, None).unwrap(), base + 64);
 }

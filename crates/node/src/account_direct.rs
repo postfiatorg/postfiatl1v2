@@ -226,12 +226,21 @@ pub(super) fn governance(
                         }
                         return Ok(receipts);
                     }
-                    if batch.validator_decision_v2.is_some()
-                        && (receipts.len() != 1 || !receipts[0].accepted)
-                    {
-                        return Err(crate::invalid_data(format!(
-                            "policy execution refused: {receipts:?}"
-                        )));
+                    if let Some(decision) = &batch.validator_decision_v2 {
+                        let expected = match decision.route_action {
+                            Some(postfiat_types::RouteAction::RecordPayouts) => {
+                                batch.amendments.len()
+                            }
+                            _ => 1,
+                        };
+                        if expected == 0
+                            || receipts.len() != expected
+                            || receipts.iter().any(|r| !r.accepted)
+                        {
+                            return Err(crate::invalid_data(format!(
+                                "policy execution refused: {receipts:?}"
+                            )));
+                        }
                     }
                     Ok(receipts)
                 },

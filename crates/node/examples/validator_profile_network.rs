@@ -154,7 +154,7 @@ fn main() -> Result<()> {
         root_accounts: true,
         fastpay_compact_filings: false,
     };
-    for height in 1..=15 {
+    for height in 1..=12 {
         let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)?.batch;
         write(dir, &format!("heartbeat-{height}.json"), &batch)?;
     }
@@ -310,6 +310,7 @@ fn main() -> Result<()> {
         let mut first = solana::prepare(dir, &g, &chain, &names, 8)?;
         approve(&mut first, 3, 8)?;
         write(dir, "first.json", &first)?;
+        solana::timers(dir, &g, &first)?;
         let route = &first.vault_bridge_route_profile_activations[0].profile;
         for index in 5..=7 {
             let mut pins = route.solana.clone().ok_or("missing Solana pins")?;

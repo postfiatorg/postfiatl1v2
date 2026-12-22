@@ -61,6 +61,7 @@ pub fn project(
         beacon_finality_states, solana_route, additional_solana_routes]);
     let mut c = PolicyCutover {
         renewal_disabled: false,
+        payouts_disabled: false,
         height: h,
         parent: parent.into(),
         pending: BTreeMap::new(),

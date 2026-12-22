@@ -1,20 +1,27 @@
 //! The signed record is independent of the proposer, voting subset and tip.
 use super::*;
 use postfiat_types::RouteAction;
+pub mod payout;
 pub mod renewal;
+pub const PAYOUT: &[u8] = b"postfiat.solana.paid.v1";
 pub const RENEWAL: &[u8] = b"postfiat.solana.renew.v1";
 
-pub(super) fn renews(b: &GovernanceActionBatch) -> bool {
+fn route(b: &GovernanceActionBatch) -> Option<&RouteAction> {
     b.validator_decision_v2
         .as_ref()
         .and_then(|v| v.route_action.as_ref())
-        == Some(&RouteAction::Renew)
+}
+pub fn automatic(b: &GovernanceActionBatch) -> bool {
+    matches!(
+        route(b),
+        Some(RouteAction::Renew | RouteAction::RecordPayouts)
+    )
 }
 pub(super) fn disables(b: &GovernanceActionBatch) -> bool {
-    b.validator_decision_v2
-        .as_ref()
-        .and_then(|v| v.route_action.as_ref())
-        == Some(&RouteAction::DisableRenewal)
+    matches!(
+        route(b),
+        Some(RouteAction::DisableRenewal | RouteAction::DisablePayouts)
+    )
 }
 use postfiat_types::validator_profile::{Approval, ValidatorEpoch, ACTIVE};
 
@@ -159,6 +166,8 @@ pub enum Action {
         binary: String,
         operator: String,
         timing: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery: Option<String>,
     },
 }
 
@@ -192,6 +201,28 @@ impl Statement {
         Ok(pins)
     }
 
+    pub fn release_seats(&self) -> io::Result<Vec<(String, String)>> {
+        Ok(self.pins()?.seats)
+    }
+
+    pub fn fingerprints(&self, seats: &[(String, String)]) -> io::Result<String> {
+        let pins = Pins {
+            chain: self.chain.clone(),
+            genesis: self.genesis.clone(),
+            switch: self.switch,
+            seats: seats.to_vec(),
+        };
+        if pins.digest()? != self.policy_keys || seats.is_empty() {
+            return Err(invalid_data("wrong release key table"));
+        }
+        use sha2::{Digest, Sha256};
+        Ok(seats
+            .iter()
+            .map(|(id, key)| format!("{id} {}", bytes_to_hex(&Sha256::digest(format!("{key}\n")))))
+            .collect::<Vec<_>>()
+            .join(", "))
+    }
+
     pub fn signing_key(&self, position: u16, id: &str) -> io::Result<Vec<u8>> {
         let pins = self.pins()?;
         let (_, key) = pins
@@ -208,6 +239,10 @@ impl Statement {
                 route_action: Some(RouteAction::Renew),
                 ..
             } => RENEWAL,
+            Action::Execute {
+                route_action: Some(RouteAction::RecordPayouts),
+                ..
+            } => PAYOUT,
             Action::Execute { .. } => POLICY,
             Action::Release { .. } => RELEASE,
         }
@@ -215,7 +250,14 @@ impl Statement {
 
     pub fn message(&self, position: u16, member: &str) -> io::Result<Vec<u8>> {
         if self.switch == 0
-            || self.ancestor_height >= self.switch
+            || (self.ancestor_height >= self.switch)
+                != matches!(
+                    self.action,
+                    Action::Release {
+                        recovery: Some(_),
+                        ..
+                    }
+                )
             || self.chain.is_empty()
             || member.is_empty()
         {
@@ -253,6 +295,8 @@ impl Statement {
                     None => 1,
                     Some(RouteAction::Renew) => 3,
                     Some(RouteAction::DisableRenewal) => 4,
+                    Some(RouteAction::RecordPayouts) => 5,
+                    Some(RouteAction::DisablePayouts) => 6,
                 });
                 out.extend(digest(terms)?);
                 out.push(u8::from(reference.is_some()));
@@ -267,8 +311,14 @@ impl Statement {
                 binary,
                 operator,
                 timing,
+                recovery,
             } => {
-                out.push(2);
+                if let Some(manifest) = recovery {
+                    out.push(7);
+                    out.extend(digest(manifest)?);
+                } else {
+                    out.push(2);
+                }
                 for pin in [source, binary, operator, timing] {
                     out.extend(digest(pin)?);
                 }
@@ -303,7 +353,7 @@ impl Statement {
             }
             postfiat_crypto_provider::signature::verify(
                 ACTIVE,
-                &hex_to_bytes(if self.context() == RENEWAL {
+                &hex_to_bytes(if matches!(self.context(), RENEWAL | PAYOUT) {
                     &member.vote_key
                 } else {
                     &pins.seats[usize::from(vote.position)].1
@@ -445,13 +495,15 @@ pub fn statement(
         None if height == switch => (parent, switch - 1),
         _ => return Err(invalid_data("missing finalized policy ancestor")),
     };
-    if v.route_action.is_some() {
-        renewal::validate(g, s, b, height)?;
+    match route(b) {
+        Some(RouteAction::RecordPayouts) => payout::validate(s, b)?,
+        Some(_) => renewal::validate(g, s, b)?,
+        None => {}
     }
     if v.ancestor != anchor
         || anchor_height != switch - 1
         || !(v.first..=v.last).contains(&height)
-        || (!renews(b) && s.profile_governance_nonce.checked_add(1) != Some(v.nonce))
+        || (!automatic(b) && s.profile_governance_nonce.checked_add(1) != Some(v.nonce))
         || matches!(bridge_control(b), Some(BridgeAction::Transfer(_)))
         || b.validator_change.is_some()
         || b.validator_decision_v1.is_some()
@@ -472,7 +524,7 @@ pub fn statement(
                 GOVERNANCE_KIND_AUTHORITY_MODE | GOVERNANCE_KIND_VALIDATOR_SET
             )
         })
-        || (!dismissal(b) && !disables(b) && handoff_count(b) != 1)
+        || (!dismissal(b) && route(b).is_none() && handoff_count(b) != 1)
         || v.reference.as_ref().is_some_and(|id| {
             s.policy_cutover
                 .as_ref()

@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     pub statement: Statement,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<(String, String)>,
     pub hash: Option<ChainHash>,
     pub payload: Option<policy::Terms>,
 }
@@ -24,18 +26,54 @@ pub(super) struct Decoded {
 impl Request {
     pub fn decode(&self, position: u16, member: &str) -> Result<Decoded> {
         let s = &self.statement;
-        let meaning=match (&s.action,&self.payload,self.hash){
-            (Action::Release{source,binary,operator,timing},None,None)=>format!(
-                "Approve the release for {} at height {} with source {source}, node {binary}, operator {operator} and timing {timing}.",s.chain,s.switch),
-            (Action::Execute{nonce,first,last,terms,route_action,reference},Some(t),Some(hash))=>{
-                if policy::digest_terms(hash,t)? != *terms || t.0.validator_decision_v2.is_some() {
+        let meaning = match (&s.action, &self.payload, self.hash) {
+            (
+                Action::Release {
+                    source,
+                    binary,
+                    operator,
+                    timing,
+                    recovery,
+                },
+                None,
+                None,
+            ) => {
+                let purpose = recovery.as_ref().map_or_else(
+                    || format!("release at height {}", s.switch),
+                    |digest| {
+                        format!(
+                            "recovery {digest} after checkpoint {} {}",
+                            s.ancestor_height, s.ancestor
+                        )
+                    },
+                );
+                format!("Approve the {purpose} for {} genesis {} roster {} decision key table {} ({}) with source {source}, node {binary}, operator {operator} and timing {timing}.",s.chain,s.genesis,s.roster,s.policy_keys,s.fingerprints(&self.seats)?)
+            }
+            (
+                Action::Execute {
+                    nonce,
+                    first,
+                    last,
+                    terms,
+                    route_action,
+                    reference,
+                },
+                Some(t),
+                Some(hash),
+            ) => {
+                if policy::digest_terms(hash, t)? != *terms || t.0.validator_decision_v2.is_some() {
                     return Err("decision digest and decoded terms must match".into());
                 }
-                let action=explain(t,route_action.as_ref(),reference.is_some())?;
-                let suffix=reference.as_ref().map_or(String::new(), |id| format!(" and consume pending record {id}"));
-                format!("On {} at heights {first} through {last}, {action}{suffix} (nonce {nonce}).",s.chain)
+                let action = explain(t, route_action.as_ref(), reference.is_some())?;
+                let suffix = reference.as_ref().map_or(String::new(), |id| {
+                    format!(" and consume pending record {id}")
+                });
+                format!(
+                    "On {} at heights {first} through {last}, {action}{suffix} (nonce {nonce}).",
+                    s.chain
+                )
             }
-            _=>return Err("request role and payload must match".into())
+            _ => return Err("request role and payload must match".into()),
         };
         Ok(Decoded {
             meaning,
@@ -83,16 +121,18 @@ fn explain(
             return Err("unsupported account request".into());
         }
         if let Some(h) = a.retire_everyday_at {
-            actions.push(format!("retire everyday keys at height {h}"));
+            let cancel = a.cancel_parameter_nonce.map_or(String::new(), |n| {
+                format!(" and cancel account parameter change {n}")
+            });
+            actions.push(format!("retire everyday keys at height {h}{cancel}"));
+        } else if a.cancel_parameter_nonce.is_some() {
+            return Err("cancellation requires a retirement height".into());
         }
         if let Some(p) = &a.successor {
             actions.push(format!(
                 "activate {} for everyday keys at height {}",
                 p.scheme, p.effective_height
             ));
-        }
-        if let Some(n) = a.cancel_parameter_nonce {
-            actions.push(format!("cancel account parameter change {n}"));
         }
         if let Some(l) = &a.lane_control {
             actions.push(match l {
@@ -149,14 +189,34 @@ fn explain(
     }
     if b.storage_commitment_activations.is_empty() && b.storage_commitment_cancellations.is_empty()
     {
-        for a in &b.amendments {
-            actions.push(format!(
-                "set {} to {} (activation {}, veto through {}, paused {})",
-                a.kind, a.value, a.activation_height, a.veto_until_height, a.paused
-            ));
+        if route == Some(&RouteAction::RecordPayouts) {
+            let mut rows = vec![];
+            for a in &b.amendments {
+                let p = postfiat_types::solana_exit::payout_fields(&a.kind)?;
+                if a.value != 1 || a.paused || a.veto_until_height != 0 || p.index != 0 {
+                    return Err("invalid payout".into());
+                }
+                rows.push(format!(
+                    "packet {} paid by {} at slot {}",
+                    p.packet_hash, p.signature_hex, p.slot
+                ));
+            }
+            if !rows.is_empty() {
+                actions.push(format!("record {}", rows.join(", ")));
+            }
+        } else {
+            for a in &b.amendments {
+                actions.push(format!(
+                    "set {} to {} (activation {}, veto through {}, paused {})",
+                    a.kind, a.value, a.activation_height, a.veto_until_height, a.paused
+                ));
+            }
         }
     } else if b.amendments.len() != 1 {
         return Err("require one storage authorization".into());
+    }
+    if route == Some(&RouteAction::DisablePayouts) {
+        actions.push("disable automatic Solana payout records".into());
     }
     if route == Some(&RouteAction::DisableRenewal) {
         actions.push("disable automatic Solana route renewal".into());
@@ -196,6 +256,6 @@ fn approval_examples_must_match() -> Result<()> {
         }
         count += 1;
     }
-    assert_eq!(count, 26);
+    assert_eq!(count, 29);
     Ok(())
 }

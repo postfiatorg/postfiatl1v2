@@ -102,3 +102,44 @@ pub(super) fn load_ranks(pins: &mut postfiat_types::SolanaRoutePins, index: usiz
     postfiat_execution::verify_solana_anchor(pins, "fixture", 4096)?;
     Ok(())
 }
+
+/// Preset heights for the isolated timer exercise. These directories only
+/// contain the public inputs read by the renewal path.
+pub(super) fn timers(dir: &Path, g: &Genesis, initial: &GovernanceActionBatch) -> Result<()> {
+    use postfiat_types::{ChainTipState, PolicyCutover, VaultBridgeRouteProfileRecordV1};
+    let mut s = g.initial_governance();
+    s.policy_cutover = Some(PolicyCutover {
+        height: 11,
+        parent: "ab".repeat(48),
+        pending: Default::default(),
+        renewal_disabled: false,
+        payouts_disabled: false,
+    });
+    let mut route = initial.vault_bridge_route_profile_activations[0].clone();
+    let pins = route.profile.solana.as_mut().unwrap();
+    pins.safety.as_mut().unwrap().window_blocks = 1440;
+    route.profile.expires_at_height = 20_000;
+    route.amendment.kind = postfiat_types::vault_bridge_route_amendment_kind(&route.profile)?;
+    let row = VaultBridgeRouteProfileRecordV1::new_for_replay(&route, 5431)?;
+    s.vault_bridge_route_profiles.push(row);
+    for h in [6869, 6870, 6871, 6934, 6935] {
+        let path = dir.join(format!("timer-{h}"));
+        fs::create_dir(&path)?;
+        let store = postfiat_storage::NodeStore::try_new(path)?;
+        store.write_genesis(g)?;
+        store.write_governance(&s)?;
+        store.write_chain_tip(&ChainTipState {
+            schema: "postfiat-chain-tip-v1".into(),
+            chain_id: g.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(g),
+            protocol_version: g.protocol_version,
+            height: h,
+            block_hash: format!("{h:096x}"),
+            state_root: "cd".repeat(48),
+            ordered_batch_count: h,
+            receipt_count: 0,
+            history_base_height: 0,
+        })?;
+    }
+    Ok(())
+}
