@@ -5,16 +5,16 @@
 
 ## BLUF
 
-This answers your morning handoff of 22 December with its addendum and the meeting of 21 December. Strongest finished result: my review of the four approval drafts #866 to #869 is posted. At the switch height every kind of block reaches the same state on every path, also after a restart and from a saved copy, and blocks before the switch replay as today; seven points have a test that fails on the top of the four drafts, and one of them stops the chain at the switch height. Your two speed changes #853 and #854 together bring a normal payment on 25 validators from 6.520 s to 4.449 s, so the 3.0 s target is still missed by 1.449 s. The week runner is built and tested on four local validators.
+This answers your morning handoff of 22 December with its addendum and the meeting of 21 December. My review of the four approval drafts #866 to #869 is posted. At the switch height every kind of block reaches the same state on every path, also after a restart and from a saved copy, and blocks before the switch replay as today; seven points have a test that fails on the top of the four drafts, and one of them stops the chain at the switch height. Your two speed changes #853 and #854 together bring a normal payment on 25 validators from 6.520 s to 4.449 s, so the 3.0 s target is still missed by 1.449 s. The week runner is built and tested on four local validators.
 
 | # | Work | Part on the map | State | What it needs next |
 |---|---|---|---|---|
 | 1 | Review of #866 to #869 | `consensus`, `execution-and-state`, `fastpay`, `solana-bridge`, `networking`, `validator-service` | posted as four reviews; tests offered, not pushed | you: the seven points; your word on the tests as a pull request |
-| 2 | Normal payment on 25 validators with #853 and #854 | `consensus`, `networking`; payment performance | measured; results in [#877](https://github.com/postfiatorg/postfiatl1v2/pull/877), {{877}} | me: the round time next |
-| 3 | The 25-machine rig against your 14 core functions, and the week runner | `release-and-ops`, `consensus`, `fastpay`, `validator-service`; production readiness | comment on private pull request 18 posted; runner {{WEEK}} | you: the start of the week |
-| 4 | Main's checks | `bridge-core`, `release-and-ops` | [#873](https://github.com/postfiatorg/postfiatl1v2/pull/873) merged (`0418f0bea`); [#876](https://github.com/postfiatorg/postfiatl1v2/pull/876) {{876}} | me: merge #876; {{MAIN}} |
+| 2 | Normal payment on 25 validators with #853 and #854 | `consensus`, `networking`; payment performance | measured; results in [#877](https://github.com/postfiatorg/postfiatl1v2/pull/877), open, one check runs again | me: the round time next |
+| 3 | The 25-machine rig against your 14 core functions, and the week runner | `release-and-ops`, `consensus`, `fastpay`, `validator-service`; production readiness | comment on private pull request 18 posted; runner built and tested on four local validators, the week not started | you: when the week starts |
+| 4 | Main's checks | `bridge-core`, `release-and-ops` | [#873](https://github.com/postfiatorg/postfiatl1v2/pull/873) merged (`0418f0bea`); [#876](https://github.com/postfiatorg/postfiatl1v2/pull/876) all checks green, not merged yet | me: merge #876, then main is green |
 | 5 | The Task Node on the new chain | none | account switched, two tasks, one proof sent | the Task Node's check of the proofs |
-| 6 | Your two questions (one seat, key backups) | `release-and-ops` | no record found on my side | none |
+| 6 | Your two questions from this morning | `release-and-ops` | no record found on my side, details in the private note | none |
 
 ## Current state
 
@@ -42,7 +42,7 @@ Also in the reviews: one missing test on #868 (the last block of a renewal windo
 
 ### 2. `consensus`, `networking`: the normal payment with #853 and #854 on 25 validators (payment performance)
 
-Task: `task_7ec1bab748dfe7f5c1733ac2d9ccdd06`. Results: [#877](https://github.com/postfiatorg/postfiatl1v2/pull/877) (status page, tracker row, run files), {{877}}. The numbers are also on [#853](https://github.com/postfiatorg/postfiatl1v2/pull/853#issuecomment-7950045821) and [#854](https://github.com/postfiatorg/postfiatl1v2/pull/854#issuecomment-7950046372).
+Task: `task_7ec1bab748dfe7f5c1733ac2d9ccdd06`. Results: [#877](https://github.com/postfiatorg/postfiatl1v2/pull/877) (status page, tracker row, run files). It is open: `rust-supply-chain` is red for the advisory as on main, and one test that failed at random runs again. I merge it when the rest is green. The numbers are also on [#853](https://github.com/postfiatorg/postfiatl1v2/pull/853#issuecomment-7950045821) and [#854](https://github.com/postfiatorg/postfiatl1v2/pull/854#issuecomment-7950046372).
 
 25 rented machines on three continents, one validator each, session copies on, builds from main `85c307b17`, client beside the proxy, one payment at a time. All 125 payments confirmed.
 
@@ -61,7 +61,7 @@ Task: `task_7ec1bab748dfe7f5c1733ac2d9ccdd06`. Results: [#877](https://github.co
 
 Task: none. My answer on your 14 core functions is the comment on private pull request 18. On 25 machines the rig runs normal and fast payments with wrap and unwrap, checks agreement at chosen heights and restarts a validator between series. Five of the 14 run in part; nine need a new driver.
 
-The week runner sends both payment kinds by itself, restarts a validator under traffic, checks that all validators agree and stops traffic on a disagreement. It is built and tested on four local validators only. Its first test gave one finding; that finding is in a private note in the private repository. A second test ran 25 minutes with both payment kinds: all 150 normal and 125 fast payments confirmed, a restarted validator caught up in 14 s, and a simulated disagreement stopped traffic. Nothing was rented for it. {{WEEK}}
+The week runner sends both payment kinds by itself, restarts a validator under traffic, checks that all validators agree and stops traffic on a disagreement. It is built and tested on four local validators only. Its first test gave one finding; that finding is in a private note in the private repository. A second test ran 25 minutes with both payment kinds: all 150 normal and 125 fast payments confirmed, a restarted validator caught up in 14 s, and a simulated disagreement stopped traffic. Nothing was rented for it. The week on 25 machines has not started.
 
 Not proven: the runner on 25 machines, a mixed rate there, the rental timer, deletion by the server's own job, a server reboot, a week.
 
@@ -70,10 +70,10 @@ Not proven: the runner on 25 machines, a mixed rate there, the rental timer, del
 Task: none. Main had three red checks this morning.
 
 - [#873](https://github.com/postfiatorg/postfiatl1v2/pull/873) records the lane export identity again after #856 and #871; merged 11:48 UTC as `0418f0bea`. Main's identity check passes on `0418f0bea`: committed and rebuilt are the same (ELF SHA-256 `ac028ed8…3427`, key `0x008330d8…b639`). The merge installs nothing.
-- `python-sdk` only needed a second run.
-- `rust-supply-chain` fails on main and on every pull request since the advisory RUSTSEC-2026-0707 on `fips204` before 0.5.2 came into the database. [#876](https://github.com/postfiatorg/postfiatl1v2/pull/876) moves the test reference and the shielded prover to 0.5.2: four files, only the version and checksum, both checksums the real crates.io ones. Related tests passed on our build server with 0.5.2 (26 crypto provider, 12 privacy, 16 prover, 47 node). The lane export program does not use this library, so its identity does not move. {{876}}
+- `python-sdk` failed once on a toolchain download and passes since.
+- `rust-supply-chain` fails on main and on every pull request since the advisory RUSTSEC-2026-0707 on `fips204` before 0.5.2 came into the database. [#876](https://github.com/postfiatorg/postfiatl1v2/pull/876) moves the test reference and the shielded prover to 0.5.2: four files, only the version and checksum, both checksums the real crates.io ones. Related tests passed on our build server with 0.5.2 (26 crypto provider, 12 privacy, 16 prover, 47 node). The lane export program does not use this library, so its identity does not move. All checks passed at `2e693594e` (19 passed, 1 skipped). Not merged yet.
 - A private note on this advisory is in the private repository.
-- {{MAIN}}
+- Main at `0418f0bea`: `rust-supply-chain` is the one red check, until #876 is merged.
 
 ### 5. The Task Node on the new chain
 
@@ -81,13 +81,13 @@ Task: none. As asked in the meeting, my account `donravle` is switched to the ne
 
 ### 6. Your two questions
 
-In our December journal, launch documents and meeting notes I found no record of why the chain was launched with one seat. I found no record of anyone backing up or restoring a signing key for any of the six live validators; the backup steps I found cover chain checkpoints only. What our records show is in a private note in the private repository.
+For both questions I found no record on my side. What our records show is in a private note in the private repository.
 
 ## Next decision or action
 
 Mine, in order:
 
-1. The week on 25 machines: {{WEEK}}
+1. The week on 25 machines: a rehearsal of one hour on the 25 machines first, then the start.
 2. The missing drivers, in the order of my comment on private pull request 18.
 3. The review tests as a pull request on top of #869, if you want them.
 4. The round time, as the next speed work.
@@ -95,7 +95,7 @@ Mine, in order:
 
 Questions for you:
 
-1. The start of the week on 25 machines (22 Dec).
+1. When the week on 25 machines starts: tonight on today's main, or after the work on the finding in the private note, which is my lean (22 Dec).
 2. Do you want the review tests as a pull request on top of your drafts (22 Dec)?
 3. Your record of 21 December gives me small bridge tests with real USDC. I can test only the chain side without real money. Can you make the small real transfers (22 Dec)?
 4. Can the week run on your Vultr account (21 Dec)?
@@ -123,4 +123,4 @@ Still open from before: the submission limit per account and "stored at the prox
 
 ## On the map
 
-{{MAP}}
+Checked at 13:42 UTC on the map run from its repository, because the older live address does not answer. Your pull requests #866 to #869, #853, #854, #856 and #871 show with their parts. #873, #876 and #877 are from today and are not in the feed yet. Today's two tasks are on the new chain. The local map has no Task Node records, so I could not check them against their parts there.
