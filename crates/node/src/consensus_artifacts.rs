@@ -2933,6 +2933,7 @@ pub fn build_governance_action_batch_with_fastswap_bootstraps(
         root_approval: None,
         validator_change: None,
         profile_approval: None,
+        validator_decision_v2: None,
         validator_decision_v1: None,
         batch_id,
         amendments,
@@ -4213,9 +4214,6 @@ pub(super) fn requires_pq_registry(
             && governance.pq_fee_schedule_in_force(height))
 }
 
-#[cfg(test)]
-pub(super) use verify_signed_governance_batch as verify_live_signed_governance_batch;
-
 /// With the FastPay committee rules v1 in force, a batch carrying a FastPay
 /// committee install must have its signatures checked on every path: live,
 /// follower, and archived replay.
@@ -4395,7 +4393,7 @@ fn check_quota_domains(genesis: &Genesis, batch: &GovernanceActionBatch) -> io::
     Ok(())
 }
 
-pub(super) fn verify_signed_governance_batch(
+pub(super) fn verify_live_signed_governance_batch(
     genesis: &Genesis,
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
@@ -4403,6 +4401,7 @@ pub(super) fn verify_signed_governance_batch(
     proposal_slot: u64,
 ) -> io::Result<()> {
     if batch.validator_decision_v1.is_some()
+        || batch.validator_decision_v2.is_some()
         || crate::cobalt_authority::active(genesis, proposal_slot)
     {
         return Err(invalid_data(
@@ -4451,6 +4450,7 @@ pub(super) fn verify_governance_action_authorizations(
 ) -> io::Result<()> {
     if crate::cobalt_authority::active(genesis, proposal_slot)
         || batch.validator_decision_v1.is_some()
+        || batch.validator_decision_v2.is_some()
     {
         return Err(invalid_data(
             "validator decisions require the finalized parent",

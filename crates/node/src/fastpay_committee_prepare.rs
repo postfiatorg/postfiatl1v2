@@ -427,7 +427,7 @@ fn verify_fastpay_committee_batch(
         .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(refused)?;
     let independent = batch.profile_approval.as_ref();
-    let decision = batch.validator_decision_v1.as_ref();
+    let decision = batch.validator_decision_v2.as_ref();
     let signatures = independent.map_or(
         bootstrap.amendment.signed_authorizations.len(),
         |approval| approval.signatures.len(),
@@ -501,7 +501,7 @@ fn verify_fastpay_committee_batch(
         "amendment_quorum": bootstrap.amendment.quorum,
         "signatures": signatures,
         "signatures_required": if crate::cobalt_authority::active(genesis, slot) {
-            required.max(bootstrap.amendment.quorum)
+            required
         } else {
             genesis.validator_profile.as_ref().map_or(required, |profile| usize::from(profile.governance_threshold))
         },

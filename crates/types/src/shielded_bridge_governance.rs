@@ -1740,7 +1740,17 @@ impl StorageCommitmentCancellationRecordV1 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyCutover {
+    pub height: u64,
+    pub parent: String,
+    pub pending: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_cutover: Option<PolicyCutover>,
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub everyday_retirement_height: Option<u64>,
@@ -1819,6 +1829,7 @@ impl GovernanceState {
             atomic_swap_paused: false,
             validator_changes: Vec::new(),
             profile_governance_nonce: 0,
+            policy_cutover: None,
             decision_history_v1: None,
             validator_registry_updates: Vec::new(),
             cobalt_authority_transitions: Vec::new(),
@@ -3018,7 +3029,22 @@ pub struct ValidatorDecisionV1 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatorDecisionV2 {
+    pub ancestor: String,
+    pub first: u64,
+    pub last: u64,
+    pub nonce: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    pub approvals: Vec<crate::validator_profile::Approval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GovernanceActionBatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_decision_v2: Option<ValidatorDecisionV2>,
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_approval: Option<root_accounts::GovernanceApproval>,
@@ -3069,6 +3095,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v2: None,
             validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
@@ -3092,6 +3119,7 @@ impl GovernanceActionBatch {
             validator_registry_updates,
             validator_change: None,
             profile_approval: None,
+            validator_decision_v2: None,
             validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
@@ -3116,6 +3144,7 @@ impl GovernanceActionBatch {
             validator_registry_updates,
             validator_change: None,
             profile_approval: None,
+            validator_decision_v2: None,
             validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs,
@@ -3138,6 +3167,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v2: None,
             validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
@@ -3160,6 +3190,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v2: None,
             validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
@@ -3182,6 +3213,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v2: None,
             validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
@@ -3204,6 +3236,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v2: None,
             validator_decision_v1: None,
             cobalt_authority_transitions: vec![transition],
             governance_agent_dry_runs: Vec::new(),
@@ -3227,6 +3260,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v2: None,
             validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
@@ -3250,6 +3284,7 @@ impl GovernanceActionBatch {
             validator_registry_updates: Vec::new(),
             validator_change: None,
             profile_approval: None,
+            validator_decision_v2: None,
             validator_decision_v1: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
