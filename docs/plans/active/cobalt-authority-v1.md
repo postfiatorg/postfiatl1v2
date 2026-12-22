@@ -18,7 +18,7 @@ execution and replay. Consensus v2 still orders and finalizes blocks.
   Remove standalone membership writes and a second registry application from
   the new path. Record one atomic change effective next block. Use the same
   epoch for block voting, FastPay and signer selection. Keep the exit freeze.
-- [ ] **4. Rehearse offline.** Replace disposable manual checks with repeatable
+- [x] **4. Rehearse offline.** Replace disposable manual checks with repeatable
   keyed-ledger tests for mixed versions, threshold boundaries, rotation,
   removal, admission, failed decisions, restart, catch-up and replay.
   Delete temporary fixture overrides and retain only test-scoped release pins.

@@ -219,19 +219,6 @@ fn profile_change(
         },
         _ => {
             let (a, e, l) = admission.as_ref().unwrap();
-            let file = ValidatorKeyFile {
-                validators: vec![ValidatorKeyRecord {
-                    node_id: subject.into(),
-                    algorithm_id: ACTIVE.algorithm_id().into(),
-                    public_key_hex: bytes_to_hex(&a.public_key),
-                    private_key_hex: bytes_to_hex(&a.private_key),
-                }],
-            };
-            fs::write(
-                dir().join(format!("{subject}-active.json")),
-                serde_json::to_vec(&file).unwrap(),
-            )
-            .unwrap();
             Change::Admit {
                 binding: Box::new(ValidatorBinding {
                     validator_id: subject.into(),
@@ -440,7 +427,9 @@ fn signed(
     parent: &str,
     mut b: GovernanceActionBatch,
 ) -> GovernanceActionBatch {
-    b.batch_id = authority::trust_batch_id(g, &b).unwrap();
+    if authority::is_trust_batch(&b) {
+        b.batch_id = authority::trust_batch_id(g, &b).unwrap();
+    }
     let mut witness = b.validator_decision_v1.take().unwrap();
     let sign_set = |journal: &[ValidatorChange], height, purpose| {
         let epoch = g
@@ -499,6 +488,26 @@ fn keyed_profile_decisions() {
     assert_eq!(
         g.validator_profile.as_ref().unwrap().governance_threshold,
         1
+    );
+    // The same historical signed envelope verifies below H and cannot
+    // authorize a policy action at H, including before the handover.
+    let memo: GovernanceActionBatch = load("memo-governance.json");
+    let mut prior = g.initial_governance();
+    prior.profile_governance_nonce = 3;
+    let registry = ValidatorRegistry { validators: vec![] };
+    let (ids, registry) = consensus_artifacts::vote_registry_at(&g, &prior, &registry, 25).unwrap();
+    assert_eq!(ids.len(), 6);
+    let parent = "ba".repeat(48);
+    authority::TEST_RELEASE.set(Some(26));
+    assert!(
+        authority::verify_at(&g, &prior, &registry, &memo, 25, &parent)
+            .unwrap()
+            .is_none()
+    );
+    authority::TEST_RELEASE.set(Some(25));
+    assert!(
+        matches!(authority::verify_at(&g, &prior, &registry, &memo, 25, &parent),
+        Err(error) if error.to_string().contains("missing validator decision"))
     );
     authority::TEST_RELEASE.set(Some(2));
     let mut s = g.initial_governance();
@@ -610,4 +619,108 @@ fn keyed_profile_decisions() {
     let (ids, _) = consensus_artifacts::vote_registry_at(&g, &s, &r, 6).unwrap();
     assert!(ids.len() == 6 && ids[5] == "validator-6");
     authority::TEST_RELEASE.set(None);
+}
+
+/// Local loopback driver only. Read the real parent after each finalized round.
+#[test]
+#[ignore = "driven by scripts/cobalt-authority-loopback"]
+fn prepare_loopback_batch() {
+    authority::TEST_RELEASE.set(Some(2));
+    let store = NodeStore::try_new_read_only(Path::new(&std::env::var_os("PROFILE_DATA").unwrap()))
+        .unwrap();
+    let g = store.read_genesis().unwrap();
+    assert_eq!(genesis_hash(&g), genesis_hash(&load("genesis.json")));
+    assert_ne!(
+        genesis_hash(&g),
+        postfiat_types::solana_exit::TESTNET_GENESIS
+    );
+    let tip = store.read_chain_tip().unwrap();
+    let h = tip.height + 1;
+    let parent = tip.block_hash;
+    let mut s = store.read_governance().unwrap();
+    let r = crate::block_replay_wallet::activate_committed_registry(
+        &g,
+        &mut s,
+        h,
+        ValidatorRegistry { validators: vec![] },
+    )
+    .unwrap()
+    .registry
+    .unwrap();
+    let b = match h {
+        2 => handover(&g, &s, &r, h, &parent),
+        3 => update(&g, &s, &r, h, &parent, "rotate_key", "validator-0"),
+        4 => update(&g, &s, &r, h, &parent, "remove", "validator-5"),
+        5 => update(&g, &s, &r, h, &parent, "admit", "validator-6"),
+        6 => {
+            use postfiat_consensus_cobalt::{
+                ratify_governance_amendment_with_lifecycle, GovernanceAmendmentLifecycle,
+            };
+            let ids = active_validator_ids(&s).unwrap();
+            assert_eq!(ids.len(), 6);
+            let actions = [
+                postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+                postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
+                postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+            ]
+            .into_iter()
+            .map(|kind| {
+                ratify_governance_amendment_with_lifecycle(
+                    &cobalt_domain(&g),
+                    &EssentialSubsetConfig {
+                        validators: ids.clone(),
+                        quorum: 5,
+                    },
+                    kind,
+                    3020,
+                    ids[..5].to_vec(),
+                    GovernanceAmendmentLifecycle {
+                        activation_height: 0,
+                        veto_until_height: 0,
+                        paused: false,
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+            let mut b = build_governance_action_batch(&g, actions, vec![]).unwrap();
+            b.validator_decision_v1 = Some(ValidatorDecisionV1 {
+                approvals: vec![],
+                readiness: vec![],
+                handover: None,
+            });
+            b
+        }
+        _ => panic!("unexpected height"),
+    };
+    let b = signed(&g, &s, h, &parent, b);
+    let mut short = b.clone();
+    short
+        .validator_decision_v1
+        .as_mut()
+        .unwrap()
+        .approvals
+        .pop();
+    assert!(
+        matches!(authority::verify_at(&g, &s, &r, &short, h, &parent),
+        Err(error) if error.to_string().contains("invalid validator decision quorum"))
+    );
+    let permit = authority::verify_at(&g, &s, &r, &b, h, &parent).unwrap();
+    if h == 6 {
+        let receipts = crate::execution_actions::execute_authorized_governance(
+            &mut s,
+            None,
+            Some(&g),
+            &b,
+            h,
+            false,
+            &[],
+            Some(&r),
+            permit,
+        );
+        assert_eq!(receipts.len(), 3);
+        assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    }
+    let path = PathBuf::from(std::env::var_os("PROFILE_OUTPUT").unwrap());
+    serde_json::to_writer(fs::File::create_new(path).unwrap(), &b).unwrap();
 }
