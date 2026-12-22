@@ -3291,23 +3291,7 @@
         let data_dir = unique_test_dir(label);
         let mut genesis = Genesis::new("postfiat-local");
         genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
-        genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
-            members: vec![
-                postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate()
-                    .unwrap()
-                    .member("governor".into()),
-            ],
-            threshold: 1,
-        });
-        let faucet = data_dir.with_extension("faucet");
-        init_with_genesis_and_faucet(
-            data_dir.clone(),
-            "validator-0".into(),
-            genesis.clone(),
-            GenesisFaucetKeyTarget::WriteOutsideDataDir(faucet.clone()),
-        )
-        .unwrap();
-        fs::remove_file(faucet).unwrap();
+        fastpay_account_epoch::init_single_validator_profile(&data_dir, &mut genesis);
         (data_dir, genesis)
     }
 
@@ -4308,10 +4292,19 @@
         .expect("build raw shielded swap batch");
         write_shielded_action_batch_file(&batch_file, &raw_batch)
             .expect("write raw shielded swap batch");
+        let certificate_file = genesis.validator_profile.as_ref().map(|_| {
+            genesis_external_lane_tests::release_path::signed_batch_certificate(
+                &data_dir,
+                &batch_file,
+                "shielded-swap",
+                BATCH_KIND_SHIELDED,
+                &data_dir.join(VALIDATOR_KEYS_FILE),
+            )
+        });
         let receipts = apply_shielded_batch(ApplyBatchOptions {
             data_dir: data_dir.clone(),
             batch_file,
-            certificate_file: None,
+            certificate_file,
         })
         .expect("apply fail-closed shielded swap batch");
         assert_eq!(receipts.len(), 1);

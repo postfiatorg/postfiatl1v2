@@ -252,7 +252,10 @@ fn validate_response_requires_request_file_for_owned_objects() {
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn root_accounts_cli_builds_and_binds_requests() {
-    let owner = "ab".repeat(2592);
+    use postfiat_types::root_accounts::{EVERYDAY, SUCCESSOR};
+
+    let owner = "ab".repeat(EVERYDAY.public_key_len());
+    let successor = "cd".repeat(SUCCESSOR.public_key_len());
     let request = temp_path("root-request.json");
     let response = temp_path("root-response.json");
     let run = |args: &[&str], limit: usize| {
@@ -267,34 +270,42 @@ fn root_accounts_cli_builds_and_binds_requests() {
         );
     };
     let path = request.to_str().unwrap();
-    run(
-        &[
-            "request",
-            "--method",
-            "owned_objects",
-            "--owner-public-key-hex",
-            &owner,
-            "--output",
-            path,
-        ],
-        4096,
-    );
-    run(&["validate-request", "--input", path], 4096);
-    fs::write(
-        &response,
-        serde_json::to_vec(&owned_objects_response("local-1", &owner)).unwrap(),
-    )
-    .unwrap();
-    run(
-        &[
-            "validate-response",
-            "--input",
-            response.to_str().unwrap(),
-            "--request-file",
-            path,
-        ],
-        4096,
-    );
+    // The long key exceeds the default envelope. The shorter successor fits
+    // the envelope but fails the legacy reader's 3904-character key check.
+    for (key, expected) in [(&owner, 4096), (&successor, 3904)] {
+        run(
+            &[
+                "request",
+                "--method",
+                "owned_objects",
+                "--owner-public-key-hex",
+                key,
+                "--output",
+                path,
+            ],
+            expected,
+        );
+        assert_eq!(
+            read_request(&request)["params"]["owner_public_key_hex"],
+            *key
+        );
+        run(&["validate-request", "--input", path], expected);
+        fs::write(
+            &response,
+            serde_json::to_vec(&owned_objects_response("local-1", key)).unwrap(),
+        )
+        .unwrap();
+        run(
+            &[
+                "validate-response",
+                "--input",
+                response.to_str().unwrap(),
+                "--request-file",
+                path,
+            ],
+            expected,
+        );
+    }
     run(
         &[
             "request",
@@ -310,14 +321,51 @@ fn root_accounts_cli_builds_and_binds_requests() {
         4096,
     );
     run(&["validate-request", "--input", path], 4096);
-    for (len, ok) in [(262_144, true), (262_145, false)] {
-        let primary = serde_json::json!({
-            "version": "postfiat-local-rpc-v1",
-            "id": "large",
-            "method": "mempool_submit_fastlane_primary",
-            "params": {"fastlane_primary_json": "x".repeat(len)}
-        });
-        fs::write(&request, serde_json::to_vec(&primary).unwrap()).unwrap();
+    fs::remove_file(request).unwrap();
+    fs::remove_file(response).unwrap();
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn fastlane_primary_limits_with_and_without_root_accounts() {
+    use postfiat_rpc_sdk::{
+        RpcProtocolError, RpcRequest, MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES, MAX_RPC_REQUEST_BYTES,
+    };
+
+    // Handoff pages and signatures raised the FastLane JSON cap from 256 KiB
+    // to 8 MiB. The CLI also counts the surrounding JSON against the file cap.
+    let primary = |len| {
+        RpcRequest::empty("large", "mempool_submit_fastlane_primary")
+            .with_param("fastlane_primary_json", "x".repeat(len))
+            .unwrap()
+    };
+    let cap = 8 * 1024 * 1024;
+    assert_eq!(MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES, cap);
+    assert_eq!(MAX_RPC_REQUEST_BYTES, cap);
+    for root in [false, true] {
+        primary(cap).validate_protocol_for_profile(root).unwrap();
+        assert_eq!(
+            primary(cap + 1).validate_protocol_for_profile(root),
+            Err(RpcProtocolError::ParamStringTooLong {
+                key: "fastlane_primary_json".into(),
+                max_bytes: cap,
+            })
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let request = dir.path().join("primary.json");
+    let path = request.to_str().unwrap();
+    let overhead = serde_json::to_vec(&primary(0)).unwrap().len();
+    for (len, ok) in [
+        (262_144, true),
+        (262_145, true),
+        (cap - overhead, true),
+        (cap - overhead + 1, false),
+    ] {
+        let bytes = serde_json::to_vec(&primary(len)).unwrap();
+        assert_eq!(bytes.len(), len + overhead);
+        fs::write(&request, bytes).unwrap();
         for extra in [&[][..], &["--root-accounts"][..]] {
             let out = bin()
                 .args(["validate-request", "--input", path])
@@ -332,13 +380,11 @@ fn root_accounts_cli_builds_and_binds_requests() {
             );
             if !ok {
                 assert!(
-                    String::from_utf8_lossy(&out.stderr).contains("262144"),
+                    String::from_utf8_lossy(&out.stderr).contains(&format!("exceeds {cap} bytes")),
                     "len={len} extra={extra:?} stderr={}",
                     String::from_utf8_lossy(&out.stderr)
                 );
             }
         }
     }
-    fs::remove_file(request).unwrap();
-    fs::remove_file(response).unwrap();
 }

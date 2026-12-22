@@ -182,10 +182,27 @@ pub(super) fn activation_test_journal<T: serde::Serialize>(
         &[],
     );
     let ledger = &ledger;
-    let validator_keys = read_validator_key_file(&store.data_dir().join(VALIDATOR_KEYS_FILE))
-        .expect("read activation validator keys");
     let certificate_validators =
         active_validator_ids(governance).expect("read activation validator ids");
+    let certificate = genesis.validator_profile.as_ref().map(|_| {
+        let dir = store.data_dir();
+        let batch = dir.join(format!("activation-{block_height}.batch.json"));
+        fs::write(&batch, serde_json::to_vec(payload).unwrap()).unwrap();
+        super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+            dir,
+            &batch,
+            &format!("activation-{block_height}"),
+            batch_kind,
+            &dir.join(VALIDATOR_KEYS_FILE),
+        )
+    });
+    let material = read_commit_certificate_material(
+        store,
+        &certificate_validators,
+        certificate.as_deref(),
+        None,
+    )
+    .expect("read activation certificate material");
     let commit = prepare_ordered_commit(OrderedCommitPlan {
         genesis,
         governance,
@@ -201,9 +218,9 @@ pub(super) fn activation_test_journal<T: serde::Serialize>(
         payload,
         batch_receipts: receipts,
         archived_payload_json: None,
-        validator_keys: Some(&validator_keys),
-        external_certificate: None,
-        external_validator_registry: None,
+        validator_keys: material.validator_keys.as_ref(),
+        external_certificate: material.external_certificate.as_ref(),
+        external_validator_registry: material.external_validator_registry.as_ref(),
         external_certificate_preverified: false,
         historical_replay: None,
         certificate_validators: &certificate_validators,
@@ -2415,17 +2432,17 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         validator_count: 1,
     })
     .expect("initialize existing-chain cancellation source");
-    check_storage_cancellation(data_dir, |_, _, _, _, _| {});
+    check_storage_cancellation(data_dir.clone(), |_, _, _, _, _| {});
+    fs::remove_dir_all(data_dir).expect("remove cancellation source");
 }
 
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn guarded_storage_schedule_and_cancellation_replay() {
     use postfiat_rpc_sdk::root_accounts::{Domain, GovernanceBackup};
-    use postfiat_types::root_accounts::{ChainHash, GovernanceRoster};
+    use postfiat_types::root_accounts::{account_policy_batch_id, ChainHash, GovernanceRoster};
 
     let data_dir = unique_test_dir("postfiat-guarded-storage-cancellation");
-    let faucet_path = unique_test_dir("postfiat-guarded-storage-test-faucet");
     let signer = GovernanceBackup::generate().unwrap();
     let mut genesis = Genesis::new_with_validator_count("guarded-storage-cancellation", 1);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
@@ -2433,6 +2450,7 @@ fn guarded_storage_schedule_and_cancellation_replay() {
         members: vec![signer.member("member".into())],
         threshold: 1,
     });
+    let council = super::fastpay_account_epoch::init_single_validator_profile(&data_dir, &mut genesis);
     let domain = Domain {
         chain_id: genesis.chain_id.clone(),
         chain_hash: ChainHash::Sha3_384,
@@ -2442,23 +2460,16 @@ fn guarded_storage_schedule_and_cancellation_replay() {
             .unwrap(),
         protocol_version: genesis.protocol_version,
     };
-    init_with_genesis_and_faucet(
-        data_dir.clone(),
-        "validator-0".into(),
-        genesis,
-        GenesisFaucetKeyTarget::WriteOutsideDataDir(faucet_path.clone()),
-    )
-    .unwrap();
-    std::fs::remove_file(faucet_path).unwrap();
-    check_storage_cancellation(data_dir, |genesis, governance, ledger, batch, height| {
-        batch.root_approval = Some(
+    check_storage_cancellation(data_dir.clone(), |genesis, governance, ledger, batch, height| {
+        let mut guarded = batch.clone();
+        guarded.root_approval = Some(
             serde_json::from_value(serde_json::json!({
                 "nonce": governance.account_governance_nonce + 1, "inclusion_height": height
             }))
             .unwrap(),
         );
         assert!(crate::execution_actions::verify_account_governance(
-            genesis, governance, batch, height
+            genesis, governance, &guarded, height
         )
         .is_err());
         let mut trial = ledger.clone();
@@ -2467,24 +2478,100 @@ fn guarded_storage_schedule_and_cancellation_replay() {
             &mut trial_governance,
             Some(&mut trial),
             Some(genesis),
-            batch,
+            &guarded,
             height,
         );
         assert_eq!(refused[0].code, "account_governance_refused");
         assert_eq!(refused[0].fee_charged, 0);
         assert_eq!(trial, *ledger);
         assert_eq!(trial_governance, *governance);
-        signer.approve(&domain, batch, "member", 0).unwrap();
-        crate::execution_actions::verify_account_governance(genesis, governance, batch, height)
+        signer.approve(&domain, &mut guarded, "member", 0).unwrap();
+        crate::execution_actions::verify_account_governance(genesis, governance, &guarded, height)
             .unwrap();
+        let accepted = execute_governance_batch(
+            &mut trial_governance,
+            Some(&mut trial),
+            Some(genesis),
+            &guarded,
+            height,
+        );
+        assert_eq!(accepted.len(), 1);
+        assert!(accepted[0].accepted, "{accepted:?}");
+        assert_eq!(trial_governance.account_governance_nonce, governance.account_governance_nonce + 1);
+        let mut replay = governance.clone();
+        let mut replay_ledger = ledger.clone();
+        let replayed = crate::execution_actions::execute_archived_governance_batch(
+            &mut replay,
+            Some(&mut replay_ledger),
+            Some(genesis),
+            &guarded,
+            height,
+        );
+        assert_eq!(replayed, accepted);
+        assert_eq!(replay, trial_governance);
+        assert_eq!(replay_ledger, trial);
+
+        // A proposed block on this profile needs the validator council's
+        // independent approval of the same amendment.
+        super::fastpay_account_epoch::approve_profile_batch(
+            genesis,
+            &council,
+            batch,
+            governance.profile_governance_nonce + 1,
+            height,
+        );
     });
+
+    // Storage amendments require council approval. Commit account policy on
+    // the same chain so replay must also advance the independent root nonce.
+    let store = NodeStore::new(&data_dir);
+    for (height, nonce, retirement) in [(5, 1, 12), (6, 2, 11), (7, 3, 10)] {
+        let approval = serde_json::from_value(serde_json::json!({
+            "nonce": nonce, "inclusion_height": height, "retire_everyday_at": retirement,
+        }))
+        .unwrap();
+        let id = account_policy_batch_id(domain.chain_hash, &domain.genesis, &approval).unwrap();
+        let mut batch = GovernanceActionBatch::new(id, vec![]);
+        batch.root_approval = Some(approval);
+        signer.approve(&domain, &mut batch, "member", 0).unwrap();
+        let batch_file = data_dir.join(format!("policy-{height}.json"));
+        fs::write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+        let certificate = super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+            &data_dir,
+            &batch_file,
+            &format!("policy-{height}"),
+            BATCH_KIND_GOVERNANCE,
+            &data_dir.join(VALIDATOR_KEYS_FILE),
+        );
+        let receipts = apply_governance_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: Some(certificate),
+        })
+        .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        let persisted = store.read_governance().unwrap();
+        assert_eq!(persisted.account_governance_nonce, nonce);
+        assert_eq!(persisted.everyday_retirement_height, Some(retirement));
+        let archive = store.read_batch_archive().unwrap();
+        let entry = archive.find(BATCH_KIND_GOVERNANCE, &batch.batch_id).unwrap();
+        let saved: GovernanceActionBatch = serde_json::from_str(&entry.payload_json).unwrap();
+        assert_eq!(saved, batch);
+    }
+    let report = verify_blocks(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("replay storage cancellation and account policy");
+    assert!(report.verified);
+    assert_eq!(report.block_count, 7);
+    fs::remove_dir_all(data_dir).expect("remove guarded cancellation source");
 }
 
 fn check_storage_cancellation(
     data_dir: PathBuf,
     sign: impl Fn(&Genesis, &GovernanceState, &LedgerState, &mut GovernanceActionBatch, u64),
 ) {
-    let output_dir = unique_test_dir("postfiat-existing-chain-cancel-generation");
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("read cancellation genesis");
     let mut governance = store
@@ -2533,7 +2620,9 @@ fn check_storage_cancellation(
         .expect("read cancellation frozen tip");
     rebuild_transactional_storage(StorageMigrationOptions {
         data_dir: data_dir.clone(),
-        output_dir: output_dir.clone(),
+        // Cancellation leaves the generation pointer in place. Keep its
+        // database until the caller finishes committing and replaying blocks.
+        output_dir: data_dir.join("transactional-generation-v1"),
         expected_tip: frozen_tip.block_hash.clone(),
         expected_state_root: frozen_tip.state_root.clone(),
         verify_only: false,
@@ -2692,13 +2781,11 @@ fn check_storage_cancellation(
     assert!(!store
         .transactional_storage_active()
         .expect("read former activation status"));
-    verify_blocks(NodeOptions {
+    let report = verify_blocks(NodeOptions {
         data_dir: data_dir.clone(),
     })
     .expect("replay cancelled storage activation");
-
-    std::fs::remove_dir_all(data_dir).expect("remove cancellation source");
-    std::fs::remove_dir_all(output_dir).expect("remove cancellation generation");
+    assert!(report.verified);
 }
 
 #[test]

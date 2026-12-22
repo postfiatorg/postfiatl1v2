@@ -1420,7 +1420,9 @@ impl FastSwapIntentV1 {
         let nonce = decoder.array()?;
         let party_0 = decode_party(&mut decoder)?;
         let party_1 = decode_party(&mut decoder)?;
-        let owner_authorities = if cfg!(feature = "new-devnet-accounts") && decoder.offset < bytes.len() {
+        let owner_authorities = if cfg!(feature = "new-devnet-accounts")
+            && bytes[decoder.offset..].starts_with(b"PFA1")
+        {
             decoder.expect_fixed(b"PFA1")?;
             let mut role = || {
                 let tag = decoder.u8()?;
@@ -2832,6 +2834,29 @@ mod fastswap_types_tests {
         trailing.push(0);
         assert_eq!(
             FastSwapIntentV1::decode_canonical(&trailing),
+            Err(FastSwapCodecError::TrailingBytes)
+        );
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn intent_authority_extension_distinguishes_truncation_from_trailing_bytes() {
+        let mut intent = intent();
+        let mut truncated = intent.canonical_bytes().unwrap();
+        truncated.extend_from_slice(b"PFA1");
+        assert_eq!(
+            FastSwapIntentV1::decode_canonical(&truncated),
+            Err(FastSwapCodecError::UnexpectedEnd)
+        );
+        intent.owner_authorities = Some([
+            FastSwapOwnerAuthority::Everyday { epoch: 1 },
+            FastSwapOwnerAuthority::Dual { epoch: 2 },
+        ]);
+        let mut encoded = intent.canonical_bytes().unwrap();
+        assert_eq!(FastSwapIntentV1::decode_canonical(&encoded).unwrap(), intent);
+        encoded.push(0);
+        assert_eq!(
+            FastSwapIntentV1::decode_canonical(&encoded),
             Err(FastSwapCodecError::TrailingBytes)
         );
     }
