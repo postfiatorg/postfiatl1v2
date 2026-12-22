@@ -6485,6 +6485,20 @@ pub(super) fn issued_asset_stats(
                 "issued asset outstanding supply overflowed",
             )
         })?;
+    for route in ledger
+        .pftl_uniswap_routes
+        .iter()
+        .filter(|r| r.native_only() && r.native_nav_asset_id == asset_id)
+    {
+        let locked = route
+            .v2
+            .as_ref()
+            .and_then(|v| v.locked_owner_atoms)
+            .unwrap_or_default();
+        outstanding_supply = outstanding_supply.checked_add(locked).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "locked supply overflowed")
+        })?;
+    }
     Ok((outstanding_supply, trustline_count, holder_count))
 }
 

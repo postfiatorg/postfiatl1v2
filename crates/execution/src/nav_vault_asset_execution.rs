@@ -5037,6 +5037,12 @@ fn apply_pftl_uniswap_route_init(
     operation: &PftlUniswapRouteInitOperation,
     block_height: u64,
 ) -> Result<(), (&'static str, String)> {
+    if ledger.pftl_uniswap_routes.iter().any(|r| {
+        r.native_nav_asset_id == operation.native_nav_asset_id
+            && r.native_only()
+    }) {
+        return Err(("native_market_exists", "a native-only asset requires a single route".into()));
+    }
     if ledger.pftl_uniswap_route(&operation.route_id).is_some() {
         return Err((
             "duplicate_pftl_uniswap_route",
@@ -5129,6 +5135,9 @@ fn apply_pftl_uniswap_primary_subscribe(
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
+    if route.native_only() {
+        return Err(("native_market_only", "native-only markets allow only v2 native orders".into()));
+    }
     ensure_pftl_uniswap_route_live(
         &route,
         compatibility.allow_legacy_pftl_uniswap_disabled_live_value_replay,
@@ -5298,12 +5307,45 @@ fn apply_pftl_uniswap_primary_subscribe(
     Ok(())
 }
 
+include!("native_pilot.rs");
+
+// Release pins like solana_exit. No live activation is approved in this release.
+// The creation gate is sufficient because neither class nor packet cap is mutable.
+const NATIVE_MARKET_RELEASE: Option<u64> = None;
+// A sale release must follow the voting switch on the same pinned genesis.
+const _: () = if let Some(market) = NATIVE_MARKET_RELEASE {
+    assert!(matches!(postfiat_types::validator_profile::RELEASE, Some(h) if h > 0 && h < market));
+};
+fn require_native_market(genesis: &Genesis, height: u64) -> Result<(), (&'static str, String)> {
+    if NATIVE_MARKET_RELEASE.is_some_and(|h| h > 0 && height >= h)
+        && postfiat_types::validator_profile::selected(
+            &genesis.chain_id,
+            &genesis_hash(genesis),
+            height,
+            NATIVE_MARKET_RELEASE,
+        )
+    {
+        Ok(())
+    } else {
+        Err((
+            "native_market_inactive",
+            "native-only markets have not activated".into(),
+        ))
+    }
+}
+
 fn apply_pftl_uniswap_route_init_v2(
     _genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &PftlUniswapRouteInitV2Operation,
     block_height: u64,
 ) -> Result<(), (&'static str, String)> {
+    if ledger.pftl_uniswap_routes.iter().any(|r| {
+        r.native_nav_asset_id == operation.native_nav_asset_id
+            && (r.native_only() || operation.outbound_verification_class == postfiat_types::NATIVE_ONLY)
+    }) {
+        return Err(("native_market_exists", "a native-only asset requires a single route".into()));
+    }
     if ledger.pftl_uniswap_route(&operation.route_id).is_some() {
         return Err((
             "duplicate_pftl_uniswap_route",
@@ -5444,7 +5486,8 @@ fn apply_pftl_uniswap_route_init_v2(
         latest_finalized_nav_epoch: native_nav_asset.finalized_epoch,
         return_finality_blocks: operation.return_finality_blocks,
         live_value_enabled: operation.live_value_enabled,
-        ethereum_verification_policy: Some(operation.ethereum_verification_policy.clone()),
+        ethereum_verification_policy: (operation.outbound_verification_class != postfiat_types::NATIVE_ONLY)
+            .then(|| operation.ethereum_verification_policy.clone()),
         authorized_valid_supply_atoms: operation.opening_inventory_atoms,
         pftl_spendable_supply_atoms: operation.opening_inventory_atoms,
         native_spendable_balances_atoms: opening_balances,
@@ -5459,6 +5502,7 @@ fn apply_pftl_uniswap_route_init_v2(
         return_imports: std::collections::BTreeMap::new(),
         paused: false,
         v2: Some(PftlUniswapRouteV2State {
+            locked_owner_atoms: None,
             funding_sequence: None,
             route_schema_version: PFTL_UNISWAP_ROUTE_SCHEMA_V2,
             route_epoch: operation.route_epoch,
@@ -5736,6 +5780,12 @@ fn apply_pftl_uniswap_order_reserve(
             "reservation would exceed primary issue capacity".to_string(),
         ));
     }
+    if next_route.route_trust_class == postfiat_types::NATIVE_ONLY &&
+        (operation.max_settlement_value_atoms != quoted_due || quoted_base != COIN
+        || v2.locked_owner_atoms.unwrap_or(0) == 0 || operation.settlement_source_asset_id.is_none()
+        || next_route.route_id != format!("NATIVE_ONLY-{}", operation.subscriber)) {
+        return Err(pilot_error());
+    }
     if operation.max_settlement_value_atoms < quoted_due {
         return Err((
             "pftl_uniswap_reservation_underfunded",
@@ -6007,6 +6057,10 @@ fn apply_pftl_uniswap_primary_subscribe_v2(
                 "reservation escrow is below settlement due".to_string(),
             )
         })?;
+    if route.native_only() && (route.route_id != format!("NATIVE_ONLY-{}", operation.subscriber)
+        || pftl_source_reservation_index(ledger, &route.route_id, &operation.reservation_id).is_none()) {
+        return Err(pilot_error());
+    }
     let funding_asset = pftl_source_subscription(
         ledger,
         &route,
@@ -6077,19 +6131,21 @@ fn apply_pftl_uniswap_primary_subscribe_v2(
         operation.reservation_id.clone(),
         PFTL_UNISWAP_ORDER_STATUS_CONSUMED.to_string(),
     );
-    next_v2.export_entitlements.insert(
-        operation.reservation_id.clone(),
-        PftlUniswapExportEntitlementV2 {
-            reservation_id: operation.reservation_id.clone(),
-            subscriber: reservation.subscriber.clone(),
-            ethereum_recipient: reservation.ethereum_recipient.clone(),
-            route_epoch: reservation.route_epoch,
-            policy_epoch: reservation.policy_epoch,
-            policy_hash: reservation.policy_hash.clone(),
-            remaining_amount_atoms: reservation.mint_amount_atoms,
-            expires_at_height: reservation.expires_at_height,
-        },
-    );
+    if next_v2.outbound_verification_class != postfiat_types::NATIVE_ONLY {
+        next_v2.export_entitlements.insert(
+            operation.reservation_id.clone(),
+            PftlUniswapExportEntitlementV2 {
+                reservation_id: operation.reservation_id.clone(),
+                subscriber: reservation.subscriber.clone(),
+                ethereum_recipient: reservation.ethereum_recipient.clone(),
+                route_epoch: reservation.route_epoch,
+                policy_epoch: reservation.policy_epoch,
+                policy_hash: reservation.policy_hash.clone(),
+                remaining_amount_atoms: reservation.mint_amount_atoms,
+                expires_at_height: reservation.expires_at_height,
+            },
+        );
+    }
     next_v2.issue_capacity_used_atoms = next_v2
         .issue_capacity_used_atoms
         .checked_add(reservation.mint_amount_atoms)
@@ -6175,6 +6231,7 @@ pub fn apply_private_primary_issue_with_genesis(
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     ensure_pftl_uniswap_route_live(&route, false)?;
+    if route.native_only() { return Err(pilot_error()); }
     nav_overlay::private_guard(
         genesis,
         ledger,
@@ -6419,6 +6476,7 @@ pub fn apply_private_primary_redeem_with_genesis(
     let compatibility = compatibility.without_bridge_bindings();
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
+    if route.native_only() { return Err(pilot_error()); }
     let snapshot = nav_overlay::private_guard(
         genesis,
         ledger,
@@ -6625,7 +6683,19 @@ fn apply_pftl_uniswap_redemption_fund(
     let index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let mut route = ledger.pftl_uniswap_routes[index].clone();
     // Explicit policy opt-in preserves historical rejected funding transactions.
-    if !b23_facility_enabled(&route) {
+    if route.native_only() {
+        let nav = pftl_uniswap_pricing_nav_asset(ledger, &route, block_height)?;
+        let v = route.v2.as_ref().ok_or_else(pilot_error)?;
+        let packet = ledger.nav_reserve_packet(&nav.asset_id, nav.finalized_epoch, &nav.finalized_reserve_packet_hash).ok_or_else(pilot_error)?;
+        if operation.funder != nav.issuer || v.locked_owner_atoms.is_some() || nav.circulating_supply != 0 || nav.nav_per_unit != COIN
+            || operation.amount_atoms != 8 * COIN || operation.settlement_asset_id == route.settlement_asset_id
+            || packet.verified_net_assets == 0 || packet.circulating_supply != 0 {
+            return Err(pilot_error());
+        }
+        let locked = packet.verified_net_assets.checked_add(operation.amount_atoms).ok_or_else(pilot_error)?;
+        ledger.nav_asset_mut(&route.native_nav_asset_id).ok_or_else(pilot_error)?.circulating_supply = locked;
+        route.v2.as_mut().unwrap().locked_owner_atoms = Some(locked);
+    } else if !b23_facility_enabled(&route) {
         return Err((
             "pftl_uniswap_redemption_fund_retired",
             "reserve funding requires a route policy with spread_recipient".to_string(),
@@ -6656,7 +6726,7 @@ fn apply_pftl_uniswap_redemption_fund(
             "funding sequence must equal the next route funding sequence".to_string(),
         ));
     }
-    let before = pftl_uniswap_route_state_hash(&route);
+    let before = pftl_uniswap_route_state_hash(&ledger.pftl_uniswap_routes[index]);
     b23_facility_fund_source(
         ledger,
         &route,
@@ -6715,9 +6785,12 @@ fn apply_pftl_uniswap_primary_redeem(
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
-    // Inbound pause/disable is not an escape hatch from redemption. Policy
-    // freshness, supply, and subscription-funded reserve principal remain
-    // fail-closed while users can exit.
+    if route.native_only() && (route.route_id != format!("NATIVE_ONLY-{}", operation.owner)
+        || operation.owner != operation.settlement_recipient || operation.settlement_source_asset_id.is_none()) {
+        return Err(pilot_error());
+    }
+    // Return from custody needs no operator action or usable oracle.
+    let returning = native_return(ledger, &route, block_height);
     let v2 = route.v2.as_ref().ok_or_else(|| {
         (
             "pftl_uniswap_v2_required",
@@ -6727,11 +6800,11 @@ fn apply_pftl_uniswap_primary_redeem(
     let policy = &v2.primary_market_policy;
     let spread_recipient = policy.spread_recipient.clone();
     if block_height > operation.expires_at_height
-        || block_height < policy.valid_from_height
-        || block_height > policy.expires_at_height
-        || operation.route_epoch != v2.route_epoch
-        || operation.policy_epoch != policy.policy_epoch
-        || operation.policy_hash != policy.policy_hash
+        || (!returning && (block_height < policy.valid_from_height
+            || block_height > policy.expires_at_height
+            || operation.route_epoch != v2.route_epoch
+            || operation.policy_epoch != policy.policy_epoch
+            || operation.policy_hash != policy.policy_hash))
         || operation.nav_amount_atoms < policy.min_order_atoms
         || operation.nav_amount_atoms > policy.max_order_atoms
         || v2
@@ -6758,33 +6831,50 @@ fn apply_pftl_uniswap_primary_redeem(
             "redemption exceeds active policy capacity".to_string(),
         ));
     }
-    let nav_asset = pftl_uniswap_pricing_nav_asset(ledger, &route, block_height)?;
-    if operation.pricing_nav_epoch != nav_asset.finalized_epoch
-        || operation.pricing_nav_epoch != policy.pricing_nav_epoch
-        || operation.pricing_reserve_packet_hash != nav_asset.finalized_reserve_packet_hash
-        || operation.pricing_reserve_packet_hash != policy.pricing_reserve_packet_hash
-    {
-        return Err((
-            "pftl_uniswap_pricing_binding_mismatch",
-            "redemption must match the policy-pinned finalized NAV packet".to_string(),
-        ));
-    }
-    ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
-    // Paying out of the vault: floor from navcoin_vault_safety_v1, so split
-    // redemptions cannot collect a rounded-up atom each time.
-    let base_value = pftl_uniswap_v2_base_value_rounded(
-        ledger,
-        &route,
-        &nav_asset,
-        operation.nav_amount_atoms,
-        SettlementRounding::vault_outflow(compatibility, block_height),
-        compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
-    )?;
-    let settlement_output = checked_mul_div_floor(
-        base_value,
-        policy.redeem_multiplier_bps,
-        postfiat_types::PFTL_UNISWAP_BPS_DENOMINATOR,
-    )?;
+    let (nav_asset, base_value) = if returning {
+        let nav = ledger.nav_asset(&route.native_nav_asset_id).cloned().ok_or_else(pilot_error)?;
+        (nav, COIN.min(route.settlement_reserve_atoms))
+    } else {
+        let nav_asset = pftl_uniswap_pricing_nav_asset(ledger, &route, block_height)?;
+        if operation.pricing_nav_epoch != nav_asset.finalized_epoch
+            || operation.pricing_nav_epoch != policy.pricing_nav_epoch
+            || operation.pricing_reserve_packet_hash != nav_asset.finalized_reserve_packet_hash
+            || operation.pricing_reserve_packet_hash != policy.pricing_reserve_packet_hash
+        {
+            return Err((
+                "pftl_uniswap_pricing_binding_mismatch",
+                "redemption must match the policy-pinned finalized NAV packet".to_string(),
+            ));
+        }
+        ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
+        // Paying out of the vault: floor from navcoin_vault_safety_v1, so split
+        // redemptions cannot collect a rounded-up atom each time.
+        let base_value = pftl_uniswap_v2_base_value_rounded(
+            ledger,
+            &route,
+            &nav_asset,
+            operation.nav_amount_atoms,
+            SettlementRounding::vault_outflow(compatibility, block_height),
+            compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
+        )?;
+        (nav_asset, base_value)
+    };
+    // One indivisible public claim. In distress waive the exit fee and
+    // exhaust principal, then the owner's retained fees, up to par.
+    let (base_value, settlement_output, junior_draw) =
+        if returning {
+            (base_value, base_value, 0)
+        } else if route.native_only() && base_value > route.settlement_reserve_atoms {
+            let cash = route.settlement_reserve_atoms;
+            let draw = (base_value - cash).min(v2.non_nav_spread_atoms);
+            (cash, cash + draw, draw)
+        } else {
+            (base_value, checked_mul_div_floor(
+                base_value,
+                policy.redeem_multiplier_bps,
+                postfiat_types::PFTL_UNISWAP_BPS_DENOMINATOR,
+            )?, 0)
+        };
     if settlement_output < operation.min_settlement_value_atoms
         || route.settlement_reserve_atoms < base_value
     {
@@ -6794,7 +6884,7 @@ fn apply_pftl_uniswap_primary_redeem(
                 .to_string(),
         ));
     }
-    let spread = base_value.checked_sub(settlement_output).ok_or_else(|| {
+    let spread = base_value.checked_sub(settlement_output - junior_draw).ok_or_else(|| {
         (
             "pftl_uniswap_pricing_underflow",
             "redemption output exceeds base NAV".to_string(),
@@ -6804,6 +6894,7 @@ fn apply_pftl_uniswap_primary_redeem(
         ledger,
         &route,
         operation.settlement_source_asset_id.as_deref(),
+        returning,
         base_value,
         if spread_recipient.is_some() {
             0
@@ -6814,6 +6905,12 @@ fn apply_pftl_uniswap_primary_redeem(
             && nav_overlay::governed(ledger, &nav_asset))
         .then_some(block_height),
     )?;
+    if junior_draw != 0 {
+        let source = ledger.pftl_uniswap_source_custody.iter_mut()
+            .find(|s| s.route_id == route.route_id && s.asset_id == payout_asset)
+            .ok_or_else(pilot_error)?;
+        source.spread_atoms = source.spread_atoms.checked_sub(junior_draw).ok_or_else(pilot_error)?;
+    }
     debit_issued_asset_balance(
         ledger,
         &operation.owner,
@@ -6869,6 +6966,7 @@ fn apply_pftl_uniswap_primary_redeem(
         })?;
     let next_v2 = next_route.v2.as_mut().expect("v2 route checked above");
     next_v2.redeem_capacity_used_atoms = redeemed_after;
+    next_v2.non_nav_spread_atoms -= junior_draw;
     next_v2.non_nav_spread_atoms = next_v2
         .non_nav_spread_atoms
         .checked_add(if spread_recipient.is_some() {
@@ -7041,10 +7139,18 @@ fn apply_pftl_uniswap_route_epoch_advance(
                 .to_string(),
         ));
     }
+    if v2.outbound_verification_class == postfiat_types::NATIVE_ONLY {
+        pilot_roll(ledger, &mut next_route, operation, block_height)?;
+    }
+    let v2 = next_route.v2.as_mut().unwrap();
     v2.route_epoch = operation.next_route_epoch;
     v2.primary_market_policy = operation.next_primary_market_policy.clone();
-    v2.issue_capacity_used_atoms = 0;
-    v2.redeem_capacity_used_atoms = 0;
+    // Native authorization is cumulative. A new packet refreshes the price,
+    // never the allowance, even after a full redemption.
+    if v2.outbound_verification_class != postfiat_types::NATIVE_ONLY {
+        v2.issue_capacity_used_atoms = 0;
+        v2.redeem_capacity_used_atoms = 0;
+    }
     // Reservation identifiers are epoch/policy-bound, so terminal entries can
     // be pruned at the boundary without enabling same-epoch replay.
     v2.terminal_reservations.clear();
@@ -7264,6 +7370,9 @@ fn apply_pftl_uniswap_export_debit(
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
+    if route.native_only() {
+        return Err(("native_market_only", "native-only markets allow only v2 native orders".into()));
+    }
     ensure_pftl_uniswap_route_live(
         &route,
         compatibility.allow_legacy_pftl_uniswap_disabled_live_value_replay,

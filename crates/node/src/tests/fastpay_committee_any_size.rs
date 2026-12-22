@@ -137,6 +137,7 @@ fn fastpay_committee_prepare_and_certificate_threshold_at_each_size() {
         let prepared = prepare_next_fastpay_committee(FastPayCommitteeInputs {
             ledger: &ledger,
             installing_height: 2_001,
+            policy_cutover: None,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
             active_validators: &ids,
             registered_keys: &registered,

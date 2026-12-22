@@ -2924,6 +2924,26 @@ pub fn execute_fastpay_recovery_governance_update_with_profile_rules_v1(
     committee_rules_v1_active: bool,
     profile_rules: postfiat_types::FastPayProfileRules,
 ) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
+    execute_fastpay_recovery_governance_at_cutover(
+        ledger,
+        bootstrap,
+        finalized_height,
+        committee_rules_v1_active,
+        profile_rules,
+        None,
+    )
+}
+
+/// A predecessor ending at H-1 can no longer be followed contiguously once
+/// the projection has set its successor aside. Only relax the start rule.
+pub fn execute_fastpay_recovery_governance_at_cutover(
+    ledger: &mut LedgerState,
+    bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
+    finalized_height: u64,
+    committee_rules_v1_active: bool,
+    profile_rules: postfiat_types::FastPayProfileRules,
+    cutover: Option<u64>,
+) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
     let cap = profile_rules.committee_cap();
     if ledger.everyday_key_owners.is_some() && bootstrap.payload.committee.validators.len() > cap {
         return Err(format!(
@@ -2935,6 +2955,7 @@ pub fn execute_fastpay_recovery_governance_update_with_profile_rules_v1(
         bootstrap,
         finalized_height,
         committee_rules_v1_active,
+        cutover,
     )
 }
 
@@ -3024,6 +3045,7 @@ fn governance_update_after_cap(
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
     finalized_height: u64,
     committee_rules_v1_active: bool,
+    cutover: Option<u64>,
 ) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
     bootstrap.validate_payload_binding_with_profile(ledger.everyday_key_owners.is_some())?;
     let expected = if ledger.everyday_key_owners.is_some() {
@@ -3095,7 +3117,7 @@ fn governance_update_after_cap(
             let next_height = fastpay_next_committee_start_height_v1(
                 previous,
                 finalized_height,
-                committee_rules_v1_active,
+                committee_rules_v1_active || cutover.is_some_and(|h| finalized_height >= h),
             )?;
             let next = &bootstrap.payload.committee;
             if (previous.commitment_version()?

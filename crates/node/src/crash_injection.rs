@@ -39,6 +39,7 @@ mod imp {
         "locked_pre_reproposal",
         "mid_timeout_qc_formation",
         "mid_lanes_wal_append",
+        "receipt_release",
         "mid_storage_commit",
         "simultaneous_f_validator_kills",
         "post_poison_restart_refusal",
@@ -62,6 +63,8 @@ mod imp {
                 Some("mid_timeout_qc_formation")
             }
             "C5a" | "C5b" => Some("mid_lanes_wal_append"),
+            "A2-before" | "A2-staging" | "A2-certificate" | "A2-job" | "A2-directory"
+            | "A2-tip" | "A2-renamed" | "A2-synced" | "A2-staged" => Some("receipt_release"),
             "C6a-pre" | "C6a-post" | "C6a-post-missing" | "C6b-journal" | "C6b-state"
             | "C6b-history" | "C6b-tip" => Some("mid_storage_commit"),
             "C7f" | "C7plus" => Some("simultaneous_f_validator_kills"),

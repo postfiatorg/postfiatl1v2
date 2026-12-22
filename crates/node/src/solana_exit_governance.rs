@@ -106,12 +106,33 @@ fn profile_support(
     Ok(())
 }
 
+fn policy_support(
+    a: &GovernanceAmendment,
+    validators: &[String],
+    verified: bool,
+) -> Result<(), String> {
+    let q = solana_exit::policy_quorum(validators.len());
+    if !verified
+        || a.validators != validators
+        || a.quorum != q
+        || a.support.len() != q
+        || !a.signed_authorizations.is_empty()
+    {
+        return Err("Solana decision requires verified validator policy".into());
+    }
+    Ok(())
+}
+
 pub(super) fn require_registration(
     genesis: &Genesis,
     amendment: &GovernanceAmendment,
     validators: &[String],
     profile_approval: bool,
+    policy: bool,
 ) -> Result<(), String> {
+    if policy {
+        return policy_support(amendment, validators, profile_approval);
+    }
     if genesis.chain_id == solana_exit::TESTNET_CHAIN {
         return profile_support(
             genesis,
@@ -217,7 +238,13 @@ pub(super) fn validate_decision(
                 .into(),
         );
     }
-    if genesis.chain_id == solana_exit::TESTNET_CHAIN {
+    if governance.policy_cutover.is_some() && crate::cobalt_authority::active(genesis, height) {
+        policy_support(
+            amendment,
+            &active_validator_ids(governance).map_err(|e| e.to_string())?,
+            profile_approval,
+        )?;
+    } else if genesis.chain_id == solana_exit::TESTNET_CHAIN {
         let active = active_validator_ids(governance).map_err(|e| e.to_string())?;
         let required = solana_exit::required_quorum(
             &amendment.kind,
@@ -245,7 +272,7 @@ pub(super) fn validate_decision(
         {
             return Err("Solana burns require an active bridge exit root".into());
         }
-        verify_checkpoint_history(genesis, governance)?;
+        verify_checkpoint_history(genesis, governance, height)?;
     } else if amendment.kind == solana_exit::CLOSE {
         if solana_exit::open_height(governance).is_none() {
             return Err("Solana exit burns are already closed".into());
@@ -418,6 +445,7 @@ const UNSUPPORTED_HEADERS: &[UnsupportedHeader] = &[UnsupportedHeader {
 pub(super) fn verify_checkpoint_history(
     genesis: &Genesis,
     governance: &GovernanceState,
+    height: u64,
 ) -> Result<(), String> {
     for format in UNSUPPORTED_HEADERS {
         if let Some(height) = (format.activation)(genesis, governance) {
@@ -428,7 +456,19 @@ pub(super) fn verify_checkpoint_history(
         }
     }
     if genesis.chain_id == solana_exit::TESTNET_CHAIN {
-        if !governance.validator_changes.is_empty() {
+        // A coordinated recovery may replace keys without a journal entry.
+        let replaced = if crate::cobalt_authority::active(genesis, height) {
+            let original = genesis
+                .validator_profile
+                .as_ref()
+                .ok_or("missing validator profile")?
+                .epoch_at(&[], 1)?;
+            let live = crate::cobalt_authority::effective_epoch(genesis, governance, height)?;
+            original.scheme != live.scheme || original.members != live.members
+        } else {
+            false
+        };
+        if !governance.validator_changes.is_empty() || replaced {
             return Err("Solana profile checker requires the original vote roster".into());
         }
         if governance.bridge_exit_root_activation_height().is_none() {
@@ -562,6 +602,10 @@ pub(super) fn verify_rotation_interlock(
     batch: &GovernanceActionBatch,
     height: u64,
 ) -> io::Result<()> {
+    crate::policy::payout::check_parent(genesis, ledger, batch, height)?;
+    if governance.policy_cutover.is_some() {
+        crate::policy::renewal::check_parent(ledger, batch)?;
+    }
     if batch.validator_change.is_some()
         && genesis.chain_id == solana_exit::TESTNET_CHAIN
         && solana_exit::registered(governance).is_some()

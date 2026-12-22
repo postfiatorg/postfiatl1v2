@@ -637,12 +637,12 @@ impl SessionShareState {
     }
 }
 
-/// Fallback signing calls of this process pass here one at a time: a turn
+/// Signed transaction copies (default and fallback) of this process pass here one at a time: a turn
 /// is held from before the call until it returns. So whatever state the
 /// peers are in, this process is inside at most one such call.
 static FALLBACK_SIGNATURES: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
-/// One turn at the fallback gate; the turn ends when this is dropped.
+/// One turn at the transaction signing gate; the turn ends when this is dropped.
 struct FallbackTurn;
 
 impl FallbackTurn {
@@ -820,7 +820,7 @@ impl SendOptions {
         }
     }
 
-    /// Runs the link-key signature of one copy. A fallback signature waits
+    /// Runs the link-key signature of one copy. Each signature waits
     /// for its turn first and stops waiting when it sees the copy's deadline
     /// has come; the wait is reported apart from `sign_ms`.
     ///
@@ -835,7 +835,7 @@ impl SendOptions {
         _data_dir: &Path,
         run: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let _turn = if self.path == SharePath::SignedFallback {
+        let _turn = if matches!(self.path, SharePath::Signed | SharePath::SignedFallback) {
             let waited = Instant::now();
             let turn = FallbackTurn::take(self.deadline);
             // Recorded before a refusal is passed on: a copy that spent its

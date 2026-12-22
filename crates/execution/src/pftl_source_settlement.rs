@@ -73,14 +73,15 @@ fn pftl_source_release(ledger: &mut LedgerState, route: &PftlUniswapConsensusRou
 }
 
 fn pftl_source_redeem(ledger: &mut LedgerState, route: &PftlUniswapConsensusRouteState,
-    asset: Option<&str>, base: u64, spread: u64, dated: Option<u64>) -> Result<String, (&'static str,String)> {
+    asset: Option<&str>, returning: bool, base: u64, spread: u64, dated: Option<u64>) -> Result<String, (&'static str,String)> {
     let Some(asset) = asset else {
         if pftl_legacy_principal(ledger,route)? < base {
             return Err(("pftl_legacy_reserve_unavailable", "pooled settlement cannot draw source-specific reserves".to_string()));
         }
         return Ok(route.settlement_asset_id.clone());
     };
-    pftl_source_asset_check(ledger,route,asset)?;
+    // Cost returns debit only the exact source pinned in custody, even if impaired.
+    if !returning { pftl_source_asset_check(ledger,route,asset)?; }
     let row = ledger.pftl_uniswap_source_custody.iter_mut().find(|s| s.route_id == route.route_id && s.asset_id == asset)
         .ok_or_else(|| ("pftl_source_reserve_missing", "requested source has no route reserve".to_string()))?;
     if let Some(h) = dated { nav_overlay::date_principal(row,h,base,false)?; }
@@ -95,7 +96,9 @@ fn pftl_source_govern(ledger: &mut LedgerState, route: &PftlUniswapConsensusRout
     let mut unique = std::collections::BTreeSet::new();
     for asset in assets {
         if !unique.insert(asset) { return Err(("pftl_source_duplicate", "governed source set contains duplicates".to_string())); }
-        pftl_source_asset_check(ledger,route,asset)?;
+        if !route.native_only() || route.live_value_enabled {
+            pftl_source_asset_check(ledger,route,asset)?;
+        }
     }
     for row in ledger.pftl_uniswap_source_custody.iter_mut().filter(|s| s.route_id == route.route_id) {
         row.enabled_for_issue = unique.contains(&row.asset_id);

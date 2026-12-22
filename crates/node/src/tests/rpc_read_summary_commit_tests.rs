@@ -220,9 +220,14 @@ impl SummaryChain {
     ) -> OrderedCommitWrite {
         let tip = self.store.read_chain_tip().expect("tip");
         let block_height = tip.height + 1;
-        let (proposed, ordered_history) =
-            proposed_ordered_state(&self.store, genesis, &batch.batch_id, block_height)
-                .expect("ordered history");
+        let (proposed, ordered_history) = proposed_ordered_state(
+            &self.store,
+            genesis,
+            governance,
+            &batch.batch_id,
+            block_height,
+        )
+        .expect("ordered history");
         let mut ordered_batches = proposed;
         if ordered_history.is_none() {
             ordered_batches.pop();

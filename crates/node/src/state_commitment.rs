@@ -1671,6 +1671,20 @@ pub(super) fn append_governance_state(
             );
         }
     }
+    if let Some(c) = &governance.policy_cutover {
+        append_canonical_bytes_commitment(
+            bytes,
+            "policy_cutover.v2",
+            &serde_json::to_vec(c).expect("cutover serializes"),
+        );
+    }
+    if let Some(history) = &governance.decision_history_v1 {
+        append_canonical_bytes_commitment(
+            bytes,
+            "validator_decisions.v1",
+            &serde_json::to_vec(history).expect("validator decisions serialize"),
+        );
+    }
     if governance.profile_governance_nonce != 0 {
         append_canonical_bytes_commitment(
             bytes,
@@ -2742,6 +2756,8 @@ fn assert_governance_state_commitment_inventory_complete(governance: &Governance
         validator_registry_updates: _,
         validator_changes: _,
         profile_governance_nonce: _,
+        policy_cutover: _,
+        decision_history_v1: _,
         cobalt_authority_transitions: _,
         amendment_activation_records: _,
         amendment_supersession_records: _,

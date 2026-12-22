@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -565,13 +565,7 @@ pub fn certify_and_persist_consensus_v2_votes(
     block: Option<postfiat_types::ConsensusV2BlockRef>,
     votes: Vec<ConsensusV2Vote>,
 ) -> io::Result<ConsensusV2QuorumCertificate> {
-    let (domain, validators) = crate::consensus_v2_context_for_height(data_dir, round.height)?;
-    let certificate = certify_consensus_v2_votes(&domain, &validators, round, phase, block, votes)
-        .map_err(ordering_error)?;
-    // `certify_consensus_v2_votes` just verified every vote and constructed
-    // `certificate` for the live `(domain, validators)` at `round.height`.
-    write_verified_consensus_v2_qc(data_dir, &certificate)?;
-    Ok(certificate)
+    ConsensusV2VoteRound::load(data_dir, round.height)?.certify(round, phase, block, votes)
 }
 
 pub fn assemble_consensus_v2_commit(
@@ -582,45 +576,141 @@ pub fn assemble_consensus_v2_commit(
     prepare_qc: ConsensusV2QuorumCertificate,
     precommit_qc: ConsensusV2QuorumCertificate,
 ) -> io::Result<ConsensusV2Commit> {
-    verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &proposal)?;
-    let (domain, validators) =
-        crate::consensus_v2_context_for_height(data_dir, proposal.round.height)?;
-    let graph = read_consensus_v2_qc_graph_for_proposal(
-        data_dir,
-        &domain,
-        &validators,
-        proposal.round.view,
-        proposal.valid_qc.as_ref(),
-        timeout_certificate.as_ref(),
-    )?;
-    let mut prior_references = Vec::new();
-    if let Some(reference) = proposal.valid_qc.as_ref() {
-        prior_references.push(reference);
-    }
-    if let Some(certificate) = timeout_certificate.as_ref() {
-        prior_references.extend(certificate.required_qcs());
-    }
-    prior_references.sort_by(|left, right| left.certificate_id.cmp(&right.certificate_id));
-    prior_references.dedup_by(|left, right| left.certificate_id == right.certificate_id);
-    let prior_qcs = prior_references
-        .into_iter()
-        .map(|reference| {
-            graph
-                .resolve_verified(&domain, &validators, reference)
-                .cloned()
-                .map_err(ordering_error)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let commit = ConsensusV2Commit {
-        schema: CONSENSUS_V2_COMMIT_SCHEMA.to_string(),
+    ConsensusV2VoteRound::for_proposal(data_dir, block_proposal.block_height, &proposal)?.assemble(
+        block_proposal,
         proposal,
-        prior_qcs,
         timeout_certificate,
         prepare_qc,
         precommit_qc,
-    };
-    verify_consensus_v2_commit_for_block(data_dir, block_proposal, &commit)?;
-    Ok(commit)
+    )
+}
+
+/// One coordinator's snapshot for validating replies and building both QCs.
+/// Never supplied by a peer, persisted, or used to authorize a signature.
+pub struct ConsensusV2VoteRound {
+    data_dir: std::path::PathBuf,
+    height: u64,
+    context: (ConsensusV2Domain, ConsensusV2ValidatorSet),
+    verified: Mutex<BTreeMap<(ConsensusV2Phase, String), ConsensusV2Vote>>,
+}
+
+impl ConsensusV2VoteRound {
+    pub fn for_proposal(
+        data_dir: &Path,
+        block_height: u64,
+        proposal: &ConsensusV2Proposal,
+    ) -> io::Result<Self> {
+        if proposal.round.height != block_height {
+            return Err(invalid_data("consensus proposal height mismatch"));
+        }
+        Self::load(data_dir, block_height)
+    }
+
+    fn load(data_dir: &Path, height: u64) -> io::Result<Self> {
+        let context = crate::consensus_v2_context_for_height(data_dir, height)?;
+        Ok(Self {
+            data_dir: data_dir.to_owned(),
+            height,
+            context,
+            verified: Mutex::default(),
+        })
+    }
+
+    pub fn context(&self) -> &(ConsensusV2Domain, ConsensusV2ValidatorSet) {
+        &self.context
+    }
+
+    /// Share successful response checks with early quorum counting. The domain,
+    /// scheme and keys are immutable for this instance. Keep at most one full
+    /// signed vote per committee member per phase, and verify outside the lock.
+    /// Certification and commit verification still run independently.
+    pub fn verify_reply(&self, vote: &ConsensusV2Vote) -> io::Result<()> {
+        if vote.round.height != self.height {
+            return Err(invalid_data("vote round height mismatch"));
+        }
+        let key = (vote.phase, vote.validator.clone());
+        let verified = || self.verified.lock().unwrap_or_else(|e| e.into_inner());
+        if verified().get(&key) == Some(vote) {
+            return Ok(());
+        }
+        let (domain, validators) = self.context();
+        verify_consensus_v2_vote(domain, validators, vote).map_err(ordering_error)?;
+        verified().insert(key, vote.clone());
+        Ok(())
+    }
+
+    pub fn certify(
+        &self,
+        round: ConsensusV2Round,
+        phase: ConsensusV2Phase,
+        block: Option<postfiat_types::ConsensusV2BlockRef>,
+        votes: Vec<ConsensusV2Vote>,
+    ) -> io::Result<ConsensusV2QuorumCertificate> {
+        if round.height != self.height {
+            return Err(invalid_data("vote round height mismatch"));
+        }
+        let data_dir = &self.data_dir;
+        let (domain, validators) = self.context();
+        let certificate =
+            certify_consensus_v2_votes(domain, validators, round, phase, block, votes)
+                .map_err(ordering_error)?;
+        // `certify_consensus_v2_votes` just verified every vote and constructed
+        // `certificate` for the live `(domain, validators)` at `round.height`.
+        write_verified_consensus_v2_qc(data_dir, &certificate)?;
+        Ok(certificate)
+    }
+
+    pub fn assemble(
+        &self,
+        block_proposal: &BlockProposalFile,
+        proposal: ConsensusV2Proposal,
+        timeout_certificate: Option<ConsensusV2TimeoutCertificate>,
+        prepare_qc: ConsensusV2QuorumCertificate,
+        precommit_qc: ConsensusV2QuorumCertificate,
+    ) -> io::Result<ConsensusV2Commit> {
+        if proposal.round.height != self.height {
+            return Err(invalid_data("commit round height mismatch"));
+        }
+        let data_dir = &self.data_dir;
+        let (domain, validators) = self.context();
+        verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &proposal)?;
+        let graph = read_consensus_v2_qc_graph_for_proposal(
+            data_dir,
+            domain,
+            validators,
+            proposal.round.view,
+            proposal.valid_qc.as_ref(),
+            timeout_certificate.as_ref(),
+        )?;
+        let mut prior_references = Vec::new();
+        if let Some(reference) = proposal.valid_qc.as_ref() {
+            prior_references.push(reference);
+        }
+        if let Some(certificate) = timeout_certificate.as_ref() {
+            prior_references.extend(certificate.required_qcs());
+        }
+        prior_references.sort_by(|left, right| left.certificate_id.cmp(&right.certificate_id));
+        prior_references.dedup_by(|left, right| left.certificate_id == right.certificate_id);
+        let prior_qcs = prior_references
+            .into_iter()
+            .map(|reference| {
+                graph
+                    .resolve_verified(domain, validators, reference)
+                    .cloned()
+                    .map_err(ordering_error)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let commit = ConsensusV2Commit {
+            schema: CONSENSUS_V2_COMMIT_SCHEMA.to_string(),
+            proposal,
+            prior_qcs,
+            timeout_certificate,
+            prepare_qc,
+            precommit_qc,
+        };
+        verify_commit_in_context(data_dir, block_proposal, &commit, domain, validators)?;
+        Ok(commit)
+    }
 }
 
 pub fn verify_consensus_v2_commit_for_block(
@@ -630,9 +720,19 @@ pub fn verify_consensus_v2_commit_for_block(
 ) -> io::Result<()> {
     let (domain, validators) =
         crate::consensus_v2_context_for_height(data_dir, block_proposal.block_height)?;
+    verify_commit_in_context(data_dir, block_proposal, commit, &domain, &validators)
+}
+
+fn verify_commit_in_context(
+    data_dir: &Path,
+    block_proposal: &BlockProposalFile,
+    commit: &ConsensusV2Commit,
+    domain: &ConsensusV2Domain,
+    validators: &ConsensusV2ValidatorSet,
+) -> io::Result<()> {
     let merge_activation = live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?;
     verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &commit.proposal)?;
-    let cache_key = verified_view0_commit_cache_key(&domain, &validators, merge_activation, commit);
+    let cache_key = verified_view0_commit_cache_key(domain, validators, merge_activation, commit);
     if cache_key
         .as_deref()
         .is_some_and(verified_commit_cache_contains)
@@ -642,8 +742,8 @@ pub fn verify_consensus_v2_commit_for_block(
     }
     let graph = read_consensus_v2_qc_graph_for_proposal(
         data_dir,
-        &domain,
-        &validators,
+        domain,
+        validators,
         commit.proposal.round.view,
         commit.proposal.valid_qc.as_ref(),
         commit.timeout_certificate.as_ref(),
@@ -651,7 +751,7 @@ pub fn verify_consensus_v2_commit_for_block(
     // `verify_consensus_v2_commit` already verifies `commit.prepare_qc`,
     // `commit.precommit_qc`, and calls `consensus_v2_commit_from_precommit_qc`.
     let committed =
-        verify_consensus_v2_commit(&domain, &validators, commit, &graph, merge_activation)
+        verify_consensus_v2_commit(domain, validators, commit, &graph, merge_activation)
             .map_err(ordering_error)?;
     if committed != commit.proposal.block {
         return Err(invalid_data(
@@ -893,6 +993,31 @@ mod tests {
         ))
     }
 
+    fn check_reply_reuse(data_dir: &Path, proposal: &ConsensusV2Proposal, vote: &ConsensusV2Vote) {
+        use postfiat_crypto_provider::take_signature_verifications;
+
+        let load = || ConsensusV2VoteRound::for_proposal(data_dir, 1, proposal).unwrap();
+        let round = load();
+        take_signature_verifications();
+        round.verify_reply(vote).unwrap();
+        round.verify_reply(vote).unwrap();
+        assert_eq!(take_signature_verifications(), 1);
+        let mut changed = vote.clone();
+        changed.signature.signature_hex = "00".repeat(vote.signature.signature_hex.len() / 2);
+        assert!(round.verify_reply(&changed).is_err());
+        assert!(round.verify_reply(&changed).is_err());
+        changed = vote.clone();
+        changed.round.view += 1;
+        assert!(round.verify_reply(&changed).is_err());
+        changed = vote.clone();
+        changed.domain.committee_epoch += 1;
+        assert!(round.verify_reply(&changed).is_err());
+        let other = load();
+        take_signature_verifications();
+        other.verify_reply(vote).unwrap();
+        assert_eq!(take_signature_verifications(), 1);
+    }
+
     #[test]
     fn four_nodes_require_prepare_and_precommit_qcs_for_exact_block() {
         let root = unique_root();
@@ -976,6 +1101,12 @@ mod tests {
                 .expect("prepare vote")
             })
             .collect::<Vec<_>>();
+        // The mismatched proposal must fail before looking up any committee.
+        let error = ConsensusV2VoteRound::for_proposal(&root.join("absent"), 2, &proposal)
+            .err()
+            .expect("wrong height");
+        assert_eq!(error.to_string(), "consensus proposal height mismatch");
+        check_reply_reuse(&data_dirs[proposer_index], &proposal, &prepare_votes[0]);
         let prepare_qc = certify_and_persist_consensus_v2_votes(
             &data_dirs[proposer_index],
             proposal.round,
@@ -997,6 +1128,7 @@ mod tests {
                 .expect("precommit vote")
             })
             .collect::<Vec<_>>();
+        check_reply_reuse(&data_dirs[proposer_index], &proposal, &precommit_votes[0]);
         let precommit_qc = certify_and_persist_consensus_v2_votes(
             &data_dirs[proposer_index],
             proposal.round,

@@ -524,6 +524,9 @@ pub struct PftlUniswapSupplyStatusReport {
     pub policy_valid_from_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_expires_at_height: Option<u64>,
+    /// Last block for normal pricing on a native-only route. Zero while halted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_price_valid_through: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nav_age_blocks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1983,6 +1986,7 @@ pub fn pftl_uniswap_bridge_supply_status(
         min_order_atoms: None,
         policy_valid_from_height: None,
         policy_expires_at_height: None,
+        native_price_valid_through: None,
         max_nav_age_blocks: None,
         pricing_nav_epoch: None,
         pricing_reserve_packet_hash: None,

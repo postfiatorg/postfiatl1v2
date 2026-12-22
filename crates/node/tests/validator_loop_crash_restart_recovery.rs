@@ -864,6 +864,21 @@ impl CrashCluster {
         recipient: &str,
         method: &str,
     ) -> String {
+        let request = self.transfer_request(rpc_index, label, recipient, method);
+        let resp = rpc_call(self.rpc_ports[rpc_index], &request);
+        let result = resp
+            .result
+            .unwrap_or_else(|| panic!("{method} failed for {label}: {:?}", resp.error));
+        result["tx_id"].as_str().expect("tx_id").to_string()
+    }
+
+    fn transfer_request(
+        &mut self,
+        rpc_index: usize,
+        label: &str,
+        recipient: &str,
+        method: &str,
+    ) -> RpcRequest {
         let port = self.rpc_ports[rpc_index];
         let recipient = recipient.to_string();
         let quote = decode_transfer_fee_quote_summary(&rpc_call(
@@ -902,18 +917,11 @@ impl CrashCluster {
             public_key_hex: self.faucet.public_key_hex.clone(),
             signature_hex: bytes_to_hex(&signature),
         };
-        let resp = rpc_call(
-            port,
-            &RpcRequest::new(
-                format!("{label}-submit"),
-                method,
-                json!({ "signed_transfer_json": serde_json::to_string(&signed).unwrap() }),
-            ),
-        );
-        let result = resp
-            .result
-            .unwrap_or_else(|| panic!("{method} failed for {label}: {:?}", resp.error));
-        result["tx_id"].as_str().expect("tx_id").to_string()
+        RpcRequest::new(
+            format!("{label}-submit"),
+            method,
+            json!({ "signed_transfer_json": serde_json::to_string(&signed).unwrap() }),
+        )
     }
 
     fn verify_offline_parity_all(&mut self, expected_height: u64) {
@@ -2912,5 +2920,296 @@ fn validator_loop_crash_restart_extended_soak() {
         c5_mid_lanes_wal_append_and_c8_post_poison_refusal_recovery();
         c6_mid_storage_commit_transactional_and_c6b_history_recovery();
         c7_simultaneous_f_kills_quorum_loss_and_full_restore();
+    }
+}
+
+const FINALITY_SUBMIT: &str = "mempool_submit_signed_transfer_finality";
+
+#[test]
+#[ignore = "local timing run with POSTFIAT_VALIDATOR_SEND_TIMERS=1"]
+fn receipt_wait_four_validator_benchmark() {
+    let _guard = lock_crash_recovery_test();
+    assert_eq!(
+        std::env::var("POSTFIAT_VALIDATOR_SEND_TIMERS").as_deref(),
+        Ok("1")
+    );
+    let mut cluster = CrashCluster::create("wait", "postfiat-receipt-wait", 1, 8000);
+    cluster.start_all();
+    let recipient = format!("pf{}", "2".repeat(40));
+    let all = [0, 1, 2, 3];
+    cluster.submit_transfer_async(cluster.leader(1, 0), "warmup");
+    cluster.wait_height(&all, 1, WAIT_TIMEOUT);
+    for height in 2..=19 {
+        let leader = cluster.leader(height, 0);
+        let held = height >= 14;
+        cluster.clear_barriers();
+        let release = held.then(|| {
+            cluster.hold_barrier("receipt_lease");
+            let dir = cluster.barrier_dir.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + WAIT_TIMEOUT;
+                while !fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("parked-receipt_lease.")
+                }) {
+                    assert!(Instant::now() < deadline, "no writer at barrier");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(Duration::from_millis(850));
+                fs::write(dir.join("release-receipt_lease"), b"1").unwrap();
+            })
+        });
+        let request = cluster.transfer_request(leader, "timing", &recipient, FINALITY_SUBMIT);
+        let result = rpc_call(cluster.rpc_ports[leader], &request)
+            .result
+            .unwrap();
+        let client_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        assert_eq!(result["finality"]["receipt"]["accepted"], true);
+        if let Some(release) = release {
+            release.join().unwrap();
+        }
+        assert_eq!(cluster.wait_height(&all, height, WAIT_TIMEOUT).0, height);
+        let events = read_loop_events(&cluster.loop_events_file(leader));
+        let find = |name: &str| {
+            events
+                .iter()
+                .find(|e| e["event"] == name && e["height"] == height)
+                .unwrap()
+        };
+        let receipt = find("receipt_confirmed");
+        assert_eq!(receipt["tx_id"], result["tx_id"]);
+        let certified = find("certified")["certified_ms"].as_u64().unwrap();
+        let timings = &find("block")["round_timings_ms"];
+        assert_eq!(timings["durable_delivery_jobs"], 3);
+        assert_eq!(timings["durable_delivery_jobs_failed"], 0);
+        println!(
+            "A2 {}",
+            json!({
+                "height":height, "held":held, "certified_ms":certified,
+                "certificate_to_confirm_ms": receipt["receipt_confirmed_ms"].as_u64().unwrap() - certified,
+                "certificate_to_client_ms": client_ms - u128::from(certified),
+                "jobs_ms": timings["durable_delivery_jobs_ms"], "receipt_wait": receipt["receipt_wait"]
+            })
+        );
+    }
+}
+
+#[test]
+fn receipt_wait_crash_recovery() {
+    let _guard = lock_crash_recovery_test();
+    let mut cluster = CrashCluster::create("a2", "postfiat-crash-receipt", 1, 6000);
+    cluster.start_all();
+    let all = [0, 1, 2, 3];
+    cluster.submit_transfer_async(cluster.leader(1, 0), "warmup");
+    cluster.wait_height(&all, 1, WAIT_TIMEOUT);
+    let recipient = format!("pf{}", "2".repeat(40));
+    let mut recovered = Vec::new();
+    for case in [
+        "A2-before",
+        "A2-staging",
+        "A2-certificate",
+        "A2-job",
+        "A2-directory",
+        "A2-renamed",
+        "A2-renamed-cli",
+        "A2-synced",
+        "C6a-pre",
+        "A2-staged",
+        "C6a-post",
+        "A2-tip",
+    ] {
+        let manual_resume = case == "A2-renamed-cli";
+        let case = case.strip_suffix("-cli").unwrap_or(case);
+        let height = recovered.len() as u64 + 2;
+        let leader = cluster.leader(height, 0);
+        let cutpoint = if case.starts_with("A2") {
+            "receipt_release"
+        } else {
+            "mid_storage_commit"
+        };
+        cluster.stop_node_sigterm(leader);
+        cluster.start_node(
+            leader,
+            &[
+                (
+                    "POSTFIAT_CRASH_CUTPOINT",
+                    &format!("{cutpoint}:height={height}"),
+                ),
+                ("POSTFIAT_CRASH_CASE", case),
+            ],
+        );
+        let request = cluster.transfer_request(leader, case, &recipient, FINALITY_SUBMIT);
+        let port = cluster.rpc_ports[leader];
+        let first = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| rpc_call(port, &request).result.unwrap());
+            let marker = cluster.wait_node_sigkill(leader, cutpoint, WAIT_TIMEOUT);
+            assert_eq!(marker["case"], case);
+            let dir = cluster.data_dir(leader);
+            let certificate = fs::read_dir(dir.join("validator-loop/rounds"))
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("h{height}-v0-"))
+                })
+                .find_map(|entry| fs::read(entry.path().join("round/block-certificate.json")).ok())
+                .expect("certificate before outbox");
+            let cert: Value = serde_json::from_slice(&certificate).unwrap();
+            let block_id = &cert["consensus_v2_commit"]["proposal"]["block"]["block_id"];
+            assert!(block_id.is_string());
+            let mut published_ids = Vec::new();
+            // Before local apply every peer must already have a complete
+            // job for this exact certificate. Ignore staging directories.
+            if matches!(
+                case,
+                "A2-renamed" | "A2-synced" | "C6a-pre" | "A2-staged" | "C6a-post" | "A2-tip"
+            ) {
+                let mut peers = BTreeSet::new();
+                for entry in fs::read_dir(dir.join("certified-send-outbox"))
+                    .unwrap()
+                    .flatten()
+                {
+                    let job_dir = entry.path();
+                    let Ok(bytes) = fs::read(job_dir.join("job.json")) else {
+                        continue;
+                    };
+                    let job: Value = serde_json::from_slice(&bytes).unwrap();
+                    if job["block_height"] == height {
+                        assert_eq!(job["job_id"], entry.file_name().to_str().unwrap());
+                        assert_eq!(
+                            fs::read(job_dir.join("certificate.json")).unwrap(),
+                            certificate
+                        );
+                        assert!(job_dir.join("batch.json").is_file());
+                        // Force one missing rename in the pre-directory-sync
+                        // case even on filesystems that keep all three.
+                        if case == "A2-renamed" && peers.is_empty() {
+                            fs::rename(&job_dir, cluster.root.join(format!("lost-{height}")))
+                                .unwrap();
+                        }
+                        published_ids.push(entry.file_name());
+                        assert!(peers.insert(job["target"].as_str().unwrap().to_owned()));
+                    }
+                }
+                assert_eq!(
+                    peers,
+                    all.into_iter()
+                        .filter(|&i| i != leader)
+                        .map(|i| cluster.validators[i].clone())
+                        .collect()
+                );
+            }
+            let stopped = NodeStore::new(&dir).read_chain_tip().unwrap();
+            assert_eq!(
+                stopped.height,
+                if matches!(case, "C6a-post" | "A2-tip") {
+                    height
+                } else {
+                    height - 1
+                }
+            );
+            if stopped.height < height {
+                assert!(
+                    !waiting.is_finished(),
+                    "RPC returned before commit at {case}"
+                );
+            }
+            cluster.clear_marker_node(leader, cutpoint);
+            if manual_resume {
+                // The standalone CLI has no signing key in this socket-only
+                // fixture. It must still rebuild all jobs and apply locally,
+                // leaving delivery to the restarted validator.
+                let output = Command::new(node_bin())
+                    .args([
+                        "transport-certified-send-outbox-resume",
+                        "--data-dir",
+                        &path(&dir),
+                        "--topology",
+                        &path(&cluster.topology),
+                        "--max-jobs",
+                        "1",
+                    ])
+                    .output()
+                    .unwrap();
+                let report: Value = serde_json::from_slice(&output.stdout)
+                    .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+                assert!(!output.status.success(), "{report}");
+                assert_eq!(report["attempted"], 1, "{report}");
+                assert_eq!(report["pending"], 3, "{report}");
+                assert_eq!(
+                    NodeStore::new(&dir).read_chain_tip().unwrap().height,
+                    height
+                );
+            }
+            cluster.start_node(leader, &[]);
+            assert_eq!(cluster.wait_height(&all, height, WAIT_TIMEOUT).0, height);
+            // Convergence alone can hide a dead outbox: another view can
+            // certify the same payload. Check every original job, including
+            // the removed one, for its own durable acknowledgement.
+            let outbox = dir.join("certified-send-outbox");
+            let deadline = Instant::now() + WAIT_TIMEOUT;
+            for id in published_ids {
+                loop {
+                    let record = fs::read(outbox.join(&id).join("job.json"))
+                        .or_else(|_| fs::read(outbox.join("completed").join(&id).join("job.json")))
+                        .ok()
+                        .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap());
+                    if let Some(job) = &record {
+                        if job["completed"] == true {
+                            assert_eq!(job["ack"]["block_height"], height);
+                            assert_eq!(job["ack"]["block_tip_hash"], job["block_hash"]);
+                            assert_eq!(job["ack"]["state_root"], job["expected_state_root"]);
+                            break;
+                        }
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "unacknowledged {case} {id:?}: {record:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            let first = waiting.join().unwrap();
+            assert_eq!(
+                first["finality"]["block"]["header"]["consensus_v2_commit"]["proposal"]["block"]
+                    ["block_id"],
+                *block_id
+            );
+            first
+        });
+        let retry = rpc_call(port, &request).result.unwrap();
+        assert_eq!(first["finality"]["receipt"]["accepted"], true);
+        assert_eq!(first["finality"]["receipt"], retry["finality"]["receipt"]);
+        assert_eq!(first["finality"]["proof_id"], retry["finality"]["proof_id"]);
+        recovered.push((
+            first["tx_id"].as_str().unwrap().to_owned(),
+            first["finality"]["receipt"].clone(),
+        ));
+        println!("{case} SIGKILL height {height} manual_resume={manual_resume}: four tips agree, retry matches");
+    }
+    cluster.verify_offline_parity_all(1 + recovered.len() as u64);
+    for i in all {
+        let store = NodeStore::new(cluster.data_dir(i));
+        let _lease = store.transactional_store_lease().unwrap();
+        let blocks = store.read_blocks().unwrap().blocks;
+        for (tx_id, receipt) in &recovered {
+            let rows = store.read_receipts_for_tx_id(tx_id).unwrap().unwrap();
+            assert_eq!(serde_json::to_value(rows).unwrap(), json!([receipt]));
+            assert_eq!(
+                blocks
+                    .iter()
+                    .flat_map(|b| &b.receipt_ids)
+                    .filter(|id| *id == tx_id)
+                    .count(),
+                1
+            );
+        }
     }
 }

@@ -312,6 +312,12 @@ pub fn asset_gate(
     op_kind: AssetMovementOpKind,
     block_height: u64,
 ) -> AssetGateOutcome {
+    if op_kind != AssetMovementOpKind::NavMint && native_pilot(ledger, &asset.asset_id).is_some() {
+        return AssetGateOutcome::Reject {
+            code: "native_market_only",
+            message: "internal BMNRC cannot move outside its primary route".into(),
+        };
+    }
     // 1. Self-unlock refunds never strand funds.
     if matches!(
         op_kind,
@@ -1578,6 +1584,7 @@ fn issued_asset_supply_with_non_nav_spread(
                     .checked_add(route.pending_return_import_claims_atoms)
                     .and_then(|value| value.checked_add(route.ethereum_spendable_supply_atoms))
                     .and_then(|value| value.checked_add(route.other_registered_venue_supply_atoms))
+                    .and_then(|value| value.checked_add(route.v2.as_ref().and_then(|v| v.locked_owner_atoms).unwrap_or_default()))
                     .ok_or_else(|| {
                         (
                             "issued_supply_overflow",

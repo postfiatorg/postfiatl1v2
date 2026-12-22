@@ -460,14 +460,40 @@ pub fn frame_message(
     topic: impl Into<String>,
     payload: &[u8],
 ) -> Result<FramedMessage, NetworkError> {
-    if payload.len() >= MAX_PROFILE_NETWORK_FRAME_BYTES {
-        return Err(NetworkError::new("network payload exceeds limit"));
+    Ok(PreparedPayload::new(domain, payload)?.frame(from, to, topic))
+}
+
+/// One payload commitment can be routed to several peers. Only the route
+/// changes, and each resulting message still has its own authenticated ID.
+pub struct PreparedPayload {
+    domain: NetworkDomain,
+    payload_hash: String,
+    payload_len: u64,
+}
+
+impl PreparedPayload {
+    pub fn new(domain: &NetworkDomain, payload: &[u8]) -> Result<Self, NetworkError> {
+        if payload.len() >= MAX_PROFILE_NETWORK_FRAME_BYTES {
+            return Err(NetworkError::new("network payload exceeds limit"));
+        }
+        Ok(Self {
+            domain: domain.clone(),
+            payload_hash: network_payload_hash(domain, payload)?,
+            payload_len: payload.len() as u64,
+        })
     }
-    validate_domain(domain)?;
-    let from = from.into();
-    let topic = topic.into();
-    let payload_hash = network_payload_hash(domain, payload)?;
-    let message_id = hash_hex(
+
+    pub fn frame(
+        &self,
+        from: impl Into<String>,
+        to: Option<String>,
+        topic: impl Into<String>,
+    ) -> FramedMessage {
+        let domain = &self.domain;
+        let from = from.into();
+        let topic = topic.into();
+        let payload_hash = self.payload_hash.clone();
+        let message_id = hash_hex(
         "postfiat.network.message.v1",
         format!(
             "chain_id={}\ngenesis_hash={}\nprotocol_version={}\nfrom={from}\nto={}\ntopic={topic}\npayload_hash={payload_hash}\npayload_len={}\n",
@@ -475,19 +501,20 @@ pub fn frame_message(
             domain.genesis_hash,
             domain.protocol_version,
             to.as_deref().unwrap_or("*"),
-            payload.len()
+            self.payload_len
         )
         .as_bytes(),
     );
 
-    Ok(FramedMessage {
-        message_id,
-        from,
-        to,
-        topic,
-        payload_hash,
-        payload_len: payload.len() as u64,
-    })
+        FramedMessage {
+            message_id,
+            from,
+            to,
+            topic,
+            payload_hash,
+            payload_len: self.payload_len,
+        }
+    }
 }
 
 pub fn verify_message_payload(

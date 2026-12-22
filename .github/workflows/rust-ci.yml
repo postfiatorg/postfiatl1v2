@@ -90,6 +90,8 @@ jobs:
           POSTFIAT_TEST_DEFAULT_NODE: ${{ runner.temp }}/postfiat-node-default
           POSTFIAT_TEST_ROOT_NODE: ${{ github.workspace }}/target/release/postfiat-node
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery keyed_root_profile_restart
+      - name: Policy quorum and switch replay
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- switch_with_fastpay_anchor projection_window_and_parent_permit cutover_schedules_and_keyed_replay policy_thresholds_and_execution policy_controls
       - name: Keyed commit burns a direct FastPay fee once
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- keyed_commit_burns_a_direct_fastpay_fee_once
       - name: Keyed commit accepts a governance block with a direct FastPay effect

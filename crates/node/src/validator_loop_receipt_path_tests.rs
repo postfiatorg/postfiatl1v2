@@ -204,8 +204,12 @@ struct RoundNet {
 
 impl RoundNet {
     fn start(label: &str) -> Self {
+        Self::with_peers(label, ROUND_VALIDATORS, 2)
+    }
+
+    fn with_peers(label: &str, validators: usize, live_peers: usize) -> Self {
         const CHAIN: &str = "postfiat-vloop-receipt-path";
-        let ids = (0..ROUND_VALIDATORS)
+        let ids = (0..validators)
             .map(|index| format!("validator-{index}"))
             .collect::<Vec<_>>();
         let leader = postfiat_ordering_fast::leader_for_view(&ids, 1, 0).expect("leader");
@@ -214,7 +218,7 @@ impl RoundNet {
             .position(|id| id == &leader)
             .expect("leader index");
         let root = fresh_temp_dir(label);
-        let data_dirs = (0..ROUND_VALIDATORS)
+        let data_dirs = (0..validators)
             .map(|index| {
                 let data_dir = root.join(format!("validator-{index}"));
                 postfiat_node::init_consensus_v2_with_heartbeat_activation(
@@ -222,7 +226,7 @@ impl RoundNet {
                         data_dir: data_dir.clone(),
                         chain_id: CHAIN.to_string(),
                         node_id: format!("validator-{index}"),
-                        validator_count: ROUND_VALIDATORS as u32,
+                        validator_count: validators as u32,
                         activation_height: 1,
                         storage_activation_height: None,
                     },
@@ -269,15 +273,15 @@ impl RoundNet {
             std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
                 .expect("protect key");
         }
-        let (base_port, listeners, _rpc_listeners) = reserve_ports(ROUND_VALIDATORS);
+        let (base_port, listeners, _rpc_listeners) = reserve_ports(validators);
         let topology_file = root.join("topology.json");
         postfiat_node::write_consensus_v2_topology_with_heartbeat_activation(
             TopologyConsensusV2Options {
                 chain_id: CHAIN.to_string(),
-                validators: ROUND_VALIDATORS as u32,
+                validators: validators as u32,
                 base_port,
                 rpc_base_port: Some(base_port.saturating_add(100)),
-                hosts: Some(vec!["127.0.0.1".to_string(); ROUND_VALIDATORS]),
+                hosts: Some(vec!["127.0.0.1".to_string(); validators]),
                 output_file: topology_file.clone(),
                 activation_height: 1,
                 storage_activation_height: None,
@@ -288,9 +292,9 @@ impl RoundNet {
 
         let stop = Arc::new(AtomicBool::new(false));
         let mut listeners = listeners.into_iter().map(Some).collect::<Vec<_>>();
-        let live = (0..ROUND_VALIDATORS)
+        let live = (0..validators)
             .filter(|index| *index != leader_index)
-            .take(2)
+            .take(live_peers)
             .collect::<Vec<_>>();
         let peers = live
             .iter()
@@ -329,7 +333,7 @@ impl RoundNet {
                 })
             })
             .collect();
-        // The remaining listeners close here: the fourth validator is down.
+        // The remaining listeners close here: any unserved validators are down.
         drop(listeners);
         Self {
             leader_dir: data_dirs[leader_index].clone(),
@@ -1035,7 +1039,9 @@ fn with_the_setting_on_a_busy_store_is_counted_with_its_sleep() {
         commit_single_validator_mempool_block(&root.join("blocks"), &data_dir, 2, 1)
             .expect("commit block 2");
     });
-    let response = chain.submit(&request);
+    // Disable notifications here to measure the full fallback sleep.
+    let response = submit_with_receipt_wake(&request, &chain.context, |_| ReceiptWake::default())
+        .expect("live loop");
     holder_then_commit.join().expect("holder and committer");
     assert!(response.ok, "{:?}", response.error);
 
@@ -1043,7 +1049,6 @@ fn with_the_setting_on_a_busy_store_is_counted_with_its_sleep() {
     let wait = &event(&events, "receipt_confirmed")["receipt_wait"];
     let busy_sleeps = wait["busy_sleeps"].as_u64().unwrap();
     assert!(busy_sleeps >= 1, "{wait}");
-    // Each counted sleep is the 750 ms busy backoff, measured as it was slept.
     let busy_sleep_ms = wait["busy_sleep_ms"].as_f64().unwrap();
     let backoff = VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS as f64;
     assert!(busy_sleep_ms >= backoff * busy_sleeps as f64, "{wait}");
@@ -1061,4 +1066,146 @@ fn with_the_setting_on_a_busy_store_is_counted_with_its_sleep() {
         "{wait}"
     );
     assert!(wait["wait_ms"].as_f64().unwrap() >= busy_sleep_ms, "{wait}");
+}
+
+#[test]
+fn receipt_wait_missed_notification() {
+    let _setting = test_hooks::with_setting(true);
+    let chain = ReceiptChain::start("receipt-missed-wake");
+    let (tx_id, request) = chain.request();
+    let committer = chain.commit_after_admission(300);
+    let response = submit_with_receipt_wake(&request, &chain.context, |_| ReceiptWake::default())
+        .expect("live loop");
+    committer.join().unwrap();
+    let result = response.result.expect("receipt through poll fallback");
+    assert_eq!(result["tx_id"], tx_id);
+    assert_eq!(result["finality"]["receipt"]["accepted"], true);
+    let (_, events) = read_events(&chain.data_dir);
+    let wait = &event(&events, "receipt_confirmed")["receipt_wait"];
+    assert!(wait["polls"].as_u64().unwrap() > 1, "{wait}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn receipt_wait_wakes_on_tip_and_close() {
+    let chain = ReceiptChain::start("receipt-file-wake");
+    let mut wake = ReceiptWake::open(&chain.data_dir);
+    assert!(wake.tip.is_some());
+    // Queue a replacement before the wait, as when publication races a read.
+    let tip = chain.data_dir.join("chain_tip_generation.v1");
+    postfiat_storage::atomic_write_nosync(&tip, std::fs::read(&tip).unwrap()).unwrap();
+    let start = Instant::now();
+    wake.wait(Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let lease = NodeStore::new(&chain.data_dir)
+        .transactional_store_lease()
+        .unwrap()
+        .unwrap();
+    lease.notify_after_commit_close(&chain.data_dir);
+    drop(lease);
+    let start = Instant::now();
+    wake.wait(Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+/// Fresh stores per sample. Startup, admission and teardown are outside the
+/// monotonic proposer intervals. No timing threshold on shared CI hardware.
+#[test]
+#[ignore = "six-validator loopback measurement"]
+fn six_validator_approval_round_timings() {
+    let _setting = test_hooks::with_setting(true);
+    for _ in 0..10 {
+        for heartbeat in [false, true] {
+            let net = RoundNet::with_peers("approval-timings", 6, 5);
+            if !heartbeat {
+                net.admit_payment();
+            }
+            let (_, events) = net.propose(heartbeat);
+            let block = event(&events, "block");
+            assert_eq!(block["transactions"], usize::from(!heartbeat));
+            println!("A3 {block}");
+        }
+    }
+}
+
+#[test]
+fn both_vote_phases_match_the_original_envelope_bytes() {
+    use postfiat_types::ConsensusV2Phase::{Precommit, Prepare};
+
+    let net = RoundNet::start("vote-envelope-bytes");
+    net.round_report_timings();
+    let work = net.root.join("direct-round");
+    let read = |path: &str| std::fs::read_to_string(work.join(path)).unwrap();
+    let certificate: postfiat_node::BlockCertificateFile =
+        serde_json::from_str(&read("round/block-certificate.json")).unwrap();
+    let commit = certificate.consensus_v2_commit.unwrap();
+    let topology = read_topology_file(&net.topology_file).unwrap();
+    let domain = network_domain_from_topology(&topology);
+    let batch = read("batch.json");
+    let proposal = read("round/block-proposal.json");
+    for phase in [Prepare, Precommit] {
+        let mut v2 = TransportConsensusV2VoteRequest {
+            prior_qcs: vec![],
+            phase,
+            proposal: commit.proposal.clone(),
+            timeout_certificate: None,
+            prepare_qc: (phase == Precommit).then(|| commit.prepare_qc.clone()),
+        };
+        let bytes = transport_block_vote_request_payload(
+            1,
+            0,
+            "transparent",
+            &batch,
+            &proposal,
+            None,
+            Some(&v2),
+        )
+        .unwrap();
+        let prepared = postfiat_network::PreparedPayload::new(&domain, &bytes).unwrap();
+        for target in &net.live_peers {
+            let frame = prepared.frame(
+                &net.leader,
+                Some(target.clone()),
+                TRANSPORT_BLOCK_VOTE_TOPIC,
+            );
+            let signed =
+                sign_transport_envelope_auth(&net.leader_dir, &topology, &net.leader, &frame)
+                    .unwrap();
+            for auth in [None, Some(signed)] {
+                let original = TransportBlockVoteRequestEnvelope {
+                    schema: TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA.into(),
+                    topology_id: topology.topology_id.clone(),
+                    frame: frame.clone(),
+                    auth: auth.clone(),
+                    block_height: 1,
+                    view: 0,
+                    batch_kind: "transparent".into(),
+                    batch_json: batch.clone(),
+                    proposal_json: proposal.clone(),
+                    timeout_certificate_json: None,
+                    consensus_v2: Some(v2.clone()),
+                };
+                let routed = crate::transport_runtime::routed_vote_envelope(
+                    std::str::from_utf8(&bytes).unwrap(),
+                    &topology.topology_id,
+                    &frame,
+                    auth,
+                )
+                .unwrap();
+                assert_eq!(routed, serde_json::to_string(&original).unwrap());
+            }
+        }
+        // This chain has no compact-vote activation.
+        v2.proposal.round.height += 1;
+        assert_eq!(
+            crate::transport_runtime::check_request_vote_sets(
+                &net.leader_dir,
+                1,
+                0,
+                None,
+                Some(&v2)
+            ),
+            Err("consensus proposal height mismatch".into())
+        );
+    }
 }

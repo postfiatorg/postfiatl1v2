@@ -66,6 +66,10 @@ impl LoopTestNet {
     }
 
     fn with_compact_activation(label: &str, compact_height: Option<u64>) -> Self {
+        Self::sized(label, compact_height, VALIDATORS)
+    }
+
+    fn sized(label: &str, compact_height: Option<u64>, count: usize) -> Self {
         let root = std::env::temp_dir().join(format!(
             "postfiat-validator-loop-{label}-{}-{}",
             std::process::id(),
@@ -77,12 +81,12 @@ impl LoopTestNet {
         std::fs::create_dir_all(&root).unwrap();
         let genesis_file = root.join("test-genesis.json");
         let mut genesis =
-            postfiat_types::Genesis::new_with_validator_count(CHAIN_ID, VALIDATORS as u32);
+            postfiat_types::Genesis::new_with_validator_count(CHAIN_ID, count as u32);
         genesis.consensus_v2_activation_height = Some(1);
         genesis.heartbeat_block_activation_height = Some(1);
         genesis.compact_vote_activation_height = compact_height;
         std::fs::write(&genesis_file, genesis.to_json().unwrap()).unwrap();
-        let data_dirs = (0..VALIDATORS)
+        let data_dirs = (0..count)
             .map(|index| {
                 let data_dir = root.join(format!("validator-{index}"));
                 postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
@@ -140,13 +144,13 @@ impl LoopTestNet {
                 .expect("protect isolated key");
         }
         let topology_file = root.join("topology.json");
-        let (base_port, listeners, rpc_listeners) = reserve_ports(VALIDATORS);
+        let (base_port, listeners, rpc_listeners) = reserve_ports(count);
         postfiat_node::write_topology_from_genesis_file(
             postfiat_node::TopologyFromGenesisFileOptions {
                 genesis_file,
                 base_port,
                 rpc_base_port: Some(base_port.saturating_add(100)),
-                hosts: Some(vec!["127.0.0.1".to_string(); VALIDATORS]),
+                hosts: Some(vec!["127.0.0.1".to_string(); count]),
                 output_file: topology_file.clone(),
             },
         )
@@ -159,7 +163,7 @@ impl LoopTestNet {
             rpc_base_port: base_port.saturating_add(100),
             listeners: listeners.into_iter().map(Some).collect(),
             rpc_listeners: rpc_listeners.into_iter().map(Some).collect(),
-            running: (0..VALIDATORS).map(|_| None).collect(),
+            running: (0..count).map(|_| None).collect(),
             validator_ids: validators.validator_ids(),
         }
     }
@@ -376,7 +380,7 @@ impl Drop for LoopTestNet {
         for running in self.running.iter().flatten() {
             running.shutdown.store(true, Ordering::Release);
         }
-        for index in 0..VALIDATORS {
+        for index in 0..self.running.len() {
             if let Some(running) = self.running[index].take() {
                 let _ = running.serve.join();
                 let _ = running.looper.join();
@@ -5998,7 +6002,7 @@ fn forwarded_transfer_admission_redb_opens() {
 #[test]
 fn mempool_wake_observes_atomic_replacement_before_poll() {
     let root = fresh_temp_dir("mempool-wake");
-    let mut wake = MempoolWake::open(&root).unwrap();
+    let mut wake = FileWake::replacement(&root, postfiat_storage::MEMPOOL_FILE).unwrap();
     // Both events may precede wait, as when admission races the loop tick.
     for target in ["unrelated.json", postfiat_storage::MEMPOOL_FILE] {
         let tmp = root.join("stage");
@@ -6110,3 +6114,6 @@ fn nft_transaction_finality_is_a_validator_loop_submit() {
     );
     assert!(parse_loop_submit(&plain, &dir).is_none());
 }
+
+#[path = "validator_loop_tests/race.rs"]
+pub(crate) mod race;

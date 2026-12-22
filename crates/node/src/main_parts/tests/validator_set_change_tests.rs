@@ -669,6 +669,58 @@ mod validator_set_change_tests {
         ids
     }
 
+    #[test]
+    fn compact_precommit_requires_matching_prepare_target() {
+        let net = net_with_compact(Some(2));
+        net.transfer_round();
+        let parent = net.snapshot(0, "parent");
+        let proposer = net.transfer_round();
+        let file: BlockCertificateFile = serde_json::from_slice(
+            &std::fs::read(net.root.join("h2-artifacts/block-certificate.json")).unwrap(),
+        )
+        .unwrap();
+        let commit = file.consensus_v2_commit.unwrap();
+        let mut request = TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
+            phase: postfiat_types::ConsensusV2Phase::Precommit,
+            proposal: commit.proposal,
+            prepare_qc: Some(commit.prepare_qc),
+            timeout_certificate: None,
+        };
+        let check = |r: &TransportConsensusV2VoteRequest| {
+            crate::transport_runtime::check_request_vote_sets(&net.dirs[0], 2, 0, None, Some(r))
+        };
+        check(&request).unwrap();
+        request.prepare_qc.as_mut().unwrap().round.view += 1;
+        assert!(check(&request).is_err());
+        request.prepare_qc.as_mut().unwrap().round = request.proposal.round;
+
+        // Keep the valid QC intact. A different signed proposal at the
+        // same round must fail the pair check even if each verifies alone.
+        let fixture = net.root.join("proposal-fixture");
+        restore(&parent, &fixture, &proposer);
+        let mut block: BlockProposalFile = serde_json::from_slice(
+            &std::fs::read(net.root.join("h2-artifacts/block-proposal.json")).unwrap(),
+        )
+        .unwrap();
+        block.state_root = "00".repeat(48);
+        request.proposal = postfiat_node::create_consensus_v2_proposal_for_block(
+            &fixture,
+            &block,
+            None,
+            &net.key_file(Net::index(&proposer)),
+        )
+        .unwrap();
+        assert_ne!(
+            request.prepare_qc.as_ref().unwrap().block.as_ref(),
+            Some(&request.proposal.block)
+        );
+        assert_eq!(
+            check(&request).unwrap_err(),
+            "wrong forwarded prepare QC block"
+        );
+    }
+
     /// Four ordinary governance histories share a genesis and differ by one
     /// scheduled change. Each produces its own signed evidence for block 6.
     #[test]
