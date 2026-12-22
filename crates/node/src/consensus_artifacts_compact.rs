@@ -417,7 +417,7 @@ pub(crate) fn check_transport_certificate_file(
         };
         if file.certificate.validators != names
             || file.certificate.registry_root != root
-            || file.certificate.quorum != names.len() * 2 / 3 + 1
+            || file.certificate.quorum != bft_quorum_threshold(names.len()).map_err(invalid_data)?
             || vote_set.votes.iter().any(|v| {
                 names
                     .get(usize::from(v.signer_position))
