@@ -5641,21 +5641,53 @@
     #[test]
     fn everyday_public_key_request_files() {
         let width = postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2;
-        let path = std::env::temp_dir().join(format!("postfiat-owner-request-{}.json", std::process::id()));
+        let limit = postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("request.json");
         for (method, field, kind) in [
             (METHOD_OWNED_OBJECTS, "owner_public_key_hex", Some(RpcRequestKind::OwnedObjects)),
             (METHOD_FASTSWAP_OBJECTS, "owner_pubkey", Some(RpcRequestKind::FastSwapObjects)),
             ("fastpay_fee_quote", "owner_pubkey_hex", None),
         ] {
-            let request = RpcRequest::empty("read", method).with_param(field, "a".repeat(width)).unwrap();
-            let request = if method == METHOD_FASTSWAP_OBJECTS { request.with_param("limit", 1).unwrap() } else { request };
-            assert!(write_request_file(&path, &request).is_err());
+            let mut request = RpcRequest::empty("read", method).with_param(field, "a".repeat(width)).unwrap();
+            if method == METHOD_FASTSWAP_OBJECTS {
+                request = request.with_param("limit", 1).unwrap();
+            }
             write_request_file_for_profile(&path, &request, true).unwrap();
-            assert_eq!(validate_request_file_for_profile(&path, Some("read"), kind, true).unwrap(), request);
-            assert!(validate_request_file(&path, Some("read"), kind).is_err());
-            assert!(request.with_param(field, "a".repeat(width + 1)).unwrap().validate_protocol_for_profile(true).is_err());
+            let read = |root| validate_request_file_for_profile(&path, Some("read"), kind, root);
+            assert_eq!(read(true).unwrap(), request);
+
+            // Inventory reads support both key schemes without a profile selector.
+            if method == METHOD_OWNED_OBJECTS {
+                write_request_file(&path, &request).unwrap();
+                assert_eq!(validate_request_file(&path, Some("read"), kind).unwrap(), request);
+                let odd = request.clone().with_param(field, "a".repeat(width + 1)).unwrap();
+                write_request_file_for_profile(&path, &odd, true).unwrap();
+                for root in [false, true] {
+                    assert_eq!(read(root).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    assert!(matches!(
+                        validate_request_for_profile(&odd, Some("read"), kind, root),
+                        Err(RpcRequestValidationError::InvalidParams { field: invalid, .. }) if invalid == field
+                    ));
+                }
+            } else {
+                let err = validate_request_file(&path, Some("read"), kind).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                let err = write_request_file(&path, &request).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+
+            // The envelope must also fit a receive descriptor, which includes a header.
+            let largest = request.with_param(field, "a".repeat(limit)).unwrap();
+            largest.validate_protocol_for_profile(true).unwrap();
+            let oversized = largest.with_param(field, "a".repeat(limit + 1)).unwrap();
+            assert_eq!(
+                oversized.validate_protocol_for_profile(true),
+                Err(RpcProtocolError::ParamStringTooLong { key: field.into(), max_bytes: limit })
+            );
+            let err = write_request_file(&path, &oversized).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
-        fs::remove_file(path).unwrap();
     }
 
     #[cfg(feature = "new-devnet-accounts")]

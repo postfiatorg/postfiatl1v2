@@ -25,6 +25,50 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address
         run: cargo +nightly-2026-10-27 test --locked --target x86_64-unknown-linux-gnu -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger collection_dependency
 
+  validator-profile-libraries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      RUST_TEST_THREADS: "2"
+      TMPDIR: /tmp
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Check validator account and codec behavior
+        shell: bash
+        run: |
+          # Select the feature on the node so Cargo unifies the same dependencies
+          # for all three libraries. Keep the proof-heavy node tests focused.
+          tests=(
+            tests::everyday_public_key_request_files
+            tests::owned_objects::inventory_rpc_accepts_the_exact_everyday_public_key_width
+            fastswap_types_tests::intent_encoding_is_canonical_and_rejects_trailing_bytes
+            fastswap_types_tests::intent_authority_extension_distinguishes_truncation_from_trailing_bytes
+            fastswap_types_tests::fastswap_intent_conformance_vector_is_frozen
+            validator_profile::tests::registrations_rotation_and_retirement_follow_effective_heights
+            tests::appointed_profile_native_note_action_preserves_account_balances
+            tests::mempool_admission_pending_view::debug_note_relay_preserves_an_appointed_accounts_balance_and_counters
+            tests::mempool_admission_pending_view::root_controls_use_the_existing_mempool_and_block_executor
+            tests::orchard_deposit_batch_locks_transparent_value_and_mints_spendable_note
+            tests::replicated_state_activation::guarded_storage_schedule_and_cancellation_replay
+            tests::replicated_state_activation::existing_chain_storage_activation_can_cancel_only_before_cutover
+            tests::shielded_swap_action_batch_fails_closed_without_consensus_conservation_proof
+          )
+          cargo test --locked --release --lib --no-fail-fast \
+            -p postfiat-node -p postfiat-types -p postfiat-rpc-sdk \
+            --features postfiat-node/new-devnet-accounts -- --exact "${tests[@]}" \
+            | tee "$RUNNER_TEMP/profile-tests.log"
+          # Cargo also succeeds when an exact filter no longer matches a test.
+          for name in "${tests[@]}"; do
+            grep -Fx "test $name ... ok" "$RUNNER_TEMP/profile-tests.log" >/dev/null || {
+              echo "::error::Missing passing test $name"
+              exit 1
+            }
+          done
+
   release-node:
     runs-on: ubuntu-latest
     timeout-minutes: 120

@@ -1892,7 +1892,10 @@ fn exercise_root_admission(member_count: usize) {
     let response = postfiat_rpc_sdk::success_response("quote", &quote, vec![]).unwrap();
     postfiat_rpc_sdk::validate_response_kind(&response, postfiat_rpc_sdk::RpcResponseKind::TransferFeeQuote).unwrap();
     let unsigned = UnsignedTransfer {
-        everyday_intent: None,
+        everyday_intent: Some(postfiat_types::root_accounts::EverydayIntent {
+            chain_hash: domain.chain_hash,
+            epoch: 2,
+        }),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -1906,17 +1909,24 @@ fn exercise_root_admission(member_count: usize) {
         sequence: quote.sequence,
         orchard_deposit_binding: None,
     };
-    let tx = SignedTransfer {
-        signature_hex: bytes_to_hex(&everyday.sign(2, &unsigned.signing_bytes()).unwrap()),
-        unsigned,
-        algorithm_id: EVERYDAY.algorithm_id().into(),
-        public_key_hex: bytes_to_hex(&key_b.public_key),
+    let submit = |unsigned: UnsignedTransfer| {
+        let tx = SignedTransfer {
+            signature_hex: bytes_to_hex(&everyday.sign(2, &unsigned.signing_bytes()).unwrap()),
+            unsigned,
+            algorithm_id: EVERYDAY.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&key_b.public_key),
+        };
+        submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+            data_dir: data_dir.clone(),
+            signed_transfer_json: serde_json::to_string(&tx).unwrap(),
+        })
     };
-    submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
-        data_dir: data_dir.clone(),
-        signed_transfer_json: serde_json::to_string(&tx).unwrap(),
-    })
-    .unwrap();
+    // An omitted intent means epoch one, even with the replacement key.
+    let mut stale = unsigned.clone();
+    stale.everyday_intent = None;
+    let error = submit(stale).unwrap_err();
+    assert!(error.to_string().contains("account intent differs from the current appointment"), "{error}");
+    submit(unsigned).unwrap();
     include_pending("transfer", 1);
     let state = store.read_ledger().unwrap();
     let account = state.account(&sender).unwrap();
@@ -2169,12 +2179,7 @@ fn debug_note_relay_preserves_an_appointed_accounts_balance_and_counters() {
     use postfiat_types::{RootAuthority, ShieldMigrateAction, ShieldMintAction, ShieldSpendAction};
     let mut genesis = Genesis::new("postfiat-local");
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
-    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
-    genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
-        threshold: 1,
-        members: vec![governor.member("relay-test".into())],
-    });
-    genesis.validate().unwrap();
+    super::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
     let root = postfiat_crypto_provider::signature::root_key_from_seeds(&[37; 96]);
     let recipient = postfiat_types::root_accounts::RootAddress::derive(
         ChainHash::Sha3_384,

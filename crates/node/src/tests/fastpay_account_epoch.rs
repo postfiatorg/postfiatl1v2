@@ -15,6 +15,67 @@ pub(super) mod registrations {
     include!("../../../types/test_support/validator_registrations.rs");
 }
 
+/// Register before hashing genesis and retain the matching vote key for test blocks.
+pub(super) fn init_single_validator_profile(
+    data_dir: &Path,
+    genesis: &mut Genesis,
+) -> signature::SignatureKeyPair {
+    assert_eq!(genesis.validator_count, 1);
+    let (council, members) = registrations::register(genesis).unwrap();
+    let faucet = data_dir.with_extension("faucet");
+    init_with_genesis_and_faucet(
+        data_dir.to_owned(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(faucet.clone()),
+    )
+    .unwrap();
+    fs::remove_file(faucet).unwrap();
+    let vote = &members[0].0;
+    write_validator_key_file(
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+        &ValidatorKeyFile {
+            validators: vec![ValidatorKeyRecord {
+                node_id: "validator-0".into(),
+                algorithm_id: vote.scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&vote.public_key),
+                private_key_hex: bytes_to_hex(&vote.private_key),
+            }],
+        },
+    )
+    .unwrap();
+    council
+}
+
+pub(super) fn approve_profile_batch(
+    genesis: &Genesis,
+    council: &signature::SignatureKeyPair,
+    batch: &mut GovernanceActionBatch,
+    nonce: u64,
+    inclusion_height: u64,
+) {
+    let mut approval = validator_profile::GovernanceBatchApproval {
+        nonce,
+        inclusion_height,
+        signatures: vec![],
+    };
+    let message = approval
+        .signing_message(genesis, &genesis_hash(genesis), batch, "council-0")
+        .unwrap();
+    let signed = signature::sign(
+        council.scheme,
+        &council.private_key,
+        validator_profile::GOVERNANCE_CONTEXT,
+        &message,
+    )
+    .unwrap();
+    approval.signatures.push(validator_profile::Approval {
+        position: 0,
+        signature: bytes_to_hex(&signed),
+    });
+    batch.profile_approval = Some(approval);
+}
+
 fn certify(dir: &Path, batch: &Path, kind: &str) -> PathBuf {
     super::genesis_external_lane_tests::release_path::signed_batch_certificate(
         dir, batch, "epoch", kind, &dir.join(VALIDATOR_KEYS_FILE),
@@ -552,26 +613,7 @@ fn exercise_epoch_mode(
             let mut batch =
                 build_storage_commitment_cancellation_batch(&genesis, amendment, record).unwrap();
             let nonce = parent.read_governance().unwrap().profile_governance_nonce + 1;
-            let mut approval = validator_profile::GovernanceBatchApproval {
-                nonce,
-                inclusion_height: height,
-                signatures: vec![],
-            };
-            let message = approval
-                .signing_message(&genesis, &genesis_hash(&genesis), &batch, "council-0")
-                .unwrap();
-            let signed = signature::sign(
-                council.scheme,
-                &council.private_key,
-                validator_profile::GOVERNANCE_CONTEXT,
-                &message,
-            )
-            .unwrap();
-            approval.signatures.push(validator_profile::Approval {
-                position: 0,
-                signature: bytes_to_hex(&signed),
-            });
-            batch.profile_approval = Some(approval);
+            approve_profile_batch(&genesis, &council, &mut batch, nonce, height);
             atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
             Some((id, false, "storage_commitment_cancellation_rejected"))
         } else {
