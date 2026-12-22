@@ -1,6 +1,6 @@
 # Payment performance tracker
 
-This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-21 12:02 UTC.
+This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-22 12:04 UTC.
 
 ## Targets
 
@@ -9,11 +9,11 @@ On 25 validators across three continents. Medians.
 | Payment | Target | main | With [#810](https://github.com/postfiatorg/postfiatl1v2/pull/810) | Source |
 |---|---|---|---|---|
 | Normal payment, client wait | 3.0 s | 15.9 s | 5.5 s | [gate report](payment-performance-gate-20261218.md) |
-| Normal payment, client wait on 25 separate machines | 3.0 s | 13.772 s | 6.846 s | [50 per setting on 21 December](session-copies-25-validators-20261221.md) |
+| Normal payment, client wait on 25 separate machines | 3.0 s | 6.520 s with #810 | 4.449 s with #810, #853 and #854 | [Main and both changes, 50 each. #853 alone, 25 at 5.450 s](payment-speed-25-validators-20261222.md) |
 | FastPay from a client 246 ms away, funds applied | under 1.0 s | 0 of 10 confirmed | 2.24 s | gate report |
 | FastPay with the client beside the proxy | under 1.0 s | 1.36 s | 1.36 s | gate report |
 
-The [gate report](payment-performance-gate-20261218.md) used 25 validators in six regions, four or five to a host, each held to two cores. The [independent repeat](#independent-repeat-of-the-cause-test-18-december) and the 21 December runs used one validator per machine, as on [17 December](normal-payment-forwarding-20261217.md#25-validators).
+The [gate report](payment-performance-gate-20261218.md) used 25 validators in six regions, four or five to a host, each held to two cores. The [independent repeat](#independent-repeat-of-the-cause-test-18-december) and the runs on 21 and 22 December used one validator per machine, as on [17 December](normal-payment-forwarding-20261217.md#25-validators).
 
 ## Where each piece stands
 
@@ -126,7 +126,11 @@ Both comparisons cleared the 50% threshold. The percentages exceed 100% because 
 
 ### Session copies on 25 separate machines, 21 December
 
-I ran [four series of 25 payments](session-copies-25-validators-20261221.md) on `78a043b69`, one payment at a time with the client beside the proxy. The median was 13.523 s with session copies off and 6.196 s with them on. In reverse order the medians were 7.316 s on and 14.536 s off. All 100 payments confirmed. With session copies on, the median across 50 payments missed the 3.0 s target by 3.846 s.
+I ran [four series of 25 payments](session-copies-25-validators-20261221.md) on `78a043b69`, one payment at a time with the client beside the proxy. The median was 13.523 s with session copies off and 6.196 s with them on. In reverse order the medians were 7.316 s on and 14.536 s off. All 100 payments confirmed. Across 50 payments per setting, the median was 13.772 s off and 6.846 s on. With session copies on, I missed the 3.0 s target by 3.846 s.
+
+### Normal payments with earlier receipts and cheaper approval rounds, 22 December
+
+I ran [five series of 25 payments](payment-speed-25-validators-20261222.md) with session copies on. All 125 confirmed. The median was 6.520 s on main, 5.450 s with #853 alone and 4.449 s with both #853 and #854. With both changes, I missed the 3.0 s target by 1.449 s. The proposer’s round alone took 3.466 s at the median. I did not test #854 alone.
 
 ## Known limits of the rig branch
 
