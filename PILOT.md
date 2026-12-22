@@ -1,6 +1,6 @@
 # BMNRC · Internal test. Sponsor funds only.
 
-**Keep closed until approved.** The public activation in `require_native_market` is unset. This is a single, irreversible lifetime allowance. The issuer controls the external account. An attestation does not give the buyer control of that portfolio. The full $10 of sponsor cash can be lost. There is no public invitation, transferable coin, guaranteed conversion to external USDC or Ethereum leg.
+**Keep closed until approved.** Both release heights are unset. Pin the voting switch first and a strictly later NATIVE_MARKET_RELEASE in the same signed build. Record both heights in the signed timing file. Route creation and opening are issuer transactions. This is a single, irreversible lifetime allowance. The issuer controls the external account. An attestation does not give the buyer control of that portfolio. The full $10 of sponsor cash can be lost. There is no public invitation, transferable coin, guaranteed conversion to external USDC or Ethereum leg.
 
 ## Founder decisions
 

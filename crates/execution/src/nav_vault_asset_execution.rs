@@ -5312,6 +5312,10 @@ include!("native_pilot.rs");
 // Release pins like solana_exit. No live activation is approved in this release.
 // The creation gate is sufficient because neither class nor packet cap is mutable.
 const NATIVE_MARKET_RELEASE: Option<u64> = None;
+// A sale release must follow the voting switch on the same pinned genesis.
+const _: () = if let Some(market) = NATIVE_MARKET_RELEASE {
+    assert!(matches!(postfiat_types::validator_profile::RELEASE, Some(h) if h > 0 && h < market));
+};
 fn require_native_market(genesis: &Genesis, height: u64) -> Result<(), (&'static str, String)> {
     if NATIVE_MARKET_RELEASE.is_some_and(|h| h > 0 && height >= h)
         && postfiat_types::validator_profile::selected(

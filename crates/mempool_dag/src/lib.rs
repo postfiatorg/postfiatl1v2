@@ -2042,9 +2042,9 @@ mod tests {
         let domain = batch_domain("postfiat-local");
         let error = validate_asset_transaction_domain(&domain, &tx, 0).unwrap_err();
         assert!(error.to_string().contains("handoff_controller"), "{error}");
-        assert!(build_mixed_transaction_batch_with_assets(
-            &domain, vec![], vec![], vec![tx],
-        ).is_err());
+        assert!(
+            build_mixed_transaction_batch_with_assets(&domain, vec![], vec![], vec![tx],).is_err()
+        );
     }
 
     #[test]

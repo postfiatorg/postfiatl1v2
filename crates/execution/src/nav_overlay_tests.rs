@@ -1077,7 +1077,15 @@ fn n20_dust_slots_and_reconciliation() {
     let p = NavOverlayPolicyV1::live_for_scale(1).unwrap();
     let stage = |prior: &Flow, amount: u64| -> Check<Flow> {
         let mut f = prior.clone();
-        admit(&mut f, "fresh".into(), 1001, amount, amount, 1, MIN_INTAKE_WHOLE_UNITS)?;
+        admit(
+            &mut f,
+            "fresh".into(),
+            1001,
+            amount,
+            amount,
+            1,
+            MIN_INTAKE_WHOLE_UNITS,
+        )?;
         f.counters = combine(
             f.counters,
             Counters {

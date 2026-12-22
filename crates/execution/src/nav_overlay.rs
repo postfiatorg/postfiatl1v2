@@ -508,7 +508,12 @@ fn project_indexed(
     for &route in index.routes.get(id.as_str()).into_iter().flatten() {
         // Retirement is an epoch advance, not a priced receipt. Its empty
         // source has no outstanding principal or price dependency.
-        if route.native_only() && route.v2.as_ref().is_some_and(|v| v.locked_owner_atoms == Some(0)) {
+        if route.native_only()
+            && route
+                .v2
+                .as_ref()
+                .is_some_and(|v| v.locked_owner_atoms == Some(0))
+        {
             continue;
         }
         let rid = &route.route_id;
@@ -1966,8 +1971,14 @@ pub(super) fn account(
         }
     }
     if let Op::PftlUniswapRouteEpochAdvance(o) = op {
-        if let Some(r) = before.pftl_uniswap_route(&o.route_id).filter(|r| r.native_only()) {
-            if o.settlement_source_asset_ids.as_ref().is_some_and(Vec::is_empty) {
+        if let Some(r) = before
+            .pftl_uniswap_route(&o.route_id)
+            .filter(|r| r.native_only())
+        {
+            if o.settlement_source_asset_ids
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            {
                 return native_outflow(after, r, h, true);
             }
         }

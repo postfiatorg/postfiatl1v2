@@ -1780,9 +1780,7 @@ fn pftl_uniswap_consensus_route_status_row(
         movement_model: "burn_mint".to_string(),
         refund_model: if route.native_only() {
             "no_export".to_string()
-        } else if route.route_trust_class
-            == postfiat_bridge::ROUTE_TRUST_CLASS_BFT_CHECKPOINT
-        {
+        } else if route.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_BFT_CHECKPOINT {
             "checkpoint_verified".to_string()
         } else {
             "operator_attested_non_consumption".to_string()
@@ -2041,11 +2039,13 @@ fn pftl_uniswap_consensus_supply_status(
     let available_issue_atoms = v2.map(|state| {
         issue_capacity_remaining_atoms
             .unwrap_or_default()
-            .min(if route.native_only() && !route.paused && route.live_value_enabled {
-                route.route_supply_cap_atoms
-            } else {
-                available_export_capacity_atoms.unwrap_or_default()
-            })
+            .min(
+                if route.native_only() && !route.paused && route.live_value_enabled {
+                    route.route_supply_cap_atoms
+                } else {
+                    available_export_capacity_atoms.unwrap_or_default()
+                },
+            )
             .min(state.primary_market_policy.max_order_atoms)
     });
     let available_redeem_atoms = v2.map(|state| {
@@ -2053,11 +2053,13 @@ fn pftl_uniswap_consensus_supply_status(
             .unwrap_or_default()
             .min(state.primary_market_policy.max_order_atoms)
             .min(route.pftl_spendable_supply_atoms)
-            .min(if route.native_only() && route.settlement_reserve_atoms > 0 {
-                route.pftl_spendable_supply_atoms
-            } else {
-                reserve_backed_nav_atoms.unwrap_or_default()
-            })
+            .min(
+                if route.native_only() && route.settlement_reserve_atoms > 0 {
+                    route.pftl_spendable_supply_atoms
+                } else {
+                    reserve_backed_nav_atoms.unwrap_or_default()
+                },
+            )
     });
     Ok(PftlUniswapSupplyStatusReport {
         source_settlement_custody: ledger
