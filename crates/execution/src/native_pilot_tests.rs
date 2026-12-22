@@ -333,7 +333,7 @@ fn native_market_refusals() {
 
 #[test]
 fn native_market_retired_zero_supply_preflight() {
-    let (g, mut l, _) = holding();
+    let (_, mut l, _) = holding();
     let nav = &mut l.nav_assets[0];
     nav.circulating_supply = 0;
     let mut next: NavReserveSubmitOperation = from_value(serde_json::json!({
