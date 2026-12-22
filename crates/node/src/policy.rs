@@ -647,6 +647,35 @@ pub(super) fn verify(
     consensus_artifacts::verify_policy(g, s, registry, b, h, true)
 }
 
+pub use crate::policy_cutover::project as project_tip;
+
+/// Recheck the complete proposed batch against the operator's own finalized tip.
+pub fn check_decision(
+    g: &Genesis,
+    s: &GovernanceState,
+    b: &GovernanceActionBatch,
+    h: u64,
+    parent: &str,
+) -> io::Result<Vec<String>> {
+    cobalt_authority::verify_at(
+        g,
+        s,
+        &ValidatorRegistry { validators: vec![] },
+        b,
+        h,
+        parent,
+    )?
+    .ok_or_else(|| invalid_data("policy disabled"))?;
+    let epoch = cobalt_authority::effective_epoch(g, s, h).map_err(invalid_data)?;
+    Ok(b.validator_decision_v2
+        .as_ref()
+        .ok_or_else(|| invalid_data("missing validator decision"))?
+        .approvals
+        .iter()
+        .map(|a| epoch.members[usize::from(a.position)].validator_id.clone())
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

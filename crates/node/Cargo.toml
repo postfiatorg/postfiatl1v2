@@ -116,6 +116,11 @@ name = "link_signature_bench"
 required-features = ["new-devnet-accounts"]
 
 [[bin]]
+name = "route-renewer"
+path = "src/bin/route-renewer.rs"
+required-features = ["new-devnet-accounts"]
+
+[[bin]]
 name = "policy-operator"
 path = "src/bin/policy-operator.rs"
 required-features = ["new-devnet-accounts"]
