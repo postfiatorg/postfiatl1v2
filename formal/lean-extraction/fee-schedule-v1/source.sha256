@@ -1,0 +1,3 @@
+59ea011ed6f750f30b4ab5f7e777c9be825f5d1eac0f2a4a417d0e4171fd8b6a  crates/execution/src/fee_schedule_v1.rs
+419e014a5c7beadcdd778395515219547f73f911d199b34aeaea3942ddab49eb  formal/lean/fee-schedule-v1/FeeScheduleV1/Types.lean
+552593eb655c0dcbd8549869459a58f508a729d63c63f5566f11136272424a28  formal/lean/fee-schedule-v1/FeeScheduleV1/Schedule.lean
