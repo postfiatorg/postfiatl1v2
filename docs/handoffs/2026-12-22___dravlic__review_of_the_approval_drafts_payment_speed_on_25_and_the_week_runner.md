@@ -124,3 +124,15 @@ Still open from before: the submission limit per account and "stored at the prox
 ## On the map
 
 Checked at 13:42 UTC on the map run from its repository, because the older live address does not answer. Your pull requests #866 to #869, #853, #854, #856 and #871 show with their parts. #873, #876 and #877 are from today and are not in the feed yet. Today's two tasks are on the new chain. The local map has no Task Node records, so I could not check them against their parts there.
+
+## End of session
+
+Added at 19:08 UTC, after the meeting and your handoff of this evening.
+
+- [#876](https://github.com/postfiatorg/postfiatl1v2/pull/876) is merged (`0e931cc2b`, 14:13 UTC). All 19 checks passed on main after it, so the three red checks of this morning are closed.
+- [#877](https://github.com/postfiatorg/postfiatl1v2/pull/877), the speed results, is merged (`a00789e84`, 15:46 UTC), after I merged main into its branch. All its checks passed, on the branch and on main. Task: `task_7ec1bab748dfe7f5c1733ac2d9ccdd06`, proof sent.
+- The tests for the seven review points are [#881](https://github.com/postfiatorg/postfiatl1v2/pull/881), a draft on top of #869. Test code only, 26 tests. The eleven tests of the review fail on `83dce0e2f` as the reviews say. Two of them are marked ignored because they need a second build or a recovery build, and the text of #881 says how to run them. The one with the recovery build I did not run again tonight, its result is from this morning. The other 15 pass and guard what holds. Task: `task_ec2acf60d70fffe6c367a1b7b4a5844f`.
+- The week on 25 validators runs on your machines, as your handoff says. I rented nothing for it. My week runner is in the private repository as pull request 37, as it is.
+- I corrected one sentence in my private note (private pull request 28).
+- Above, "Mine, in order" point 1 and question 1 are overtaken by this. Next from the meeting: drivers for NFTs and the order book in the week runner, the round time measured step by step, and the four points for the stand-up of 23 December.
+
