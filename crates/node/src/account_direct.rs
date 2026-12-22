@@ -118,6 +118,7 @@ pub(super) fn bridge(
     effects: &[FastPayVersionFenceV1],
     height: u64,
 ) -> io::Result<Vec<Receipt>> {
+    crate::policy::check_bridge(genesis, height)?;
     super::execution_actions::with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
@@ -152,11 +153,14 @@ pub(super) fn governance(
     ledger: &mut LedgerState,
     shielded: &ShieldedState,
     governance: &mut GovernanceState,
+    bridge: &mut BridgeState,
     batch: &GovernanceActionBatch,
     registry: Option<&ValidatorRegistry>,
     effects: &[FastPayVersionFenceV1],
     height: u64,
     archive: bool,
+    parent: &str,
+    decision: Option<crate::cobalt_authority::Verified<'_>>,
 ) -> io::Result<Vec<Receipt>> {
     if crate::fee_schedule_v1::active(genesis, governance, height) {
         crate::fee_schedule_v1::governance_gate(batch).map_err(crate::invalid_data)?;
@@ -191,18 +195,54 @@ pub(super) fn governance(
                         genesis, state, batch, height,
                     )
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    Ok(
-                        super::execution_actions::execute_governance_batch_with_replay(
-                            governance,
-                            Some(state),
-                            Some(genesis),
-                            batch,
-                            height,
-                            archive,
-                            shielded.asset_orchard_balances(),
-                            registry,
-                        ),
-                    )
+                    let receipts = super::execution_actions::execute_authorized_governance(
+                        governance,
+                        Some(state),
+                        Some(genesis),
+                        batch,
+                        height,
+                        archive,
+                        shielded.asset_orchard_balances(),
+                        registry,
+                        parent,
+                        decision,
+                    );
+                    if let Some(control) = crate::policy::bridge_control(batch) {
+                        if !receipts.is_empty() {
+                            return Err(crate::invalid_data("unexpected bridge policy receipt"));
+                        }
+                        let actions =
+                            BridgeActionBatch::new(&batch.batch_id, vec![control.clone()]);
+                        let receipts = super::execute_bridge_batch(
+                            genesis,
+                            bridge,
+                            &actions,
+                            governance.bridge_witness_epoch,
+                            registry
+                                .ok_or_else(|| crate::invalid_data("missing bridge registry"))?,
+                        );
+                        if receipts.len() != 1 || !receipts[0].accepted {
+                            return Err(crate::invalid_data("invalid bridge control"));
+                        }
+                        return Ok(receipts);
+                    }
+                    if let Some(decision) = &batch.validator_decision_v2 {
+                        let expected = match decision.route_action {
+                            Some(postfiat_types::RouteAction::RecordPayouts) => {
+                                batch.amendments.len()
+                            }
+                            _ => 1,
+                        };
+                        if expected == 0
+                            || receipts.len() != expected
+                            || receipts.iter().any(|r| !r.accepted)
+                        {
+                            return Err(crate::invalid_data(format!(
+                                "policy execution refused: {receipts:?}"
+                            )));
+                        }
+                    }
+                    Ok(receipts)
                 },
             )
         },

@@ -586,6 +586,32 @@ pub fn register_fastswap_policy(
     Ok(())
 }
 
+/// Called only after validator authorization. Settlement and checkpoint
+/// verification still require their normal certificates.
+pub fn stop_prepares(
+    ledger: &mut LedgerState,
+    committee: &postfiat_types::FastSwapCommitteeDomainV1,
+    policy_epoch: u64,
+    height: u64,
+) -> Result<(), String> {
+    if ledger
+        .fastswap_committees
+        .last()
+        .is_none_or(|r| &r.domain != committee)
+    {
+        return Err("prepare stop must bind the current committee".into());
+    }
+    apply_fastlane_prepare_fence(
+        ledger,
+        FastLanePrepareFenceV1 {
+            committee_epoch: committee.committee_epoch,
+            policy_epoch,
+            finalized_primary_height: height,
+        },
+    )
+    .map_err(|e| format!("{e:?}"))
+}
+
 pub fn apply_fastlane_prepare_fence(
     ledger: &mut LedgerState,
     fence: FastLanePrepareFenceV1,
@@ -1020,6 +1046,21 @@ mod tests {
                 fence: fence.clone(),
             },
         ] {
+            if matches!(action, FastLaneControlActionV1::StopPrepare { .. }) {
+                let mut stopped = ledger.clone();
+                let domain = ledger.fastswap_committees[0].domain.clone();
+                assert!(
+                    stop_prepares(&mut stopped, &domain, 100, 10).is_err(),
+                    "unknown policy must be refused"
+                );
+                assert_eq!(stopped, ledger);
+                stop_prepares(&mut stopped, &domain, policy.policy_epoch, 10).unwrap();
+                assert_eq!(
+                    stopped.fast_lane_prepare_fences.as_slice(),
+                    std::slice::from_ref(&fence)
+                );
+                assert_eq!(stopped.fastswap_committees, ledger.fastswap_committees);
+            }
             let action_digest = action.digest().expect("control digest");
             let votes = keys
                 .iter()

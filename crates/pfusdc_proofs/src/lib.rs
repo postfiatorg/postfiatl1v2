@@ -776,8 +776,6 @@ fn verify_committee_transition(
     {
         return Err("committee transition is not an epoch-advancing governance block".to_string());
     }
-    let batch: GovernanceActionBatch = serde_json::from_str(&step.governance_payload_json)
-        .map_err(|error| format!("invalid committee transition governance payload: {error}"))?;
     // Read the signed text itself: builds without `new-devnet-accounts` skip
     // some batch fields, and the typed checks below cannot see what they skip.
     let payload_keys: serde_json::Map<String, serde_json::Value> =
@@ -786,6 +784,13 @@ fn verify_committee_transition(
     let only_known_keys = payload_keys
         .keys()
         .all(|key| COMMITTEE_TRANSITION_PAYLOAD_KEYS.contains(&key.as_str()));
+    if !only_known_keys {
+        return Err(
+            "committee transition block must contain exactly one registry update".to_string(),
+        );
+    }
+    let batch: GovernanceActionBatch = serde_json::from_str(&step.governance_payload_json)
+        .map_err(|error| format!("invalid committee transition governance payload: {error}"))?;
     // The later action lists arrived after the first guests. Under the chain's
     // rule a transition block holds the one registry update and nothing else.
     let only_registry_update = match authorization_epoch {
@@ -797,7 +802,6 @@ fn verify_committee_transition(
         }
     };
     if batch.batch_id != step.block.header.batch_id
-        || !only_known_keys
         || batch.validator_registry_updates.len() != 1
         || !only_registry_update
         || !batch.amendments.is_empty()

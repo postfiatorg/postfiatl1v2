@@ -1129,7 +1129,7 @@ fn foreign_quota_domain_precedes_unsigned_quorum() {
     a.chain_id = "foreign".into();
     let b = GovernanceActionBatch::new("foreign", vec![a]);
     assert_eq!(
-        consensus_artifacts::verify_signed_governance_batch(&g, &base(&g), &registry, &b, 100)
+        consensus_artifacts::verify_live_signed_governance_batch(&g, &base(&g), &registry, &b, 100)
             .unwrap_err()
             .to_string(),
         GovernanceDomain.code()
@@ -1852,7 +1852,11 @@ fn cobalt_pq_block_and_fee_limits_precede_proof_verification() {
         // This fixture installs governance at genesis. Exercise the same
         // proposal builder as the priced roundtrip without replaying a log.
         let error = crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
-            &store, BATCH_KIND_SHIELDED, &file, None, None,
+            &store,
+            BATCH_KIND_SHIELDED,
+            &file,
+            None,
+            None,
         )
         .unwrap_err();
         assert_eq!(error.to_string(), expected.code());

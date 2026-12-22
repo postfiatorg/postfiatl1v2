@@ -189,6 +189,10 @@ pub struct ScheduledLaneControl {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LaneControlChange {
+    StopPrepare {
+        committee: crate::FastSwapCommitteeDomainV1,
+        policy_epoch: u64,
+    },
     Schedule {
         committee: crate::FastSwapCommitteeDomainV1,
         action_digest: crate::FastSwapOpaqueHashV1,
@@ -211,6 +215,9 @@ impl LaneControlChange {
         }
         let pending = ledger.scheduled_lane_control.as_ref();
         match self {
+            Self::StopPrepare { .. } => {
+                return Err("a prepare stop requires a validator decision".into())
+            }
             Self::Schedule {
                 committee,
                 action_digest,
@@ -257,6 +264,8 @@ pub fn governance_body(
         .ok_or("missing governance authorization")?;
     let mut unsigned = batch.clone();
     unsigned.root_approval = None;
+    // Account consent precedes the validator signatures over the complete envelope.
+    unsigned.validator_decision_v1 = None;
     let mut bytes = serde_json::to_vec(&(
         auth.nonce,
         auth.inclusion_height,
@@ -370,6 +379,7 @@ impl GovernanceApproval {
                 );
             }
             match change {
+                LaneControlChange::StopPrepare { .. } => {}
                 LaneControlChange::Schedule {
                     effective_height, ..
                 } => {

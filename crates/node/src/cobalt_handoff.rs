@@ -61,7 +61,7 @@ fn canonical_graph(
 
 // Foundation has no stored trust graph. Project its actual signing committee
 // immediately before the handoff, without changing the signing registry.
-fn foundation_graph(
+pub(super) fn foundation_graph(
     domain: &CobaltDomain,
     root: &str,
     validators: &[String],
@@ -439,6 +439,11 @@ pub(super) fn verify_governance_authority_batch(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<GovernanceAuthorityBatchKind> {
+    if crate::cobalt_authority::active(genesis, proposal_slot)
+        || batch.validator_decision_v2.is_some()
+    {
+        return Err(permission("validator policy requires the finalized parent"));
+    }
     if (genesis.validator_profile.is_some() && batch.root_approval.is_none())
         || batch.profile_approval.is_some()
     {
@@ -782,12 +787,55 @@ fn verify_cobalt_authority_transition_binding(
     Ok((validators, registry_root, expected_quorum))
 }
 
+pub(super) fn prior_decision(
+    governance: &GovernanceState,
+) -> io::Result<Option<postfiat_consensus_cobalt::DabcRatifiedAmendment>> {
+    let last = governance
+        .validator_registry_updates
+        .iter()
+        .rev()
+        .find(|u| !u.cobalt_authorizations.is_empty());
+    let handover = governance
+        .decision_history_v1
+        .as_ref()
+        .and_then(|d| d.handover.as_ref());
+    let cert = if handover.is_some()
+        && last.is_none_or(|u| {
+            governance
+                .cobalt_authority_transitions
+                .last()
+                .is_some_and(|t| t.activation_height > u.activation_height)
+        }) {
+        handover
+    } else {
+        last.map(|u| {
+            u.cobalt_decision_certificate.as_ref().ok_or_else(|| {
+                invalid("stored Cobalt validator update has no decision certificate")
+            })
+        })
+        .transpose()?
+    };
+    cert.map(crate::cobalt_authority_certificate::cobalt_decision_ratification)
+        .transpose()
+}
+
 pub fn verify_cobalt_validator_trust_update(
     genesis: &Genesis,
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
     update: &ValidatorRegistryUpdateRecord,
     proposal_slot: u64,
+) -> io::Result<()> {
+    verify_bound_update(genesis, governance, registry, update, proposal_slot, None)
+}
+
+pub(super) fn verify_bound_update(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    update: &ValidatorRegistryUpdateRecord,
+    proposal_slot: u64,
+    profile_payload: Option<&str>,
 ) -> io::Result<()> {
     let domain = cobalt_domain(genesis);
     verify_cobalt_validator_registry_update(&domain, update)
@@ -843,23 +891,11 @@ pub fn verify_cobalt_validator_trust_update(
     {
         return Err(permission("Cobalt safety witness digest mismatch"));
     }
-    let expected_payload_hash =
-        crate::cobalt_authority_certificate::cobalt_validator_update_payload_hash(update)?;
-    let previous_ratification = governance
-        .validator_registry_updates
-        .iter()
-        .rev()
-        .find(|prior| !prior.cobalt_authorizations.is_empty())
-        .map(|prior| {
-            prior
-                .cobalt_decision_certificate
-                .as_ref()
-                .ok_or_else(|| {
-                    invalid("stored Cobalt validator update has no decision certificate")
-                })
-                .and_then(crate::cobalt_authority_certificate::cobalt_decision_ratification)
-        })
-        .transpose()?;
+    let expected_payload_hash = match profile_payload {
+        Some(hash) => hash.to_owned(),
+        None => crate::cobalt_authority_certificate::cobalt_validator_update_payload_hash(update)?,
+    };
+    let previous_ratification = prior_decision(governance)?;
     let expected_round = crate::cobalt_authority_certificate::next_cobalt_decision_round(
         proposal_slot,
         previous_ratification.as_ref(),
@@ -1362,7 +1398,11 @@ pub(super) fn governance_batch_action_count(batch: &GovernanceActionBatch) -> us
 /// cancellation are skipped in the amendment loop so the paired record emits
 /// one literal receipt.
 pub(super) fn governance_batch_expected_receipt_count(batch: &GovernanceActionBatch) -> usize {
-    if batch.validator_change.is_some() {
+    if batch.validator_change.is_some()
+        || crate::policy::disables(batch)
+        || crate::policy::dismissal(batch)
+        || crate::policy::bridge_control(batch).is_some()
+    {
         return 1;
     }
     let paired_auth_ids: std::collections::HashSet<&str> = batch
@@ -3308,3 +3348,7 @@ mod tests {
         .expect("verify amendment replay after Cobalt authority activation");
     }
 }
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+#[path = "cobalt_profile_tests.rs"]
+mod profile_tests;

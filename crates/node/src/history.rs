@@ -1837,6 +1837,7 @@ fn build_history_checkpoint_state_from_sources(
     }
 
     for block in selected_blocks {
+        crate::policy_cutover::project(&genesis,&mut governance,&mut ledger,block.header.height,&block.header.parent_hash);
         // Seal the parent once before cloning any transaction trials, even
         // when a legacy-only prefix has no header field.
         ledger.block_pftl_receipt_root().map_err(invalid_data)?;

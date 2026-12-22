@@ -148,6 +148,27 @@ pub(super) fn governance_gate(batch: &GovernanceActionBatch) -> Result<(), &'sta
     if m.payload_bytes > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES as u64 {
         return Err("rejectedGovBudget");
     }
+    // An isolated trust decision has a bounded transcript and key proofs.
+    // The combined wire limit above and signature meter below still apply.
+    if let Some(cert) = crate::cobalt_authority::isolated_certificate(batch) {
+        let bytes = serde_json::to_vec(cert)
+            .map_err(|_| "invalid_governance")?
+            .len() as u64;
+        if bytes > 768 * 1024 {
+            return Err("rejectedGovBudget");
+        }
+        let body = m
+            .payload_bytes
+            .checked_sub(bytes)
+            .ok_or("rejectedGovBudget")?;
+        // Two SLH proofs plus one vote proof on admission, encoded as hex.
+        let proof_allowance = if batch.validator_change.is_some() {
+            128 * 1024
+        } else {
+            0
+        };
+        m.payload_bytes = body.saturating_sub(proof_allowance);
+    }
     let mut next = Budget::default().next(&m)?;
     next.charge_signatures(governance_signature_work(batch))
 }
