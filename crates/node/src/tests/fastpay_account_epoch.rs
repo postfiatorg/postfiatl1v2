@@ -4531,6 +4531,40 @@ mod switch_replay {
                 crate::keyed_ledger::forget_test_parent(path).unwrap();
             }
         }
+        let round_trip = |name: &str| {
+            let snapshot = chain.tmp.path().join(format!("{name}-checkpoint"));
+            let restored = chain.tmp.path().join(format!("{name}-restored"));
+            let expected = store.read_chain_tip().unwrap();
+            assert_eq!(crate::keyed_ledger::export_checkpoint(dir, &snapshot).unwrap(), expected);
+            assert_eq!(
+                crate::keyed_ledger::import_checkpoint(
+                    &restored,
+                    &snapshot,
+                    voter,
+                    &chain.tmp.path().join("genesis.json"),
+                    &dir.join(FAUCET_ACCOUNT_FILE),
+                    &dir.join(VALIDATOR_REGISTRY_GENESIS_FILE),
+                    &expected.state_root,
+                ).unwrap(),
+                expected
+            );
+            let reopened = NodeStore::new(&restored);
+            assert_eq!(reopened.read_governance().unwrap(), store.read_governance().unwrap());
+            // Account rows are committed by address. The checkpoint walks
+            // keys, while a live ledger can still have insertion order.
+            let by_address = |mut ledger: LedgerState| {
+                ledger.accounts.sort_by_key(|a| a.address.clone());
+                ledger
+            };
+            assert_eq!(
+                by_address(reopened.read_ledger().unwrap()),
+                by_address(store.read_ledger().unwrap())
+            );
+            crate::keyed_ledger::forget_test_parent(&restored).unwrap();
+        };
+        if keyed {
+            round_trip("switch");
+        }
         let dismiss = chain.decision(GovernanceActionBatch::new("", vec![]), None, Some(id));
         chain.commit(BATCH_KIND_GOVERNANCE, &dismiss);
         let after = store.read_governance().unwrap();
@@ -4544,6 +4578,7 @@ mod switch_replay {
             store.read_chain_tip().unwrap().state_root
         );
         if keyed {
+            round_trip("after");
             crate::keyed_ledger::forget_test_parent(dir).unwrap();
         }
     }
