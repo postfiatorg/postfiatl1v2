@@ -645,6 +645,13 @@ fn voting_rule2_idle_restart_recovers_fastpay_from_peers() {
 #[test]
 #[ignore = "requires two release builds"]
 fn rolling_validator_payments() {
+    if ["POSTFIAT_TEST_HEAD_NODE", "POSTFIAT_TEST_MAIN_NODE"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_none())
+    {
+        eprintln!("skipped: set POSTFIAT_TEST_HEAD_NODE and POSTFIAT_TEST_MAIN_NODE to two release builds");
+        return;
+    }
     let _guard = VALIDATOR_LOOP_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
