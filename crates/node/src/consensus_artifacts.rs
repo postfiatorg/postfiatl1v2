@@ -3334,7 +3334,14 @@ pub fn verify_governance_action_batch_id(
         ));
     }
     for amendment in &batch.amendments {
-        verify_governance_amendment_evidence(genesis, amendment)?;
+        if batch.validator_decision_v2.is_some() {
+            postfiat_consensus_cobalt::verify_policy_amendment_evidence(
+                &cobalt_domain(genesis),
+                amendment,
+            ).map_err(invalid_data)?;
+        } else {
+            verify_governance_amendment_evidence(genesis, amendment)?;
+        }
     }
     let domain = cobalt_domain(genesis);
     for update in &batch.validator_registry_updates {
@@ -4640,7 +4647,11 @@ pub(super) fn verify_policy(
             proposal_slot,
         )?;
         crate::solana_exit_governance::refuse_unreleased_kind(genesis, amendment, proposal_slot)?;
-        verify_governance_amendment_evidence(genesis, amendment)?;
+        postfiat_consensus_cobalt::verify_governance_amendment_at(
+            &cobalt_domain(genesis),
+            amendment,
+            proposal_slot,
+        ).map_err(invalid_data)?;
         if amendment.validators != validators {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

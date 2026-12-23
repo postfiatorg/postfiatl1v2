@@ -131,16 +131,7 @@ fn profile_link_key(
             )
             .any(|r| r.validator_id == signer && r.link_key == presented);
         if !registered {
-            if postfiat_node::cobalt_authority::active(&genesis, u64::MAX)
-                && postfiat_node::cobalt_authority::active(
-                    &genesis,
-                    store
-                        .read_chain_tip()
-                        .map_err(|e| e.to_string())?
-                        .height
-                        .saturating_add(1),
-                )
-            {
+            if history_policy_active(&store, postfiat_node::cobalt_authority::release_height(&genesis))? {
                 return Err("history reader needs an admission in certified history".into());
             }
             let proof = admission
@@ -385,6 +376,17 @@ fn import_link_signing_key(
         })?);
     fips205::slh_dsa_sha2_256s::PrivateKey::try_from_bytes(*bytes)
         .map_err(|reason| format!("link key is malformed: {reason}"))
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn history_policy_active(
+    store: &postfiat_storage::NodeStore,
+    release: Option<u64>,
+) -> Result<bool, String> {
+    match release {
+        Some(h) => Ok(next_identity_height(store)? >= h),
+        None => Ok(false),
+    }
 }
 
 /// A change in block H first affects H+1, so a live identity is the next block's.
@@ -3289,6 +3291,19 @@ mod transport_cli_tests {
 
     #[cfg(feature = "new-devnet-accounts")]
     #[test]
+    fn voting_rule2_history_reader_uses_same_genesis_height_as_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let genesis = postfiat_types::Genesis::new("history-height");
+        let store = postfiat_storage::NodeStore::new(tmp.path());
+        store.write_genesis(&genesis).unwrap();
+        assert_eq!(next_identity_height(&store).unwrap(), 1);
+        assert!(history_policy_active(&store, Some(1)).unwrap());
+        assert!(!history_policy_active(&store, Some(2)).unwrap());
+        assert!(!history_policy_active(&store, None).unwrap());
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
     fn policy_upgrade_session_height_after_recovery() {
         use postfiat_types::{ChainTipState, GovernanceState, PolicyCutover};
         const RECOVERY_PARENT: u64 = 16;
@@ -3297,6 +3312,7 @@ mod transport_cli_tests {
         let mut history = GovernanceState::new(6);
         history.policy_cutover = Some(PolicyCutover {
             renewal_disabled: false,
+            payouts_disabled: false,
             height: 11,
             parent: "a".repeat(96),
             pending: Default::default(),
@@ -3322,7 +3338,7 @@ mod transport_cli_tests {
         assert!(saved.validator_changes.is_empty());
         // A recovery release can replace vote keys without a journal row.
         assert_eq!(
-            next_identity_height(&reopened, &saved).unwrap(),
+            next_identity_height(&reopened).unwrap(),
             reopened.read_chain_tip().unwrap().height + 1
         );
     }

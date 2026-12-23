@@ -46,7 +46,6 @@ use postfiat_consensus_cobalt::{
     certify_validator_registry_update, ratify_governance_amendment_with_lifecycle,
     ratify_validator_set_amendment_with_lifecycle,
     verify_governance_amendment as verify_cobalt_governance_amendment,
-    verify_governance_amendment_for_mode,
     verify_validator_registry_update as verify_cobalt_validator_registry_update, CobaltDomain,
     CobaltGovernanceMode, EssentialSubsetConfig, GovernanceAmendmentLifecycle,
     ValidatorRegistryUpdateRequest, VALIDATOR_REGISTRY_OP_ADMIT, VALIDATOR_REGISTRY_OP_REACTIVATE,

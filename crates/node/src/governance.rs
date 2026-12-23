@@ -246,12 +246,14 @@ pub fn sign_governance_amendment_authorization(
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let amendment = read_amendment_file(&options.amendment_file)?;
-    verify_governance_amendment_evidence(&genesis, &amendment)?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
     let expected_slot = chain_tip
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
+    postfiat_consensus_cobalt::verify_governance_amendment_at(
+        &cobalt_domain(&genesis), &amendment, expected_slot,
+    ).map_err(invalid_data)?;
     if options.proposal_slot != expected_slot {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1748,8 +1750,12 @@ pub fn verify_governance_amendment_replay_bundle(
         protocol_version: first.protocol_version,
     };
     let mut seen_amendment_ids = HashSet::new();
-    for amendment in &bundle.ordered_amendments {
-        verify_cobalt_governance_amendment(&domain, amendment)
+    for (index, amendment) in bundle.ordered_amendments.iter().enumerate() {
+        let record = bundle.ordered_activation_records.get(index)
+            .ok_or_else(|| invalid_data("missing amendment activation record"))?;
+        postfiat_consensus_cobalt::verify_governance_amendment_at(
+            &domain, amendment, record.activated_height,
+        )
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if consensus_artifacts::requires_signed_pq_governance(amendment) {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
@@ -3057,12 +3063,14 @@ pub fn verify_governance_with_options(
     // the pre-cutover amendment log under the current non-uniform registry mode
     // makes an activated chain unverifiable. Registry updates are checked under
     // the selected Cobalt mode separately below.
-    for amendment in &governance.amendments {
-        verify_governance_amendment_evidence_for_mode(
-            &genesis,
-            amendment,
-            CobaltGovernanceMode::Canonical,
-        )?;
+    verify_governance_amendment_activation_records(&genesis, &governance)?;
+    let domain = cobalt_domain(&genesis);
+    for (amendment, record) in governance.amendments.iter()
+        .zip(&governance.amendment_activation_records)
+    {
+        postfiat_consensus_cobalt::verify_governance_amendment_at(
+            &domain, amendment, record.activated_height,
+        ).map_err(invalid_data)?;
     }
     if genesis.validator_profile.is_some() {
         let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
@@ -3075,7 +3083,6 @@ pub fn verify_governance_with_options(
             return Err(invalid_data("active validators differ from the committed profile epoch"));
         }
     }
-    verify_governance_amendment_activation_records(&genesis, &governance)?;
     verify_governance_amendment_supersession_records(&genesis, &governance)?;
     verify_governance_amendment_rollback_records(&genesis, &governance)?;
     let mut seen_registry_updates = HashSet::new();
@@ -3232,16 +3239,6 @@ fn validate_chain_id_text(label: &str, value: &str) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn verify_governance_amendment_evidence_for_mode(
-    genesis: &Genesis,
-    amendment: &GovernanceAmendment,
-    mode: CobaltGovernanceMode,
-) -> io::Result<()> {
-    let domain = cobalt_domain(genesis);
-    verify_governance_amendment_for_mode(&domain, amendment, mode)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn validate_nonuniform_registry_update(
