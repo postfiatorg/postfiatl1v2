@@ -10,6 +10,22 @@ calls the optional B24_READING_NOTIFY hook once, and a reading counts only once
 its epoch is read back finalized from the chain.
 """
 import argparse,copy,fcntl,importlib.util,os,shlex,signal,time
+# Opt in on the installed testnet operator before importing the legacy signer
+# or validator snapshot code. Never fall back to the old route on an error.
+if __name__ == "__main__":
+    from pathlib import Path
+    import sys
+
+    marker = Path.home() / "var/pq-testnet-1-navcoins/r14/enabled"
+    if marker.is_file():
+        if marker.read_text().strip() != "postfiat-testnet-1":
+            raise SystemExit("Invalid NAV network selection")
+        modes = {"--check": "check", "--execute": "execute", "--bootstrap": "bootstrap", "--now": "now"}
+        if len(sys.argv) != 2 or sys.argv[1] not in modes:
+            raise SystemExit("Testnet B24 requires --check, --bootstrap, --now or --execute")
+        os.execv(sys.executable, [sys.executable, "-B", str(Path(__file__).with_name("r14_daily.py")),
+                                  modes[sys.argv[1]]])
+
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
 from decimal import Decimal,ROUND_CEILING

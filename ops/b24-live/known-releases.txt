@@ -1,4 +1,4 @@
-# Validator releases the B24 daily job may run against, one line each:
+# Validator releases the B24 and BMNRC jobs may run against, one line each:
 #   release-name  source-commit  node-sha256  rehearsal-tool-sha256
 # The job reads the release from the six validators' status and refuses one not
 # listed here. After a validator release, ops/b24-live/rehearsal_tool.sh builds the
@@ -7,3 +7,6 @@
 # on one machine and differs between machines (a711c0fe… on the work server for sol-exit-r2).
 sol-exit-r2 046008683 6dd2ee56d350854dc32f6542895fd51508d12901b068ac840be428d32f0f759b 5b4cefd475972df9de951eba0265109de90f86e10a36077722c834f1b3989d1b
 sol-exit-r3 2356caf16 5e3a5e9862fdac81894dc013225d5947ef407f5338e14be8e92ec6a3dc6c83fb 8c4643d7cca2e0a25275306be4be8b2c31916e8bee159dd398c15d83e9ed3769
+pq-testnet-1-r13 ed18b2f6c c8979c6327e564ff38d6096dbb59be3bb8ade36844fd93fca127d88cc4c338ac 0e69f0bb785194c97ff4265e0cc134539b77c69dba0c6c3aed2ee7117630aae8
+pq-testnet-1-r14 73e34bebb 4a181c46b8d5472d29f1edf34522793afac34dbd5ec2c4552b7ea737284bfa0f a5239df9a2c2e429a8d3d10bd0dfc4e8425245e78fbcfa1d1ae5420bc2ec85f9
+pq-testnet-1-r15 afc935eb6 24d2afa5363531a5a4c3ae8c19948189db82d3428679b8c126e646c77b15c4d4 7b9cce4473bb5b50c9b3cd588278f5e5da8138da9c6066b693dc72d251d184c4

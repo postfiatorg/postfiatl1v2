@@ -31,7 +31,72 @@ python3 -m venv ~/repos/postfiatl1v2-live/.venv-ops
 ~/repos/postfiatl1v2-live/.venv-ops/bin/pip install -r ops/requirements-ops.txt
 ```
 
-## What a reading does
+## Testnet-1 NAV jobs
+
+Use this section on the testnet operator. The rest of this page describes the legacy route job.
+The testnet job requires the six local validator RPC tunnels. It never opens a validator
+shell, mints inventory or advances a market route. The initial zero inventory gives a NAV
+of 1.000000 under the overlay rules. Read the attested reserve amount separately in
+`nav_reserve_proof_status`. The runner refuses nonzero issued inventory.
+
+The operator needs its existing issuer accounts, asset IDs, capture inputs, circuit checksums,
+recovery key, cost ledgers and deployed B24 guest and binaries. Keep these outside Git. Use
+a clean, detached r14 reader checkout inside the live repository at `.nav-reader-r14` with
+`tools/nav-reserve-proof/schwab-tee`, `tools/b23-nav-canary` and `ops/colab-prover`.
+This keeps the reviewed reader revision independent of edits to other operator scripts.
+
+Build the verifier from this branch using
+`cargo build --locked --release -p postfiat-execution --example nav_empty_overlay`.
+Install it as `bin/nav_empty_overlay` in the operator's `pq-testnet-1-navcoins/r14` state
+directory. Set `capture-root` there to the absolute path of a private build directory.
+Set `B23_BUILD_ROOT` to a dedicated scratch directory when building the validator release rehearsal
+tool. Verify its digest against the release file. The testnet path needs only the local copy.
+
+After each validator roll run `ops/b24-live/check_release_pins.py` from the live checkout.
+It reads the six RPCs and checks the shared B24 and BMNRC release table and local tool.
+PFUSDC checks the chain, profile and signer separately. Exit 1 indicates a pin or tool
+problem. Exit 2 means there is no verified fleet to pin. Resolve a split rollout first.
+
+For a new release, check the staged `evidence/source-revision` and `evidence/binary.sha256`.
+Run the printed build command once. If the live checkout lacks the source commit, set
+`r14/rehearsal-repo` in the private state directory to the absolute path of the operator
+checkout containing that commit and the reviewed tool lock. Compare the generated row
+with the staged release, update the shared table and rerun the check. Keep the r14 reader,
+guest and journal in place across validator rolls.
+
+Select this job by placing the single line `postfiat-testnet-1` in `r14/enabled`.
+From the live checkout use the ops interpreter for these commands.
+
+- `ops/b24-live/daily.py --check` checks the inputs, credential file presence, GPU
+  availability, budgets, release and chain state without renting, signing or capturing.
+- `ops/b24-live/daily.py --bootstrap` starts the first B24 reading after step D.
+  The measured profile is derived after two matching enclave builds. The issuer registers
+  it and the NAV asset before the observation. Signing uses the in-place everyday key.
+- The existing timer calls `--execute` at 17:55 UTC. It requires an existing finalized
+  seed and skips a day already observed. The observation is bound near 18:15 UTC.
+  A proof must land within ten blocks. Increasing the profile epoch gap to 4,320 blocks
+  does not extend that deadline or the 100-block price-use window.
+- After a missed window and explicit authorization for a paid observation, use
+  `ops/b24-live/daily.py --now`. This takes a fresh reading at the actual time.
+  It requires a finalized seed and refuses a second attempt or pending submission.
+- Each GPU attempt reserves $5 against $40. A fresh instance key and a separate
+  destruction timer are installed before proving. The AWS caps remain $9 per run,
+  $250 per month and $250 cumulative. Reservations stay charged on failure.
+
+For BMNRC, set `RESERVE_PROOF_CLI` to the pinned reserve proof executable and make the
+reviewed tokenized equity adapter available on the Python path. Run
+`ops/b24-live/bmnrc_reading.py check` to verify the template, attestor commitments and guest,
+then `price` to check Felix freshness. The `register` command checks the active committee
+and binds the issuer profile. The `read` command requires explicit permission for public
+balance reads and the flag `--allow-public-balance-reads`. These are attested sources.
+A stale market price must stop collection. Never reuse a pre-restart packet.
+
+Each operation writes an intent before submission. If an intent lacks finality, inspect
+the issuer history and the certified transaction on all six nodes before any further action.
+Never resubmit on a timeout. Stop the timer before changing networks. Preserve the journal
+and all budget records.
+
+## What a legacy reading does
 
 `daily.py` runs these stages in order. Each failure writes `failure.json` with the stage name
 in the run directory and stops; nothing retries on its own.
