@@ -4847,7 +4847,13 @@ mod certified_send_durability_tests {
         std::fs::create_dir(&unknown).expect("create unknown completed entry");
         let error = prune_completed_durable_certified_send_jobs(&data_dir, 2)
             .expect_err("unknown completed entry must fail closed");
-        assert!(error.contains("index/directory divergence"));
+        // The changed directory is listed again and the entry is refused by its name,
+        // before any comparison with the index.
+        assert!(
+            error.contains("operator-evidence") && error.contains("non-canonical name"),
+            "unexpected refusal: {error}"
+        );
+        assert!(unknown.is_dir(), "the unknown entry must be left in place");
         assert_eq!(
             std::fs::read_dir(&completed_dir)
                 .expect("read completed after fail closed")
