@@ -3338,7 +3338,8 @@ pub fn verify_governance_action_batch_id(
             postfiat_consensus_cobalt::verify_policy_amendment_evidence(
                 &cobalt_domain(genesis),
                 amendment,
-            ).map_err(invalid_data)?;
+            )
+            .map_err(invalid_data)?;
         } else {
             verify_governance_amendment_evidence(genesis, amendment)?;
         }
@@ -4651,7 +4652,8 @@ pub(super) fn verify_policy(
             &cobalt_domain(genesis),
             amendment,
             proposal_slot,
-        ).map_err(invalid_data)?;
+        )
+        .map_err(invalid_data)?;
         if amendment.validators != validators {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

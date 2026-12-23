@@ -634,8 +634,13 @@ mod tests {
     // `t0`, `z` (γ1 = 2^17 and 2^19), `t1`, and `w1` (ML-DSA-44, then ML-DSA-65 and ML-DSA-87)
     #[test]
     fn bit_pack_matches_0_5_1_on_every_coefficient() {
-        let pairs =
-            [(2, 2), (4, 4), (4095, 4096), ((1 << 17) - 1, 1 << 17), ((1 << 19) - 1, 1 << 19)];
+        let pairs = [
+            (2, 2),
+            (4, 4),
+            (4095, 4096),
+            ((1 << 17) - 1, 1 << 17),
+            ((1 << 19) - 1, 1 << 19),
+        ];
         let simple = [1023, 43, 15];
         for (a, b) in pairs.into_iter().chain(simple.map(|b| (0, b))) {
             let len = 32 * bit_length(a + b);

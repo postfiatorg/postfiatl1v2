@@ -4599,7 +4599,10 @@ pub fn pending_fastpay_for_peers(
         .into_iter()
         .map(|f| (f.lock_id.clone(), f))
         .collect::<BTreeMap<_, _>>();
-    let ordered = state.ledger.fastpay_version_fences.iter()
+    let ordered = state
+        .ledger
+        .fastpay_version_fences
+        .iter()
         .filter_map(|f| pending.remove(&f.lock_id))
         .collect();
     Ok((parent, ordered))
@@ -4614,7 +4617,9 @@ pub fn apply_fastpay_from_peer(
     certificate: postfiat_types::FastPayCertificateV1,
 ) -> io::Result<()> {
     use postfiat_types::FastPayCertificateV1::*;
-    let options = NodeOptions { data_dir: dir.into() };
+    let options = NodeOptions {
+        data_dir: dir.into(),
+    };
     match certificate {
         Transfer(c) => {
             owned_apply_at_parent(options, c, validator, Some(parent))?;

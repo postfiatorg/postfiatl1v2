@@ -64,7 +64,9 @@ pub(crate) const fn partial_reduce32(a: i32) -> i32 {
 
 // Upstream fips204 0.5.2
 #[inline]
-pub(crate) fn neg_mask(x: i32) -> i32 { core::hint::black_box(core::hint::black_box(x) >> 31) }
+pub(crate) fn neg_mask(x: i32) -> i32 {
+    core::hint::black_box(core::hint::black_box(x) >> 31)
+}
 
 pub(crate) fn full_reduce32(a: i32) -> i32 {
     debug_assert!(a.abs() < 2_143_289_344, "full_reduce32 input");

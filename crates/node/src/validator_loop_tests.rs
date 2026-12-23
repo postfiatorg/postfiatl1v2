@@ -186,8 +186,8 @@ impl LoopTestNet {
         // All seats start from one identical genesis snapshot. Avoid
         // 25 simultaneous catch-up scans there. On restart do the normal
         // catch-up scan, including when the stopped validator missed a block.
-        let catch_up_on_start = !serve_dir.join("compact-loopback").is_file()
-            || self.tip(index) > 0;
+        let catch_up_on_start =
+            !serve_dir.join("compact-loopback").is_file() || self.tip(index) > 0;
         let serve = thread::spawn(move || {
             crate::transport_runtime::transport_validator_serve_inner(
                 serve_dir.clone(),

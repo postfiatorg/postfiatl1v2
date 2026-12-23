@@ -2453,7 +2453,11 @@ pub(crate) fn run_validator_loop(
                 while !shutdown.load(Ordering::Acquire) {
                     let more = read_tip_height(&config.data_dir)
                         .and_then(|height| {
-                            drain_certified_send_pass(&config.data_dir, &config.topology_file, height)
+                            drain_certified_send_pass(
+                                &config.data_dir,
+                                &config.topology_file,
+                                height,
+                            )
                         })
                         .unwrap_or_else(|error| {
                             eprintln!("WARN certified send maintenance failed: {error}");

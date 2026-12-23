@@ -441,14 +441,25 @@ fn voting_rule2_rehearsal_postponement_covers_all_fee_variants() {
         ("pq_payment_rehearsal_v1:fee:8", 20, 4),
     ] {
         let row = postfiat_consensus_cobalt::ratify_governance_amendment(
-            &domain, &EssentialSubsetConfig::all_of(ids.clone()), kind, value, ids.clone(),
-        ).unwrap();
+            &domain,
+            &EssentialSubsetConfig::all_of(ids.clone()),
+            kind,
+            value,
+            ids.clone(),
+        )
+        .unwrap();
         crate::execution_actions::apply_governance_amendment_with_lifecycle_records(
             &mut state, row, "fixture", block,
         );
     }
     cobalt_authority::TEST_RELEASE.set(Some(10));
-    assert!(project(&g, &mut state, &mut LedgerState::default(), 10, &"aa".repeat(48)));
+    assert!(project(
+        &g,
+        &mut state,
+        &mut LedgerState::default(),
+        10,
+        &"aa".repeat(48)
+    ));
     cobalt_authority::TEST_RELEASE.set(None);
     assert!(state.amendments.is_empty());
     assert_eq!(state.policy_cutover.unwrap().pending.len(), 3);
