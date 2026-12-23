@@ -5644,14 +5644,14 @@ pub(super) fn normalize_block_proposal_batch_kind(
 pub(super) fn proposed_ordered_state(
     store: &NodeStore,
     genesis: &Genesis,
+    governance: &GovernanceState,
     batch_id: &str,
     block_height: u64,
 ) -> io::Result<(
     Vec<String>,
     Option<postfiat_storage::OrderedHistoryCommitment>,
 )> {
-    let governance = store.read_governance()?;
-    if effective_storage_commitment_activation_height(genesis, &governance)
+    if effective_storage_commitment_activation_height(genesis, governance)
         .is_some_and(|activation_height| block_height >= activation_height)
     {
         let commitment = match store.storage_backend_mode()? {
@@ -5810,6 +5810,13 @@ fn build_transparent_batch_proposal(
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    crate::policy_cutover::project(
+        &genesis,
+        &mut governance,
+        &mut ledger,
+        chain_tip.height.saturating_add(1),
+        &chain_tip.block_hash,
+    );
     crate::state_commitment::checkpoint_nav_parent(
         &store,
         &chain_tip,
@@ -5867,7 +5874,7 @@ fn build_transparent_batch_proposal(
     }
     let batch_id = ordered_reference.batch_id;
     let (proposed_ordered_batches, ordered_history) =
-        proposed_ordered_state(store, &genesis, &batch_id, block_height)?;
+        proposed_ordered_state(store, &genesis, &governance, &batch_id, block_height)?;
     build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,
@@ -5900,8 +5907,15 @@ fn build_governance_batch_proposal(
     verify_governance_action_batch_id(&genesis, &batch)?;
 
     let shielded = store.read_shielded()?;
-    let bridge = store.read_bridge()?;
+    let mut bridge = store.read_bridge()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    crate::policy_cutover::project(
+        &genesis,
+        &mut governance,
+        &mut ledger,
+        chain_tip.height.saturating_add(1),
+        &chain_tip.block_hash,
+    );
     crate::state_commitment::checkpoint_nav_parent(
         &store,
         &chain_tip,
@@ -5924,6 +5938,8 @@ fn build_governance_batch_proposal(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
+    let (proposed_ordered_batches, ordered_history) =
+        proposed_ordered_state(store, &genesis, &governance, &batch.batch_id, block_height)?;
     let parent_numbered_count = crate::solana_exit_governance::numbered_parent_count(&governance);
     let due_activations = activate_due_validator_registry_updates_for_commit(
         store,
@@ -5944,7 +5960,14 @@ fn build_governance_batch_proposal(
         &batch,
         block_height,
     )?;
-    verify_live_signed_governance_batch(&genesis, &governance, &registry, &batch, block_height)?;
+    let decision = crate::cobalt_authority::verify_at(
+        &genesis,
+        &governance,
+        &registry,
+        &batch,
+        block_height,
+        &parent_hash,
+    )?;
 
     verify_storage_commitment_action_readiness(store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
@@ -5955,14 +5978,15 @@ fn build_governance_batch_proposal(
         &mut ledger,
         &shielded,
         &mut governance,
+        &mut bridge,
         &batch,
         Some(&registry),
         &fastpay_pre_state_effects,
         block_height,
         false,
+        &parent_hash,
+        decision,
     )?;
-    let (proposed_ordered_batches, ordered_history) =
-        proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
     build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,
@@ -6036,6 +6060,13 @@ fn build_shielded_batch_proposal_with_timings(
 
     let stage_start = std::time::Instant::now();
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    crate::policy_cutover::project(
+        &genesis,
+        &mut governance,
+        &mut ledger,
+        chain_tip.height.saturating_add(1),
+        &chain_tip.block_hash,
+    );
     let block_height = chain_tip
         .height
         .checked_add(1)
@@ -6044,7 +6075,7 @@ fn build_shielded_batch_proposal_with_timings(
     timings.chain_tip_ms = node_timing_elapsed_ms(stage_start);
     let stage_start = std::time::Instant::now();
     let (proposed_ordered_batches, ordered_history) =
-        proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
+        proposed_ordered_state(store, &genesis, &governance, &batch.batch_id, block_height)?;
     timings.read_ordered_batches_ms = node_timing_elapsed_ms(stage_start);
     timings.duplicate_check_ms = 0.0;
 
@@ -6180,6 +6211,7 @@ fn build_bridge_batch_proposal(
     view: Option<u64>,
     supplied_fastpay_effects: Option<&[postfiat_types::FastPayVersionFenceV1]>,
 ) -> io::Result<BlockProposalFile> {
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let genesis = store.read_genesis()?;
     let mut ledger = read_fastpay_ledger(&store)?;
     let mut governance = store.read_governance()?;
@@ -6236,7 +6268,7 @@ fn build_bridge_batch_proposal(
         block_height,
     )?;
     let (proposed_ordered_batches, ordered_history) =
-        proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
+        proposed_ordered_state(store, &genesis, &governance, &batch.batch_id, block_height)?;
     build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,

@@ -4066,6 +4066,20 @@ fn validate_commit_against_meta(
         (None, Some(height)) if commit.new_tip.height < height => {}
         (Some(previous), Some(next)) if previous == next => {}
         (Some(previous), None) if commit.new_tip.height < previous => {}
+        // A policy switch projects its parent before this block runs. A
+        // schedule due exactly now never became active in that projection.
+        (Some(previous), None)
+            if previous == commit.new_tip.height
+                && commit.current_state.governance.is_some_and(|g| {
+                    g.storage_commitment_activation_height().is_none()
+                        && g.policy_cutover.as_ref().is_some_and(|c| {
+                            c.height == previous
+                                && c.parent == commit.expected_tip.block_hash
+                                && c.pending
+                                    .values()
+                                    .any(|v| v == "storage_commitment_activations")
+                        })
+                }) => {}
         (None, Some(_)) => {
             return Err(StorageError::new(
                 StorageErrorCode::DomainMismatch,

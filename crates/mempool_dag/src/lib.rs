@@ -2030,6 +2030,23 @@ mod tests {
         verify_batch_payload(&domain, &first.batch, &first.reference).expect("payload available");
     }
 
+    include!("../../types/test_support/invalid_native_init.rs");
+
+    #[test]
+    fn native_market_invalid_envelope_is_not_admitted() {
+        let mut tx = signed_asset(1);
+        tx.unsigned.operation = postfiat_types::AssetTransactionOperation::PftlUniswapRouteInitV2(
+            invalid_native_init(&tx.unsigned.source),
+        );
+        tx.unsigned.transaction_kind = tx.unsigned.operation.transaction_kind().to_owned();
+        let domain = batch_domain("postfiat-local");
+        let error = validate_asset_transaction_domain(&domain, &tx, 0).unwrap_err();
+        assert!(error.to_string().contains("handoff_controller"), "{error}");
+        assert!(
+            build_mixed_transaction_batch_with_assets(&domain, vec![], vec![], vec![tx],).is_err()
+        );
+    }
+
     #[test]
     fn asset_transactions_are_committed_to_batch_reference() {
         let domain = batch_domain("postfiat-local");

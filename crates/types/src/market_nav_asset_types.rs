@@ -2430,6 +2430,7 @@ pub const PFTL_UNISWAP_ROUTE_SCHEMA_V2: u32 = 2;
 pub const PFTL_UNISWAP_ORDER_STATUS_RESERVED: &str = "reserved";
 pub const PFTL_UNISWAP_ORDER_STATUS_CONSUMED: &str = "consumed";
 pub const PFTL_UNISWAP_ORDER_STATUS_RELEASED: &str = "released";
+pub const NATIVE_ONLY: &str = "NATIVE_ONLY";
 pub const PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY: &str = "TRUSTLESS_FINALITY";
 pub const PFTL_UNISWAP_TRUST_CLASS_BFT_CHECKPOINT: &str = "BFT_CHECKPOINT";
 pub const PFTL_UNISWAP_BPS_DENOMINATOR: u32 = 10_000;
@@ -2978,6 +2979,9 @@ impl PftlUniswapConsensusReturnImport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PftlUniswapRouteV2State {
+    /// None before funding, Some(0) after irreversible retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_owner_atoms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funding_sequence: Option<u64>,
     pub route_schema_version: u32,
@@ -3009,7 +3013,11 @@ impl PftlUniswapRouteV2State {
                     .to_string(),
             );
         }
-        if self.outbound_verification_class != PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY
+        if self.outbound_verification_class == NATIVE_ONLY {
+            if self.return_verification_class != NATIVE_ONLY || !self.export_entitlements.is_empty() {
+                return Err("native-only route cannot grant export rights or accept returns".into());
+            }
+        } else if self.outbound_verification_class != PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY
             || self.return_verification_class != PFTL_UNISWAP_TRUST_CLASS_BFT_CHECKPOINT
         {
             return Err(
@@ -3144,6 +3152,10 @@ pub struct PftlUniswapConsensusRouteState {
 }
 
 impl PftlUniswapConsensusRouteState {
+    pub fn native_only(&self) -> bool {
+        self.route_trust_class == NATIVE_ONLY && self.v2.as_ref().is_some_and(|v| v.outbound_verification_class == NATIVE_ONLY)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_text_field("pftl_uniswap_route.route_id", &self.route_id)?;
         if self.route_family != PFTL_UNISWAP_ROUTE_FAMILY_PRIMARY_MINT {
@@ -3174,23 +3186,41 @@ impl PftlUniswapConsensusRouteState {
         if self.native_nav_asset_id == self.settlement_asset_id {
             return Err("pftl_uniswap_route native and settlement assets must differ".to_string());
         }
-        validate_evm_address_text("pftl_uniswap_route.handoff_controller", &self.handoff_controller)?;
-        validate_evm_address_text("pftl_uniswap_route.settlement_adapter", &self.settlement_adapter)?;
-        validate_evm_address_text("pftl_uniswap_route.wrapped_navcoin_token", &self.wrapped_navcoin_token)?;
-        if self.ethereum_chain_id == 0
-            || self.route_supply_cap_atoms == 0
-            || self.packet_notional_cap_atoms == 0
-            || self.return_finality_blocks == 0
-        {
-            return Err(
-                "pftl_uniswap_route chain, cap, and finality fields must be nonzero"
-                    .to_string(),
-            );
-        }
-        if let Some(policy) = &self.ethereum_verification_policy {
-            policy.validate().map_err(|error| {
-                format!("pftl_uniswap_route Ethereum verification policy: {error:?}")
-            })?;
+        if self.native_only() {
+            if self.v2.as_ref().is_none_or(|v| {
+                v.outbound_verification_class != NATIVE_ONLY
+                    || v.primary_market_policy.spread_recipient.is_some()
+                    || v.issue_capacity_used_atoms.checked_sub(v.redeem_capacity_used_atoms)
+                        != Some(self.authorized_valid_supply_atoms)
+            }) || self.route_supply_cap_atoms == 0
+                || self.ethereum_chain_id != 0 || self.packet_notional_cap_atoms != 0
+                || self.return_finality_blocks != 0 || self.ethereum_verification_policy.is_some()
+                || !self.handoff_controller.is_empty() || !self.settlement_adapter.is_empty()
+                || !self.wrapped_navcoin_token.is_empty() || !self.export_packets.is_empty()
+                || !self.return_imports.is_empty()
+                || self.authorized_valid_supply_atoms != self.pftl_spendable_supply_atoms
+            {
+                return Err("native-only route has invalid supply or bridge state".into());
+            }
+        } else {
+            validate_evm_address_text("pftl_uniswap_route.handoff_controller", &self.handoff_controller)?;
+            validate_evm_address_text("pftl_uniswap_route.settlement_adapter", &self.settlement_adapter)?;
+            validate_evm_address_text("pftl_uniswap_route.wrapped_navcoin_token", &self.wrapped_navcoin_token)?;
+            if self.ethereum_chain_id == 0
+                || self.route_supply_cap_atoms == 0
+                || self.packet_notional_cap_atoms == 0
+                || self.return_finality_blocks == 0
+            {
+                return Err(
+                    "pftl_uniswap_route chain, cap, and finality fields must be nonzero"
+                        .to_string(),
+                );
+            }
+            if let Some(policy) = &self.ethereum_verification_policy {
+                policy.validate().map_err(|error| {
+                    format!("pftl_uniswap_route Ethereum verification policy: {error:?}")
+                })?;
+            }
         }
         if self.primary_subscription_nonces.len() > MAX_PFTL_UNISWAP_ROUTE_ENTRIES
             || self.export_packets.len() > MAX_PFTL_UNISWAP_ROUTE_ENTRIES
@@ -3358,6 +3388,9 @@ pub fn pftl_uniswap_route_state_hash(route: &PftlUniswapConsensusRouteState) -> 
     }
     if let Some(v2) = &route.v2 {
         let policy = &v2.primary_market_policy;
+        if let Some(locked) = v2.locked_owner_atoms {
+            preimage.push_str(&format!("v2.locked_owner_atoms={locked}\n"));
+        }
         if let Some(sequence) = v2.funding_sequence {
             preimage.push_str(&format!("v2.funding_sequence={sequence}\n"));
         }

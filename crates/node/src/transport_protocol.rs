@@ -131,15 +131,26 @@ fn profile_link_key(
             )
             .any(|r| r.validator_id == signer && r.link_key == presented);
         if !registered {
+            if postfiat_node::cobalt_authority::active(&genesis, u64::MAX)
+                && postfiat_node::cobalt_authority::active(
+                    &genesis,
+                    store
+                        .read_chain_tip()
+                        .map_err(|e| e.to_string())?
+                        .height
+                        .saturating_add(1),
+                )
+            {
+                return Err("history reader needs an admission in certified history".into());
+            }
             let proof = admission
                 .ok_or("history reader has no known link registration or council admission")?;
             profile.verify_catch_up_admission(&topology.genesis_hash, proof, signer, presented)?;
         }
         return Ok(ProfileLinkKey::Registered(presented.into()));
     }
-    let height = next_identity_height(&store, &history)?;
-    profile
-        .epoch_at(&history.validator_changes, height)?
+    let height = next_identity_height(&store)?;
+    postfiat_node::cobalt_authority::effective_epoch(&genesis, &history, height)?
         .members
         .into_iter()
         .find(|m| m.validator_id == signer)
@@ -188,7 +199,10 @@ fn open_link_key_file(path: &Path) -> Result<(std::fs::File, Option<LinkKeyFileI
         .metadata()
         .map_err(|error| format!("link key inspect `{}` failed: {error}", path.display()))?;
     if !m.is_file() {
-        return Err(format!("link key `{}` is not a regular file", path.display()));
+        return Err(format!(
+            "link key `{}` is not a regular file",
+            path.display()
+        ));
     }
     let mode = m.permissions().mode() & 0o777;
     if mode != 0o600 {
@@ -240,7 +254,8 @@ thread_local! {
 const LINK_KEY_CACHE_ENTRIES: usize = 8;
 
 #[cfg(feature = "new-devnet-accounts")]
-pub(super) type LinkKeyCache = BTreeMap<(PathBuf, String), (LinkKeyFileIdentity, Arc<CachedLinkKey>)>;
+pub(super) type LinkKeyCache =
+    BTreeMap<(PathBuf, String), (LinkKeyFileIdentity, Arc<CachedLinkKey>)>;
 
 #[cfg(feature = "new-devnet-accounts")]
 fn link_key_cache() -> std::sync::MutexGuard<'static, LinkKeyCache> {
@@ -250,7 +265,8 @@ fn link_key_cache() -> std::sync::MutexGuard<'static, LinkKeyCache> {
     #[cfg(not(test))]
     let cache = &CACHE;
     cache
-        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(all(test, feature = "new-devnet-accounts"))]
@@ -312,7 +328,8 @@ fn load_link_signing_key(
             .entry(path.to_path_buf())
             .or_default() += 1;
     }
-    let raw = read_bounded_transport_handle(file, path, MAX_TRANSPORT_LOCAL_JSON_BYTES, "link key")?;
+    let raw =
+        read_bounded_transport_handle(file, path, MAX_TRANSPORT_LOCAL_JSON_BYTES, "link key")?;
     let keys: ValidatorKeyFile = serde_json::from_str(&raw)
         .map_err(|error| format!("link key parse `{}` failed: {error}", path.display()))?;
     let record = transport_validator_key_record(&keys, signer)?;
@@ -372,19 +389,25 @@ fn import_link_signing_key(
 
 /// A change in block H first affects H+1, so a live identity is the next block's.
 #[cfg(feature = "new-devnet-accounts")]
-fn next_identity_height(
-    store: &postfiat_storage::NodeStore,
-    history: &postfiat_types::GovernanceState,
-) -> Result<u64, String> {
-    if history.validator_changes.is_empty() {
-        return Ok(1);
-    }
-    store
-        .read_chain_tip()
-        .map_err(|e| e.to_string())?
-        .height
-        .checked_add(1)
-        .ok_or_else(|| "link identity height overflow".into())
+fn next_identity_height(store: &postfiat_storage::NodeStore) -> Result<u64, String> {
+    // A release may replace vote keys without appending a journal entry.
+    let height = match store.read_chain_tip() {
+        Ok(tip) => tip.height,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Legacy genesis has no tip until its first block. Never silently
+            // select genesis identities for an advanced or keyed store.
+            let genesis = store.read_genesis().map_err(|e| e.to_string())?;
+            if genesis.ordered_history_v2_activation_height.is_some()
+                || genesis.ledger_engine_activation_height.is_some()
+                || !store.read_blocks_window(None, 1).map_err(|e| e.to_string())?.is_empty()
+            {
+                return Err(e.to_string());
+            }
+            0
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    height.checked_add(1).ok_or_else(|| "link identity height overflow".into())
 }
 
 /// The scheme and key `signer`'s votes verify under at the next block, as in
@@ -397,16 +420,12 @@ pub(super) fn profile_session_key(
 ) -> Result<(postfiat_crypto_provider::SignatureScheme, String), String> {
     let store = postfiat_storage::NodeStore::try_new(data_dir).map_err(|e| e.to_string())?;
     let genesis = store.read_genesis().map_err(|e| e.to_string())?;
-    let profile = genesis
-        .validator_profile
-        .as_ref()
-        .ok_or("validator sessions require a validator profile")?;
     if topology.genesis_hash != postfiat_execution::genesis_hash(&genesis) {
         return Err("transport domain differs from registered vote domain".into());
     }
     let history = store.read_governance().map_err(|e| e.to_string())?;
-    let height = next_identity_height(&store, &history)?;
-    let epoch = profile.epoch_at(&history.validator_changes, height)?;
+    let height = next_identity_height(&store)?;
+    let epoch = postfiat_node::cobalt_authority::effective_epoch(&genesis, &history, height)?;
     epoch
         .members
         .iter()
@@ -610,10 +629,9 @@ pub(super) fn sign_transport_envelope_auth(
                 key.public_key_hex,
                 {
                     super::validator_loop::send_path::signature_may_start()?;
-                    socket
-                        .sign(signer, context, &message)
+                    socket.sign(signer, context, &message)
                 }
-                    .map_err(|e| e.to_string())?,
+                .map_err(|e| e.to_string())?,
             )
         } else {
             let path = data_dir.join("validator_link_keys.json");
@@ -1964,6 +1982,15 @@ pub(super) fn active_transport_targets(
 ) -> Result<Vec<String>, String> {
     let active_validators = active_validator_ids_for_block(data_dir, block_height)
         .map_err(|error| format!("{context} active validator read failed: {error}"))?;
+    targets_for_validators(topology, local_status, active_validators, context)
+}
+
+pub(super) fn targets_for_validators(
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    active_validators: Vec<String>,
+    context: &str,
+) -> Result<Vec<String>, String> {
     if !active_validators
         .iter()
         .any(|validator| validator == &local_status.node_id)
@@ -2505,7 +2532,10 @@ pub(super) fn validate_transport_block_vote_response(
     topology: &NetworkTopology,
     local_status: &StatusReport,
     to: &str,
-    envelope: &TransportBlockVoteRequestEnvelope,
+    frame: &FramedMessage,
+    block_height: u64,
+    view: u64,
+    consensus_v2: Option<&TransportConsensusV2VoteRequest>,
 ) -> Result<(), String> {
     if response.schema != TRANSPORT_BLOCK_VOTE_RESPONSE_SCHEMA {
         return Err(format!(
@@ -2519,19 +2549,14 @@ pub(super) fn validate_transport_block_vote_response(
     if response.from != to || response.to != local_status.node_id {
         return Err("transport block vote response route mismatch".to_string());
     }
-    if response.message_id != envelope.frame.message_id
-        || response.payload_hash != envelope.frame.payload_hash
-    {
+    if response.message_id != frame.message_id || response.payload_hash != frame.payload_hash {
         return Err("transport block vote response message mismatch".to_string());
     }
-    if response.block_height != envelope.block_height || response.view != envelope.view {
+    if response.block_height != block_height || response.view != view {
         return Err("transport block vote response round mismatch".into());
     }
     if profile {
-        if response.vote.is_some()
-            || !response.vote_file.is_empty()
-            || envelope.consensus_v2.is_none()
-        {
+        if response.vote.is_some() || !response.vote_file.is_empty() || consensus_v2.is_none() {
             return Err("profile vote response requires only a V2 vote".into());
         }
     } else {
@@ -2539,12 +2564,10 @@ pub(super) fn validate_transport_block_vote_response(
             .vote
             .as_ref()
             .ok_or("missing block certificate vote")?;
-        if response.block_height != envelope.block_height
-            || vote.block_height != envelope.block_height
-        {
+        if response.block_height != block_height || vote.block_height != block_height {
             return Err("transport block vote response height mismatch".to_string());
         }
-        if response.view != envelope.view || vote.view != envelope.view {
+        if response.view != view || vote.view != view {
             return Err("transport block vote response view mismatch".to_string());
         }
         if vote.chain_id != local_status.chain_id
@@ -2569,10 +2592,7 @@ pub(super) fn validate_transport_block_vote_response(
             return Err("transport block vote response vote validator mismatch".to_string());
         }
     }
-    match (
-        envelope.consensus_v2.as_ref(),
-        response.consensus_v2_vote.as_ref(),
-    ) {
+    match (consensus_v2, response.consensus_v2_vote.as_ref()) {
         (None, None) => {}
         (Some(request), Some(vote))
             if vote.validator == to
@@ -3276,6 +3296,30 @@ mod transport_cli_tests {
             "postfiat-transport-protocol-{label}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn switch_regression_reopened_session_height() {
+        let dir = unique_transport_protocol_test_dir("empty-journal");
+        let tip = postfiat_types::ChainTipState {
+            schema: "postfiat-chain-tip-v1".into(),
+            chain_id: "test".into(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+            height: 16,
+            block_hash: "12".repeat(48),
+            state_root: "34".repeat(48),
+            ordered_batch_count: 16,
+            receipt_count: 0,
+            history_base_height: 0,
+        };
+        postfiat_storage::NodeStore::new(&dir)
+            .write_chain_tip(&tip)
+            .unwrap();
+        let reopened = postfiat_storage::NodeStore::try_new(&dir).unwrap();
+        assert_eq!(next_identity_height(&reopened).unwrap(), 17);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

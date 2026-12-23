@@ -1,0 +1,502 @@
+//! Real loopback transports. The delayed certificate is delivered inside
+//! the prepare handler, after binding the proposal and before rebuilding it.
+use super::*;
+use postfiat_crypto_provider::{ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context};
+use postfiat_types::{
+    FastPayRecoveryCommitteeV1, FastPayRecoveryPolicyV1, OwnedObject, OwnedObjectRef,
+    OwnedOutputSpec, OwnedTransferCertificateV3,
+};
+
+// Avoid 1,200 dedicated forwarding threads in the 25-voter fixture.
+// Deliver signed messages straight to the normal verification queues.
+pub(in crate::validator_loop) fn broadcast(
+    sender: &str,
+    dirs: &[PathBuf],
+    body: &ValidatorLoopTimeoutBody,
+) {
+    for dir in dirs {
+        let Some(inbox) = lookup_inbox(dir) else {
+            continue;
+        };
+        inbox
+            .timeout_votes
+            .lock()
+            .unwrap()
+            .entry(sender.into())
+            .or_default()
+            .extend(body.votes.iter().cloned());
+        if let Some(tc) = &body.certificate {
+            inbox
+                .certificates
+                .lock()
+                .unwrap()
+                .entry(sender.into())
+                .or_default()
+                .push_back(tc.clone());
+        }
+    }
+}
+
+pub(crate) fn deliver(dir: &Path, validator: &str, height: u64, view: u64) {
+    if height != 2 || view != 0 {
+        return;
+    }
+    let Ok(json) = std::fs::read_to_string(dir.join("delayed.json")) else {
+        return;
+    };
+    postfiat_node::owned_apply_v3(
+        NodeOptions {
+            data_dir: dir.into(),
+        },
+        &json,
+        validator,
+    )
+    .unwrap();
+    std::fs::write(dir.join("delivered"), b"ok").unwrap();
+}
+
+fn configure(net: &LoopTestNet) -> FastPayRecoveryCommitteeV1 {
+    let g = NodeStore::new(&net.data_dirs[0]).read_genesis().unwrap();
+    let members = net
+        .data_dirs
+        .iter()
+        .enumerate()
+        .take(6)
+        .map(|(i, dir)| {
+            let keys: ValidatorKeyFile =
+                serde_json::from_slice(&std::fs::read(dir.join(VALIDATOR_KEYS_FILE)).unwrap())
+                    .unwrap();
+            (
+                format!("validator-{i}"),
+                keys.validators[0].public_key_hex.clone(),
+            )
+        })
+        .collect();
+    let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+        g.chain_id.clone(),
+        postfiat_execution::genesis_hash(&g),
+        g.protocol_version,
+        1,
+        1,
+        100,
+        members,
+    )
+    .unwrap();
+    for dir in &net.data_dirs {
+        let store = NodeStore::new(dir);
+        let mut l = store.read_ledger().unwrap();
+        l.fastpay_recovery_committees.push(committee.clone());
+        l.fastpay_recovery_policy = Some(FastPayRecoveryPolicyV1 {
+            schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
+            activation_height: 1,
+            max_validity_blocks: 20,
+            max_recovery_blocks: 20,
+            retired_schemes: Default::default(),
+        });
+        l.accounts
+            .iter_mut()
+            .find(|a| a.balance > 10000)
+            .unwrap()
+            .balance -= 10000;
+        l.owned_objects.push(OwnedObject {
+            id: "race-input".into(),
+            version: 1,
+            value: 10000,
+            asset: "PFT".into(),
+            owner_address: None,
+            owner_pubkey_hex: bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[80; 32]).public_key),
+        });
+        store.write_ledger(&l).unwrap();
+    }
+    committee
+}
+
+fn certify(
+    net: &LoopTestNet,
+    committee: &FastPayRecoveryCommitteeV1,
+    input: OwnedObjectRef,
+    nonce: u64,
+    values: &[u64],
+) -> OwnedTransferCertificateV3 {
+    let owner = ml_dsa_65_keygen_from_seed(&[80; 32]);
+    let mut order = postfiat_types::OwnedTransferOrderV3 {
+        domain: committee.certificate_domain(),
+        recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
+            schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+            committee_epoch: 1,
+            lock_id: "00".repeat(48),
+            valid_from_height: 1,
+            expires_at_height: 10,
+            recovery_closes_at_height: 20,
+        },
+        inputs: vec![input],
+        outputs: values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| OwnedOutputSpec {
+                owner_pubkey_hex: bytes_to_hex(
+                    &ml_dsa_65_keygen_from_seed(&[81 - i as u8; 32]).public_key,
+                ),
+                value: *value,
+                asset: "PFT".into(),
+            })
+            .collect(),
+        fee: 300,
+        nonce,
+        memos: vec![],
+    };
+    order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+    let signed = postfiat_types::SignedOwnedTransferOrderV3 {
+        owner_signature_hex: bytes_to_hex(
+            &ml_dsa_65_sign_with_context(
+                &owner.private_key,
+                &postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            )
+            .unwrap(),
+        ),
+        owner_pubkey_hex: bytes_to_hex(&owner.public_key),
+        order,
+    };
+    let json = serde_json::to_string(&signed).unwrap();
+    let votes = net
+        .data_dirs
+        .iter()
+        .take(committee.quorum)
+        .enumerate()
+        .map(|(i, dir)| {
+            serde_json::from_str(
+                &postfiat_node::owned_sign_v3(
+                    NodeOptions {
+                        data_dir: dir.clone(),
+                    },
+                    &json,
+                    &format!("validator-{i}"),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    OwnedTransferCertificateV3 {
+        order: signed.order,
+        owner_pubkey_hex: signed.owner_pubkey_hex,
+        owner_signature_hex: signed.owner_signature_hex,
+        votes,
+    }
+}
+
+#[test]
+#[ignore = "worker for the isolated loopback fixture"]
+fn race_worker() {
+    let Some(dir) = std::env::var_os("RACE_FIXTURE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let root = dir.parent().unwrap();
+    let topology = root.join("topology.json");
+    let timeout = std::env::var("RACE_TIMEOUT").unwrap().parse().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let cfg = loop_config(topology.clone(), 600000, timeout)(&dir);
+    let stop = shutdown.clone();
+    let looper = thread::spawn(move || run_validator_loop(cfg, &stop).unwrap());
+    let stop = shutdown.clone();
+    let control = root.join("stop");
+    thread::spawn(move || {
+        while !control.exists() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::Release);
+    });
+    crate::transport_runtime::transport_validator_serve_inner(
+        dir.clone(),
+        topology,
+        dir.join(VALIDATOR_KEYS_FILE),
+        dir.join("transport-votes"),
+        Some("127.0.0.1".into()),
+        100000,
+        15000,
+        None,
+        true,
+        Some(TransportShieldedVerifierPrewarmReport {
+            schema: "postfiat-transport-shielded-verifier-prewarm-v1".into(),
+            requested: true,
+            total_ms: 0.,
+            asset_orchard_swap_verifier_warm: true,
+            asset_orchard_swap_verifier_ms: Some(0.),
+            asset_orchard_private_egress_verifier_warm: true,
+            asset_orchard_private_egress_verifier_ms: Some(0.),
+            asset_orchard_private_egress_verifier_breakdown: None,
+        }),
+        true,
+        &mut None,
+        &shutdown,
+    )
+    .unwrap();
+    shutdown.store(true, Ordering::Release);
+    looper.join().unwrap();
+}
+
+struct Processes(Vec<std::process::Child>);
+impl Drop for Processes {
+    fn drop(&mut self) {
+        for process in &mut self.0 {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+}
+
+fn run(n: usize) {
+    let _guard = VALIDATOR_LOOP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // On a shared host, verifying the retry and delivering it to every
+    // replica can take longer than the ordinary 60 s observation margin.
+    // Do not shut down voters in the middle of their precommit checks.
+    let delivery = Duration::from_secs(if n == 25 { 240 } else { 60 });
+    let mut net = LoopTestNet::sized("delivery", None, n);
+    let committee = configure(&net);
+    let tx = sign_faucet_transfers(
+        &net,
+        &(1..=3).map(|i| format!("pf{i:040x}")).collect::<Vec<_>>(),
+        1000,
+    );
+    let all = (0..n).collect::<Vec<_>>();
+    let leader = |view| {
+        net.index_of(&postfiat_ordering_fast::leader_for_view(&net.validator_ids, 2, view).unwrap())
+    };
+    let (first, second) = (leader(0), leader(1));
+    let q = postfiat_ordering_fast::bft_quorum_threshold(n).unwrap();
+    // Exclude both the original proposer and its first successor. Recovery
+    // must survive a second omitted proposal before reaching a holder.
+    let delayed = (2..n as u64)
+        .map(leader)
+        .take(n - q + 1)
+        .collect::<Vec<_>>();
+    assert!(!delayed.contains(&second));
+    let timeout = std::env::var("RACE_TIMEOUT").map_or(120000, |s| s.parse::<u64>().unwrap());
+    let old = std::env::var_os("RACE_OLD_BINARY");
+    let old_holder = old.is_some() && std::env::var_os("RACE_OLD_HOLDER").is_some();
+    let mut children = Processes(Vec::new());
+    if n == 25 {
+        let topology = net.topology_file.clone();
+        let cfg = |dir: &Path| {
+            let mut cfg = loop_config(topology.clone(), 600000, timeout)(dir);
+            cfg.round_timeout_ms = 60000;
+            cfg
+        };
+        for i in 0..n {
+            std::fs::write(net.data_dirs[i].join("in-process-timeouts"), b"").unwrap();
+            net.start(i, &cfg);
+        }
+    } else {
+        for i in 0..n {
+            drop(net.listeners[i].take());
+            let mut binary = std::env::current_exe().unwrap();
+            if i == if old_holder { delayed[0] } else { first } {
+                if let Some(path) = &old {
+                    binary = path.into();
+                }
+            }
+            children.0.push(
+                std::process::Command::new(binary)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "validator_loop::tests::race::race_worker",
+                        "--nocapture",
+                    ])
+                    .env("RACE_FIXTURE_DIR", &net.data_dirs[i])
+                    .env("RACE_TIMEOUT", timeout.to_string())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+    }
+    let start = Instant::now();
+    while !net.data_dirs.iter().all(|dir| validator_loop_is_live(dir)) {
+        assert!(start.elapsed() < Duration::from_secs(20), "startup");
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_millis(250));
+    let submit = |single: usize, height: u64, payment: &SignedTransfer| {
+        if n == 25 {
+            let proposer = net.index_of(
+                &postfiat_ordering_fast::leader_for_view(&net.validator_ids, height, 0).unwrap(),
+            );
+            for i in (0..n)
+                .filter(|&i| i != proposer)
+                .chain(std::iter::once(proposer))
+            {
+                submit_locally(&net, i, payment);
+            }
+        } else {
+            submit_locally(&net, single, payment);
+        }
+    };
+    submit(0, 1, &tx[0]);
+    assert!(net.wait_all_at_least(&all, 1, delivery), "first block");
+    let gap = Instant::now();
+    let cert = certify(
+        &net,
+        &committee,
+        OwnedObjectRef {
+            id: "race-input".into(),
+            version: 1,
+        },
+        42,
+        &[5000, 4700],
+    );
+    for &i in &delayed {
+        std::fs::write(
+            net.data_dirs[i].join("delayed.json"),
+            serde_json::to_vec(&cert).unwrap(),
+        )
+        .unwrap();
+    }
+    thread::sleep(Duration::from_secs(4).saturating_sub(gap.elapsed()));
+    let start = Instant::now();
+    submit(first, 2, &tx[1]);
+    let ok = net.wait_all_at_least(&all, 2, Duration::from_millis(2 * timeout) + delivery);
+    let elapsed = start.elapsed();
+    let gap_ms = gap.elapsed().as_millis();
+    let extensions = all
+        .iter()
+        .filter(|i| {
+            net.events(**i)
+                .iter()
+                .any(|e| e.to_string().contains("timer_extended"))
+        })
+        .count();
+    let delivered = delayed
+        .iter()
+        .filter(|i| net.data_dirs[**i].join("delivered").exists())
+        .count();
+    println!(
+        "voters={n} old_leader={} old_holder={old_holder} timeout_ms={timeout} quorum={q} \
+         delivered={delivered} extensions={extensions} block_gap_ms={gap_ms} elapsed_ms={} committed={ok}",
+        old.is_some() && !old_holder,
+        elapsed.as_millis()
+    );
+    if !ok {
+        for &i in &all {
+            net.print_events(
+                i,
+                &[
+                    "tick_error",
+                    "proposal_failed",
+                    "timeout_vote_failed",
+                    "view_change",
+                ],
+            );
+        }
+    }
+    assert!(ok);
+    assert_eq!(delivered, n - q + 1);
+    assert_eq!(net.blocks(0)[1].header.view, 2);
+    net.assert_no_fork(&all);
+    let outputs = postfiat_execution::owned_transfer_output_objects(
+        &cert.owner_pubkey_hex,
+        42,
+        &cert.order.outputs,
+    );
+    for dir in &net.data_dirs {
+        let l = NodeStore::new(dir).read_ledger().unwrap();
+        assert!(l.owned_object("race-input").is_none());
+        for o in &outputs {
+            assert_eq!(l.owned_object(&o.id), Some(o));
+        }
+    }
+    let change = certify(
+        &net,
+        &committee,
+        OwnedObjectRef {
+            id: outputs[1].id.clone(),
+            version: 1,
+        },
+        43,
+        &[4400],
+    );
+    let json = serde_json::to_string(&change).unwrap();
+    for (i, dir) in net.data_dirs.iter().enumerate() {
+        postfiat_node::owned_apply_v3(
+            NodeOptions {
+                data_dir: dir.clone(),
+            },
+            &json,
+            &format!("validator-{i}"),
+        )
+        .unwrap();
+    }
+    submit(0, 3, &tx[2]);
+    assert!(net.wait_all_at_least(&all, 3, delivery), "change");
+    net.assert_no_fork(&all);
+    let spent = postfiat_execution::owned_transfer_output_objects(
+        &change.owner_pubkey_hex,
+        43,
+        &change.order.outputs,
+    );
+    for dir in &net.data_dirs {
+        let l = NodeStore::new(dir).read_ledger().unwrap();
+        assert_eq!(l.owned_object(&outputs[0].id), Some(&outputs[0]));
+        assert!(l.owned_object(&outputs[1].id).is_none());
+        assert_eq!(l.owned_object(&spent[0].id), Some(&spent[0]));
+    }
+    println!("voters={n} change committed across all replicas");
+    std::fs::write(net.root.join("stop"), b"").unwrap();
+    for child in &mut children.0 {
+        assert!(child.wait().unwrap().success());
+    }
+    if old_holder {
+        // Its ordinary timeout is needed for the blocking set.
+        assert!(elapsed >= Duration::from_millis(timeout));
+    } else {
+        assert_eq!(extensions, 0);
+        assert!(
+            elapsed < Duration::from_millis(timeout),
+            "the first timer elapsed"
+        );
+    }
+}
+#[test]
+#[ignore = "loopback network"]
+fn race_four() {
+    run(4)
+}
+#[test]
+#[ignore = "loopback network"]
+fn race_six() {
+    run(6)
+}
+#[test]
+#[ignore = "loopback network"]
+fn race_twenty_five() {
+    run(25)
+}
+
+#[test]
+fn one_less_than_a_blocking_set_does_not_accelerate() {
+    for (n, needed) in [(4, 2), (6, 2), (25, 9)] {
+        let q = postfiat_ordering_fast::bft_quorum_threshold(n).unwrap();
+        assert!(!blocking_timeouts(n, q, needed - 1));
+        assert!(blocking_timeouts(n, q, needed));
+    }
+}
+
+#[test]
+fn relay_without_local_transaction_still_obeys_extension_and_backoff() {
+    assert!(early_timeout_relay(None, false, 120_000));
+    assert!(!early_timeout_relay(None, true, 120_000));
+    assert!(!early_timeout_relay(
+        Some(Duration::from_secs(60)),
+        false,
+        120_000
+    ));
+    assert!(acceleration_ready(0, Duration::ZERO));
+    for (view, seconds) in [(1, 1), (2, 2), (3, 4), (4, 8), (u64::MAX, 8)] {
+        let limit = Duration::from_secs(seconds);
+        assert!(!acceleration_ready(view, limit - Duration::from_millis(1)));
+        assert!(acceleration_ready(view, limit));
+    }
+}

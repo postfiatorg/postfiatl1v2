@@ -5692,6 +5692,31 @@ mod validator_session_mldsa_tests {
     }
 
     #[test]
+    fn reopened_v2_greeting_works_at_legacy_genesis_and_after_empty_journal() {
+        let fleet = fleet_with("reopened-v2", 10_000, false, HelloMode::V2Only);
+        accept(&fleet, &hello(&fleet, HelloMode::V2), HelloMode::V2Only).unwrap();
+        for dir in [&fleet.listener, &fleet.dialer] {
+            let store = postfiat_storage::NodeStore::try_new(dir).unwrap();
+            assert!(store.read_governance().unwrap().validator_changes.is_empty());
+            let g = store.read_genesis().unwrap();
+            store.write_chain_tip(&postfiat_types::ChainTipState {
+                schema: "postfiat-chain-tip-v1".into(),
+                chain_id: g.chain_id.clone(),
+                genesis_hash: postfiat_execution::genesis_hash(&g),
+                protocol_version: g.protocol_version,
+                height: 16,
+                block_hash: "12".repeat(48),
+                state_root: "34".repeat(48),
+                ordered_batch_count: 16,
+                receipt_count: 0,
+                history_base_height: 0,
+            }).unwrap();
+        }
+        // initiate and accept open their stores again from disk.
+        accept(&fleet, &hello(&fleet, HelloMode::V2), HelloMode::V2Only).unwrap();
+    }
+
+    #[test]
     fn hello_settings_follow_the_table() {
         let fleet = fleet_with("mldsa-table", 10_000, false, HelloMode::V1);
         let v1 = hello(&fleet, HelloMode::V1);

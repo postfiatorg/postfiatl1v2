@@ -190,7 +190,7 @@ pub(super) struct CompletedIndexVerifyReport {
 }
 
 #[derive(Debug)]
-struct CompletedIndexMutationGuard {
+pub(super) struct CompletedIndexMutationGuard {
     _file: File,
 }
 
@@ -374,9 +374,23 @@ fn completed_directory_stamp(_data_dir: &Path) -> Result<CompletedDirectoryStamp
 fn require_completed_directory_stamp(
     data_dir: &Path,
     index: &CompletedIndexV1,
+    work: &mut DurableCertifiedSendWorkReport,
 ) -> Result<(), String> {
     let observed = completed_directory_stamp(data_dir)?;
-    if observed != index.completed_directory_stamp {
+    if observed == index.completed_directory_stamp {
+        return Ok(());
+    }
+    // A metadata-only change (e.g. chmod) invalidates the fast path. Accept
+    // it only after matching every retained byte digest and the exact set
+    // against the existing checked index. The next intent commit stamps it.
+    let retained = fully_validate_completed_jobs(data_dir, work, "directory divergence")?;
+    if observed.directory_exists != index.completed_directory_stamp.directory_exists
+        || retained
+            .iter()
+            .map(|job| &job.entry)
+            .ne(index.entries.iter())
+        || completed_directory_stamp(data_dir)? != observed
+    {
         return Err(
             "certified send completed index/directory divergence requires explicit verify repair"
                 .to_string(),
@@ -753,7 +767,9 @@ fn clear_intent_unsynced(data_dir: &Path) -> Result<(), String> {
     }
 }
 
-fn acquire_mutation_guard(data_dir: &Path) -> Result<CompletedIndexMutationGuard, String> {
+pub(super) fn acquire_mutation_guard(
+    data_dir: &Path,
+) -> Result<CompletedIndexMutationGuard, String> {
     std::fs::create_dir_all(data_dir).map_err(|error| {
         format!(
             "certified send data directory create `{}` failed: {error}",
@@ -1497,6 +1513,7 @@ fn apply_completed_index_batch(
 fn compact_completed_with_index_locked(
     data_dir: &Path,
     max_tombstones: usize,
+    limit: usize,
 ) -> Result<CompletedIndexCompactionReport, String> {
     let compaction_start = Instant::now();
     let mut report = CompletedIndexCompactionReport::default();
@@ -1523,7 +1540,7 @@ fn compact_completed_with_index_locked(
         return Ok(report);
     }
     if !intent_reconciled {
-        require_completed_directory_stamp(data_dir, &index)?;
+        require_completed_directory_stamp(data_dir, &index, &mut report.work)?;
     }
     // Bound compaction to one round's worth of deliveries per maintenance
     // pass. A first pass after restore may find leftover completed jobs plus
@@ -1531,10 +1548,7 @@ fn compact_completed_with_index_locked(
     // per-resume work gate exact (validated == compacted + pruned, ≤5 each)
     // and defers the remainder exactly one round.
     let mut appends = Vec::with_capacity(active_completed.len());
-    for (directory, job, job_bytes) in active_completed
-        .into_iter()
-        .take(CERTIFIED_SEND_MAX_COMPACTIONS_PER_RESUME)
-    {
+    for (directory, job, job_bytes) in active_completed.into_iter().take(limit) {
         let entry = validate_active_completed_job(
             data_dir,
             &directory,
@@ -1582,8 +1596,23 @@ fn compact_completed_with_index_locked(
 pub(super) fn compact_completed_with_index(
     data_dir: &Path,
 ) -> Result<CompletedIndexCompactionReport, String> {
+    compact_delivery_batch(data_dir, CERTIFIED_SEND_MAX_COMPACTIONS_PER_RESUME)
+}
+
+// Even with a full retained set the appends and matching prunes fit a
+// single existing v2 intent, readable by previous releases.
+pub(super) const DELIVERY_DRAIN_BATCH: usize = COMPLETED_INDEX_INTENT_MAX_OPERATIONS / 2;
+
+pub(super) fn compact_delivery_batch(
+    data_dir: &Path,
+    limit: usize,
+) -> Result<CompletedIndexCompactionReport, String> {
     let _guard = acquire_mutation_guard(data_dir)?;
-    compact_completed_with_index_locked(data_dir, CERTIFIED_SEND_COMPLETED_TOMBSTONE_MAX_JOBS)
+    compact_completed_with_index_locked(
+        data_dir,
+        CERTIFIED_SEND_COMPLETED_TOMBSTONE_MAX_JOBS,
+        limit,
+    )
 }
 
 #[cfg(test)]
@@ -1599,7 +1628,7 @@ pub(super) fn prune_completed_with_index(
     let intent_reconciled = reconcile_intent(data_dir, &mut index, &mut report.work)?;
     cleanup_certified_send_completed_retention_dir(data_dir)?;
     if index.entries.len() > max_tombstones && !intent_reconciled {
-        require_completed_directory_stamp(data_dir, &index)?;
+        require_completed_directory_stamp(data_dir, &index, &mut report.work)?;
     }
     let (_, pruned) = apply_completed_index_batch(
         data_dir,
@@ -2212,6 +2241,57 @@ mod completed_index_tests {
         assert!(prune_error.contains("index prune"), "{prune_error}");
         assert!(certified_send_quarantine_record_file(&root, &seeded[0].0).is_file());
         std::fs::remove_dir_all(root).expect("cleanup tampered indexed test");
+    }
+
+    #[test]
+    fn full_acknowledged_outbox_admits_a_new_job_and_drains_in_bounded_batches() {
+        let root = test_root("drain-acks");
+        let topology = test_topology();
+        seed_completed(&root, &topology, 100);
+        verify_and_rebuild_completed_index(&root).expect("build index");
+        for height in 232..1256 {
+            let (_, dir) = tombstone_job(&root, &topology, height, false);
+            std::fs::write(dir.join("validator-1.send.json"), b"{}").unwrap();
+        }
+        let fresh = enqueue_active_job(&root, &topology, 6441);
+        let mut left = CERTIFIED_SEND_OUTBOX_MAX_JOBS - DELIVERY_DRAIN_BATCH;
+        while left > 0 {
+            let pass = compact_delivery_batch(&root, DELIVERY_DRAIN_BATCH).unwrap();
+            assert_eq!(pass.compacted, left.min(DELIVERY_DRAIN_BATCH));
+            assert!(pass.pruned <= DELIVERY_DRAIN_BATCH);
+            left -= pass.compacted;
+        }
+        assert!(!read_durable_certified_send_job(&fresh).unwrap().completed);
+        assert_eq!(
+            verify_and_rebuild_completed_index(&root)
+                .unwrap()
+                .entry_count,
+            1024
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metadata_change_cannot_reseal_modified_acknowledgements() {
+        let root = test_root("modified-ack");
+        let topology = test_topology();
+        let seeded = seed_completed(&root, &topology, 2);
+        verify_and_rebuild_completed_index(&root).unwrap();
+        let index = std::fs::read(completed_index_path(&root)).unwrap();
+        let job_file = seeded[0].1.join("job.json");
+        let mut job = read_durable_certified_send_job(&job_file).unwrap();
+        job.attempt_count += 1;
+        write_durable_certified_send_job(&job_file, &job).unwrap();
+        let touch = certified_send_completed_dir(&root).join("temporary");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir(&touch).unwrap();
+        std::fs::remove_dir(touch).unwrap();
+        tombstone_job(&root, &topology, 3, false);
+        assert!(compact_completed_with_index(&root)
+            .unwrap_err()
+            .contains("divergence"));
+        assert_eq!(index, std::fs::read(completed_index_path(&root)).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

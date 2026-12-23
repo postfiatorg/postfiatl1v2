@@ -290,6 +290,10 @@ pub fn required_quorum(kind: &str, reopening: bool, validator_count: usize, seco
     }
 }
 
+pub fn policy_quorum(n: usize) -> usize {
+    n - n.saturating_sub(1) / 3
+}
+
 /// The lowest quorum any state admits, for the stateless domain check.
 pub fn signer_floor(kind: &str, validator_count: usize, second: bool) -> usize {
     required_quorum(kind, kind == OPEN, validator_count, second)

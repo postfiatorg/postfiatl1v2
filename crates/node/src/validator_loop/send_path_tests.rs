@@ -1836,7 +1836,9 @@ fn the_timing_event_reports_queue_wait_gate_wait_and_total() {
         (&event["path"], &event["attempt"]),
         (&"signed".into(), &1.into())
     );
-    assert_eq!(event["gate_wait_ms"], 0.0);
+    // Default signed copies share the local signer queue, so the wait is measured, not zero.
+    let gate_wait = event["gate_wait_ms"].as_f64().expect("gate wait");
+    assert!(gate_wait >= 0.0);
     let queue_wait = event["queue_wait_ms"].as_f64().expect("queue wait");
     let total = event["total_ms"].as_f64().expect("total");
     let steps = event["send_timings_ms"]
@@ -1891,4 +1893,26 @@ fn a_session_copy_does_not_outwait_its_deadline_behind_the_reconnect_pause() {
     );
     // No link-key signature was made for any of them.
     assert_eq!(share_signatures(&fixture.data_dir), 0);
+}
+
+#[test]
+fn default_tx_share_queues_all_24_peer_signatures() {
+    let _alone = GATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let start = std::sync::Barrier::new(24);
+    let active = std::sync::atomic::AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..24 {
+            scope.spawn(|| {
+                start.wait();
+                SendOptions::default()
+                    .sign_copy(std::path::Path::new("default-share"), || {
+                        assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                        thread::sleep(Duration::from_millis(2));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+        }
+    });
 }

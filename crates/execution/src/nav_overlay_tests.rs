@@ -1077,7 +1077,15 @@ fn n20_dust_slots_and_reconciliation() {
     let p = NavOverlayPolicyV1::live_for_scale(1).unwrap();
     let stage = |prior: &Flow, amount: u64| -> Check<Flow> {
         let mut f = prior.clone();
-        admit(&mut f, "fresh".into(), 1001, amount, amount, 1)?;
+        admit(
+            &mut f,
+            "fresh".into(),
+            1001,
+            amount,
+            amount,
+            1,
+            MIN_INTAKE_WHOLE_UNITS,
+        )?;
         f.counters = combine(
             f.counters,
             Counters {
@@ -1601,3 +1609,123 @@ fn expired_receipts_admit_fresh_ingress_without_redating_old_claims() {
 
 #[path = "nav_provenance_tests.rs"]
 mod source_tests;
+
+#[test]
+fn native_market_retains_reconciled_principal_once_when_paused() {
+    let mut c = Chain::setup();
+    let r = &mut c.l.pftl_uniswap_routes[0];
+    r.route_trust_class = NATIVE_ONLY.into();
+    r.ethereum_chain_id = 0;
+    r.handoff_controller.clear();
+    r.paused = true;
+    let v2 = r.v2.as_mut().unwrap();
+    v2.outbound_verification_class = NATIVE_ONLY.into();
+    v2.return_verification_class = NATIVE_ONLY.into();
+    // Move 100,999 units from the holder to the locked owner balance.
+    v2.locked_owner_atoms = Some(100_999 * V);
+    r.pftl_spendable_supply_atoms = V;
+    r.authorized_valid_supply_atoms = V;
+    r.native_spendable_balances_atoms.insert(c.owner.clone(), V);
+    c.l.trustlines[0].balance = V;
+    c.freeze(1050);
+    let v = c.values(8, 1049, 1050, 100_000);
+    let s = nav_subscription_reserve_overlay_v2(&c.l, &v, GATE, 1051).unwrap();
+    assert_eq!(s.principals.len(), 1);
+    assert_eq!(s.overlay_value, 1000 * V);
+    assert_eq!(s.total_assets, 101_000 * V);
+    assert_eq!(s.cutoff_issued_inventory, 101_000 * V);
+    assert!(c.submit(8, 1049, 1050, 1051, 100_000, 1).is_err());
+}
+
+#[test]
+fn native_market_retirement_allows_next_zero_supply_reading() {
+    let mut c = Chain::setup();
+    let (_, mut l, mut redeem) = crate::native_pilot_tests::holding();
+    // Keep a real pinned predecessor from the overlay lifecycle fixture.
+    let id = &c.id;
+    assert_eq!(l.nav_assets[0].asset_id, *id);
+    l.nav_proof_profiles = c.l.nav_proof_profiles.clone();
+    l.nav_reserve_packets = c.l.nav_reserve_packets.clone();
+    l.nav_cutoff = c.l.nav_cutoff.clone();
+    l.nav_flow = c.l.nav_flow.clone();
+    let predecessor = &c.l.nav_assets[0];
+    l.nav_assets[0].proof_profile = predecessor.proof_profile.clone();
+    l.nav_assets[0].finalized_at_height = predecessor.finalized_at_height;
+    l.nav_assets[0].finalized_reserve_packet_hash =
+        predecessor.finalized_reserve_packet_hash.clone();
+    l.nav_assets[0].active_cutoff_snapshot_id = predecessor.active_cutoff_snapshot_id.clone();
+    let issuer = l.nav_assets[0].issuer.clone();
+    let source = l.pftl_uniswap_source_custody[0].asset_id.clone();
+    l.asset_definitions[2].issuer = "cash-issuer".into();
+    l.trustlines[1].issuer = "cash-issuer".into();
+    l.trustlines
+        .push(TrustLine::new(&issuer, "cash-issuer", &source, 20 * V, 0).unwrap());
+    let rid = redeem.route_id.clone();
+    let policy = &mut l.pftl_uniswap_routes[0]
+        .v2
+        .as_mut()
+        .unwrap()
+        .primary_market_policy;
+    policy.pricing_reserve_packet_hash = predecessor.finalized_reserve_packet_hash.clone();
+    policy.policy_hash = policy.computed_hash();
+    redeem.policy_hash = policy.policy_hash.clone();
+    redeem.pricing_reserve_packet_hash = policy.pricing_reserve_packet_hash.clone();
+    redeem.expires_at_height = 2000;
+    redeem.min_settlement_value_atoms = V;
+    let mut policy = policy.clone();
+    c.l = l;
+    c.tx(Op::PftlUniswapPrimaryRedeem(redeem), 1100).unwrap();
+    c.l.pftl_uniswap_routes[0].live_value_enabled = false;
+    policy.policy_epoch += 1;
+    policy.expires_at_height = 2000;
+    policy.policy_hash = policy.computed_hash();
+    c.tx(
+        Op::PftlUniswapRouteEpochAdvance(PftlUniswapRouteEpochAdvanceOperation {
+            operator: issuer,
+            route_id: rid,
+            prior_route_epoch: 1,
+            next_route_epoch: 2,
+            next_route_config_digest: "55".repeat(48),
+            live_value_enabled: false,
+            next_primary_market_policy: policy,
+            settlement_source_asset_ids: Some(vec![]),
+        }),
+        1101,
+    )
+    .unwrap();
+    assert_eq!(c.l.nav_assets[0].circulating_supply, 0);
+    assert!(c
+        .l
+        .nav_flow
+        .get(&c.id)
+        .is_none_or(|f| f.backing_expiry.is_empty()));
+    for epoch in [8, 9] {
+        let h = 970 + 20 * epoch;
+        c.freeze(h);
+        c.submit(epoch, h, h, h + 4, 650, 0).unwrap();
+        c.finish(h + 9).unwrap();
+        assert_eq!(c.l.nav_assets[0].finalized_epoch, epoch);
+    }
+}
+
+#[test]
+fn native_market_empty_retired_route_no_longer_gates_projection() {
+    let mut c = Chain::setup();
+    let route = &mut c.l.pftl_uniswap_routes[0];
+    route.route_trust_class = NATIVE_ONLY.into();
+    route.ethereum_chain_id = 0;
+    route.handoff_controller.clear();
+    route.live_value_enabled = false;
+    route.paused = true;
+    let v = route.v2.as_mut().unwrap();
+    v.locked_owner_atoms = Some(0);
+    v.outbound_verification_class = NATIVE_ONLY.into();
+    v.return_verification_class = NATIVE_ONLY.into();
+    route.settlement_reserve_atoms = 0;
+    let row = &mut c.l.pftl_uniswap_source_custody[0];
+    row.principal_atoms = 0;
+    row.principal_by_height.clear();
+    row.last_principal_update_height = 1000;
+    let view = project(&c.l, &c.l.nav_assets[0], 1001, GATE, &[]).unwrap();
+    assert!(view.principals.is_empty());
+}

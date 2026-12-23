@@ -211,18 +211,12 @@ struct CertifiedSendObligations {
     marked_job_ids: BTreeSet<String>,
 }
 
-fn read_certified_send_obligations(
-    data_dir: &Path,
-    topology_file: &Path,
-) -> Result<CertifiedSendObligations, String> {
-    let outbox_dir = certified_send_outbox_dir(data_dir);
-    let mut obligations = CertifiedSendObligations::default();
-    if !outbox_dir.exists() {
-        return Ok(obligations);
-    }
+pub(super) fn read_published_certified_send_jobs(
+    outbox_dir: &Path,
+) -> Result<Vec<(PathBuf, DurableCertifiedSendJob)>, String> {
     // Only canonical job directories: a staging directory (an interrupted
     // enqueue or retirement) is not a job.
-    let mut job_files = std::fs::read_dir(&outbox_dir)
+    let mut job_files = std::fs::read_dir(outbox_dir)
         .map_err(|error| format!("certified send outbox read failed: {error}"))?
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -247,6 +241,21 @@ fn read_certified_send_obligations(
         jobs.push((job_file, job));
     }
     sort_durable_certified_send_jobs_for_resume(&mut jobs);
+    Ok(jobs)
+}
+
+fn read_certified_send_obligations(
+    data_dir: &Path,
+    topology_file: &Path,
+) -> Result<CertifiedSendObligations, String> {
+    let outbox_dir = certified_send_outbox_dir(data_dir);
+    let mut obligations = CertifiedSendObligations::default();
+    if !outbox_dir.exists() {
+        return Ok(obligations);
+    }
+    // Background compaction can rename a job between enumeration and read.
+    let _guard = acquire_mutation_guard(data_dir)?;
+    let jobs = read_published_certified_send_jobs(&outbox_dir)?;
     let current_topology = read_topology_file(&topology_file.to_path_buf()).ok();
 
     let quarantine_dir = certified_send_quarantine_dir(data_dir);
@@ -395,6 +404,13 @@ fn retire_certified_send_job_dir(
     let job_dir = job_file
         .parent()
         .ok_or_else(|| "certified send job has no parent directory".to_string())?;
+    let _guard = acquire_mutation_guard(data_dir)?;
+    if job_dir != certified_send_outbox_dir(data_dir).join(job_id) {
+        return Err("certified send directory does not match job identity".into());
+    }
+    if !require_certified_send_directory(job_dir, "retiring job")? {
+        return Ok(false);
+    }
     if let Err(error) = validate_certified_send_disposable_job_dir(job_dir, job_id) {
         static WARNED: std::sync::OnceLock<Mutex<BTreeSet<PathBuf>>> = std::sync::OnceLock::new();
         let first = WARNED
@@ -474,6 +490,96 @@ pub(super) struct CertifiedDeliveryGateReport {
     pub(super) work: DurableCertifiedSendWorkReport,
 }
 
+// Never discard a remaining push just because the height is old. Confirm
+// the same block and its batch are available through the catch-up store.
+fn catch_up_has_job(data_dir: &Path, job: &DurableCertifiedSendJob) -> bool {
+    let store = postfiat_storage::NodeStore::new(data_dir);
+    let Ok(blocks) = store.read_blocks_window(Some(job.block_height), 1) else {
+        return false;
+    };
+    let Some(block) = blocks.first() else {
+        return false;
+    };
+    let header = &block.header;
+    if header.height != job.block_height
+        || header.block_hash != job.block_hash
+        || header.state_root != job.expected_state_root
+        || header.batch_kind != job.batch_kind
+    {
+        return false;
+    }
+    match store.transactional_storage_active() {
+        Ok(true) => store
+            .transactional_store()
+            .and_then(|store| store.archived_batch(&header.batch_kind, &header.batch_id))
+            .is_ok_and(|batch| batch.is_some()),
+        Ok(false) => store
+            .read_batch_archive()
+            .is_ok_and(|archive| archive.find(&header.batch_kind, &header.batch_id).is_some()),
+        Err(_) => false,
+    }
+}
+
+/// Run independently of proposals. Do not take the proposal gate, wait for
+/// peers, or recover above-tip jobs here. A pass moves at most one intent
+/// of acks and one small batch of stale pushes.
+pub(super) fn drain_certified_send_pass(
+    data_dir: &Path,
+    topology_file: &Path,
+    height: u64,
+) -> Result<bool, String> {
+    if !certified_send_outbox_dir(data_dir).exists() {
+        return Ok(false);
+    }
+    let compacted = compact_delivery_batch(data_dir, DELIVERY_DRAIN_BATCH)?.compacted;
+    let obligations = read_certified_send_obligations(data_dir, topology_file)?;
+    let mut examined = 0;
+    let mut retired = 0;
+    // Keep the store open only during one bounded set of archive checks.
+    let mut lease = None;
+    let mut targets = BTreeMap::<String, Vec<PathBuf>>::new();
+    for (path, job) in obligations.pending {
+        if job.block_height > height {
+            continue;
+        }
+        if job
+            .block_height
+            .saturating_add(certified_send_max_push_lag_blocks())
+            < height
+        {
+            if obligations.marked_job_ids.contains(&job.job_id) {
+                continue;
+            }
+            if examined == DELIVERY_DRAIN_BATCH {
+                break;
+            }
+            examined += 1;
+            if lease.is_none() {
+                lease = postfiat_storage::NodeStore::new(data_dir)
+                    .transactional_store_lease()
+                    .map_err(|error| format!("delivery history unavailable: {error}"))?;
+            }
+            if let Some(_claim) = CertifiedSendJobClaim::try_claim(&path) {
+                if catch_up_has_job(data_dir, &job)
+                    && retire_certified_send_job_dir(data_dir, &path, &job.job_id)?
+                {
+                    retired += 1;
+                }
+            }
+        } else {
+            targets.entry(job.target).or_default().push(path);
+        }
+    }
+    drop(lease);
+    if (examined == DELIVERY_DRAIN_BATCH && retired > 0) || compacted == DELIVERY_DRAIN_BATCH {
+        return Ok(true);
+    }
+    for (target, paths) in targets {
+        spawn_certified_send_target_worker(data_dir, topology_file, &target, paths)?;
+    }
+    Ok(false)
+}
+
 /// The proposal precondition. Ok means a quorum (counting this node) holds
 /// every block this node still owes; deliveries still owed carry on in the
 /// background. Err refuses the proposal, as the old outbox check did.
@@ -483,6 +589,53 @@ pub(super) fn certified_delivery_quorum_gate(
     wait_ms: u64,
 ) -> Result<CertifiedDeliveryGateReport, String> {
     certified_delivery_quorum_check(data_dir, topology_file, wait_ms)?
+}
+
+/// A kill between peer directory renames can leave a valid job for only
+/// part of the active set. Reconstruct the set while the parent is still
+/// current. Re-enqueue validates existing jobs and completed tombstones.
+pub(super) fn repair_interrupted_enqueue(
+    data_dir: &Path,
+    topology_file: &Path,
+    local: &StatusReport,
+    job_file: &Path,
+    job: &DurableCertifiedSendJob,
+) -> Result<(), String> {
+    if job.batch_kind != "transparent" || job.block_height != local.block_height.saturating_add(1) {
+        return Ok(());
+    }
+    let topology = read_topology_file(&topology_file.to_path_buf())?;
+    validate_durable_certified_send_current_deployment(job, &topology, local)?;
+    validate_durable_certified_send_payloads(job_file, job)?;
+    let targets = active_transport_targets(
+        data_dir,
+        &topology,
+        local,
+        job.block_height,
+        "certified recovery",
+    )?;
+    let dir = job_file.parent().ok_or("missing certified job directory")?;
+    for (target, result) in enqueue_durable_certified_send_jobs_batch(
+        data_dir,
+        &topology,
+        &local.node_id,
+        &targets,
+        &job.batch_kind,
+        job.block_height,
+        &job.certificate_id,
+        &job.block_hash,
+        &job.expected_state_root,
+        &dir.join("batch.json"),
+        &dir.join("certificate.json"),
+        job.timeout_ms,
+        job.send_retries,
+        job.retry_backoff_ms,
+    ) {
+        result.map_err(|e| format!("cannot recover certified delivery to `{target}`: {e}"))?;
+    }
+    // All renames may have survived a crash immediately before the shared
+    // sync. In that case the idempotent enqueue did no new writes.
+    sync_certified_send_directory(&certified_send_outbox_dir(data_dir), "recovered outbox")
 }
 
 /// The gate with its two failures apart: the outer Err is a fault reading the
@@ -519,6 +672,7 @@ pub(super) fn certified_delivery_quorum_check(
             data_dir: data_dir.to_path_buf(),
         })
         .map_err(|error| format!("certified delivery gate local status failed: {error}"))?;
+        repair_interrupted_enqueue(data_dir, topology_file, &local_status, job_file, job)?;
         ensure_durable_certified_send_local_block(data_dir, job_file, job, &local_status).map_err(
             |error| format!("certified delivery gate could not apply owed block locally: {error}"),
         )?;
@@ -550,7 +704,11 @@ pub(super) fn certified_delivery_quorum_check(
             (false, _) => false,
             (true, None) => true,
             (true, Some(job_file)) => match CertifiedSendJobClaim::try_claim(job_file) {
-                Some(_claim) => retire_certified_send_job_dir(data_dir, job_file, &record.job_id)?,
+                Some(_claim) => {
+                    let job = read_durable_certified_send_job(job_file)?;
+                    catch_up_has_job(data_dir, &job)
+                        && retire_certified_send_job_dir(data_dir, job_file, &record.job_id)?
+                }
                 None => false,
             },
         };
@@ -585,17 +743,33 @@ pub(super) fn certified_delivery_quorum_check(
 
     // Peers far behind: retire their old per-block jobs; they pull instead.
     let mut kept = Vec::with_capacity(obligations.pending.len());
+    let mut lease = None;
     for (job_file, job) in std::mem::take(&mut obligations.pending) {
         let lagging = job.block_height.saturating_add(push_lag) < tip.height;
         // Holding the job's claim keeps a running worker from opening it
         // while it is moved away; a job being sent right now is kept.
-        let claim = (lagging && !obligations.marked_job_ids.contains(&job.job_id))
+        if lagging && report.retired_jobs + report.unretirable_jobs >= DELIVERY_DRAIN_BATCH {
+            // The background pass continues these. Do not retransmit the backlog.
+            continue;
+        }
+        let claim = lagging
             .then(|| CertifiedSendJobClaim::try_claim(&job_file))
             .flatten();
         match claim {
             None => kept.push((job_file, job)),
             Some(_claim) => {
-                if retire_certified_send_job_dir(data_dir, &job_file, &job.job_id)? {
+                if lease.is_none() {
+                    lease = store.transactional_store_lease().map_err(|error| {
+                        format!("certified delivery history unavailable: {error}")
+                    })?;
+                }
+                if catch_up_has_job(data_dir, &job)
+                    && retire_certified_send_job_dir(data_dir, &job_file, &job.job_id)?
+                {
+                    if obligations.marked_job_ids.contains(&job.job_id) {
+                        retire_certified_send_quarantine_marker(data_dir, &job.job_id)?;
+                        report.retired_quarantine_markers += 1;
+                    }
                     report.retired_jobs = report.retired_jobs.saturating_add(1);
                 } else {
                     // Below the tip, so it never blocks; left for the operator.
@@ -604,6 +778,7 @@ pub(super) fn certified_delivery_quorum_check(
             }
         }
     }
+    drop(lease);
     obligations.pending = kept;
 
     // Background delivery, one worker per peer still owed something.

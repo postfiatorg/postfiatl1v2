@@ -38,20 +38,24 @@ fn fast_forward_enabled() -> bool {
     std::env::var("POSTFIAT_VALIDATOR_FAST_FORWARD").as_deref() == Ok("1")
 }
 
-/// rpc-serve may be a sibling process. Watch the directory because admission
-/// atomically replaces mempool.json. Events are hints only: the loop always
-/// reads the authenticated mempool and follows the ordinary proposal rules.
-/// A missed notification, queue overflow or unsupported platform still has
-/// the configured periodic tick.
+/// Atomic replacements can come from this process or a sibling. Events
+/// only interrupt sleeps. The mempool and finality checks remain authoritative.
 #[cfg(target_os = "linux")]
-struct MempoolWake(std::fs::File);
+struct FileWake {
+    file: std::fs::File,
+    name: &'static [u8],
+}
 
 #[cfg(target_os = "linux")]
-impl MempoolWake {
-    fn open(dir: &Path) -> io::Result<Self> {
+impl FileWake {
+    fn replacement(dir: &Path, name: &'static str) -> io::Result<Self> {
+        Self::open(dir, libc::IN_MOVED_TO, name.as_bytes())
+    }
+
+    fn open(path: &Path, mask: u32, name: &'static [u8]) -> io::Result<Self> {
         use std::os::fd::FromRawFd;
         use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: init returns a new owned descriptor on success.
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
         if fd < 0 {
@@ -60,10 +64,10 @@ impl MempoolWake {
         // SAFETY: the valid descriptor is transferred to exactly one File.
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
         // SAFETY: path is NUL terminated and both arguments live through the call.
-        if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_MOVED_TO) } < 0 {
+        if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(file))
+        Ok(Self { file, name })
     }
 
     fn wait(&mut self, interval: Duration) -> io::Result<()> {
@@ -71,7 +75,7 @@ impl MempoolWake {
         use std::os::fd::AsRawFd;
         let start = Instant::now();
         let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
+            fd: self.file.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -89,7 +93,7 @@ impl MempoolWake {
                 break;
             }
             let mut buf = [0u8; 4096];
-            let count = self.0.read(&mut buf)?;
+            let count = self.file.read(&mut buf)?;
             let mut events = &buf[..count];
             while events.len() >= size_of::<libc::inotify_event>() {
                 // SAFETY: the slice holds at least one full header, with
@@ -105,11 +109,14 @@ impl MempoolWake {
                     return Err(io::Error::other("short inotify event"));
                 };
                 if header.mask & libc::IN_IGNORED != 0 {
-                    return Err(io::Error::other("mempool watch removed"));
+                    return Err(io::Error::other("file watch removed"));
                 }
                 if header.mask & libc::IN_Q_OVERFLOW != 0
-                    || name.split(|b| *b == 0).next()
-                        == Some(postfiat_storage::MEMPOOL_FILE.as_bytes())
+                    || (header.mask & libc::IN_MOVED_TO != 0
+                        && name.split(|b| *b == 0).next() == Some(self.name))
+                    // Only the watched directory itself. Reading its children
+                    // (including the tip) must never wake this waiter.
+                    || (header.mask & libc::IN_CLOSE_NOWRITE != 0 && name.is_empty())
                 {
                     return Ok(());
                 }
@@ -377,6 +384,8 @@ struct ValidatorLoopInbox {
     events: OnceLock<(LoopEventLog, String)>,
     /// Send-path settings resolved when the loop started; never re-read.
     send_path: OnceLock<send_path::SendPathSettings>,
+    /// Last fresh signed prepare refused for a missing, locally applied payment.
+    omitted_payment: Mutex<Option<(u64, u64)>>,
     /// Timeout votes received from peers, keyed by authenticated sender.
     timeout_votes: Mutex<BTreeMap<String, VecDeque<BlockTimeoutVoteFile>>>,
     /// Timeout certificates received from peers, keyed by authenticated sender.
@@ -396,6 +405,7 @@ impl ValidatorLoopInbox {
         Self {
             events: OnceLock::new(),
             send_path: OnceLock::new(),
+            omitted_payment: Mutex::new(None),
             timeout_votes: Mutex::new(BTreeMap::new()),
             certificates: Mutex::new(BTreeMap::new()),
             received_tx_ids: Mutex::new(BoundedTxIdSet::default()),
@@ -444,6 +454,39 @@ fn lookup_inbox(data_dir: &Path) -> Option<Arc<ValidatorLoopInbox>> {
         .lock()
         .ok()
         .and_then(|registry| registry.get(&inbox_key(data_dir)).cloned())
+}
+
+pub(crate) fn note_omitted_payment(data_dir: &Path, height: u64, view: u64) {
+    if let Some(inbox) = lookup_inbox(data_dir) {
+        if let Ok(mut last) = inbox.omitted_payment.lock() {
+            *last = (*last).max(Some((height, view)));
+        }
+    }
+}
+
+// n - q + 1 distinct, verified timeouts are enough to leave fewer than
+// a quorum waiting. Only the usual full certificate can advance the view.
+fn blocking_timeouts(n: usize, quorum: usize, reports: usize) -> bool {
+    reports > n.saturating_sub(quorum)
+}
+
+/// Do not let selective delivery turn a sequence of fresh proposals into
+/// unbounded rapid retries. The first refusal is immediate. Subsequent
+/// views at this height get progressively more time before acceleration.
+/// The normal timer, timeout certificates and high-QC rules are unchanged.
+fn acceleration_ready(view: u64, elapsed: Duration) -> bool {
+    let delay = if view == 0 {
+        0
+    } else {
+        1u64 << (view - 1).min(3)
+    };
+    elapsed >= Duration::from_secs(delay)
+}
+
+fn early_timeout_relay(expected: Option<Duration>, extended: bool, timeout_ms: u64) -> bool {
+    // A blocking set of verified current-view timeouts is itself evidence
+    // of a round even if this node has not seen the transaction yet.
+    !extended && expected.is_none_or(|wait| wait < Duration::from_millis(timeout_ms / 2))
 }
 
 /// Records the first moment this validator observed chain tip `tip_height`,
@@ -1685,6 +1728,8 @@ enum PeerJob {
 
 #[derive(Default)]
 struct PeerWorkers {
+    #[cfg(test)]
+    in_process: Option<(String, Vec<PathBuf>)>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     senders: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
     priority: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
@@ -1703,6 +1748,17 @@ impl PeerWorkers {
         events: Arc<Mutex<Option<std::fs::File>>>,
         settings: send_path::SendPathSettings,
     ) -> Self {
+        #[cfg(test)]
+        if data_dir.join("in-process-timeouts").is_file() {
+            let dirs = peers
+                .iter()
+                .map(|id| data_dir.parent().unwrap().join(id))
+                .collect();
+            return Self {
+                in_process: Some((local_node_id.to_owned(), dirs)),
+                ..Default::default()
+            };
+        }
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut senders = BTreeMap::new();
         let mut priority = BTreeMap::new();
@@ -1831,6 +1887,8 @@ impl PeerWorkers {
             }
         }
         Self {
+            #[cfg(test)]
+            in_process: None,
             stopping,
             senders,
             priority,
@@ -1870,6 +1928,11 @@ impl PeerWorkers {
     }
 
     fn broadcast_timeout(&self, body: &ValidatorLoopTimeoutBody) {
+        #[cfg(test)]
+        if let Some((sender, dirs)) = &self.in_process {
+            tests::race::broadcast(sender, dirs, body);
+            return;
+        }
         let Ok(json) = serde_json::to_string(body) else {
             return;
         };
@@ -2371,6 +2434,26 @@ pub(crate) fn run_validator_loop(
         },
     );
     thread::scope(|scope| {
+        // A node may go many heights without proposing. Keep delivery
+        // maintenance off the vote and heartbeat threads, including startup.
+        scope.spawn(|| {
+            while !shutdown.load(Ordering::Acquire) {
+                let more = read_tip_height(&config.data_dir)
+                    .and_then(|height| {
+                        drain_certified_send_pass(&config.data_dir, &config.topology_file, height)
+                    })
+                    .unwrap_or_else(|error| {
+                        eprintln!("WARN certified send maintenance failed: {error}");
+                        false
+                    });
+                for _ in 0..if more { 1 } else { 100 } {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
         let admission_stop = Arc::new(AtomicBool::new(false));
         let admission = {
             let inbox = Arc::clone(&inbox);
@@ -2440,6 +2523,18 @@ pub(crate) fn run_validator_loop(
                 }),
             );
         }
+        // After a kill between commit and dispatch the mempool may already
+        // be empty. Resume owed sends even if this node has no next proposal.
+        // A zero wait starts the existing workers without waiting for quorum.
+        // Only the normal proposal gate decides whether a proposal may start.
+        if let Err(error) =
+            certified_delivery_quorum_check(&config.data_dir, &config.topology_file, 0)
+        {
+            runtime.event(
+                "delivery_recovery_error",
+                serde_json::json!({ "error": error }),
+            );
+        }
         let now = Instant::now();
         let mut state = LoopState {
             height: 0,
@@ -2461,7 +2556,7 @@ pub(crate) fn run_validator_loop(
         let poll = Duration::from_millis(config.poll_ms);
         #[cfg(target_os = "linux")]
         let mut wake = if fast_forward_enabled() {
-            MempoolWake::open(&config.data_dir)
+            FileWake::replacement(&config.data_dir, postfiat_storage::MEMPOOL_FILE)
                 .map_err(|error| {
                     runtime.event(
                         "mempool_watch_failed",
@@ -2719,6 +2814,30 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         .as_ref()
         .and_then(|(certificate, _)| certificate.consensus_v2_certificate.as_ref())
         .is_some_and(|tc| tc.high_qc.is_some());
+    let round = (state.height, state.view);
+    if context.consensus_v2_active
+        && !has_required_reproposal
+        && !state.timeout_sent_at.contains_key(&round)
+    {
+        let refused = runtime
+            .inbox
+            .omitted_payment
+            .lock()
+            .is_ok_and(|last| *last == Some(round));
+        let reports = state.verified_votes.get(&round).map_or(0, BTreeMap::len);
+        let relay = blocking_timeouts(context.validator_ids.len(), context.quorum, reports)
+            && early_timeout_relay(
+                state.expected_since.map(|since| since.elapsed()),
+                state.timer_extended.contains(&round),
+                runtime.timeout_ms(state.view),
+            );
+        if acceleration_ready(state.view, state.view_entered.elapsed())
+            && (relay || (refused && !prepared_in_round(&runtime.config.data_dir, round)))
+        {
+            send_timeout_vote(runtime, state)?;
+            return Ok(());
+        }
+    }
     let block_expected = has_required_reproposal || pending || heartbeat_due;
     if !block_expected {
         state.expected_since = None;
@@ -2729,7 +2848,6 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         postfiat_ordering_fast::leader_for_view(&context.validator_ids, state.height, state.view)
             .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
     let expected_since = *state.expected_since.get_or_insert_with(Instant::now);
-    let round = (state.height, state.view);
     if leader == runtime.node_id
         && !state.proposed.contains(&round)
         && !postfiat_node::crash_proposal_held(state.height, state.view)
@@ -3825,14 +3943,76 @@ fn committed_finality_or_form_refusal(
     }
 }
 
-fn sleep_until_deadline(wait_start: Instant, deadline: Duration, sleep_ms: u64) -> bool {
-    let elapsed = wait_start.elapsed();
-    if elapsed >= deadline {
-        return false;
+/// One watch per waiting RPC. Arm before sampling the tip, so a rename
+/// between that read and poll is already queued. No writer lease spans a wait.
+#[derive(Default)]
+struct ReceiptWake {
+    #[cfg(target_os = "linux")]
+    tip: Option<FileWake>,
+}
+
+impl ReceiptWake {
+    fn open(data_dir: &Path) -> Self {
+        #[cfg(target_os = "linux")]
+        return Self {
+            tip: FileWake::open(
+                data_dir,
+                libc::IN_MOVED_TO | libc::IN_CLOSE_NOWRITE,
+                b"chain_tip_generation.v1",
+            )
+            .ok(),
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = data_dir;
+            Self::default()
+        }
     }
-    let remaining = deadline.saturating_sub(elapsed);
-    thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
-    true
+
+    fn wait(&mut self, interval: Duration) {
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = &mut self.tip {
+            if watch.wait(interval).is_ok() {
+                return;
+            }
+            self.tip = None;
+            return;
+        }
+        thread::sleep(interval);
+    }
+
+    /// A changed tip may precede the last writer releasing redb. Try the
+    /// ordinary shared handle first (also covers in-process commits), then
+    /// let the directory close wake us. Keep a bounded fallback for old
+    /// binaries, missed events and a different writer winning the race.
+    #[cfg(target_os = "linux")]
+    fn lease_after_tip(
+        &mut self,
+        data_dir: &Path,
+        remaining: impl Fn() -> Duration,
+    ) -> Option<Arc<postfiat_storage::TransactionalStore>> {
+        let store = NodeStore::new(data_dir);
+        // Bound both elapsed waits and spurious retries. A busy lease can
+        // span a full probe and backoff cycle (roughly 1.5 s).
+        for _ in 0..6 {
+            self.tip.as_ref()?;
+            if remaining().is_zero() {
+                return None;
+            }
+            let lease =
+                postfiat_storage::transactional::with_writer_lease_deadline(Duration::ZERO, || {
+                    store.transactional_store_lease()
+                });
+            match lease {
+                Ok(handle) => return handle,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.wait(remaining().min(Duration::from_millis(250)));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
 }
 
 /// When a validator loop runs on this node, mempool-backed transparent
@@ -3843,6 +4023,14 @@ fn sleep_until_deadline(wait_start: Instant, deadline: Duration, sleep_ms: u64) 
 pub(crate) fn rpc_submit_via_validator_loop(
     request: &RpcRequest,
     context: &RpcServeConnectionContext,
+) -> Option<RpcResponse> {
+    submit_with_receipt_wake(request, context, ReceiptWake::open)
+}
+
+fn submit_with_receipt_wake(
+    request: &RpcRequest,
+    context: &RpcServeConnectionContext,
+    open_wake: impl FnOnce(&Path) -> ReceiptWake,
 ) -> Option<RpcResponse> {
     if !validator_loop_is_live(&context.data_dir) {
         return None;
@@ -3972,132 +4160,78 @@ pub(crate) fn rpc_submit_via_validator_loop(
         let finality = if let Some(finality) = immediate_finality {
             finality
         } else {
+            let mut wake = open_wake(&context.data_dir);
+            let poll = Duration::from_millis(VALIDATOR_LOOP_RPC_FINALITY_POLL_MS);
+            let remaining = || deadline.saturating_sub(wait_start.elapsed());
             loop {
-                if let Some(wait) = receipt_wait.as_mut() {
-                    wait.poll();
-                }
-                let timeout_err = || {
-                    (
+                if remaining().is_zero() {
+                    return Err((
                         "rpc_finality_timeout".to_string(),
                         format!(
                             "transaction `{}` was admitted but is not final after {} ms; it stays pending",
                             submit.tx_id, wait_ms
                         ),
+                    ));
+                }
+                if let Some(wait) = receipt_wait.as_mut() {
+                    wait.poll();
+                }
+                let tip = postfiat_node::read_transactional_tip_sidecar(&context.data_dir);
+                let redb = tip.is_some()
+                    || postfiat_node::transactional_database_present(&context.data_dir);
+                let advanced = tip.is_some() && tip != last_checked_tip;
+                let probe_interval = if tip.is_some() {
+                    fallback_probe_interval
+                } else {
+                    pre_sidecar_redb_interval
+                };
+                if redb && !advanced && last_probe.is_some_and(|at| at.elapsed() < probe_interval) {
+                    wake.wait(poll.min(remaining()));
+                    continue;
+                }
+
+                let probe_start = receipt_wait.as_ref().map(|_| receipt_path_timers::now());
+                let probe = {
+                    // Include acquisition in the probe timer. Drop the lease
+                    // before any retry sleep or response serialization.
+                    #[cfg(target_os = "linux")]
+                    let _lease = if advanced {
+                        wake.lease_after_tip(&context.data_dir, remaining)
+                    } else {
+                        None
+                    };
+                    postfiat_storage::transactional::with_writer_lease_deadline(
+                        probe_lease_deadline.min(remaining()),
+                        || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
                     )
                 };
-                if let Some(tip) = postfiat_node::read_transactional_tip_sidecar(&context.data_dir)
-                {
-                    let sidecar_unchanged = last_checked_tip.as_ref() == Some(&tip);
-                    let fallback_due =
-                        last_probe.is_none_or(|at| at.elapsed() >= fallback_probe_interval);
-                    if sidecar_unchanged && !fallback_due {
-                        if !sleep_until_deadline(
-                            wait_start,
-                            deadline,
-                            VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
-                        ) {
-                            return Err(timeout_err());
-                        }
-                        continue;
-                    }
-                    let probe_start = receipt_wait.as_ref().map(|_| receipt_path_timers::now());
-                    let probe = postfiat_storage::transactional::with_writer_lease_deadline(
-                        probe_lease_deadline,
-                        || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
-                    );
-                    last_probe = Some(Instant::now());
-                    if let (Some(wait), Some(start), Some(end)) =
-                        (receipt_wait.as_mut(), probe_start, last_probe)
-                    {
-                        wait.store_probe(start, end);
-                    }
-                    match probe {
-                        FinalityProbe::Confirmed(finality) => break *finality,
-                        FinalityProbe::NotFound => {
-                            last_checked_tip = Some(tip);
-                            if !sleep_until_deadline(
-                                wait_start,
-                                deadline,
-                                VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
-                            ) {
-                                return Err(timeout_err());
-                            }
-                        }
-                        FinalityProbe::TransientError => {
-                            let sleep_start =
-                                receipt_wait.as_ref().map(|_| receipt_path_timers::now());
-                            if !sleep_until_deadline(
-                                wait_start,
-                                deadline,
-                                VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS,
-                            ) {
-                                return Err(timeout_err());
-                            }
-                            if let (Some(wait), Some(start)) = (receipt_wait.as_mut(), sleep_start)
-                            {
-                                wait.busy_sleep(start);
-                            }
-                        }
-                    }
-                } else {
-                    let redb_present =
-                        postfiat_node::transactional_database_present(&context.data_dir);
-                    if redb_present
-                        && last_probe.is_some_and(|at| at.elapsed() < pre_sidecar_redb_interval)
-                    {
-                        if !sleep_until_deadline(
-                            wait_start,
-                            deadline,
-                            VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
-                        ) {
-                            return Err(timeout_err());
-                        }
-                        continue;
-                    }
-                    let probe_start = receipt_wait.as_ref().map(|_| receipt_path_timers::now());
-                    let probe = postfiat_storage::transactional::with_writer_lease_deadline(
-                        probe_lease_deadline,
-                        || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
-                    );
-                    last_probe = Some(Instant::now());
-                    if let (Some(wait), Some(start), Some(end)) =
-                        (receipt_wait.as_mut(), probe_start, last_probe)
-                    {
-                        wait.store_probe(start, end);
-                    }
-                    match probe {
-                        FinalityProbe::Confirmed(finality) => break *finality,
-                        FinalityProbe::NotFound => {
-                            last_checked_tip = None;
-                            if !sleep_until_deadline(
-                                wait_start,
-                                deadline,
-                                VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
-                            ) {
-                                return Err(timeout_err());
-                            }
-                        }
-                        FinalityProbe::TransientError => {
-                            let backoff_ms = if redb_present {
-                                VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS
-                            } else {
-                                VALIDATOR_LOOP_RPC_FINALITY_POLL_MS
-                            };
-                            // Only the long busy backoff is counted as a busy sleep.
-                            let sleep_start = receipt_wait
-                                .as_ref()
-                                .filter(|_| redb_present)
-                                .map(|_| receipt_path_timers::now());
-                            if !sleep_until_deadline(wait_start, deadline, backoff_ms) {
-                                return Err(timeout_err());
-                            }
-                            if let (Some(wait), Some(start)) = (receipt_wait.as_mut(), sleep_start)
-                            {
-                                wait.busy_sleep(start);
-                            }
-                        }
-                    }
+                let end = Instant::now();
+                // A failed probe did not check the unchanged tip. Retry after
+                // the busy backoff, without adding another five-second delay
+                // if the sidecar publication was lost. Keep the pre-sidecar
+                // throttle so a sibling committing block one is not starved.
+                if tip.is_none() || !matches!(probe, FinalityProbe::TransientError) {
+                    last_probe = Some(end);
                 }
+                if let (Some(wait), Some(start)) = (receipt_wait.as_mut(), probe_start) {
+                    wait.store_probe(start, end);
+                }
+                match probe {
+                    FinalityProbe::Confirmed(finality) => break *finality,
+                    FinalityProbe::NotFound => last_checked_tip = tip,
+                    FinalityProbe::TransientError if redb => {
+                        let start = receipt_wait.as_ref().map(|_| receipt_path_timers::now());
+                        let backoff =
+                            Duration::from_millis(VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS);
+                        wake.wait(backoff.min(remaining()));
+                        if let (Some(wait), Some(start)) = (receipt_wait.as_mut(), start) {
+                            wait.busy_sleep(start);
+                        }
+                        continue;
+                    }
+                    FinalityProbe::TransientError => {}
+                }
+                wake.wait(poll.min(remaining()));
             }
         };
         // The wait ended here, when the receipt was confirmed.
@@ -4328,7 +4462,7 @@ where
 
 #[cfg(test)]
 #[path = "validator_loop_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod admission_route_tests {

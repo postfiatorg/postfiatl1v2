@@ -1479,6 +1479,8 @@ mod tests {
             atomic_swap_paused: _,
             validator_changes: _,
             profile_governance_nonce: _,
+            policy_cutover: _,
+            decision_history_v1: _,
             validator_registry_updates: _,
             cobalt_authority_transitions: _,
             amendment_activation_records: _,

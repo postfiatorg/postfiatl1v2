@@ -3008,10 +3008,28 @@ pub(super) fn apply_transactional_ordered_commit_delta(
                 .commit_engine_domains(commit, &redo)
                 .map(|outcome| (outcome, None))
         } else {
+            // Exercise a process death with the block and receipt staged in
+            // redb, immediately before the transaction's atomic commit.
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            if std::env::var("POSTFIAT_CRASH_CASE").as_deref() == Ok("A2-staged") {
+                return transactional
+                    .commit_finalized_block_with_precommit_hook(commit, || {
+                        crate::crash_injection::cut(
+                            "A2-staged",
+                            store.data_dir(),
+                            Some(journal.height),
+                            None,
+                        );
+                        Ok(())
+                    })
+                    .map(|outcome| (outcome, None));
+            }
             transactional.commit_with_encoded_ledger(commit, prepared)
         }
     })
     .map_err(io::Error::from)?;
+    #[cfg(target_os = "linux")]
+    transactional.notify_after_commit_close(store.data_dir());
     crate::crash_injection::cut("C6a-post", store.data_dir(), Some(journal.height), None);
     crate::crash_injection::cut(
         "C6a-post-missing",
@@ -3111,6 +3129,9 @@ pub(super) fn apply_transactional_ordered_commit_delta(
             &updated_meta,
             &db_path,
         );
+        crate::crash_injection::cut("A2-tip", store.data_dir(), Some(journal.height), None);
+        // Debug-only contention fixture for the four-validator receipt benchmark.
+        crate::crash_injection::barrier("receipt_lease");
     }
     crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
     Ok((outcome, new_tip))

@@ -363,7 +363,7 @@ fn governance_bft_kind_list_matches_the_cobalt_whitelist() {
     let start = source
         .rfind("    match kind {\n        GOVERNANCE_KIND_VALIDATOR_SET")
         .unwrap();
-    let end = start + source[start..].find("=> Ok(()),").unwrap();
+    let end = start + source[start..].find("other => Err(").unwrap();
     let arms: Vec<&str> = source[start..end]
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|token| {
@@ -2315,4 +2315,38 @@ fn dex_grid_signed_schedule_is_pair_specific_and_binds_both_execution_paths() {
     next.kind = kind;
     governance.amendments.push(next);
     assert_eq!(governance.dex_grid("PFT", &quote, 20), Some(first));
+}
+
+#[test]
+fn switch_regression_signed_legacy_extension_replays() {
+    let c = chain("signed-extension", 1);
+    let (batch_file, slot) = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+        10,
+        1,
+        &[0],
+        "memo",
+    )
+    .unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    let mut wire = serde_json::to_value(&batch).unwrap();
+    wire["operator_note"] = serde_json::json!("archive");
+    atomic_write(&batch_file, serde_json::to_vec(&wire).unwrap()).unwrap();
+    let parsed = read_governance_action_batch_file(&batch_file).unwrap();
+    assert_eq!(batch, parsed);
+    verify(&c, &parsed, slot, false).unwrap();
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    let tip = c.store.read_chain_tip().unwrap();
+    crate::cobalt_authority::TEST_RELEASE.set(Some(slot + 1));
+    let replay = verify_blocks(NodeOptions { data_dir: c.dir.clone() }).unwrap();
+    crate::cobalt_authority::TEST_RELEASE.set(None);
+    assert_eq!(replay.tip_hash, tip.block_hash);
+    assert_eq!(replay.state_root, tip.state_root);
 }

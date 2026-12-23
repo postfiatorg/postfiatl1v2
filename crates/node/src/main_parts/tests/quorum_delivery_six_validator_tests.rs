@@ -706,27 +706,41 @@ mod quorum_delivery_six_validator_tests {
     /// reuses one connection per peer and spreads its windows over the peers).
     #[test]
     fn a_validator_back_after_a_long_absence_pulls_what_it_missed_and_votes_again() {
-        long_absence_scenario("quorum-delivery-long-absence", None);
+        long_absence_scenario("quorum-delivery-long-absence", None, 24);
     }
 
     /// (b) on the transactional (redb) store, as devnet-2 runs (from the
     /// independent review).
     #[test]
     fn on_the_redb_store_a_validator_back_after_a_long_absence_pulls_and_votes_again() {
-        long_absence_scenario("quorum-delivery-long-absence-redb", Some(1));
+        long_absence_scenario("quorum-delivery-long-absence-redb", Some(1), 24);
     }
 
-    fn long_absence_scenario(tag: &str, storage_activation_height: Option<u64>) {
+    #[test]
+    #[ignore = "six validators, 202 certified rounds at production delivery bounds"]
+    fn returning_validator_pulls_all_200_blocks() {
+        long_absence_scenario("delivery-200", Some(1), 200);
+    }
+
+    fn long_absence_scenario(tag: &str, storage_activation_height: Option<u64>, missed: u64) {
         let _guard = QUORUM_DELIVERY_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        const PUSH_LAG: u64 = 2;
+        let push_lag = if missed == 200 {
+            CERTIFIED_SEND_MAX_PUSH_LAG_BLOCKS
+        } else {
+            2
+        };
         // The smallest bound with room for a healthy round at six validators:
         // the previous round's five jobs wait for compaction while five new
         // ones are added.
-        const OUTBOX_BOUND: usize = 12;
-        const PEER_CONNECTION_BUDGET: usize = 12;
-        set_certified_delivery_bounds_for_test(Some(PUSH_LAG), Some(OUTBOX_BOUND));
+        let outbox_bound = if missed == 200 {
+            CERTIFIED_SEND_OUTBOX_MAX_JOBS
+        } else {
+            12
+        };
+        let peer_connection_budget = if missed == 200 { 100_000 } else { 12 };
+        set_certified_delivery_bounds_for_test(Some(push_lag), Some(outbox_bound));
         let mut fleet = Fleet::with_storage(tag, storage_activation_height);
         let off = 5;
         let (proposer, view, round) = fleet.finalise(1);
@@ -759,7 +773,6 @@ mod quorum_delivery_six_validator_tests {
         }
         fleet.switch_off(off);
 
-        let missed = 2 * OUTBOX_BOUND as u64;
         let last = 1 + missed;
         let mut most_owed = 0;
         for height in 2..=last {
@@ -770,7 +783,7 @@ mod quorum_delivery_six_validator_tests {
                 most_owed = most_owed.max(owed);
                 // The window, plus the block the round just made.
                 assert!(
-                    owed as u64 <= PUSH_LAG + 2,
+                    owed as u64 <= push_lag + 2,
                     "validator-{index} owes validator-5 {owed} blocks at height {height}"
                 );
             }
@@ -787,7 +800,7 @@ mod quorum_delivery_six_validator_tests {
             .expect("the latest blocks are still owed");
         eprintln!("the oldest block any proposer still owes validator-5 is {oldest_owed}");
         assert!(
-            oldest_owed > last - (VALIDATORS as u64 + PUSH_LAG + 2),
+            oldest_owed > last - (VALIDATORS as u64 + push_lag + 2),
             "a block as old as {oldest_owed} is still owed"
         );
         assert_eq!(fleet.height(off), 1);
@@ -795,14 +808,14 @@ mod quorum_delivery_six_validator_tests {
         // Every live service starts again with a small connection budget.
         for index in fleet.live() {
             fleet.switch_off(index);
-            fleet.start_with(index, false, PEER_CONNECTION_BUDGET);
+            fleet.start_with(index, false, peer_connection_budget);
         }
         // Back on, pulling on start as `transport-validator-serve` does. No
         // round runs meanwhile, so nothing else could make it pull.
         fleet.start_with(off, true, 100_000);
         fleet.wait_for_height(&[off], last, Duration::from_secs(300));
         // The pass reports what it applied once its fetch returns.
-        let expected = missed - VALIDATORS as u64 * (PUSH_LAG + 1);
+        let expected = missed;
         let counted = Instant::now();
         while validator_catch_up_applied_blocks_for_test(&fleet.data_dirs[off]) < expected
             && counted.elapsed() < Duration::from_secs(60)
@@ -825,6 +838,20 @@ mod quorum_delivery_six_validator_tests {
         eprintln!("validator-5 catch-up state after the pull: {state:?}");
         assert_eq!(state.local_height, last);
         fleet.assert_live_validators_agree(last);
+
+        for from in (2..=last).step_by(32) {
+            let window = |seat| {
+                postfiat_storage::NodeStore::new(&fleet.data_dirs[seat])
+                    .read_blocks_window(Some(from), 32)
+                    .expect("read caught-up history")
+                    .into_iter()
+                    .map(|b| (b.header.height, b.header.block_hash, b.header.state_root))
+                    .collect::<Vec<_>>()
+            };
+            let blocks = window(off);
+            assert_eq!(blocks.len() as u64, (last - from + 1).min(32));
+            assert_eq!(blocks, window(0));
+        }
 
         // It votes again: every vote is required in this round.
         let height = last + 1;
@@ -1151,6 +1178,47 @@ mod quorum_delivery_six_validator_tests {
         eprintln!("U pulled {pulled} block(s) after being sent block 2");
         assert!(pulled >= 1);
         fleet.assert_live_validators_agree(2);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn acknowledged_deliveries_free_capacity_after_directory_metadata_change() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet = Fleet::with_storage("delivery-capacity", Some(1));
+        let runner = fleet.leader(1, 0);
+        let dir = &fleet.data_dirs[runner];
+        let run = |height| {
+            fleet.wait_for_height(&fleet.live(), height - 1, Duration::from_secs(60));
+            let mut options = fleet.round_options(runner, height, 0, None, true);
+            options.defer_certified_sends = false;
+            transport_peer_certified_batch_round(options)
+        };
+        assert_certified(1, runner, 0, &run(1));
+        let completed = certified_send_completed_dir(dir);
+        assert_eq!(std::fs::read_dir(&completed).unwrap().count(), 5);
+        // A permission refresh changes ctime without altering any delivery.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::set_permissions(&completed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        set_certified_delivery_bounds_for_test(None, Some(5));
+        let second = run(2);
+        let third = run(3);
+        set_certified_delivery_bounds_for_test(None, None);
+        fleet.wait_for_height(&fleet.live(), 3, Duration::from_secs(60));
+        fleet.assert_live_validators_agree(3);
+        let active = outbox_job_files(dir);
+        eprintln!(
+            "height 3 finalized, active={}, acknowledged={}, errors={:?} {:?}",
+            active.len(),
+            active.iter().filter(|(_, j)| j.completed).count(),
+            second.as_ref().err(),
+            third.as_ref().err()
+        );
+        assert_certified(2, runner, 0, &second);
+        assert_certified(3, runner, 0, &third);
+        assert!(active.is_empty());
+        assert_eq!(std::fs::read_dir(completed).unwrap().count(), 15);
     }
 
     /// A full outbox does not lose a certified block: with a test bound of 2
@@ -1634,9 +1702,8 @@ mod quorum_delivery_six_validator_tests {
         // Exercise the normal write deadline on a certified-block response.
         let stalled_session = session_for(4);
         let mut stalled_stream: TcpStream = {
-            let socket =
-                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                    .expect("socket");
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .expect("socket");
             socket
                 .set_recv_buffer_size(2_048)
                 .expect("small receive buffer");
@@ -1757,7 +1824,10 @@ mod quorum_delivery_six_validator_tests {
                         break;
                     }
                 }
-                Err(error) => panic!("draining stalled response failed after {} bytes: {error}", drained.len()),
+                Err(error) => panic!(
+                    "draining stalled response failed after {} bytes: {error}",
+                    drained.len()
+                ),
             }
         }
         drop(stalled_stream);

@@ -165,7 +165,7 @@ pub(super) fn activation_test_journal<T: serde::Serialize>(
         .checked_add(1)
         .expect("activation height overflow");
     let (proposed_ordered_batches, ordered_history) =
-        proposed_ordered_state(store, genesis, batch_id, block_height)
+        proposed_ordered_state(store, genesis, governance, batch_id, block_height)
             .expect("build activation ordered history");
     let mut ordered_batches = proposed_ordered_batches;
     if ordered_history.is_none() {
@@ -868,7 +868,7 @@ fn ordered_history_v2_activation_journal_recovers_every_persist_prefix() {
     );
     assert_eq!(journal.block.header.height, 1);
     let (proposal_ordered_batches, proposal_ordered_history) =
-        proposed_ordered_state(&store, &genesis, &batch.batch_id, 1)
+        proposed_ordered_state(&store, &genesis, &governance, &batch.batch_id, 1)
             .expect("build ordered-history v2 proposal state");
     assert!(proposal_ordered_batches.is_empty());
     let proposal = build_block_proposal_from_state(BlockProposalPlan {
@@ -1123,14 +1123,24 @@ fn active_storage_backends_apply_identical_commits_from_one_snapshot() {
         assert_eq!(configured.finalized_height, 1);
 
         let store = NodeStore::new(&data_dir);
-        let (_, proposed_second) =
-            proposed_ordered_state(&store, &genesis, &second.ordered_batch_id, 2)
-                .expect("propose second comparison commitment");
+        let (_, proposed_second) = proposed_ordered_state(
+            &store,
+            &genesis,
+            &store.read_governance().unwrap(),
+            &second.ordered_batch_id,
+            2,
+        )
+        .expect("propose second comparison commitment");
         proposed_commitments.push(proposed_second.expect("active commitment"));
         apply_activation_journal(&store, &second);
-        let (_, proposed_third) =
-            proposed_ordered_state(&store, &genesis, &third.ordered_batch_id, 3)
-                .expect("propose third comparison commitment");
+        let (_, proposed_third) = proposed_ordered_state(
+            &store,
+            &genesis,
+            &store.read_governance().unwrap(),
+            &third.ordered_batch_id,
+            3,
+        )
+        .expect("propose third comparison commitment");
         assert_eq!(
             proposed_third.as_ref().expect("active third commitment"),
             &store
@@ -2127,8 +2137,7 @@ fn transactional_verify_only_rejects_a_valid_but_stale_generation_without_mutati
     std::fs::remove_dir_all(output_dir).expect("remove stale-generation output");
 }
 
-#[test]
-fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
+fn scheduled_storage_at_three() -> (PathBuf, PathBuf, String) {
     let data_dir = unique_test_dir("postfiat-existing-chain-storage-activation");
     let output_dir = unique_test_dir("postfiat-existing-chain-storage-generation");
     init(InitOptions {
@@ -2244,6 +2253,76 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
             .scheduled_activation_height,
         Some(3)
     );
+    (data_dir, output_dir, activated_record_id)
+}
+
+#[test]
+fn switch_regression_storage_parent() {
+    let (dir, generation, _) = scheduled_storage_at_three();
+    let store = NodeStore::new(&dir);
+    let g = store.read_genesis().unwrap();
+    let batch = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&g), vec![])
+        .unwrap()
+        .batch;
+    let file = dir.join("next.json");
+    std::fs::write(&file, serde_json::to_vec(&batch).unwrap()).unwrap();
+    let build = |effects| {
+        crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+            &store,
+            BATCH_KIND_TRANSPARENT,
+            &file,
+            None,
+            effects,
+        )
+        .unwrap()
+        .0
+    };
+    let original = build(None);
+    let old_tip = store.read_chain_tip().unwrap();
+    crate::cobalt_authority::TEST_RELEASE.set(Some(3));
+    verify_blocks(NodeOptions {
+        data_dir: dir.clone(),
+    })
+    .unwrap();
+    assert_eq!(old_tip, store.read_chain_tip().unwrap());
+    let projected = build(None);
+    assert_eq!(projected, build(Some(&[])));
+    assert_ne!(original, projected);
+    apply_batch(ApplyBatchOptions {
+        data_dir: dir.clone(),
+        batch_file: file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert_eq!(
+        store.read_chain_tip().unwrap().state_root,
+        projected.state_root
+    );
+    assert_eq!(
+        store
+            .transactional_store()
+            .unwrap()
+            .meta()
+            .unwrap()
+            .scheduled_activation_height,
+        None
+    );
+    verify_blocks(NodeOptions {
+        data_dir: dir.clone(),
+    })
+    .unwrap();
+    crate::cobalt_authority::TEST_RELEASE.set(None);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(generation).unwrap();
+}
+
+#[test]
+fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
+    let (data_dir, output_dir, activated_record_id) = scheduled_storage_at_three();
+    let store = NodeStore::new(&data_dir);
+    let genesis = store.read_genesis().unwrap();
+    let mut governance = store.read_governance().unwrap();
+    let mut ledger = store.read_ledger().unwrap();
     let legacy_blocks_before_activation =
         std::fs::read(data_dir.join(BLOCKS_APPEND_FILE)).expect("read legacy blocks before switch");
 

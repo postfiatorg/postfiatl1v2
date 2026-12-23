@@ -7,7 +7,7 @@ spec_sha256 = "979716c68521a529a684a24b428a40054279d4655764ade3d739d2af27c21ef1"
 "benchmarks/fee-sizing/provisional-shapes-20261215.jsonl" = "843a934a15e3d5c4f060e035c228a8f61258392f5ab0ccc5bf1124d50c028f91"
 "crates/execution/src/fee_schedule_v1.rs" = "59ea011ed6f750f30b4ab5f7e777c9be825f5d1eac0f2a4a417d0e4171fd8b6a"
 "crates/execution/tests/lean_fee_schedule_v1_conformance.rs" = "22de5d75503ce434b53bc4222d8c426947fb9ba5ac48ed40069d02de19d36a84"
-"crates/node/src/fee_schedule_v1.rs" = "bb5aa5239dece946c85b2b67328d05b4a0ee4c40f777ee1bc07c3e3d9e262d93"
+"crates/node/src/fee_schedule_v1.rs" = "ef99aa06d730e92df49141eb4bcacb47e441c1c438872246592e0d898b934334"
 "crates/types/src/core_chain.rs" = "0779beb81c591415ce814d8030a06e3dee73f05a6cc8edae26bcc1d661a1e4c9"
 "docs/specs/fee-schedule-v1.md" = "979716c68521a529a684a24b428a40054279d4655764ade3d739d2af27c21ef1"
 

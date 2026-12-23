@@ -70,19 +70,40 @@ fn with_path_counts<T>(
 
 /// Last field of [`TransactionalStore`]: dropped after the database, so its
 /// drop records a completed close.
-pub(super) struct OpenRecord(PathBuf);
+pub(super) struct OpenRecord {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    commit_notice: OnceLock<std::fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+impl TransactionalStore {
+    /// Arrange one IN_CLOSE_NOWRITE on the node directory after the last
+    /// handle to this store releases redb. The idle read cache can pin the
+    /// database inode after unlock, so watching the database file itself
+    /// misses releases. No file is created or written. Notification is optional.
+    pub fn notify_after_commit_close(&self, data_dir: &Path) {
+        if let Ok(directory) = std::fs::File::open(data_dir) {
+            let _ = self._open_record.commit_notice.set(directory);
+        }
+    }
+}
 
 pub(super) fn record_open(database_path: &Path) -> OpenRecord {
     let key = open_key(database_path);
     PROCESS_OPENS.fetch_add(1, Ordering::Relaxed);
     with_path_counts(&key, |counts| counts.database_opens += 1);
-    OpenRecord(key)
+    OpenRecord {
+        path: key,
+        #[cfg(target_os = "linux")]
+        commit_notice: OnceLock::new(),
+    }
 }
 
 impl Drop for OpenRecord {
     fn drop(&mut self) {
         PROCESS_CLOSES.fetch_add(1, Ordering::Relaxed);
-        with_path_counts(&self.0, |counts| counts.database_closes += 1);
+        with_path_counts(&self.path, |counts| counts.database_closes += 1);
     }
 }
 

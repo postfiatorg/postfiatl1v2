@@ -1735,7 +1735,7 @@ fn exit_review4_export_root_genesis_schedule_is_incompatible() {
     // This genesis would have another hash and cannot use the WAN release.
     g.external_lane_export_root_activation_height = Some(H + 9);
     assert!(
-        crate::solana_exit_governance::verify_checkpoint_history(&g, &gov)
+        crate::solana_exit_governance::verify_checkpoint_history(&g, &gov, 1)
             .unwrap_err()
             .contains("1769")
     );

@@ -2572,6 +2572,7 @@ fn setup_two_asset_ingress_fixture(
             let (proposed_ordered_batches, ordered_history) = proposed_ordered_state(
                 &rogue_store,
                 &rogue_genesis,
+                &rogue_governance,
                 &injected_batch.batch_id,
                 rogue_height,
             )
