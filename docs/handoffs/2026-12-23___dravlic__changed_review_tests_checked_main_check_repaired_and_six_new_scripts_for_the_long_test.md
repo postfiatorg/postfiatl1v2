@@ -94,3 +94,14 @@ The stand-up of 23 December comes after this handoff. What it settles goes into 
 ## On the map
 
 Checked at 13:31 UTC against the map's code at `3f2aeb1`. #887 shows as merged under `bridge-core`, `pfusdc-bridge` and `solana-bridge`, without a task id, as it has none. #885 shows as merged with its parts. The two tasks of 22 December cannot be checked on my copy of the map, which holds no Task Node data; in the Task Node both show as rewarded. The private pull requests are in a repository that my copy of the map does not read.
+
+## End of session
+
+Added at 15:35 UTC on 23 December, after the stand-up.
+
+- The escrow script's control is corrected: its limit is further ahead and it reads the height again before the early cancel. After that all six scripts ran together for ten minutes on four local validators at `f9cf85959`: 210 transactions confirmed and none failed, and all 40 normal payments confirmed. The fast payments stopped early in that run with a signing failure whose cause I have not found yet. That is my first follow-up.
+- An example of a status page for the 25-validator test is a private pull request.
+- From the stand-up: the next run of the 25-validator test carries mixed traffic with these scripts, the status page is built on your side starting from the example, and the next call is on Monday 28 December.
+- Still open with you: the question on #885 about the 25th pass and the two small proposals there.
+- Main is at `b203876a2` and all 19 checks are green (read 15:34 UTC).
+
