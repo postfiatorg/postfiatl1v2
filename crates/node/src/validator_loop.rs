@@ -2433,36 +2433,50 @@ pub(crate) fn run_validator_loop(
             view: 0,
         },
     );
+    // The large loopback test admits transactions locally and has no
+    // FastPay policy or RPC server. Retain the transport and catch-up
+    // threads, with no dedicated idle workers in that fixture.
+    let background = !(cfg!(test) && config.data_dir.join("compact-loopback").is_file());
     thread::scope(|scope| {
-        // A node may go many heights without proposing. Keep delivery
-        // maintenance off the vote and heartbeat threads, including startup.
-        scope.spawn(|| {
-            while !shutdown.load(Ordering::Acquire) {
-                let more = read_tip_height(&config.data_dir)
-                    .and_then(|height| {
-                        drain_certified_send_pass(&config.data_dir, &config.topology_file, height)
-                    })
-                    .unwrap_or_else(|error| {
-                        eprintln!("WARN certified send maintenance failed: {error}");
-                        false
-                    });
-                for _ in 0..if more { 1 } else { 100 } {
-                    if shutdown.load(Ordering::Acquire) {
-                        return;
+        if background {
+            scope.spawn(|| {
+                crate::transport_runtime::fastpay_pull::run(
+                    &config.data_dir,
+                    &topology,
+                    &local_status.node_id,
+                    shutdown,
+                );
+            });
+            // A node may go many heights without proposing. Keep delivery
+            // maintenance off the vote and heartbeat threads, including startup.
+            scope.spawn(|| {
+                while !shutdown.load(Ordering::Acquire) {
+                    let more = read_tip_height(&config.data_dir)
+                        .and_then(|height| {
+                            drain_certified_send_pass(&config.data_dir, &config.topology_file, height)
+                        })
+                        .unwrap_or_else(|error| {
+                            eprintln!("WARN certified send maintenance failed: {error}");
+                            false
+                        });
+                    for _ in 0..if more { 1 } else { 100 } {
+                        if shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(50));
                     }
-                    thread::sleep(Duration::from_millis(50));
                 }
-            }
-        });
+            });
+        }
         let admission_stop = Arc::new(AtomicBool::new(false));
-        let admission = {
+        let admission = background.then(|| {
             let inbox = Arc::clone(&inbox);
             let stop = Arc::clone(&admission_stop);
             let data_dir = config.data_dir.clone();
             scope.spawn(move || run_shared_entry_admission(&data_dir, &inbox, &stop))
-        };
+        });
         let heartbeat_stop = Arc::new(AtomicBool::new(false));
-        let heartbeat_refresher = {
+        let heartbeat_refresher = background.then(|| {
             let data_dir = config.data_dir.clone();
             let node_id = local_status.node_id.clone();
             let height = Arc::clone(&heartbeat_height);
@@ -2471,14 +2485,14 @@ pub(crate) fn run_validator_loop(
             scope.spawn(move || {
                 run_heartbeat_refresher(&data_dir, &node_id, &height, &view, &stop, shutdown);
             })
-        };
+        });
         let lifecycle = LoopLifecycleGuard {
             data_dir: config.data_dir.clone(),
             inbox: Arc::clone(&inbox),
             heartbeat_stop,
-            heartbeat_refresher: Some(heartbeat_refresher),
+            heartbeat_refresher,
             admission_stop,
-            admission: Some(admission),
+            admission,
         };
         let workers = PeerWorkers::start(
             &config.data_dir,
