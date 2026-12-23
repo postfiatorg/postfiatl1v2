@@ -1191,7 +1191,11 @@ mod renewal {
             });
             let disable = certify(&n, &n.state, disable, &n.offline, policy::POLICY).unwrap();
 
-            let (mut renewed, mut ledger) = (n.state.clone(), n.ledger.clone());
+            // An observation alone cannot advance the authenticated epoch.
+            let mut state = n.state.clone();
+            let mut unproven = n.ledger.clone();
+            assert!(!execute(&n.g, &mut state, &mut unproven, &signed, FIRST).accepted);
+            let (mut renewed, mut ledger) = (n.state.clone(), authenticated_parent(&n, false));
             let receipt = execute(&n.g, &mut renewed, &mut ledger, &signed, FIRST);
             assert!(receipt.accepted, "{}", receipt.message);
             assert_eq!(
@@ -1214,14 +1218,18 @@ mod renewal {
 
         #[test]
         fn signed_renewal_at_last_height_and_offline_recovery_after_expiry() {
-            const LIFETIME: u64 = 4096;
+            const MANUAL_LIFETIME: u64 = 4096;
 
             let n = net();
             let draft = prepare(&n.g, &n.state, &n.pins, FIRST).unwrap();
             assert_eq!(draft.validator_decision_v2.as_ref().unwrap().last, LAST);
             let run = |batch: &GovernanceActionBatch, height: u64, replay: bool| {
                 let mut s = n.state.clone();
-                let mut l = n.ledger.clone();
+                let mut l = if policy::automatic(batch) {
+                    authenticated_parent(&n, false)
+                } else {
+                    n.ledger.clone()
+                };
                 let registry = ValidatorRegistry { validators: vec![] };
                 let permit = cobalt_authority::verify_at(
                     &n.g,
@@ -1275,7 +1283,7 @@ mod renewal {
                 .unwrap()
                 .profile;
             assert_eq!(renewed.activation_height, FIRST);
-            assert_eq!(renewed.expires_at_height, FIRST + LIFETIME);
+            assert_eq!(renewed.expires_at_height, FIRST + 8192);
             let latest = installed
                 .solana_clients()
                 .max_by_key(|r| r.profile.route_epoch)
@@ -1298,7 +1306,7 @@ mod renewal {
             assert!(prepare(&n.g, &n.state, &n.pins, recovery).is_err());
             let mut activation = draft.vault_bridge_route_profile_activations[0].clone();
             activation.profile.activation_height = recovery;
-            activation.profile.expires_at_height = recovery + LIFETIME;
+            activation.profile.expires_at_height = recovery + MANUAL_LIFETIME;
             activation.amendment.activation_height = recovery;
             activation.amendment.kind =
                 vault_bridge_route_amendment_kind(&activation.profile).unwrap();
@@ -1320,9 +1328,7 @@ mod renewal {
             reset();
         }
 
-        #[test]
-        fn renewal_must_not_replace_the_client_proven_for_its_epoch() {
-            let n = net();
+        fn authenticated_parent(n: &Net, conflict: bool) -> LedgerState {
             let mut ledger = n.ledger.clone();
             let route = if ledger
                 .solana_route
@@ -1350,7 +1356,14 @@ mod renewal {
             journal.extend(
                 postfiat_crypto_provider::hex_to_bytes(&trusted.validator_set_hash).unwrap(),
             );
-            journal.extend([7; 32]);
+            if conflict {
+                journal.extend([7; 32]);
+            } else {
+                journal.extend(
+                    postfiat_crypto_provider::hex_to_bytes(&n.pins.anchor.validator_set_hash)
+                        .unwrap(),
+                );
+            }
             let stake: u64 = trusted.total_stake.parse().unwrap();
             journal.extend(stake.to_le_bytes());
             journal.extend(stake.to_le_bytes());
@@ -1360,6 +1373,14 @@ mod renewal {
             route
                 .apply_verified_handoff_with_bounds(&journal, true)
                 .unwrap();
+            ledger
+        }
+
+        #[test]
+        fn renewal_must_not_replace_the_client_proven_for_its_epoch() {
+            let n = net();
+            let mut ledger = authenticated_parent(&n, true);
+            let route = ledger.solana_clients().find(|r| r.profile == n.old).unwrap();
             let proven = route.client.clone();
             assert_eq!(proven.epoch, n.pins.anchor.epoch);
             assert_eq!(proven.total_stake, n.pins.anchor.total_stake);

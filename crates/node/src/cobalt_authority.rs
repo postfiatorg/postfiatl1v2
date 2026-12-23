@@ -1571,12 +1571,13 @@ pub(crate) mod tests {
                 amendment: amendment.clone(),
                 payload,
             };
-            postfiat_execution::execute_fastpay_recovery_governance_update_with_profile_rules_v1(
+            postfiat_execution::execute_fastpay_recovery_governance_at_cutover(
                 &mut self.l,
                 &bootstrap,
                 at,
                 rules,
                 self.g.fastpay_profile_rules_at(at),
+                self.s.policy_cutover.as_ref().map(|c| c.height),
             )?;
             crate::execution_actions::apply_governance_amendment_with_lifecycle_records(
                 &mut self.s,
@@ -1706,12 +1707,13 @@ pub(crate) mod tests {
                 let kept = chain.l.fastpay_recovery_committees.len();
                 let admits = [h, h + 1].map(|at| chain.admits(at));
                 let last = chain.l.fastpay_recovery_committees.last().unwrap().clone();
-                let from =
-                    postfiat_execution::fastpay_next_committee_start_height_v1(&last, h, rules)
-                        .unwrap();
+                let cutover = chain.s.policy_cutover.as_ref().map(|c| c.height);
+                let from = postfiat_execution::fastpay_next_committee_start_height_at_cutover(
+                    &last, h, rules, cutover,
+                )
+                .unwrap();
                 let fresh = chain.rotate(from, h, rules);
-                // Without the rules, the only way back: a separate decision
-                // turns them on, then the lapse rule starts at install + 1.
+                // Also report whether enabling the separate rules would help.
                 let after_rules = (fresh.is_err() && !rules).then(|| {
                     let from = postfiat_execution::fastpay_next_committee_start_height_v1(
                         &last,
