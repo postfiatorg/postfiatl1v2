@@ -60,7 +60,7 @@ thread_local! {
 
 // The engine folds checkpoint segments on its own Rayon pool. Match the
 // compiled manifest there even when a test supplies a thread-local release.
-#[cfg(test)]
+#[cfg(all(test, feature = "keyed-ledger"))]
 #[derive(Clone)]
 pub(crate) struct TestManifest {
     release: Option<u64>,
@@ -71,7 +71,7 @@ pub(crate) struct TestManifest {
     filed: Option<u64>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "keyed-ledger"))]
 impl TestManifest {
     pub(crate) fn capture() -> Self {
         Self {
