@@ -56,16 +56,20 @@ pub(crate) const fn partial_reduce64b(a: i64) -> i32 {
 // number of Q. The result is within (better than) -Q < res < Q.
 pub(crate) const fn partial_reduce32(a: i32) -> i32 {
     debug_assert!(a.abs() < 2_143_289_344, "partial_reduce32 input");
-    let x = (a + (1 << 22)) >> 23;
-    let res = a - x * Q;
+    let x = a.wrapping_add(1 << 22) >> 23;
+    let res = a.wrapping_sub(x.wrapping_mul(Q));
     debug_assert!(res.abs() < Q, "partial_reduce32 output");
     res
 }
 
-pub(crate) const fn full_reduce32(a: i32) -> i32 {
+// Upstream fips204 0.5.2
+#[inline]
+pub(crate) fn neg_mask(x: i32) -> i32 { core::hint::black_box(core::hint::black_box(x) >> 31) }
+
+pub(crate) fn full_reduce32(a: i32) -> i32 {
     debug_assert!(a.abs() < 2_143_289_344, "full_reduce32 input");
     let x = partial_reduce32(a); // puts us within better than -Q to +Q
-    let res = x + ((x >> 31) & Q); // add Q if negative
+    let res = x.wrapping_add(neg_mask(x) & Q); // add Q if negative
     debug_assert!(res < Q, "full_reduce32 output");
     res
 }
@@ -83,8 +87,8 @@ pub(crate) const fn bit_length(x: i32) -> usize {
 pub(crate) fn center_mod(m: i32) -> i32 {
     debug_assert!(m.abs() < 2_143_289_344, "center_mod input"); // for clarity; caught in full_reduce32
     let t = full_reduce32(m);
-    let over2 = (Q / 2) - t; // check if t is larger than Q/2
-    let res = t - ((over2 >> 31) & Q); // sub Q if over2 is negative
+    let over2 = (Q / 2).wrapping_sub(t); // check if t is larger than Q/2
+    let res = t.wrapping_sub(neg_mask(over2) & Q); // sub Q if over2 is negative
     debug_assert_eq!(m.rem_euclid(Q), res.rem_euclid(Q), "center_mod output");
     res
 }
@@ -158,14 +162,19 @@ pub(crate) fn to_mont<const L: usize>(vec_a: &[T; L]) -> [T; L] {
 }
 
 pub(crate) fn infinity_norm<const ROW: usize>(w: &[R; ROW]) -> i32 {
-    w.iter()
-        .flat_map(|row| row.0)
-        .map(|element| center_mod(element).abs())
-        // .max() might be non-CT on some targets. infinity_norm() is used in signature generation and
-        // verification; the values are ultimately revealed in the signature, so worst case is leaking
-        // which vector element failed. Not a problem since the whole thing is permutation-agnostic
-        .max()
-        .expect("infinity norm fails")
+    let mut max = 0i32;
+    for row in w {
+        for &element in &row.0 {
+            // `centered` is within [−Q/2, Q/2], and `abs` and `max` are within [0, Q/2], so
+            // neither subtraction can wrap
+            let centered = center_mod(element);
+            let sign = neg_mask(centered); // all ones if negative
+            let abs = (centered ^ sign).wrapping_sub(sign);
+            let max_is_less = neg_mask(max.wrapping_sub(abs)); // all ones if max < abs
+            max ^= (max ^ abs) & max_is_less;
+        }
+    }
+    max
 }
 
 /// # Algorithm 49: MontgomeryReduce(𝑎) on page 50.
