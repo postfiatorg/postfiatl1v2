@@ -5,7 +5,7 @@ This package models FastPay v3 settlement, ordered recovery and record pruning i
 hand-written model. A differential test compares the model with signed Rust executions
 on fixed traces. The original model helped find three bugs in the Rust code (PR #366).
 
-- 150 theorem statements including private lemmas, kernel-checked, standard axioms only (`propext`, `Classical.choice`,
+- 158 theorem statements including private lemmas, kernel-checked, standard axioms only (`propext`, `Classical.choice`,
   `Quot.sound`). No `sorry`, `admit`, `native_decide` or custom axiom.
 - 43 executable model checks (`lake exe fastpay_v3_check`).
 - Lean `v4.20.0`, no Mathlib. Every warning is an error (`lakefile.toml`).
@@ -50,6 +50,31 @@ and both FastPay states (account balance, objects by ID, ordered reveals and fen
 floor and cumulative burn). Four mutations must fail at the changed row. These fixtures
 exercise native transfers on the legacy account profile. They do not test unwrap or rotation.
 
+## The signer's record and pruning it
+
+[SignerRecord.lean](FastPayV3/SignerRecord.lean) models the validator signer's lane record
+(`reserve_fastpay`): one lock for each input version. `HonestSingleLock` and
+`HonestVoteAttestLock` assume its effect. `tombstones_give_both_locks` derives both from it.
+
+Issue #384 proposes pruning by recovery-close height. It tags each input entry with its lock, so
+the model lets the entry go when that lock closes. `close_pruning_signs_again` shows that the key
+then signs a second order for the same input, whatever margin is added to the pruned height. Once
+permanent redemption is active the first certificate stays payable, so
+`close_pruning_two_certificates` has two complete certificates from signers that all pruned this
+way, and settling one voids the other. The ledger still pays the input once. An honest node
+refuses the second order from its own lock table, so this takes a compromised node at each
+signer, the case the separate signer exists for.
+
+| What may be dropped | Result |
+| --- | --- |
+| Everything about a closed order | `HonestSingleLock` fails (`close_pruning_breaks_single_lock`) |
+| Everything except the input reference | Both hold (`tombstones_give_both_locks`) |
+| Also inputs the finalized ledger has retired | No complete certificate conflicts with a payment that is still redeemable (`dropping_retired_keeps_live_claims`) |
+
+The last rule needs the signer to know which inputs are retired, which it cannot learn from its
+own record. The model covers votes and cancel attestations. It leaves out acknowledgements,
+fence statuses, v2 orders, disk writes and crashes.
+
 ## The bugs
 
 | Bug | Historical rule | Counter-example (historical model) | Fixed-model result |
@@ -80,8 +105,8 @@ Assumptions, all explicit hypotheses:
   formula this is `n ≥ 3f + 1`, see `certified_payment_cannot_be_cancelled_bft`).
 - `HonestVoteAttestLock`: an honest validator never signs both a vote for an order and a cancel
   attestation for a different lock on an overlapping input. In Rust this is the durable lock
-  table that `owned_sign_v3` and `owned_cancel_attest_v3` share; the model does not contain
-  that table, it assumes its effect.
+  table that `owned_sign_v3` and `owned_cancel_attest_v3` share. The settlement model assumes
+  its effect; `SignerRecord.lean` derives it for the signer's own record.
 - Signatures are unforgeable: a signature that verifies is treated as signed by that validator.
 
 `honest_vote_attest_lock_is_satisfiable` shows the assumptions hold together with a valid
@@ -141,7 +166,8 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
   `certificate_digest` a structure. Collisions are impossible by construction.
 - Signatures are abstract predicates in the context (`verifyOwnerSig`, `verifyValidatorSig`,
   `verifyAttestationSig`); the fixtures use simple arithmetic, not ML-DSA.
-- Validator lock tables are not modelled; `HonestVoteAttestLock` assumes their effect.
+- The signer's record is modelled in `SignerRecord.lean` only. The other files assume its effect
+  through `HonestSingleLock` and `HonestVoteAttestLock`. The node's own lock table is not modelled.
 - One committee. The Rust rule that picks the one committee whose orders can still be
   certified or revealed at the decision height (`fastpay_cancel_relevant_committees`, and the
   wait while two are relevant after a rotation) is not modelled, nor are attestation domain and
