@@ -394,7 +394,10 @@ fn run(n: usize) {
     }
     assert!(ok);
     assert_eq!(delivered, n - q + 1);
-    assert_eq!(net.blocks(0)[1].header.view, 2);
+    // Two leaders start without the payment. A leader that collects it from a peer
+    // before its turn proposes at once, so fewer than two may be passed over.
+    let view = net.blocks(0)[1].header.view;
+    assert!((1..=2).contains(&view), "block finished in view {view}");
     net.assert_no_fork(&all);
     let outputs = postfiat_execution::owned_transfer_output_objects(
         &cert.owner_pubkey_hex,
