@@ -500,3 +500,356 @@ fn relay_without_local_transaction_still_obeys_extension_and_backoff() {
         assert!(acceleration_ready(view, limit));
     }
 }
+
+#[test]
+fn voting_rule2_idle_restart_recovers_fastpay_from_peers() {
+    let _guard = VALIDATOR_LOOP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut net = LoopTestNet::sized("certificate-recovery", None, 6);
+    let committee = configure(&net);
+    let tx = sign_faucet_transfers(
+        &net,
+        &["pf0000000000000000000000000000000000000001".into()],
+        1000,
+    );
+    let config = loop_config(net.topology_file.clone(), 600000, 30000);
+    net.start_all(&config);
+    submit_locally(&net, 0, &tx[0]);
+    assert!(net.wait_all_at_least(&[0, 1, 2, 3, 4, 5], 1, Duration::from_secs(60)));
+    let topology = read_topology_file(&net.topology_file).unwrap();
+    let peer = topology
+        .peers
+        .iter()
+        .find(|p| p.node_id == "validator-5")
+        .unwrap();
+    net.stop(5);
+    let mut input = OwnedObjectRef {
+        id: "race-input".into(),
+        version: 1,
+    };
+    for nonce in 42..47 {
+        let cert = certify(
+            &net,
+            &committee,
+            input,
+            nonce,
+            &[100, 10000 - (nonce - 41) * 400],
+        );
+        let json = serde_json::to_string(&cert).unwrap();
+        for i in 0..5 {
+            postfiat_node::owned_apply_v3(
+                NodeOptions {
+                    data_dir: net.data_dirs[i].clone(),
+                },
+                &json,
+                &format!("validator-{i}"),
+            )
+            .unwrap();
+        }
+        let outputs = postfiat_execution::owned_transfer_output_objects(
+            &cert.owner_pubkey_hex,
+            nonce,
+            &cert.order.outputs,
+        );
+        input = OwnedObjectRef {
+            id: outputs[1].id.clone(),
+            version: 1,
+        };
+    }
+    // Three peers answer the restarted validator with an unknown ID, an
+    // oversized inventory and a real certificate for a different request.
+    let mut bad_peers = Vec::new();
+    for i in 0..3 {
+        net.stop(i);
+        let port = topology.peer(&format!("validator-{i}")).unwrap().p2p_port;
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let cert = NodeStore::new(&net.data_dirs[i])
+            .read_ledger()
+            .unwrap()
+            .fastpay_version_fences[0]
+            .certificate
+            .clone()
+            .unwrap();
+        bad_peers.push(thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut line = String::new();
+                if std::io::BufReader::new(&socket)
+                    .read_line(&mut line)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if req["schema"] != "postfiat-fastpay-pull-v1"
+                    || req["frame"]["from"] != "validator-5"
+                {
+                    continue;
+                }
+                let mut reply = serde_json::json!({
+                    "schema":req["schema"],"request":req["frame"]["message_id"],
+                    "node":format!("validator-{i}"),"inventory":[],"certificates":[]
+                });
+                let mut done = true;
+                match i {
+                    0 => reply["request"] = "unknown".into(),
+                    1 => reply["node"] = "a".repeat(300_000).into(),
+                    _ if req["want"].as_array().unwrap().is_empty() => {
+                        reply["inventory"] =
+                            serde_json::json!([{"lock":"aa".repeat(48),"digest":"bb".repeat(48)}]);
+                        done = false;
+                    }
+                    _ => reply["certificates"] = serde_json::json!([cert]),
+                }
+                let _ = writeln!(socket, "{reply}");
+                if done {
+                    return true;
+                }
+            }
+            false
+        }));
+    }
+    net.listeners[5] = Some(TcpListener::bind(("127.0.0.1", peer.p2p_port)).unwrap());
+    net.start(5, &config);
+    let start = Instant::now();
+    let store = NodeStore::new(&net.data_dirs[5]);
+    while store
+        .read_ledger()
+        .unwrap()
+        .owned_object(&input.id)
+        .is_none()
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(45),
+            "missing certificate suffix"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(bad_peers.into_iter().all(|t| t.join().unwrap()));
+    assert_eq!(net.tip(5), 1);
+    assert_eq!(store.read_ledger().unwrap().fastpay_version_fences.len(), 5);
+}
+
+#[test]
+#[ignore = "requires two release builds"]
+fn rolling_validator_payments() {
+    let _guard = VALIDATOR_LOOP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let n = if std::env::var_os("POSTFIAT_TEST_SOAK").is_some() {
+        25
+    } else {
+        6
+    };
+    let mut net = LoopTestNet::sized("roll", None, n);
+    let payments = sign_faucet_transfers(
+        &net,
+        &(1..=if n == 25 { 21 } else { 13 })
+            .map(|i| format!("pf{i:040x}"))
+            .collect::<Vec<_>>(),
+        1000,
+    );
+    let all = (0..n).collect::<Vec<_>>();
+    let topology = read_topology_file(&net.topology_file).unwrap();
+    let start = |net: &LoopTestNet, i: usize, new: bool| {
+        let binary = std::env::var_os(if new {
+            "POSTFIAT_TEST_HEAD_NODE"
+        } else {
+            "POSTFIAT_TEST_MAIN_NODE"
+        })
+        .unwrap();
+        let dir = &net.data_dirs[i];
+        let log = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(net.root.join(format!("{i}.log")))
+            .unwrap();
+        std::process::Command::new(binary)
+            .env("POSTFIAT_PREWARM_SHIELDED_VERIFIER", "1")
+            .env("RAYON_NUM_THREADS", "2")
+            .args([
+                "transport-validator-node",
+                "--unsafe-devnet-file-signer",
+                "--unsafe-devnet-json-storage",
+                "--data-dir",
+            ])
+            .arg(dir)
+            .arg("--topology")
+            .arg(&net.topology_file)
+            .arg("--key-file")
+            .arg(dir.join(VALIDATOR_KEYS_FILE))
+            .arg("--vote-dir")
+            .arg(dir.join("transport-votes"))
+            .args([
+                "--bind-host",
+                "127.0.0.1",
+                "--heartbeat-ms",
+                "3600000",
+                "--view-timeout-ms",
+                "15000",
+                "--max-view-timeout-ms",
+                "90000",
+                "--round-timeout-ms",
+                "30000",
+                "--poll-ms",
+                "150",
+            ])
+            .stderr(log)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let ready = |i: usize, p: &mut std::process::Child| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let peer = topology.peer(&format!("validator-{i}")).unwrap();
+        loop {
+            assert!(p.try_wait().unwrap().is_none(), "validator {i} exited");
+            if std::net::TcpStream::connect(("127.0.0.1", peer.p2p_port)).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "validator {i} startup");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let net_topology = net.topology_file.clone();
+    let config = |dir: &Path| {
+        let mut c = loop_config(net_topology.clone(), 3_600_000, 45_000)(dir);
+        c.poll_ms = 150;
+        c.round_timeout_ms = 90_000;
+        c
+    };
+    let mut children = Processes(Vec::new());
+    for i in 0..n {
+        if n == 25 {
+            for marker in ["compact-loopback", "in-process-timeouts"] {
+                std::fs::write(net.data_dirs[i].join(marker), b"").unwrap();
+            }
+            net.start(i, &config);
+            thread::sleep(Duration::from_millis(120));
+        } else {
+            drop(net.listeners[i].take());
+            children.0.push(start(&net, i, false));
+            ready(i, &mut children.0[i]);
+        }
+    }
+    let mut ids = vec![];
+    let epoch = Instant::now();
+    let mut payment = |net: &LoopTestNet, offline: Option<usize>| {
+        let online = all
+            .iter()
+            .copied()
+            .filter(|i| Some(*i) != offline)
+            .collect::<Vec<_>>();
+        let payment = &payments[ids.len()];
+        let id = if n == 25 {
+            let height = net.tip(online[0]) + 1;
+            let view = u64::from(offline.is_some());
+            let leader = net.index_of(
+                &postfiat_ordering_fast::leader_for_view(&net.validator_ids, height, view).unwrap(),
+            );
+            for &i in &online {
+                if i != leader {
+                    submit_locally(net, i, payment);
+                }
+            }
+            submit_locally(net, leader, payment)
+        } else {
+            submit_locally(net, online[0], payment)
+        };
+        let (height, view) = net
+            .wait_tx_everywhere(&online, &id, Duration::from_secs(300))
+            .expect("payment");
+        println!(
+            "elapsed={:?} height={height} view={view} online={} accepted={id}",
+            epoch.elapsed(),
+            online.len()
+        );
+        ids.push(id);
+        height
+    };
+    let stop = |p: &mut std::process::Child| {
+        assert!(p.try_wait().unwrap().is_none());
+        p.kill().unwrap();
+        p.wait().unwrap();
+    };
+    if n == 6 {
+        payment(&net, None);
+        for (i, new) in (0..6)
+            .map(|i| (i, true))
+            .chain((0..6).rev().map(|i| (i, false)))
+        {
+            stop(&mut children.0[i]);
+            children.0[i] = start(&net, i, new);
+            ready(i, &mut children.0[i]);
+            println!("restarted={i} new={new}");
+            payment(&net, None);
+        }
+    } else {
+        let mut previous = None;
+        let mut outages = 0;
+        for round in 0..20 {
+            let height = net.tip(0) + 1;
+            let leader = net.index_of(
+                &postfiat_ordering_fast::leader_for_view(&net.validator_ids, height, 0).unwrap(),
+            );
+            if outages < 2 && round >= 3 + 8 * outages && previous != Some(leader) {
+                println!("stopping leader={leader} height={height}");
+                net.stop(leader).expect("leader stopped");
+                let h = payment(&net, Some(leader));
+                assert!(net.blocks((leader + 1) % n)[h as usize - 1].header.view > 0);
+                let peer = topology.peer(&format!("validator-{leader}")).unwrap();
+                net.listeners[leader] =
+                    Some(TcpListener::bind(("127.0.0.1", peer.p2p_port)).unwrap());
+                net.start(leader, &config);
+                assert!(net.wait_all_at_least(&all, h, Duration::from_secs(120)));
+                println!("leader={leader} caught up at height={h}");
+                previous = Some(leader);
+                outages += 1;
+            } else {
+                payment(&net, None);
+            }
+            thread::sleep(
+                Duration::from_secs(90 * (round as u64 + 1)).saturating_sub(epoch.elapsed()),
+            );
+        }
+        assert_eq!(outages, 2);
+        assert!(epoch.elapsed() >= Duration::from_secs(1800));
+        payment(&net, None);
+        assert_eq!(net.stop_all().len(), n);
+    }
+    for p in &mut children.0 {
+        stop(p);
+    }
+    let tip = NodeStore::new(&net.data_dirs[0]).read_chain_tip().unwrap();
+    let receipts = NodeStore::new(&net.data_dirs[0]).read_receipts().unwrap();
+    let ledger = NodeStore::new(&net.data_dirs[0]).read_ledger().unwrap();
+    for i in all.iter().copied() {
+        let store = NodeStore::new(&net.data_dirs[i]);
+        assert_eq!(store.read_chain_tip().unwrap(), tip);
+        assert!(store.read_ledger().unwrap() == ledger);
+        assert!(store.read_receipts().unwrap() == receipts);
+    }
+    for id in &ids {
+        assert!(net.tx_height(0, id).is_some());
+    }
+    net.assert_no_fork(&all);
+    println!(
+        "final validators={n} accepted={} height={} root={} elapsed={:?}",
+        ids.len(),
+        tip.height,
+        tip.state_root,
+        epoch.elapsed()
+    );
+}
