@@ -8,10 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `ac028ed8e134583de41240d423e64a7e802e6d2c8b1e695a68a5a891fdd23427`
-- Verifying key: `0x008330d8186808a2fcd70dc49d72b35af106325ab54ff040c347124b2681b639`
+- ELF sha256: `c4101db5b814f54c54d17a8b5875e557f3a540e3372437aeb00ee7707f9bc044`
+- Verifying key: `0x00609aa2b5b6f974acd647727789f35d27070fd7c1c891becdb689a296200ea1`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **23 December 2026 (`f9cf85959`)**. Two changes affected code linked into the guest. Release #883 changed `crates/types`, `crates/pfusdc_proofs`, `crates/mempool_dag` and `crates/consensus_cobalt`. #885 changed `crates/consensus_cobalt` and the vendored `third_party/fips204`. [Run 51266871247](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51266871247) and [run 51304456300](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51304456300) produced four byte-identical builds and the same verification key. Neither run generated a proof. The release record lists no verifier pins.
 
 - **22 December 2026 (`9e991db42`)**. #856 gated fee corrections by governance height and #871 changed FastSwap decoding in code linked into the guest. [Run 51026390117](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51026390117) and [run 51029160989](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51029160989) produced four byte-identical builds and the same verification key. Neither run generated a proof. The release record lists no verifier pins.
 
