@@ -811,18 +811,23 @@ fn account_tx_solana_credits_only_settled_receipts_on_root_chains() {
         account_tx_rows_for_transparent_batch(root, &block, &archive, &receipts).unwrap()
     };
     let mut accepted = Receipt::accepted(&id, "accepted");
-    accepted.bridge_hold_events.push(postfiat_types::AssetBridgeHoldReceiptEventV1 {
-        hold_key: String::new(),
-        asset_id: String::new(),
-        recipient: format!("pf{}", "16".repeat(32)),
-        amount: 200,
-        source_reference: format!("solana_deposit:{}", "02".repeat(32)),
-        reason_code: "held".into(),
-    });
+    accepted
+        .bridge_hold_events
+        .push(postfiat_types::AssetBridgeHoldReceiptEventV1 {
+            hold_key: String::new(),
+            asset_id: String::new(),
+            recipient: format!("pf{}", "16".repeat(32)),
+            amount: 200,
+            source_reference: format!("solana_deposit:{}", "02".repeat(32)),
+            reason_code: "held".into(),
+        });
     let result = rows(true, Some(&accepted));
     assert_eq!(result.len(), 3);
     assert_eq!(result[0].transaction_kind, "solana_bridge_proof_v1");
-    assert_eq!(result[0].from_address, address_from_public_key(&key.public_key));
+    assert_eq!(
+        result[0].from_address,
+        address_from_public_key(&key.public_key)
+    );
     let accounts = account_tx_rows_by_account(&result);
     let credits = &accounts[&format!("pf{}", "0b".repeat(32))];
     assert_eq!(credits.len(), 2);
@@ -834,5 +839,128 @@ fn account_tx_solana_credits_only_settled_receipts_on_root_chains() {
     }
     assert_eq!(rows(false, Some(&accepted)), result[..1]);
     assert_eq!(rows(true, None).len(), 1);
-    assert_eq!(rows(true, Some(&Receipt::rejected(&id, "duplicate", ""))).len(), 1);
+    assert_eq!(
+        rows(true, Some(&Receipt::rejected(&id, "duplicate", ""))).len(),
+        1
+    );
+}
+
+mod renewal {
+    use super::*;
+    use crate::policy::renewal::{prepare, validate};
+
+    fn fixture() -> (Genesis, GovernanceState, GovernanceActionBatch) {
+        let g = Genesis::new("postfiat-local");
+        let mut s = g.initial_governance();
+        s.policy_cutover = Some(postfiat_types::PolicyCutover {
+            height: 100,
+            parent: "11".repeat(48),
+            renewal_disabled: false, payouts_disabled: false,
+            pending: Default::default(),
+        });
+        let profile = registered_key_profile();
+        let mut pins = profile.solana.clone().unwrap();
+        pins.anchor_slot = pins.slots_per_epoch;
+        pins.anchor.epoch = 1;
+        s.vault_bridge_route_profiles
+            .push(postfiat_types::VaultBridgeRouteProfileRecordV1 {
+                schema: String::new(),
+                profile_hash: profile.profile_hash().unwrap(),
+                profile,
+                governance_amendment_id: String::new(),
+                authorized_height: 32,
+                arc_bootstrap_hash: None,
+            });
+        let b = prepare(&g, &s, &pins, 132).unwrap();
+        validate(&g, &s, &b).unwrap();
+        (g, s, b)
+    }
+
+    #[test]
+    fn full_snapshot_can_cross_one_missed_epoch_only(){
+        let (g,s,b)=fixture();
+        let profile=&b.vault_bridge_route_profile_activations[0].profile;
+        assert_eq!(profile.expires_at_height,132+8192);
+        let mut pins=profile.solana.clone().unwrap();
+        pins.anchor.epoch+=1;
+        pins.anchor_slot+=pins.slots_per_epoch;
+        prepare(&g,&s,&pins,132).unwrap();
+        pins.anchor_slot+=1;
+        assert!(prepare(&g,&s,&pins,132).is_err());
+        pins.anchor_slot+=pins.slots_per_epoch-1;
+        pins.anchor.epoch+=1;
+        assert!(prepare(&g,&s,&pins,132).is_err());
+    }
+
+    macro_rules! immutable {
+        ($($name:ident => $path:literal),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let (g,s,mut batch)=fixture();
+                let a=&mut batch.vault_bridge_route_profile_activations[0];
+                let mut data=serde_json::to_value(&a.profile).unwrap();
+                let v=data.pointer_mut($path).unwrap();
+                *v=match v {
+                    serde_json::Value::String(t)=>serde_json::json!(format!("x{t}")),
+                    serde_json::Value::Bool(x)=>serde_json::json!(!*x),
+                    serde_json::Value::Number(n)=>serde_json::json!(n.as_u64().unwrap()+1),
+                    _=>unreachable!()
+                };
+                a.profile=serde_json::from_value(data).unwrap();
+                if let Ok(kind)=postfiat_types::vault_bridge_route_amendment_kind(&a.profile) {
+                    a.amendment.kind=kind;
+                    a.amendment.value=a.profile.route_epoch;
+                    a.amendment.activation_height=a.profile.activation_height;
+                }
+                assert!(validate(&g,&s,&batch).is_err(),concat!($path," change must be refused"));
+            }
+        )+};
+    }
+    immutable! {
+        schema=>"/schema", route_id=>"/route_id", asset_id=>"/asset_id", source_chain=>"/source_chain_id",
+        vault=>"/vault_address", vault_code=>"/vault_runtime_code_hash", token=>"/token_address",
+        token_code=>"/token_runtime_code_hash", verifier=>"/verifier_kind", tier=>"/evidence_tier",
+        policy_hash=>"/verifier_policy_hash", program=>"/verifier_program_vkey", encoding=>"/verifier_proof_encoding",
+        proof_limit=>"/max_proof_bytes", public_limit=>"/max_public_values_bytes", age=>"/max_snapshot_age_blocks",
+        challenge=>"/challenge_window_blocks", gap=>"/max_epoch_gap_blocks", deadline=>"/settle_deadline_blocks",
+        bond=>"/min_challenge_bond", attestations=>"/min_attestations", confirmations=>"/minimum_confirmations",
+        genesis=>"/solana/genesis_hash", binding=>"/solana/route_binding", shred=>"/solana/shred_version",
+        handoff_key=>"/solana/handoff_program_vkey", slots=>"/solana/slots_per_epoch", warmup=>"/solana/epoch_warmup",
+        recorder=>"/solana/recorder_program", possession=>"/solana/safety/ranked_pop_hex",
+        cumulative=>"/solana/safety/cumulative_atoms", rolling=>"/solana/safety/rolling_atoms",
+        window=>"/solana/safety/window_blocks", route_step=>"/route_epoch", activation=>"/activation_height",
+        expiry=>"/expires_at_height", anchor_step=>"/solana/anchor/epoch", slot=>"/solana/anchor_slot",
+        ranks=>"/solana/safety/ranked_keys_hex", stake=>"/solana/anchor/total_stake",
+        set_hash=>"/solana/anchor/validator_set_hash", keys_hash=>"/solana/anchor/known_key_table_hash",
+    }
+
+    #[test]
+    fn mixed_disabled_and_repeat_renewals_must_be_refused() {
+        let (g, mut s, mut b) = fixture();
+        let a = b.vault_bridge_route_profile_activations[0].clone();
+        let pins = a.profile.solana.as_ref().unwrap();
+        assert!(prepare(&g, &s, pins, 131).is_err());
+        assert!(prepare(&g, &s, pins, 133).is_err());
+        b.amendments.push(a.amendment.clone());
+        assert!(validate(&g, &s, &b).is_err());
+        b.amendments.clear();
+        b.vault_bridge_route_profile_activations[0]
+            .profile
+            .solana
+            .as_mut()
+            .unwrap()
+            .anchor
+            .handoff = Some(postfiat_types::SolanaRankedHandoff {
+            predecessor_set_hash: "aa".repeat(32),
+            predecessor_key_table_hash: "bb".repeat(32),
+            listed_stake: 100,
+        });
+        assert!(validate(&g, &s, &b).is_err());
+        s.policy_cutover.as_mut().unwrap().renewal_disabled = true;
+        assert!(prepare(&g, &s, pins, 132).is_err());
+        s.policy_cutover.as_mut().unwrap().renewal_disabled = false;
+        s.vault_bridge_route_profiles
+            .push(postfiat_types::VaultBridgeRouteProfileRecordV1::new(&a, 132).unwrap());
+        assert!(prepare(&g, &s, pins, 232).is_err());
+    }
 }

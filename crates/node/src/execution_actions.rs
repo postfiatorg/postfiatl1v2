@@ -1896,6 +1896,7 @@ pub(super) fn execute_archived_governance_batch(
 /// replay does: the genesis lanes stand in for the ledger's lanes, so a release
 /// cap amendment for a lane genesis does not configure is refused as at block
 /// execution and both governance states agree.
+#[cfg(test)]
 pub(super) fn execute_ledgerless_archived_governance_batch(
     governance: &mut GovernanceState,
     genesis: &Genesis,
@@ -2038,6 +2039,17 @@ pub(super) fn verify_account_governance(
     batch: &GovernanceActionBatch,
     height: u64,
 ) -> Result<(), String> {
+    let policy = crate::cobalt_authority::active(genesis, height);
+    if !policy
+        && batch.root_approval.as_ref().is_some_and(|a| {
+            matches!(
+                a.lane_control,
+                Some(postfiat_types::root_accounts::LaneControlChange::StopPrepare { .. })
+            )
+        })
+    {
+        return Err("prepare stop requires validator policy".into());
+    }
     let Some(initial) = &genesis.account_governance else {
         if genesis.root_account_hash.is_some() || batch.root_approval.is_some() {
             return Err("root account governance requires a genesis roster".into());
@@ -2110,6 +2122,35 @@ pub(super) fn verify_account_governance(
         cutoff,
         height,
     )?;
+    if policy {
+        if !approval.witnesses.is_empty()
+            || approval.next_roster.is_some()
+            || approval.roster_effective_height.is_some()
+            || approval.cancel_roster_nonce.is_some()
+            || batch
+                .validator_decision_v2
+                .as_ref()
+                .is_none_or(|v| v.nonce != approval.nonce)
+            || approval.inclusion_height != height
+            || state.profile_governance_nonce.checked_add(1) != Some(approval.nonce)
+        {
+            return Err("account policy requires the next validator decision".into());
+        }
+        if let Some(fee) = &approval.relay_fee {
+            let mut payer = batch.clone();
+            payer.batch_id.clear();
+            payer
+                .validator_decision_v2
+                .as_mut()
+                .unwrap()
+                .approvals
+                .clear();
+            payer.root_approval.as_mut().unwrap().inclusion_height = 0;
+            let body = postfiat_types::root_accounts::governance_body(hash, &digest, &payer)?;
+            fee.verify(&body)?;
+        }
+        return Ok(());
+    }
     approval.validate_schedule(state.scheduled_account_roster.as_ref(), height)?;
     let roster = state
         .scheduled_account_roster
@@ -2136,13 +2177,54 @@ pub(super) fn execute_governance_batch_with_replay(
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
     registry: Option<&ValidatorRegistry>,
 ) -> Vec<Receipt> {
+    execute_authorized_governance(
+        governance,
+        ledger,
+        genesis,
+        batch,
+        block_height,
+        historical_replay,
+        orchard_balances,
+        registry,
+        "",
+        None,
+    )
+}
+
+pub(super) fn execute_authorized_governance(
+    governance: &mut GovernanceState,
+    ledger: Option<&mut LedgerState>,
+    genesis: Option<&Genesis>,
+    batch: &GovernanceActionBatch,
+    block_height: u64,
+    historical_replay: bool,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    registry: Option<&ValidatorRegistry>,
+    parent: &str,
+    decision: Option<crate::cobalt_authority::Verified<'_>>,
+) -> Vec<Receipt> {
+    let active = genesis.is_some_and(|g| crate::cobalt_authority::active(g, block_height));
+    if active != decision.is_some()
+        || active
+            != (batch.validator_decision_v1.is_some() || batch.validator_decision_v2.is_some())
+        || decision
+            .as_ref()
+            .is_some_and(|d| !d.matches(governance, batch, block_height, parent))
+    {
+        return vec![Receipt::rejected(
+            batch.batch_id.clone(),
+            "governance_approval_refused",
+            "missing or stale validator approval",
+        )];
+    }
+    let registry = decision.as_ref().map(|d| &d.registry).or(registry);
     if genesis.is_some_and(|g| fee_schedule_v1::active(g, governance, block_height)) {
         if let Err(code) = fee_schedule_v1::governance_gate(batch) {
             return vec![Receipt::rejected(batch.batch_id.clone(), code, code)];
         }
     }
     let uses_profile_governance =
-        batch.validator_change.is_some() || batch.profile_approval.is_some();
+        active || batch.validator_change.is_some() || batch.profile_approval.is_some();
     if batch.validator_change.is_some() && batch.root_approval.is_some() {
         return vec![Receipt::rejected(
             batch.batch_id.clone(),
@@ -2241,7 +2323,19 @@ pub(super) fn execute_governance_batch_with_replay(
             let state = shadow_ledger
                 .as_mut()
                 .expect("lane schedule has an account ledger");
-            if let Err(reason) = change.apply(state, approval.nonce, block_height) {
+            let applied = match change {
+                postfiat_types::root_accounts::LaneControlChange::StopPrepare {
+                    committee,
+                    policy_epoch,
+                } if active => postfiat_execution::fastswap_control::stop_prepares(
+                    state,
+                    committee,
+                    *policy_epoch,
+                    block_height,
+                ),
+                _ => change.apply(state, approval.nonce, block_height),
+            };
+            if let Err(reason) = applied {
                 return vec![Receipt::rejected(
                     batch.batch_id.clone(),
                     "account_governance_refused",
@@ -2337,7 +2431,9 @@ pub(super) fn execute_governance_batch_with_replay(
                 governance_relay_minimum(batch, v1).expect("validated governance relay minimum");
             receipt.account_reserve = postfiat_execution::ACCOUNT_RESERVE;
         }
-        shadow.account_governance_nonce = approval.nonce;
+        if !active {
+            shadow.account_governance_nonce = approval.nonce;
+        }
         *governance = shadow;
         if let (Some(state), Some(after)) = (ledger, shadow_ledger) {
             *state = after;
@@ -2528,7 +2624,9 @@ fn apply_governance_amendments(
                     orchard_balances,
                     amendment,
                     block_height,
-                    batch.profile_approval.is_some(),
+                    batch.profile_approval.is_some()
+                        || (batch.validator_decision_v1.is_some()
+                            || batch.validator_decision_v2.is_some()),
                 ) {
                     receipts.push(Receipt::rejected(
                         amendment.amendment_id.clone(),
@@ -2595,7 +2693,14 @@ fn execute_governance_actions(
         let mut other = ledger.as_deref().map(audit::reload);
         let mut other_governance = governance.clone();
         let run = |g: &mut GovernanceState, l: Option<&mut LedgerState>| {
-            execute_governance_batch_with_replay(
+            // Replay the already authorized action on both ledger representations.
+            let execute =
+                if batch.validator_decision_v1.is_some() || batch.validator_decision_v2.is_some() {
+                    execute_governance_actions
+                } else {
+                    execute_governance_batch_with_replay
+                };
+            execute(
                 g,
                 l,
                 genesis,
@@ -2616,7 +2721,33 @@ fn execute_governance_actions(
         return receipts;
     }
 
-    if let Some(change) = &batch.validator_change {
+    if batch.validator_decision_v1.is_some() || batch.validator_decision_v2.is_some() {
+        if let Err(message) = crate::cobalt_authority::record(governance, batch, block_height) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "validator_decision_refused",
+                message,
+            )];
+        }
+        if crate::policy::disables(batch) {
+            return vec![Receipt::accepted(
+                batch.batch_id.clone(),
+                "automatic Solana action disabled",
+            )];
+        }
+        if crate::policy::dismissal(batch) {
+            return vec![Receipt::accepted(
+                batch.batch_id.clone(),
+                "policy record dismissed",
+            )];
+        }
+        if crate::cobalt_authority::is_trust_batch(batch) {
+            return vec![Receipt::accepted(
+                batch.batch_id.clone(),
+                "Cobalt decision recorded",
+            )];
+        }
+    } else if let Some(change) = &batch.validator_change {
         let result = genesis
             .ok_or_else(|| invalid_data("missing validator change genesis"))
             .and_then(|genesis| {
@@ -2646,8 +2777,10 @@ fn execute_governance_actions(
         return vec![receipt];
     }
     if let Some(genesis) = genesis.filter(|g| {
-        (g.validator_profile.is_some() && batch.root_approval.is_none())
-            || batch.profile_approval.is_some()
+        batch.validator_decision_v1.is_none()
+            && batch.validator_decision_v2.is_none()
+            && ((g.validator_profile.is_some() && batch.root_approval.is_none())
+                || batch.profile_approval.is_some())
     }) {
         if let Err(error) = postfiat_types::validator_profile::verify_batch_approval(
             genesis,
@@ -3328,7 +3461,10 @@ fn execute_governance_actions(
                     genesis,
                     amendment,
                     &active_validator_ids(governance).map_err(|e| e.to_string())?,
-                    batch.profile_approval.is_some(),
+                    batch.profile_approval.is_some()
+                        || (batch.validator_decision_v1.is_some()
+                            || batch.validator_decision_v2.is_some()),
+                    batch.validator_decision_v2.is_some(),
                 )?;
                 if activation.beacon_finality_bootstrap.is_some()
                     || postfiat_types::solana_exit::registered(governance).is_some()

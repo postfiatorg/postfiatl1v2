@@ -2933,6 +2933,8 @@ pub fn build_governance_action_batch_with_fastswap_bootstraps(
         root_approval: None,
         validator_change: None,
         profile_approval: None,
+        validator_decision_v2: None,
+        validator_decision_v1: None,
         batch_id,
         amendments,
         validator_registry_updates: registry_updates,
@@ -3255,6 +3257,12 @@ pub fn verify_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    if crate::cobalt_authority::is_trust_batch(batch) {
+        if crate::cobalt_authority::trust_batch_id(genesis, batch)? != batch.batch_id {
+            return Err(invalid_data("Cobalt profile batch ID mismatch"));
+        }
+        return Ok(());
+    }
     check_quota_domains(genesis, batch)?;
     postfiat_types::validator_profile::check_batch_roster_domain(genesis, batch)
         .map_err(invalid_data)?;
@@ -3371,6 +3379,12 @@ pub fn verify_governance_action_batch_id(
         verify_governance_amendment_evidence(genesis, &activation.amendment)?;
     }
     verify_storage_commitment_action_bindings(genesis, batch)?;
+    if batch.validator_decision_v2.is_some() {
+        if batch.batch_id != crate::policy::batch_id(genesis, batch)? {
+            return Err(invalid_data("policy batch id mismatch"));
+        }
+        return Ok(());
+    }
     if batch.amendments.is_empty()
         && batch.validator_registry_updates.is_empty()
         && batch.cobalt_authority_transitions.is_empty()
@@ -3534,6 +3548,9 @@ pub(super) fn verify_archived_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    if batch.validator_decision_v2.is_some() {
+        return verify_governance_action_batch_id(genesis, batch);
+    }
     if batch.validator_change.is_some() {
         return verify_validator_change_id(genesis, batch);
     }
@@ -4206,8 +4223,6 @@ pub(super) fn requires_pq_registry(
             && governance.pq_fee_schedule_in_force(height))
 }
 
-pub(super) use verify_signed_governance_batch as verify_live_signed_governance_batch;
-
 /// With the FastPay committee rules v1 in force, a batch carrying a FastPay
 /// committee install must have its signatures checked on every path: live,
 /// follower, and archived replay.
@@ -4387,13 +4402,21 @@ fn check_quota_domains(genesis: &Genesis, batch: &GovernanceActionBatch) -> io::
     Ok(())
 }
 
-pub(super) fn verify_signed_governance_batch(
+pub(super) fn verify_live_signed_governance_batch(
     genesis: &Genesis,
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
+    if batch.validator_decision_v1.is_some()
+        || batch.validator_decision_v2.is_some()
+        || crate::cobalt_authority::active(genesis, proposal_slot)
+    {
+        return Err(invalid_data(
+            "validator decisions require the finalized parent",
+        ));
+    }
     if crate::fee_schedule_v1::active(genesis, governance, proposal_slot) {
         crate::fee_schedule_v1::governance_gate(batch).map_err(invalid_data)?;
     }
@@ -4434,6 +4457,26 @@ pub(super) fn verify_governance_action_authorizations(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
+    if crate::cobalt_authority::active(genesis, proposal_slot)
+        || batch.validator_decision_v1.is_some()
+        || batch.validator_decision_v2.is_some()
+    {
+        return Err(invalid_data(
+            "validator decisions require the finalized parent",
+        ));
+    }
+    verify_policy(genesis, governance, registry, batch, proposal_slot, false)
+}
+
+pub(super) fn verify_policy(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+    validator_quorum: bool,
+) -> io::Result<()> {
+    let independent = validator_quorum || batch.profile_approval.is_some();
     for amendment in &batch.amendments {
         if let Some((_, message)) =
             crate::execution_actions::pq_governance_domain_rejection(amendment, Some(genesis))
@@ -4463,17 +4506,19 @@ pub(super) fn verify_governance_action_authorizations(
     {
         verify_one_pending_validator_registry_update(governance, registry, batch, proposal_slot)?;
     }
-    match crate::cobalt_handoff::verify_governance_authority_batch(
-        genesis,
-        governance,
-        registry,
-        batch,
-        proposal_slot,
-    )? {
-        crate::cobalt_handoff::GovernanceAuthorityBatchKind::Foundation => {}
-        crate::cobalt_handoff::GovernanceAuthorityBatchKind::AuthorityTransition
-        | crate::cobalt_handoff::GovernanceAuthorityBatchKind::CobaltValidatorTrustUpdate => {
-            return Ok(())
+    if !validator_quorum {
+        match crate::cobalt_handoff::verify_governance_authority_batch(
+            genesis,
+            governance,
+            registry,
+            batch,
+            proposal_slot,
+        )? {
+            crate::cobalt_handoff::GovernanceAuthorityBatchKind::Foundation => {}
+            crate::cobalt_handoff::GovernanceAuthorityBatchKind::AuthorityTransition
+            | crate::cobalt_handoff::GovernanceAuthorityBatchKind::CobaltValidatorTrustUpdate => {
+                return Ok(())
+            }
         }
     }
     let validators = active_validator_ids(governance)?;
@@ -4491,7 +4536,7 @@ pub(super) fn verify_governance_action_authorizations(
         .filter(|a| postfiat_types::is_pq_quota_governance_kind(&a.kind))
         .collect();
     if !subset.is_empty() {
-        if !bft_quorum_v1 || batch.profile_approval.is_some() {
+        if !bft_quorum_v1 || independent {
             return Err(invalid_data(PqQuotaError::GovernanceQuorum));
         }
         for a in &subset {
@@ -4529,10 +4574,7 @@ pub(super) fn verify_governance_action_authorizations(
     // authorization-set check below then requires that many distinct valid
     // signatures from them, one per supporter.
     let require_bft = |label: &str, declared: usize, signed: usize| -> io::Result<()> {
-        if bft_quorum_v1
-            && (declared < bft_required
-                || (batch.profile_approval.is_none() && signed < bft_required))
-        {
+        if bft_quorum_v1 && (declared < bft_required || (!independent && signed < bft_required)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -4561,7 +4603,7 @@ pub(super) fn verify_governance_action_authorizations(
                 governance,
                 amendment,
                 proposal_slot,
-                batch.profile_approval.is_some(),
+                independent,
             )
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         }
@@ -4615,7 +4657,7 @@ pub(super) fn verify_governance_action_authorizations(
             continue;
         }
         verify_signed_governance_authorization_set(
-            batch.profile_approval.is_some(),
+            independent,
             "governance amendment",
             &amendment.validators,
             amendment.quorum,
@@ -4647,7 +4689,7 @@ pub(super) fn verify_governance_action_authorizations(
             update.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
-            batch.profile_approval.is_some(),
+            independent,
             "validator registry update",
             &update.validators,
             update.quorum,
@@ -4677,7 +4719,7 @@ pub(super) fn verify_governance_action_authorizations(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
-            batch.profile_approval.is_some(),
+            independent,
             "FastSwap governance bootstrap",
             &amendment.validators,
             amendment.quorum,
@@ -4712,7 +4754,7 @@ pub(super) fn verify_governance_action_authorizations(
             let lane_members = lane_validator_ids(genesis, &lane, &validators);
             if committee_rules {
                 verify_fastpay_committee_rules_v1(
-                    batch.profile_approval.is_some(),
+                    independent,
                     &validators,
                     &lane,
                     &lane_members,
@@ -4725,7 +4767,7 @@ pub(super) fn verify_governance_action_authorizations(
             }
         }
         verify_signed_governance_authorization_set(
-            batch.profile_approval.is_some(),
+            independent,
             "FastPay recovery governance bootstrap",
             &amendment.validators,
             amendment.quorum,
@@ -4770,7 +4812,8 @@ pub(super) fn verify_governance_action_authorizations(
                 genesis,
                 amendment,
                 &validators,
-                batch.profile_approval.is_some(),
+                independent,
+                batch.validator_decision_v2.is_some(),
             )
             .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
         }
@@ -4780,7 +4823,7 @@ pub(super) fn verify_governance_action_authorizations(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
-            batch.profile_approval.is_some(),
+            independent,
             "vault bridge route profile activation",
             &amendment.validators,
             amendment.quorum,
@@ -6848,11 +6891,10 @@ pub(super) fn lane_registry_at<'a>(
     registry: &'a ValidatorRegistry,
     height: u64,
 ) -> io::Result<std::borrow::Cow<'a, ValidatorRegistry>> {
-    let Some(profile) = &genesis.validator_profile else {
+    if genesis.validator_profile.is_none() {
         return Ok(std::borrow::Cow::Borrowed(registry));
-    };
-    let epoch = profile
-        .epoch_at(&governance.validator_changes, height)
+    }
+    let epoch = crate::cobalt_authority::effective_epoch(genesis, governance, height)
         .map_err(invalid_data)?;
     let validators = epoch
         .members

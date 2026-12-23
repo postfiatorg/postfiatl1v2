@@ -286,6 +286,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub mod block_clock;
 pub mod block_vote_records;
+pub mod cobalt_authority;
 pub mod cobalt_authority_certificate;
 pub mod cobalt_e5_live_drill;
 pub mod cobalt_handoff;
@@ -294,6 +295,8 @@ pub mod cobalt_shadow;
 pub mod cobalt_shadow_runtime;
 pub mod halt_rescue;
 pub mod operator_attestations;
+pub mod policy;
+mod policy_cutover;
 pub use operator_attestations::*;
 mod yolo_target_queries;
 pub use yolo_target_queries::*;

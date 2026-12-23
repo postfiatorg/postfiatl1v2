@@ -131,6 +131,18 @@ fn profile_link_key(
             )
             .any(|r| r.validator_id == signer && r.link_key == presented);
         if !registered {
+            if postfiat_node::cobalt_authority::active(&genesis, u64::MAX)
+                && postfiat_node::cobalt_authority::active(
+                    &genesis,
+                    store
+                        .read_chain_tip()
+                        .map_err(|e| e.to_string())?
+                        .height
+                        .saturating_add(1),
+                )
+            {
+                return Err("history reader needs an admission in certified history".into());
+            }
             let proof = admission
                 .ok_or("history reader has no known link registration or council admission")?;
             profile.verify_catch_up_admission(&topology.genesis_hash, proof, signer, presented)?;
@@ -138,8 +150,7 @@ fn profile_link_key(
         return Ok(ProfileLinkKey::Registered(presented.into()));
     }
     let height = next_identity_height(&store, &history)?;
-    profile
-        .epoch_at(&history.validator_changes, height)?
+    postfiat_node::cobalt_authority::effective_epoch(&genesis, &history, height)?
         .members
         .into_iter()
         .find(|m| m.validator_id == signer)
@@ -397,16 +408,12 @@ pub(super) fn profile_session_key(
 ) -> Result<(postfiat_crypto_provider::SignatureScheme, String), String> {
     let store = postfiat_storage::NodeStore::try_new(data_dir).map_err(|e| e.to_string())?;
     let genesis = store.read_genesis().map_err(|e| e.to_string())?;
-    let profile = genesis
-        .validator_profile
-        .as_ref()
-        .ok_or("validator sessions require a validator profile")?;
     if topology.genesis_hash != postfiat_execution::genesis_hash(&genesis) {
         return Err("transport domain differs from registered vote domain".into());
     }
     let history = store.read_governance().map_err(|e| e.to_string())?;
     let height = next_identity_height(&store, &history)?;
-    let epoch = profile.epoch_at(&history.validator_changes, height)?;
+    let epoch = postfiat_node::cobalt_authority::effective_epoch(&genesis, &history, height)?;
     epoch
         .members
         .iter()

@@ -363,7 +363,7 @@ fn governance_bft_kind_list_matches_the_cobalt_whitelist() {
     let start = source
         .rfind("    match kind {\n        GOVERNANCE_KIND_VALIDATOR_SET")
         .unwrap();
-    let end = start + source[start..].find("=> Ok(()),").unwrap();
+    let end = start + source[start..].find("other => Err(").unwrap();
     let arms: Vec<&str> = source[start..end]
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|token| {

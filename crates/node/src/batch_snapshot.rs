@@ -743,6 +743,13 @@ fn apply_batch_with_timings_inner(
 
     let stage_start = std::time::Instant::now();
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
+    crate::policy_cutover::project(
+        &genesis,
+        &mut governance,
+        &mut ledger,
+        chain_tip.height.saturating_add(1),
+        &chain_tip.block_hash,
+    );
     let block_height = chain_tip
         .height
         .checked_add(1)
@@ -970,6 +977,7 @@ fn apply_batch_with_timings_inner(
 pub fn bridge_upsert_domain(options: BridgeDomainOptions) -> io::Result<BridgeDomain> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let mut bridge = store.read_bridge()?;
     let domain = upsert_domain_with_metadata(
         &mut bridge,
@@ -996,6 +1004,7 @@ pub fn bridge_upsert_domain(options: BridgeDomainOptions) -> io::Result<BridgeDo
 pub fn bridge_transfer(options: BridgeTransferOptions) -> io::Result<BridgeTransfer> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let governance = store.read_governance()?;
     let witness_epoch =
         resolve_bridge_witness_epoch(options.witness_epoch, governance.bridge_witness_epoch)?;
@@ -1072,6 +1081,7 @@ pub fn bridge_transfer(options: BridgeTransferOptions) -> io::Result<BridgeTrans
 pub fn bridge_pause(options: BridgePauseOptions) -> io::Result<BridgeDomain> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let mut bridge = store.read_bridge()?;
     let domain =
         set_domain_paused(&mut bridge, &options.domain_id, options.paused).map_err(bridge_error)?;
@@ -1093,6 +1103,7 @@ pub fn create_bridge_domain_batch(
 ) -> io::Result<BridgeActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let actions = vec![BridgeAction::Domain(BridgeDomainAction {
         domain_id: options.domain_id,
         name: options.name,
@@ -1113,6 +1124,7 @@ pub fn create_bridge_transfer_batch(
 ) -> io::Result<BridgeActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let governance = store.read_governance()?;
     let witness_epoch =
         resolve_bridge_witness_epoch(options.witness_epoch, governance.bridge_witness_epoch)?;
@@ -1156,6 +1168,7 @@ pub fn create_bridge_pause_batch(
 ) -> io::Result<BridgeActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let actions = vec![BridgeAction::Pause(BridgePauseAction {
         domain_id: options.domain_id,
         paused: options.paused,
@@ -1178,6 +1191,7 @@ pub fn apply_bridge_batch_with_replay(
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let mut bridge = store.read_bridge()?;
     let mut governance = store.read_governance()?;
     let validator_registry =
