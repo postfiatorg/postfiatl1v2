@@ -23,9 +23,12 @@ Each theorem holds for all 17 transaction families, all four signature schemes a
 None of the three can panic, and no `u128` step inside them overflows. That is the rule in Section 4.1 of the
 specification: checked integers, and an overflow rejects the transaction.
 
-**One place where the model is silent.** The model prices `GovernanceQuorumBatch` at 0 for any amendment count. The Rust
-counts state bytes first, so it returns `None` when `23,296 * amendment_count` passes `u64::MAX`, which takes more than
-7.9 * 10^14 amendments. `Controls.lean` has the example. The block cap is 4 amendments, so no valid block reaches it.
+**Where the model is silent.** The Rust counts state bytes first, so `minimum_fee_v1` returns `None` for both governance
+batches when `23,296 * amendment_count` passes `u64::MAX`, which takes more than 7.9 * 10^14 amendments. There the model
+can still give a fee that fits in a `u64`: always 0 for `GovernanceQuorumBatch`, and at least a 256th of the state bytes
+for `GovernanceRelayedBatch`. `minimum_fee_v1_exact` covers both cases. `Controls.lean` has the quorum batch as an example.
+No valid block reaches it: a quorum batch is capped at 4 amendments per block, and a relayed batch, which that cap does
+not cover (specification L-8), must fit the 1 MiB batch payload limit.
 
 ## What is not proved
 
