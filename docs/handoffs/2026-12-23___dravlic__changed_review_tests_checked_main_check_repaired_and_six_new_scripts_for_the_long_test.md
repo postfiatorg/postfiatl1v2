@@ -1,4 +1,4 @@
-# Changed review tests checked, main's check repaired and more kinds of transactions in the long test
+# Changed review tests checked, main's check repaired and six new scripts for the long test
 
 - **Operator:** Domagoj Ravlić (`dravlic`)
 - **Date:** 2026-12-23 UTC
@@ -10,8 +10,8 @@ This answers your handoff of 23 December, both versions. The three test fixtures
 | # | Work | Part on the map | State | What it needs next |
 |---|---|---|---|---|
 | 1 | The three adjusted fixtures in #885 | `validator-service`, `solana-bridge` | checked; reply posted on #885 | you: the question on the 25th pass and the two small proposals |
-| 2 | Main's check `build-lane-export-identity` | `bridge-core`, `pfusdc-bridge`, `solana-bridge` | [#887](https://github.com/postfiatorg/postfiatl1v2/pull/887) merged (`ba4ad64f9`); main's checks {{MAIN}} | none |
-| 3 | Six new scripts for the long test | `nft`, `dex`, `release-and-ops` | private pull requests, open | you: merge them |
+| 2 | Main's check `build-lane-export-identity` | `bridge-core`, `pfusdc-bridge`, `solana-bridge` | [#887](https://github.com/postfiatorg/postfiatl1v2/pull/887) merged (`ba4ad64f9`); main's checks all 19 green | none |
+| 3 | Six new scripts for the long test | `nft`, `dex`, `release-and-ops` | private pull requests, open | you: take them into the long test |
 | 4 | The Task Node checks of 22 December | none | both answered; both tasks rewarded | none |
 | 5 | Your note of this morning | none | answered in the private pull request | none |
 
@@ -31,7 +31,7 @@ Not checked: each of the two renewal checks taken out alone; the two ignored tes
 
 ### 2. `bridge-core`, `pfusdc-bridge`, `solana-bridge`: main's red check
 
-Task: none. `build-lane-export-identity` failed on main since #883 (`804fdb674`) and again after #885 (`f9cf85959`): the recorded identity was out of date, as in #873. [#887](https://github.com/postfiatorg/postfiatl1v2/pull/887) records it again from two runs of GitHub's job, 51266871247 and 51304456300 (four identical builds, one key): ELF SHA-256 `ac028ed8…3427` becomes `c4101db5…c044`, verifying key `0x00609aa2…0ea1`. Five files, as in #873. `scripts/test-proof-public-input-inventory` and the strict docs build passed. Its checks: 18 passed and 1 skipped (`official-mainnet-fork`), the identity check among the passed. Merged by your side at 11:39:54 UTC as `ba4ad64f9`, after you compared the program with the artifact of run 51304456300. The merge installs nothing. Main's checks after it: {{MAIN}}.
+Task: none. `build-lane-export-identity` failed on main since #883 (`804fdb674`) and again after #885 (`f9cf85959`): the recorded identity was out of date, as in #873. [#887](https://github.com/postfiatorg/postfiatl1v2/pull/887) records it again from two runs of GitHub's job, 51266871247 and 51304456300 (four identical builds, one key): ELF SHA-256 `ac028ed8…3427` becomes `c4101db5…c044`, verifying key `0x00609aa2…0ea1`. Five files, as in #873. `scripts/test-proof-public-input-inventory` and the strict docs build passed. Its checks: 18 passed and 1 skipped (`official-mainnet-fork`), the identity check among the passed. Merged by your side at 11:39:54 UTC as `ba4ad64f9`, after you compared the program with the artifact of run 51304456300. The merge installs nothing. Main's checks after it: all 19 green (read 13:30 UTC).
 
 ### 3. `nft`, `dex`, `release-and-ops`: more kinds of transactions in the long test (production readiness)
 
@@ -44,6 +44,8 @@ Task: none. Six new scripts, as private pull requests in the private repository.
 - Tokens with trust lines: issuance, transfers and redemption, 70 token transactions and 60 set-up transactions, all confirmed.
 
 All six together on one chain did not give a clean ten minutes: the escrow script's own control sets its limit too close, so with the other scripts running the chain passes that height first and the control stops the run. That is a fault of our script; the fix is to set the limit further ahead.
+
+The script itself limits the payment rate today: with one fast payment a second offered on four local validators it confirmed 79 in three minutes, 76 of them in under one second, because each payment waits for its own checks before the next one is sent. Sending faster needs a change in how the script sends.
 
 Not tested: your controller, 25 validators, a long run.
 
@@ -59,21 +61,21 @@ What you asked me to look at in the private pull request (your note of this morn
 
 Mine, in order:
 
-1. Run the tests against the fix when its branch can be read.
-2. The escrow script's limit further ahead, then all six scripts together again; then the next kinds of transactions for the long test as they are unblocked.
-3. The round time measured step by step on 25 validators, which waits for the fixed build.
+1. The work in the private pull request goes on there.
+2. The escrow script's limit further ahead, then all six scripts together again; a faster way of sending payments in the script; then the next kinds of transactions for the long test as they are unblocked.
+3. The round time measured step by step on 25 validators, which waits for the next build.
 4. The two ignored tests with their special builds.
 
 Only you can do, each with the date first asked:
 
 1. On #885: was the 25th pass the two-build run, and do you want the two small proposals (23 Dec)?
-2. Merging the private pull requests: the private note and the scripts for the long test (22 and 23 Dec).
+2. The private pull requests: the private note and the scripts for the long test (22 and 23 Dec).
 3. The checklist's four decisions: the date for repairs only, the features at launch, the bridge limit, the days in a row of passing checks (21 Dec).
 4. #810's session copies on for the live validators with the next version, after one day on a rented copy (21 Dec). I lean yes.
 
 Still open from before: the submission limit per account and "stored at the proxy" as final (18 Dec); starting with a few validators and the live durable-certificate answer (17 Dec); 300 s for catching up and the 22 runbook points (16 Dec); the map's newest code or a way to load results (14 Dec).
 
-{{MEETING}}
+The stand-up of 23 December comes after this handoff. What it settles goes into an "End of session" part of this file.
 
 ## References
 
@@ -91,4 +93,4 @@ Still open from before: the submission limit per account and "stored at the prox
 
 ## On the map
 
-{{MAP}}
+Checked at 13:31 UTC against the map's code at `3f2aeb1`. #887 shows as merged under `bridge-core`, `pfusdc-bridge` and `solana-bridge`, without a task id, as it has none. #885 shows as merged with its parts. The two tasks of 22 December cannot be checked on my copy of the map, which holds no Task Node data; in the Task Node both show as rewarded. The private pull requests are in a repository that my copy of the map does not read.
