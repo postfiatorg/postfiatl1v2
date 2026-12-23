@@ -1463,6 +1463,38 @@ pub fn verify_governance_amendment(
     domain: &CobaltDomain,
     amendment: &GovernanceAmendment,
 ) -> Result<(), String> {
+    // A standalone legacy record has no proof of policy authorization.
+    verify_governance_amendment_at(domain, amendment, 0)
+}
+
+/// Verify evidence under the rule at inclusion. A scheduled start is part of
+/// the signed terms and does not select the validator authorization regime.
+pub fn verify_governance_amendment_at(
+    domain: &CobaltDomain,
+    amendment: &GovernanceAmendment,
+    block_height: u64,
+) -> Result<(), String> {
+    let policy = postfiat_types::validator_profile::policy_release_at(
+        &domain.chain_id,
+        &domain.genesis_hash,
+    ).is_some_and(|h| block_height >= h);
+    verify_amendment_evidence(domain, amendment, policy)
+}
+
+/// Structural check for a policy envelope before its block is known. Its
+/// inclusion height is checked separately on admission and certified replay.
+pub fn verify_policy_amendment_evidence(
+    domain: &CobaltDomain,
+    amendment: &GovernanceAmendment,
+) -> Result<(), String> {
+    verify_amendment_evidence(domain, amendment, true)
+}
+
+fn verify_amendment_evidence(
+    domain: &CobaltDomain,
+    amendment: &GovernanceAmendment,
+    policy: bool,
+) -> Result<(), String> {
     if postfiat_types::is_pq_quota_governance_kind(&amendment.kind) {
         validate_domain_amendment_kind(domain, &amendment.kind)?;
         if amendment.chain_id != domain.chain_id
@@ -1491,12 +1523,7 @@ pub fn verify_governance_amendment(
             .is_none_or(|h| amendment.activation_height < h)
             || amendment.value != 1
             || amendment.paused
-            || if postfiat_types::validator_profile::policy_release_at(
-                &domain.chain_id,
-                &domain.genesis_hash,
-            )
-            .is_some_and(|h| amendment.activation_height >= h)
-            {
+            || if policy {
                 amendment.quorum
                     != postfiat_types::solana_exit::policy_quorum(amendment.validators.len())
             } else if second {

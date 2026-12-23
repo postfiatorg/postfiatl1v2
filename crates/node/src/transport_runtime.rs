@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::OnceLock;
 
+pub(crate) mod fastpay_pull;
 mod signals;
 use signals::{
     install_transport_validator_signal_handlers, TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED,
@@ -2441,6 +2442,7 @@ fn transport_request_store_and_status(
                 | TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
                 | TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
                 | TRANSPORT_HEALTH_REQUEST_SCHEMA
+                | fastpay_pull::SCHEMA
                 | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
                 | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
         )
@@ -2509,6 +2511,7 @@ fn transport_request_store_and_status(
             TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
                 | TRANSPORT_BATCH_SCHEMA
                 | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+                | fastpay_pull::SCHEMA
                 | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
         );
     let cached_identity_status = if uses_identity_only {
@@ -3106,6 +3109,28 @@ fn handle_transport_validator_connection(
                         )?;
                         break;
                     }
+                }
+            }
+            fastpay_pull::SCHEMA => {
+                if let Err(error) = fastpay_pull::serve(
+                    &mut writer,
+                    &data_dir,
+                    &topology,
+                    &local_status,
+                    &line,
+                ) {
+                    record_transport_validator_rejection(
+                        &mut writer,
+                        &data_dir,
+                        &topology,
+                        &local_status,
+                        connection_index,
+                        "fastpay_pull",
+                        error,
+                        &event_writer,
+                        &shared_state,
+                    )?;
+                    break;
                 }
             }
             TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA => {

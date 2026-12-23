@@ -131,16 +131,7 @@ fn profile_link_key(
             )
             .any(|r| r.validator_id == signer && r.link_key == presented);
         if !registered {
-            if postfiat_node::cobalt_authority::active(&genesis, u64::MAX)
-                && postfiat_node::cobalt_authority::active(
-                    &genesis,
-                    store
-                        .read_chain_tip()
-                        .map_err(|e| e.to_string())?
-                        .height
-                        .saturating_add(1),
-                )
-            {
+            if history_policy_active(&store, postfiat_node::cobalt_authority::release_height(&genesis))? {
                 return Err("history reader needs an admission in certified history".into());
             }
             let proof = admission
@@ -385,6 +376,17 @@ fn import_link_signing_key(
         })?);
     fips205::slh_dsa_sha2_256s::PrivateKey::try_from_bytes(*bytes)
         .map_err(|reason| format!("link key is malformed: {reason}"))
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn history_policy_active(
+    store: &postfiat_storage::NodeStore,
+    release: Option<u64>,
+) -> Result<bool, String> {
+    match release {
+        Some(h) => Ok(next_identity_height(store)? >= h),
+        None => Ok(false),
+    }
 }
 
 /// A change in block H first affects H+1, so a live identity is the next block's.
@@ -3286,6 +3288,120 @@ pub(super) fn is_ipv6_unicast_link_local(address: &std::net::Ipv6Addr) -> bool {
 #[cfg(test)]
 mod transport_cli_tests {
     use super::*;
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn voting_rule2_history_reader_uses_same_genesis_height_as_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let genesis = postfiat_types::Genesis::new("history-height");
+        let store = postfiat_storage::NodeStore::new(tmp.path());
+        store.write_genesis(&genesis).unwrap();
+        assert_eq!(next_identity_height(&store).unwrap(), 1);
+        assert!(history_policy_active(&store, Some(1)).unwrap());
+        assert!(!history_policy_active(&store, Some(2)).unwrap());
+        assert!(!history_policy_active(&store, None).unwrap());
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn policy_upgrade_session_height_after_recovery() {
+        use postfiat_types::{ChainTipState, GovernanceState, PolicyCutover};
+        const RECOVERY_PARENT: u64 = 16;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = postfiat_storage::NodeStore::new(tmp.path());
+        let mut history = GovernanceState::new(6);
+        history.policy_cutover = Some(PolicyCutover {
+            renewal_disabled: false,
+            payouts_disabled: false,
+            height: 11,
+            parent: "a".repeat(96),
+            pending: Default::default(),
+        });
+        store.write_governance(&history).unwrap();
+        store
+            .write_chain_tip(&ChainTipState {
+                schema: "postfiat-chain-tip-v1".into(),
+                chain_id: "recovery-test".into(),
+                genesis_hash: "b".repeat(96),
+                protocol_version: 1,
+                height: RECOVERY_PARENT,
+                block_hash: "c".repeat(96),
+                state_root: "d".repeat(96),
+                ordered_batch_count: RECOVERY_PARENT,
+                receipt_count: 0,
+                history_base_height: 0,
+            })
+            .unwrap();
+        drop(store);
+        let reopened = postfiat_storage::NodeStore::try_new(tmp.path()).unwrap();
+        let saved = reopened.read_governance().unwrap();
+        assert!(saved.validator_changes.is_empty());
+        // A recovery release can replace vote keys without a journal row.
+        assert_eq!(
+            next_identity_height(&reopened).unwrap(),
+            reopened.read_chain_tip().unwrap().height + 1
+        );
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    #[ignore = "requires a recovery build and the finalized parent it names"]
+    fn policy_upgrade_recovered_sessions_match_the_next_signer() {
+        use postfiat_node::{
+            next_profile_vote_registry, validator_signer_holds_registered_profile_keys,
+            ValidatorPublicKey, ValidatorSignerDescription,
+        };
+        use postfiat_types::validator_profile::{ValidatorBinding, ACTIVE, EMERGENCY};
+
+        let dir = PathBuf::from(
+            std::env::var_os("POSTFIAT_TEST_RECOVERY_PARENT").expect("recovery parent"),
+        );
+        let store = postfiat_storage::NodeStore::try_new(&dir).unwrap();
+        let genesis = store.read_genesis().unwrap();
+        let history = store.read_governance().unwrap();
+        assert!(history.policy_cutover.is_some() && history.validator_changes.is_empty());
+        let registry = next_profile_vote_registry(&dir).unwrap().unwrap();
+        let bindings: Vec<ValidatorBinding> =
+            serde_json::from_value(registry["bindings"].clone()).unwrap();
+        let mut topology = test_topology("127.0.0.1");
+        topology.chain_id = genesis.chain_id.clone();
+        topology.genesis_hash = postfiat_execution::genesis_hash(&genesis);
+        topology.protocol_version = genesis.protocol_version;
+        let original = &genesis.validator_profile.as_ref().unwrap().validators;
+        assert_eq!(original.len(), bindings.len());
+        let mut changed = 0;
+        let mut mismatches = Vec::new();
+        for (old, next) in original.iter().zip(&bindings) {
+            let id = &next.validator_id;
+            assert_eq!(id, &old.binding.validator_id);
+            changed += usize::from(next.vote_key != old.binding.vote_key);
+            let public = |key: &str, algorithm: &str| ValidatorPublicKey {
+                node_id: id.clone(),
+                algorithm_id: algorithm.into(),
+                public_key_hex: key.into(),
+            };
+            let vote = public(&next.vote_key, ACTIVE.algorithm_id());
+            let expected = ValidatorSignerDescription {
+                uid: 0,
+                pid: 1,
+                durable_double_sign_protection: true,
+                fastpay_entries: 0,
+                highest_signed_height: None,
+                vote_keys: vec![vote.clone()],
+                proposal_keys: vec![vote],
+                link_keys: vec![public(&next.link_key, EMERGENCY.algorithm_id())],
+                committee_keys: vec![],
+            };
+            validator_signer_holds_registered_profile_keys(&expected, &dir, id).unwrap();
+            assert!(current_session_link(&dir, &topology, id).unwrap() == next.link_key);
+            let (scheme, key) = profile_session_key(&dir, &topology, id).unwrap();
+            if scheme != ACTIVE || key != next.vote_key {
+                mismatches.push(id.clone());
+            }
+        }
+        assert_eq!(changed, 2);
+        assert!(mismatches.is_empty(), "session vote key differs for {mismatches:?}");
+    }
 
     fn unique_transport_protocol_test_dir(label: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

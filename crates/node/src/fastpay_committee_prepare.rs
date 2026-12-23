@@ -178,13 +178,11 @@ pub fn prepare_next_fastpay_committee(
         )?;
     previous.validate()?;
 
-    let earliest = postfiat_execution::fastpay_next_committee_start_height_v1(
+    let earliest = postfiat_execution::fastpay_next_committee_start_height_at_cutover(
         &previous,
         inputs.installing_height,
-        inputs.committee_rules_v1_active
-            || inputs
-                .policy_cutover
-                .is_some_and(|h| inputs.installing_height >= h),
+        inputs.committee_rules_v1_active,
+        inputs.policy_cutover,
     )?;
     let window_lapsed = earliest != previous.new_orders_through_height.saturating_add(1);
     let valid_from = inputs

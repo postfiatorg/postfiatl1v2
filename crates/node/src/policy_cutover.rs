@@ -348,6 +348,13 @@ pub fn project(
                 .iter()
                 .any(|r| r.amendment_id == a.amendment_id && r.activated_height < h)
     };
+    fn gate(kind: &str) -> &str {
+        if postfiat_types::is_pq_rehearsal_kind(kind) {
+            postfiat_types::PQ_REHEARSAL_V1
+        } else {
+            kind
+        }
+    }
     let latest = s
         .amendments
         .iter()
@@ -355,7 +362,7 @@ pub fn project(
         .filter(|(_, a)| {
             eligible(a)
                 && matches!(
-                    a.kind.as_str(),
+                    gate(&a.kind),
                     t::PQ_REHEARSAL_V1
                         | t::GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT
                         | t::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT
@@ -368,7 +375,7 @@ pub fn project(
                         | t::GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT
                 )
         })
-        .map(|(i, a)| (a.kind.clone(), i))
+        .map(|(i, a)| (gate(&a.kind).to_owned(), i))
         .collect::<BTreeMap<_, _>>();
     for (i, a) in std::mem::take(&mut s.amendments).into_iter().enumerate() {
         let record = records.iter().find(|r| r.amendment_id == a.amendment_id);
@@ -383,7 +390,7 @@ pub fn project(
             && match validate_signing_kind(&domain, &a.kind, a.activation_height) {
                 Ok(Immediate | Inclusion) => true,
                 Ok(ValueHeight) => {
-                    u64::from(a.value) < h && latest.get(&a.kind).is_none_or(|n| *n == i)
+                    u64::from(a.value) < h && latest.get(gate(&a.kind)).is_none_or(|n| *n == i)
                 }
                 Ok(QuotaParameter) => {
                     record.activated_height.saturating_add(
@@ -416,4 +423,44 @@ pub fn project(
     s.atomic_swap_paused = replay.atomic_swap_paused;
     s.policy_cutover = Some(c);
     true
+}
+
+#[cfg(test)]
+#[test]
+fn voting_rule2_rehearsal_postponement_covers_all_fee_variants() {
+    use postfiat_types as t;
+    let g = Genesis::new_with_validator_count("rehearsal", 6);
+    let mut state = g.initial_governance();
+    let ids = active_validator_ids(&state).unwrap();
+    let mut domain = cobalt_domain(&g);
+    domain.chain_id = t::PQ_REHEARSAL_CHAIN_ID.into();
+    domain.genesis_hash = t::PQ_REHEARSAL_GENESIS_HASH.into();
+    for (kind, value, block) in [
+        (t::PQ_REHEARSAL_V1, 6, 2),
+        ("pq_payment_rehearsal_v1:fee:7", 7, 3),
+        ("pq_payment_rehearsal_v1:fee:8", 20, 4),
+    ] {
+        let row = postfiat_consensus_cobalt::ratify_governance_amendment(
+            &domain,
+            &EssentialSubsetConfig::all_of(ids.clone()),
+            kind,
+            value,
+            ids.clone(),
+        )
+        .unwrap();
+        crate::execution_actions::apply_governance_amendment_with_lifecycle_records(
+            &mut state, row, "fixture", block,
+        );
+    }
+    cobalt_authority::TEST_RELEASE.set(Some(10));
+    assert!(project(
+        &g,
+        &mut state,
+        &mut LedgerState::default(),
+        10,
+        &"aa".repeat(48)
+    ));
+    cobalt_authority::TEST_RELEASE.set(None);
+    assert!(state.amendments.is_empty());
+    assert_eq!(state.policy_cutover.unwrap().pending.len(), 3);
 }

@@ -2350,3 +2350,120 @@ fn switch_regression_signed_legacy_extension_replays() {
     assert_eq!(replay.tip_hash, tip.block_hash);
     assert_eq!(replay.state_root, tip.state_root);
 }
+
+fn signed_upgrade_batch(extra_field: bool) -> io::Result<()> {
+    let c = chain("wire-upgrade", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT;
+    let (path, slot) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule")?;
+    let original = read_governance_action_batch_file(&path)?;
+    verify(&c, &original, slot, false)?;
+    let canonical = serde_json::to_string(&original)?;
+    assert!(!canonical.contains("validator_decision_"));
+    if extra_field {
+        let mut input = serde_json::to_value(&original)?;
+        input["operator_note"] = "scheduled".into();
+        atomic_write(&path, serde_json::to_vec_pretty(&input)?)?;
+    }
+    let decoded = read_governance_action_batch_file(&path)?;
+    verify_governance_action_batch_id(&c.genesis, &decoded)?;
+    verify(&c, &decoded, slot, false)?;
+    assert_eq!(decoded.batch_id, original.batch_id);
+    assert!(
+        canonical_governance_replay_batch_payload_json(BATCH_KIND_GOVERNANCE, &path)? == canonical
+    );
+    let rows = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file: path,
+        certificate_file: None,
+    })?;
+    assert!(rows.len() == 1 && rows[0].accepted);
+    let archive = c.store.read_batch_archive()?;
+    let entry = archive
+        .find(BATCH_KIND_GOVERNANCE, &original.batch_id)
+        .unwrap();
+    assert!(entry.payload_json == canonical);
+    assert_eq!(
+        entry.payload_hash,
+        batch_archive_payload_hash(
+            &c.genesis,
+            BATCH_KIND_GOVERNANCE,
+            &original.batch_id,
+            &canonical
+        )?
+    );
+    assert!(
+        verify_blocks(NodeOptions {
+            data_dir: c.dir.clone()
+        })?
+        .verified
+    );
+    Ok(())
+}
+
+#[test]
+fn policy_upgrade_legacy_writer() -> io::Result<()> {
+    signed_upgrade_batch(false)
+}
+
+#[test]
+fn policy_upgrade_legacy_reader_with_metadata() -> io::Result<()> {
+    signed_upgrade_batch(true)
+}
+
+#[test]
+#[ignore = "requires two node builds with identical features"]
+fn policy_upgrade_cross_version_governance() -> io::Result<()> {
+    use std::process::Command;
+
+    let old = std::env::var_os("POSTFIAT_TEST_MAIN_NODE").expect("main node");
+    let new = std::env::var_os("POSTFIAT_TEST_HEAD_NODE").expect("upgrade node");
+    let c = chain("wire-cross-version", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT;
+    let (path, _) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule")?;
+    let original = read_governance_action_batch_file(&path)?;
+    let mut extended = serde_json::to_value(&original)?;
+    extended["operator_note"] = "scheduled".into();
+    let annotated = c.root.join("annotated.json");
+    atomic_write(&annotated, serde_json::to_vec_pretty(&extended)?)?;
+
+    // Each reader receives the same initial state and input file.
+    let mut expected = None;
+    for (input, name) in [(&path, "plain"), (&annotated, "annotated")] {
+        for (writer, label, reader) in [(&old, "main", &new), (&new, "upgrade", &old)] {
+            let dir = c.root.join(format!("{name}-{label}"));
+            super::fastpay_payment_safety::copy_fastpay_node_dir(&c.dir, &dir);
+            let result = Command::new(writer)
+                .args(["apply-governance-batch", "--data-dir"])
+                .arg(&dir)
+                .arg("--batch-file")
+                .arg(input)
+                .output()?;
+            assert!(result.status.success(), "{label} refused {name}");
+            let rows: Vec<Receipt> = serde_json::from_slice(&result.stdout)?;
+            assert!(rows.len() == 1 && rows[0].accepted);
+            let store = NodeStore::new(&dir);
+            let archive = store.read_batch_archive()?;
+            let entry = archive
+                .find(BATCH_KIND_GOVERNANCE, &original.batch_id)
+                .unwrap();
+            assert!(entry.payload_json == serde_json::to_string(&original)?);
+            let identity = (
+                entry.payload_hash.clone(),
+                store.read_chain_tip()?.state_root,
+            );
+            assert_eq!(expected.get_or_insert_with(|| identity.clone()), &identity);
+            let replay = Command::new(reader)
+                .args(["verify-state", "--data-dir"])
+                .arg(&dir)
+                .output()?;
+            assert!(
+                replay.status.success(),
+                "peer could not replay {name} from {label}"
+            );
+            let report: serde_json::Value = serde_json::from_slice(&replay.stdout)?;
+            assert_eq!(report["verified"], true);
+            println!("{label} committed {name}, archive and state matched, peer replayed");
+        }
+    }
+    Ok(())
+}

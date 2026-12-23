@@ -511,10 +511,15 @@ impl Runtime {
         } else {
             let cut = self.db.begin_checkpoint(0)?;
             let verifier = self.verifier.for_checkpoint();
-            (
-                Some(cut.with_verifier(move |view, bytes| verifier.verify(view, bytes))),
-                None,
-            )
+            #[cfg(test)]
+            let manifest = crate::policy::TestManifest::capture();
+            let cut = cut.with_verifier(move |view, bytes| {
+                #[cfg(test)]
+                return manifest.run(|| verifier.verify(view, bytes));
+                #[cfg(not(test))]
+                verifier.verify(view, bytes)
+            });
+            (Some(cut), None)
         };
         Ok(CapturedCut {
             parent: ReplayParent::snapshot(&view, &self.ledger, &self.mirror),

@@ -183,6 +183,11 @@ impl LoopTestNet {
         let shutdown = Arc::new(AtomicBool::new(false));
         let serve_shutdown = Arc::clone(&shutdown);
         let serve_dir = data_dir.clone();
+        // All seats start from one identical genesis snapshot. Avoid
+        // 25 simultaneous catch-up scans there. On restart do the normal
+        // catch-up scan, including when the stopped validator missed a block.
+        let catch_up_on_start =
+            !serve_dir.join("compact-loopback").is_file() || self.tip(index) > 0;
         let serve = thread::spawn(move || {
             crate::transport_runtime::transport_validator_serve_inner(
                 serve_dir.clone(),
@@ -204,7 +209,7 @@ impl LoopTestNet {
                     asset_orchard_private_egress_verifier_ms: Some(0.0),
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
-                true, // Use the catch-up worker that the validator service starts in production.
+                catch_up_on_start,
                 &mut Some(listener),
                 &serve_shutdown,
             )
@@ -244,7 +249,7 @@ impl LoopTestNet {
         for running in self.running.iter().flatten() {
             running.shutdown.store(true, Ordering::Release);
         }
-        let reports = (0..VALIDATORS)
+        let reports = (0..self.running.len())
             .filter_map(|index| self.stop(index))
             .collect();
         let _ = crate::transport_runtime::clear_transport_vote_stream_pool_for_test(

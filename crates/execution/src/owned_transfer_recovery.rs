@@ -2959,6 +2959,21 @@ pub fn execute_fastpay_recovery_governance_at_cutover(
     )
 }
 
+/// Projection may leave an expired predecessor even without committee
+/// rules v1. Use the lapse rule from the cutover block onward.
+pub fn fastpay_next_committee_start_height_at_cutover(
+    previous: &postfiat_types::FastPayRecoveryCommitteeV1,
+    installing_height: u64,
+    committee_rules_v1_active: bool,
+    cutover: Option<u64>,
+) -> Result<u64, String> {
+    fastpay_next_committee_start_height_v1(
+        previous,
+        installing_height,
+        committee_rules_v1_active || cutover.is_some_and(|h| installing_height >= h),
+    )
+}
+
 /// The first height a rotation installed at `installing_height` may start:
 /// one block after the previous epoch's last order height while that window
 /// is open, and, with the committee rules v1 active, one block after the
@@ -3114,10 +3129,11 @@ fn governance_update_after_cap(
                 .committee_epoch
                 .checked_add(1)
                 .ok_or_else(|| "FastPay committee epoch overflow".to_string())?;
-            let next_height = fastpay_next_committee_start_height_v1(
+            let next_height = fastpay_next_committee_start_height_at_cutover(
                 previous,
                 finalized_height,
-                committee_rules_v1_active || cutover.is_some_and(|h| finalized_height >= h),
+                committee_rules_v1_active,
+                cutover,
             )?;
             let next = &bootstrap.payload.committee;
             if (previous.commitment_version()?

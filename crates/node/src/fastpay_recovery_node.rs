@@ -4238,6 +4238,15 @@ pub(super) fn owned_apply_v3_with_result(
     certificate: postfiat_types::OwnedTransferCertificateV3,
     validator_id: &str,
 ) -> io::Result<LocalApply<FastPayApplyOutcomeV3, postfiat_execution::OwnedTransferOutcome>> {
+    owned_apply_at_parent(options, certificate, validator_id, None)
+}
+
+fn owned_apply_at_parent(
+    options: NodeOptions,
+    certificate: postfiat_types::OwnedTransferCertificateV3,
+    validator_id: &str,
+    expected_parent: Option<&str>,
+) -> io::Result<LocalApply<FastPayApplyOutcomeV3, postfiat_execution::OwnedTransferOutcome>> {
     begin_fastpay_rpc_metrics();
     let _total = PhaseTimer::start(|p| &mut p.total_ms);
     let certificate_digest = postfiat_execution::fastpay_transfer_certificate_digest_v3(
@@ -4247,6 +4256,11 @@ pub(super) fn owned_apply_v3_with_result(
     let _load_state = PhaseTimer::start(|p| &mut p.load_state_ms);
     let store = NodeStore::new(&options.data_dir);
     let (_guard, state) = lock_and_load_fastpay_state(&store, true)?;
+    if let Some(parent) = expected_parent {
+        if peer_parent(&store, &state.genesis)? != parent {
+            return Err(fastpay_invalid_data("FastPay parent changed"));
+        }
+    }
     drop(_load_state);
     let _verify = PhaseTimer::start(|p| &mut p.verify_ms);
     let height = state.height;
@@ -4409,6 +4423,15 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
     certificate: postfiat_types::OwnedUnwrapCertificateV3,
     validator_id: &str,
 ) -> io::Result<LocalApply<String, postfiat_execution::OwnedUnwrapOutcome>> {
+    owned_unwrap_apply_at_parent(options, certificate, validator_id, None)
+}
+
+fn owned_unwrap_apply_at_parent(
+    options: NodeOptions,
+    certificate: postfiat_types::OwnedUnwrapCertificateV3,
+    validator_id: &str,
+    expected_parent: Option<&str>,
+) -> io::Result<LocalApply<String, postfiat_execution::OwnedUnwrapOutcome>> {
     let certificate_digest = postfiat_execution::fastpay_unwrap_certificate_digest_v3(&certificate)
         .map_err(|error| {
             fastpay_invalid_data(format!("FastPay v3 certificate digest: {error:?}"))
@@ -4416,6 +4439,11 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
     begin_fastpay_rpc_metrics();
     let store = NodeStore::new(&options.data_dir);
     let (_guard, state) = lock_and_load_fastpay_state(&store, true)?;
+    if let Some(parent) = expected_parent {
+        if peer_parent(&store, &state.genesis)? != parent {
+            return Err(fastpay_invalid_data("FastPay parent changed"));
+        }
+    }
     let height = state.height;
     check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
@@ -4547,6 +4575,60 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         quorum: committee.quorum,
         validator_count: committee.validators.len(),
     })
+}
+
+fn peer_parent(store: &NodeStore, genesis: &Genesis) -> io::Result<String> {
+    match store.read_chain_tip() {
+        Ok(tip) => Ok(tip.block_hash),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(read_chain_tip_or_reconstruct_for_genesis_read_only(store, genesis)?.block_hash)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Pending certificates in local apply order, including durable speculative
+/// effects. Do not keep a commit lock across a network operation.
+pub fn pending_fastpay_for_peers(
+    dir: &Path,
+) -> io::Result<(String, Vec<postfiat_types::FastPayVersionFenceV1>)> {
+    let store = NodeStore::try_new(dir)?;
+    let (_guard, state) = lock_and_load_fastpay_state(&store, false)?;
+    let parent = peer_parent(&store, &state.genesis)?;
+    let mut pending = fastpay_pre_state_effects_for_next_block(&store, &state.ledger)?
+        .into_iter()
+        .map(|f| (f.lock_id.clone(), f))
+        .collect::<BTreeMap<_, _>>();
+    let ordered = state
+        .ledger
+        .fastpay_version_fences
+        .iter()
+        .filter_map(|f| pending.remove(&f.lock_id))
+        .collect();
+    Ok((parent, ordered))
+}
+
+/// Direct application still checks the order, committee, signatures and
+/// inputs. Check the inventory parent again under the same commit lock.
+pub fn apply_fastpay_from_peer(
+    dir: &Path,
+    validator: &str,
+    parent: &str,
+    certificate: postfiat_types::FastPayCertificateV1,
+) -> io::Result<()> {
+    use postfiat_types::FastPayCertificateV1::*;
+    let options = NodeOptions {
+        data_dir: dir.into(),
+    };
+    match certificate {
+        Transfer(c) => {
+            owned_apply_at_parent(options, c, validator, Some(parent))?;
+        }
+        Unwrap(c) => {
+            owned_unwrap_apply_at_parent(options, c, validator, Some(parent))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn owned_certificate_v3(options: NodeOptions, selector: &str) -> io::Result<String> {
