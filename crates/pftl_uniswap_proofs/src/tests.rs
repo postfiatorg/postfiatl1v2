@@ -739,7 +739,8 @@ mod export_v2 {
 /// record and the mint packet together. Each test breaks one binding of
 /// `export.json`. Whatever the binding feeds (packet digest, route state hash,
 /// receipt hash, receipt root) is recomputed and every block is signed again,
-/// so the clause under test is the only one left to refuse the export.
+/// so the clause under test is the only one left to refuse the export. A number
+/// is tried just below and just above the value it must equal.
 mod bindings {
     use super::*;
     use crate::v2::ExportProofInput;
@@ -748,6 +749,8 @@ mod bindings {
     const ROUTE: &str = "export receipt does not bind the supplied route state";
     const MINT: &str = "mint packet does not exactly match the finalized route export";
     const OTHER_ADDRESS: &str = "0x5555555555555555555555555555555555555555";
+    /// The exported amount in `export.json`.
+    const AMOUNT: u64 = 1_000_000;
 
     type Witness = PftlUniswapReceiptProofWitnessV1;
 
@@ -795,7 +798,7 @@ mod bindings {
         export_v2::resign_export(input, &[]);
     }
 
-    fn refused(message: &str, change: fn(&mut Witness)) {
+    fn refused(message: &str, change: impl Fn(&mut Witness)) {
         let mut input = receipt();
         change(witness(&mut input));
         commit_digest(witness(&mut input));
@@ -836,14 +839,18 @@ mod bindings {
 
     #[test]
     fn receipt_amount() {
-        refused(DEBIT, |w| {
-            w.receipt.amount_atoms = Some(w.mint_packet.mint_amount_atoms - 1);
-        });
+        for amount in [AMOUNT - 1, AMOUNT + 1] {
+            refused(DEBIT, |w| w.receipt.amount_atoms = Some(amount));
+        }
     }
 
     #[test]
     fn receipt_route_id() {
         refused(ROUTE, |w| {
+            w.receipt.route_id.push('x');
+        });
+        refused(ROUTE, |w| {
+            w.receipt.route_id.pop();
             w.receipt.route_id.push('x');
         });
     }
@@ -860,16 +867,18 @@ mod bindings {
 
     #[test]
     fn export_packet_schema() {
-        refused(MINT, |w| {
-            export(w).ethereum_packet_schema_version = Some(1);
-        });
+        for version in [1, 3] {
+            refused(MINT, |w| {
+                export(w).ethereum_packet_schema_version = Some(version)
+            });
+        }
     }
 
     #[test]
     fn export_route_epoch() {
-        refused(MINT, |w| {
-            export(w).route_epoch = Some(3);
-        });
+        for epoch in [1, 3] {
+            refused(MINT, |w| export(w).route_epoch = Some(epoch));
+        }
     }
 
     #[test]
@@ -910,32 +919,34 @@ mod bindings {
 
     #[test]
     fn export_amount() {
-        refused(MINT, |w| {
-            export(w).amount_atoms -= 1;
-            w.route_state_after.outstanding_bridge_claims_atoms -= 1;
-            w.route_state_after.authorized_valid_supply_atoms -= 1;
-        });
+        for amount in [AMOUNT - 1, AMOUNT + 1] {
+            refused(MINT, |w| {
+                export(w).amount_atoms = amount;
+                w.route_state_after.outstanding_bridge_claims_atoms = amount;
+                w.route_state_after.authorized_valid_supply_atoms = amount;
+            });
+        }
     }
 
     #[test]
     fn export_settlement_value() {
-        refused(MINT, |w| {
-            export(w).settlement_value_atoms = Some(1);
-        });
+        for value in [1_001_999, 1_002_001] {
+            refused(MINT, |w| export(w).settlement_value_atoms = Some(value));
+        }
     }
 
     #[test]
     fn export_source_height() {
-        refused(MINT, |w| {
-            export(w).source_height -= 1;
-        });
+        for height in [51, 53] {
+            refused(MINT, |w| export(w).source_height = height);
+        }
     }
 
     #[test]
     fn export_deadline() {
-        refused(MINT, |w| {
-            export(w).destination_deadline_seconds -= 1;
-        });
+        for deadline in [3_999_999_999, 4_000_000_001] {
+            refused(MINT, |w| export(w).destination_deadline_seconds = deadline);
+        }
     }
 
     #[test]
@@ -975,9 +986,9 @@ mod bindings {
 
     #[test]
     fn mint_route_epoch() {
-        refused(MINT, |w| {
-            w.mint_packet.route_epoch = 3;
-        });
+        for epoch in [1, 3] {
+            refused(MINT, |w| w.mint_packet.route_epoch = epoch);
+        }
     }
 
     #[test]
@@ -985,13 +996,28 @@ mod bindings {
         refused(MINT, |w| {
             w.mint_packet.pricing_nav_epoch = 2;
         });
+        // The packet's epoch is already the lowest there is, so raise the policy's.
+        refused(MINT, |w| {
+            let policy = &mut w
+                .route_state_after
+                .v2
+                .as_mut()
+                .unwrap()
+                .primary_market_policy;
+            policy.pricing_nav_epoch = 2;
+            policy.policy_hash = policy.computed_hash();
+            let hash = policy.policy_hash.clone();
+            w.mint_packet.policy_hash_commitment =
+                bytes_to_hex(&keccak_hex48("policy_hash", &hash).unwrap());
+            export(w).policy_hash = Some(hash);
+        });
     }
 
     #[test]
     fn mint_destination_chain_id() {
-        refused(MINT, |w| {
-            w.mint_packet.destination_chain_id = 1;
-        });
+        for chain in [31_336, 31_338] {
+            refused(MINT, |w| w.mint_packet.destination_chain_id = chain);
+        }
     }
 
     #[test]
