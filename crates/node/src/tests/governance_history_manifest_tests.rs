@@ -1470,6 +1470,99 @@
     }
 
     #[test]
+    fn history_prune_plan_refuses_a_boundary_that_removes_no_block() {
+        let data_dir = unique_test_dir("postfiat-history-prune-noop-boundary-test");
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-history-prune-noop-boundary".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 3,
+        })
+        .expect("init noop boundary test");
+        for index in 0..3 {
+            let batch_file = data_dir.join(format!("noop-boundary-transfer-{index}.batch.json"));
+            create_transfer_batch(BatchTransferOptions {
+                data_dir: data_dir.clone(),
+                key_file: None,
+                to: format!("pfhistorynoopbound{index}00000000000000000"),
+                amount: ACCOUNT_RESERVE + 15,
+                batch_file: batch_file.clone(),
+            })
+            .expect("create noop boundary batch");
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file,
+                certificate_file: None,
+            })
+            .expect("apply noop boundary batch");
+            assert!(receipts[0].accepted, "{receipts:?}");
+        }
+        let options_at = |up_to_height: u64, proof_file: &std::path::Path| {
+            let mut options = HistoryOptions::with_defaults(data_dir.clone());
+            options.retain_recent_blocks = 0;
+            options.minimum_replay_window_blocks = 0;
+            options.prune_up_to_height = Some(up_to_height);
+            options.archive_handoff_file = Some(proof_file.to_path_buf());
+            options
+        };
+        let handoff = |from_height: u64, to_height: u64| {
+            let proof_file = data_dir.join(format!(
+                "noop-boundary-handoff-{from_height}-{to_height}.json"
+            ));
+            create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+                data_dir: data_dir.clone(),
+                from_height,
+                to_height,
+                archive_uri: None,
+                output_file: proof_file.clone(),
+                overwrite: false,
+            })
+            .expect("create noop boundary archive handoff");
+            proof_file
+        };
+        let assert_refused = |plan: &HistoryPrunePlanReport, base_height: u64| {
+            let boundary = plan.requested_prune_up_to_height.expect("requested height");
+            assert_eq!(plan.eligible_block_count, 0, "{plan:?}");
+            assert!(
+                !plan.prune_allowed,
+                "height {boundary} removes no block: {plan:?}"
+            );
+            assert!(
+                plan.refusal_reasons.contains(&format!(
+                    "prune height {boundary} removes no block: local history already starts after height {base_height}"
+                )),
+                "{plan:?}"
+            );
+        };
+
+        // Fresh chain: height 0 is genesis, not a block that can be pruned.
+        let first_proof = handoff(1, 2);
+        let plan = history_prune_plan(options_at(0, &first_proof)).expect("plan at height 0");
+        assert_refused(&plan, 0);
+        let error = history_prune(options_at(0, &first_proof)).expect_err("prune at height 0");
+        assert!(error.to_string().contains("removes no block"), "{error}");
+
+        // A real prune of heights 1-2 is still allowed.
+        let plan = history_prune_plan(options_at(2, &first_proof)).expect("plan at height 2");
+        assert!(plan.prune_allowed, "{plan:?}");
+        assert!(
+            history_prune(options_at(2, &first_proof))
+                .expect("history prune")
+                .pruned
+        );
+
+        // Checkpoint at 2: a boundary equal to it or below it removes nothing.
+        let retained_proof = handoff(3, 3);
+        for up_to_height in [2, 1] {
+            let plan = history_prune_plan(options_at(up_to_height, &retained_proof))
+                .expect("plan after prune");
+            assert_refused(&plan, 2);
+        }
+
+        fs::remove_dir_all(data_dir).expect("cleanup noop boundary test");
+    }
+
+    #[test]
     fn history_prune_recover_completes_pending_prune_after_checkpoint_write() {
         let data_dir = unique_test_dir("postfiat-history-prune-recover-test");
         init(InitOptions {

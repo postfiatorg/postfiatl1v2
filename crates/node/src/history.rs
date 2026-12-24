@@ -816,6 +816,15 @@ pub fn history_prune_plan(options: HistoryOptions) -> io::Result<HistoryPrunePla
             ));
         }
     }
+    // Blocks up to base_height are already pruned (0 on a never-pruned node,
+    // where height 0 is genesis): such a boundary removes nothing.
+    if let Some(boundary) = effective_prune_up_to_height {
+        if boundary <= base_height {
+            refusal_reasons.push(format!(
+                "prune height {boundary} removes no block: local history already starts after height {base_height}"
+            ));
+        }
+    }
     if !block_log_verified {
         refusal_reasons.push("block log verification failed".to_string());
     }
