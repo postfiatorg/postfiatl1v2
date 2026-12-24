@@ -334,6 +334,36 @@ mod fastpay_pruning {
         }
     }
 
+    /// Redemption v1 leaves an old certificate payable, so a quorum that signs
+    /// a second order for its input after the close voids one of the two. A
+    /// validator's own vote record is what prevents that second quorum.
+    #[test]
+    fn a_second_certificate_after_the_close_voids_a_payable_first_one() {
+        let net = net(4);
+        let first = net.order(&net.bob, 1, 92, 94, 96);
+        let second = net.order(&net.alice.1, 2, 100, 110, 120);
+        assert_eq!(first.inputs, second.inputs);
+        let first = reveal_tx(&net.certificate(&first, 0..3));
+        let second = reveal_tx(&net.certificate(&second, 0..3));
+        let rules = post().with_fastpay_redemption_v1_activation_height(Some(96));
+        for height in [120, 1_000_000] {
+            for (winner, loser) in [(&first, &second), (&second, &first)] {
+                let mut ledger = net.ledger.clone();
+                begin_fastpay_pruning_block_with_redemption(
+                    &mut ledger,
+                    Some(120),
+                    height,
+                    &[],
+                    true,
+                );
+                let receipt = run(&mut ledger, winner, height, rules);
+                assert_eq!(receipt.code, "fastpay_recovery_confirmed", "{receipt:?}");
+                refused(&mut ledger, loser, height, rules);
+                refused(&mut ledger, loser, height + 1_000, rules);
+            }
+        }
+    }
+
     #[test]
     fn permanent_redemption_requires_authentic_quorum_and_never_extends_signing() {
         let net = net(4);

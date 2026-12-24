@@ -218,10 +218,19 @@ Limits of the record:
   vote, 652 bytes for one input, plus the acknowledgement and fence status)
   and about 1.3 to 1.5 KB in memory, until the key is rotated. One request
   adds at most one entry per input plus one (2,049 for the largest order
-  the protocol allows); a FastSwap request at most 64. Safe pruning (by each
-  order's recovery-close height, bounded by the signer's own consensus
-  height) is designed in issue #384; v2 owned-lane orders
-  have no expiry and would never be pruned.
+  the protocol allows); a FastSwap request at most 64. Issue #384 proposes
+  pruning by each order's recovery-close height. **Do not drop the input
+  entries that way:** once redemption v1 is active a certificate stays
+  payable after the close, and a key that forgot the input would sign a
+  second order for it. Keep the input entries as they are and refuse every
+  order that closes at or below the pruned height (step 2 of the issue). For
+  votes and cancel attestations that is enough
+  ([proof](../../formal/lean/fastpay-v3/FastPayV3/SignerRecord.lean)).
+  Acknowledgements and fence statuses are outside the proof. They name only
+  the lock id, so the signer could not tell that a pruned lock had closed.
+  Unless those requests start to carry the order, as the issue assumes, keep
+  the lock's `ord|`, `term|` and `termh|` entries as long as its input entry.
+  v2 owned-lane orders have no expiry and would never be pruned.
 - **One sync per new order.** The signer writes and syncs its lane record
   before every new FastPay or FastSwap entry, one request at a time, so one
   validator signs at most about one new order per disk sync (about 1.3 ms
