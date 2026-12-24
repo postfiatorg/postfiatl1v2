@@ -3170,9 +3170,11 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
         .or_else(|stale| {
             // A committed root control is refused as `bad_key_epoch`, or as
             // `fee_too_low` once a prepaid key edit has spent its free edit.
+            // A committed payment whose sender's key epoch has since moved on is
+            // refused as `sender_mismatch` before its sequence is read.
             if !matches!(
                 stale.code.as_str(),
-                "bad_sequence" | "bad_key_epoch" | "fee_too_low"
+                "bad_sequence" | "bad_key_epoch" | "fee_too_low" | "sender_mismatch"
             ) {
                 return Err(stale);
             }

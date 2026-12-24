@@ -70,6 +70,58 @@ impl Fixture {
         store.write_mempool(&mempool).unwrap();
         tx_id
     }
+
+    /// Admit an everyday payment of the appointed account to the pending list.
+    fn list_payment(&self) -> SignedTransfer {
+        let root = self.root.address.to_string();
+        let quote = self.quote(&root)
+        .expect("payment quote");
+        let unsigned = crate::storage_commit::quote_signed_transfer(
+            &self.genesis,
+            EVERYDAY,
+            root,
+            self.other.clone(),
+            1_000,
+            quote.minimum_fee,
+            quote.sequence,
+        )
+        .unwrap()
+        .unsigned;
+        let signed = sign_everyday_transaction(
+            &self.day,
+            1,
+            "transfer",
+            &serde_json::to_vec(&unsigned).unwrap(),
+        )
+        .unwrap();
+        submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+            data_dir: self.dir.path().into(),
+            signed_transfer_json: String::from_utf8(signed.clone()).unwrap(),
+        })
+        .expect("payment admitted");
+        serde_json::from_slice(&signed).unwrap()
+    }
+
+    /// One block carries `payment`; the next one carries a prepaid replacement
+    /// of the account's everyday key that this node never listed.
+    fn commit_payment_then_replacement(&self, payment: &SignedTransfer) {
+        let store = self.store();
+        let governance = store.read_governance().unwrap();
+        let rules =
+            asset_execution_compatibility_for_genesis_and_governance(&self.genesis, &governance);
+        let mut ledger = store.read_ledger().unwrap();
+        let receipt =
+            execute_transfer_with_compatibility(&self.genesis, &mut ledger, payment, 4, rules);
+        assert!(receipt.accepted, "payment: {}", receipt.code);
+        store.write_ledger(&ledger).unwrap();
+        let next = EverydayBackup::generate()
+            .unwrap()
+            .consent(&self.domain, self.root.address, 1)
+            .unwrap();
+        let signed =
+            sign_control(&self.root, &self.domain, Operation::Replace(next), 2, 1, 0).unwrap();
+        self.commit_control(&serde_json::from_slice(&signed).unwrap());
+    }
 }
 
 /// A root-account chain whose root account has appointed its everyday key:
@@ -323,4 +375,56 @@ fn a_committed_prepaid_key_replacement_still_listed_does_not_block_quotes() {
     assert_eq!(prune_unexecutable_mempool_entries(f.dir.path()).unwrap(), 1);
     assert_eq!(own, f.quote(&root).expect("own quote after cleanup"));
     assert_eq!(other, f.quote(&f.other).expect("other quote after cleanup"));
+}
+
+#[test]
+fn a_committed_payment_listed_past_a_key_replacement_does_not_block_quotes() {
+    let f = setup();
+    f.commit_control(&f.appointment);
+    assert_eq!(prune_unexecutable_mempool_entries(f.dir.path()).unwrap(), 1);
+    let payment = f.list_payment();
+    // The payment names key epoch 1 and the account is now at epoch 2, so a
+    // rerun is refused as `sender_mismatch` before its sequence is checked.
+    f.commit_payment_then_replacement(&payment);
+    assert_eq!(f.store().read_mempool().unwrap().len(), 1);
+
+    let other = f
+        .quote(&f.other)
+        .expect("other quote while the committed payment is still listed");
+    let root = f.root.address.to_string();
+    let own = f
+        .quote(&root)
+        .expect("own quote while the committed payment is still listed");
+    assert_eq!(own.mempool_pending_for_sender, 0);
+    assert_eq!(prune_unexecutable_mempool_entries(f.dir.path()).unwrap(), 1);
+    assert_eq!(other, f.quote(&f.other).expect("other quote after cleanup"));
+    assert_eq!(own, f.quote(&root).expect("own quote after cleanup"));
+}
+
+#[test]
+fn a_live_payment_for_a_replaced_key_still_fails_the_quote() {
+    let f = setup();
+    f.commit_control(&f.appointment);
+    assert_eq!(prune_unexecutable_mempool_entries(f.dir.path()).unwrap(), 1);
+    let committed = f.list_payment();
+    let live = f.list_payment();
+    f.commit_payment_then_replacement(&committed);
+
+    // Only the committed payment is skipped: the live one still blocks.
+    let live = transfer_tx_id(&live);
+    let expected = format!(
+        "mempool dry-run blocked by stale pending `{live}`: \
+         account intent differs from the current appointment"
+    );
+    let refused = f.quote(&f.other).expect_err("live payment for the old key");
+    assert_eq!(refused.to_string(), expected);
+
+    // With no committed entry to skip, the first error is returned as it is.
+    let store = f.store();
+    let mut mempool = store.read_mempool().unwrap();
+    mempool.pending.retain(|e| e.tx_id == live);
+    assert_eq!(mempool.len(), 1);
+    store.write_mempool(&mempool).unwrap();
+    let refused = f.quote(&f.other).expect_err("live payment alone");
+    assert_eq!(refused.to_string(), expected);
 }
