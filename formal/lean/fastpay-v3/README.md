@@ -5,7 +5,7 @@ This package models FastPay v3 settlement, ordered recovery and record pruning i
 hand-written model. A differential test compares the model with signed Rust executions
 on fixed traces. The original model helped find three bugs in the Rust code (PR #366).
 
-- 158 theorem statements including private lemmas, kernel-checked, standard axioms only (`propext`, `Classical.choice`,
+- 159 theorem statements including private lemmas, kernel-checked, standard axioms only (`propext`, `Classical.choice`,
   `Quot.sound`). No `sorry`, `admit`, `native_decide` or custom axiom.
 - 43 executable model checks (`lake exe fastpay_v3_check`).
 - Lean `v4.20.0`, no Mathlib. Every warning is an error (`lakefile.toml`).
@@ -70,6 +70,13 @@ signer, the case the separate signer exists for.
 | Everything about a closed order | `HonestSingleLock` fails (`close_pruning_breaks_single_lock`) |
 | Everything except the input reference | Both hold (`tombstones_give_both_locks`) |
 | Also inputs the finalized ledger has retired | No complete certificate conflicts with a payment that is still redeemable (`dropping_retired_keeps_live_claims`) |
+
+Keeping the whole input entry, as the Rust signer test does, comes to the same as the second row:
+the key signs the same claims either way (`tombstones_sign_as_kept_entries`). That needs step 2 of
+the issue, which refuses every order that closes at or below the pruned height. Without it, a kept
+entry would let the key sign the closed order again. The model applies step 2 to cancel attestations
+too, but a real one names only its lock id. There a kept entry repeats an attestation for the closed
+lock and a tombstone refuses it. Neither signs for a second lock.
 
 The last rule needs the signer to know which inputs are retired, which it cannot learn from its
 own record. The model covers votes and cancel attestations. It leaves out acknowledgements,

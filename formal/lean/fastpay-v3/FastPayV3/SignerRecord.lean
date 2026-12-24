@@ -61,6 +61,10 @@ def SignerRecord.pruneToTombstones (r : SignerRecord) (P : Nat) : SignerRecord :
     tombstones := (r.entries.filter fun e =>
       !decide (P < e.lock.recovery.recoveryClosesAtHeight)).map (·.input) ++ r.tombstones }
 
+/-- Or drop nothing and only refuse what closes at or below `P`. -/
+def SignerRecord.keepEntries (r : SignerRecord) (P : Nat) : SignerRecord :=
+  { r with prunedThrough := max r.prunedThrough P }
+
 /-- Forget every trace of inputs the finalized ledger shows as retired. -/
 def SignerRecord.dropRetired (r : SignerRecord) (gone : List OwnedObjectRef) : SignerRecord :=
   { r with
@@ -214,6 +218,83 @@ theorem SignerRecord.Sound.act {r : SignerRecord} (sound : r.Sound) (x : SignerA
     · intro o ho p hp i hi hj live
       exact sound.single o ho p hp i hi hj fun old =>
         live (List.mem_append.mpr (.inr old))
+
+/-- A tombstone and the whole input entry are interchangeable: whatever is asked
+(`inl`) and pruned (`inr`), in whatever order, a key that follows either rule
+signs the same claims. A claim under a closed lock never gets as far as its
+inputs, so the lock in a closed entry decides nothing. -/
+theorem tombstones_sign_as_kept_entries (steps : List (SignerClaim ⊕ Nat)) :
+    (steps.foldl (fun r x => x.elim r.sign r.pruneToTombstones) ({} : SignerRecord)).signed =
+      (steps.foldl (fun r x => x.elim r.sign r.keepEntries) ({} : SignerRecord)).signed := by
+  have pruned : ∀ (r : SignerRecord) (P : Nat) (c : SignerClaim),
+      (r.pruneToTombstones P).admits c =
+        (decide (P < c.lock.recovery.recoveryClosesAtHeight) && r.admits c) := by
+    intro r P c
+    rw [Bool.eq_iff_iff]
+    simp only [SignerRecord.admits, SignerRecord.pruneToTombstones, SignerRecord.pruneByClose,
+      Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, Nat.max_lt, Bool.not_eq_true',
+      Bool.or_eq_true, bne_iff_ne, beq_iff_eq, List.mem_filter, ← Bool.not_eq_true,
+      List.contains_iff_mem, List.mem_append, List.mem_map]
+    constructor
+    · rintro ⟨⟨old, new⟩, free⟩
+      refine ⟨new, old, fun i hi => ⟨fun stone => (free i hi).1 (.inr stone), fun e he => ?_⟩⟩
+      by_cases live : P < e.lock.recovery.recoveryClosesAtHeight
+      · exact (free i hi).2 e ⟨he, live⟩
+      · exact .inl fun same => (free i hi).1 (.inl ⟨e, ⟨he, live⟩, same⟩)
+    · rintro ⟨new, old, free⟩
+      refine ⟨⟨old, new⟩, fun i hi => ⟨?_, fun e he => (free i hi).2 e he.1⟩⟩
+      rintro (⟨e, ⟨he, closed⟩, same⟩ | stone)
+      · rcases (free i hi).2 e he with other | lock
+        · exact other same
+        · exact closed (lock ▸ new)
+      · exact (free i hi).1 stone
+  have kept : ∀ (r : SignerRecord) (P : Nat) (c : SignerClaim),
+      (r.keepEntries P).admits c =
+        (decide (P < c.lock.recovery.recoveryClosesAtHeight) && r.admits c) := by
+    intro r P c
+    rw [Bool.eq_iff_iff]
+    simp only [SignerRecord.admits, SignerRecord.keepEntries, Bool.and_eq_true,
+      decide_eq_true_eq, Nat.max_lt]
+    constructor
+    · rintro ⟨⟨old, new⟩, free⟩; exact ⟨new, old, free⟩
+    · rintro ⟨new, old, free⟩; exact ⟨⟨old, new⟩, free⟩
+  have recorded : ∀ (r : SignerRecord) (d c : SignerClaim), r.admits d = true →
+      (r.sign d).admits c = (r.admits c && c.inputs.all fun i =>
+        (d.inputs.map (RecordEntry.mk · d.lock)).all fun e => e.input != i || e.lock == c.lock) := by
+    intro r d c ok
+    rw [SignerRecord.sign, if_pos ok, Bool.eq_iff_iff]
+    simp only [SignerRecord.admits, List.all_append, Bool.and_eq_true, List.all_eq_true]
+    constructor
+    · rintro ⟨above, free⟩
+      exact ⟨⟨above, fun i hi => ⟨(free i hi).1, (free i hi).2.2⟩⟩, fun i hi => (free i hi).2.1⟩
+    · rintro ⟨⟨above, free⟩, new⟩
+      exact ⟨above, fun i hi => ⟨(free i hi).1, new i hi, (free i hi).2⟩⟩
+  suffices ∀ (xs : List (SignerClaim ⊕ Nat)) (r s : SignerRecord),
+      (∀ c, r.admits c = s.admits c) → r.signed = s.signed →
+      (xs.foldl (fun r x => x.elim r.sign r.pruneToTombstones) r).signed =
+        (xs.foldl (fun r x => x.elim r.sign r.keepEntries) s).signed from
+    this steps {} {} (fun _ => rfl) rfl
+  intro xs
+  induction xs with
+  | nil => exact fun _ _ _ same => same
+  | cons x xs ih =>
+    intro r s admits same
+    cases x with
+    | inl d =>
+      by_cases ok : r.admits d = true
+      · have ok' : s.admits d = true := admits d ▸ ok
+        refine ih _ _ (fun c => ?_) ?_
+        · simp only [Sum.elim_inl]
+          rw [recorded r d c ok, recorded s d c ok', admits c]
+        · simp [SignerRecord.sign, ok, ok', same]
+      · have ok' : ¬ s.admits d = true := admits d ▸ ok
+        refine ih _ _ (fun c => ?_) ?_
+        · simp [SignerRecord.sign, ok, ok', admits c]
+        · simp [SignerRecord.sign, ok, ok', same]
+    | inr P =>
+      refine ih _ _ (fun c => ?_) same
+      simp only [Sum.elim_inr]
+      rw [pruned, kept, admits c]
 
 theorem SignerRecord.after_sound (actions : List SignerAction) :
     (SignerRecord.after actions).Sound := by

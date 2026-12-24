@@ -2135,7 +2135,8 @@ pub(super) mod fastpay_rule {
     }
 
     /// Issue #384, step 4: keep only the entries `keep` accepts, in a new
-    /// file renamed over `lanes.wal`.
+    /// file renamed over `lanes.wal`. Step 2, refusing every order that closes
+    /// at or below the pruned height, is not built here.
     fn compact_lanes(directory: &Path, keep: impl Fn(&str, &str) -> bool) {
         let old = std::fs::read_to_string(directory.join("lanes.wal")).unwrap();
         let mut compacted = Vec::new();
