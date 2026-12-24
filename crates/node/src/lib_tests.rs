@@ -76,6 +76,8 @@ mod tests {
     mod train_a_integration_tests;
     mod train_a_review_tests;
     mod transfer_fee_quote_pending_recipient;
+    #[cfg(feature = "new-devnet-accounts")]
+    mod transfer_fee_quote_pending_root_control;
     mod validator_registry_continuation_tests;
     mod vault_bridge_governed_route;
     use consensus_history::{dummy_block_record, write_split_validator_key_files};
