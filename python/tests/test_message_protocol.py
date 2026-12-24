@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import importlib.util
@@ -866,6 +867,35 @@ class MessageProtocolVectorTests(unittest.TestCase):
             read(7, xwing, xwing)
         with self.assertRaisesRegex(ValueError, "9 is not a valid CipherSuite"):
             read(private, 9, xwing)
+
+    def test_shared_reader_labels(self) -> None:
+        """The same signed bytes as wallet-proxy/test_message_protocol.js, so the two readers can't drift apart."""
+        from dilithium_py.ml_dsa import ML_DSA_65
+
+        path = REPO_ROOT / "docs" / "fixtures" / "message-protocol" / "reader-labels-v1.json"
+        fixture = json.loads(path.read_text(encoding="utf-8"))
+        refusals = {
+            "header suite": r"MessageHeader\.cipher_suite \d does not match visibility",
+            "encryption suite": r"unsupported XWingEncryptionHeader\.cipher_suite",
+            "visibility": r"unsupported MessageHeader\.visibility: 0",
+            "unbound wrap": "legacy unbound PRIVATE wrap",
+        }
+        self.assertEqual(len(fixture["messages"]), 11)
+        for message in fixture["messages"]:
+            def read() -> bytes:
+                return mp.open_envelope(
+                    base64.b64decode(message["envelope_base64"]),
+                    verify_signature_fn=lambda preimage, sig, pubkey: ML_DSA_65.verify(pubkey, preimage, sig),
+                    recipient_key_id=bytes.fromhex(fixture["recipient_key_id_hex"]),
+                    xwing_decap_fn=lambda _: bytes.fromhex(message["kem_shared_hex"]),
+                ).plaintext_body
+
+            with self.subTest(visibility=message["visibility"], expect=message["expect"]):
+                if message["expect"] == "opens":
+                    self.assertEqual(read(), b"hello")
+                else:
+                    with self.assertRaisesRegex(mp.MessageProtocolError, refusals[message["expect"]]):
+                        read()
 
     def test_recipient_caps_and_chain_id_nul_guard(self) -> None:
         # 1) NUL byte in chain_id rejected

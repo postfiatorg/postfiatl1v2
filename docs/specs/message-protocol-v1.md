@@ -123,9 +123,10 @@ See `proto/postfiat/message/v1/message.proto:51-84`, `proto/postfiat/message/v1/
   unknown integers while decoding the signed header (`Visibility(val)`, a `ValueError`) and
   zero after the sender check. Signed regression cases cover zero and 7 in both.
   See `wallet-proxy/message-protocol.js:1777-1784`, `wallet-proxy/test_message_protocol.js:645-667`,
-  `python/postfiat_rpc/message_protocol.py:2295-2298`, `python/tests/test_message_protocol.py:800`.
+  `python/postfiat_rpc/message_protocol.py:2295-2298`, `python/tests/test_message_protocol.py:801`.
 * Both openers then require the suite in the table above, in the signed header and in the
-  encryption header. The sealers have never written another pairing.
+  encryption header. The sealers have never written another pairing. Both SDK tests read the
+  same signed messages from `docs/fixtures/message-protocol/reader-labels-v1.json`.
   See `wallet-proxy/message-protocol.js:1785-1813`, `wallet-proxy/test_message_protocol.js:776`,
   `python/postfiat_rpc/message_protocol.py:2299-2325`.
 * Both openers check encryption-header presence and reject a nonempty SEALED account.

@@ -843,6 +843,27 @@ async function testReaderRefusesWrongCipherSuite() {
   }
 }
 
+// The same signed bytes as python/tests/test_message_protocol.py, so the two readers can't drift apart.
+async function testSharedReaderLabels() {
+  const file = path.resolve(__dirname, '..', 'docs', 'fixtures', 'message-protocol', 'reader-labels-v1.json');
+  const { recipient_key_id_hex: keyId, messages } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const refusals = {
+    'header suite': /MessageHeader\.cipher_suite \d does not match visibility/,
+    'encryption suite': /unsupported XWingEncryptionHeader\.cipher_suite/,
+    visibility: /unsupported MessageHeader\.visibility: 0/,
+    'unbound wrap': /legacy unbound PRIVATE wrap/,
+  };
+  assert.equal(messages.length, 11);
+  for (const message of messages) {
+    const opened = mp.openEnvelope(Buffer.from(message.envelope_base64, 'base64'), {
+      recipientKeyId: Buffer.from(keyId, 'hex'),
+      xwingDecapFn: () => Buffer.from(message.kem_shared_hex, 'hex'),
+    });
+    if (message.expect === 'opens') assert.equal((await opened).plaintextBody.toString('utf8'), 'hello');
+    else await assert.rejects(opened, refusals[message.expect]);
+  }
+}
+
 async function main() {
   const extension = Buffer.from('f00101', 'hex');
   for (const decode of [mp.decodeEnvelope, mp.decodeMessageKeyBinding, mp.decodeX402PaymentRequired,
@@ -860,6 +881,7 @@ async function main() {
   await testCekCommitmentBlindedSealedAndEpochRotation();
   await testRecipientCapsAndChainIdNulGuard();
   await testReaderRefusesWrongCipherSuite();
+  await testSharedReaderLabels();
   console.log('test_message_protocol: all C1 vectors, real PQ, cek_commitment, blinded SEALED, epoch-rotation & DoS-cap tests passed');
 }
 
