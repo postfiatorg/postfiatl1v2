@@ -65,7 +65,7 @@ from typing import Any
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from postfiat_rpc.compact_votes import compact_at, compact_voters
+from postfiat_rpc.compact_votes import block_voters, compact_at, compact_voters
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validator_uptime_contract as contract  # noqa: E402
 
@@ -237,8 +237,8 @@ def all_certificate_voters(header: dict[str, Any], registry=None) -> set[str]:
     voters = certificate_voters(header, registry)
     cert = header.get("certificate") or {}
     if registry is not None:
-        return voters | set(compact_voters(cert, 1, registry, header["height"]))
-    if "vote_set" in cert:
+        return voters | set(block_voters(header, registry, header["height"]))
+    if "vote_set" in cert or "precommit" in cert:
         raise ObserverError("unexpected compact block certificate")
     for vote in (header.get("certificate") or {}).get("votes", []):
         if isinstance(vote, dict) and isinstance(vote.get("validator"), str):
