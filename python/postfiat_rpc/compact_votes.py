@@ -106,7 +106,9 @@ def block_voters(header, registry, height):
         raise ValueError("ambiguous block certificate")
     if not header.get("consensus_v2_commit"):
         raise ValueError("block certificate names a precommit but the block has no commit")
-    qc = header["consensus_v2_commit"]["precommit_qc"]
+    qc = header["consensus_v2_commit"].get("precommit_qc")
+    if not qc:
+        raise ValueError("block certificate names a precommit but the commit has none")
     voters = compact_voters(qc, 3, registry, height)
     names = [r["node_id"] for r in registry["validators"]]
     reference = {"certificate_id": qc["certificate_id"], "signer_positions": [names.index(v) for v in voters]}

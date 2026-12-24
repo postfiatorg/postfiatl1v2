@@ -95,6 +95,10 @@ REFUSED = {
     "another quorum": (lambda c, q, r, h: c.update(quorum=4), "differs from its precommit"),
     "a second set of votes": (lambda c, q, r, h: c.update(vote_set=q["vote_set"]), "ambiguous"),
     "a list of votes as well": (lambda c, q, r, h: c.update(votes=[]), "ambiguous"),
+    "a commit without a precommit": (
+        lambda c, q, r, h: h["consensus_v2_commit"].pop("precommit_qc"), "the commit has none"),
+    "a commit with an empty precommit": (
+        lambda c, q, r, h: h["consensus_v2_commit"].update(precommit_qc=None), "the commit has none"),
     "a prepare certificate": (lambda c, q, r, h: q.update(phase="prepare"), "differs from its precommit"),
     "the precommit of another round": (lambda c, q, r, h: q["round"].update(height=7), "differs from its precommit"),
     "the precommit of another block": (lambda c, q, r, h: q["block"].update(height=7), "differs from its precommit"),
