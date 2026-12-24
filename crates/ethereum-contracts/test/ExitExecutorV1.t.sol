@@ -50,18 +50,18 @@ contract MockWETH {
 
 /// Stand-in for a venue L1 deposit contract that takes native ETH.
 contract MockVenue {
+    error VenueUnavailable(uint256 amount);
+
     mapping(address => uint256) public credited;
+    bool private unavailable;
+
+    function setUnavailable(bool value) external {
+        unavailable = value;
+    }
 
     function depositETH(address account) external payable {
+        if (unavailable) revert VenueUnavailable(msg.value);
         credited[account] += msg.value;
-    }
-}
-
-contract Reverter {
-    error Nope(uint256 code);
-
-    function fail(uint256 code) external pure {
-        revert Nope(code);
     }
 }
 
@@ -164,6 +164,21 @@ contract ExitExecutorV1Test {
         _exec(eoa).execute(calls, 0, deadline, sig);
     }
 
+    function testEdgeDeadlineIsInclusive() public {
+        uint256 amount = 1 ether;
+        ExitExecutorV1.Call[] memory calls = _lighterBatch(amount);
+        uint256 deadline = block.timestamp + 10;
+        uint256 nonceBefore = _exec(eoa).nonce();
+        bytes memory sig = _sign(PK, calls, nonceBefore, deadline);
+
+        vm.warp(deadline);
+        vm.prank(relayer);
+        _exec(eoa).execute(calls, nonceBefore, deadline, sig);
+
+        require(venue.credited(eoa) == amount, "wrong credit at deadline");
+        require(_exec(eoa).nonce() == nonceBefore + 1, "nonce did not advance once");
+    }
+
     function test_expired_rejected() public {
         ExitExecutorV1.Call[] memory calls = _lighterBatch(1 ether);
         uint256 deadline = block.timestamp + 10;
@@ -175,19 +190,29 @@ contract ExitExecutorV1Test {
     }
 
     function test_failed_call_reverts_whole_batch_with_reason() public {
-        Reverter r = new Reverter();
-        ExitExecutorV1.Call[] memory calls = new ExitExecutorV1.Call[](2);
-        calls[0] =
-            ExitExecutorV1.Call({to: address(weth), value: 0, data: abi.encodeCall(MockWETH.withdraw, (1 ether))});
-        calls[1] = ExitExecutorV1.Call({to: address(r), value: 0, data: abi.encodeCall(Reverter.fail, (7))});
+        uint256 amount = 1 ether;
+        ExitExecutorV1.Call[] memory calls = _lighterBatch(amount);
+        uint256 nonceBefore = _exec(eoa).nonce();
+        uint256 balanceBefore = weth.balanceOf(eoa);
         uint256 deadline = block.timestamp + 1 hours;
-        bytes memory sig = _sign(PK, calls, 0, deadline);
-        bytes memory inner = abi.encodeWithSelector(Reverter.Nope.selector, 7);
-        vm.expectRevert(abi.encodeWithSelector(ExitExecutorV1.CallFailed.selector, 1, address(r), inner));
+        bytes memory sig = _sign(PK, calls, nonceBefore, deadline);
+
+        venue.setUnavailable(true);
+        bytes memory inner = abi.encodeWithSelector(MockVenue.VenueUnavailable.selector, amount);
+        vm.expectRevert(abi.encodeWithSelector(ExitExecutorV1.CallFailed.selector, 1, address(venue), inner));
         vm.prank(relayer);
-        _exec(eoa).execute(calls, 0, deadline, sig);
-        // Atomic: unwrap must not have persisted.
-        require(weth.balanceOf(eoa) == 10 ether, "batch was not atomic");
+        _exec(eoa).execute(calls, nonceBefore, deadline, sig);
+        require(weth.balanceOf(eoa) == balanceBefore, "unwrap persisted after revert");
+        require(venue.credited(eoa) == 0, "venue credited after revert");
+        require(_exec(eoa).nonce() == nonceBefore, "nonce advanced on revert");
+
+        // Only mock availability changes; retry with the same signed inputs.
+        venue.setUnavailable(false);
+        vm.prank(relayer);
+        _exec(eoa).execute(calls, nonceBefore, deadline, sig);
+        require(weth.balanceOf(eoa) == balanceBefore - amount, "retry did not unwrap once");
+        require(venue.credited(eoa) == amount, "retry did not credit once");
+        require(_exec(eoa).nonce() == nonceBefore + 1, "nonce did not advance once");
     }
 
     function test_execute_self_requires_self() public {
