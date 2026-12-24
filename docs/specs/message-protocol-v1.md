@@ -118,17 +118,19 @@ signed header using this mapping. The bit values differ from the enum numbers.
 reads. New encrypted envelopes MUST use 2 in both headers. Neither sealer writes 3.
 See `proto/postfiat/message/v1/message.proto:51-84`, `proto/postfiat/message/v1/message.proto:177-198`, `wallet-proxy/message-protocol.js:1548-1565`, `python/postfiat_rpc/message_protocol.py:2044-2066`.
 
-* **JS #460 (`85b6e7d11`)** checks the three-value allowlist after signature and
-  sender checks, before either body path. Its signed regression cases use zero and 7.
-  See `wallet-proxy/message-protocol.js:1718-1749`, `wallet-proxy/test_message_protocol.js:575-597`.
-* **Python** refuses unknown integers at `Visibility(val)`. Omission defaults to zero,
-  which is a defined enum member. The sealer refuses zero. The opener branches on PUBLIC
-  and otherwise requires an encryption header, so zero can enter encrypted processing.
-  See `python/postfiat_rpc/message_protocol.py:1430-1438`, `python/postfiat_rpc/message_protocol.py:1465-1473`, `python/postfiat_rpc/message_protocol.py:2044-2047`, `python/postfiat_rpc/message_protocol.py:2212-2239`.
+* **JS and Python** refuse zero and unknown visibility before either body path. JS allows
+  only 1, 2 and 3, after the signature and sender checks (#460, `85b6e7d11`). Python refuses
+  unknown integers while decoding the signed header (`Visibility(val)`, a `ValueError`) and
+  zero after the sender check. Signed regression cases cover zero and 7 in both.
+  See `wallet-proxy/message-protocol.js:1777-1784`, `wallet-proxy/test_message_protocol.js:645-667`,
+  `python/postfiat_rpc/message_protocol.py:2295-2298`, `python/tests/test_message_protocol.py:800`.
+* Both openers then require the suite in the table above, in the signed header and in the
+  encryption header. The sealers have never written another pairing.
+  See `wallet-proxy/message-protocol.js:1785-1813`, `wallet-proxy/test_message_protocol.js:776`,
+  `python/postfiat_rpc/message_protocol.py:2299-2325`.
 * Both openers check encryption-header presence and reject a nonempty SEALED account.
-  Neither enforces the complete suite pairing above or takes a pointer to compare.
-  Callers MUST validate those relationships and the body encoding before accepting data.
-  See `wallet-proxy/message-protocol.js:1651-1667`, `wallet-proxy/message-protocol.js:1727-1758`, `python/postfiat_rpc/message_protocol.py:2159-2173`, `python/postfiat_rpc/message_protocol.py:2212-2236`.
+  Neither takes a pointer to compare. Callers MUST compare the pointer bit to the header
+  and validate the body encoding before accepting data.
 
 The JS and Python codecs reject unknown fields in `Pointer`, `Envelope` and `MessageKeyBinding`.
 Standalone x402 headers also reject unknown fields. A signed nested receipt allows them
@@ -551,7 +553,7 @@ These are review criteria. They confer no additional guarantees on existing arti
 | Key custody | Prohibit export of expanded component secrets between implementations per [X-Wing §5.5.1](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html#section-5.5.1). Audit seed storage separately. Noble returns a compact seed, which is itself secret. `hybrid.js:343-361`, `wallet-proxy/message-protocol.js:526-537` |
 | Recipient identity | PRIVATE v2 binds the account in the KEK. Independently authenticate the directory binding (§§4.3–4.5). |
 | Retention claims | Forbid `POINTER_FLAG_EPHEMERAL` and `POINTER_FLAG_TOMBSTONE` on static-key envelopes. The validators still permit both. Neither deletes a ciphertext or a key. Keep the public INLINE x402 case separate (§5.2). `wallet-proxy/message-protocol.js:627-637`, `python/postfiat_rpc/message_protocol.py:573-580` |
-| Reader parity | Require signed zero/unknown visibility refusals, suite consistency, nonzero signed Option D epochs and appointment verification across readers. Retain negative cases for wrong payer, missing commitments under strict policy and oversized scans (§§2.4, 4.2, 4.6). `wallet-proxy/test_message_protocol.js:575-597`, `crates/wallet_wasm/src/root_account_signing.rs:1036-1048`, `python/postfiat_rpc/message_protocol.py:2212-2236` |
+| Reader parity | Both envelope openers refuse signed zero/unknown visibility and a suite that does not match it (§2.4). Still require a suite check in the manifest helpers (§5.1), nonzero signed Option D epochs and appointment verification across readers. Retain negative cases for wrong payer, missing commitments under strict policy and oversized scans (§§2.4, 4.2, 4.6). `wallet-proxy/test_message_protocol.js:645-667`, `crates/wallet_wasm/src/root_account_signing.rs:1000-1001`, `python/postfiat_rpc/message_protocol.py:2295-2325` |
 
 ### Proposed strict reader and publisher policy
 

@@ -2292,6 +2292,18 @@ def open_envelope(
             f"Foreign re-anchor rejected: header.sender_account {header.sender_account} != anchoring tx.from {expected_tx_sender}"
         )
 
+    # Spec section 2.4: readers must refuse VISIBILITY_UNSPECIFIED (0). Each other visibility
+    # has one cipher suite, and seal_envelope writes no other.
+    if header.visibility not in (Visibility.PUBLIC, Visibility.PRIVATE, Visibility.SEALED):
+        raise MessageProtocolError(f"unsupported MessageHeader.visibility: {int(header.visibility)}")
+    required_suite = (
+        CipherSuite.NONE if header.visibility == Visibility.PUBLIC else CipherSuite.XWING_XCHACHA20_POLY1305
+    )
+    if header.cipher_suite != required_suite:
+        raise MessageProtocolError(
+            f"MessageHeader.cipher_suite {int(header.cipher_suite)} does not match visibility {int(header.visibility)}"
+        )
+
     if header.visibility == Visibility.PUBLIC:
         if envelope.encryption_header_bytes:
             raise MessageProtocolError("VISIBILITY_PUBLIC envelope must have empty encryption_header_bytes")
@@ -2309,6 +2321,8 @@ def open_envelope(
         envelope.encryption_header_bytes,
         enforce_canonical_order=enforce_canonical_order,
     )
+    if enc_header.cipher_suite != required_suite:
+        raise MessageProtocolError(f"unsupported XWingEncryptionHeader.cipher_suite: {int(enc_header.cipher_suite)}")
     if header.visibility == Visibility.SEALED:
         for wrap in enc_header.recipients:
             if wrap.recipient_account:
