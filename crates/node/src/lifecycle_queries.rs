@@ -3736,10 +3736,11 @@ fn export_above_released_message(
 /// (#811): payments and `payment_v2` entries whose sender sequence is used,
 /// and root controls whose root sequence is used (a committed root control is
 /// refused as `bad_key_epoch`, or as `fee_too_low` once a prepaid key edit has
-/// spent its free edit). Real gaps and conflicts still fail, and when nothing
-/// is dropped the first error is returned unchanged. Also returns how many of
-/// the dropped entries `source`'s pending count includes (the admission
-/// snapshot leaves key edits out of it).
+/// spent its free edit). A committed payment whose sender's key epoch has since
+/// moved on is refused as `sender_mismatch` before its sequence is read. Real
+/// gaps and conflicts still fail, and when nothing is dropped the first error is
+/// returned unchanged. Also returns how many of the dropped entries `source`'s
+/// pending count includes (the admission snapshot leaves key edits out of it).
 fn quote_checkpoint(
     ledger: &LedgerState,
     mempool: &crate::admission_snapshot::AdmissionSnapshot,
@@ -3753,7 +3754,7 @@ fn quote_checkpoint(
     };
     if !matches!(
         stale.code.as_str(),
-        "bad_sequence" | "bad_key_epoch" | "fee_too_low"
+        "bad_sequence" | "bad_key_epoch" | "fee_too_low" | "sender_mismatch"
     ) {
         return Err(stale);
     }
