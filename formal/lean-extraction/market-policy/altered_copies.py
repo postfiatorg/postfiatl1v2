@@ -16,7 +16,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SOURCE = "crates/execution/src/market_policy.rs"
-MODULES = ["Generated", "MulDiv", "Backing", "Limits"]
+MODULES = ["Generated", "MulDiv", "Backing", "Limits", "Controls"]
 # id: (what is broken, text in the Rust, replacement, the first theorem that must fail)
 COPIES = {
     "0": ("nothing (unedited file)", "", "", None),
@@ -38,6 +38,8 @@ COPIES = {
     "8": ("NAV floor rounds up", "mul_div_floor(nav_per_unit_usd_e8, floor_factor_bps, BPS)?",
           "mul_div_ceil(nav_per_unit_usd_e8, floor_factor_bps, BPS)?", "nav_floor_exact"),
     "9": ("basis-point limit is off by one", "if value > BPS", "if value >= BPS", "check_bps_exact"),
+    "10": ("legacy requirement rounds up", "Self::Legacy => mul_div_floor(x, y, z)",
+           "Self::Legacy => mul_div_ceil(x, y, z)", "legacy_reports_1e10"),
 }
 
 

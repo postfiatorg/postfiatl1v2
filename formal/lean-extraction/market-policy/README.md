@@ -42,6 +42,8 @@ already describes.
   the deploy cap and the venue evidence replay.
 - `compute_backing_capacity_with_rounding` has no exact theorem for its error cases, and nothing is claimed about
   capacity under `Legacy` rounding beyond the examples.
+- Under `VaultSafeV1` the reported capacity is safe, not exact: rounding can make it smaller than the room the backing
+  check would accept.
 - Callers are out of scope. The theorems do not show that a transaction runs the backing check, or that the assets
   and supply passed in are right.
 
@@ -61,7 +63,7 @@ cd formal/lean-extraction/market-policy
 ./regenerate.sh                # translate the Rust again and compare with Generated.lean
 lake exe cache get             # prebuilt Mathlib
 lake build --wfail             # check every proof and print the axioms
-python3 altered_copies.py      # break the Rust nine ways; the proofs must reject each copy
+python3 altered_copies.py      # break the Rust ten ways; the proofs must reject each copy
 ```
 
 After an intended change to `market_policy.rs`, run `./regenerate.sh --write` and `lake build --wfail`. A proof that
