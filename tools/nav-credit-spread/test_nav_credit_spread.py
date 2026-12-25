@@ -128,11 +128,14 @@ class Pricing(unittest.TestCase):
         for value in (float("nan"), float("inf"), "45", True):
             with self.assertRaisesRegex(ValueError, "finite number"):
                 price(("A", "hyperliquid", "exchange", value))
-        with self.assertRaisesRegex(ValueError, "kind must be one of"):
-            price(("A", "hyperliquid", "exchnage", 1))
+        with self.assertRaisesRegex(ValueError, "finite number above zero"):  # each value is finite, the sum is not
+            price(("A", "binance", "exchange", 1e308), ("B", "binance", "exchange", 1e308))
+        for holding in (("A", "hyperliquid", "exchnage", 1), ("A", "hyperliquid")):
+            with self.assertRaisesRegex(ValueError, "A: kind must be one of"):
+                tool.price_coin({**coin(holding), "holdings": [{"value": 1, **coin(holding)["holdings"][0]}]}, SNAPSHOT, METHOD)
 
     def test_a_wide_or_empty_book_falls_back_to_the_model(self):
-        for change in ({"ask": 5.0}, {"open_interest_usd": 10}):
+        for change in ({"ask": 5.0}, {"open_interest_usd": 10}, {"bid": 29.8, "ask": 29.9}):  # no $30 put is worth $29.90
             snapshot = copy.deepcopy(SNAPSHOT)
             for put in snapshot["puts"]:
                 if put["name"] == "HYPE_USDC-26MAR27-30-P":
@@ -140,12 +143,13 @@ class Pricing(unittest.TestCase):
             self.assertEqual(price(("Perps", "hyperliquid", "exchange", 1), snapshot=snapshot)["holdings"][0]["method"], "model")
 
     def test_missing_or_old_data_is_refused(self):
-        old_prices, old_index, empty = (copy.deepcopy(SNAPSHOT) for _ in range(3))
+        old_prices, old_index, empty, no_falls = (copy.deepcopy(SNAPSHOT) for _ in range(4))
         cut = max(map(int, old_prices["closes"]["BNB"])) - 48 * 3600
         old_prices["closes"]["BNB"] = {t: p for t, p in old_prices["closes"]["BNB"].items() if int(t) < cut}
         old_index["volatility_index"]["BTC"] = {"2026-12-24T00:00Z": 0.6}
         empty["puts"] = []
-        for snapshot, words in ((old_prices, "not enough hourly prices for BNB"), (old_index, "volatility index stops at"),
+        no_falls["closes"]["BNB"] = {t: 600.0 for t in no_falls["closes"]["BNB"]}
+        for snapshot, words in ((old_prices, "no volatility forecast.* for BNB"), (no_falls, "no hourly falls, for BNB"), (old_index, "volatility index stops at"),
                                 (empty, "no quote passed the gates")):
             with self.assertRaisesRegex(ValueError, words):
                 price(("A", "unheard-of", "exchange", 1), snapshot=snapshot)
@@ -154,6 +158,22 @@ class Pricing(unittest.TestCase):
         under = price(("A", "binance", "exchange", 1))["model_under_real_ask"]
         self.assertEqual({c: (len(r["under"]), r["quotes"]) for c, r in under.items()},
                          {"BTC": (2, 5), "ETH": (1, 3), "SOL": (2, 3), "HYPE": (1, 2)})
+
+    def test_the_saved_quotes_repeat(self):
+        def rounded(text):  # the last digits of a float depend on the machine's math library
+            return json.loads(text, parse_float=lambda digits: round(float(digits), 9))
+        saved = rounded((HERE / "fixtures" / "quotes-20261225.json").read_text(encoding="utf-8"))
+        for name, packet in saved.items():
+            command = ("quote", HERE / "examples" / f"{name}.json", "--snapshot", HERE / "fixtures" / "snapshot-20261225.json", "--json")
+            self.assertEqual(rounded(run(*command)), packet)
+
+    def test_the_index_does_not_move_a_quote(self):
+        lifted = copy.deepcopy(SNAPSHOT)
+        for hours in lifted["volatility_index"].values():
+            hours.update({t: v * 3 for t, v in hours.items()})
+        before, after = (price(("A", "binance", "exchange", 1), snapshot=s) for s in (SNAPSHOT, lifted))
+        for side in ("charge_low", "charge_high"):
+            self.assertAlmostEqual(before[side], after[side], places=9)
 
     def test_the_same_snapshot_prints_the_same_bytes(self):
         command = ("quote", HERE / "examples" / "a666-epoch-8.json", "--snapshot", HERE / "fixtures" / "snapshot-20261225.json", "--json")

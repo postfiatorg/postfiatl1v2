@@ -75,9 +75,11 @@ example because its legs are public.
 - Hazard = -ln(1 - P / (K x DF)) / T, the post's single-put formula for a token that is worth nothing after a failure.
 - Model volatility = forecast x index lift x premium, priced as a 90-day put at half the price.
   - Forecast: hourly falls only, averaged over a day, a week and a month.
-  - Index lift: the larger of BTC's and ETH's (Deribit volatility index / own forecast), at least 1.
+  - Index lift: the larger of BTC's and ETH's (Deribit volatility index / own forecast), at least 1. In `quote` it
+    cancels out, because the premium is measured above it. It moves the figure only in `replay`, where the premium is fixed.
   - Premium: what BTC, ETH, SOL and HYPE puts at half the price cost above that, taken from the ask.
-- Gates: open interest of $100,000 or more, ask no more than twice the bid, expiry 60 to 130 days out.
+- Gates: open interest of $100,000 or more, ask no more than twice the bid and below the discounted strike, strike 30% to
+  62% of the price, expiry 60 to 130 days out. Only the expiry nearest 90 days is used.
 
 Every parameter is in `methodology.json`. The output carries its SHA-256 and the snapshot's. `--save-snapshot` keeps the
 quotes, and `--snapshot` works out the same answer from them later.

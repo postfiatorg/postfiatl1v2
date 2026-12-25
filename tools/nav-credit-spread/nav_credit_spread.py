@@ -179,7 +179,8 @@ def usable_puts(puts, coin, method):
         if (p["days"] == days
                 and gates["min_strike_share_of_price"] <= p["strike"] / p["forward"] <= gates["max_strike_share_of_price"]
                 and p["open_interest_usd"] >= gates["min_open_interest_usd"]
-                and p["ask"] <= gates["max_ask_over_bid"] * p["bid"]):
+                and p["ask"] <= gates["max_ask_over_bid"] * p["bid"]
+                and p["ask"] < p["strike"] * math.exp(-method["discount_rate"] * p["days"] / YEAR_DAYS)):  # no put is worth more
             kept[p["strike"]] = p  # BTC and ETH list the same put in two settlement currencies: keep the busier one
     return [kept[strike] for strike in sorted(kept)]
 
@@ -216,7 +217,7 @@ class Market:
                          for c, closes in snapshot["closes"].items() for f in [Forecast({int(t): p for t, p in closes.items()}, method)]}
         missing = [c for c, v in self.forecast.items() if v is None]
         if missing:
-            raise ValueError(f"not enough hourly prices for {', '.join(missing)}")
+            raise ValueError(f"no volatility forecast, too few hourly prices or no hourly falls, for {', '.join(missing)}")
         self.multiplier = 1.0
         for coin in method["market_coins"]:
             last = max(snapshot["volatility_index"][coin])
@@ -281,11 +282,11 @@ def price_coin(coin, snapshot, method):
         raise ValueError("every holding needs a plain, finite number as its value")
     coin = {**coin, "holdings": [{**h, "venue": str(h.get("venue") or "").strip().lower().replace(" ", "_")} for h in coin["holdings"]]}
     total = sum(h["value"] for h in coin["holdings"])
-    if total <= 0 or any(h["value"] < 0 for h in coin["holdings"]):
-        raise ValueError("holdings must be zero or more and add up to more than zero")
+    if not 0 < total < math.inf or any(h["value"] < 0 for h in coin["holdings"]):
+        raise ValueError("holdings must be zero or more and add up to a finite number above zero")
     market, lines = Market(snapshot, method), []
     for h in coin["holdings"]:
-        if h["kind"] not in method["loss_if_venue_fails"]:
+        if h.get("kind") not in method["loss_if_venue_fails"]:
             raise ValueError(f"{h['name']}: kind must be one of {', '.join(method['loss_if_venue_fails'])}")
         loss, weight = method["loss_if_venue_fails"][h["kind"]], h["value"] / total
         venue = method["venues"].get(h.get("venue") or "")

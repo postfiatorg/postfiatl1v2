@@ -1,0 +1,230 @@
+{
+ "a666-epoch-8": {
+  "charge_high": 0.038759535220371726,
+  "charge_low": 0.02862790890239219,
+  "coin": "A666",
+  "holdings": [
+   {
+    "basis": "HYPE_USDC-26MAR27-30-P bid 0.336, ask 0.454",
+    "high": 0.06172073580275238,
+    "low": 0.045587120482835995,
+    "market_share_high": 1.0,
+    "market_share_low": 1.0,
+    "method": "quoted",
+    "name": "Hyperliquid account",
+    "net_high": 0.0,
+    "net_low": 0.0,
+    "venue": "hyperliquid",
+    "weight": 0.6279823906221689
+   },
+   {
+    "basis": "held on chain, no venue to fail; protocol risk is not counted",
+    "high": 0.0,
+    "low": 0.0,
+    "method": "none",
+    "name": "NEAR stake",
+    "venue": "",
+    "weight": 0.29111104819342826
+   },
+   {
+    "basis": "held on chain, no venue to fail; protocol risk is not counted",
+    "high": 0.0,
+    "low": 0.0,
+    "method": "none",
+    "name": "Solana stake",
+    "venue": "",
+    "weight": 0.03683717935202769
+   },
+   {
+    "basis": "held on chain, no venue to fail; protocol risk is not counted",
+    "high": 0.0,
+    "low": 0.0,
+    "method": "none",
+    "name": "Ethereum spot",
+    "venue": "",
+    "weight": 0.022353634287248132
+   },
+   {
+    "basis": "held on chain, no venue to fail; protocol risk is not counted",
+    "high": 0.0,
+    "low": 0.0,
+    "method": "none",
+    "name": "Aave on Arbitrum",
+    "venue": "",
+    "weight": 0.019744891523753225
+   },
+   {
+    "basis": "held on chain, no venue to fail; protocol risk is not counted",
+    "high": 0.0,
+    "low": 0.0,
+    "method": "none",
+    "name": "Monero",
+    "venue": "",
+    "weight": 0.001970856021373807
+   }
+  ],
+  "holdings_as_of": "epoch 8, August 2026",
+  "holdings_source": "https://github.com/postfiatorg/postfiatl1v2/tree/main/tools/nav-reserve-proof/qualifications/a666-public-successor-20260802/epoch-8",
+  "methodology_sha256": "bfa2a47b1a52857b449082c58689b0ed28182d8147d66a21ae5e30fa6cf936e8",
+  "model_under_real_ask": {
+   "BTC": {
+    "quotes": 5,
+    "under": [
+     "BTC-26MAR27-15000-P",
+     "BTC-26MAR27-20000-P"
+    ]
+   },
+   "ETH": {
+    "quotes": 3,
+    "under": [
+     "ETH-26MAR27-500-P"
+    ]
+   },
+   "HYPE": {
+    "quotes": 2,
+    "under": [
+     "HYPE_USDC-26MAR27-30-P"
+    ]
+   },
+   "SOL": {
+    "quotes": 3,
+    "under": [
+     "SOL_USDC-26MAR27-20-P",
+     "SOL_USDC-26MAR27-30-P"
+    ]
+   }
+  },
+  "quotes_taken_at": "2026-12-25T04:20Z",
+  "schema": "postfiat.nav_credit_packet.v0",
+  "share_at_penalty": 0,
+  "share_not_covered": 0,
+  "snapshot_sha256": "ff470ed2a49cb5cc0ec20fdf824a43d34e6e3d548937c2d1ab49fa9f5a67968a",
+  "venue_concentration": 0.3943618829315343
+ },
+ "b24": {
+  "charge_high": null,
+  "charge_low": null,
+  "coin": "B24",
+  "holdings": [
+   {
+    "basis": "SCHW stock options are quoted, but this tool has no keyless source for them",
+    "method": "not covered",
+    "name": "Schwab account",
+    "venue": "schwab",
+    "weight": 1.0
+   }
+  ],
+  "holdings_as_of": "2026-12-25",
+  "holdings_source": "https://tasknode.postfiat.org/#l1-wallet/navcoins/b24",
+  "methodology_sha256": "bfa2a47b1a52857b449082c58689b0ed28182d8147d66a21ae5e30fa6cf936e8",
+  "model_under_real_ask": {
+   "BTC": {
+    "quotes": 5,
+    "under": [
+     "BTC-26MAR27-15000-P",
+     "BTC-26MAR27-20000-P"
+    ]
+   },
+   "ETH": {
+    "quotes": 3,
+    "under": [
+     "ETH-26MAR27-500-P"
+    ]
+   },
+   "HYPE": {
+    "quotes": 2,
+    "under": [
+     "HYPE_USDC-26MAR27-30-P"
+    ]
+   },
+   "SOL": {
+    "quotes": 3,
+    "under": [
+     "SOL_USDC-26MAR27-20-P",
+     "SOL_USDC-26MAR27-30-P"
+    ]
+   }
+  },
+  "quotes_taken_at": "2026-12-25T04:20Z",
+  "schema": "postfiat.nav_credit_packet.v0",
+  "share_at_penalty": 0,
+  "share_not_covered": 1.0,
+  "snapshot_sha256": "ff470ed2a49cb5cc0ec20fdf824a43d34e6e3d548937c2d1ab49fa9f5a67968a",
+  "venue_concentration": 1.0
+ },
+ "binance-basis": {
+  "charge_high": 0.03268800040233688,
+  "charge_low": 0.024248906438644455,
+  "coin": "Example: half on Binance",
+  "holdings": [
+   {
+    "basis": "BNB volatility 59% times a premium of 1.32 to 1.44",
+    "high": 0.04986673851763659,
+    "low": 0.03111319637609787,
+    "market_share_high": 1.0,
+    "market_share_low": 1.0,
+    "method": "model",
+    "name": "Margin on Binance",
+    "net_high": 0.0,
+    "net_low": 0.0,
+    "venue": "binance",
+    "weight": 0.45
+   },
+   {
+    "basis": "nothing to price this venue with, so it gets the worst figure priced today",
+    "high": 0.10247968069400412,
+    "low": 0.10247968069400412,
+    "method": "penalty",
+    "name": "Unnamed exchange",
+    "venue": "unnamed",
+    "weight": 0.1
+   },
+   {
+    "basis": "held on chain, no venue to fail; protocol risk is not counted",
+    "high": 0.0,
+    "low": 0.0,
+    "method": "none",
+    "name": "Coins on chain",
+    "venue": "",
+    "weight": 0.45
+   }
+  ],
+  "holdings_as_of": "invented for this example",
+  "holdings_source": "invented for this example",
+  "methodology_sha256": "bfa2a47b1a52857b449082c58689b0ed28182d8147d66a21ae5e30fa6cf936e8",
+  "model_under_real_ask": {
+   "BTC": {
+    "quotes": 5,
+    "under": [
+     "BTC-26MAR27-15000-P",
+     "BTC-26MAR27-20000-P"
+    ]
+   },
+   "ETH": {
+    "quotes": 3,
+    "under": [
+     "ETH-26MAR27-500-P"
+    ]
+   },
+   "HYPE": {
+    "quotes": 2,
+    "under": [
+     "HYPE_USDC-26MAR27-30-P"
+    ]
+   },
+   "SOL": {
+    "quotes": 3,
+    "under": [
+     "SOL_USDC-26MAR27-20-P",
+     "SOL_USDC-26MAR27-30-P"
+    ]
+   }
+  },
+  "quotes_taken_at": "2026-12-25T04:20Z",
+  "schema": "postfiat.nav_credit_packet.v0",
+  "share_at_penalty": 0.1,
+  "share_not_covered": 0,
+  "snapshot_sha256": "ff470ed2a49cb5cc0ec20fdf824a43d34e6e3d548937c2d1ab49fa9f5a67968a",
+  "venue_concentration": 0.21250000000000002
+ }
+}
