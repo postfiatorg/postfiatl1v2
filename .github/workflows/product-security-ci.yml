@@ -123,6 +123,7 @@ jobs:
           python scripts/test-a666-ce22-remote-finality-op.py
           python scripts/test-validator-uptime-schema.py
           (cd tools/nav-proof-watch && python -m unittest test_nav_proof_watch)
+          (cd tools/nav-credit-spread && python -m unittest test_nav_credit_spread)
 
   wallet-and-proxy:
     runs-on: ubuntu-latest

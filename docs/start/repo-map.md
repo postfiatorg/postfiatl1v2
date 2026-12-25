@@ -72,6 +72,7 @@ bridges, payout service, and NAV reading jobs (`ops/sol-live`, `ops/withdraw`,
 | `crates/node/src/external_lane_checkpoint_source.rs` | Observe, sign and assemble Base checkpoints; construct a Lock receipt proof | [Genesis External Lanes](../architecture/genesis-external-lanes.md) |
 | `crates/node/src/validator_signer.rs` | Separate software signer process and socket client | [Signer Policy](../runbooks/public-rpc-operator-policy.md#validator-signer-process) |
 | `tools/nav-proof-watch/` | Read-only NAV proof cadence and freshness watchdog and buyer exit capacity check | [NAVCoins](../navcoins/index.md#watching-that-proofs-keep-arriving) |
+| `tools/nav-credit-spread/` | Read-only yearly charge for the risk that a NAVCoin's exchange or broker fails, with a November 2022 replay | [References](../navcoins/references.md) |
 
 These paths describe implemented source. See [Network Status](../status/network-status.md)
 for dated deployment records and the existing milestones for qualification gaps.

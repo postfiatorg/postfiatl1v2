@@ -1,0 +1,77 @@
+{
+  "schema": "postfiat.nav_credit_methodology.v0",
+  "source": "https://postfiat.org/blog/navcoin-counterparty-risk/",
+  "tenor_days": 90,
+  "expiry_window_days": [
+    60,
+    130
+  ],
+  "barrier_share_of_price": 0.5,
+  "discount_rate": 0.04,
+  "gates": {
+    "min_open_interest_usd": 100000,
+    "max_ask_over_bid": 2.0,
+    "min_strike_share_of_price": 0.3,
+    "max_strike_share_of_price": 0.62
+  },
+  "forecast_windows_hours": [
+    24,
+    168,
+    720
+  ],
+  "min_share_of_hours_present": 0.95,
+  "market_coins": [
+    "BTC",
+    "ETH"
+  ],
+  "quoted_coins": [
+    "BTC",
+    "ETH",
+    "SOL",
+    "HYPE"
+  ],
+  "loss_if_venue_fails": {
+    "exchange": 1.0,
+    "on_chain": 0.0
+  },
+  "venues": {
+    "hyperliquid": {
+      "claim": "HYPE",
+      "method": "quoted"
+    },
+    "binance": {
+      "claim": "BNB",
+      "method": "model"
+    },
+    "coinbase": {
+      "claim": "COIN",
+      "method": "not_covered",
+      "why": "COIN stock options are quoted, but this tool has no keyless source for them"
+    },
+    "interactive_brokers": {
+      "claim": "IBKR",
+      "method": "not_covered",
+      "why": "IBKR stock options are quoted, but this tool has no keyless source for them"
+    },
+    "schwab": {
+      "claim": "SCHW",
+      "method": "not_covered",
+      "why": "SCHW stock options are quoted, but this tool has no keyless source for them"
+    }
+  },
+  "replay": {
+    "claims": [
+      "FTT",
+      "BNB"
+    ],
+    "from": "2021-05-01T00:00Z",
+    "event_window_starts": "2022-11-06T00:00Z",
+    "to": "2022-11-12T00:00Z",
+    "alarm_level": 0.25,
+    "episode_gap_hours": 72,
+    "withdrawals_stopped": "2022-11-08T11:37Z",
+    "withdrawals_source": "https://www.theblock.co/news/markets/2022-11-08-ftx-appears-to-have-stopped-processing-withdrawals-on-chain-data-show-184176",
+    "assumed_premium": 1.44,
+    "assumed_premium_note": "No free quote of a deep put survives from 2022. This is taken from live quotes in December 2026 and is an assumption for 2022, so the replay also runs with no premium."
+  }
+}

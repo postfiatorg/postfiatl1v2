@@ -1,0 +1,44 @@
+{
+ "coin": "A666",
+ "as_of": "epoch 8, August 2026",
+ "source": "https://github.com/postfiatorg/postfiatl1v2/tree/main/tools/nav-reserve-proof/qualifications/a666-public-successor-20260802/epoch-8",
+ "note": "Gross assets per leg in units of 1e-8 US dollars. A666 is a historical deployment, used here because its legs are public.",
+ "holdings": [
+  {
+   "name": "Hyperliquid account",
+   "venue": "hyperliquid",
+   "kind": "exchange",
+   "value": 1795897293006
+  },
+  {
+   "name": "NEAR stake",
+   "venue": "",
+   "kind": "on_chain",
+   "value": 832516247624
+  },
+  {
+   "name": "Solana stake",
+   "venue": "",
+   "kind": "on_chain",
+   "value": 105346569694
+  },
+  {
+   "name": "Ethereum spot",
+   "venue": "",
+   "kind": "on_chain",
+   "value": 63926683144
+  },
+  {
+   "name": "Aave on Arbitrum",
+   "venue": "",
+   "kind": "on_chain",
+   "value": 56466228620
+  },
+  {
+   "name": "Monero",
+   "venue": "",
+   "kind": "on_chain",
+   "value": 5636232873
+  }
+ ]
+}
