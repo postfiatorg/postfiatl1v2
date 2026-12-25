@@ -1123,6 +1123,53 @@ mod refusals {
     }
 
     #[test]
+    fn ancestry_next_committee_without_next_epoch() {
+        receipt_refused(ANCESTRY_BOUNDS, |w| {
+            let step = &mut w.finality_ancestry[0];
+            step.next_committee = step.committee.clone();
+            step.next_committee_epoch = 0;
+            step.governance_payload_json = "[]".into();
+        });
+    }
+
+    /// The bounds checks accept the largest size they allow. Only the bounds are read here:
+    /// a witness this large is refused by later checks.
+    #[test]
+    fn sizes_at_the_limit_are_within_bounds() {
+        let receipt_within = |change: fn(&mut PftlUniswapReceiptProofWitnessV1)| {
+            let mut witness = receipt();
+            change(&mut witness);
+            assert_eq!(crate::validate_witness_bounds(&witness), Ok(()));
+        };
+        let checkpoint_within = |change: fn(&mut PftlUniswapCheckpointProofWitnessV1)| {
+            let mut witness = checkpoint();
+            change(&mut witness);
+            assert_eq!(crate::validate_checkpoint_witness_bounds(&witness), Ok(()));
+        };
+        receipt_within(|w| w.committee = vec![w.committee[0].clone(); MAX_COMMITTEE_MEMBERS]);
+        receipt_within(|w| {
+            w.finality_ancestry = vec![w.finality_ancestry[0].clone(); MAX_FINALITY_ANCESTRY_STEPS];
+        });
+        checkpoint_within(|w| w.committee = vec![w.committee[0].clone(); MAX_COMMITTEE_MEMBERS]);
+        checkpoint_within(|w| {
+            w.finality_ancestry = vec![w.finality_ancestry[0].clone(); MAX_FINALITY_ANCESTRY_STEPS];
+        });
+        receipt_within(|w| {
+            let step = &mut w.finality_ancestry[0];
+            step.committee = vec![step.committee[0].clone(); MAX_COMMITTEE_MEMBERS];
+        });
+        receipt_within(|w| {
+            let step = &mut w.finality_ancestry[0];
+            step.next_committee = vec![step.committee[0].clone(); MAX_COMMITTEE_MEMBERS];
+            step.next_committee_epoch = 1;
+            step.governance_payload_json = "[]".into();
+        });
+        receipt_within(|w| {
+            w.finality_ancestry[0].governance_payload_json = "a".repeat(1_048_576);
+        });
+    }
+
+    #[test]
     fn ancestry_next_committee_without_payload() {
         receipt_refused(ANCESTRY_BOUNDS, |w| {
             let step = &mut w.finality_ancestry[0];
