@@ -176,6 +176,12 @@ fn bad_phrases_are_refused_without_a_file_or_a_leaked_word() {
     for file in ["empty", "two-lines"] {
         check("valid", &["--passphrase-file", file], "one line of text");
     }
+    for name in ["--account-index", "abandon"] {
+        let twice = [name, "1", name, "0"];
+        check("valid", &twice, "an option is given more than once");
+    }
+    let both = ["--passphrase-file", "-"];
+    check("-", &both, "only one of the words and the passphrase");
     let output = dir.phrase("create-phrase", CHAIN, &["-", "root.json", "day.json"]);
     dir.refused(&output, "needs a file name", &before);
     for options in [&["--passphrase-file", "other"], &["--account-index", "1"]] {
@@ -235,4 +241,75 @@ fn a_phrase_gives_each_chain_its_own_wallet() {
     assert!(sha2.status.success());
     assert_ne!(sha2.stdout, address);
     assert_eq!(dir.read("day-c"), day);
+}
+
+/// Expected values from Python's hashlib and hmac. Never fund these phrases.
+#[test]
+fn phrases_around_the_hmac_block_size_give_the_standard_seed() {
+    use postfiat_rpc_sdk::root_accounts::phrase::inputs;
+    for (phrase, root, everyday) in [
+        (
+            "hope beef rough theme aware toy fire bind couch promote atom smooth tray upset water lion rib gaze cream hill joke trap bus fog",
+            "1d82a21d23f1ee3f5f57d0bfb986c41f135028a56a459f09c8bafb3e2cd1f979",
+            "46f1ec5a3069deb27981f2a848c4f3ba739fd7bb230ab7c7947a79521dc666e6",
+        ),
+        (
+            "iron shove tip survey bulk wing tray poem cost sing acid thought above draft cave spoil own two ride live roast what saddle case",
+            "e085a085ecb7635fec7a0fa2eadb69dde1f47d0018e41df3442704b06c31a5b9",
+            "a9f55caef3535802998978b0b5de6e6e98e4922670cfe4e90df20fa8a9b72bb6",
+        ),
+        (
+            "swarm fish judge uncle shed clay nut glow script clay cloud neutral pencil gold civil pet into stable boy sign myth item ramp sun",
+            "2b69951338d01e52f8a7f31c11d7447667c6859c8d89ed6c363e73853a3713b3",
+            "82f7d804f95e17cf6c7bff9e9056497a13ec949fee2437658717dfbea45b89e5",
+        ),
+    ] {
+        assert!((127..=129).contains(&phrase.len()));
+        let (a, b) = inputs(phrase, "", CHAIN, 0).unwrap();
+        let hex = postfiat_crypto_provider::bytes_to_hex;
+        assert_eq!((hex(&a[..]), hex(&b[..])), (root.into(), everyday.into()));
+    }
+}
+
+#[test]
+fn input_limits_are_exact_and_spaces_in_a_passphrase_count() {
+    let dir = Dir::new();
+    let phrase = &cases()[0].phrase;
+    dir.write("words", phrase);
+    dir.write("words-at-limit", &format!("{phrase:16384}"));
+    dir.write("words-over-limit", &format!("{phrase:16385}"));
+    for (name, text) in [
+        ("lf", "TREZOR\n".into()),
+        ("crlf", "TREZOR\r\n".into()),
+        ("space", "TREZOR \n".into()),
+        ("bom", "\u{feff}TREZOR\n".into()),
+        ("long", "x".repeat(4096)),
+        ("too-long", "x".repeat(4097)),
+    ] {
+        dir.write(name, &text);
+    }
+    let restore = |words: &str, passphrase: &str| {
+        let out = Dir::new();
+        let path = |name: &str| dir.0.path().join(name).to_str().unwrap().to_string();
+        let (words, passphrase) = (path(words), path(passphrase));
+        let args = [&words, "root", "day", "--passphrase-file", &passphrase];
+        let output = out.phrase("restore-phrase", CHAIN, &args);
+        let error = String::from_utf8(output.stderr).unwrap();
+        (output.status.success().then_some(output.stdout), error)
+    };
+    let (plain, _) = restore("words", "lf");
+    assert!(plain.is_some());
+    assert_eq!(restore("words", "crlf").0, plain);
+    assert_eq!(restore("words-at-limit", "lf").0, plain);
+    let (spaced, _) = restore("words", "space");
+    assert!(spaced.is_some() && spaced != plain);
+    assert!(restore("words", "long").0.is_some());
+    for (words, passphrase, reason) in [
+        ("words", "too-long", "passphrase is too long"),
+        ("words", "bom", "one line of text"),
+        ("words-over-limit", "lf", "input is too large"),
+    ] {
+        let (address, error) = restore(words, passphrase);
+        assert!(address.is_none() && error.contains(reason), "{error}");
+    }
 }

@@ -196,11 +196,19 @@ fn read_secret(path: &str) -> Result<Zeroizing<String>, String> {
         std::str::from_utf8(&bytes).map_err(|_| "the words and passphrase must be UTF-8 text")?;
     Ok(Zeroizing::new(text.into()))
 }
-fn phrase_options(mut options: &[&str]) -> Result<(Zeroizing<String>, u32), String> {
+fn phrase_options(words: &str, mut options: &[&str]) -> Result<(Zeroizing<String>, u32), String> {
     let (mut passphrase, mut account_index) = (Zeroizing::default(), 0);
     while let [name, value, rest @ ..] = options {
+        // The last one would win, and the wallet would silently be another. The
+        // error leaves out the name, because it can be a word typed by mistake.
+        if rest.iter().step_by(2).any(|other| other == name) {
+            return Err("an option is given more than once".into());
+        }
         match *name {
             "--passphrase-file" => {
+                if words == "-" && *value == "-" {
+                    return Err("only one of the words and the passphrase can be -".into());
+                }
                 let text = read_secret(value)?;
                 let line = text.strip_suffix('\n').unwrap_or(&text);
                 let line = line.strip_suffix('\r').unwrap_or(line);
@@ -607,7 +615,7 @@ fn run(args: &[String]) -> Result<(), String> {
         {
             let mut domain = domain(chain, gen, ver)?;
             domain.chain_hash = hash;
-            let (passphrase, account_index) = phrase_options(options)?;
+            let (passphrase, account_index) = phrase_options(words, options)?;
             let new = *cmd == "create-phrase";
             if new && *words == "-" {
                 return Err("create-phrase needs a file name for the words, not -".into());
@@ -638,7 +646,7 @@ fn run(args: &[String]) -> Result<(), String> {
             domain.chain_hash = hash;
             let expected: postfiat_types::root_accounts::RootAddress =
                 expected.parse().map_err(|_| "invalid expected address")?;
-            let (passphrase, account_index) = phrase_options(options)?;
+            let (passphrase, account_index) = phrase_options(words, options)?;
             let words = read_secret(words)?;
             let (root, _) = phrase::backups(&domain, &words, &passphrase, account_index)?;
             if root.address != expected {
