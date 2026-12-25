@@ -1782,6 +1782,14 @@ async function openEnvelope(
   ) {
     throw new MessageProtocolError(`unsupported MessageHeader.visibility: ${header.visibility}`);
   }
+  // Same section: each visibility has one cipher suite, and sealEnvelope writes no other.
+  const requiredSuite =
+    header.visibility === Visibility.PUBLIC ? CipherSuite.NONE : CipherSuite.XWING_XCHACHA20_POLY1305;
+  if (header.cipher_suite !== requiredSuite) {
+    throw new MessageProtocolError(
+      `MessageHeader.cipher_suite ${header.cipher_suite} does not match visibility ${header.visibility}`
+    );
+  }
 
   if (header.visibility === Visibility.PUBLIC) {
     if (envelope.encryption_header_bytes.length !== 0) {
@@ -1800,6 +1808,9 @@ async function openEnvelope(
     throw new MessageProtocolError('PRIVATE/SEALED envelope missing encryption_header_bytes');
   }
   const encryptionHeader = decodeXWingEncryptionHeader(envelope.encryption_header_bytes, { enforceCanonicalOrder });
+  if (encryptionHeader.cipher_suite !== requiredSuite) {
+    throw new MessageProtocolError(`unsupported XWingEncryptionHeader.cipher_suite: ${encryptionHeader.cipher_suite}`);
+  }
   if (header.visibility === Visibility.SEALED) {
     for (const wrap of encryptionHeader.recipients) {
       if (wrap.recipient_account) {
