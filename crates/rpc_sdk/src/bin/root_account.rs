@@ -1,7 +1,7 @@
 //! Offline signer with separate root and everyday backups.
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
 use postfiat_rpc_sdk::root_accounts::{
-    sign_control, Domain, EverydayBackup, Operation, RootBackup,
+    phrase, sign_control, Domain, EverydayBackup, Operation, RootBackup,
 };
 use postfiat_types::root_accounts::ChainHash;
 use serde::Serialize;
@@ -18,6 +18,15 @@ const FASTPAY_COLLECTED_FILING_BYTES: usize =
 
 const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP [SHA3-384|SHA-384]
 postfiat-root-account verify-backup CHAIN GENESIS_HEX VERSION ROOT_BACKUP EXPECTED_ADDRESS
+postfiat-root-account create-phrase CHAIN GENESIS_HEX VERSION PHRASE_FILE ROOT_BACKUP EVERYDAY_BACKUP [--passphrase-file FILE] [--account-index N]
+postfiat-root-account restore-phrase CHAIN GENESIS_HEX VERSION PHRASE_FILE ROOT_BACKUP EVERYDAY_BACKUP [--passphrase-file FILE] [--account-index N]
+postfiat-root-account verify-phrase CHAIN GENESIS_HEX VERSION PHRASE_FILE EXPECTED_ADDRESS [--passphrase-file FILE] [--account-index N]
+  create-phrase writes 24 new words, unencrypted, and both backups. restore-phrase rebuilds both backups from the words. verify-phrase writes nothing.
+  One phrase holds both keys, so whoever has the words has the whole wallet. A lost passphrase loses the wallet.
+  A wrong passphrase, CHAIN, --chain-hash or --account-index restores a different wallet without an error. Compare the address.
+  The words restore the original keys only. After an everyday key replacement, sign another replace with the restored root key.
+  After a root key rotation the words no longer help. Keep the new root backup.
+  restore-phrase and verify-phrase read standard input when PHRASE_FILE or the passphrase FILE is -.
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
 postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT_JSON
 Families: transfer, payment, owned-deposit, fastpay-deposit, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
@@ -71,31 +80,57 @@ Set --chain-hash SHA-384 before the command for SHA-384 genesis. The default is 
 and consent on the everyday device. Transfer the public consent file to the offline root. Store the two unencrypted backups separately.
 All output paths must be new files. replace only prepares the signed control.";
 
-fn create_file(path: &str, bytes: &[u8]) -> Result<(), String> {
-    let parent = Path::new(path)
+fn parent(path: &str) -> &Path {
+    Path::new(path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| format!("create temporary file: {e}"))?;
-    temp.write_all(bytes)
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|e| format!("write output: {e}"))?;
-    temp.persist_noclobber(path)
-        .map_err(|e| format!("create {path}: {}", e.error))?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|e| format!("sync output directory: {e}"))?;
-    Ok(())
+        .unwrap_or(Path::new("."))
 }
 
-fn backup(path: &str, b: &impl Serialize) -> Result<(), String> {
-    let mut bytes = Zeroizing::new([0u8; 8192]);
+fn create_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    create_files(&[(path, bytes)])
+}
+
+/// Creates every file or, after an error, none of them.
+fn create_files(files: &[(&str, &[u8])]) -> Result<(), String> {
+    let mut staged = Vec::new();
+    for (path, bytes) in files {
+        let mut temp = tempfile::NamedTempFile::new_in(parent(path))
+            .map_err(|e| format!("create temporary file: {e}"))?;
+        temp.write_all(bytes)
+            .and_then(|()| temp.as_file().sync_all())
+            .map_err(|e| format!("write output: {e}"))?;
+        staged.push((path, temp));
+    }
+    let mut created = Vec::new();
+    let result = staged.into_iter().try_for_each(|(path, temp)| {
+        temp.persist_noclobber(path)
+            .map_err(|e| format!("create {path}: {}", e.error))?;
+        created.push(path);
+        #[cfg(unix)]
+        std::fs::File::open(parent(path))
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("sync output directory: {e}"))?;
+        Ok(())
+    });
+    if result.is_err() {
+        for path in created {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    result
+}
+
+fn encode_backup(b: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut bytes = Zeroizing::new(vec![0u8; 8192]);
     let mut cursor = std::io::Cursor::new(bytes.as_mut_slice());
     serde_json::to_writer(&mut cursor, b).map_err(|_| "cannot encode backup")?;
     let len = cursor.position() as usize;
-    create_file(path, &bytes[..len])
+    bytes.truncate(len);
+    Ok(bytes)
+}
+fn backup(path: &str, b: &impl Serialize) -> Result<(), String> {
+    create_file(path, &encode_backup(b)?)
 }
 fn checked_address(text: &str) -> Result<String, String> {
     let addr: postfiat_types::root_accounts::RootAddress = text.parse()?;
@@ -141,6 +176,57 @@ fn bounded_read(path: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> 
         return Err("file too large".into());
     }
     Ok(out)
+}
+/// Reads words or a passphrase. The error leaves out the path, because words
+/// typed there by mistake would reach the terminal and its logs.
+fn read_secret(path: &str) -> Result<Zeroizing<String>, String> {
+    const LIMIT: usize = 16 * 1024;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT + 1));
+    let mut read = |input: &mut dyn Read| input.take(LIMIT as u64 + 1).read_to_end(&mut bytes);
+    if path == "-" {
+        read(&mut std::io::stdin().lock())
+    } else {
+        std::fs::File::open(path).and_then(|mut file| read(&mut file))
+    }
+    .map_err(|e| format!("cannot read the words or passphrase: {e}"))?;
+    if bytes.len() > LIMIT {
+        return Err("the words or passphrase input is too large".into());
+    }
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| "the words and passphrase must be UTF-8 text")?;
+    Ok(Zeroizing::new(text.into()))
+}
+fn phrase_options(words: &str, mut options: &[&str]) -> Result<(Zeroizing<String>, u32), String> {
+    let (mut passphrase, mut account_index) = (Zeroizing::default(), 0);
+    while let [name, value, rest @ ..] = options {
+        // The last one would win, and the wallet would silently be another. The
+        // error leaves out the name, because it can be a word typed by mistake.
+        if rest.iter().step_by(2).any(|other| other == name) {
+            return Err("an option is given more than once".into());
+        }
+        match *name {
+            "--passphrase-file" => {
+                if words == "-" && *value == "-" {
+                    return Err("only one of the words and the passphrase can be -".into());
+                }
+                let text = read_secret(value)?;
+                let line = text.strip_suffix('\n').unwrap_or(&text);
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                // A stray byte here would silently name a different wallet.
+                if line.is_empty() || line.contains(|c: char| c.is_control() || c == '\u{feff}') {
+                    return Err("the passphrase must be one line of text".into());
+                }
+                passphrase = Zeroizing::new(line.into());
+            }
+            "--account-index" => account_index = number(value)?,
+            _ => return Err(HELP.into()),
+        }
+        options = rest;
+    }
+    if !options.is_empty() {
+        return Err(HELP.into());
+    }
+    Ok((passphrase, account_index))
 }
 #[derive(serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -523,6 +609,50 @@ fn run(args: &[String]) -> Result<(), String> {
             let root = RootBackup::generate(&domain)?;
             backup(path, &root)?;
             println!("{}", root.address.checksummed());
+            Ok(())
+        }
+        [cmd @ ("create-phrase" | "restore-phrase"), chain, gen, ver, words, root_path, day_path, options @ ..] =>
+        {
+            let mut domain = domain(chain, gen, ver)?;
+            domain.chain_hash = hash;
+            let (passphrase, account_index) = phrase_options(words, options)?;
+            let new = *cmd == "create-phrase";
+            if new && *words == "-" {
+                return Err("create-phrase needs a file name for the words, not -".into());
+            }
+            let mut text = if new {
+                phrase::generate()?
+            } else {
+                read_secret(words)?
+            };
+            let (root, day) = phrase::backups(&domain, &text, &passphrase, account_index)?;
+            // Words first: if the process dies in between, they alone restore the wallet.
+            let mut files = Vec::new();
+            if new {
+                text.push('\n');
+                files.push((*words, text.as_bytes()));
+            }
+            let (root_bytes, day_bytes) = (encode_backup(&root)?, encode_backup(&day)?);
+            files.extend([(*root_path, &root_bytes[..]), (*day_path, &day_bytes[..])]);
+            create_files(&files)?;
+            println!("{}", root.address.checksummed());
+            if !new {
+                eprintln!("Compare this address with the one you wrote down. If they differ, this is another wallet: check the passphrase, CHAIN, --chain-hash and --account-index.");
+            }
+            Ok(())
+        }
+        ["verify-phrase", chain, gen, ver, words, expected, options @ ..] => {
+            let mut domain = domain(chain, gen, ver)?;
+            domain.chain_hash = hash;
+            let expected: postfiat_types::root_accounts::RootAddress =
+                expected.parse().map_err(|_| "invalid expected address")?;
+            let (passphrase, account_index) = phrase_options(words, options)?;
+            let words = read_secret(words)?;
+            let (root, _) = phrase::backups(&domain, &words, &passphrase, account_index)?;
+            if root.address != expected {
+                return Err("the words do not match the expected address".into());
+            }
+            println!("{}", expected.checksummed());
             Ok(())
         }
         ["everyday", path, public, chosen @ ..] if chosen.len() <= 1 => {

@@ -11,6 +11,10 @@ from fixtures.validator_profile_market_workload import (
     submit_market_operation,
 )
 
+from fixtures.validator_profile_recovery_phrase import (
+    recovery_phrase_report,
+    recovery_phrase_step,
+)
 from fixtures.validator_profile_vault_workload import submit_vault_operation
 
 import argparse
@@ -47,6 +51,11 @@ parser.add_argument(
     help="continue the rehearsal with two funded accounts, trust lines, NFTs, escrow and offers",
 )
 parser.add_argument(
+    "--recovery-phrase",
+    action="store_true",
+    help="spend from a wallet made from 24 words, delete its backups, restore them and spend again",
+)
+parser.add_argument(
     "--fixture-tool",
     type=Path,
     help="validator_profile_network example for vault observations",
@@ -56,6 +65,10 @@ if args.extended_accounts and not args.root_wallet:
     parser.error("--extended-accounts requires --root-wallet")
 if args.root_wallet and not args.rehearse:
     parser.error("--root-wallet requires --rehearse")
+if args.recovery_phrase and (
+    not args.root_wallet or args.extended_accounts or args.external_lane
+):
+    parser.error("--recovery-phrase requires --root-wallet and no other workload")
 if args.external_lane and not args.root_wallet:
     parser.error("--external-lane requires --root-wallet")
 if args.external_lane and args.extended_accounts and not args.fixture_tool:
@@ -334,7 +347,8 @@ def account_batch(height, i):
         )
 
     def appoint(account, backup, key, prefix):
-        wallet("everyday", key, prefix + "-public.bin")
+        if not (run_dir / key).exists():
+            wallet("everyday", key, prefix + "-public.bin")
         consent = prefix + "-consent.json"
         wallet("consent", *domain, account, 0, key, consent)
         op = dict(
@@ -346,7 +360,7 @@ def account_batch(height, i):
         ]
         output = prefix + "-appointment.json"
         wallet("appoint", *domain, backup, consent, fee, output)
-        rpc(
+        return rpc(
             "mempool_submit_signed_asset_transaction",
             signed_asset_transaction_json=(run_dir / output).read_text(),
         )
@@ -373,7 +387,7 @@ def account_batch(height, i):
             "--quote-file",
             quote_file,
         )
-        rpc("mempool_submit_signed_transfer", signed_transfer_json=signed)
+        return rpc("mempool_submit_signed_transfer", signed_transfer_json=signed)
 
     faucet = json.loads((run_dir / "faucet.json").read_text())
     owner = faucet["address"].lower()
@@ -395,6 +409,8 @@ def account_batch(height, i):
             "mempool_submit_signed_asset_transaction",
             signed_asset_transaction_json=(run_dir / "appointment.json").read_text(),
         )
+    elif args.recovery_phrase:
+        recovery_phrase_step(height, domain, run_dir, wallet, rpc, fund, appoint)
     elif height == 4 or (height == 23 and not short_lane):
         quote = rpc(
             "transfer_fee_quote", **{"from": owner, "to": owner, "amount": 1000}
@@ -1123,7 +1139,7 @@ try:
     for i in processes:
         ready(i)
     print(f"{len(processes)} validators ready", flush=True)
-    last = 8 if args.rehearse else 3
+    last = (9 if args.recovery_phrase else 8) if args.rehearse else 3
     if args.extended_accounts:
         last = (
             (
@@ -1170,13 +1186,20 @@ try:
             start(5)
             ready(5)
             deadline = time.monotonic() + 180
-            while (
-                json.loads(run("verify-blocks", "--data-dir", dirs[5]))["block_count"]
-                < 3
-            ):
+            joined, problem = 0, None
+            while joined < 3:
                 if time.monotonic() > deadline:
-                    raise RuntimeError("late peer did not catch up")
+                    raise RuntimeError(f"late peer did not catch up: {problem}")
                 time.sleep(1)
+                try:
+                    joined = json.loads(run("verify-blocks", "--data-dir", dirs[5]))[
+                        "block_count"
+                    ]
+                    problem = f"it has {joined} of 3 blocks"
+                except RuntimeError as error:
+                    # The peer writes a block across several files, so a read
+                    # in between finds them inconsistent.
+                    problem = error
             if (
                 json.loads(run("verify-blocks", "--data-dir", dirs[5]))
                 != records[-1]["root"]
@@ -1357,6 +1380,8 @@ try:
                 f"timeout height {height} key {identity} accepted={accepted}",
                 flush=True,
             )
+        if args.recovery_phrase:
+            recovery_phrase_report(run, run_dir, dirs)
 finally:
     for i in list(processes):
         stop(i)
