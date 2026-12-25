@@ -5,8 +5,8 @@
 
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes, signature};
 use postfiat_rpc_sdk::root_accounts::{
-    cosign_owned_deposit, sign_control, sign_everyday_transaction_for_hash, Domain, EverydayBackup,
-    Operation, RootBackup,
+    cosign_owned_deposit, phrase, sign_control, sign_everyday_transaction_for_hash, Domain,
+    EverydayBackup, Operation, RootBackup,
 };
 use postfiat_rpc_sdk::TransferFeeQuoteSummary;
 use postfiat_types::root_accounts::{ChainHash, RootAddress, EVERYDAY};
@@ -154,26 +154,14 @@ fn secret_input(hex: &str) -> Result<Zeroizing<[u8; 32]>, String> {
     Ok(out)
 }
 
-// A distinct role and hardened index per secret. Neither exported backup
-// contains the mnemonic seed or the other role's input.
+// Neither exported backup contains the mnemonic seed or the other role's input.
 fn option_d_inputs(
     phrase: &str,
     passphrase: &str,
     chain: &str,
     account: u32,
-) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>), String> {
-    use crate::unified_kdf::{bip39_seed64_from_nfkd, derive_role_key_bytes};
-    let seed = bip39_seed64_from_nfkd(phrase, passphrase)?;
-    const HARD: u32 = 1 << 31;
-    if account >= HARD {
-        return Err("child index exceeds 31 bits".into());
-    }
-    let child =
-        |role: &[u8]| derive_role_key_bytes(&seed[..], role, Some(chain), account | HARD, HARD, 32);
-    Ok((
-        child(b"postfiat/SLH-DSA-root/hardened/v2")?,
-        child(b"postfiat/ML-DSA-87/hardened/v2")?,
-    ))
+) -> Result<(phrase::Secret, phrase::Secret), String> {
+    phrase::inputs(phrase, passphrase, chain, account)
 }
 
 /// Option D recovery from a checksummed 256-bit English phrase.
@@ -194,8 +182,8 @@ pub fn root_wallet_keygen_from_mnemonic(
         chain_id,
         genesis_hash_hex,
         protocol_version,
-        bytes_to_hex(&root),
-        bytes_to_hex(&everyday),
+        bytes_to_hex(root.as_slice()),
+        bytes_to_hex(everyday.as_slice()),
     )
 }
 
