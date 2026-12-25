@@ -115,12 +115,14 @@ signed header using this mapping. The bit values differ from the enum numbers.
 | `VISIBILITY_SEALED` = 3 | SEALED `0x20` | Same suite 2 | Ciphertext and tag, omit recipient account, blinded tag by default |
 
 `CIPHER_SUITE_LEGACY_X25519_XCHACHA20_POLY1305` = 3 is reserved for historical
-reads. New encrypted envelopes MUST use 2 in both headers. Neither sealer writes 3.
-See `proto/postfiat/message/v1/message.proto:51-84`, `proto/postfiat/message/v1/message.proto:177-198`, `wallet-proxy/message-protocol.js:1548-1565`, `python/postfiat_rpc/message_protocol.py:2044-2066`.
+reads. New encrypted envelopes MUST use 2 in both headers. Neither sealer writes 3, and
+the JS and Python readers refuse it in either header.
+See `proto/postfiat/message/v1/message.proto:51-84`, `proto/postfiat/message/v1/message.proto:177-198`, `wallet-proxy/message-protocol.js:1602-1613`, `python/postfiat_rpc/message_protocol.py:2128-2138`.
 
 * **JS and Python** refuse zero and unknown visibility before either body path. JS allows
   only 1, 2 and 3, after the signature and sender checks (#460, `85b6e7d11`). Python refuses
-  unknown integers while decoding the signed header (`Visibility(val)`, a `ValueError`) and
+  unknown visibility and suite integers while decoding the signed header (`Visibility(val)`
+  and `CipherSuite(val)`, a plain `ValueError`) and
   zero after the sender check. Signed regression cases cover zero and 7 in both.
   See `wallet-proxy/message-protocol.js:1777-1784`, `wallet-proxy/test_message_protocol.js:645-667`,
   `python/postfiat_rpc/message_protocol.py:2295-2298`, `python/tests/test_message_protocol.py:801`.
