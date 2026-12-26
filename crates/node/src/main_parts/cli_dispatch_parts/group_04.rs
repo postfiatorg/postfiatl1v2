@@ -2120,6 +2120,41 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
+        "pftl-uniswap-export-proof-input" => {
+            let data_dir =
+                PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+            let prior_checkpoint_block_id = flag_value(flags, "--prior-checkpoint")
+                .ok_or("missing --prior-checkpoint")?
+                .to_string();
+            let input = match (
+                flag_value(flags, "--packet-hash"),
+                flag_value(flags, "--target-block"),
+            ) {
+                (Some(packet_hash), None) => {
+                    pftl_uniswap_export_proof_input(PftlUniswapExportProofInputOptions {
+                        data_dir,
+                        packet_hash: packet_hash.to_string(),
+                        prior_checkpoint_block_id,
+                        base_route_config_digest: flag_value(flags, "--base-route-config")
+                            .ok_or("missing --base-route-config")?
+                            .to_string(),
+                    })
+                }
+                (None, Some(target_block_id)) => {
+                    pftl_uniswap_checkpoint_witness_v2(PfUsdcCheckpointWitnessOptions {
+                        data_dir,
+                        prior_checkpoint_block_id,
+                        target_block_id: target_block_id.to_string(),
+                    })
+                }
+                _ => return Err("name exactly one of --packet-hash and --target-block".to_string()),
+            }
+            .map_err(|error| format!("pftl-uniswap-export-proof-input failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&input)
+                .map_err(|error| format!("export proof input serialization failed: {error}"))?;
+            println!("{json}");
+            Ok(())
+        }
         "pftl-uniswap-mint-packet-digest" => {
             let packet_file =
                 flag_value(flags, "--packet-file").ok_or("missing --packet-file")?;

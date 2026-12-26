@@ -507,6 +507,38 @@ fn transparent_inputs(batch: &TransactionBatch) -> Vec<(usize, TransparentInput<
     inputs.into_iter().enumerate().collect()
 }
 
+/// `batch` without the inputs its block runs after the asset transaction at
+/// `last`. On a root-account chain that is phase order, not list order.
+pub(super) fn transparent_batch_through(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    batch: &TransactionBatch,
+    last: usize,
+) -> TransactionBatch {
+    let last = batch.transactions.len() + batch.payments_v2.len() + last;
+    let mut inputs = transparent_inputs(batch);
+    if genesis.root_account_hash.is_some() {
+        inputs.sort_by_key(|(_, input)| input.phase(ledger));
+    }
+    let mut through = TransactionBatch::new(batch.batch_id.clone(), Vec::new());
+    for (index, input) in inputs {
+        match input {
+            TransparentInput::Transfer(tx) => through.transactions.push(tx.clone()),
+            TransparentInput::Payment(tx) => through.payments_v2.push(tx.clone()),
+            TransparentInput::Asset(tx) => through.asset_transactions.push(tx.clone()),
+            TransparentInput::Swap(tx) => through.atomic_swap_transactions.push(tx.clone()),
+            TransparentInput::Lane(tx) => through.fastlane_primary_transactions.push(tx.clone()),
+            TransparentInput::Escrow(tx) => through.escrow_transactions.push(tx.clone()),
+            TransparentInput::Nft(tx) => through.nft_transactions.push(tx.clone()),
+            TransparentInput::Offer(tx) => through.offer_transactions.push(tx.clone()),
+        }
+        if index == last {
+            break;
+        }
+    }
+    through
+}
+
 fn execute_transparent_input(
     proof_budget: &mut fee_schedule_v1::Budget,
     input: TransparentInput<'_>,
@@ -1427,6 +1459,77 @@ fn archived_bridge_claim_supply_compatibility(
         compatibility
     } else {
         compatibility.with_legacy_non_nav_spread_supply_omission()
+    }
+}
+
+#[cfg(test)]
+mod transparent_batch_through_tests {
+    use super::*;
+    use postfiat_types::{
+        root_accounts::ChainHash, PftlUniswapRoutePauseOperation, RootBusinessAuthorization,
+        UnsignedAssetTransaction,
+    };
+
+    fn asset(route: &str, root_epoch: Option<u64>) -> SignedAssetTransaction {
+        let operation =
+            AssetTransactionOperation::PftlUniswapRoutePause(PftlUniswapRoutePauseOperation {
+                operator: "pfoperator".to_string(),
+                route_id: route.to_string(),
+                paused: true,
+            });
+        SignedAssetTransaction {
+            unsigned: UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: root_epoch.map(|epoch| RootBusinessAuthorization {
+                    epoch,
+                    everyday_approval: None,
+                }),
+                chain_id: "postfiat-local".to_string(),
+                genesis_hash: "00".repeat(48),
+                protocol_version: 1,
+                address_namespace: String::new(),
+                transaction_kind: operation.transaction_kind().to_string(),
+                signature_algorithm_id: String::new(),
+                source: "pfoperator".to_string(),
+                fee: 1,
+                sequence: 1,
+                operation,
+            },
+            algorithm_id: String::new(),
+            public_key_hex: String::new(),
+            signature_hex: String::new(),
+        }
+    }
+
+    /// A root-account chain runs root-key inputs first, wherever they are listed.
+    #[test]
+    fn keeps_what_the_block_runs_up_to_the_named_transaction() {
+        let mut batch = TransactionBatch::new("batch", Vec::new());
+        batch.asset_transactions = vec![
+            asset("first", None),
+            asset("named", None),
+            asset("later", None),
+            asset("root", Some(1)),
+        ];
+        let ledger = LedgerState::empty();
+        let mut genesis = Genesis::new("postfiat-local");
+        let kept = |genesis: &Genesis, last| {
+            transparent_batch_through(genesis, &ledger, &batch, last)
+                .asset_transactions
+                .iter()
+                .map(|transaction| match &transaction.unsigned.operation {
+                    AssetTransactionOperation::PftlUniswapRoutePause(pause) => {
+                        pause.route_id.clone()
+                    }
+                    _ => unreachable!("only pauses are listed"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&genesis, 1), ["first", "named"]);
+        assert_eq!(kept(&genesis, 3), ["first", "named", "later", "root"]);
+        genesis.root_account_hash = Some(ChainHash::Sha3_384);
+        assert_eq!(kept(&genesis, 1), ["root", "first", "named"]);
+        assert_eq!(kept(&genesis, 3), ["root"]);
     }
 }
 

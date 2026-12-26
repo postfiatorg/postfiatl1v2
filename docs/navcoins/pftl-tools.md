@@ -243,6 +243,31 @@ cargo test --locked -p postfiat-node --bin postfiat-node -- --ignored --exact --
 
 To record new fixtures, set `PFTL_EXPORT_V2_FIXTURE_DIR` to a scratch directory when running it. Copy the four JSON files into `programs/pftl-uniswap-receipt-v2/fixtures`. For `rotation.json` and `rotation-child.json`, run the host tool's `export-v2` with `--elf`, `--witness` and `--output-dir`, and copy each `public-values.bin` over the matching `navcoin-rotation-values.bin` or `navcoin-rotation-child-values.bin` in `crates/ethereum-contracts/test/fixtures`. A new recording has new keys and a new genesis, so those two outputs change with it. The synthetic export fixture and its output do not.
 
+### Pack an export for its proof
+
+The node builds the V2 guest's input from its own data directory and checks it with the guest's statement before printing it. `BASE` is the route's base configuration digest from above, which the chain does not store.
+
+```sh
+postfiat-node pftl-uniswap-export-proof-input --data-dir DATA_DIR \
+  --prior-checkpoint PRIOR_BLOCK --packet-hash PACKET_HASH --base-route-config BASE > export.json
+# A checkpoint with no export:
+postfiat-node pftl-uniswap-export-proof-input --data-dir DATA_DIR \
+  --prior-checkpoint PRIOR_BLOCK --target-block TARGET_BLOCK > checkpoint.json
+```
+
+A receipt commits to the route as its export left it. When the route has changed since (another order, export or redemption, a new price epoch, a pause), the node replays its batch archive up to the export, which can take as long as `verify-blocks` up to that height. `pftl-uniswap-receipt-witness`, the V1 command, does the same. The replay needs an archive that starts at genesis, or at a history checkpoint below the export. Both commands refuse an export that was already minted or refunded.
+
+Both export guests accept only committees that sign with ML-DSA-65 and have no validator profile. On a chain with a profile, such as the public testnet, both commands refuse.
+
+This command runs two exports on six local validators, moves the route on, and checks both guests against the result. It prices the coin without a reserve proof, so it says nothing about a coin's backing.
+
+```sh
+cargo test --locked -p postfiat-node --bin postfiat-node -- --ignored --exact --nocapture --test-threads=1 \
+  pftl_uniswap_export_receipt_tests::queued_exports_verify_in_the_export_guests_after_the_route_moves_on
+```
+
+With `PFTL_EXPORT_V2_FIXTURE_DIR` set, it also leaves the chain (`chain`), the exports' names (`exports.json`) and the first export's input (`receipt.json`) there, to run the commands above by hand.
+
 To view the report in NAV Markets, start the existing local interface and open **Local export checks** under Trade. The loopback market link also works without opening a wallet.
 
 ```sh

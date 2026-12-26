@@ -20,15 +20,16 @@ mod pftl_uniswap_export_rotation_tests {
     use super::*;
     use postfiat_node::{
         active_validator_ids_for_block, assemble_signed_validator_registry_update,
-        create_validator_registry_update, live_consensus_v2_context,
+        create_validator_registry_update, init_from_genesis_file, live_consensus_v2_context,
         pftl_uniswap_checkpoint_proof_input_v2, pftl_uniswap_checkpoint_witness_v2,
         sign_validator_registry_update_authorization, validator_registry_root_report,
-        PfUsdcCheckpointWitnessOptions, ValidatorRegistryAuthorizationSignOptions,
+        write_topology_from_genesis_file, PfUsdcCheckpointWitnessOptions,
+        TopologyFromGenesisFileOptions, ValidatorRegistryAuthorizationSignOptions,
         ValidatorRegistryRootOptions, ValidatorRegistryUpdateAssembleOptions,
         ValidatorRegistryUpdateOptions,
     };
     use postfiat_pftl_uniswap_proofs::{v2::ExportProofInput, PftlUniswapCheckpointProofWitnessV1};
-    use postfiat_types::{BlockRecord, GovernanceActionBatch, PfUsdcEgressFinalityStepV1};
+    use postfiat_types::{BlockRecord, Genesis, GovernanceActionBatch, PfUsdcEgressFinalityStepV1};
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     #[cfg(unix)]
@@ -37,7 +38,7 @@ mod pftl_uniswap_export_rotation_tests {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    const CHAIN_ID: &str = "postfiat-pftl-export-rotation-test";
+    pub(super) const CHAIN_ID: &str = "postfiat-pftl-export-rotation-test";
     /// Key rotations before the crossing one. Its block is then signed at
     /// consensus-v2 domain epoch 7 and its authorizations carry 6.
     const PRIOR_ROTATIONS: u64 = 6;
@@ -45,8 +46,8 @@ mod pftl_uniswap_export_rotation_tests {
     /// the prior rotations take blocks 3 to 8, and one transfer block at 9
     /// separates them from it.
     const CROSSING_HEIGHT: u64 = 3 + PRIOR_ROTATIONS + 1;
-    const GOVERNANCE: &str = "governance";
-    const TRANSPARENT: &str = "transparent";
+    pub(super) const GOVERNANCE: &str = "governance";
+    pub(super) const TRANSPARENT: &str = "transparent";
 
     /// A rotated key, installed on its node once the chain certifies the block
     /// from which the new key signs.
@@ -57,13 +58,13 @@ mod pftl_uniswap_export_rotation_tests {
         private_key_hex: String,
     }
 
-    struct Net {
-        root: PathBuf,
-        dirs: Vec<PathBuf>,
+    pub(super) struct Net {
+        pub(super) root: PathBuf,
+        pub(super) dirs: Vec<PathBuf>,
         topology_file: PathBuf,
         listeners: Vec<TcpListener>,
         /// Current key of each validator, by index.
-        keys: Vec<ValidatorKeyRecord>,
+        pub(super) keys: Vec<ValidatorKeyRecord>,
         upcoming: Vec<UpcomingKey>,
         /// The consensus-v2 domain epoch the chain derived for each block it
         /// then certified, by height: `live_consensus_v2_context` before the
@@ -105,6 +106,11 @@ mod pftl_uniswap_export_rotation_tests {
 
     /// Six validators with one common initial state, consensus v2 from block 2.
     fn net() -> Net {
+        net_with(|_| {})
+    }
+
+    /// [`net`] on a genesis changed by `edit` before the first block.
+    pub(super) fn net_with(edit: impl FnOnce(&mut Genesis)) -> Net {
         let root = std::env::temp_dir().join(format!(
             "postfiat-pftl-export-rotation-{}-{}",
             std::process::id(),
@@ -127,6 +133,17 @@ mod pftl_uniswap_export_rotation_tests {
             })
             .expect("init validator");
         }
+        let mut genesis = NodeStore::new(&dirs[0]).read_genesis().expect("genesis");
+        edit(&mut genesis);
+        let genesis_file = root.join("genesis.json");
+        std::fs::write(&genesis_file, genesis.to_json().expect("genesis")).expect("write genesis");
+        std::fs::remove_dir_all(&dirs[0]).expect("clear validator-0");
+        init_from_genesis_file(InitFromGenesisFileOptions {
+            data_dir: dirs[0].clone(),
+            node_id: "validator-0".to_string(),
+            genesis_file: genesis_file.clone(),
+        })
+        .expect("init validator-0 on the edited genesis");
         let keys: ValidatorKeyFile = serde_json::from_slice(
             &std::fs::read(dirs[0].join(VALIDATOR_KEYS_FILE)).expect("keys"),
         )
@@ -160,15 +177,12 @@ mod pftl_uniswap_export_rotation_tests {
         let topology_file = root.join("topology.json");
         let (base_port, listeners) = reserve_ports(6);
         prewarm_shielded_verifier_cache("pftl export rotation test").expect("prewarm verifier");
-        write_consensus_v2_topology(TopologyConsensusV2Options {
-            chain_id: CHAIN_ID.to_string(),
-            validators: 6,
+        write_topology_from_genesis_file(TopologyFromGenesisFileOptions {
+            genesis_file: genesis_file.clone(),
             base_port,
             rpc_base_port: Some(base_port.saturating_add(100)),
             hosts: Some(vec!["127.0.0.1".to_string(); 6]),
             output_file: topology_file.clone(),
-            activation_height: 2,
-            storage_activation_height: None,
         })
         .expect("topology");
         Net {
@@ -184,7 +198,7 @@ mod pftl_uniswap_export_rotation_tests {
     }
 
     impl Net {
-        fn height(&self) -> u64 {
+        pub(super) fn height(&self) -> u64 {
             status(NodeOptions {
                 data_dir: self.dirs[0].clone(),
             })
@@ -194,11 +208,11 @@ mod pftl_uniswap_export_rotation_tests {
 
         /// The committee of the next block: the committed set with every
         /// registry update due at that height applied.
-        fn active(&self) -> Vec<String> {
+        pub(super) fn active(&self) -> Vec<String> {
             active_validator_ids_for_block(&self.dirs[0], self.height() + 1).expect("active set")
         }
 
-        fn block(&self, height: u64) -> BlockRecord {
+        pub(super) fn block(&self, height: u64) -> BlockRecord {
             NodeStore::new(&self.dirs[0])
                 .read_blocks()
                 .expect("blocks")
@@ -208,7 +222,7 @@ mod pftl_uniswap_export_rotation_tests {
                 .expect("block at height")
         }
 
-        fn key_file(&self, index: usize) -> PathBuf {
+        pub(super) fn key_file(&self, index: usize) -> PathBuf {
             let path = self.root.join(format!("validator-{index}.key.json"));
             write_private_json(
                 &path,
@@ -230,7 +244,7 @@ mod pftl_uniswap_export_rotation_tests {
             );
         }
 
-        fn index(id: &str) -> usize {
+        pub(super) fn index(id: &str) -> usize {
             id.trim_start_matches("validator-").parse().expect("index")
         }
 
@@ -238,7 +252,7 @@ mod pftl_uniswap_export_rotation_tests {
         /// leader. Before it runs, every node states the consensus-v2 domain
         /// of the block to come. After it, all hold the same block, and a key
         /// whose update activated in that block is installed.
-        fn round(&mut self, kind: &str, batch_file: PathBuf) {
+        pub(super) fn round(&mut self, kind: &str, batch_file: PathBuf) {
             let active = self.active();
             let height = self.height() + 1;
             let proposer =
@@ -407,7 +421,7 @@ mod pftl_uniswap_export_rotation_tests {
         /// the chain's governance commands. The new key certifies from the
         /// block after `activation_height`. Returns the committee epoch the
         /// chain put on the old committee's authorizations.
-        fn rotate_key(&mut self, subject: usize, activation_height: u64) -> u64 {
+        pub(super) fn rotate_key(&mut self, subject: usize, activation_height: u64) -> u64 {
             let active = self.active();
             let height = self.height() + 1;
             assert!(

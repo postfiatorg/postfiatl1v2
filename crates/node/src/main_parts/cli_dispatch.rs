@@ -119,7 +119,8 @@ use postfiat_node::{
     owned_certificate_v3, owned_objects, owned_recovery_capabilities_v3, owned_recovery_status_v3,
     owned_safe_unlock, owned_sign, owned_sign_v3, owned_unwrap_apply, owned_unwrap_apply_report,
     owned_unwrap_apply_v3, owned_unwrap_sign, owned_unwrap_sign_v3, parse_export_amount_atoms,
-    parse_export_max_fee_atoms, pftl_uniswap_receipt_witness, pfusdc_checkpoint_witness,
+    parse_export_max_fee_atoms, pftl_uniswap_checkpoint_witness_v2,
+    pftl_uniswap_export_proof_input, pftl_uniswap_receipt_witness, pfusdc_checkpoint_witness,
     pfusdc_egress_witness, pfusdc_ingress_preflight, pfusdc_refund_witness, private_account_lines,
     private_pool_market, private_pool_page, private_pool_receipts, private_pool_snapshot,
     private_readiness, propose_batch, propose_batch_with_required_parent_with_timings,
@@ -236,13 +237,13 @@ use postfiat_node::{
     OrchardWalletKeygenOptions, OrchardWalletScanOptions, OrchardWithdrawActionBatchOptions,
     OrchardWithdrawActionOptions, OwnedObjectsOptions, PfUsdcCheckpointWitnessOptions,
     PfUsdcEgressWitnessOptions, PftlSwapDirection, PftlSwapOutputMode, PftlSwapQuoteOptions,
-    PftlSwapQuoteRequestV1, PftlUniswapReceiptWitnessOptions, PfusdcIngressPreflightOptions,
-    PrivateAccountLinesOptions, PrivatePoolMarketOptions, PrivatePoolPageOptions,
-    PrivatePoolReceiptsOptions, PrivatePoolSnapshotOptions, PrivateReadinessOptions,
-    RatifyGovernanceOptions, RatifyValidatorSetOptions, ReceiptQueryOptions, RequiredBlockParent,
-    ShieldMigrateBatchOptions, ShieldMintBatchOptions, ShieldMintOptions, ShieldSpendBatchOptions,
-    ShieldSpendOptions, ShieldedAtomicBatchOptions, ShieldedBatchConformanceOptions,
-    ShieldedBatchSimulateOptions, ShieldedSwapActionBatchOptions,
+    PftlSwapQuoteRequestV1, PftlUniswapExportProofInputOptions, PftlUniswapReceiptWitnessOptions,
+    PfusdcIngressPreflightOptions, PrivateAccountLinesOptions, PrivatePoolMarketOptions,
+    PrivatePoolPageOptions, PrivatePoolReceiptsOptions, PrivatePoolSnapshotOptions,
+    PrivateReadinessOptions, RatifyGovernanceOptions, RatifyValidatorSetOptions,
+    ReceiptQueryOptions, RequiredBlockParent, ShieldMigrateBatchOptions, ShieldMintBatchOptions,
+    ShieldMintOptions, ShieldSpendBatchOptions, ShieldSpendOptions, ShieldedAtomicBatchOptions,
+    ShieldedBatchConformanceOptions, ShieldedBatchSimulateOptions, ShieldedSwapActionBatchOptions,
     SignedAssetTransactionBatchOptions, SignedAssetTransactionJsonSubmitOptions,
     SignedAtomicSwapTransactionJsonSubmitOptions, SignedEscrowTransactionJsonSubmitOptions,
     SignedFastPayRecoveryGovernanceBootstrapOptions, SignedFastSwapGovernanceBootstrapOptions,
@@ -924,6 +925,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "pfusdc-refund-witness"
         | "pfusdc-checkpoint-witness"
         | "pftl-uniswap-receipt-witness"
+        | "pftl-uniswap-export-proof-input"
         | "pftl-uniswap-mint-packet-digest"
         | "block-vote"
         | "block-vote-equivocation"
