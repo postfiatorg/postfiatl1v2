@@ -1730,6 +1730,54 @@ mod tests {
     }
 
     #[test]
+    fn guest_dispatch_refuses_hyperliquid_evidence_at_every_other_valuation_scale() {
+        let (proof_context, entry, observation) = hyperliquid_guest_dispatch_case();
+        for scale in [1, 99_999_999, 100_000_001, 1_000_000_000, u64::MAX] {
+            let scaled_context = ReserveProofContextV1 {
+                valuation_scale: scale,
+                ..proof_context.clone()
+            };
+            for dimension in [
+                EvidenceDimensionV1::Quantity,
+                EvidenceDimensionV1::Valuation,
+            ] {
+                let error =
+                    verify_observation_evidence(&scaled_context, &entry, &observation, dimension)
+                        .unwrap_err();
+                assert_eq!(
+                    error,
+                    format!(
+                        "source {} Hyperliquid receipt values are USD at scale 100000000; \
+                         the context valuation_scale is {scale}",
+                        entry.source_id
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guest_dispatch_reports_a_wrong_hyperliquid_adapter_before_the_valuation_scale() {
+        let (proof_context, entry, observation) = hyperliquid_guest_dispatch_case();
+        let scaled_context = ReserveProofContextV1 {
+            valuation_scale: 1_000_000,
+            ..proof_context
+        };
+        let entry = SourceManifestEntryV1 {
+            adapter_schema_version: 2,
+            ..entry
+        };
+        let error = verify_observation_evidence(
+            &scaled_context,
+            &entry,
+            &observation,
+            EvidenceDimensionV1::Quantity,
+        )
+        .unwrap_err();
+        assert!(error.contains("adapter schema 1"), "{error}");
+    }
+
+    #[test]
     fn rejects_receipt_policy_owner_value_and_bound_substitution() {
         let (mut proof, mut context) = fixture();
         *proof.receipt_rlp.last_mut().unwrap() ^= 1;
