@@ -309,15 +309,16 @@ jobs:
         run: |
           cargo test --release --locked -p postfiat-node --bin postfiat-node -- --ignored --test-threads=1 \
             validator_set_change_tests::
-      - name: Chain-signed committee rotations in the export guest, alone on a real-transport network
-        # Rotate keys on a running consensus v2 network through the node's own
-        # governance commands, export the checkpoints with the node's exporter,
-        # and check that the V2 export guest accepts what the chain signed. The
-        # rounds have wall-clock timeouts, so the test runs by itself.
+      - name: Chain-signed rotations and exports in the export guest, alone on a real-transport network
+        # Rotate keys and export a NAVCoin twice on running consensus v2
+        # networks, pack the checkpoints and the exports with the node's
+        # exporter, and check that the export guests accept what the chain
+        # signed. The rounds have wall-clock timeouts, so the tests run one at
+        # a time.
         if: ${{ !cancelled() }}
         run: |
           cargo test --release --locked -p postfiat-node --bin postfiat-node -- --ignored --test-threads=1 --nocapture \
-            pftl_uniswap_export_rotation_tests::
+            pftl_uniswap_export_rotation_tests:: pftl_uniswap_export_receipt_tests::
       - name: Warn when the job comes close to its time limit
         if: always()
         continue-on-error: true

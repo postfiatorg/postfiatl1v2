@@ -490,6 +490,7 @@ pub(super) fn verify_blocks_from_store(
             policy,
             &mut |_, _| {},
             &mut |i, b, state| verify_certificate(i, b, Some(state)),
+            &mut |_, _, _, _, _| Ok(()),
         )?)
     } else {
         for (index, block) in blocks.blocks.iter().enumerate() {
@@ -2571,6 +2572,41 @@ pub(super) fn verify_replayed_blocks_with_exports(
         policy,
         on_exports,
         &mut |_, _, _| Ok(()),
+        &mut |_, _, _, _, _| Ok(()),
+    )
+}
+
+/// A replayed block, its archived batch and the state the batch runs on.
+type BeforePayload<'a> = dyn FnMut(
+        &BlockRecord,
+        &BatchArchiveEntry,
+        &GovernanceState,
+        &LedgerState,
+        &ShieldedState,
+    ) -> io::Result<()>
+    + 'a;
+
+/// `verify_replayed_blocks`, handing each block to `before_payload` just before
+/// its batch is executed.
+pub(super) fn verify_replayed_blocks_before_payload(
+    store: &NodeStore,
+    genesis: &Genesis,
+    blocks: &BlockLog,
+    archive: &BatchArchive,
+    persisted_receipts: &[Receipt],
+    policy: RegistryReplayPolicy<'_>,
+    before_payload: &mut BeforePayload<'_>,
+) -> io::Result<String> {
+    verify_replayed_blocks_observing(
+        store,
+        genesis,
+        blocks,
+        archive,
+        persisted_receipts,
+        policy,
+        &mut |_, _| {},
+        &mut |_, _, _| Ok(()),
+        before_payload,
     )
 }
 
@@ -2584,6 +2620,7 @@ fn verify_replayed_blocks_observing(
     policy: RegistryReplayPolicy<'_>,
     on_exports: &mut dyn FnMut(u64, Vec<postfiat_types::ExternalLaneExportPacket>),
     before_block: &mut dyn FnMut(usize, &BlockRecord, &GovernanceState) -> io::Result<()>,
+    before_payload: &mut BeforePayload<'_>,
 ) -> io::Result<String> {
     let mut persisted_receipts_by_id = BTreeMap::<&str, Vec<&Receipt>>::new();
     for receipt in persisted_receipts {
@@ -2849,6 +2886,7 @@ fn verify_replayed_blocks_observing(
                 &format!("block {} state replay", block.header.height),
             )?;
         }
+        before_payload(block, archive_entry, &governance, &ledger, &shielded)?;
         let receipts = replay_archived_payload(
             genesis,
             block,

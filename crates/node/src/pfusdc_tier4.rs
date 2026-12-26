@@ -21,6 +21,16 @@ pub struct PftlUniswapReceiptWitnessOptions {
     pub prior_checkpoint_block_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PftlUniswapExportProofInputOptions {
+    pub data_dir: PathBuf,
+    pub packet_hash: String,
+    pub prior_checkpoint_block_id: String,
+    /// The route's base configuration digest, before the multipliers. The chain
+    /// stores only the digest that wraps it.
+    pub base_route_config_digest: String,
+}
+
 pub(super) struct ExportedFinalitySegment {
     pub(super) prior_checkpoint_block_id: String,
     pub(super) finality_ancestry: Vec<PfUsdcEgressFinalityStepV1>,
@@ -313,7 +323,169 @@ pub fn pfusdc_checkpoint_witness(
     Ok(witness)
 }
 
+/// The V1 export guest's witness of one finalized export, checked with the
+/// guest's own statement before it is returned.
 pub fn pftl_uniswap_receipt_witness(
+    options: PftlUniswapReceiptWitnessOptions,
+) -> io::Result<PftlUniswapReceiptProofWitnessV1> {
+    let witness = build_pftl_uniswap_receipt_witness(options)?;
+    verify_pftl_uniswap_receipt_witness_v1(&witness)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(witness)
+}
+
+/// The V2 export guest's input for one finalized export, checked with the
+/// guest's own statement before it is returned. Beside the V1 witness it holds
+/// the archived text of the export's block and of every interior block, and the
+/// route's base configuration digest.
+pub fn pftl_uniswap_export_proof_input(
+    options: PftlUniswapExportProofInputOptions,
+) -> io::Result<postfiat_pftl_uniswap_proofs::v2::ExportProofInput> {
+    validate_lower_hex_len(
+        "base_route_config_digest",
+        &options.base_route_config_digest,
+        96,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut witness = build_pftl_uniswap_receipt_witness(PftlUniswapReceiptWitnessOptions {
+        data_dir: options.data_dir.clone(),
+        packet_hash: options.packet_hash,
+        prior_checkpoint_block_id: options.prior_checkpoint_block_id,
+    })?;
+    let archive = NodeStore::new(options.data_dir).read_batch_archive()?;
+    let target_payload_json =
+        fill_archived_payloads(&archive, &mut witness.finality_ancestry, &witness.block)?;
+    let input = postfiat_pftl_uniswap_proofs::v2::ExportProofInput::Receipt {
+        target_payload_json,
+        witness: Box::new(witness),
+        base_route_config_digest: options.base_route_config_digest,
+    };
+    input
+        .verify()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(input)
+}
+
+/// Puts every interior block's archived text in its step and returns the
+/// target block's. The V2 guest opens each signed payload hash against it.
+fn fill_archived_payloads(
+    archive: &BatchArchive,
+    steps: &mut [PfUsdcEgressFinalityStepV1],
+    target: &BlockRecord,
+) -> io::Result<String> {
+    let archived = |candidate: &BlockRecord| -> io::Result<String> {
+        archive
+            .find(&candidate.header.batch_kind, &candidate.header.batch_id)
+            .map(|entry| entry.payload_json.clone())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "block {} batch payload is not archived",
+                        candidate.header.height
+                    ),
+                )
+            })
+    };
+    for step in steps {
+        step.governance_payload_json = archived(&step.block)?;
+    }
+    archived(target)
+}
+
+/// The route as `receipt`'s export left it. The stored route is that only until
+/// it changes again: another order, export or redemption, a new price epoch, a
+/// pause. After that, the archive is replayed and the export's block is executed
+/// up to the export. Either way the result must hash to the receipt.
+fn pftl_uniswap_route_at_export(
+    store: &NodeStore,
+    genesis: &Genesis,
+    blocks: &BlockLog,
+    stored: PftlUniswapConsensusRouteState,
+    receipt: &PftlUniswapConsensusReceipt,
+) -> io::Result<PftlUniswapConsensusRouteState> {
+    if pftl_uniswap_route_state_hash(&stored) == receipt.state_after_hash {
+        return Ok(stored);
+    }
+    // `Some(None)`: the replay reached the export's block and no attempt matched.
+    let mut at_export = None;
+    let replayed = crate::block_replay_wallet::verify_replayed_blocks_before_payload(
+        store,
+        genesis,
+        blocks,
+        &store.read_batch_archive()?,
+        &store.read_receipts()?,
+        crate::block_replay_wallet::RegistryReplayPolicy::Historical,
+        &mut |block, archived, governance, ledger, shielded| {
+            if block.header.height != receipt.block_height {
+                return Ok(());
+            }
+            let batch: TransactionBatch = parse_archived_payload(block, archived)?;
+            let mut matching = None;
+            for (last, transaction) in batch.asset_transactions.iter().enumerate() {
+                // A rejected attempt stays in the block and can name the same
+                // packet. The export is the one whose route hashes to the receipt.
+                if !matches!(
+                    &transaction.unsigned.operation,
+                    AssetTransactionOperation::PftlUniswapExportDebit(operation)
+                        if operation.route_id == receipt.route_id
+                            && Some(&operation.packet_hash) == receipt.packet_hash.as_ref()
+                ) {
+                    continue;
+                }
+                let through = crate::execution_actions::transparent_batch_through(
+                    genesis, ledger, &batch, last,
+                );
+                let mut ledger = ledger.clone();
+                crate::execution_actions::execute_transparent_batch_with_limits(
+                    genesis,
+                    governance,
+                    &mut ledger,
+                    &through,
+                    block.header.height,
+                    asset_execution_compatibility_for_genesis_and_governance(genesis, governance),
+                    shielded,
+                    &block.fastpay_pre_state_effects,
+                )?;
+                matching = ledger
+                    .pftl_uniswap_route(&receipt.route_id)
+                    .filter(|route| {
+                        pftl_uniswap_route_state_hash(route) == receipt.state_after_hash
+                    })
+                    .cloned();
+                if matching.is_some() {
+                    break;
+                }
+            }
+            at_export = Some(matching);
+            // Nothing after the export matters here, so the replay stops.
+            Err(io::Error::other("the replay reached the export"))
+        },
+    );
+    match at_export {
+        Some(Some(route)) => Ok(route),
+        Some(None) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the archive replay does not reproduce the route state of the export receipt",
+        )),
+        None => {
+            let error = replayed.err().map_or_else(
+                || "the kept blocks do not hold the export".to_string(),
+                |error| error.to_string(),
+            );
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the route has changed since the export and the archive replay failed ({error}); \
+                     run this command on a data directory that keeps the batch archive from genesis, \
+                     or from a history checkpoint below the export's height"
+                ),
+            ))
+        }
+    }
+}
+
+fn build_pftl_uniswap_receipt_witness(
     options: PftlUniswapReceiptWitnessOptions,
 ) -> io::Result<PftlUniswapReceiptProofWitnessV1> {
     for (field, value) in [
@@ -333,7 +505,7 @@ pub fn pftl_uniswap_receipt_witness(
     let ledger = store.read_ledger()?;
     let blocks = store.read_blocks()?;
 
-    let route = ledger
+    let stored_route = ledger
         .pftl_uniswap_routes
         .iter()
         .find(|route| route.export_packets.contains_key(&options.packet_hash))
@@ -344,16 +516,21 @@ pub fn pftl_uniswap_receipt_witness(
                 "PFTL-Uniswap export packet is unavailable",
             )
         })?;
-    let export = route
-        .export_packets
-        .get(&options.packet_hash)
-        .cloned()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "export packet is unavailable"))?;
+    // A replayed route shows the packet as it left. The stored one says whether
+    // it was minted or refunded since, and a settled export needs no new proof.
+    let status = &stored_route.export_packets[&options.packet_hash].status;
+    if status != PFTL_UNISWAP_EXPORT_STATUS_SOURCE_DEBITED {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the export is already settled: {status}"),
+        ));
+    }
     let receipt = ledger
         .pftl_uniswap_receipts
         .iter()
         .find(|receipt| {
             receipt.transition == "export_debit"
+                && receipt.route_id == stored_route.route_id
                 && receipt.packet_hash.as_deref() == Some(options.packet_hash.as_str())
         })
         .cloned()
@@ -363,12 +540,6 @@ pub fn pftl_uniswap_receipt_witness(
                 "finalized export-debit receipt is unavailable",
             )
         })?;
-    if receipt.state_after_hash != pftl_uniswap_route_state_hash(&route) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "current route state is newer than the requested export receipt; export the witness at the receipt boundary",
-        ));
-    }
     let block = blocks
         .blocks
         .iter()
@@ -380,6 +551,12 @@ pub fn pftl_uniswap_receipt_witness(
                 "finalized export receipt block is unavailable",
             )
         })?;
+    let route = pftl_uniswap_route_at_export(&store, &genesis, &blocks, stored_route, &receipt)?;
+    let export = route
+        .export_packets
+        .get(&options.packet_hash)
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "export packet is unavailable"))?;
     let receipt_root = block
         .header
         .pftl_uniswap_receipt_root
@@ -463,7 +640,7 @@ pub fn pftl_uniswap_receipt_witness(
         options.prior_checkpoint_block_id,
         &block,
     )?;
-    let witness = PftlUniswapReceiptProofWitnessV1 {
+    Ok(PftlUniswapReceiptProofWitnessV1 {
         schema: PFTL_UNISWAP_RECEIPT_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
@@ -478,10 +655,7 @@ pub fn pftl_uniswap_receipt_witness(
         receipt_merkle_proof,
         route_state_after: route,
         mint_packet,
-    };
-    verify_pftl_uniswap_receipt_witness_v1(&witness)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(witness)
+    })
 }
 
 /// The V2 export guest's input for the proof-only checkpoint that ends at
@@ -524,24 +698,8 @@ pub fn pftl_uniswap_checkpoint_proof_input_v2(
         &block,
     )?;
     let archive = store.read_batch_archive()?;
-    let archived = |candidate: &BlockRecord| -> io::Result<String> {
-        archive
-            .find(&candidate.header.batch_kind, &candidate.header.batch_id)
-            .map(|entry| entry.payload_json.clone())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "block {} batch payload is not archived",
-                        candidate.header.height
-                    ),
-                )
-            })
-    };
-    for step in &mut segment.finality_ancestry {
-        step.governance_payload_json = archived(&step.block)?;
-    }
-    let target_payload_json = archived(&block)?;
+    let target_payload_json =
+        fill_archived_payloads(&archive, &mut segment.finality_ancestry, &block)?;
     Ok(ExportProofInput::Checkpoint {
         target_payload_json,
         witness: Box::new(PftlUniswapCheckpointProofWitnessV1 {
