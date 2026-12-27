@@ -120,10 +120,34 @@ If containers share the volume containing `FASTPAY_CERTIFICATE_OUTBOX_PATH`, giv
 
 **R3. Roll out and reverse.** Check I1–I10, old/new pairs and rollback on an isolated candidate first. Change one validator, confirm rejoin, block continuity and signing, then continue one at a time. Only one r11 validator can be absent. Halt on missed blocks, failed payments, quorum loss or persistence errors. Disable new client requests first. Keep recovery running, remove v2 mappings, disable refresh and restore the saved sysctl. Restart with WAL disabled to recover and convert to JSON before reverting the binary. Verify pending IDs and completed replay. No older process may open a WAL directly.
 
+**R4. Keep the best result.** The fastest measured result on a layout is the floor for every later release on that layout. A release, setting change or roll-out is complete only when both of these hold.
+
+1. Every setting in the table below is read from the running processes of all active validators and the proxy. A unit file, a drop-in or a deployment template is not evidence.
+2. A series of at least 50 different normal payments and 50 different FastPay payments, one at a time, has zero failures and a median no more than 20% above the best earlier median. Count transaction IDs. A resubmitted payment that returns its earlier receipt is not a second sample. Compare only equal validator counts, machine layouts and client positions.
+
+A slower result is a failed release check. When a measurement selects a faster setting, the same change enables it on the live network one validator at a time under R3, or records the owner and the reason it stays off.
+
+| Layout | Payment | Best median | Source |
+|---|---|---:|---|
+| Six validators, New Jersey proxy, client on the proxy host | Normal (L1) | 2.96 s (five samples) | §1, December 16 |
+| Same | FastPay (APPLY) | 0.29 s (five samples) | §1, December 16 |
+| 25 validators, one per machine, three continents | Normal (L1) | 4.45 s (50 samples) | [December 22](../status/payment-speed-25-validators-20261222.md) |
+| 25 validators on six hosts, client beside the proxy | FastPay (APPLY) | 1.36 s (ten samples) | [December 18](../status/payment-performance-gate-20261218.md) |
+
+The five-sample rows are provisional floors. Replace each with the first 50-payment run on the same layout.
+
+| Process | Required setting |
+|---|---|
+| Validator | `POSTFIAT_VALIDATOR_TX_SHARE=session`, `POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT=session`, `POSTFIAT_VALIDATOR_SESSION_HELLO=v2`, `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session`, `--poll-ms 250` |
+| Proxy | `PROPOSER_REFRESH_ENABLED=true`, `FASTPAY_CERTIFY_ENABLED=true` |
+
+Enable `POSTFIAT_VALIDATOR_TX_SHARE=session` only after every active validator accepts session copies. `POSTFIAT_VALIDATOR_FAST_FORWARD`, `FASTPAY_OUTBOX_WAL_ENABLED` and `L1_GATEWAY_PARALLEL` need a paired measurement before this table requires them.
+
 ## 7. Rule → code → test
 
 | Rules | Code or evidence | Named test and pass condition |
 |---|---|---|
+| R4 | running process environments, `benchmarks/feature-payments/run` | release_speed_floor (to be written; until then the operator runs both series and keeps the output) compares 50 normal and 50 FastPay payments with the R4 table and fails above 120% of the best median |
 | C1–C3, W3 | `benchmarks/feature-payments/run.test.mjs`, `wallet-proxy/rpc-routing.js` | durable_certificate_clock separates CERT, APPLY and accepted L1 |
 | C4, P1–P2, W7 | placement manifest and retained per-hop trace | fixed_placement_matrix accounts for ≥90% of each median |
 | W1 | `wallet-proxy/fastpay-rpc-v2-client.js` | order_not_cached sends exactly one full retry |
