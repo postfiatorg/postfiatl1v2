@@ -1134,28 +1134,40 @@ wss } = runtime;
         }
     }
 
-    async function collectFleetStatuses(fleet, options = {}) {
+    // One answer per endpoint, in fleet order. A failed request is an answer too.
+    function requestFleetStatuses(fleet, options = {}) {
         const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
             ? options.timeoutMs
             : 8000;
-        const requests = fleet.map(async (endpoint) => {
-            const response = await rpcTcpRequest(endpoint.host, endpoint.port, {
-                version: 'postfiat-local-rpc-v1',
-                id: `proxy-status-${endpoint.validatorId}`,
-                method: 'status',
-                params: {},
-            }, timeoutMs, options.channel || 'status');
-            if (!response.ok || !response.result) {
-                throw new Error(response.error?.message || `status failed for ${endpoint.validatorId}`);
+        return fleet.map(async (endpoint) => {
+            try {
+                const response = await rpcTcpRequest(endpoint.host, endpoint.port, {
+                    version: 'postfiat-local-rpc-v1',
+                    id: `proxy-status-${endpoint.validatorId}`,
+                    method: 'status',
+                    params: {},
+                }, timeoutMs, options.channel || 'status');
+                if (!response.ok || !response.result) {
+                    throw new Error(response.error?.message || `status failed for ${endpoint.validatorId}`);
+                }
+                return { ok: true, endpoint, status: response.result };
+            } catch (error) {
+                return { ok: false, endpoint, error: error?.message || String(error) };
             }
-            return { endpoint, status: response.result };
         });
-        const settled = await Promise.allSettled(requests);
-        return settled.map((result, index) => (
-            result.status === 'fulfilled'
-                ? { ok: true, ...result.value }
-                : { ok: false, endpoint: fleet[index], error: result.reason?.message || String(result.reason) }
-        ));
+    }
+
+    async function collectFleetStatuses(fleet, options = {}) {
+        return Promise.all(requestFleetStatuses(fleet, options));
+    }
+
+    // Resolves once take(answer, index) returns true, or when every answer is in.
+    function takeAnswers(answers, take) {
+        return new Promise((resolve, reject) => {
+            Promise.all(answers.map(async (answer, index) => {
+                if (take(await answer, index)) resolve();
+            })).then(resolve, reject);
+        });
     }
 
     // Each cache belongs to one fleet. Replacing the maps on invalidation
@@ -1176,10 +1188,11 @@ wss } = runtime;
             return state.statuses;
         }
         if (!state.pending) {
-            state.pending = collectFleetStatuses(fleet, {
+            state.answers = requestFleetStatuses(fleet, {
                 channel: options.channel || 'status',
                 timeoutMs: options.timeoutMs,
-            })
+            });
+            state.pending = Promise.all(state.answers)
                 .then(statuses => {
                     state.cachedAt = Date.now();
                     state.statuses = statuses;
@@ -1187,7 +1200,19 @@ wss } = runtime;
                 })
                 .finally(() => { state.pending = null; });
         }
-        return state.pending;
+        const { answers, pending } = state;
+        const committee = await options.quorumCommittee;
+        // Without a member list the quorum may not be a majority of the fleet.
+        if (!committee?.members) return pending;
+        const rows = fleet.map((endpoint, index) => (
+            { ok: false, endpoint, error: 'status pending', answer: answers[index] }
+        ));
+        await takeAnswers(answers, (row, index) => {
+            rows[index] = row;
+            return row.ok && fastpayCommitteeCount(convergedFleetGroup(rows, committee.members), committee)
+                >= committee.quorum;
+        });
+        return [...rows];
     }
 
     function clearFastpayFleetStatusCache() {
@@ -1397,36 +1422,31 @@ wss } = runtime;
         };
 
         const query = (async () => {
-            const committeeSettled = await Promise.allSettled(
-                fleet.map((endpoint) => rpcTcpRequest(endpoint.host, endpoint.port, {
-                    version: 'postfiat-local-rpc-v1',
-                    id: `proxy-fastpay-committee-${endpoint.validatorId}`,
-                    method: 'fastpay_recovery_committee',
-                    params: epoch !== null ? { epoch } : {},
-                }, timeoutMs, channel)),
-            );
             const committeeGroups = new Map();
             let unknownEpochCount = 0;
             let unsupportedCommitteeCount = 0;
-            for (const settled of committeeSettled) {
-                if (settled.status !== 'fulfilled') continue;
-                const response = settled.value;
+            let committeeWinner = null;
+            await takeAnswers(fleet.map((endpoint) => rpcTcpRequest(endpoint.host, endpoint.port, {
+                version: 'postfiat-local-rpc-v1',
+                id: `proxy-fastpay-committee-${endpoint.validatorId}`,
+                method: 'fastpay_recovery_committee',
+                params: epoch !== null ? { epoch } : {},
+            }, timeoutMs, channel).catch(() => null)), (response) => {
                 if (response?.ok === true) {
                     const parsed = parseFastpayCommitteeReport(response.result, epoch);
                     if (parsed) {
                         const group = committeeGroups.get(parsed.fingerprint) || { count: 0, committee: parsed };
                         group.count += 1;
                         committeeGroups.set(parsed.fingerprint, group);
+                        if (group.count >= committeeAgreementThreshold) committeeWinner = group;
                     }
                 } else if (epoch !== null && response?.error?.code === 'fastpay_recovery_committee_unknown_epoch') {
                     unknownEpochCount += 1;
                 } else if (response?.ok === false && isUnsupportedFastpayRpcError(response.error)) {
                     unsupportedCommitteeCount += 1;
                 }
-            }
-            const committeeWinner = [...committeeGroups.values()].find(
-                (group) => group.count >= committeeAgreementThreshold,
-            );
+                return committeeWinner !== null;
+            });
             if (committeeWinner) {
                 return cacheCommittee(committeeWinner.committee);
             }
@@ -1922,6 +1942,14 @@ wss } = runtime;
         throw lastError || rpcTransportError('rpc_unreachable', 'no reachable RPC validators');
     }
 
+    function fleetBlockKey(status) {
+        return [status.block_height, status.block_tip_hash, status.state_root].join('|');
+    }
+
+    function fastpayCommitteeCount(group, committee) {
+        return group.filter((entry) => isFastpayCommitteeMember(committee, entry.endpoint.validatorId)).length;
+    }
+
     function convergedFleetGroup(fleetStatuses, committeeMembers = null) {
         const okStatuses = fleetStatuses.filter((entry) => entry.ok);
         if (okStatuses.length === 0) {
@@ -1929,11 +1957,7 @@ wss } = runtime;
         }
         const groups = new Map();
         for (const entry of okStatuses) {
-            const key = [
-                entry.status.block_height,
-                entry.status.block_tip_hash,
-                entry.status.state_root,
-            ].join('|');
+            const key = fleetBlockKey(entry.status);
             if (!groups.has(key)) groups.set(key, []);
             groups.get(key).push(entry);
         }
@@ -1964,7 +1988,7 @@ wss } = runtime;
             convergingRoutes.set(fleet, pending);
         }
         const key = JSON.stringify([options.committeeEpoch, options.requiredCount,
-            options.timeoutMs, options.retryMs, options.channel]);
+            options.timeoutMs, options.retryMs, options.channel, options.returnAtQuorum]);
         if (!pending.has(key)) {
             pending.set(key, pollFastpayConvergence(fleet, options).finally(() => pending.delete(key)));
         }
@@ -1988,24 +2012,32 @@ wss } = runtime;
             try {
                 const refresh = { forceRefresh: attempts > 1, channel: options.channel };
                 const resolveCommittee = options.resolveCommittee || resolveFastpayCommittee;
+                const committeeLookup = options.committee || (options.collectStatuses && !options.resolveCommittee
+                    ? fleetFallbackCommittee(fleet)
+                    : resolveCommittee(fleet, { ...refresh, epoch: committeeEpoch }));
                 const [committee, statuses] = await Promise.all([
-                    options.committee || (options.collectStatuses && !options.resolveCommittee
-                        ? fleetFallbackCommittee(fleet)
-                        : resolveCommittee(fleet, { ...refresh, epoch: committeeEpoch })),
-                    collectStatuses(fleet, refresh),
+                    committeeLookup,
+                    collectStatuses(fleet, options.returnAtQuorum
+                        ? { ...refresh, quorumCommittee: committeeLookup } : refresh),
                 ]);
                 const quorum = committee.quorum;
                 const requiredCount = explicitRequiredCount ?? quorum;
                 const majority = convergedFleetGroup(statuses, committee.members);
-                const committeeConvergedCount = majority.filter(
-                    (entry) => isFastpayCommitteeMember(committee, entry.endpoint.validatorId),
-                ).length;
+                const committeeConvergedCount = fastpayCommitteeCount(majority, committee);
                 const convergedForQuorum = explicitRequiredCount !== null
                     ? majority.length
                     : committeeConvergedCount;
                 if (convergedForQuorum >= requiredCount) {
+                    const blockKey = fleetBlockKey(majority[0].status);
                     return {
                         majority,
+                        // Validators still to answer: each joins the majority or resolves to null.
+                        late: statuses.filter((row) => row.answer).map(({ endpoint, answer }) => ({
+                            endpoint,
+                            joined: answer.then((row) => (
+                                row.ok && fleetBlockKey(row.status) === blockKey ? row : null
+                            )),
+                        })),
                         committee,
                         committee_converged_count: committeeConvergedCount,
                         quorum,
@@ -2045,11 +2077,12 @@ wss } = runtime;
         if (committeeEpoch !== null && (!Number.isSafeInteger(committeeEpoch) || committeeEpoch <= 0)) {
             throw new Error('FastPay committee epoch must be a positive integer');
         }
-        const { majority, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
+        const { majority, late, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
             RPC_FLEET,
-            { committeeEpoch },
+            { committeeEpoch, returnAtQuorum: true },
         );
-        const entry = majority.find((candidate) => candidate.endpoint.validatorId === validatorId);
+        const isRequested = (candidate) => candidate.endpoint.validatorId === validatorId;
+        const entry = majority.find(isRequested) || await late.find(isRequested)?.joined;
         if (!entry) {
             throw new Error(`FastPay vote validator ${validatorId} is not in the converged majority`);
         }
@@ -3142,7 +3175,7 @@ wss } = runtime;
         }
     }
 
-    function launchFastpayCertificateReplication(record, majority, quorum, committee = null, proof = null) {
+    function launchFastpayCertificateReplication(record, majority, late, quorum, committee = null, proof = null) {
         const existing = fastpayCertificateReplicationInFlight.get(record.certificate_id);
         if (existing) return existing;
 
@@ -3219,8 +3252,8 @@ wss } = runtime;
                 if (committee.members.has(id) && !signedAcknowledgements.has(id)) alreadyApplied.delete(id);
             }
         }
-        const targets = majority.filter(entry => !alreadyApplied.has(entry.endpoint.validatorId));
-        const tasks = targets.map(async (entry) => {
+        const isTarget = entry => !alreadyApplied.has(entry.endpoint.validatorId);
+        const deliver = async (entry) => {
             const started = Date.now();
             const validatorId = entry.endpoint.validatorId;
             try {
@@ -3338,7 +3371,11 @@ wss } = runtime;
                     error: { code: 'proxy_fastpay_endpoint_error', message: error?.message || String(error) },
                 };
             }
-        });
+        };
+        const tasks = [
+            ...majority.filter(isTarget).map(deliver),
+            ...late.filter(isTarget).map(({ joined }) => joined.then(entry => entry && deliver(entry))),
+        ];
 
         const done = Promise.all(tasks).then((results) => {
             const updated = fastpayCertificateOutbox.pendingRecord(record.certificate_id);
@@ -3389,8 +3426,8 @@ wss } = runtime;
         if (replayedTerminal && !early && !recovering && !strict) {
             return responseEnvelope(request.id, true, replayedTerminal, null, []);
         }
-        const { majority, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
-            RPC_FLEET, { committeeEpoch },
+        const { majority, late, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
+            RPC_FLEET, { committeeEpoch, returnAtQuorum: true },
         );
         const verifyStarted = performance.now();
         if (early && !pending && !replayedTerminal) {
@@ -3434,7 +3471,7 @@ wss } = runtime;
         if (!replayedTerminal && !finishingCertificates.has(id)) {
             // One owner constructs the terminal result, including on crash recovery.
             const finish = async () => {
-                const launched = launchFastpayCertificateReplication(durable, majority, quorum, committee, proof);
+                const launched = launchFastpayCertificateReplication(durable, majority, late, quorum, committee, proof);
                 return finishFastpayCertificate({ launched, request, certificate, record, quorum, committee,
                     attempts, wait_ms, distinctVotes, timing, fanoutStarted });
             };
@@ -3456,7 +3493,7 @@ wss } = runtime;
             }, null, []);
         }
         if (replayedTerminal) {
-            const launched = launchFastpayCertificateReplication(durable, majority, quorum, committee, proof);
+            const launched = launchFastpayCertificateReplication(durable, majority, late, quorum, committee, proof);
             await launched.done;
             return;
         }
@@ -3590,9 +3627,7 @@ wss } = runtime;
                 refreshCommittee(),
             ]);
             const majority = convergedFleetGroup(statuses, committee.members);
-            const committeeConvergedCount = majority.filter(
-                (entry) => isFastpayCommitteeMember(committee, entry.endpoint.validatorId),
-            ).length;
+            const committeeConvergedCount = fastpayCommitteeCount(majority, committee);
             const quorum = committee.quorum;
             if (committeeConvergedCount < quorum) {
                 throw new Error(
