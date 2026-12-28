@@ -3,6 +3,9 @@
 Consensus v2 finalizes blocks. Cobalt governs validator trust under the ordinary registry's
 Cobalt-ratified authority mode. The root-key validator profile has its own council rules.
 See [Finality](../architecture/finality.md) for block verification, quorum certificates and recovery.
+The [Live Validator Set Changes transport and catch-up specification](validator-set-changes-live-v1.md)
+covers live route/listener/topology reconciliation, per-committee catch-up without restarts, and
+the six-validator acceptance harness.
 
 ## Two-phase finality and view change
 

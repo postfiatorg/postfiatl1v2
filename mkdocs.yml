@@ -32,6 +32,7 @@ exclude_docs: |
   !specs/cobalt-v2-history.md
   !specs/cobalt-coin-dealing-v1.md
   !specs/validator-set-size-v1.md
+  !specs/validator-set-changes-live-v1.md
   !specs/message-protocol-v1.md
   !specs/consensus-v2.md
   !specs/consensus-compact-vote-v1.md
@@ -322,6 +323,7 @@ nav:
       - Cobalt, Adding a Coin Key (draft): specs/cobalt-coin-dealing-v1.md
       - Payment Latency v1: specs/payment-latency-v1.md
       - Validator Set Size v1: specs/validator-set-size-v1.md
+      - Live Validator Set Changes v1: specs/validator-set-changes-live-v1.md
       - Message Protocol v1 (Contract C1): specs/message-protocol-v1.md
       - Consensus v2 and Cobalt Admission: specs/consensus-v2.md
       - Consensus Compact Vote Format v1: specs/consensus-compact-vote-v1.md
