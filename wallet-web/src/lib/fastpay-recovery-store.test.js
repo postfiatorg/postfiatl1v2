@@ -70,3 +70,11 @@ test('FastPay recovery store preserves >MAX_SAFE_INTEGER integers as unquoted JS
   assert.doesNotMatch(wire, /"value":"50000000000000001"/);
   assert.doesNotMatch(wire, /"amount":"99999999999999999"/);
 });
+
+test('a full store refuses a new order without evicting another unresolved lock', () => {
+  const storage = memoryStorage();
+  for (let i = 0; i < 16; i++) saveFastPayRecovery(storage, 'owner-pk', pending('owner-pk', i.toString(16).repeat(96)));
+  const before = loadFastPayRecoveries(storage, 'owner-pk');
+  assert.throws(() => saveFastPayRecovery(storage, 'owner-pk', pending('owner-pk', 'ab'.repeat(48))), /full/i);
+  assert.deepEqual(loadFastPayRecoveries(storage, 'owner-pk'), before);
+});

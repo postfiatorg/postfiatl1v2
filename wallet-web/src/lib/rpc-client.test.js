@@ -522,3 +522,27 @@ test('W3 transport retry drops the early flag and keeps the same certificate', a
     { cert_json: 'same bytes' },
   ]);
 });
+
+test('FastPay requests all signed fence answers for exactly the saved lock', async () => {
+  const rpc = new RpcClient('ws://127.0.0.1:18793');
+  rpc.call = async (method, params) => ({ method, params });
+  const lock_id = 'a'.repeat(96);
+  assert.deepEqual(await rpc.ownedFenceStatus(lock_id), { method: 'owned_fence_status', params: { lock_id } });
+});
+
+test('an ambiguous vote transport failure cannot be hidden by a later pre-lock refusal', async () => {
+  const client = new RpcClient('ws://127.0.0.1:18793');
+  let count = 0;
+  client.connect = async () => {};
+  client.ws = { readyState: 1, send(raw) {
+    const { id } = JSON.parse(raw);
+    const request = client.pending.get(id);
+    clearTimeout(request.timeout);
+    client.pending.delete(id);
+    if (++count === 1) request.reject(new Error('lost reply'));
+    else request.resolve({ ok: false, error: { code: 'proxy_method_not_allowed' } });
+  } };
+  const response = await client.ownedSignV3('signed', 'v');
+  assert.equal(response.error.code, 'rpc_timeout');
+  assert.equal(count, 1);
+});

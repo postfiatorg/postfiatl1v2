@@ -37,8 +37,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
   const [publishError, setPublishError] = useState('');
   const [publishSuccess, setPublishSuccess] = useState('');
   const [rpcError, setRpcError] = useState('');
-  const [fastpayBalance, setFastpayBalance] = useState(null);
-  const [fastpayObjects, setFastpayObjects] = useState([]);
+  const [inventoryObjects, setInventoryObjects] = useState(null);
   const [fastpayStatus, setFastpayStatus] = useState('loading');
   const [fastpayError, setFastpayError] = useState('');
   const [fastpayRefreshing, setFastpayRefreshing] = useState(false);
@@ -59,8 +58,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
 
   const publishFastpay = useCallback(({ status, snapshot, error }) => {
     if (status === 'ok') {
-      setFastpayBalance(snapshot.totalValue ?? snapshot.total_value ?? 0);
-      setFastpayObjects(Array.isArray(snapshot.objects) ? snapshot.objects : []);
+      setInventoryObjects(snapshot.objects ?? []);
     }
     setFastpayStatus(status);
     setFastpayError(error);
@@ -79,8 +77,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
 
   const fetchFastpayBalance = useCallback(async ({ showLoading = true, retry = false } = {}) => {
     if (!publicKeyHex) {
-      setFastpayBalance(null);
-      setFastpayObjects([]);
+      setInventoryObjects(null);
       setFastpayStatus('missing_public_key');
       setFastpayError('');
       return { totalValue: 0, objects: [] };
@@ -135,6 +132,10 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     ]);
   }, [rpc, address, fetchFastpayBalance]);
 
+  const recovery = useFastPayRecovery(publicKeyHex, chainCapabilities?.read_only ? null : txBuilder, fetchAccount);
+  const fastpayObjects = recovery.available(inventoryObjects);
+  const fastpayBalance = fastpayObjects.reduce((sum, coin) => sum + BigInt(coin.value ?? coin.amount ?? 0), 0n);
+
   useEffect(() => {
     if (!visible || !liveSnapshot) return;
     if (liveSnapshot.address && address && liveSnapshot.address.toLowerCase() !== address.toLowerCase()) return;
@@ -160,7 +161,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
 
     if (liveSnapshot.owned) {
       fastpayInventory.applyFeed(liveSnapshot.owned);
-    } else if (liveSnapshot.owned_error && fastpayBalance === null) {
+    } else if (liveSnapshot.owned_error && inventoryObjects === null) {
       setFastpayStatus('error');
       setFastpayError(`FastPay balance unavailable: ${humanRpcErrorMessage(liveSnapshot.owned_error)}`);
     }
@@ -171,7 +172,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         : (liveSnapshot.assets.assets || []);
       setAssets(items);
     }
-  }, [visible, liveSnapshot, address, publicKeyHex, balance, fastpayBalance, fastpayInventory]);
+  }, [visible, liveSnapshot, address, publicKeyHex, balance, inventoryObjects, fastpayInventory]);
 
   const openWrap = (mode = 'wrap') => {
     setFastpaySheetMode(mode);
@@ -312,9 +313,9 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         validators,
         reviewedQuote,
       );
-      const label = fastPayStatusLabel(result.status);
+      const label = fastPayStatusLabel(result);
       const message = `FastPay unwrap ${label} for ${formatBalance(atoms)} PFT to Account.`;
-      recovery.setNotice(label === 'final' ? '' : message);
+      recovery.setNotice(result.cert?.order?.recovery ? '' : message);
       if (label === 'final') setWrapSuccess(message);
       else closeWrap();
       onCopy(`FastPay unwrap ${label}`);
@@ -327,6 +328,9 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
       if (e?.code === 'fastpay_recovery_pending' && e.recovery) {
         closeWrap();
         recovery.retain(e.recovery);
+      } else if (e?.code === 'fastpay_not_sent') {
+        closeWrap();
+        recovery.setNotice(<>{e.message} <button className="pf-ghost" onClick={() => go('send')}>Use normal payment</button></>);
       } else {
         setWrapError('Unwrap error: ' + e.message);
       }
@@ -335,8 +339,6 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
       setWrapBusy(false);
     }
   };
-
-  const recovery = useFastPayRecovery(publicKeyHex, chainCapabilities?.read_only ? null : txBuilder, fetchAccount);
 
   useEffect(() => {
     if (visible) fetchAccount();
@@ -628,6 +630,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
             <div className="pf-card" style={{ padding: '6px 18px' }}>
               {[
                 ...issuedAssetRows,
+                ...(fastpayEnabled ? [['Available FastPay', fastpayKnown ? `${fastpayBalanceLabel} PFT` : fastpayBalanceLabel, 'Excludes pending payments']] : []),
                 ['PFT', rpcError && !accountKnown ? 'Unavailable' : `${accountBalanceLabel} PFT`, rpcError ? 'Balance unavailable' : 'PFTL network fees'],
               ].map(([k, v, note], i, arr) => (
                 <div key={i} className="pf-row" style={{ padding: '14px 0', borderBottom: i < arr.length - 1 ? '1px solid var(--border-soft)' : 'none' }}>
@@ -693,7 +696,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
                 <span className="pf-rv">{rpcError && !accountKnown ? 'Unavailable' : `${accountBalanceLabel} PFT`}</span>
               </div>
               <div className="pf-row">
-                <span className="pf-rk">FastPay balance</span>
+                <span className="pf-rk">Available FastPay</span>
                 <span className="pf-rv">{fastpayStatus === 'ok' ? `${formatBalance(fastpayBalance)} PFT` : fastpayStatus === 'error' ? 'Unavailable' : '…'}</span>
               </div>
               {fastpayStatus === 'error' && fastpayError && (

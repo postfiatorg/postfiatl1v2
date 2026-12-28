@@ -23,3 +23,10 @@ for (const kind of ['owned_transfer', 'unwrap']) {
     assert.equal(quote.recoveryCapabilities.durable_enqueue, true);
   });
 }
+
+for (const code of ['fastpay_recovery_confirmed', 'fastpay_recovery_cancelled']) {
+  test(`a matching unsigned ${code} receipt cannot establish a decision`, async () => {
+    const { hasAcceptedReceipt } = await import('./reviewed-signing.js');
+    assert.equal(hasAcceptedReceipt('decision', { accepted: true, code, tx_id: 'id' }, 'id'), false);
+  });
+}

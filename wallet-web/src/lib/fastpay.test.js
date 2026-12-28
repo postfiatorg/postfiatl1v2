@@ -97,13 +97,12 @@ test('FastPay binds the published recipient key to the requested address', async
   }), /does not match/);
 });
 
-test('W3 wallet labels separate final transfers, pending reveals and all unsuccessful outcomes', async () => {
+test('W3 apply quorum is provisional and bare status strings never prove settlement', async () => {
   const { fastPayStatusLabel } = await import('./fastpay.js');
-  for (const status of ['confirmed', 'confirmed_by_recovery', 'finalized']) {
-    assert.equal(fastPayStatusLabel(status), 'final');
-  }
-  for (const status of ['cancelled', 'expired', 'retired']) assert.equal(fastPayStatusLabel(status), status);
-  for (const status of [undefined, 'pending', 'certificate_revealed', 'revealed', 'unfiled', 'awaiting_decision', 'applied']) {
+  assert.equal(fastPayStatusLabel('finalized'), 'accepted by validators, on its way');
+  for (const status of ['expired', 'retired']) assert.equal(fastPayStatusLabel(status), status);
+  for (const status of [undefined, 'pending', 'certificate_revealed', 'revealed', 'unfiled', 'awaiting_decision',
+    'applied', 'confirmed', 'confirmed_by_recovery', 'cancelled']) {
     assert.equal(fastPayStatusLabel(status), 'pending');
   }
 });

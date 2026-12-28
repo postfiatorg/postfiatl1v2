@@ -186,12 +186,18 @@ export function submittedId(wasm, kind, signedJson, response) {
 const receiptCodes = {
   ethereum: ['0x1'], transfer: ['accepted'], payment_v2: ['accepted'], asset: ['accepted'], escrow: ['accepted'], offer: ['accepted'],
   deposit: ['owned_deposit_applied'], reveal: ['fastpay_recovery_certificate_revealed'],
-  decision: ['fastpay_recovery_confirmed', 'fastpay_recovery_cancelled'],
 };
 
 export function hasAcceptedReceipt(kind, receipt, canonicalId) {
   return Boolean(canonicalId && receipt?.accepted === true && receipt.tx_id === canonicalId
     && receiptCodes[kind]?.includes(receipt.code));
+}
+
+// A matching RPC receipt identifies the filing. Only a verified fence
+// quorum can turn this observation into a wallet settlement decision.
+export function matchesFastPayDecisionReceipt(receipt, canonicalId) {
+  return Boolean(canonicalId && receipt?.accepted === true && receipt.tx_id === canonicalId
+    && ['fastpay_recovery_confirmed', 'fastpay_recovery_cancelled'].includes(receipt.code));
 }
 
 // Expose only the non-signing operations used by wallet screens alongside the

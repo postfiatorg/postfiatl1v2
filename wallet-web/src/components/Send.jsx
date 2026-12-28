@@ -30,8 +30,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
   const [accountStatus, setAccountStatus] = useState('loading');
   const [accountError, setAccountError] = useState('');
   const [ownKeyPublished, setOwnKeyPublished] = useState(null); // null=unknown, true/false after account fetch
-  const [fastpayBalance, setFastpayBalance] = useState(null);
-  const [fastpayObjects, setFastpayObjects] = useState([]);
+  const [inventoryObjects, setInventoryObjects] = useState(null);
   const [fastpayStatus, setFastpayStatus] = useState('loading');
   const [fastpayError, setFastpayError] = useState('');
   const [fastpayRefreshing, setFastpayRefreshing] = useState(false);
@@ -40,6 +39,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
   const [addAssetBusy, setAddAssetBusy] = useState(false);
   const [quote, setQuote] = useState(null);
   const [error, setError] = useState('');
+  const [offerNormal, setOfferNormal] = useState(false);
   const [success, setSuccess] = useState('');
   const [busy, setBusy] = useState(false);
   const [signing, setSigning] = useState(false);
@@ -87,8 +87,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
 
   const publishFastpay = useCallback(({ status, snapshot, error }) => {
     if (status === 'ok') {
-      setFastpayBalance(snapshot.totalValue ?? snapshot.total_value ?? 0);
-      setFastpayObjects(Array.isArray(snapshot.objects) ? snapshot.objects : []);
+      setInventoryObjects(snapshot.objects ?? []);
     }
     setFastpayStatus(status);
     setFastpayError(error);
@@ -106,9 +105,8 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
   }, [fastpayInventory]);
 
   const fetchFastpayBalance = useCallback(async ({ showLoading = true, retry = false } = {}) => {
-    if (!fastpayEnabled || !publicKeyHex) {
-      setFastpayBalance(null);
-      setFastpayObjects([]);
+    if ((!fastpayEnabled && !chainCapabilities?.owned_lane_enabled) || !publicKeyHex) {
+      setInventoryObjects(null);
       setFastpayStatus('missing_public_key');
       setFastpayError('');
       return { totalValue: 0, objects: [] };
@@ -116,11 +114,18 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
 
     if (showLoading) setFastpayStatus('loading');
     return retry ? fastpayInventory.retry() : fastpayInventory.refresh();
-  }, [publicKeyHex, fastpayInventory, fastpayEnabled]);
+  }, [publicKeyHex, fastpayInventory, fastpayEnabled, chainCapabilities?.owned_lane_enabled]);
 
   useEffect(() => {
     if (visible) fetchFastpayBalance().catch(() => {});
   }, [visible, fetchFastpayBalance]);
+
+  const refreshAfterRecovery = useCallback(() => {
+    void Promise.allSettled([fetchAccountBalance(), fetchFastpayBalance()]);
+  }, [fetchAccountBalance, fetchFastpayBalance]);
+  const recovery = useFastPayRecovery(publicKeyHex, chainCapabilities?.read_only ? null : txBuilder, refreshAfterRecovery);
+  const fastpayObjects = recovery.available(inventoryObjects);
+  const fastpayBalance = fastpayObjects.reduce((sum, coin) => sum + BigInt(coin.value ?? coin.amount ?? 0), 0n);
 
   useEffect(() => {
     if (!visible || !liveSnapshot) return;
@@ -149,11 +154,11 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
 
     if (liveSnapshot.owned) {
       fastpayInventory.applyFeed(liveSnapshot.owned);
-    } else if (liveSnapshot.owned_error && fastpayBalance === null) {
+    } else if (liveSnapshot.owned_error && inventoryObjects === null) {
       setFastpayStatus('error');
       setFastpayError(`FastPay balance unavailable: ${humanRpcErrorMessage(liveSnapshot.owned_error)}`);
     }
-  }, [visible, liveSnapshot, address, publicKeyHex, accountBalance, fastpayBalance, fastpayInventory]);
+  }, [visible, liveSnapshot, address, publicKeyHex, accountBalance, inventoryObjects, fastpayInventory]);
 
   useEffect(() => {
     const fetchAssets = async () => {
@@ -185,6 +190,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
   });
 
   const setLaneSafe = (next) => {
+    setOfferNormal(false);
     setLane(next);
     invalidateQuote();
     setError('');
@@ -229,8 +235,6 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
     }
   };
 
-  const recovery = useFastPayRecovery(publicKeyHex, chainCapabilities?.read_only ? null : txBuilder, fetchAccountBalance);
-
   function retainFastPay(pending) {
     invalidateQuote();
     setAmt('');
@@ -238,11 +242,17 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
   }
 
   function showFastPayStatus(operation, result) {
-    const label = fastPayStatusLabel(result.status);
+    const label = fastPayStatusLabel(result);
     const message = `FastPay ${operation} ${label}`;
-    recovery.setNotice(label === 'final' ? '' : message);
+    recovery.setNotice(result.cert?.order?.recovery ? '' : message);
     if (label === 'final') setSuccess(message);
     onToast(message);
+  }
+
+  function offerNormalPayment(error) {
+    invalidateQuote();
+    setError(error.message);
+    setOfferNormal(true);
   }
 
   const handleUnwrap = async () => {
@@ -287,6 +297,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
       ]);
     } catch (e) {
       if (e?.code === 'fastpay_recovery_pending' && e.recovery) retainFastPay(e.recovery);
+      else if (e?.code === 'fastpay_not_sent') offerNormalPayment(e);
       else setError('Unwrap error: ' + e.message);
     } finally {
       setFastpayRefreshing(false);
@@ -295,6 +306,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
   };
 
   const handleQuote = async () => {
+    setOfferNormal(false);
     const version = ++quoteVersion.current;
     setError('');
     setSuccess('');
@@ -470,6 +482,8 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
     } catch (e) {
       if (e?.code === 'fastpay_recovery_pending' && e.recovery && publicKeyHex) {
         retainFastPay(e.recovery);
+      } else if (e?.code === 'fastpay_not_sent') {
+        offerNormalPayment(e);
       } else {
         setError('Send failed: ' + e.message);
       }
@@ -517,7 +531,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
     }
   };
 
-  const settleLabel = lane === 'fastpay' ? 'Experimental near-instant settlement' : 'PFTL finality · usually about 1.5 seconds';
+  const settleLabel = lane === 'fastpay' ? 'Certified block or verified recovery' : 'PFTL finality · usually about 1.5 seconds';
   const accountBalanceLabel = accountStatus === 'loading'
     ? '…'
     : accountStatus === 'ok'
@@ -559,13 +573,11 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
                     {accountBalanceLabel}
                   </span>
                 </div>
-                {accountStatus === 'ok' && (accountBalance ?? 0) === 0 && fastpayStatus === 'ok' && (fastpayBalance ?? 0) > 0 && (
-                  <div className="pf-notice">
-                    Your account balance is 0, but you have {formatBalance(fastpayBalance)} PFT in FastPay owned objects. Switch to the FastPay lane to send from those funds.
+                {fastpayStatus === 'ok' && chainCapabilities?.owned_lane_enabled && (
+                  <div className="pf-row">
+                    <span className="pf-rk">Available FastPay</span>
+                    <span className="pf-rv">{fastpayBalanceLabel}</span>
                   </div>
-                )}
-                {accountStatus === 'ok' && (accountBalance ?? 0) === 0 && fastpayStatus === 'ok' && (fastpayBalance ?? 0) === 0 && (
-                  <div className="pf-notice">No PFT available to send. Receive funds to your wallet address first.</div>
                 )}
                 {accountStatus === 'ok' && BigInt(accountBalance ?? 0) > 0n && BigInt(accountBalance ?? 0) < 1_000n && (
                   <div className="pf-warning">This PFT balance is below the approximate 0.001 PFT network fee. Add PFT before attempting a transaction.</div>
@@ -650,7 +662,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
             {lane === 'fastpay' && (
               <div className="pf-card" style={{ display: 'grid', gap: 8 }}>
                 <div className="pf-row">
-                  <span className="pf-rk">FastPay balance</span>
+                  <span className="pf-rk">Available FastPay</span>
                   <span className="pf-rv">
                     {fastpayBalanceLabel}
                   </span>
@@ -737,7 +749,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
               {lane === 'account'
                 ? 'The recipient receives PFT after the transaction reaches PFTL finality.'
                 : lane === 'fastpay'
-                  ? 'FastPay moves owned objects directly for near-instant settlement. Best for small, frequent payments.'
+                  ? 'Validators may accept a payment before it settles. Wait for the wallet to show final.'
                   : `The recipient receives ${selectedAsset ? getAssetCode(selectedAsset) : 'the selected asset'} on PFTL after finality.`}
             </div>
           </div>
@@ -755,7 +767,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
                 <div className="pf-row"><span className="pf-rk">Network fee</span><span className="pf-rv">{formatBalance(quote._fee)} PFT</span></div>
                 <div className="pf-row"><span className="pf-rk">Recipient key</span><span className="pf-rv" style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>{quote._recipientPubkeyHex?.slice(0, 16)}…</span></div>
                 <div className="pf-row"><span className="pf-rk">Input object</span><span className="pf-rv" style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>{quote._input.id?.slice(0, 16)}…</span></div>
-                <div className="pf-row"><span className="pf-rk">Lane</span><span className="pf-rv">FastPay (consensusless)</span></div>
+                <div className="pf-row"><span className="pf-rk">Lane</span><span className="pf-rv">FastPay</span></div>
                 <div className="pf-notice">Signs the owned-transfer order, collects validator votes, and applies the certificate.</div>
               </>
             ) : (
@@ -798,6 +810,10 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         )}
 
         {error && <div className="pf-error" style={{ marginTop: 16 }}>{error}</div>}
+        {offerNormal && <button className="pf-ghost" onClick={() => {
+          setLaneSafe('account');
+          if (!isValidAddress(to)) setTo('');
+        }}>Use normal payment</button>}
         {success && <div className="pf-success" style={{ marginTop: 16 }}>{success}</div>}
       </div>
     </div>
