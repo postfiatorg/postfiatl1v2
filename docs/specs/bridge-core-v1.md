@@ -526,11 +526,25 @@ strictly later than the amendment block. Outstanding supply, pending claims and
 redemptions do not block ratification. Until activation, execution and replay use the
 historical rules, including for deposits made after ratification.
 
-At and after activation, either Arbitrum SP1 verifier kind or an Arbitrum One or
-Sepolia source (42161 or 421614) closes new profile registrations, asset bindings,
-route activations, verifier updates, deposit proposals (including renewals) and direct
-receipt submissions. `VaultBridgeMintFromReceipts` also closes for Arbitrum buckets.
-A retired latest route never reactivates an older route.
+**Choose an activation height that gives operators time to finish both steps.**
+
+- Close all paths for new Arbitrum deposits and claim open deposits before activation.
+  If a deposit has reached Arbitrum but has no proposal on Post Fiat at activation,
+  it cannot be credited. An expired deposit cannot be renewed at or after activation.
+- Settle or move Arbitrum-backed NAVCoin positions that may redeem above their
+  entry value. The gain requires unallocated value from counted receipts in the
+  same bucket. From activation onward, operators cannot submit new Arbitrum
+  receipts for counting to cover a shortfall.
+
+At and after activation, the network rejects new profile registrations, route
+activations, verifier updates, deposit proposals (including renewals) and direct
+receipt submissions for either Arbitrum SP1 verifier kind or an Arbitrum One or
+Sepolia source (42161 or 421614). It also rejects `VaultBridgeMintFromReceipts`
+for Arbitrum buckets. Retiring the latest route never reactivates an older route.
+
+An issuer can still bind an asset to an existing Arbitrum profile. If several profiles
+share the bucket's source and route policy, rebind to the intended profile before
+burning to disambiguate the exit. Rebinding does not reopen ingress.
 
 Deposits admitted before activation can still finalize and be claimed under their
 pinned rules. Holders can continue to use `VaultBridgeBurnToRedeem` against their

@@ -2080,17 +2080,15 @@ pub fn arbitrum_bridge_retirement_rejection(
             .and_then(domain_chain);
         is_arbitrum_bridge(kind, chain.unwrap_or_default())
     };
-    let retired_binding = |id: &str| {
-        ledger
-            .nav_proof_profile(id)
-            .is_some_and(|p| retired_profile(&p.verifier_kind, &p.source_class))
-    };
     let retired_asset = |id: &str| {
         ledger
             .nav_asset(id)
-            .is_some_and(|asset| retired_binding(&asset.proof_profile))
+            .and_then(|asset| ledger.nav_proof_profile(&asset.proof_profile))
+            .is_some_and(|p| retired_profile(&p.verifier_kind, &p.source_class))
     };
 
+    // NavAssetRegister can select an existing profile to disambiguate a pinned exit.
+    // Ingress and receipt-based minting are gated independently below.
     match operation {
         Op::NavProfileRegister(op) if retired_profile(&op.verifier_kind, &op.source_class) => {
             Some((
@@ -2098,10 +2096,6 @@ pub fn arbitrum_bridge_retirement_rejection(
                 "Arbitrum bridge profile registration is retired",
             ))
         }
-        Op::NavAssetRegister(op) if retired_binding(&op.proof_profile) => Some((
-            "arbitrum_bridge_asset_retired",
-            "Arbitrum bridge asset binding is retired",
-        )),
         Op::VaultBridgeDepositPropose(op)
             if is_arbitrum_bridge(&op.source_proof_kind, op.evidence.source_chain_id)
                 || retired_asset(&op.asset_id) =>
