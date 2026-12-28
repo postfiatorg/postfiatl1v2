@@ -105,16 +105,6 @@ fn register_yolo_target_run(
     Ok(())
 }
 
-#[cfg(test)]
-fn submit_yolo_target_receipt(
-    ledger: &mut LedgerState,
-    operation: &YoloTargetSubmitOperationV1,
-    transaction_hash: &str,
-    height: u64,
-) -> Result<(), (&'static str, String)> {
-    submit_yolo_target_with_schedule(ledger, operation, transaction_hash, height, false)
-}
-
 fn submit_yolo_target_with_schedule(
     ledger: &mut LedgerState,
     operation: &YoloTargetSubmitOperationV1,

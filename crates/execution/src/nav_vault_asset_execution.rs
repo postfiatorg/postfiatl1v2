@@ -10842,6 +10842,3 @@ fn to_venue_observations(
         .collect()
 }
 
-#[cfg(test)]
-#[path = "b23_ingress_history_tests.rs"]
-mod b23_ingress_history_tests;

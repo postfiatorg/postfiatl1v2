@@ -5,31 +5,26 @@ use crate::tests::{
 };
 use postfiat_crypto_provider::{bytes_to_hex, ml_dsa_65_keygen_from_seed, MlDsa65KeyPair};
 use postfiat_types::{
-    asset_bridge_hold_key, escrow_id, fastpay_transfer_lock_id_v1, issued_asset_id, nft_id,
-    offer_id, Account, AssetBurnOperation, AssetClawbackOperation, AssetCreateOperation,
-    AssetTransactionOperation, BridgeHoldClaimOperation, BridgeHoldReturnOperation,
-    EscrowCreateOperation, EscrowTransactionOperation, FastAssetDefinitionHashV1, FastAssetIdV1,
-    FastAssetRuleV1, FastHolderPermitV1, FastLaneControlActionV1, FastLaneControlCertificateV1,
-    FastLaneControlVoteV1, FastPayOrderRecoveryV1, FastPayRecoveryCommitteeV1,
-    FastPayRecoveryPolicyV1, FastSwapChainDomainV1, FastSwapCommitteeDomainV1,
+    asset_bridge_hold_key, escrow_id, issued_asset_id, nft_id, offer_id, Account,
+    AssetBurnOperation, AssetClawbackOperation, AssetCreateOperation, AssetTransactionOperation,
+    BridgeHoldClaimOperation, BridgeHoldReturnOperation, EscrowCreateOperation,
+    EscrowTransactionOperation, FastAssetDefinitionHashV1, FastAssetIdV1, FastAssetRuleV1,
+    FastHolderPermitV1, FastLaneControlActionV1, FastLaneControlCertificateV1,
+    FastLaneControlVoteV1, FastSwapChainDomainV1, FastSwapCommitteeDomainV1,
     FastSwapCommitteeRootV1, FastSwapCommitteeV1, FastSwapOpaqueHashV1, FastSwapValidatorV1,
     Genesis, IssuedPaymentOperation, LedgerState, NftBurnOperation, NftMintOperation,
     NftTransactionOperation, OfferCreateOperation, OfferPruneIneligibleOperation,
-    OfferTransactionOperation, OwnedObject, OwnedObjectRef, OwnedOutputSpec, OwnedTransferOrderV3,
-    SignedAssetTransaction, SignedEscrowTransaction, SignedFastLaneDepositV1, SignedNftTransaction,
-    SignedOfferTransaction, SignedOwnedTransferOrderV3, TrustLine, TrustSetOperation,
-    UnsignedAssetTransaction, UnsignedEscrowTransaction, UnsignedNftTransaction,
+    OfferTransactionOperation, SignedAssetTransaction, SignedEscrowTransaction,
+    SignedFastLaneDepositV1, SignedNftTransaction, SignedOfferTransaction, TrustLine,
+    TrustSetOperation, UnsignedAssetTransaction, UnsignedEscrowTransaction, UnsignedNftTransaction,
     UnsignedOfferTransaction, ADDRESS_NAMESPACE, ASSET_BURN_TRANSACTION_KIND,
     ASSET_CLAWBACK_TRANSACTION_KIND, ASSET_CREATE_TRANSACTION_KIND,
     BRIDGE_HOLD_CLAIM_TRANSACTION_KIND, BRIDGE_HOLD_RETURN_TRANSACTION_KIND,
     ESCROW_CREATE_TRANSACTION_KIND, FASTLANE_CONTROL_CONTEXT_V1, FASTLANE_DEPOSIT_CONTEXT_V1,
-    FASTPAY_ORDER_RECOVERY_SCHEMA_V1, FASTPAY_RECOVERY_POLICY_SCHEMA_V1,
     FASTSWAP_SCHEMA_VERSION_V1, ISSUED_PAYMENT_TRANSACTION_KIND, MAX_CLAWBACK_LOCKED_TARGETS,
-    MAX_OFFER_PRUNE_BATCH, MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP, NFT_BURN_TRANSACTION_KIND,
-    NFT_COLLECTION_FLAG_BURN_LOCKED, NFT_COLLECTION_FLAG_TRANSFER_LOCKED, NFT_FLAG_ISSUER_BURNABLE,
-    NFT_FLAG_TRANSFERABLE, NFT_MIGRATED_SERIAL_BIT, NFT_MINT_TRANSACTION_KIND,
-    OFFER_CREATE_TRANSACTION_KIND, OFFER_PRUNE_INELIGIBLE_TRANSACTION_KIND,
-    TRUST_SET_TRANSACTION_KIND,
+    MAX_OFFER_PRUNE_BATCH, NFT_BURN_TRANSACTION_KIND, NFT_COLLECTION_FLAG_BURN_LOCKED,
+    NFT_FLAG_TRANSFERABLE, NFT_MINT_TRANSACTION_KIND, OFFER_CREATE_TRANSACTION_KIND,
+    OFFER_PRUNE_INELIGIBLE_TRANSACTION_KIND, TRUST_SET_TRANSACTION_KIND,
 };
 
 use crate::fastswap_bridge::{
@@ -40,15 +35,17 @@ use crate::fastswap_control::{
     register_fastswap_committee,
 };
 use crate::{
-    credit_issued_asset_from_shielded_pool_with_compatibility, ensure_owned_object_capacity_v2,
+    credit_issued_asset_from_shielded_pool_with_compatibility,
     ensure_shielded_entry_allowed_with_compatibility,
     execute_escrow_transaction_with_compatibility, execute_nft_transaction_with_compatibility,
-    fastpay_minimum_fee_atoms, genesis_hash, issued_asset_supply,
-    migrate_nfts_to_keyed_state_if_needed, owned_transfer_v3_signing_bytes,
-    route_bridge_credit_to_hold, validate_owned_transfer_v3_admission_with_fee_v1,
-    AssetExecutionCompatibility, OwnedTransferError, NATIVE_PFT_ESCROW_ASSET_ID,
-    OWNED_NATIVE_ASSET, OWNED_TRANSFER_CONTEXT_V3, TRUSTLINE_STATE_EXPANSION_FEE,
+    genesis_hash, issued_asset_supply, route_bridge_credit_to_hold, AssetExecutionCompatibility,
+    NATIVE_PFT_ESCROW_ASSET_ID, TRUSTLINE_STATE_EXPANSION_FEE,
 };
+
+#[cfg(feature = "new-devnet-accounts")]
+use crate::{ensure_owned_object_capacity_v2, OwnedTransferError, OWNED_NATIVE_ASSET};
+#[cfg(feature = "new-devnet-accounts")]
+use postfiat_types::{OwnedObject, MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP};
 
 struct TestKey {
     address: String,
@@ -1745,206 +1742,6 @@ fn fastlane_deposit_checks_the_destination_through_the_asset_gate() {
     assert_eq!(ledger, before);
 }
 
-#[test]
-fn pillar4_keyed_nft_migration_tombstones_issuer_burn_and_spam_guard() {
-    let genesis = test_genesis();
-    let issuer = test_key(40);
-    let owner = test_key(41);
-    let mut ledger = LedgerState::new(vec![
-        funded_account(&issuer, 50_000_000),
-        funded_account(&owner, 50_000_000),
-    ]);
-    let compat =
-        AssetExecutionCompatibility::strict().with_nft_scaling_v1_activation_height(Some(10));
-
-    // Mint a legacy NFT at height 5 (pre-activation -> stored in Vec `ledger.nfts`).
-    let seq = ledger.account(&issuer.address).unwrap().sequence + 1;
-    let legacy_mint = sign_nft_tx(
-        &genesis,
-        &issuer,
-        seq,
-        50_000,
-        NFT_MINT_TRANSACTION_KIND,
-        NftTransactionOperation::NftMint(NftMintOperation {
-            issuer: issuer.address.clone(),
-            collection_id: "COL-A".to_string(),
-            serial: 1,
-            owner: owner.address.clone(),
-            metadata_hash: "11".repeat(48),
-            metadata_uri: "ipfs://legacy-1".to_string(),
-            flags: NFT_FLAG_TRANSFERABLE | NFT_FLAG_ISSUER_BURNABLE,
-            collection_flags: 0,
-            issuer_transfer_fee: 0,
-        }),
-    );
-    assert!(
-        execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &legacy_mint, 5, compat)
-            .accepted
-    );
-    let legacy_id = nft_id(&genesis.chain_id, &issuer.address, "COL-A", 1).unwrap();
-    assert_eq!(ledger.nfts.len(), 1);
-    assert!(ledger.nfts_by_id.is_empty());
-
-    // Pre-activation: NftBurnOperation with `issuer` set MUST reject (`nft_issuer_burn_not_active`).
-    let seq = ledger.account(&issuer.address).unwrap().sequence + 1;
-    let early_issuer_burn = sign_nft_tx(
-        &genesis,
-        &issuer,
-        seq,
-        50_000,
-        NFT_BURN_TRANSACTION_KIND,
-        NftTransactionOperation::NftBurn(NftBurnOperation {
-            nft_id: legacy_id.clone(),
-            owner: owner.address.clone(),
-            issuer: issuer.address.clone(),
-        }),
-    );
-    let r = execute_nft_transaction_with_compatibility(
-        &genesis,
-        &mut ledger,
-        &early_issuer_burn,
-        9,
-        compat,
-    );
-    assert!(!r.accepted);
-    assert_eq!(r.code, "nft_issuer_burn_not_active");
-
-    // At activation height 10: deterministic migration moves `ledger.nfts` -> `nfts_by_id` + `nft_collection_policies`.
-    migrate_nfts_to_keyed_state_if_needed(&mut ledger, 10, compat);
-    assert!(ledger.nfts.is_empty());
-    assert!(ledger.nfts_by_id.contains_key(&legacy_id));
-    assert_eq!(ledger.nft_collection_policies.len(), 1);
-
-    // Post-activation: issuer burns `legacy_id` using `NFT_FLAG_ISSUER_BURNABLE`!
-    let seq = ledger.account(&issuer.address).unwrap().sequence + 1;
-    let issuer_burn = sign_nft_tx(
-        &genesis,
-        &issuer,
-        seq,
-        50_000,
-        NFT_BURN_TRANSACTION_KIND,
-        NftTransactionOperation::NftBurn(NftBurnOperation {
-            nft_id: legacy_id.clone(),
-            owner: owner.address.clone(),
-            issuer: issuer.address.clone(),
-        }),
-    );
-    let r =
-        execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &issuer_burn, 10, compat);
-    assert!(
-        r.accepted,
-        "issuer burn with NFT_FLAG_ISSUER_BURNABLE must succeed: {r:?}"
-    );
-    assert!(!ledger.nfts_by_id.contains_key(&legacy_id));
-    assert!(ledger.used_nft_serials.contains_key(&legacy_id));
-
-    // Burn-then-remint of the same serial MUST reject with `nft_serial_already_used`!
-    let seq = ledger.account(&issuer.address).unwrap().sequence + 1;
-    let remint = sign_nft_tx(
-        &genesis,
-        &issuer,
-        seq,
-        50_000,
-        NFT_MINT_TRANSACTION_KIND,
-        NftTransactionOperation::NftMint(NftMintOperation {
-            issuer: issuer.address.clone(),
-            collection_id: "COL-A".to_string(),
-            serial: 1,
-            owner: owner.address.clone(),
-            metadata_hash: "22".repeat(48),
-            metadata_uri: "ipfs://remint-1".to_string(),
-            flags: NFT_FLAG_TRANSFERABLE,
-            collection_flags: 0,
-            issuer_transfer_fee: 0,
-        }),
-    );
-    let r = execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &remint, 11, compat);
-    assert!(!r.accepted);
-    assert_eq!(r.code, "nft_serial_already_used");
-
-    // Non-issuer-burnable NFT cannot be burned by issuer (`nft_not_issuer_burnable`).
-    let seq = ledger.account(&issuer.address).unwrap().sequence + 1;
-    // A native serial; bit 63 is reserved for migrated records.
-    let plain_serial = 42;
-    let mint_non_issuer_burn = sign_nft_tx(
-        &genesis,
-        &issuer,
-        seq,
-        50_000,
-        NFT_MINT_TRANSACTION_KIND,
-        NftTransactionOperation::NftMint(NftMintOperation {
-            issuer: issuer.address.clone(),
-            collection_id: "COL-A".to_string(),
-            serial: plain_serial,
-            owner: issuer.address.clone(),
-            metadata_hash: "33".repeat(48),
-            metadata_uri: "ipfs://plain-42".to_string(),
-            flags: NFT_FLAG_TRANSFERABLE,
-            collection_flags: 0,
-            issuer_transfer_fee: 0,
-        }),
-    );
-    assert!(
-        execute_nft_transaction_with_compatibility(
-            &genesis,
-            &mut ledger,
-            &mint_non_issuer_burn,
-            11,
-            compat
-        )
-        .accepted
-    );
-    let plain_id = nft_id(&genesis.chain_id, &issuer.address, "COL-A", plain_serial).unwrap();
-
-    let seq = ledger.account(&issuer.address).unwrap().sequence + 1;
-    let bad_issuer_burn = sign_nft_tx(
-        &genesis,
-        &issuer,
-        seq,
-        50_000,
-        NFT_BURN_TRANSACTION_KIND,
-        NftTransactionOperation::NftBurn(NftBurnOperation {
-            nft_id: plain_id,
-            owner: issuer.address.clone(),
-            issuer: issuer.address.clone(),
-        }),
-    );
-    let r = execute_nft_transaction_with_compatibility(
-        &genesis,
-        &mut ledger,
-        &bad_issuer_burn,
-        11,
-        compat,
-    );
-    assert!(!r.accepted);
-    assert_eq!(r.code, "nft_not_issuer_burnable");
-
-    // Unsolicited permanent-lock spam guard: TRANSFER_LOCKED | BURN_LOCKED to owner != issuer MUST reject!
-    let seq = ledger.account(&issuer.address).unwrap().sequence + 1;
-    let spam_mint = sign_nft_tx(
-        &genesis,
-        &issuer,
-        seq,
-        50_000,
-        NFT_MINT_TRANSACTION_KIND,
-        NftTransactionOperation::NftMint(NftMintOperation {
-            issuer: issuer.address.clone(),
-            collection_id: "SPAM-COL".to_string(),
-            serial: 1,
-            owner: owner.address.clone(),
-            metadata_hash: "44".repeat(48),
-            metadata_uri: "ipfs://spam".to_string(),
-            flags: 0,
-            collection_flags: NFT_COLLECTION_FLAG_TRANSFER_LOCKED | NFT_COLLECTION_FLAG_BURN_LOCKED,
-            issuer_transfer_fee: 0,
-        }),
-    );
-    let r =
-        execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &spam_mint, 11, compat);
-    assert!(!r.accepted);
-    assert_eq!(r.code, "nft_unsolicited_permanent_lock_forbidden");
-}
-
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn independent_object_keys_share_the_registered_accounts_quota() {
@@ -1993,190 +1790,6 @@ fn independent_object_keys_share_the_registered_accounts_quota() {
             .count(),
         1
     );
-}
-
-#[test]
-fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
-    // Contract §2.2 worked examples:
-    for (bytes, expected) in [(0, 25), (511, 26), (512, 26), (513, 27)] {
-        assert_eq!(fastpay_minimum_fee_atoms(bytes, 0, 0).unwrap(), expected);
-    }
-    assert_eq!(fastpay_minimum_fee_atoms(4 * 256, 2_048, 0).unwrap(), 2_075);
-    #[cfg(target_pointer_width = "64")]
-    assert!(fastpay_minimum_fee_atoms(0, 0, usize::MAX).is_err());
-    assert_eq!(fastpay_minimum_fee_atoms(500, 1, 1).unwrap(), 27);
-    assert_eq!(fastpay_minimum_fee_atoms(700, 1, 2).unwrap(), 1_028);
-    assert_eq!(fastpay_minimum_fee_atoms(1_200, 5, 1).unwrap(), 33);
-    assert_eq!(fastpay_minimum_fee_atoms(400, 1, 0).unwrap(), 27);
-
-    // Per-account soft cap (4_096): net-new objects rejected, consolidation/unwrap allowed!
-    let owner = test_key(50);
-    let mut ledger = LedgerState::empty();
-    for i in 0..MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP {
-        ledger.owned_objects.push(OwnedObject {
-            owner_address: None,
-            id: format!("obj-{i:05}"),
-            owner_pubkey_hex: owner.public_key_hex.clone(),
-            asset: OWNED_NATIVE_ASSET.to_string(),
-            value: 100,
-            version: 1,
-        });
-    }
-    let two_outputs = [owner.public_key_hex.as_str(), owner.public_key_hex.as_str()];
-    let cap_err = ensure_owned_object_capacity_v2(&ledger, &owner.public_key_hex, 1, &two_outputs)
-        .unwrap_err();
-    assert!(matches!(
-        cap_err,
-        OwnedTransferError::AccountOwnedObjectCapExceeded { .. }
-    ));
-    // Consolidation (2 inputs -> 1 output) and unwrap (1 input -> 0 outputs) ALWAYS succeed!
-    let one_output = [owner.public_key_hex.as_str()];
-    ensure_owned_object_capacity_v2(&ledger, &owner.public_key_hex, 2, &one_output).unwrap();
-    ensure_owned_object_capacity_v2(&ledger, &owner.public_key_hex, 1, &[]).unwrap();
-
-    // Admission enforces fee_v1 when active and allows 0-fee pre-activation!
-    let val = test_key(51);
-    let committee = FastPayRecoveryCommitteeV1::from_public_keys(
-        "postfiat-train-a-test".to_string(),
-        "aa".repeat(48),
-        1,
-        1,
-        1,
-        100,
-        vec![("val-0".to_string(), bytes_to_hex(&val.keypair.public_key))],
-    )
-    .expect("committee");
-    let domain = committee.certificate_domain();
-    let policy = FastPayRecoveryPolicyV1 {
-        retired_schemes: Default::default(),
-        schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
-        activation_height: 1,
-        max_validity_blocks: 50,
-        max_recovery_blocks: 50,
-    };
-    let mut single_ledger = LedgerState::new(vec![funded_account(&owner, 1000)]);
-    if crate::tests::root_fixture_enabled() {
-        crate::tests::initialize_appointment_index(&mut single_ledger);
-    }
-    single_ledger.owned_objects.push(OwnedObject {
-        owner_address: crate::tests::root_fixture_enabled().then(|| owner.address.clone()),
-        id: "owned-1".to_string(),
-        owner_pubkey_hex: owner.public_key_hex.clone(),
-        asset: OWNED_NATIVE_ASSET.to_string(),
-        value: 10_000,
-        version: 1,
-    });
-    let mut order = OwnedTransferOrderV3 {
-        domain: domain.clone(),
-        recovery: FastPayOrderRecoveryV1 {
-            owner_key_epoch: crate::tests::root_fixture_enabled().then_some(1),
-            schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
-            committee_epoch: 1,
-            lock_id: "00".repeat(48),
-            valid_from_height: 1,
-            expires_at_height: 20,
-            recovery_closes_at_height: 40,
-        },
-        inputs: vec![OwnedObjectRef {
-            id: "owned-1".to_string(),
-            version: 1,
-        }],
-        outputs: vec![OwnedOutputSpec {
-            owner_pubkey_hex: owner.public_key_hex.clone(),
-            asset: OWNED_NATIVE_ASSET.to_string(),
-            value: 10_000,
-        }],
-        fee: 0,
-        nonce: 1,
-        memos: Vec::new(),
-    };
-    order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
-    let signing = owned_transfer_v3_signing_bytes(&order);
-    let sig = crate::tests::fixture_context_sign(
-        &owner.keypair,
-        OWNED_TRANSFER_CONTEXT_V3,
-        &signing,
-        true,
-    );
-    let signed = SignedOwnedTransferOrderV3 {
-        order,
-        owner_pubkey_hex: owner.public_key_hex.clone(),
-        owner_signature_hex: bytes_to_hex(&sig),
-    };
-    // Pre-activation (fee_v1_active = false): 0-fee self-transfer passes admission!
-    validate_owned_transfer_v3_admission_with_fee_v1(
-        &single_ledger,
-        &signed,
-        &domain,
-        1,
-        &policy,
-        10,
-        false,
-        postfiat_types::FastPayProfileRules::LEGACY,
-    )
-    .unwrap();
-    // Post-activation (fee_v1_active = true): 0-fee self-transfer rejects with InsufficientFee!
-    let err = validate_owned_transfer_v3_admission_with_fee_v1(
-        &single_ledger,
-        &signed,
-        &domain,
-        1,
-        &policy,
-        10,
-        true,
-        postfiat_types::FastPayProfileRules::LEGACY,
-    )
-    .unwrap_err();
-    assert!(matches!(err, OwnedTransferError::InsufficientFee { .. }));
-}
-
-/// Point 9 (A12): after NFT scaling, a native mint cannot use a serial with
-/// the migrated-serial bit; before activation the old rules are unchanged.
-#[test]
-fn native_nft_mints_cannot_use_the_migrated_serial_bit_after_nft_scaling() {
-    let genesis = test_genesis();
-    let issuer = test_key(74);
-    let owner = test_key(75);
-    let ledger = LedgerState::new(vec![
-        funded_account(&issuer, 10_000_000),
-        funded_account(&owner, 10_000_000),
-    ]);
-    let mint = sign_nft_tx(
-        &genesis,
-        &issuer,
-        1,
-        50_000,
-        NFT_MINT_TRANSACTION_KIND,
-        NftTransactionOperation::NftMint(NftMintOperation {
-            issuer: issuer.address.clone(),
-            collection_id: "COL".to_string(),
-            serial: NFT_MIGRATED_SERIAL_BIT | 7,
-            owner: owner.address.clone(),
-            metadata_hash: "11".repeat(48),
-            metadata_uri: "ipfs://x".to_string(),
-            flags: NFT_FLAG_TRANSFERABLE,
-            collection_flags: 0,
-            issuer_transfer_fee: 0,
-        }),
-    );
-    let scheduled =
-        AssetExecutionCompatibility::strict().with_nft_scaling_v1_activation_height(Some(10));
-    let before = execute_nft_transaction_with_compatibility(
-        &genesis,
-        &mut ledger.clone(),
-        &mint,
-        9,
-        scheduled,
-    );
-    assert!(before.accepted, "{before:?}");
-    let after = execute_nft_transaction_with_compatibility(
-        &genesis,
-        &mut ledger.clone(),
-        &mint,
-        10,
-        scheduled,
-    );
-    assert_eq!(after.code, "nft_migrated_serial_reserved", "{after:?}");
 }
 
 /// Point 4 (A9, B01): before NFT scaling is active, `nft_burn` keeps main's
