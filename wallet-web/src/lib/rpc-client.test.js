@@ -530,7 +530,10 @@ test('FastPay requests all signed fence answers for exactly the saved lock', asy
   assert.deepEqual(await rpc.ownedFenceStatus(lock_id), { method: 'owned_fence_status', params: { lock_id } });
 });
 
-test('an ambiguous vote transport failure cannot be hidden by a later pre-lock refusal', async () => {
+test('an ambiguous vote transport failure cannot be hidden by a later pre-lock refusal', async t => {
+  const previousWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = { OPEN: 1 };
+  t.after(() => { globalThis.WebSocket = previousWebSocket; });
   const client = new RpcClient('ws://127.0.0.1:18793');
   let count = 0;
   client.connect = async () => {};
