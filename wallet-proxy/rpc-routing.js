@@ -3490,27 +3490,34 @@ wss } = runtime;
         refreshHeight: committee => waitForFastpayConvergedGroup(RPC_FLEET, {
             committee, freshHeight: true, forceHeightRefresh: true,
         }),
-        async submit(id, fastlane_primary_json, majority) {
+        async submit(id, fastlane_primary_json, majority, validateReceipt) {
             // The expected proposer may itself be silent. Use a responder from the fresh tip.
             const proposer = preferredNextProposerEndpoint(RPC_FLEET);
-            const preferred = majority.find(entry => entry.endpoint === proposer) || majority[0];
             // A finality connection stays occupied until a block commits. Fill
             // spare lanes on this same tip before queuing behind that block.
-            const available = ({ endpoint }) => {
+            const available = majority.filter(({ endpoint }) => {
                 const gate = mempoolSubmitGates.get(endpointAddressKey(endpoint));
                 return !gate || (!gate.plainRunning && !gate.waiting.length
                     && gate.finalityRunning < FINALITY_CONNECTIONS_PER_VALIDATOR);
-            };
-            const target = available(preferred) ? preferred : majority.find(available);
-            if (!target) throw upstreamBusyError('FastPay recovery finality lanes occupied');
+            });
+            if (!available.length) throw upstreamBusyError('FastPay recovery finality lanes occupied');
+            const first = available.find(({ endpoint }) => endpoint === proposer) || available[0];
+            const second = available.find(({ endpoint }) => endpoint.validatorId !== first.endpoint.validatorId
+                && validatorAddressKey(endpoint) !== validatorAddressKey(first.endpoint));
             // A height-specific filing can be stale long before the ordinary
             // finality timeout. Release the socket, then reconcile on a fresh tip.
             const timeout = Math.min(runtime.FINALITY_TCP_TIMEOUT_MS ?? TCP_TIMEOUT_MS, 8 * recoveryItemMs);
-            const { line } = await rpcForwardLine({
+            const request = {
                 version: 'postfiat-local-rpc-v1', id: `proxy-recovery-${id}`,
                 method: 'mempool_submit_fastlane_primary_finality', params: { fastlane_primary_json },
-            }, timeout, FINALITY_UPSTREAM_CHANNEL, target.endpoint);
-            return parseJsonPreservingUnsafeIntegers(line);
+            };
+            // Pin each copy to its own validator. Ordinary forwarding could fail
+            // over to the other copy's endpoint or a different tip. Each RPC
+            // keeps its gate until it settles, even after the first valid receipt.
+            const targets = second ? [first, second] : [first];
+            return Promise.any(targets.map(({ endpoint }) =>
+                rpcTcpRequest(endpoint.host, endpoint.port, request, timeout, FINALITY_UPSTREAM_CHANNEL)
+                    .then(validateReceipt)));
         },
     });
 
@@ -3921,7 +3928,7 @@ wss } = runtime;
                 }
                 // Decisions target one block. Bound even calls that outlive their
                 // worker, and rotate the batch so a stale height cannot pin the head.
-                const slots = Math.min(4, FINALITY_CONNECTIONS_PER_VALIDATOR) - confirming;
+                const slots = Math.min(3, FINALITY_CONNECTIONS_PER_VALIDATOR) - confirming;
                 for (let i = 0; i < Math.min(slots, confirmations.length); i++) {
                     pending.push(confirmations[nextConfirmation++ % confirmations.length]);
                 }

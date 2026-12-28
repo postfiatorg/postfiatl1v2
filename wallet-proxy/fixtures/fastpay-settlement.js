@@ -62,8 +62,6 @@ async function run() {
   const launch = (name, resume = false) => start(process.execPath,
     [__filename, root, base, name, ...(resume ? ['resume'] : [])], {
       RPC_FLEET: fleet, FASTPAY_CERTIFY_ENABLED: 'true', FASTPAY_CERTIFICATE_OUTBOX_PATH: box(name),
-      // One connection per worker and one local validator poll before yielding.
-      WALLET_PROXY_FINALITY_CONNECTIONS_PER_VALIDATOR: '12', FASTPAY_RECOVERY_ITEM_TIMEOUT_MS: '3000',
     });
   async function stop(child) {
     children.delete(child);
@@ -72,9 +70,17 @@ async function run() {
     child.kill('SIGKILL');
     await exit;
   }
+  // Measure from durable handoff. Sample validator 0's tip on each driver
+  // poll and pair those observations with the heights in its final ledger.
+  let admittedAt;
+  const observedMs = new Map();
   function healthy() {
     for (const child of children) {
       assert(child.exitCode === null && child.signalCode === null, 'child exited: ' + child.spawnargs[1]);
+    }
+    if (admittedAt !== undefined) {
+      const tip = read(join(root, seats[0], 'chain_tip.json')).height;
+      if (!observedMs.has(tip)) observedMs.set(tip, Math.round(performance.now() - admittedAt));
     }
     return true;
   }
@@ -95,10 +101,12 @@ async function run() {
     const proxies = names.map(name => launch(name));
     await until(() => healthy() && names.every(name => fs.existsSync(box(name))
       && read(box(name)).records.length === (name === 'burst' ? 40 : 1)), 'durable outboxes');
+    admittedAt = performance.now();
     fs.writeFileSync(join(root, 'admitted'), '');
     const revealed = name => read(box(name)).records.some(r => r.status === 'revealed');
     await until(() => healthy() && revealed('restart'), 'restart reveal');
     await stop(proxies[1]);
+    assert.equal(proxies[1].signalCode, 'SIGKILL');
     const stopped = height();
     console.log('proxy killed after reveal at height', stopped);
     await until(() => healthy() && Math.min(...heights()) >= stopped + 2, 'two blocks offline');
@@ -120,7 +128,17 @@ async function run() {
       return archived.length === (name === 'burst' ? 40 : 1);
     }), 'all confirmations');
     assert.equal(read(box('first')).archived[0].certificate_id, read(box('second')).archived[0].certificate_id);
-    console.log('All five proxy outboxes confirmed at height', height());
+    console.log('All five proxy outboxes confirmed at height', height(), 'after', Math.round(performance.now() - admittedAt), 'ms');
+    const ledger = () => read(join(root, seats[0], 'ledger.json'));
+    await until(() => healthy() && ledger().fastpay_version_fences?.length === certificates.length, 'validator 0 settlements');
+    const fences = ledger().fastpay_version_fences;
+    for (const [label, records, field] of [['reveals', reveals, 'revealed_at_height'], ['confirmations', fences, 'decided_at_height']]) {
+      const counts = new Map();
+      for (const record of records) counts.set(record[field], (counts.get(record[field]) || 0) + 1);
+      for (const block of [...counts.keys()].sort((a, b) => a - b)) {
+        console.log(label, counts.get(block), 'block', block, 'observed_ms', observedMs.get(block));
+      }
+    }
   } finally {
     await Promise.all([...children].map(stop));
   }

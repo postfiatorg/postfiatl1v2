@@ -226,8 +226,8 @@ function createRecovery({ box, request, submit, fleet, refreshHeight }) {
     if (knownReveal && pastMargin && status === 'open_or_unknown') return retirePruned();
     if (knownReveal && !atClose) return replay;
     const last = blockHeight(previous.tip_height);
-    if (previous.attempted !== false && previous.code !== 'rpc_finality_submit_busy'
-        && last !== null && last >= tip) return replay;
+    if (last !== null && (last > tip || (last === tip
+        && ['submitted', 'submitting', 'revealed'].includes(previous.status)))) return replay;
 
     const revealed = knownReveal || status === 'certificate_revealed';
     if (!atClose && revealed) {
@@ -270,10 +270,16 @@ function createRecovery({ box, request, submit, fleet, refreshHeight }) {
       const json = await filing({ ...ctx, tip, majority }, action);
       if (admitted) box.markReveal(id, { ...attempt, status: 'submitting' });
       sending = true;
-      outcome = { ...attempt, ...filingReceipt(await submit(id, json, majority), action) };
-    } catch (error) {
+      const receipt = await submit(id, json, majority, reply => filingReceipt(reply, action));
+      outcome = { ...attempt, ...receipt };
+    } catch (failure) {
+      // Promise.any reports both failures. Count a chain refusal once, and
+      // reconcile a possibly written request even if its peer was busy.
+      const errors = failure instanceof AggregateError ? failure.errors : [failure];
+      const sent = e => !e.beforeWrite && !['rpc_finality_submit_busy', 'rpc_upstream_busy'].includes(e.transportClass || e.code);
+      const error = errors.find(e => e.refused) || errors.find(sent) || errors[0];
       const code = String(error?.transportClass || error?.code || 'reveal_unavailable').slice(0, 96);
-      const attempted = sending && !error.beforeWrite && !['rpc_finality_submit_busy', 'rpc_upstream_busy'].includes(code);
+      const attempted = sending && sent(error);
       if (knownReveal && pastMargin && status === null && attempted && error.refused) {
         return retirePruned();
       }
