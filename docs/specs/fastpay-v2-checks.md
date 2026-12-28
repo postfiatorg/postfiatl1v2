@@ -51,5 +51,5 @@ assert certificate(order(64, 8, memos=4, memo_bytes=512, chain_id=64), owner=297
 by_bytes, by_work = 2_000_000 // 56582, 4096 // (5 + 128)
 assert (by_bytes, by_work, 10 * min(by_bytes, by_work)) == (35, 30, 300)
 assert 2_000_000 // 28075 == 71 and 71 * 6 <= 4096
-assert (ceil(300 / 71), ceil(5 * 300 / 71), ceil(5 * 300 / 30)) == (5, 22, 50)   # blocks of a closing
+assert (ceil(300 / 71), 5 * ceil(300 / 71), 5 * ceil(300 / 30)) == (5, 25, 50)   # blocks of a closing
 ```
