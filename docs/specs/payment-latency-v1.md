@@ -2,7 +2,7 @@
 
 ## 1. Scope, guarantees and trust boundaries
 
-**When can a wallet say the payment is final?** Collect a committee certificate, verify it and wait for the proxy to put it on durable storage. Show **Final (certified)** then. Keep both the recipient's funds and the sender's change unavailable until verified apply quorum. Show **Spendable** only once that quorum and existing spend eligibility checks hold. Use the same durable boundary for HTTP 402 certificate mode. Keep ordinary transfers on certified blocks.
+**When can a wallet say the payment is final?** Show **Pending** when the proxy stores the certificate durably or files a recovery reveal. Show **Final** only after verifying the signed apply quorum with `certificate_final: true` under W3, or after the chain confirms the payment. Show **Cancelled**, **Expired** and **Retired** separately. Keep both the recipient's funds and the sender's change unavailable until verified apply quorum. Show **Spendable** only once that quorum and existing spend eligibility checks hold. Use the same durable boundary for HTTP 402 certificate mode. Keep ordinary transfers on certified blocks.
 
 This is the **postfiatl1v2** specification and local implementation contract. No deployment or release pass is asserted. The browser owns signing and independent receipt verification. The proxy owns delivery. The active registry and validators determine authority. Trust the configured validator fleet for majority agreement on registry data and the authenticated proxy for its disk receipt. One proxy disk survives process failure, not permanent media loss. Preserve the original certificate in the wallet until delivery.
 

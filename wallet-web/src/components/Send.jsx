@@ -12,8 +12,8 @@ import {
   rpcErrorMessage,
   stringifyRpcJson,
 } from '../lib/rpc-client.js';
-import { resolveFastpayRecipientPublicKey } from '../lib/fastpay.js';
-import { saveFastPayRecovery } from '../lib/fastpay-recovery-store.js';
+import { fastPayStatusLabel, resolveFastpayRecipientPublicKey } from '../lib/fastpay.js';
+import { useFastPayRecovery } from './FastPayRecovery.jsx';
 import { createFastpayInventory } from '../lib/fastpay-inventory.js';
 
 export default function Send({ markets = [], rpc, txBuilder, backupJson, address, publicKeyHex, initialSource = 'account', onToast, chainCapabilities, liveSnapshot = null, walletFeedStatus = null, visible = true }) {
@@ -229,6 +229,22 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
     }
   };
 
+  const recovery = useFastPayRecovery(publicKeyHex, chainCapabilities?.read_only ? null : txBuilder, fetchAccountBalance);
+
+  function retainFastPay(pending) {
+    invalidateQuote();
+    setAmt('');
+    recovery.retain(pending);
+  }
+
+  function showFastPayStatus(operation, result) {
+    const label = fastPayStatusLabel(result.status);
+    const message = `FastPay ${operation} ${label}`;
+    recovery.setNotice(label === 'final' ? '' : message);
+    if (label === 'final') setSuccess(message);
+    onToast(message);
+  }
+
   const handleUnwrap = async () => {
     setError('');
     setSuccess('');
@@ -263,15 +279,15 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         validators,
         reviewedQuote,
       );
-      setSuccess(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'} for ${formatBalance(unwrapAmt)} PFT to Account. ${result.votes?.length || 0} validator votes collected.`);
-      onToast(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'}`);
+      showFastPayStatus('unwrap', result);
       setAmt('');
       await Promise.allSettled([
         fetchFastpayBalance({ showLoading: false }),
         fetchAccountBalance(),
       ]);
     } catch (e) {
-      setError('Unwrap error: ' + e.message);
+      if (e?.code === 'fastpay_recovery_pending' && e.recovery) retainFastPay(e.recovery);
+      else setError('Unwrap error: ' + e.message);
     } finally {
       setFastpayRefreshing(false);
       setBusy(false);
@@ -410,8 +426,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
           quote.fields,
         );
 
-        setSuccess(`FastPay transfer ${result.status === 'finalized' ? 'finalized' : 'submitted'}. ${result.votes?.length || 0} validator votes collected.`);
-        onToast(`FastPay transfer ${result.status === 'finalized' ? 'finalized' : 'submitted'}`);
+        showFastPayStatus('transfer', result);
       } else if (quote._isAsset) {
         result = await txBuilder.sendAssetTransfer(backupJson, address, { operation: quote._operation, reviewedQuote: quote.fields });
 
@@ -454,12 +469,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
       fetchFastpayBalance().catch(() => {});
     } catch (e) {
       if (e?.code === 'fastpay_recovery_pending' && e.recovery && publicKeyHex) {
-        try {
-          saveFastPayRecovery(window.localStorage, publicKeyHex, e.recovery);
-          setError(`FastPay recovery pending: ${e.message}. The signed recovery record is saved locally; use Recovery on the wallet home screen. Do not resend.`);
-        } catch (storageError) {
-          setError(`FastPay recovery pending: ${e.message}. Recovery record could not be saved: ${storageError.message}. Do not resend.`);
-        }
+        retainFastPay(e.recovery);
       } else {
         setError('Send failed: ' + e.message);
       }
@@ -530,6 +540,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
           <div className="pf-warning">This wallet is in view-only mode; sending is disabled.</div>
         )}
         {accountError && <div className="pf-error">{accountError}</div>}
+        {recovery.notices}
 
         <div className="pf-two">
           <div onChangeCapture={invalidateQuote} style={{ display: 'grid', gap: 16 }}>

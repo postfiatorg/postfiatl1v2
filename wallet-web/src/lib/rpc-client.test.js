@@ -499,3 +499,26 @@ test('parseRpcJson preserves > MAX_SAFE_INTEGER 100B PFT integers without roundi
   );
   assert.equal(parseRpcJson(encoded).params.amount, '99999999999999999');
 });
+
+test('W3 transport retry drops the early flag and keeps the same certificate', async t => {
+  const previousWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = { OPEN: 1 };
+  t.after(() => { globalThis.WebSocket = previousWebSocket; });
+  const client = new RpcClient('ws://127.0.0.1:18793');
+  const sent = [];
+  client.connect = async () => {};
+  client.ws = { readyState: 1, send: raw => {
+    const { id, params } = JSON.parse(raw);
+    sent.push(params);
+    const request = client.pending.get(id);
+    clearTimeout(request.timeout);
+    client.pending.delete(id);
+    if (sent.length === 1) request.reject(new Error('response lost'));
+    else request.resolve({ ok: true });
+  } };
+  await client.ownedApplyV3('same bytes', true);
+  assert.deepEqual(sent, [
+    { cert_json: 'same bytes', return_on_durable_enqueue: true },
+    { cert_json: 'same bytes' },
+  ]);
+});

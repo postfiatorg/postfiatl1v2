@@ -156,10 +156,13 @@ function createReviewedSigner(network) {
     }
     requireAtoms(order.fee, quote.fee, 'FastPay fee');
     const orderJson = stringifyRpcJson(order);
+    // durable_enqueue is a proxy transport option. The WASM capability type
+    // rejects unknown fields. Keep the reviewed snapshot intact for delivery.
+    const { durable_enqueue, ...chainCapabilities } = capabilities ?? {};
     if (kind === 'unwrap') {
       requireAtoms(order.amount, quote.amount, 'Unwrap amount');
       if (order.to_address !== quote.to) throw new Error('Unwrap recipient differs from review');
-      return capabilities ? wasm.wallet_sign_owned_unwrap_v3(backup, orderJson, stringifyRpcJson(capabilities))
+      return capabilities ? wasm.wallet_sign_owned_unwrap_v3(backup, orderJson, stringifyRpcJson(chainCapabilities))
         : wasm.wallet_sign_owned_unwrap(backup, orderJson);
     }
     if (kind === 'owned_transfer') {
@@ -167,7 +170,7 @@ function createReviewedSigner(network) {
         || order.outputs.some(output => output.asset !== 'PFT')) throw new Error('FastPay change differs from the reviewed order');
       requireAtoms(order.outputs[0].value, quote.amount, 'FastPay amount');
       if (order.outputs[0].owner_pubkey_hex !== quote.to) throw new Error('FastPay recipient differs from review');
-      return capabilities ? wasm.wallet_sign_owned_transfer_v3(backup, orderJson, stringifyRpcJson(capabilities))
+      return capabilities ? wasm.wallet_sign_owned_transfer_v3(backup, orderJson, stringifyRpcJson(chainCapabilities))
         : wasm.wallet_sign_owned_transfer(backup, orderJson);
     }
     throw new Error('Unknown reviewed signing operation');

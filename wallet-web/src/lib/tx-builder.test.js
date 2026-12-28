@@ -1,3 +1,4 @@
+import { saveFastPayRecovery, loadFastPayRecoveries } from './fastpay-recovery-store.js';
 import { snapshotQuote } from './quote-review.js';
 import { CHAIN_ID, GENESIS_HASH } from './utils.js';
 import assert from 'node:assert/strict';
@@ -14,7 +15,7 @@ import {
   encodePaymentMemoFields,
   fastPayBftQuorum,
 } from './tx-builder.js';
-import { OWNED_OBJECTS_MAX_RESTARTS, fetchOwnedObjectsSnapshot, parseRpcJson } from './rpc-client.js';
+import { OWNED_OBJECTS_MAX_RESTARTS, fetchOwnedObjectsSnapshot, parseRpcJson, parseRpcJsonWithBigInts, RpcClient } from './rpc-client.js';
 
 const quote = {
   chain_id: CHAIN_ID,
@@ -1198,6 +1199,7 @@ test('sendOwnedTransfer v3 requires a cryptographic quorum of durable apply ackn
       return {
         ok: true,
         result: {
+          certificate_final: true,
           validators: FASTPAY_V3_VALIDATORS.slice(0, 3).map(validator => ({
             validator_id: validator.node_id,
             ok: true,
@@ -1265,6 +1267,7 @@ test('sendOwnedTransfer v3 reports recovery pending instead of success below aut
       return {
         ok: true,
         result: {
+          certificate_final: true,
           validators: FASTPAY_V3_VALIDATORS.slice(0, 2).map(validator => ({
             validator_id: validator.node_id,
             ok: true,
@@ -1298,6 +1301,199 @@ test('sendOwnedTransfer v3 reports recovery pending instead of success below aut
     error => error?.code === 'fastpay_recovery_pending'
       && error?.recovery?.certificate?.order?.recovery?.lock_id === lockId,
   );
+});
+
+function fastPayDelivery({ unwrap = false, durable = false } = {}) {
+  const { domain, committee_epoch, quorum } = FASTPAY_V3_CAPABILITIES;
+  const lock_id = '1'.repeat(96);
+  const digest = '2'.repeat(96);
+  const calls = [];
+  const replies = [];
+  const rpc = new RpcClient('ws://127.0.0.1:18793');
+  const committee = { committee_epoch, registry_root: domain.registry_id, validators: FASTPAY_V3_VALIDATORS, quorum };
+  rpc.call = async (method, params) => {
+    calls.push({ method, params });
+    switch (method) {
+      case 'owned_recovery_capabilities':
+        return { ok: true, result: { ...FASTPAY_V3_CAPABILITIES, durable_enqueue: durable } };
+      case 'fastpay_recovery_committee':
+        return { ok: true, result: { committee } };
+      case 'owned_sign_v3':
+      case 'owned_unwrap_sign_v3':
+        return { ok: true, result: { validator_id: params.validator_id, signature_hex: 'vote' } };
+      case 'owned_apply_v3':
+      case 'owned_unwrap_apply_v3':
+        return replies.shift();
+      default: throw new Error('Unexpected RPC ' + method);
+    }
+  };
+  const sign = (_, json) => {
+    calls.push({ method: 'sign' });
+    return { order: parseRpcJsonWithBigInts(json), owner_pubkey_hex: 'owner', owner_signature_hex: 'signature' };
+  };
+  const builder = new TxBuilder(rpc, () => ({
+    wallet_fastpay_transfer_lock_id: () => lock_id,
+    wallet_fastpay_unwrap_lock_id: () => lock_id,
+    wallet_sign_owned_transfer_v3: sign,
+    wallet_sign_owned_unwrap_v3: sign,
+    wallet_fastpay_transfer_certificate_digest: () => digest,
+    wallet_fastpay_unwrap_certificate_digest: () => digest,
+    wallet_verify_fastpay_apply_ack: json => JSON.parse(json).signature_hex === 'valid',
+  }));
+  const acks = FASTPAY_V3_VALIDATORS.slice(0, quorum).map(({ node_id }) => ({
+    schema: 'postfiat-fastpay-apply-ack-v1', domain: { registry_id: domain.registry_id, ...domain },
+    committee_epoch, lock_id, validator_id: node_id,
+    certificate_digest: digest, order_digest: '3'.repeat(96), terminal_state_digest: '4'.repeat(96), signature_hex: 'valid',
+  }));
+  const direct = {
+    schema: 'postfiat-fastpay-certificate-finality-v1', certificate_final: true,
+    certificate_quorum: quorum, apply_acknowledgements: acks, committee_epoch,
+    method: unwrap ? 'owned_unwrap_apply_v3' : 'owned_apply_v3',
+  };
+  const send = async () => {
+    const quote = await builder.quoteOwned(unwrap ? 'unwrap' : 'owned_transfer', 'recipient', 1, 0, 'owner');
+    const inputs = [{ id: 'input', version: 1, asset: 'PFT', value: 50_000_000_000_000_001n }];
+    return builder[unwrap ? 'unwrapOwnedTransfer' : 'sendOwnedTransfer'](
+      'fixture', 'owner', inputs, 'recipient', 1, 0, FASTPAY_V3_VALIDATORS, snapshotQuote(quote),
+    );
+  };
+  return { builder, calls, replies, send, acks, direct, committee };
+}
+
+const custody = {
+  schema: 'postfiat-fastpay-durable-certificate-v1', durable: true, durable_enqueued: true,
+  apply_pending: false, applied_final: true, finality_status: 'applied',
+};
+
+function recoveryResponse(status) {
+  const fields = { status, reveal_status: status, certificate_final: false, applied_final: status === 'confirmed' };
+  return status === 'confirmed'
+    ? { ok: true, result: { ...fields, settled: true, finality_status: status, apply_acknowledgements: [] } }
+    : { ok: false, error: { ...fields, code: 'fastpay_recovery_' + status } };
+}
+
+for (const unwrap of [false, true]) {
+  const operation = unwrap ? 'unwrap' : 'transfer';
+  test(`W3 ${operation} verifies the proxy's signed apply_acknowledgements before reporting final`, async () => {
+    const { send, replies, direct, calls } = fastPayDelivery({ unwrap });
+    replies.push({ ok: true, result: direct });
+    const result = await send();
+    assert.equal(result.status, 'finalized');
+    assert.equal(result.acknowledgements.length, 3);
+    assert.deepEqual(Object.keys(calls.at(-1).params), ['cert_json']);
+  });
+
+  test(`W3 ${operation} replays identical cert_json through pending recovery and reload without signing again`, async () => {
+    const { builder, calls, replies, send, direct } = fastPayDelivery({ unwrap, durable: true });
+    replies.push(unwrap ? recoveryResponse('pending') : { ok: true, result: custody },
+      ...['pending', 'revealed', 'unfiled', 'awaiting_decision'].map(recoveryResponse),
+      { ok: false, error: { code: 'rpc_timeout' } }, { ok: true, result: direct });
+    let raw;
+    const storage = { getItem: () => raw, setItem: (_, value) => { raw = value; } };
+    await assert.rejects(send(), error => {
+      assert.ok(error instanceof FastPayRecoveryPendingError);
+      saveFastPayRecovery(storage, 'owner', error.recovery);
+      return true;
+    });
+    const [{ pending }] = loadFastPayRecoveries(storage, 'owner');
+    const first = calls.at(-1).params;
+    assert.equal(first.return_on_durable_enqueue, unwrap ? undefined : true);
+    while (replies.length > 1) {
+      assert.equal((await builder.recoverFastPay(pending)).status, 'pending');
+    }
+    assert.equal((await builder.recoverFastPay(pending)).status, 'finalized');
+    const applies = calls.filter(c => c.method === direct.method);
+    assert.equal(applies.length, 7);
+    for (const retry of applies.slice(1)) assert.deepEqual(retry.params, { cert_json: first.cert_json });
+    assert.equal(calls.filter(c => c.method === 'sign').length, 1);
+    assert.equal(calls.filter(c => c.method.endsWith('_sign_v3')).length, 4);
+  });
+}
+
+test('W3 even a full row quorum cannot finalize custody, undecided recovery, or a missing or nonboolean flag', async () => {
+  for (const fields of [
+    {}, { certificate_final: 'true' }, { certificate_final: false }, custody,
+    { durable_enqueued: true }, { schema: custody.schema },
+    ...['pending', 'revealed', 'unfiled', 'awaiting_decision'].map(status => ({ status, certificate_final: false })),
+  ]) {
+    const { send, replies, acks } = fastPayDelivery();
+    const validators = acks.map(result => ({
+      validator_id: result.validator_id, ok: true, result: { ...result, domain: FASTPAY_V3_CAPABILITIES.domain },
+    }));
+    replies.push({ ok: true, result: { ...fields, validators } });
+    await assert.rejects(send(), FastPayRecoveryPendingError, JSON.stringify(fields));
+  }
+});
+
+test('W3 a proxy final flag cannot replace distinct matching signatures or the original committee on replay', async () => {
+  const { send, replies, acks, direct, builder, committee } = fastPayDelivery();
+  for (const bad of [acks[0], { signature_hex: 'bad' }, { terminal_state_digest: 'other' }, { certificate_digest: 'other' }]) {
+    replies.push({ ok: true, result: { ...direct, apply_acknowledgements: [acks[0], acks[1], { ...acks[2], ...bad }] } });
+    let pending;
+    await assert.rejects(send(), error => {
+      pending = error.recovery;
+      return error instanceof FastPayRecoveryPendingError;
+    });
+    committee.registry_root = '5'.repeat(96);
+    replies.push({ ok: true, result: direct });
+    assert.equal((await builder.recoverFastPay(pending)).status, 'pending');
+  }
+});
+
+for (const status of ['confirmed', 'cancelled', 'expired', 'retired']) {
+  test(`W3 ${status} is distinct on first apply, proxy replay and chain status`, async () => {
+    const { send, replies, builder } = fastPayDelivery();
+    replies.push(recoveryResponse(status), recoveryResponse(status));
+    const result = await send();
+    assert.equal(result.status, status);
+    assert.equal((await builder.recoverFastPay({ certificate: result.cert })).status, status);
+    const chain = new TxBuilder({
+      ownedRecoveryCapabilities: async () => ({ ok: true, result: FASTPAY_V3_CAPABILITIES }),
+      ownedRecoveryStatus: async () => ({ ok: true, result: { status } }),
+    });
+    assert.equal((await chain.recoverFastPay({ certificate: result.cert })).status, status);
+  });
+}
+
+test('W3 chain reads keep unsettled recoveries pending without filing a second reveal', async () => {
+  for (const status of ['pending', 'revealed', 'unfiled', 'awaiting_decision']) {
+    const builder = new TxBuilder({
+      ownedRecoveryCapabilities: async () => ({ ok: true, result: { ...FASTPAY_V3_CAPABILITIES, current_height: 115 } }),
+      ownedRecoveryStatus: async () => ({ ok: true, result: { status } }),
+      submitFastlanePrimary: async () => assert.fail('should wait on the existing recovery'),
+    }, () => ({}));
+    const certificate = { order: { recovery: { lock_id: 'lock', expires_at_height: 110, recovery_closes_at_height: 120 } } };
+    assert.equal((await builder.recoverFastPay({ certificate })).status, 'pending');
+  }
+});
+
+test('W3 a confirmation for a different lock cannot settle a pending payment', async () => {
+  const builder = new TxBuilder({
+    ownedRecoveryCapabilities: async () => ({ ok: true, result: FASTPAY_V3_CAPABILITIES }),
+    ownedRecoveryStatus: async () => ({ ok: true, result: { status: 'confirmed', lock_id: 'other' } }),
+  });
+  const certificate = { order: { recovery: { lock_id: 'lock', expires_at_height: 110 } } };
+  assert.equal((await builder.recoverFastPay({ certificate })).status, 'pending');
+});
+
+test('W3 legacy transfer and unwrap preserve explicit recovery states and never infer finality from counts', async () => {
+  for (const unwrap of [false, true]) {
+    const sign = () => ({ owner_pubkey_hex: 'owner', owner_signature_hex: 'sig' });
+    const vote = async (_, validator_id) => ({ ok: true, result: { validator_id, signature_hex: 'vote' } });
+    for (const status of ['pending', 'revealed', 'confirmed', 'cancelled', 'expired', 'retired', null]) {
+      const apply = async () => status ? recoveryResponse(status) : { ok: true, result: { applied_count: 4 } };
+      const builder = new TxBuilder({
+        serverCapabilities: fastPayCapabilities, ownedSign: vote, ownedUnwrapSign: vote,
+        ownedApply: apply, ownedUnwrapApply: apply,
+      }, () => ({ wallet_sign_owned_transfer: sign, wallet_sign_owned_unwrap: sign }));
+      const quote = await builder.quoteOwned(unwrap ? 'unwrap' : 'owned_transfer', 'recipient', 1, 0, 'owner');
+      const result = await builder[unwrap ? 'unwrapOwnedTransfer' : 'sendOwnedTransfer'](
+        'fixture', 'owner', [{ id: 'object', value: 2000000, version: 1, asset: 'PFT' }],
+        'recipient', 1, 0, FASTPAY_V3_VALIDATORS, snapshotQuote(quote),
+      );
+      assert.equal(result.status, !status || status === 'revealed' ? 'pending' : status);
+    }
+  }
 });
 
 test('recoverFastPay reveals a retained quorum certificate and gates on its accepted receipt code', async () => {
@@ -2132,6 +2328,7 @@ test('unwrapOwnedTransfer v3 combines objects and requires authenticated apply q
       return {
         ok: true,
         result: {
+          certificate_final: true,
           validators: FASTPAY_V3_VALIDATORS.slice(0, 3).map(validator => ({
             validator_id: validator.node_id,
             ok: true,
@@ -2441,6 +2638,7 @@ test('sendOwnedTransfer v3 finalizes cleanly with a 6-validator, 5-quorum BFT co
       return {
         ok: true,
         result: {
+          certificate_final: true,
           validators: validators.slice(0, 5).map(validator => ({
             validator_id: validator.node_id,
             ok: true,
@@ -2976,6 +3174,7 @@ test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_I
       return {
         ok: true,
         result: {
+          certificate_final: true,
           validators: FASTPAY_V3_VALIDATORS.map(v => v3Ack(v.node_id, '1'.repeat(96), '2'.repeat(96))),
         },
       };
@@ -2987,6 +3186,7 @@ test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_I
       return {
         ok: true,
         result: {
+          certificate_final: true,
           validators: FASTPAY_V3_VALIDATORS.map(v => v3Ack(v.node_id, '3'.repeat(96), '4'.repeat(96))),
         },
       };

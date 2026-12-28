@@ -163,6 +163,24 @@ export function buildTrustSetOperation({ account, issuer, assetId, limit } = {})
   };
 }
 
+function fastPayRecoveryStatus(response) {
+  const result = response?.ok === true ? response.result : response?.error;
+  if (result?.schema === 'postfiat-fastpay-durable-certificate-v1' || result?.durable_enqueued === true) {
+    return 'pending';
+  }
+  if (response?.ok === true && result?.status === 'confirmed') return 'confirmed';
+  if (['cancelled', 'expired', 'retired'].includes(result?.status)) return result.status;
+  if (result?.certificate_final === false
+    || ['pending', 'revealed', 'unfiled', 'awaiting_decision'].includes(result?.status)) return 'pending';
+  return null;
+}
+
+function requiresFastPayQuorum(response) {
+  // The proxy gates this flag on a fresh height with at least two blocks left.
+  return response?.ok === true && response.result?.certificate_final === true
+    && response.result.status == null && !fastPayRecoveryStatus(response);
+}
+
 export class FastPayRecoveryPendingError extends Error {
   constructor(message, recovery) {
     super(message);
@@ -384,6 +402,52 @@ export class TxBuilder {
     return { votes, failures };
   }
 
+  // A retry goes straight to apply with the retained certificate. Only the
+  // initial transfer may ask for an early custody acknowledgement (W3).
+  async #applyFastPayV3(certificate, capabilities, validatorContext) {
+    const { order } = certificate;
+    const unwrap = Object.hasOwn(order, 'to_address');
+    const certJson = stringifyRpcJson(certificate);
+    let response;
+    try {
+      response = unwrap
+        ? await this.rpc.ownedUnwrapApplyV3(certJson)
+        : await this.rpc.ownedApplyV3(certJson, capabilities?.durable_enqueue === true);
+    } catch (error) {
+      throw new FastPayRecoveryPendingError(`FastPay delivery pending: ${error.message}`, { certificate });
+    }
+    // Recovery replies use the error envelope for every state except confirmed.
+    const result = response?.ok === true ? response.result : response?.error;
+    const status = fastPayRecoveryStatus(response);
+    if (status && status !== 'pending') return { status, applyResult: result, acknowledgements: [] };
+    if (!requiresFastPayQuorum(response)) {
+      throw new FastPayRecoveryPendingError('FastPay delivery pending', { certificate });
+    }
+
+    // After a reload, verify receipts against the order's original committee,
+    // even if another epoch has since become active.
+    if (!validatorContext) {
+      const epoch = order.recovery.committee_epoch;
+      const report = await this.rpc.fastpayRecoveryCommittee(epoch);
+      const committee = report?.ok && report.result?.committee;
+      if (committee?.committee_epoch !== epoch || committee.registry_root !== order.domain.registry_id) {
+        throw new FastPayRecoveryPendingError('FastPay committee unavailable', { certificate });
+      }
+      capabilities = {
+        committee_epoch: epoch, domain: order.domain,
+        quorum: committee.quorum, validator_count: committee.validators?.length,
+      };
+      validatorContext = this.fastPayValidatorContext(committee.validators, capabilities);
+    }
+    const wasm = await this.getWasm();
+    const digest = unwrap ? wasm.wallet_fastpay_unwrap_certificate_digest(certJson)
+      : wasm.wallet_fastpay_transfer_certificate_digest(certJson);
+    const acknowledgements = this.verifyFastPayV3Apply(
+      wasm, response, certificate, digest, capabilities, validatorContext,
+    );
+    return { status: 'finalized', applyResult: result, acknowledgements };
+  }
+
   verifyFastPayV3Apply(wasm, response, certificate, certificateDigest, capabilities, validatorContext) {
     if (
       !(validatorContext?.byId instanceof Map)
@@ -393,7 +457,10 @@ export class TxBuilder {
     ) {
       throw new Error('FastPay apply verification requires a valid BFT validator quorum context');
     }
-    const rows = Array.isArray(response?.result?.validators) ? response.result.validators : [];
+    const result = response?.result;
+    const rows = Array.isArray(result?.apply_acknowledgements)
+      ? result.apply_acknowledgements.map(ack => ({ validator_id: ack?.validator_id, ok: true, result: ack }))
+      : Array.isArray(result?.validators) ? result.validators : [];
     const accepted = [];
     const seen = new Set();
     let terminalStateDigest = null;
@@ -406,7 +473,8 @@ export class TxBuilder {
       if (
         ack.validator_id !== validatorId
         || ack.schema !== 'postfiat-fastpay-apply-ack-v1'
-        || JSON.stringify(ack.domain) !== JSON.stringify(capabilities.domain)
+        || !ack.domain || Object.keys(ack.domain).length !== Object.keys(capabilities.domain).length
+        || Object.entries(capabilities.domain).some(([key, value]) => ack.domain[key] !== value)
         || Number(ack.committee_epoch) !== Number(capabilities.committee_epoch)
         || ack.lock_id !== certificate.order.recovery.lock_id
         || ack.certificate_digest !== certificateDigest
@@ -423,7 +491,7 @@ export class TxBuilder {
       orderDigest = ack.order_digest;
       accepted.push(ack);
     }
-    if (!response?.ok || accepted.length < validatorContext.quorum) {
+    if (!requiresFastPayQuorum(response) || accepted.length < validatorContext.quorum) {
       throw new FastPayRecoveryPendingError(
         `FastPay apply has ${accepted.length}/${validatorContext.quorum} authenticated durable acknowledgements`,
         {
@@ -456,6 +524,16 @@ export class TxBuilder {
     if (!signedOrder || !recovery?.lock_id) {
       throw new Error('FastPay recovery requires the locally retained signed order');
     }
+    const apply = signedOrder.operation === 'unwrap' ? this.rpc.ownedUnwrapApplyV3 : this.rpc.ownedApplyV3;
+    if (certificate && typeof apply === 'function') {
+      assertWalletNetwork(certificate.order.domain);
+      try {
+        return await this.#applyFastPayV3(certificate);
+      } catch (error) {
+        if (error instanceof FastPayRecoveryPendingError) return { status: 'pending' };
+        throw error;
+      }
+    }
     const rootProfile = recovery.owner_key_epoch != null;
     const [chain, statusResponse, chainStatusResponse] = await Promise.all([
       rootProfile
@@ -473,9 +551,9 @@ export class TxBuilder {
         : Promise.resolve(null),
     ]);
     const status = statusResponse?.ok ? statusResponse.result : null;
-    if (status?.status === 'confirmed' || status?.status === 'cancelled') {
-      return { status: status.status, recovery_status: status, receipt: null };
-    }
+    if (status?.lock_id != null && status.lock_id !== recovery.lock_id) return { status: 'pending' };
+    const outcome = fastPayRecoveryStatus(statusResponse);
+    if (outcome) return { status: outcome, recovery_status: status, receipt: null };
     if (rootProfile && !chain?.ok) throw new FastPayRecoveryPendingError(rpcErrorMessage(chain), pending);
     let compactFilings = false;
     let currentHeight = rootProfile ? 0 : Number(chain.current_height);
@@ -1119,7 +1197,8 @@ export class TxBuilder {
       // certificate that fails apply is not treated as a stale-input retry,
       // because the object may already be locked by the collected votes.
       const applyResp = await this.rpc.ownedApply(certJson);
-      if (!applyResp.ok) {
+      const status = fastPayRecoveryStatus(applyResp);
+      if (!applyResp.ok && !status) {
         const validatorDetails = Array.isArray(applyResp.error?.validators)
           ? ` (${applyResp.error.validators.slice(0, 3).map(v => `${v.validator_id || v.validatorId}: ${v.error?.message || v.error?.code || 'failed'}`).join('; ')})`
           : '';
@@ -1128,7 +1207,8 @@ export class TxBuilder {
 
       return {
         cert,
-        applyResult: applyResp.result,
+        status: status ?? 'pending',
+        applyResult: applyResp.result ?? applyResp.error,
         order,
         votes,
         input,
@@ -1237,36 +1317,11 @@ export class TxBuilder {
       owner_signature_hex: signedOrder.owner_signature_hex,
       votes,
     };
-    const certificateJson = stringifyRpcJson(certificate);
-    const certificateDigest = wasm.wallet_fastpay_transfer_certificate_digest(certificateJson);
-    let applyResponse;
-    try {
-      applyResponse = await this.rpc.ownedApplyV3(certificateJson);
-    } catch (error) {
-      throw new FastPayRecoveryPendingError(
-        `FastPay apply outcome is unknown: ${error?.message || error}`,
-        {
-          certificate,
-          signed_order: this.fastPaySignedOrderFromCertificate(certificate),
-          accepted_acknowledgements: [],
-        },
-      );
-    }
-    const acknowledgements = this.verifyFastPayV3Apply(
-      wasm,
-      applyResponse,
-      certificate,
-      certificateDigest,
-      capabilities,
-      validatorContext,
-    );
     return {
-      status: 'finalized',
+      ...await this.#applyFastPayV3(certificate, capabilities, validatorContext),
       order: signedOrder.order,
       cert: certificate,
       votes,
-      acknowledgements,
-      applyResult: applyResponse.result,
       input,
     };
   }
@@ -1465,7 +1520,8 @@ export class TxBuilder {
       };
       const certJson = stringifyRpcJson(cert);
       const applyResp = await this.rpc.ownedUnwrapApply(certJson);
-      if (!applyResp.ok) {
+      const status = fastPayRecoveryStatus(applyResp);
+      if (!applyResp.ok && !status) {
         const validatorDetails = Array.isArray(applyResp.error?.validators)
           ? ` (${applyResp.error.validators.slice(0, 3).map(v => `${v.validator_id || v.validatorId}: ${v.error?.message || v.error?.code || 'failed'}`).join('; ')})`
           : '';
@@ -1474,7 +1530,8 @@ export class TxBuilder {
 
       return {
         cert,
-        applyResult: applyResp.result,
+        status: status ?? 'pending',
+        applyResult: applyResp.result ?? applyResp.error,
         order,
         votes,
         input: inputs[0],
@@ -1586,36 +1643,11 @@ export class TxBuilder {
       owner_signature_hex: signedOrder.owner_signature_hex,
       votes,
     };
-    const certificateJson = stringifyRpcJson(certificate);
-    const certificateDigest = wasm.wallet_fastpay_unwrap_certificate_digest(certificateJson);
-    let applyResponse;
-    try {
-      applyResponse = await this.rpc.ownedUnwrapApplyV3(certificateJson);
-    } catch (error) {
-      throw new FastPayRecoveryPendingError(
-        `FastPay unwrap apply outcome is unknown: ${error?.message || error}`,
-        {
-          certificate,
-          signed_order: this.fastPaySignedOrderFromCertificate(certificate),
-          accepted_acknowledgements: [],
-        },
-      );
-    }
-    const acknowledgements = this.verifyFastPayV3Apply(
-      wasm,
-      applyResponse,
-      certificate,
-      certificateDigest,
-      capabilities,
-      validatorContext,
-    );
     return {
-      status: 'finalized',
+      ...await this.#applyFastPayV3(certificate, capabilities, validatorContext),
       order: signedOrder.order,
       cert: certificate,
       votes,
-      acknowledgements,
-      applyResult: applyResponse.result,
       input: inputs[0],
       inputs,
     };

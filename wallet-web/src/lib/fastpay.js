@@ -2,6 +2,13 @@ import { sha3_384DomainHex } from './evm.js';
 import { isValidAddress } from './utils.js';
 import { parseAccountResult } from './rpc-client.js';
 
+// Only TxBuilder can issue 'finalized', after checking the signed apply quorum.
+export function fastPayStatusLabel(status) {
+  if (['finalized', 'confirmed', 'confirmed_by_recovery'].includes(status)) return 'final';
+  if (['cancelled', 'expired', 'retired'].includes(status)) return status;
+  return 'pending';
+}
+
 export function looksLikePublicKeyHex(value) {
   const text = String(value || '').trim();
   return text.length >= 128 && text.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(text);

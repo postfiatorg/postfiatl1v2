@@ -518,6 +518,10 @@ export class RpcClient {
       }
 
       const id = `web-${++this.requestId}`;
+      // A lost reply may already have put the certificate into custody.
+      if (attempt > 0 && method === 'owned_apply_v3' && params.return_on_durable_enqueue) {
+        params = { cert_json: params.cert_json };
+      }
       const request = { version: 'postfiat-local-rpc-v1', id, method, params };
       if (this.proxyAuthToken) request.proxy_auth_token = this.proxyAuthToken;
       try {
@@ -692,8 +696,10 @@ export class RpcClient {
   async ownedSignV3(orderJson, validatorId) {
     return this.call('owned_sign_v3', { order_json: orderJson, validator_id: validatorId }, 30000);
   }
-  async ownedApplyV3(certJson) {
-    return this.call('owned_apply_v3', { cert_json: certJson }, 30000);
+  async ownedApplyV3(certJson, returnOnDurableEnqueue = false) {
+    const params = { cert_json: certJson };
+    if (returnOnDurableEnqueue === true) params.return_on_durable_enqueue = true;
+    return this.call('owned_apply_v3', params, 30000);
   }
   async ownedUnwrapSign(orderJson, validatorId) {
     return this.call('owned_unwrap_sign', { order_json: orderJson, validator_id: validatorId }, 30000);

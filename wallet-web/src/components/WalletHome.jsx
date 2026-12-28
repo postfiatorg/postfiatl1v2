@@ -11,11 +11,8 @@ import {
   pollOwnedObjectsTotal,
   rpcErrorMessage,
 } from '../lib/rpc-client.js';
-import {
-  loadFastPayRecoveries,
-  removeFastPayRecovery,
-  saveFastPayRecovery,
-} from '../lib/fastpay-recovery-store.js';
+import { fastPayStatusLabel } from '../lib/fastpay.js';
+import { useFastPayRecovery } from './FastPayRecovery.jsx';
 import { createFastpayInventory } from '../lib/fastpay-inventory.js';
 
 function formatUsdE8(value) {
@@ -45,8 +42,6 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
   const [fastpayStatus, setFastpayStatus] = useState('loading');
   const [fastpayError, setFastpayError] = useState('');
   const [fastpayRefreshing, setFastpayRefreshing] = useState(false);
-  const [fastpayRecoveries, setFastpayRecoveries] = useState([]);
-  const [fastpayRecoveryBusy, setFastpayRecoveryBusy] = useState('');
   const [assets, setAssets] = useState([]);
   const [navByAssetId, setNavByAssetId] = useState({});
   const [refreshing, setRefreshing] = useState(false);
@@ -81,20 +76,6 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     fastpayInventory.attach();
     return () => fastpayInventory.dispose();
   }, [fastpayInventory]);
-
-  const refreshFastpayRecoveries = useCallback(() => {
-    if (!publicKeyHex || typeof window === 'undefined') {
-      setFastpayRecoveries([]);
-      return;
-    }
-    try {
-      setFastpayRecoveries(loadFastPayRecoveries(window.localStorage, publicKeyHex));
-    } catch (error) {
-      setFastpayError(`FastPay recovery store is unreadable: ${error.message}`);
-    }
-  }, [publicKeyHex]);
-
-  useEffect(() => refreshFastpayRecoveries(), [refreshFastpayRecoveries]);
 
   const fetchFastpayBalance = useCallback(async ({ showLoading = true, retry = false } = {}) => {
     if (!publicKeyHex) {
@@ -331,8 +312,12 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         validators,
         reviewedQuote,
       );
-      setWrapSuccess(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'} for ${formatBalance(atoms)} PFT to Account. ${result.votes?.length || 0} validator votes collected.`);
-      onCopy(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'}`);
+      const label = fastPayStatusLabel(result.status);
+      const message = `FastPay unwrap ${label} for ${formatBalance(atoms)} PFT to Account.`;
+      recovery.setNotice(label === 'final' ? '' : message);
+      if (label === 'final') setWrapSuccess(message);
+      else closeWrap();
+      onCopy(`FastPay unwrap ${label}`);
       setWrapAmt('');
       await Promise.allSettled([
         fetchFastpayBalance({ showLoading: false }),
@@ -340,13 +325,8 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
       ]);
     } catch (e) {
       if (e?.code === 'fastpay_recovery_pending' && e.recovery) {
-        try {
-          saveFastPayRecovery(window.localStorage, publicKeyHex, e.recovery);
-          refreshFastpayRecoveries();
-          setWrapError(`FastPay recovery pending: ${e.message}. Do not resubmit; use the recovery action on this screen.`);
-        } catch (storageError) {
-          setWrapError(`FastPay recovery pending, but the record could not be saved: ${storageError.message}. Do not resubmit.`);
-        }
+        closeWrap();
+        recovery.retain(e.recovery);
       } else {
         setWrapError('Unwrap error: ' + e.message);
       }
@@ -356,27 +336,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     }
   };
 
-  const handleFastpayRecovery = async (record) => {
-    setFastpayError('');
-    setFastpayRecoveryBusy(record.lock_id);
-    try {
-      const result = await txBuilder.recoverFastPay(record.pending);
-      if (result.status === 'confirmed_by_recovery' || result.status === 'confirmed' || result.status === 'cancelled') {
-        removeFastPayRecovery(window.localStorage, record.lock_id);
-      }
-      setWrapSuccess(
-        result.status === 'certificate_revealed'
-          ? `Recovery certificate accepted. Final decision becomes available at height ${result.next_action_height}.`
-          : `FastPay recovery completed: ${result.status}. Receipt: ${result.receipt?.code || 'already finalized'}.`,
-      );
-      refreshFastpayRecoveries();
-      await Promise.allSettled([fetchFastpayBalance({ showLoading: false }), fetchAccount()]);
-    } catch (error) {
-      setFastpayError(`FastPay recovery remains pending: ${error.message}`);
-    } finally {
-      setFastpayRecoveryBusy('');
-    }
-  };
+  const recovery = useFastPayRecovery(publicKeyHex, chainCapabilities?.read_only ? null : txBuilder, fetchAccount);
 
   useEffect(() => {
     if (visible) fetchAccount();
@@ -628,25 +588,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         <div className="pf-notice">The network is still processing recent transactions.</div>
       )}
       {rpcError && <div className="pf-error">{rpcError}</div>}
-      {fastpayRecoveries.map(record => (
-        <div className="pf-card" key={record.lock_id} style={{ marginTop: 14, display: 'grid', gap: 10, borderColor: 'var(--warning)' }}>
-          <div style={{ fontSize: 14, fontWeight: 600 }}>FastPay recovery pending</div>
-          <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.5 }}>
-            This payment did not obtain a cryptographically verified apply quorum. Do not resend it.
-            The wallet retained the signed recovery record and will either confirm the certified payment or cancel the abandoned lock on chain.
-          </div>
-          <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--dim)' }}>
-            Lock {truncateMiddle(record.lock_id, 18)}
-          </div>
-          <button
-            className="pf-primary"
-            onClick={() => handleFastpayRecovery(record)}
-            disabled={!!fastpayRecoveryBusy}
-          >
-            {fastpayRecoveryBusy === record.lock_id ? 'Checking recovery…' : 'Continue FastPay recovery'}
-          </button>
-        </div>
-      ))}
+      {recovery.notices}
 
       {/* most useful balances */}
       <div className="pf-stats">
