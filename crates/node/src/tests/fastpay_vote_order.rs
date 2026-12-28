@@ -1164,7 +1164,7 @@ fn activate_redemption(dir: &Path, keys: &ValidatorKeyFile, close: u64) -> io::R
 
 #[test]
 fn account_tx_fastpay_governance_live_history_matches_scan_rebuild_and_tx() -> io::Result<()> {
-    let f = fixture()?;
+    let f = legacy_fixture(true, 1)?;
     let dir = &f.dir;
     let build = || {
         rebuild_account_tx_index(AccountTxIndexOptions {
@@ -1436,7 +1436,7 @@ fn fastpay_history_resolves_independent_object_keys() -> io::Result<()> {
 /// payload is deliberately absent from the archive.
 #[test]
 fn account_tx_issued_fastpay_governance_history_survives_v8_upgrade() -> io::Result<()> {
-    let f = fixture()?;
+    let f = legacy_fixture(true, 1)?;
     let (_, [mut effect, ..]) = local_and_variants(&f)?;
     let dir = f._tmp.path().join("history");
     let store = NodeStore::new(&dir);
