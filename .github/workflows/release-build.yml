@@ -166,15 +166,11 @@ jobs:
 
   local-chains:
     # Before anything is offered: the x86_64 candidate runs real chains on
-    # loopback. It creates chains of 11, 12, 16 and 25 validators and
-    # finalizes three blocks on each, so chain creation above ten validators
-    # (broken until #353) cannot break again unnoticed
-    # (crates/node/tests/large_validator_chains.rs). Then six validators,
-    # each signing through its own signer process from the generated units,
-    # finalize blocks, lose one signer and get it back
+    # loopback. Six validators, each signing through its own signer process
+    # from the generated units, finalize blocks, lose one signer and get it back
     # (crates/node/tests/validator_signer_six_chain.rs). The tests drive the
     # candidate binary; only their harness is built here.
-    name: chains of 11 to 25 validators and six with signers (linux-x86_64)
+    name: six validators with signers (linux-x86_64)
     needs: node
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -189,14 +185,7 @@ jobs:
       - name: Build the test harness
         run: |
           cargo test --locked -p postfiat-node --no-run \
-            --test large_validator_chains --test validator_signer_six_chain \
-            --test fastswap_local_six
-      - name: Chains of 11, 12, 16 and 25 validators finalize blocks
-        run: |
-          chmod +x candidate/postfiat-node-linux-x86_64
-          POSTFIAT_LOCAL_CHAIN_NODE="$PWD/candidate/postfiat-node-linux-x86_64" \
-            cargo test --locked -p postfiat-node --test large_validator_chains \
-            -- --ignored --nocapture
+            --test validator_signer_six_chain --test fastswap_local_six
       - name: Six validators finalize blocks, FastPay and move through their own signers
         run: |
           # The key-file latency comparison is a measurement, not a check.

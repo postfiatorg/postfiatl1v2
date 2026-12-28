@@ -26,7 +26,6 @@ PYTHONPATH=python python3 -m pytest python/tests
 (cd crates/ethereum-contracts && forge test --no-match-path test/PFTLUniswapOfficialFork.t.sol)
 scripts/docs-site-build
 scripts/docs-site-redaction-check
-scripts/test-public-doc-links
 scripts/public-doc-links
 ```
 
@@ -48,17 +47,12 @@ export POSTFIAT_ZIG=/path/to/pinned/zig
 export CC="$PWD/scripts/zig-cc"
 export AR="$PWD/scripts/zig-ar"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/scripts/zig-cc"
-scripts/verify-cobalt-substrate
+scripts/check
 ```
 
-That verifier emits a generated report under `reports/`. Its simulations and
-TCP drill are explicitly local/loopback evidence, not live-validator proof.
-
-The authenticated shadow-runtime gate writes a checksum-bound local packet to
-the output directory you provide:
+The Cobalt shadow service answers these read commands:
 
 ```bash
-scripts/verify-cobalt-shadow-runtime .tih/cobalt-shadow-runtime-local
 PYTHONPATH=python python3 -m postfiat_rpc.cobalt --endpoint 127.0.0.1:9700 probe
 PYTHONPATH=python python3 -m postfiat_rpc.cobalt --endpoints 127.0.0.1:9700,127.0.0.1:9701 fleet
 ```

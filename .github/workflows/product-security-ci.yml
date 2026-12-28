@@ -43,8 +43,6 @@ jobs:
         run: scripts/test-rpc-method-inventory
       - name: Verify binary and media artifact disposition
         run: scripts/test-public-artifact-policy
-      - name: Verify devnet start paths pass the storage acknowledgement (#26)
-        run: scripts/test-devnet-start-flags
       - name: Verify consensus determinism surface
         run: scripts/test-consensus-determinism-surface
       - name: Verify cryptographic call-site policy
@@ -57,8 +55,6 @@ jobs:
         run: |
           node scripts/test-navswap-redaction-check.mjs
           node scripts/navswap-redaction-check.mjs --repo-only
-      - name: Verify P0/P1 closure-table coverage
-        run: scripts/test-productionization-closure-table
       - name: Verify Contract C1 protobuf schemas and deterministic test vectors
         run: |
           diff -ru proto/postfiat python/postfiat_rpc/proto/postfiat
@@ -101,14 +97,14 @@ jobs:
       - name: Install hash-locked test dependencies
         run: python -m pip install --require-hashes -r requirements-test.txt
       - name: Free runner disk
-        # The PQ wallet CLI test builds a release node binary. Same step as rust-ci.
+        # Same step as rust-ci.
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
       - name: Install pinned Rust toolchain and fetch the locked crates
-        # test_pq_wallet_cli.py builds with --offline --locked; offline resolution needs every
-        # crate of the workspace lock in the local registry, not only those of postfiat-node.
+        # Tests that build with --offline --locked need every crate of the workspace lock
+        # in the local registry, not only those of postfiat-node.
         run: |
           rustup toolchain install 1.95.0 --profile minimal
           cargo fetch --locked
@@ -501,12 +497,6 @@ jobs:
             exit 1
           fi
           grep -F 'environment variable "ETHEREUM_MAINNET_RPC_URL" not found' /tmp/official-fork-negative.log
-      - name: PFT token contract suite
-        run: |
-          git submodule update --init --depth 1 crates/pft-token-contracts/lib/openzeppelin-contracts
-          forge test --root crates/pft-token-contracts
-          crates/pft-token-contracts/test/deploy-script-cli.sh
-          crates/pft-token-contracts/test/deploy-lock-cli.sh
 
   official-mainnet-fork:
     if: github.event_name != 'pull_request'

@@ -70,16 +70,8 @@ scripts/check-lean-formal-proofs --check-sources --strict-sources
 
 For the [Round 34 baseline](../../docs/specs/pq-private-payments-v4-pfsh04.md#round-34-sampling-and-masked-reedsolomon-distance),
 `PFSH02/Round34.lean` supplies the parameters to both Mathlib and `pfsh02_check`.
-The Rust test independently hashes a successful nonce and its one-bit mutation,
-runs `eval_h_c4`, and compares the parameters, prefix decision and all 52 ordered
-indices to Lean's integer decoder. Run the same check as Gate 9 from the repository root.
-
-```sh
-cargo test --locked --manifest-path tools/pft-binius-shielded-pq/rust-prover/Cargo.toml --test lean_pfsh02_conformance -- --nocapture
-```
-
-This compares the PFSH03 sampler on two inputs. It leaves SHA-512, column arithmetic,
-the full verifier and the proposed PFSH04 protocol outside the comparison.
+The Rust test that compared the sampler with these decoders was removed with the other tests of the
+PQ payments. It comes back when that payment type is switched on.
 
 Machine-checked Lean 4 (`v4.20.0`) + Mathlib proofs covering the mathematical core of
 **Peel-Binius-Shielded (PFSH02)** (`docs/security/peel-binius-shielded-pq-payments.md`).

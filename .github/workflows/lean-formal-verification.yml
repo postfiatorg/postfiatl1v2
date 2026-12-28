@@ -106,7 +106,6 @@ on:
       - "tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs"
       - "tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs"
       - "tools/pft-binius-shielded-pq/rust-prover/src/field.rs"
-      - "tools/pft-binius-shielded-pq/rust-prover/tests/lean_pfsh02_conformance.rs"
   pull_request:
     paths: *lean-paths
   schedule:
@@ -297,12 +296,6 @@ jobs:
         run: |
           lean --version
           scripts/check-lean-formal-proofs --pfsh02
-      - name: Run PFSH02 Round 34 Rust and Lean differential oracle
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.95.0 --profile minimal
-          cargo test --locked --manifest-path tools/pft-binius-shielded-pq/rust-prover/Cargo.toml --test lean_pfsh02_conformance -- --nocapture | tee "$RUNNER_TEMP/PFSH02.log"
-          grep -Fq 'PFSH02 differential oracle passed' "$RUNNER_TEMP/PFSH02.log"
 
   lean-source-drift:
     name: Lean modeled-source drift report (Gate 12)
