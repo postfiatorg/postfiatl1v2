@@ -22,7 +22,8 @@ Model of `docs/specs/fastpay-v2.md`, sections 2 to 7. The SHA-256 of the text is
 - The history is a list of single entries, not of blocks. A validator can stop between any two of them. That allows more than the text does.
 - *Closing* may happen at any time. The Ready words (FPAY-24) are not in the model, so nothing is proved about when an epoch closes.
 - That block H + 1 holds nothing but the handover (FPAY-27) is not in the model. Any valid entry may follow the handover entry. The limits of a block (FPAY-20) are the condition `fits` in the queue model only.
-- Certificates may still enter after the q-th End word and before the handover entry. That too allows more than the text does.
+- Certificates may still enter after the entry *closing*, and after the q-th End word up to the handover entry. In the text the first is always so, and the second only within block H (FPAY-20, 27).
+- An End word may enter right after the entry *closing*. In the text it has to wait for the next block (FPAY-24). That too allows more.
 - Signatures are entries in lists that only their owner can add to. Digests do not collide. Agreement on blocks is assumed (A1 to A4).
 - Sums, fee, price and signature kind are one condition `good e o` that does not change within an epoch (FPAY-23). The money itself is a separate model (`Money`). The two are not joined by a theorem.
 - Coin IDs are given by a function `outs`. That two orders never make the same ID (FPAY-2) is not proved here.
