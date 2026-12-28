@@ -775,6 +775,9 @@ fn exercise_epoch_mode(
                 crate::keyed_ledger::forget_test_parent(dir).unwrap();
             }
         }
+        if anchor == Anchor::Policy {
+            rebuild_account_tx_index(AccountTxIndexOptions { data_dir: first.clone() }).unwrap();
+        }
         let block_cert = certify(&first, &batch_file, kind);
         let burned = if direct { fee } else { 0 };
         let mut results = Vec::new();
@@ -796,6 +799,25 @@ fn exercise_epoch_mode(
                 assert!(receipts[0].accepted, "{receipts:?}");
                 assert_eq!(receipts[0].tx_id, order_digest);
                 assert_eq!(receipts[0].fee_burned, fee);
+                if anchor == Anchor::Policy {
+                    let tx = tx_finality(TxFinalityQueryOptions {
+                        data_dir: dir.clone(),
+                        tx_id: order_digest,
+                        audit_block_log: false,
+                    }).unwrap();
+                    assert_eq!(tx.transaction_rows.len(), 1);
+                    for address in [root.address.to_string(), recipient.clone()] {
+                        let history = account_tx(AccountTxQueryOptions {
+                            data_dir: dir.clone(),
+                            address,
+                            from_height: Some(tip + 1),
+                            to_height: None,
+                            limit: Some(10),
+                        }).unwrap();
+                        assert_eq!(history.index_used, dir == &first);
+                        assert_eq!(history.rows, tx.transaction_rows);
+                    }
+                }
             }
             if let Some((id, accepted, code)) = &governance {
                 let receipt = receipts.last().unwrap();
@@ -1246,6 +1268,7 @@ fn exercise_epoch_mode(
     let rows = account_tx_rows_for_fastpay_effects(
         Some(&store.read_ledger().unwrap()),
         blocks.blocks.last().unwrap(),
+        None,
     )
     .unwrap();
     assert!(rows

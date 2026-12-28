@@ -304,7 +304,7 @@ fn append_after_commit(
 fn repeated_governance_receipt_ids_keep_the_index_following() {
     let data_dir = chain("account-tx-commit-governance", Backend::Legacy);
     commit_transfer(&data_dir, RECIPIENT_A);
-    build(&data_dir);
+    let before = build(&data_dir);
     let amendment_id = hash_hex("account-tx-commit-index.amendment", b"repeat");
     let rejected = Receipt::rejected(
         amendment_id.clone(),
@@ -352,7 +352,17 @@ fn repeated_governance_receipt_ids_keep_the_index_following() {
     );
     let status = index_status(&data_dir);
     assert_eq!(status.disk_index_lag_blocks, Some(0), "{status:?}");
-    assert_served_from_index(&data_dir, RECIPIENT_A);
+    assert_eq!(status.indexed_block_count, before.indexed_block_count);
+    assert_eq!(status.indexed_row_count, before.indexed_row_count);
+    assert_eq!(assert_served_from_index(&data_dir, RECIPIENT_A).row_count, 1);
+    assert!(tx_finality(TxFinalityQueryOptions {
+        data_dir: data_dir.clone(),
+        tx_id: amendment_id,
+        audit_block_log: false,
+    })
+    .expect("governance finality")
+    .transaction_rows
+    .is_empty());
 
     // A rebuild over the same history agrees with the followed index.
     let followed = fs::read(account_tx_disk_index_path(&data_dir)).expect("meta");
