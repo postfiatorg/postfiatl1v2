@@ -1,5 +1,7 @@
 # FastPay must expose durable certificates over the active finalized database
 
+> **[FastPay v2](fastpay-v2.md) replaces this document.** It describes FastPay as it runs until version 2 starts.
+
 ## Objective and observed failure
 
 Complete the already authorized FastPay incident repair. The committee-authority

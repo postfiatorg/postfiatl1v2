@@ -1,5 +1,7 @@
 # Restore FastPay after an unrelated validator key rotation
 
+> **[FastPay v2](fastpay-v2.md) replaces this document.** It describes FastPay as it runs until version 2 starts.
+
 Date: 25 September 2026. Status: proposed, awaiting the repository's full TIH gate.
 
 ## Outcome and scope
