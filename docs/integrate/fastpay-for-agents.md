@@ -54,8 +54,9 @@ feature. Build the root-profile wallet bundle with
 
 1. **Preflight (fail closed):**
    - Call `server_info` and require `rpc.owned_lane_enabled == true`.
-   - Call `owned_recovery_capabilities` for the active recovery domain (`chain_id`, `genesis_hash`, `protocol_version`), `committee_epoch`, and bounded height window (`valid_from_height`, `expires_at_height`, `recovery_closes_at_height`).
+   - Call `owned_recovery_capabilities` for the active recovery domain (`chain_id`, `genesis_hash`, `protocol_version`), `committee_epoch`, `current_height`, and the limits of an order's height window (`policy.max_validity_blocks`, `policy.max_recovery_blocks`).
    - Call `fastpay_recovery_committee` (no params = active epoch) and pin validator IDs, ML-DSA-65 public keys, `registry_root`, and quorum threshold (`2f+1`).
+   - Set the order's `valid_from_height` to `current_height - 1`, but not before the committee's own `valid_from_height` or, on a root account, the `active_from_height` of the key epoch named in the order. Count `expires_at_height` and `recovery_closes_at_height` from that start. Validators commit a block at slightly different moments, and one that has not reached the start refuses the order as `NotYetValid`.
 2. **Fund (wrap) `PFT` into an owned object:**
    - Submit a source-signed consensus `OwnedDepositV1` via `mempool_submit_fastlane_primary` (or `postfiat_rpc.wrap_fastpay`) and verify receipt code `owned_deposit_applied`.
    - Once the ledger holds the FastPay fence limit (65,536), the submit is refused with `owned_deposit_fastpay_fence_limit`, because funds could no longer leave the owned lane; an honest proposer also leaves a deposit admitted earlier out of its block. This is an admission rule, not a block rule.
@@ -77,7 +78,7 @@ min_fee_atoms = 25
    - 1-in / 2-out transfer with change (`8,513 B`, `ceil / 512 = 17`, 1 net-new object): `1,043 atoms` (`0.001043 PFT`).
    - 10-in / 1-out merge (`5,590 B`, `ceil / 512 = 11`, up to `2,048` inputs via JSON-RPC v1): `46 atoms` (`0.000046 PFT`, zero new-object surcharge). Accounts have a `4,096` owned-object soft cap (`10,000,000` global ceiling).
 5. **Settle over JSON-RPC v1 or Direct TLS 1.3 Protobuf RPC v2:**
-   - Collect `>= 2f+1` distinct active-committee votes via `owned_sign_v3`.
+   - Collect `>= 2f+1` distinct active-committee votes via `owned_sign_v3`. When a validator answers `NotYetValid`, wait a moment and send it the same signed order again. Never sign a second order for the same object.
    - **1-RTT (`certificate`) mode:** durably `fsync` the verified certificate to a `FileCertificateStore` WAL, synchronously apply to the co-located validator (`coLocatedValidatorSyncApply: true`), return HTTP `200`, and converge remaining validators asynchronously with exponential retry (`GET /x402/certificates/:orderHash`).
    - **2-RTT (`applied_quorum`) mode:** collect `>= 2f+1` signed `FastPayApplyAckV1` acknowledgments via `owned_apply_v3_fast` (with automatic `OrderNotCached` -> `owned_apply_v3_full` fallback) or `owned_apply_v3`.
 

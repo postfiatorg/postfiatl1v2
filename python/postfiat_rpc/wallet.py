@@ -14,6 +14,7 @@ import re
 import secrets
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -53,6 +54,8 @@ MAX_PAYMENT_MEMO_TYPE_BYTES = 64
 MAX_PAYMENT_MEMO_FORMAT_BYTES = 64
 MAX_PAYMENT_MEMO_DATA_BYTES = 256
 FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT = 2048
+FASTPAY_TOO_EARLY_RESENDS = 3
+FASTPAY_TOO_EARLY_WAIT_SECONDS = 1.5
 FASTPAY_SEND_JOURNAL_SCHEMA = "postfiat-fastpay-send-journal-v1"
 FASTPAY_RECOVERY_COMMITTEE_REPORT_SCHEMA = "postfiat-fastpay-recovery-committee-v1"
 FASTPAY_RECOVERY_COMMITTEE_SCHEMAS = frozenset(
@@ -1410,7 +1413,7 @@ def unwrap_fastpay(
         recovery_capabilities,
         wallet=wallet,
         validators=validator_records,
-        committee_strict=recovery_committee is not None,
+        committee=recovery_committee,
     )
     order = {
         "domain": recovery_capabilities["domain"],
@@ -1595,7 +1598,7 @@ def send_fastpay(
         recovery_capabilities,
         wallet=wallet,
         validators=validator_records,
-        committee_strict=recovery_committee is not None,
+        committee=recovery_committee,
     )
     order = {
         "domain": recovery_capabilities["domain"],
@@ -4877,9 +4880,7 @@ def _validate_fastpay_recovery_capabilities(
         or quorum < 1
     ):
         raise WalletCommandError("FastPay recovery capability or validator roster is invalid")
-    expires_at_height = current_height + validity_blocks
-    recovery_closes_at_height = expires_at_height + recovery_blocks
-    if recovery_closes_at_height > (1 << 64) - 1:
+    if current_height + validity_blocks + recovery_blocks > (1 << 64) - 1:
         raise WalletCommandError("FastPay recovery window overflows u64")
     return {
         "domain": domain,
@@ -4887,8 +4888,8 @@ def _validate_fastpay_recovery_capabilities(
         "committee_epoch": committee_epoch,
         "validator_count": validator_count,
         "quorum": quorum,
-        "expires_at_height": expires_at_height,
-        "recovery_closes_at_height": recovery_closes_at_height,
+        "validity_blocks": validity_blocks,
+        "recovery_blocks": recovery_blocks,
     }
 
 
@@ -5079,7 +5080,7 @@ def _fastpay_recovery_window(
     *,
     wallet: TransparentWallet,
     validators: Sequence[dict[str, Any]],
-    committee_strict: bool = True,
+    committee: dict[str, Any] | None,
 ) -> dict[str, Any]:
     validated = _validate_fastpay_recovery_capabilities(capabilities, wallet=wallet)
     validator_count = validated["validator_count"]
@@ -5094,7 +5095,7 @@ def _fastpay_recovery_window(
     ]
     count_valid = (
         len(validators) == validator_count
-        if committee_strict
+        if committee is not None
         else len(validators) >= quorum
     )
     if (
@@ -5104,13 +5105,20 @@ def _fastpay_recovery_window(
         or any(not isinstance(value, str) or not value for value in validator_keys)
     ):
         raise WalletCommandError("FastPay recovery capability or validator roster is invalid")
+    # Validators commit a block at slightly different moments. Starting one block
+    # back keeps those a block behind from refusing the order as too early. Without
+    # the committee only the reported height is known to be inside its window.
+    start_height = validated["current_height"]
+    if committee is not None:
+        start_height = max(committee["valid_from_height"], start_height - 1)
+    expires_at_height = start_height + validated["validity_blocks"]
     return {
         "schema": "postfiat-fastpay-order-recovery-v1",
         "committee_epoch": validated["committee_epoch"],
         "lock_id": "0" * 96,
-        "valid_from_height": validated["current_height"],
-        "expires_at_height": validated["expires_at_height"],
-        "recovery_closes_at_height": validated["recovery_closes_at_height"],
+        "valid_from_height": start_height,
+        "expires_at_height": expires_at_height,
+        "recovery_closes_at_height": expires_at_height + validated["recovery_blocks"],
     }
 
 
@@ -5332,6 +5340,25 @@ def _collect_fastpay_unwrap_votes_v3(
     )
 
 
+def _vote_with_too_early_resends(
+    vote_call,
+    client: PostFiatRpcClient,
+    order_json: str,
+    validator_id: str,
+    finished: threading.Event,
+) -> dict[str, Any]:
+    """Resend the same signed order; a second order for its input can lock the input."""
+    for _ in range(FASTPAY_TOO_EARLY_RESENDS):
+        try:
+            return vote_call(client, order_json, validator_id)
+        except RpcError as error:
+            if "NotYetValid" not in str(error):
+                raise
+            if finished.wait(FASTPAY_TOO_EARLY_WAIT_SECONDS):
+                raise
+    return vote_call(client, order_json, validator_id)
+
+
 def _collect_fastpay_votes_with(
     client: PostFiatRpcClient,
     signed_order: dict[str, Any],
@@ -5351,9 +5378,17 @@ def _collect_fastpay_votes_with(
     allowed_validator_ids = set(validator_ids)
     votes: list[dict[str, Any]] = []
     seen: set[str] = set()
+    finished = threading.Event()
     executor = ThreadPoolExecutor(max_workers=len(validator_ids))
     futures = {
-        executor.submit(vote_call, client, order_json, validator_id): validator_id
+        executor.submit(
+            _vote_with_too_early_resends,
+            vote_call,
+            client,
+            order_json,
+            validator_id,
+            finished,
+        ): validator_id
         for validator_id in validator_ids
     }
     try:
@@ -5381,6 +5416,7 @@ def _collect_fastpay_votes_with(
                         pending.cancel()
                 break
     finally:
+        finished.set()
         executor.shutdown(wait=False, cancel_futures=True)
     return votes
 

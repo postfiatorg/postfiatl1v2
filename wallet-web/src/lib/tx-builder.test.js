@@ -6,6 +6,8 @@ import test from 'node:test';
 import {
   FASTPAY_MAX_BFT_VALIDATORS,
   FASTPAY_MIN_BFT_VALIDATORS,
+  FASTPAY_TOO_EARLY_RESENDS,
+  FASTPAY_TOO_EARLY_WAIT_MS,
   FastPayRecoveryPendingError,
   TxBuilder,
   buildTrustSetOperation,
@@ -2173,6 +2175,113 @@ function makeFastPayValidators(count) {
     public_key_hex: (index + 1).toString(16).padStart(2, '0').repeat(32),
   }));
 }
+
+function fastPayV3Builder(rpc) {
+  const wasm = {
+    wallet_fastpay_transfer_lock_id: () => '1'.repeat(96),
+    wallet_fastpay_unwrap_lock_id: () => '1'.repeat(96),
+  };
+  for (const name of ['wallet_sign_owned_transfer_v3', 'wallet_sign_owned_unwrap_v3']) {
+    wasm[name] = (_backupJson, orderJson) => (
+      { order: JSON.parse(orderJson), owner_pubkey_hex: 'owner-pk', owner_signature_hex: 'owner-sig' }
+    );
+  }
+  return new TxBuilder({
+    ownedRecoveryCapabilities: async () => ({ ok: true, result: FASTPAY_V3_CAPABILITIES }),
+    ...rpc,
+  }, () => wasm);
+}
+
+function committeeStartingAt(height, overrides = {}) {
+  return {
+    async fastpayRecoveryCommittee(epoch) {
+      return { ok: true, result: { committee: {
+        committee_epoch: epoch,
+        registry_root: FASTPAY_V3_CAPABILITIES.domain.registry_id,
+        valid_from_height: height,
+        ...overrides,
+      } } };
+    },
+  };
+}
+
+test('FastPay v3 orders start one block back and never before the committee', async () => {
+  const cases = [
+    ['older committee', committeeStartingAt(50), 99],
+    ['committee started one block ago', committeeStartingAt(99), 99],
+    ['first block of the committee', committeeStartingAt(100), 100],
+    ['another committee epoch', committeeStartingAt(50, { committee_epoch: 8 }), 100],
+    ['another committee registry', committeeStartingAt(50, { registry_root: 'd'.repeat(96) }), 100],
+    ['committee read refused', { fastpayRecoveryCommittee: async () => ({ ok: false }) }, 100],
+    ['committee read failed', { async fastpayRecoveryCommittee() { throw new Error('offline'); } }, 100],
+  ];
+  for (const [label, rpc, start] of cases) {
+    const orders = [];
+    const refuse = async signedOrderJson => {
+      orders.push(JSON.parse(signedOrderJson).order);
+      return { ok: false, error: { message: 'refused' } };
+    };
+    const builder = fastPayV3Builder({ ...rpc, ownedSignV3: refuse, ownedUnwrapSignV3: refuse });
+    const objects = [{ id: 'object-v3', version: 1, value: 2_000_000, asset: 'PFT' }];
+    await assert.rejects(async () => builder.sendOwnedTransfer(
+      'backup-json', 'owner-pk', objects, 'recipient-pk', 1, 0, FASTPAY_V3_VALIDATORS,
+      snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0, 'owner-pk')),
+    ), FastPayRecoveryPendingError);
+    await assert.rejects(async () => builder.unwrapOwnedTransfer(
+      'backup-json', 'owner-pk', objects, 'pf-account', 1, 0, FASTPAY_V3_VALIDATORS,
+      snapshotQuote(await builder.quoteOwned('unwrap', 'pf-account', 1, 0)),
+    ), FastPayRecoveryPendingError);
+    assert.equal(orders.length, 2 * FASTPAY_V3_VALIDATORS.length, label);
+    for (const { recovery } of orders) {
+      assert.deepEqual(
+        [recovery.valid_from_height, recovery.expires_at_height, recovery.recovery_closes_at_height],
+        [start, start + 10, start + 20],
+        label,
+      );
+    }
+  }
+});
+
+const TOO_EARLY = { ok: false, error: { code: 'owned_sign_v3_failed', message: 'FastPay v3 order refused: NotYetValid' } };
+
+test('a FastPay vote refused as too early gets the same signed bytes again', async () => {
+  for (const unwrap of [false, true]) {
+    const sent = new Map(FASTPAY_V3_VALIDATORS.map(validator => [validator.node_id, []]));
+    const sign = async (signedOrderJson, validatorId) => {
+      const mine = sent.get(validatorId);
+      mine.push(signedOrderJson);
+      if (validatorId === 'validator-0') return { ok: false, error: { message: 'UnknownInput' } };
+      if (validatorId === 'validator-1' && mine.length === 1) return TOO_EARLY;
+      return { ok: true, result: { validator_id: validatorId, signature_hex: `vote-${validatorId}` } };
+    };
+    const builder = new TxBuilder(unwrap ? { ownedUnwrapSignV3: sign } : { ownedSignV3: sign }, () => ({}));
+    const { votes, failures } = await builder.collectFastPayV3Votes({ order: 'signed' }, FASTPAY_V3_VALIDATORS, 3, unwrap);
+    assert.equal(votes.length, 3);
+    assert.deepEqual(failures, [{ validator_id: 'validator-0', message: 'UnknownInput' }]);
+    assert.deepEqual([...sent.values()].map(orders => orders.length), [1, 2, 1, 1]);
+    assert.equal(new Set([...sent.values()].flat()).size, 1);
+  }
+});
+
+test('FastPay too-early resends stop at the limit and once the votes are complete', async () => {
+  let sent = 0;
+  const refusing = new TxBuilder({ async ownedSignV3() { sent += 1; return TOO_EARLY; } }, () => ({}));
+  const { votes, failures } = await refusing.collectFastPayV3Votes({ order: 'signed' }, FASTPAY_V3_VALIDATORS, 3);
+  assert.equal(votes.length, 0);
+  assert.equal(failures.length, FASTPAY_V3_VALIDATORS.length);
+  assert.equal(sent, FASTPAY_V3_VALIDATORS.length * (1 + FASTPAY_TOO_EARLY_RESENDS));
+
+  let late = 0;
+  const complete = new TxBuilder({
+    async ownedSignV3(_signedOrderJson, validatorId) {
+      if (validatorId === 'validator-0') { late += 1; return TOO_EARLY; }
+      return { ok: true, result: { validator_id: validatorId, signature_hex: 'vote' } };
+    },
+  }, () => ({}));
+  assert.equal((await complete.collectFastPayV3Votes({ order: 'signed' }, FASTPAY_V3_VALIDATORS, 3)).votes.length, 3);
+  await new Promise(resolve => setTimeout(resolve, FASTPAY_TOO_EARLY_WAIT_MS + 100));
+  assert.equal(late, 1);
+});
 
 test('fastPayValidatorContext rejects validator_count = 1, quorum = 1 and sub-BFT committees', () => {
   const builder = new TxBuilder({}, () => ({}));
