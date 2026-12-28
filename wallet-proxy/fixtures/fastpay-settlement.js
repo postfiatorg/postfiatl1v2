@@ -119,8 +119,10 @@ async function run() {
     await until(() => healthy() && Math.min(...heights()) >= close - 1, 'last reveal block');
     const reveals = read(join(root, seats[0], 'ledger.json')).fastpay_recovery_reveals;
     assert.equal(reveals.length, certificates.length, 'missed recovery window');
+    const lastRevealHeight = Math.max(...reveals.map(r => r.revealed_at_height));
+    const blocksLeft = (close - 1) - lastRevealHeight;
     console.log('All', reveals.length, 'certificates revealed by height',
-      Math.max(...reveals.map(r => r.revealed_at_height)), 'before close at', close);
+      lastRevealHeight, 'before close at', close, `(${blocksLeft} blocks left)`);
     await until(() => healthy() && names.every(name => {
       if (!fs.existsSync(box(name))) return false;
       const { archived } = read(box(name));

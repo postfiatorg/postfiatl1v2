@@ -52,7 +52,7 @@ fn fastpay_proxy_settlement() {
         .enumerate()
         .map(|(i, input)| {
             assert_eq!(input.value, 10_000);
-            certify_until(
+            certify_window(
                 &net,
                 &committee,
                 OwnedObjectRef {
@@ -62,6 +62,7 @@ fn fastpay_proxy_settlement() {
                 i as u64 + 1,
                 &[9700],
                 2,
+                17,
             )
         })
         .collect();
@@ -170,5 +171,17 @@ fn fastpay_proxy_settlement() {
             );
         }
     }
-    println!("All six validators: 43 ordered settlements, sender -430000, receiver +417100, fees charged and burned 12900");
+    let close = certificates[0].order.recovery.recovery_closes_at_height;
+    let last_reveal_height = NodeStore::new(&net.data_dirs[0])
+        .read_ledger()
+        .unwrap()
+        .fastpay_recovery_reveals
+        .iter()
+        .map(|r| r.revealed_at_height)
+        .max()
+        .unwrap();
+    let blocks_left = (close - 1).saturating_sub(last_reveal_height);
+    println!(
+        "All six validators: 43 ordered settlements, sender -430000, receiver +417100, fees charged and burned 12900 (last reveal height {last_reveal_height}, close {close}, {blocks_left} blocks left)"
+    );
 }
