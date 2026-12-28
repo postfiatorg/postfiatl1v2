@@ -4162,6 +4162,18 @@ fn apply_vault_bridge_fast_ingress_lifecycle(
     Ok(())
 }
 
+fn ensure_vault_bridge_receipt_proof(
+    deposit: &VaultBridgeDepositRecord,
+) -> Result<(), (&'static str, String)> {
+    if !vault_bridge_deposit_has_proof(deposit) {
+        return Err((
+            "vault_bridge_proof_required",
+            "vault bridge receipt requires a proof-backed deposit".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn apply_vault_bridge_receipt_count(
     ledger: &mut LedgerState,
     operation: &VaultBridgeReceiptCountOperation,
@@ -4284,6 +4296,9 @@ fn apply_vault_bridge_receipt_count(
             "stale_vault_bridge_deposit",
             "vault bridge asset bridge deposit evidence is expired".to_string(),
         ));
+    }
+    if compatibility.vault_bridge_proof_lock_v1_active(block_height) {
+        ensure_vault_bridge_receipt_proof(finalized_bridge_deposit)?;
     }
     let counted_value_atoms =
         vault_bridge_policy::compute_counted_value(receipt.amount_atoms, operation.haircut_bps)
@@ -4535,6 +4550,7 @@ fn apply_vault_bridge_mint_from_receipts(
     )?;
     ensure_vault_bridge_source_policy(profile, &bucket.source_domain, &bucket.policy_hash)?;
 
+    let proof_lock = compatibility.vault_bridge_proof_lock_v1_active(block_height);
     let mut seen_receipts = std::collections::BTreeSet::new();
     let mut remaining = operation.amount_atoms;
     let mut receipt_takes: Vec<(usize, u64, VaultBridgeAllocation)> = Vec::new();
@@ -4568,6 +4584,33 @@ fn apply_vault_bridge_mint_from_receipts(
             ));
         }
         ensure_vault_bridge_receipt_fresh(profile, receipt, block_height)?;
+        // A receipt counted before activation carries the event, but the proof
+        // commitments live only on the deposit keyed by asset and evidence root.
+        if proof_lock {
+            let evidence = receipt.bridge_deposit_evidence.as_ref().ok_or_else(|| {
+                (
+                    "missing_vault_bridge_deposit_evidence",
+                    "vault bridge mint requires deposit evidence".into(),
+                )
+            })?;
+            let root = vault_bridge_deposit_evidence_root(evidence)
+                .map_err(|error| ("bad_vault_bridge_deposit_evidence", error))?;
+            let deposit = ledger
+                .vault_bridge_deposit(&receipt.asset_id, &root)
+                .filter(|d| {
+                    d.status == VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED
+                        && d.policy_hash == receipt.policy_hash
+                        && d.policy_hash == bucket.policy_hash
+                        && d.evidence == *evidence
+                })
+                .ok_or_else(|| {
+                    (
+                        "vault_bridge_deposit_not_finalized",
+                        "vault bridge mint requires a matching finalized deposit".into(),
+                    )
+                })?;
+            ensure_vault_bridge_receipt_proof(deposit)?;
+        }
         let available = receipt
             .available_counted_value()
             .map_err(|error| ("bad_vault_bridge_receipt", error))?;

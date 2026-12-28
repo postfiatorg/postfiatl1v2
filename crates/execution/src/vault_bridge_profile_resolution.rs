@@ -189,24 +189,29 @@ fn ensure_vault_bridge_registration(
                 && p.source_class
                     .strip_prefix(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX)
                     .is_some_and(|domain| !domain.is_empty())
-                && (p.registered_by == operation.issuer
-                    || p.registered_by == operation.reserve_operator)
         })
         .ok_or_else(|| {
             (
                 "vault_bridge_proof_required",
-                "expected an issuer or reserve operator vault bridge proof profile".into(),
+                "expected a vault bridge proof profile".into(),
             )
         })?;
 
     // Governance checks the NAV binding *before* committing the next route.
     // A fresh hash may be staged, but it cannot authorize ingress. Reusing a
     // committed hash must preserve its entire verifier contract.
-    for route in routes {
-        if vault_bridge_route_policy_hash(profile) == route.profile_hash {
-            validate_route_nav_profile(&route.profile, &route.profile_hash, profile)
-                .map_err(|error| ("vault_bridge_route_authority_mismatch", error))?;
-        }
+    let policy = vault_bridge_route_policy_hash(profile);
+    if let Some(g) = authority.filter(|_| routes.iter().any(|r| r.profile_hash == policy)) {
+        g.authorized_vault_bridge_route_profile(&operation.asset_id, policy)
+            .and_then(|r| validate_route_nav_profile(&r.profile, policy, profile))
+            .map_err(|error| ("vault_bridge_route_authority_mismatch", error))?;
+    } else if profile.registered_by != operation.issuer
+        && profile.registered_by != operation.reserve_operator
+    {
+        return Err((
+            "vault_bridge_proof_required",
+            "unapproved profiles must be registered by the issuer or reserve operator".into(),
+        ));
     }
 
     if let Some(old) = existing.filter(|a| {
@@ -246,17 +251,15 @@ fn ensure_vault_bridge_profile_register_preserves_pinned_policies(
         )
     };
     for asset in &ledger.nav_assets {
+        if profile.registered_by != asset.issuer && profile.registered_by != asset.reserve_operator
+        {
+            continue;
+        }
         let active = nav_profile_for_asset(ledger, asset);
         let same_route = active.is_some_and(|bound| {
             bound.source_class == profile.source_class
                 && vault_bridge_route_policy_hash(bound) == policy
         });
-        if !same_route
-            && profile.registered_by != asset.issuer
-            && profile.registered_by != asset.reserve_operator
-        {
-            continue;
-        }
         if protected_vault_bridge_routes(active, &asset.asset_id, authority).is_none() {
             continue;
         }
@@ -371,30 +374,35 @@ fn check_live_vault_bridge_policies(
         }
     }
 
+    for bucket in live_vault_bridge_buckets(ledger, &asset.asset_id) {
+        if let Some(before) = resolve(&bucket.source_domain, &bucket.policy_hash) {
+            check(&bucket.source_domain, &bucket.policy_hash, before)?;
+        }
+    }
+    Ok(())
+}
+
+fn live_vault_bridge_buckets<'a>(
+    ledger: &'a LedgerState,
+    asset_id: &'a str,
+) -> impl Iterator<Item = &'a VaultBridgeBucketState> {
     let pending: std::collections::BTreeSet<_> = ledger
         .vault_bridge_redemptions
         .iter()
-        .filter(|r| {
-            r.asset_id == asset.asset_id && r.state == VAULT_BRIDGE_REDEMPTION_STATE_PENDING
-        })
+        .filter(|r| r.asset_id == asset_id && r.state == VAULT_BRIDGE_REDEMPTION_STATE_PENDING)
         .map(|r| r.bucket_id.as_str())
         .collect();
     // Gross receipts are historical. Settlement drains the counted balance
     // and queue without changing bucket status or deleting the audit trail.
-    for bucket in ledger.vault_bridge_bucket_states.iter().filter(|b| {
-        b.asset_id == asset.asset_id
+    ledger.vault_bridge_bucket_states.iter().filter(move |b| {
+        b.asset_id == asset_id
             && (b.counted_value_atoms > 0
                 || b.outstanding_vault_bridge_atoms > 0
                 || b.nav_subscription_allocations_atoms > 0
                 || b.other_allocations_atoms > 0
                 || b.redemption_queue_atoms > 0
                 || pending.contains(b.bucket_id.as_str()))
-    }) {
-        if let Some(before) = resolve(&bucket.source_domain, &bucket.policy_hash) {
-            check(&bucket.source_domain, &bucket.policy_hash, before)?;
-        }
-    }
-    Ok(())
+    })
 }
 
 fn vault_bridge_deposit_needs_pinned_policy(
@@ -490,6 +498,13 @@ fn ensure_vault_bridge_ingress_profile(
     validate_route_nav_profile(&route.profile, &route.profile_hash, profile).map_err(mismatch)
 }
 
+fn vault_bridge_deposit_has_proof(record: &VaultBridgeDepositRecord) -> bool {
+    (vault_bridge_source_proof_is_consensus_verified(&record.source_proof_kind)
+        || record.source_proof_kind == NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1)
+        && !record.source_proof_hash.is_empty()
+        && !record.source_public_values_hash.is_empty()
+}
+
 /// The binding can change between the vote and activation. A legacy
 /// observer record cannot acquire proof authority just because the issuer
 /// later restores the correct profile. Proof-bearing records remain pinned.
@@ -499,10 +514,7 @@ fn ensure_locked_vault_bridge_deposit_proof(
     rules: AssetExecutionRules<'_>,
     height: u64,
 ) -> Result<(), (&'static str, String)> {
-    if rules.locked_route_authority(height).is_none()
-        || vault_bridge_source_proof_is_consensus_verified(&record.source_proof_kind)
-        || record.source_proof_kind == NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1
-    {
+    if rules.locked_route_authority(height).is_none() || vault_bridge_deposit_has_proof(record) {
         return Ok(());
     }
     ensure_vault_bridge_ingress_profile(ledger, &record.asset_id, rules, height)?;
@@ -519,6 +531,52 @@ fn ensure_locked_vault_bridge_deposit_proof(
     Ok(())
 }
 
+// Profile IDs can differ on fields outside the route contract (e.g. tolerance).
+// Choose a stable representative independent of the binding and registry order.
+fn approved_vault_bridge_profile<'a>(
+    ledger: &'a LedgerState,
+    route: &postfiat_types::VaultBridgeRouteProfileRecordV1,
+    source_domain: &str,
+) -> Option<&'a NavProofProfile> {
+    if source_domain != route.profile.source_domain() {
+        return None;
+    }
+    ledger
+        .nav_proof_profiles
+        .iter()
+        .filter(|p| {
+            vault_bridge_route_policy_hash(p) == route.profile_hash
+                && validate_route_nav_profile(&route.profile, &route.profile_hash, p).is_ok()
+        })
+        .min_by_key(|p| &p.profile_id)
+}
+
+/// Ratification must leave every live NAV bucket resolvable, even after rotation.
+pub fn validate_live_vault_bridge_profiles(
+    governance: &postfiat_types::GovernanceState,
+    ledger: &LedgerState,
+    asset_id: &str,
+) -> Result<(), String> {
+    for bucket in live_vault_bridge_buckets(ledger, asset_id) {
+        let route =
+            governance.authorized_vault_bridge_route_profile(asset_id, &bucket.policy_hash)?;
+        // Solana backing has its own signed pins, independent of the NAV registry.
+        if route.profile.solana.is_some()
+            || postfiat_types::solana_exit::registered(governance)
+                .is_some_and(|(exit, _)| exit.profile_hash == bucket.policy_hash)
+        {
+            continue;
+        }
+        if approved_vault_bridge_profile(ledger, route, &bucket.source_domain).is_none() {
+            return Err(format!(
+                "live bucket {} has no matching approved NAV proof profile",
+                bucket.bucket_id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve an immutable historical vault-bridge policy pinned by an existing
 /// deposit, receipt, bucket, or redemption. New ingress still resolves through
 /// `vault_bridge_profile_for_asset`; this resolver exists only so an in-flight
@@ -531,14 +589,27 @@ fn vault_bridge_profile_for_pinned_policy<'a>(
     authority: Option<&postfiat_types::GovernanceState>,
 ) -> Result<&'a NavProofProfile, (&'static str, String)> {
     ensure_vault_bridge_asset_registration(ledger, nav_asset)?;
+    let missing = || {
+        (
+            "missing_vault_bridge_pinned_profile",
+            "vault bridge lifecycle references a source/policy profile that is not registered"
+                .to_string(),
+        )
+    };
+    // The approved contract is immutable even after expiry or rotation. Never
+    // fall back to a registrant's mismatched profile for a governed hash.
+    if let Some(g) = authority.filter(|g| {
+        vault_bridge_nav_routes(g)
+            .any(|r| r.profile.asset_id == nav_asset.asset_id && r.profile_hash == policy_hash)
+    }) {
+        let route = g
+            .authorized_vault_bridge_route_profile(&nav_asset.asset_id, policy_hash)
+            .map_err(|error| ("vault_bridge_route_authority_mismatch", error))?;
+        return approved_vault_bridge_profile(ledger, route, source_domain).ok_or_else(missing);
+    }
+    // Preserve the legacy registrant filter and active-ID tie break.
     let expected_source_class =
         format!("{VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX}{source_domain}");
-    // The approved contract is immutable even after expiry or rotation.
-    // Before the lock, retain the historical source/hash and active-ID tie break.
-    let approved = authority.and_then(|g| {
-        vault_bridge_nav_routes(g)
-            .find(|r| r.profile.asset_id == nav_asset.asset_id && r.profile_hash == policy_hash)
-    });
     let mut matches = ledger
         .nav_proof_profiles
         .iter()
@@ -547,18 +618,9 @@ fn vault_bridge_profile_for_pinned_policy<'a>(
                 && vault_bridge_route_policy_hash(profile) == policy_hash
                 && (profile.registered_by == nav_asset.issuer
                     || profile.registered_by == nav_asset.reserve_operator)
-                && approved.is_none_or(|r| {
-                    validate_route_nav_profile(&r.profile, &r.profile_hash, profile).is_ok()
-                })
         })
         .peekable();
-    let first = matches.next().ok_or_else(|| {
-        (
-            "missing_vault_bridge_pinned_profile",
-            "vault bridge lifecycle references a source/policy profile that is not registered"
-                .to_string(),
-        )
-    })?;
+    let first = matches.next().ok_or_else(missing)?;
     let profile = if first.profile_id == nav_asset.proof_profile || matches.peek().is_none() {
         first
     } else {

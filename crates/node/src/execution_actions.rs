@@ -4017,6 +4017,9 @@ fn validate_vault_bridge_proof_lock_bindings(
             &record.profile,
             &record.profile_hash,
         )
+        .and_then(|()| {
+            postfiat_execution::validate_live_vault_bridge_profiles(governance, ledger, asset_id)
+        })
         .map_err(|error| format!("{asset_id}: {error}"))?;
     }
     Ok(())
