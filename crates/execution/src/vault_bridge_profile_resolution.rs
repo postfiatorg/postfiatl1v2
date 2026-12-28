@@ -177,12 +177,6 @@ fn ensure_vault_bridge_registration(
             )
         })?;
 
-    if let Some(old) = existing.filter(|a| {
-        a.reserve_operator != a.issuer && a.reserve_operator != operation.reserve_operator
-    }) {
-        ensure_operator_not_pinned(ledger, old, height)?;
-    }
-
     // Governance checks the NAV binding *before* committing the next route.
     // A fresh hash may be staged, but it cannot authorize ingress. Reusing a
     // committed hash must preserve its entire verifier contract.
@@ -192,64 +186,307 @@ fn ensure_vault_bridge_registration(
                 .map_err(|error| ("vault_bridge_route_authority_mismatch", error))?;
         }
     }
+
+    if let Some(old) = existing.filter(|a| {
+        a.issuer == operation.issuer
+            && (a.reserve_operator != operation.reserve_operator
+                || a.proof_profile != operation.proof_profile)
+    }) {
+        ensure_pinned_policies_preserved(ledger, old, operation, height)?;
+    }
     Ok(())
 }
 
-/// The pinned resolver admits profiles registered by the issuer or *current*
-/// operator. Dropping the operator could leave only an observer sibling for a
-/// live source and policy. Buckets cover burns and outstanding redemptions.
-fn ensure_operator_not_pinned(
+fn is_protected_or_governed_vault_bridge_asset(
     ledger: &LedgerState,
-    old: &NavTrackedAsset,
+    asset: &NavTrackedAsset,
+    rules: AssetExecutionRules<'_>,
+    height: u64,
+) -> bool {
+    let protected = nav_profile_for_asset(ledger, asset).is_some_and(|p| {
+        p.source_class
+            .starts_with(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX)
+            && vault_bridge_proof_verifier(&p.verifier_kind)
+    });
+    if protected {
+        return true;
+    }
+    rules
+        .bridge_governance
+        .filter(|g| {
+            g.vault_bridge_route_authority_activation_height()
+                .is_some_and(|h| height >= h)
+        })
+        .is_some_and(|g| {
+            let exit_hash = postfiat_types::solana_exit::registered(g)
+                .map(|(exit, _)| exit.profile_hash.as_str());
+            g.vault_bridge_route_profiles.iter().any(|r| {
+                r.profile.solana.is_none()
+                    && r.profile.asset_id == asset.asset_id
+                    && !(matches!(
+                        r.profile_hash.as_str(),
+                        postfiat_types::solana_exit::PROFILE_HASH
+                            | postfiat_types::solana_exit::TESTNET_PROFILE_HASH
+                    ) && exit_hash == Some(r.profile_hash.as_str()))
+            })
+        })
+}
+
+/// Registering a sibling profile for a historical `(source_domain, policy_hash)`
+/// after the asset has already rotated away would make pinned resolution
+/// ambiguous and strand live obligations.
+fn ensure_vault_bridge_profile_register_preserves_pinned_policies(
+    ledger: &LedgerState,
+    profile: &NavProofProfile,
+    rules: AssetExecutionRules<'_>,
     height: u64,
 ) -> Result<(), (&'static str, String)> {
-    let active = nav_profile_for_asset(ledger, old);
-    let lost: std::collections::BTreeSet<_> = ledger
-        .nav_proof_profiles
-        .iter()
-        .filter(|p| p.registered_by == old.reserve_operator)
-        .filter_map(|p| {
-            let domain = p
-                .source_class
-                .strip_prefix(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX)?;
-            let policy = vault_bridge_route_policy_hash(p);
-            // An operator cannot pin itself by registering an unused sibling
-            // of the selected issuer profile.
-            if active.is_some_and(|a| {
-                a.registered_by == old.issuer
-                    && a.source_class == p.source_class
-                    && vault_bridge_route_policy_hash(a) == policy
-            }) {
-                return None;
-            }
-            Some((domain, policy))
-        })
-        .collect();
-    if lost.is_empty() {
+    let Some(domain) = profile
+        .source_class
+        .strip_prefix(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX)
+        .filter(|domain| !domain.is_empty())
+    else {
+        return Ok(());
+    };
+    let policy = vault_bridge_route_policy_hash(profile);
+    if policy.is_empty() {
         return Ok(());
     }
-    // Finalized deposits remain claimable past expires_at_height and still
-    // resolve their pinned policy; cancelled deposits cannot advance further.
-    if ledger.vault_bridge_deposits.iter().any(|d| {
-        d.asset_id == old.asset_id
-            && (d.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED
-                || (d.status != postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED
-                    && d.expires_at_height >= height))
-            && lost.contains(&(d.evidence.source_domain().as_str(), d.policy_hash.as_str()))
-    }) || ledger.vault_bridge_receipts.iter().any(|r| {
-        r.asset_id == old.asset_id
-            && r.expires_at_height >= height
-            && lost.contains(&(r.source_domain.as_str(), r.policy_hash.as_str()))
-    }) || ledger.vault_bridge_bucket_states.iter().any(|b| {
-        b.asset_id == old.asset_id
-            && lost.contains(&(b.source_domain.as_str(), b.policy_hash.as_str()))
-    }) {
-        return Err((
-            "vault_bridge_operator_pinned",
-            "reserve operator is still needed to resolve a pinned bridge policy".into(),
-        ));
+    for asset in &ledger.nav_assets {
+        if profile.registered_by != asset.issuer && profile.registered_by != asset.reserve_operator
+        {
+            continue;
+        }
+        if !is_protected_or_governed_vault_bridge_asset(ledger, asset, rules, height) {
+            continue;
+        }
+        let Ok(before) = vault_bridge_profile_for_pinned_policy(ledger, asset, domain, policy)
+        else {
+            continue;
+        };
+        if before.profile_id == asset.proof_profile || profile.profile_id == asset.proof_profile {
+            continue;
+        }
+        if vault_bridge_asset_has_live_obligation(ledger, asset, domain, policy, before, height) {
+            return Err((
+                "ambiguous_vault_bridge_pinned_profile",
+                "registering a sibling vault bridge profile would make a live pinned policy ambiguous"
+                    .into(),
+            ));
+        }
     }
     Ok(())
+}
+
+fn vault_bridge_asset_has_live_obligation(
+    ledger: &LedgerState,
+    asset: &NavTrackedAsset,
+    domain: &str,
+    policy: &str,
+    before: &NavProofProfile,
+    height: u64,
+) -> bool {
+    if ledger.vault_bridge_deposits.iter().any(|d| {
+        d.asset_id == asset.asset_id
+            && d.policy_hash == policy
+            && d.evidence.source_domain() == domain
+            && vault_bridge_deposit_needs_pinned_policy(ledger, d, before, height)
+    }) {
+        return true;
+    }
+    if ledger.vault_bridge_receipts.iter().any(|r| {
+        r.asset_id == asset.asset_id
+            && r.source_domain == domain
+            && r.policy_hash == policy
+            && matches!(
+                r.status.as_str(),
+                VAULT_BRIDGE_RECEIPT_STATUS_PENDING | VAULT_BRIDGE_RECEIPT_STATUS_FINALIZED
+            )
+            && ensure_vault_bridge_receipt_fresh(before, r, height).is_ok()
+    }) {
+        return true;
+    }
+    let active_bucket = ledger.vault_bridge_bucket_states.iter().any(|b| {
+        b.asset_id == asset.asset_id
+            && b.source_domain == domain
+            && b.policy_hash == policy
+            && b.status != postfiat_types::VAULT_BRIDGE_BUCKET_STATUS_RETIRED
+    });
+    if active_bucket {
+        return true;
+    }
+    ledger.vault_bridge_redemptions.iter().any(|r| {
+        r.asset_id == asset.asset_id
+            && r.state == VAULT_BRIDGE_REDEMPTION_STATE_PENDING
+            && ledger.vault_bridge_bucket(&r.bucket_id).is_some_and(|b| {
+                b.source_domain == domain
+                    && b.policy_hash == policy
+                    && b.status == postfiat_types::VAULT_BRIDGE_BUCKET_STATUS_RETIRED
+            })
+    })
+}
+
+/// The active profile breaks ties between siblings. Changing either that
+/// profile or the set of registrants must preserve each live verifier.
+fn ensure_pinned_policies_preserved(
+    ledger: &LedgerState,
+    old: &NavTrackedAsset,
+    operation: &postfiat_types::NavAssetRegisterOperation,
+    height: u64,
+) -> Result<(), (&'static str, String)> {
+    let candidate_asset = NavTrackedAsset {
+        reserve_operator: operation.reserve_operator.clone(),
+        proof_profile: operation.proof_profile.clone(),
+        valuation_unit: operation.valuation_unit.clone(),
+        redemption_account: operation.redemption_account.clone(),
+        ..old.clone()
+    };
+    let preserve = |domain: &str, policy: &str, before: &NavProofProfile| {
+        match vault_bridge_profile_for_pinned_policy(ledger, &candidate_asset, domain, policy) {
+            Ok(after) if after.profile_id == before.profile_id => Ok(()),
+            Err(error @ ("ambiguous_vault_bridge_pinned_profile", _)) => Err(error),
+            _ if old.reserve_operator != operation.reserve_operator => Err((
+                "vault_bridge_operator_pinned",
+                "reserve operator is still needed to resolve a pinned bridge policy".into(),
+            )),
+            _ => Err((
+                "ambiguous_vault_bridge_pinned_profile",
+                "vault bridge lifecycle source/policy profile would not resolve to the same verifier after rotation".into(),
+            )),
+        }
+    };
+
+    for deposit in ledger
+        .vault_bridge_deposits
+        .iter()
+        .filter(|d| d.asset_id == old.asset_id)
+    {
+        let domain = deposit.evidence.source_domain();
+        let Ok(before) =
+            vault_bridge_profile_for_pinned_policy(ledger, old, &domain, &deposit.policy_hash)
+        else {
+            continue;
+        };
+        if vault_bridge_deposit_needs_pinned_policy(ledger, deposit, before, height) {
+            preserve(&domain, &deposit.policy_hash, before)?;
+        }
+    }
+    for receipt in ledger.vault_bridge_receipts.iter().filter(|r| {
+        r.asset_id == old.asset_id
+            && matches!(
+                r.status.as_str(),
+                VAULT_BRIDGE_RECEIPT_STATUS_PENDING | VAULT_BRIDGE_RECEIPT_STATUS_FINALIZED
+            )
+    }) {
+        let Ok(before) = vault_bridge_profile_for_pinned_policy(
+            ledger,
+            old,
+            &receipt.source_domain,
+            &receipt.policy_hash,
+        ) else {
+            continue;
+        };
+        if ensure_vault_bridge_receipt_fresh(before, receipt, height).is_ok() {
+            preserve(&receipt.source_domain, &receipt.policy_hash, before)?;
+        }
+    }
+
+    // A pending withdrawal still settles against its bucket after retirement.
+    let pending_buckets = ledger
+        .vault_bridge_redemptions
+        .iter()
+        .filter(|r| r.asset_id == old.asset_id && r.state == VAULT_BRIDGE_REDEMPTION_STATE_PENDING)
+        .filter_map(|r| ledger.vault_bridge_bucket(&r.bucket_id))
+        .filter(|b| b.status == postfiat_types::VAULT_BRIDGE_BUCKET_STATUS_RETIRED);
+    let active_buckets = ledger.vault_bridge_bucket_states.iter().filter(|b| {
+        b.asset_id == old.asset_id && b.status != postfiat_types::VAULT_BRIDGE_BUCKET_STATUS_RETIRED
+    });
+    for bucket in active_buckets.chain(pending_buckets) {
+        if let Ok(before) = vault_bridge_profile_for_pinned_policy(
+            ledger,
+            old,
+            &bucket.source_domain,
+            &bucket.policy_hash,
+        ) {
+            preserve(&bucket.source_domain, &bucket.policy_hash, before)?;
+        }
+    }
+    Ok(())
+}
+
+fn vault_bridge_deposit_needs_pinned_policy(
+    ledger: &LedgerState,
+    deposit: &VaultBridgeDepositRecord,
+    before: &NavProofProfile,
+    height: u64,
+) -> bool {
+    use postfiat_types::{
+        ARC_EXCLUSION_REQUESTED, FAST_INGRESS_MINT_STATUS_ESCROWED, FAST_INGRESS_MINT_STATUS_FINAL,
+        FAST_INGRESS_MINT_STATUS_RELEASED_UNCONFIRMED,
+    };
+
+    let claim_consumer_id = format!("vault_bridge_deposit_claim:{}", deposit.evidence_root);
+    let already_claimed = ledger
+        .vault_bridge_allocations
+        .iter()
+        .any(|a| a.asset_id == deposit.asset_id && a.consumer_id == claim_consumer_id);
+    let unexpired = height <= deposit.expires_at_height;
+
+    if deposit.source_proof_kind == NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1 {
+        let mint = ledger
+            .fast_ingress_campaigns
+            .iter()
+            .filter(|c| {
+                c.asset_id == deposit.asset_id && c.route_profile_hash == deposit.policy_hash
+            })
+            .flat_map(|c| &c.mints)
+            .find(|m| m.deposit_id == deposit.evidence.deposit_id);
+        // Escrow and unconfirmed exposure outlive the ordinary claim window.
+        return match mint {
+            Some(mint) => match mint.status.as_str() {
+                FAST_INGRESS_MINT_STATUS_ESCROWED
+                | FAST_INGRESS_MINT_STATUS_RELEASED_UNCONFIRMED => true,
+                FAST_INGRESS_MINT_STATUS_FINAL => !mint.claimed && !already_claimed && unexpired,
+                _ => false,
+            },
+            None => {
+                !already_claimed
+                    && unexpired
+                    && matches!(
+                        deposit.status.as_str(),
+                        VAULT_BRIDGE_DEPOSIT_STATUS_PENDING | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED
+                    )
+            }
+        };
+    }
+
+    let within_snapshot_age = before.max_snapshot_age_blocks == 0
+        || height
+            <= deposit
+                .submitted_at_height
+                .saturating_add(before.max_snapshot_age_blocks);
+    let consensus_verified =
+        vault_bridge_source_proof_is_consensus_verified(&deposit.source_proof_kind);
+
+    match deposit.status.as_str() {
+        ARC_EXCLUSION_REQUESTED => true,
+        _ if already_claimed => false,
+        VAULT_BRIDGE_DEPOSIT_STATUS_PENDING => {
+            (unexpired
+                && (within_snapshot_age
+                    || (!consensus_verified
+                        && before.verifier_kind == NAV_PROFILE_VERIFIER_MULTI_FETCH)))
+                || (!consensus_verified
+                    && before.challenge_window_blocks > 0
+                    && height
+                        < deposit
+                            .submitted_at_height
+                            .saturating_add(before.challenge_window_blocks))
+        }
+        // Renewal of a stale deposit uses the active profile.
+        VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => unexpired && within_snapshot_age,
+        _ => false,
+    }
 }
 
 /// A staged rotation, or a mismatched binding inherited at activation, cannot

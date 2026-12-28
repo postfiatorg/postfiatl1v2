@@ -454,12 +454,25 @@ fn signed_downgrade_replays_only_before_the_lock_and_authority_has_its_own_heigh
     }
 }
 
-#[test]
-fn proof_rotation_keeps_withdrawals_on_their_original_bucket() {
+fn queued_withdrawal(
+    operator: Option<&str>,
+) -> (
+    Genesis,
+    LedgerState,
+    MlDsa65KeyPair,
+    VaultBridgeRouteProfileV1,
+    VaultBridgeRedeemSettleOperation,
+) {
     let (genesis, mut ledger, key, route) = fixture();
     let issuer = ledger.asset_definitions[0].issuer.clone();
     let proof = ledger.nav_proof_profiles[0].clone();
-    let register = registration(&genesis, &ledger, &key, &proof.profile_id, &issuer);
+    let register = registration(
+        &genesis,
+        &ledger,
+        &key,
+        &proof.profile_id,
+        operator.unwrap_or(&issuer),
+    );
     assert!(execute_asset_transaction(&genesis, &mut ledger, &register, 5).accepted);
     let mut bucket = VaultBridgeBucketState::new(
         &route.asset_id,
@@ -490,7 +503,7 @@ fn proof_rotation_keeps_withdrawals_on_their_original_bucket() {
     .unwrap();
     let settlement = VaultBridgeRedeemSettleOperation {
         issuer_or_redemption_account: issuer.clone(),
-        asset_id: route.asset_id,
+        asset_id: route.asset_id.clone(),
         redemption_id: redemption.redemption_id.clone(),
         settlement_receipt_hash: "ee".repeat(48),
         settled_atoms: 50,
@@ -498,7 +511,15 @@ fn proof_rotation_keeps_withdrawals_on_their_original_bucket() {
     };
     ledger.vault_bridge_bucket_states.push(bucket);
     ledger.vault_bridge_redemptions.push(redemption);
-    let next = proof
+    (genesis, ledger, key, route, settlement)
+}
+
+#[test]
+fn proof_rotation_keeps_withdrawals_on_their_original_bucket() {
+    let (genesis, mut ledger, key, _, settlement) = queued_withdrawal(None);
+    let issuer = ledger.asset_definitions[0].issuer.clone();
+    let next = ledger.nav_proof_profiles[0]
+        .clone()
         .with_vault_bridge_route_policy_hash("df".repeat(48))
         .unwrap();
     let rotate = registration(&genesis, &ledger, &key, &next.profile_id, &issuer);
@@ -515,8 +536,197 @@ fn proof_rotation_keeps_withdrawals_on_their_original_bucket() {
     );
 }
 
+fn register_sibling(ledger: &mut LedgerState, registrant: &str) -> String {
+    let mut sibling = ledger.nav_proof_profiles[0].clone();
+    sibling.registered_by = registrant.into();
+    sibling.sp1_program_vkey = format!("0x{}", "72".repeat(32));
+    let policy = sibling.vault_bridge_route_policy_hash.clone();
+    let sibling = sibling.with_vault_bridge_route_policy_hash(policy).unwrap();
+    let id = sibling.profile_id.clone();
+    ledger.nav_proof_profiles.push(sibling);
+    id
+}
+
 #[test]
-fn finalized_deposit_keeps_operator_pinned_past_expiry_and_cancelled_does_not() {
+fn proof_rotation_cannot_make_a_queued_withdrawal_ambiguous_or_switch_its_verifier() {
+    let (genesis, mut ledger, key, _, settlement) = queued_withdrawal(None);
+    let issuer = ledger.asset_definitions[0].issuer.clone();
+    let sibling = register_sibling(&mut ledger, &issuer);
+    let next = ledger.nav_proof_profiles[0]
+        .clone()
+        .with_vault_bridge_route_policy_hash("df".repeat(48))
+        .unwrap();
+    let rotate = registration(&genesis, &ledger, &key, &next.profile_id, &issuer);
+    ledger.nav_proof_profiles.push(next);
+    let switch = registration(&genesis, &ledger, &key, &sibling, &issuer);
+    let downgrade = registration(&genesis, &ledger, &key, "legacy-oracle", &issuer);
+    let before = ledger.clone();
+    let downgrade_receipt = execute_asset_transaction(&genesis, &mut ledger, &downgrade, 8);
+    assert_eq!(
+        downgrade_receipt.code, "vault_bridge_proof_required",
+        "{downgrade_receipt:?}"
+    );
+    assert_eq!(ledger, before);
+    for tx in [&rotate, &switch] {
+        let receipt = execute_asset_transaction(&genesis, &mut ledger, tx, 8);
+        assert_eq!(
+            receipt.code, "ambiguous_vault_bridge_pinned_profile",
+            "{receipt:?}"
+        );
+        assert_eq!(ledger, before);
+    }
+
+    let mut retired = ledger.clone();
+    retired.vault_bridge_bucket_states[0].status =
+        postfiat_types::VAULT_BRIDGE_BUCKET_STATUS_RETIRED.into();
+    assert_eq!(
+        execute_asset_transaction(&genesis, &mut retired, &rotate, 8).code,
+        "ambiguous_vault_bridge_pinned_profile"
+    );
+    apply_vault_bridge_redeem_settle(&mut ledger, &settlement, 9).unwrap();
+    assert_eq!(
+        ledger.vault_bridge_redemptions[0].state,
+        VAULT_BRIDGE_REDEMPTION_STATE_SETTLED
+    );
+    assert_eq!(
+        ledger.vault_bridge_bucket_states[0].redemption_queue_atoms,
+        0
+    );
+    ledger.vault_bridge_bucket_states[0].status =
+        postfiat_types::VAULT_BRIDGE_BUCKET_STATUS_RETIRED.into();
+    assert!(execute_asset_transaction(&genesis, &mut ledger, &rotate, 10).accepted);
+}
+
+#[test]
+fn post_rotation_sibling_profile_registration_cannot_strand_live_withdrawals() {
+    let (genesis, mut ledger, key, _, settlement) = queued_withdrawal(None);
+    let issuer = ledger.asset_definitions[0].issuer.clone();
+    let original = ledger.nav_proof_profiles[0].clone();
+    let next = original
+        .clone()
+        .with_vault_bridge_route_policy_hash("df".repeat(48))
+        .unwrap();
+    let rotate = registration(&genesis, &ledger, &key, &next.profile_id, &issuer);
+    ledger.nav_proof_profiles.push(next);
+    assert!(execute_asset_transaction(&genesis, &mut ledger, &rotate, 8).accepted);
+
+    let sibling_op = postfiat_types::NavProfileRegisterOperation {
+        registrant: issuer.clone(),
+        verifier_kind: original.verifier_kind.clone(),
+        source_class: original.source_class.clone(),
+        max_snapshot_age_blocks: original.max_snapshot_age_blocks,
+        challenge_window_blocks: original.challenge_window_blocks,
+        max_epoch_gap_blocks: original.max_epoch_gap_blocks,
+        settle_deadline_blocks: original.settle_deadline_blocks,
+        min_challenge_bond: original.min_challenge_bond,
+        min_attestations: original.min_attestations,
+        tolerance_bp: original.tolerance_bp,
+        bridge_observer_min_confirmations: original.bridge_observer_min_confirmations,
+        valuation_policy_hash: original.valuation_policy_hash.clone(),
+        vault_bridge_route_policy_hash: original.vault_bridge_route_policy_hash.clone(),
+        sp1_program_vkey: format!("0x{}", "72".repeat(32)),
+        sp1_proof_encoding: original.sp1_proof_encoding.clone(),
+        max_proof_bytes: original.max_proof_bytes,
+        max_public_values_bytes: original.max_public_values_bytes,
+        public_values_schema: original.public_values_schema.clone(),
+        source_manifest_hash: original.source_manifest_hash.clone(),
+        valuation_unit_id: original.valuation_unit_id.clone(),
+        max_observation_span_blocks: original.max_observation_span_blocks,
+        allow_controlled_sources: original.allow_controlled_sources,
+    };
+    let register_sibling_tx = |state: &LedgerState| {
+        signed_asset_transaction_with_minimum_fee(
+            &genesis,
+            state,
+            &key,
+            NAV_PROFILE_REGISTER_TRANSACTION_KIND,
+            state.account(&issuer).unwrap().sequence + 1,
+            AssetTransactionOperation::NavProfileRegister(sibling_op.clone()),
+        )
+    };
+    let before = ledger.clone();
+    let tx = register_sibling_tx(&ledger);
+    let receipt = execute_asset_transaction(&genesis, &mut ledger, &tx, 9);
+    assert_eq!(
+        receipt.code, "ambiguous_vault_bridge_pinned_profile",
+        "{receipt:?}"
+    );
+    assert_eq!(ledger, before);
+
+    // Pre-cutover replay still permits historical sibling registration.
+    let mut gov = GovernanceState::new(1);
+    gov.amendments.push(amendment(LOCK, 10));
+    let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&gov);
+    let replay = execute_asset_transaction_with_replay_compatibility(
+        &genesis,
+        &mut ledger.clone(),
+        &tx,
+        9,
+        rules,
+    );
+    assert!(replay.accepted, "{replay:?}");
+
+    apply_vault_bridge_redeem_settle(&mut ledger, &settlement, 10).unwrap();
+    assert_eq!(
+        ledger.vault_bridge_redemptions[0].state,
+        VAULT_BRIDGE_REDEMPTION_STATE_SETTLED
+    );
+    ledger.vault_bridge_bucket_states[0].status =
+        postfiat_types::VAULT_BRIDGE_BUCKET_STATUS_RETIRED.into();
+    let after_tx = register_sibling_tx(&ledger);
+    let after_drain = execute_asset_transaction(&genesis, &mut ledger, &after_tx, 11);
+    assert!(after_drain.accepted, "{after_drain:?}");
+}
+
+#[test]
+fn governed_verifier_mismatch_takes_precedence_over_pin_ambiguity() {
+    let (genesis, mut ledger, key, route, _settlement) = queued_withdrawal(None);
+    let issuer = ledger.asset_definitions[0].issuer.clone();
+    let bad_sibling = register_sibling(&mut ledger, &issuer);
+    let mut gov = GovernanceState::new(1);
+    gov.amendments.push(amendment(AUTHORITY, 5));
+    gov.amendments.push(amendment(LOCK, 5));
+    govern(&mut gov, route);
+    let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&gov);
+    let tx = registration(&genesis, &ledger, &key, &bad_sibling, &issuer);
+    let before = ledger.clone();
+    let receipt =
+        crate::execute_asset_transaction_with_compatibility(&genesis, &mut ledger, &tx, 8, rules);
+    assert_eq!(
+        receipt.code, "vault_bridge_route_authority_mismatch",
+        "{receipt:?}"
+    );
+    assert_eq!(ledger, before);
+}
+
+#[test]
+fn unused_operator_sibling_cannot_pin_the_operator() {
+    let (genesis, mut ledger, key, _, settlement) = queued_withdrawal(Some("operator"));
+    register_sibling(&mut ledger, "operator");
+    let proof = ledger.nav_proof_profiles[0].clone();
+    let drop_operator = registration(
+        &genesis,
+        &ledger,
+        &key,
+        &proof.profile_id,
+        &proof.registered_by,
+    );
+    let receipt = execute_asset_transaction(&genesis, &mut ledger, &drop_operator, 8);
+    assert!(receipt.accepted, "{receipt:?}");
+    let bucket = &ledger.vault_bridge_bucket_states[0];
+    let resolved = vault_bridge_profile_for_pinned_policy(
+        &ledger,
+        &ledger.nav_assets[0],
+        &bucket.source_domain,
+        &bucket.policy_hash,
+    )
+    .unwrap();
+    assert_eq!(resolved.profile_id, proof.profile_id);
+    apply_vault_bridge_redeem_settle(&mut ledger, &settlement, 9).unwrap();
+}
+
+#[test]
+fn only_claimable_finalized_deposits_and_fresh_uncounted_receipts_pin_the_operator() {
     let (genesis, mut ledger, key, route) = fixture();
     let (_, arc, mut deposit) = arc_real_proof_propose_fixture();
     let operator = ml_dsa_65_keygen().unwrap();
@@ -552,19 +762,304 @@ fn finalized_deposit_keeps_operator_pinned_past_expiry_and_cancelled_does_not() 
         3,
     )
     .expect("deposit finalized");
-    let after_expiry = ledger.vault_bridge_deposits[0].expires_at_height + 10;
-    let next = ledger.nav_proof_profiles[0].profile_id.clone();
-    let drop_operator = registration(&genesis, &ledger, &key, &next, &issuer);
-    let receipt = execute_asset_transaction(&genesis, &mut ledger, &drop_operator, after_expiry);
+    let record = &ledger.vault_bridge_deposits[0];
+    let snapshot_end = record.submitted_at_height + old.max_snapshot_age_blocks;
+    let expiry = record.expires_at_height;
+    assert!(snapshot_end < expiry);
+    let next = &ledger.nav_proof_profiles[0].profile_id;
+    let drop_operator = registration(&genesis, &ledger, &key, next, &issuer);
+    let attempt = |state: &mut LedgerState, height| {
+        execute_asset_transaction(&genesis, state, &drop_operator, height)
+    };
+    let receipt = attempt(&mut ledger.clone(), snapshot_end);
     assert_eq!(receipt.code, "vault_bridge_operator_pinned", "{receipt:?}");
+    assert!(attempt(&mut ledger.clone(), snapshot_end + 1).accepted);
+    assert!(attempt(&mut ledger.clone(), expiry + 1).accepted);
 
-    // Once cancelled instead of finalized, dropping the operator is permitted.
-    ledger.vault_bridge_deposits[0].status =
-        postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED.to_string();
-    let drop_after_cancel = registration(&genesis, &ledger, &key, &next, &issuer);
-    let receipt =
-        execute_asset_transaction(&genesis, &mut ledger, &drop_after_cancel, after_expiry);
+    let mut short = ledger.clone();
+    short.vault_bridge_deposits[0].expires_at_height = 5;
+    assert_eq!(attempt(&mut short, 5).code, "vault_bridge_operator_pinned");
+    assert!(attempt(&mut short, 6).accepted);
+
+    let mut consumed = ledger.clone();
+    let evidence = &record.evidence;
+    let mut counted = VaultBridgeReceipt::new(
+        &genesis.chain_id,
+        &record.asset_id,
+        evidence.source_domain(),
+        evidence.source_asset_ref(),
+        VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT,
+        evidence.amount_atoms,
+        evidence.source_tx_or_attestation(),
+        evidence.finality_ref(),
+        evidence.vault_id(),
+        &record.policy_hash,
+        record.submitted_at_height,
+        expiry,
+        Some(evidence.clone()),
+    )
+    .unwrap();
+    // Isolate the receipt from the deposit that produced it.
+    let mut receipts = ledger.clone();
+    receipts.vault_bridge_deposits.clear();
+    receipts.vault_bridge_receipts.push(counted.clone());
+    assert_eq!(
+        attempt(&mut receipts, snapshot_end).code,
+        "vault_bridge_operator_pinned"
+    );
+    receipts.vault_bridge_receipts[0].status = VAULT_BRIDGE_RECEIPT_STATUS_FINALIZED.into();
+    receipts.vault_bridge_receipts[0].finalized_at_height = 3;
+    assert_eq!(
+        attempt(&mut receipts, snapshot_end).code,
+        "vault_bridge_operator_pinned"
+    );
+    assert!(attempt(&mut receipts, snapshot_end + 1).accepted);
+
+    counted.status = VAULT_BRIDGE_RECEIPT_STATUS_COUNTED.into();
+    counted.finalized_at_height = 3;
+    counted.counted_at_height = 4;
+    counted.counted_value_atoms = evidence.amount_atoms;
+    counted.allocated_value_atoms = evidence.amount_atoms;
+    // Keep the claim history without an independent live bucket obligation.
+    let mut bucket = VaultBridgeBucketState::new(
+        &record.asset_id,
+        evidence.source_domain(),
+        &record.policy_hash,
+        5,
+    )
+    .unwrap();
+    bucket.status = postfiat_types::VAULT_BRIDGE_BUCKET_STATUS_RETIRED.into();
+    let mut other_asset_claim = ledger.clone();
+    other_asset_claim.vault_bridge_allocations.push(
+        VaultBridgeAllocation::new(
+            &genesis.chain_id,
+            &counted.receipt_id,
+            "ff".repeat(48),
+            &bucket.bucket_id,
+            evidence.amount_atoms,
+            VAULT_BRIDGE_ALLOCATION_PURPOSE_SUPPLY,
+            format!("vault_bridge_deposit_claim:{}", record.evidence_root),
+            4,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        attempt(&mut other_asset_claim, 5).code,
+        "vault_bridge_operator_pinned"
+    );
+    consumed.vault_bridge_allocations.push(
+        VaultBridgeAllocation::new(
+            &genesis.chain_id,
+            &counted.receipt_id,
+            &record.asset_id,
+            &bucket.bucket_id,
+            evidence.amount_atoms,
+            VAULT_BRIDGE_ALLOCATION_PURPOSE_SUPPLY,
+            format!("vault_bridge_deposit_claim:{}", record.evidence_root),
+            4,
+        )
+        .unwrap(),
+    );
+    consumed.vault_bridge_bucket_states.push(bucket);
+    consumed.vault_bridge_receipts.push(counted);
+    let receipt = attempt(&mut consumed, 5);
     assert!(receipt.accepted, "{receipt:?}");
+
+    ledger.vault_bridge_deposits[0].status =
+        postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED.into();
+    assert!(attempt(&mut ledger, 5).accepted);
+}
+
+#[test]
+fn pending_deposits_follow_challenge_and_arc_exclusion_deadlines() {
+    let (_, ledger, proposal) = arc_real_proof_propose_fixture();
+    let mut profile = ledger.nav_proof_profiles[0].clone();
+    profile.challenge_window_blocks = 10;
+    let mut record = VaultBridgeDepositRecord::new(
+        proposal.asset_id,
+        proposal.evidence_root,
+        proposal.evidence,
+        proposal.policy_hash,
+        "",
+        "",
+        "",
+        proposal.proposer,
+        2,
+        5,
+    )
+    .unwrap();
+    let live = |record: &VaultBridgeDepositRecord, height| {
+        vault_bridge_deposit_needs_pinned_policy(&ledger, record, &profile, height)
+    };
+    assert!(live(&record, 11));
+    assert!(!live(&record, 12));
+    let mut challenged = record.clone();
+    challenged.status = VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED.into();
+    challenged.challenger = "challenger".into();
+    challenged.challenge_hash = "47".repeat(48);
+    challenged.validate().unwrap();
+    assert!(!live(&challenged, 4));
+    let mut verified = record.clone();
+    verified.source_proof_kind = proposal.source_proof_kind;
+    verified.source_proof_hash = proposal.source_proof_hash;
+    verified.source_public_values_hash = proposal.source_public_values_hash;
+    verified.expires_at_height = 50;
+    verified.validate().unwrap();
+    let mut aged_profile = profile.clone();
+    aged_profile.max_snapshot_age_blocks = 5;
+    assert!(vault_bridge_deposit_needs_pinned_policy(
+        &ledger,
+        &verified,
+        &aged_profile,
+        7
+    ));
+    assert!(!vault_bridge_deposit_needs_pinned_policy(
+        &ledger,
+        &verified,
+        &aged_profile,
+        8
+    ));
+    aged_profile.verifier_kind = NAV_PROFILE_VERIFIER_MULTI_FETCH.into();
+    assert!(!vault_bridge_deposit_needs_pinned_policy(
+        &ledger,
+        &verified,
+        &aged_profile,
+        8
+    ));
+    aged_profile.verifier_kind = profile.verifier_kind.clone();
+    aged_profile.max_snapshot_age_blocks = 0;
+    assert!(!vault_bridge_deposit_needs_pinned_policy(
+        &ledger,
+        &verified,
+        &aged_profile,
+        51
+    ));
+
+    record.expires_at_height = 2 + postfiat_types::ARC_EXCLUSION_GRACE_BLOCKS;
+    record.status = postfiat_types::ARC_EXCLUSION_REQUESTED.into();
+    record.validate().unwrap();
+    assert!(live(&record, record.expires_at_height + 1));
+    record.status = postfiat_types::ARC_EXCLUDED.into();
+    record.finalized_at_height = record.expires_at_height;
+    record.validate().unwrap();
+    assert!(!live(&record, record.expires_at_height));
+}
+
+#[test]
+fn bonded_deposit_pins_the_operator_while_exposure_or_a_claim_is_live() {
+    use postfiat_types::{
+        FastIngressCampaignStateV1, FastIngressMintRecordV1, FAST_INGRESS_CAMPAIGN_SCHEMA_V1,
+        FAST_INGRESS_MINT_STATUS_ESCROWED as ESCROWED, FAST_INGRESS_MINT_STATUS_FINAL as FINAL,
+        FAST_INGRESS_MINT_STATUS_RELEASED_UNCONFIRMED as RELEASED,
+        FAST_INGRESS_MINT_STATUS_REVERTED_ESCROWED as REVERTED_ESCROWED,
+        FAST_INGRESS_MINT_STATUS_REVERTED_RELEASED as REVERTED_RELEASED,
+    };
+
+    let (genesis, mut ledger, key, route) = fixture();
+    let evidence = vault_bridge_evidence(10, "33");
+    let policy = "ab".repeat(48);
+    let mut old = ledger.nav_proof_profiles[0].clone();
+    old.registered_by = "operator".into();
+    old.source_class = format!("vault_bridge:{}", evidence.source_domain());
+    old.verifier_kind = NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1.into();
+    let old = old.with_vault_bridge_route_policy_hash(&policy).unwrap();
+    let register = registration(&genesis, &ledger, &key, &old.profile_id, &old.registered_by);
+    ledger.nav_proof_profiles.push(old);
+    assert!(execute_asset_transaction(&genesis, &mut ledger, &register, 1).accepted);
+    ledger.vault_bridge_deposits.push(
+        VaultBridgeDepositRecord::new(
+            &route.asset_id,
+            vault_bridge_deposit_evidence_root(&evidence).unwrap(),
+            evidence.clone(),
+            &policy,
+            NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
+            "11".repeat(48),
+            "22".repeat(48),
+            "operator",
+            2,
+            100,
+        )
+        .unwrap(),
+    );
+    let next = &ledger.nav_proof_profiles[0];
+    let drop_operator = registration(
+        &genesis,
+        &ledger,
+        &key,
+        &next.profile_id,
+        &next.registered_by,
+    );
+    let attempt = |state: &mut LedgerState, height| {
+        execute_asset_transaction(&genesis, state, &drop_operator, height)
+    };
+    assert_eq!(
+        attempt(&mut ledger.clone(), 100).code,
+        "vault_bridge_operator_pinned"
+    );
+    assert!(attempt(&mut ledger.clone(), 101).accepted);
+
+    let mint = FastIngressMintRecordV1 {
+        mint_id: "03".repeat(32),
+        deposit_key: "04".repeat(32),
+        source_chain_id: evidence.source_chain_id,
+        vault_address: evidence.vault_address,
+        deposit_id: evidence.deposit_id,
+        amount_atoms: evidence.amount_atoms,
+        recipient: evidence.pftl_recipient,
+        route_id: "arbitrum".into(),
+        route_epoch: 1,
+        source_assertion_id: "05".repeat(32),
+        initial_latest_confirmed_assertion_id: "06".repeat(32),
+        source_l1_block_hash: "07".repeat(32),
+        source_l2_block_hash: "08".repeat(32),
+        accepted_height: 2,
+        status: ESCROWED.into(),
+        claimed: false,
+    };
+    ledger
+        .fast_ingress_campaigns
+        .push(FastIngressCampaignStateV1 {
+            schema: FAST_INGRESS_CAMPAIGN_SCHEMA_V1.into(),
+            route_profile_hash: policy,
+            route_epoch: 1,
+            manifest_hash: "09".repeat(32),
+            asset_id: route.asset_id,
+            cap_atoms: 100,
+            age_margin_blocks: 64,
+            age_release_enabled: true,
+            exposure_total_atoms: mint.amount_atoms,
+            paused: false,
+            mints: vec![mint],
+        });
+    for (status, claimed, height, pinned) in [
+        (ESCROWED, false, 101, true),
+        (RELEASED, true, 101, true),
+        (FINAL, false, 100, true),
+        (FINAL, false, 101, false),
+        (FINAL, true, 100, false),
+        (FINAL, true, 101, false),
+        (REVERTED_ESCROWED, false, 100, false),
+        (REVERTED_ESCROWED, false, 101, false),
+        (REVERTED_RELEASED, true, 101, false),
+    ] {
+        let mut state = ledger.clone();
+        let campaign = &mut state.fast_ingress_campaigns[0];
+        campaign.mints[0].status = status.into();
+        campaign.mints[0].claimed = claimed;
+        if status == FINAL {
+            campaign.exposure_total_atoms = 0;
+        }
+        campaign.validate().unwrap();
+        let receipt = attempt(&mut state, height);
+        if pinned {
+            assert_eq!(
+                receipt.code, "vault_bridge_operator_pinned",
+                "{status} at {height}: {receipt:?}"
+            );
+        } else {
+            assert!(receipt.accepted, "{status} at {height}: {receipt:?}");
+        }
+    }
 }
 
 #[test]

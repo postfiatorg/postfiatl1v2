@@ -4317,6 +4317,14 @@ fn apply_asset_operation<'a>(
                     "nav proof profile with identical parameters is already registered".to_string(),
                 ));
             }
+            if bridge_rules.vault_bridge_proof_lock_v1_active(block_height) {
+                ensure_vault_bridge_profile_register_preserves_pinned_policies(
+                    ledger,
+                    &profile,
+                    bridge_rules,
+                    block_height,
+                )?;
+            }
             ledger.nav_proof_profiles.push(profile);
             Ok(())
         }
