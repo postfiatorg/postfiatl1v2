@@ -1,15 +1,21 @@
 id = "fastpay"
 layer = "payments"
-stage = "live"
+stage = "live"   # The program that runs today. The specification below is for the next one, which is not built yet.
 title = "FastPay"
 kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Single-owner native payments, certificate delivery, anchoring and recovery."
+summary = "Payments that settle before any block, once enough validators say they have carried them out. The specification describes the next version. The program that runs today is older and works by the documents listed below it."
 tasks = ["task_0430af999343e31b93002872c2e78f21"]
 
 [spec]
+path = "docs/specs/fastpay-v2.md"
+
+[[docs]]
+path = "docs/specs/fastpay-v2-checks.md"
+
+[[docs]]
 path = "docs/specs/fast-lanes-v1.md"
 
 [[docs]]
@@ -54,7 +60,7 @@ path = "docs/research/fastpay-committee-size/2026-12-07-recovery-filing-size.md"
 
 [[proofs]]
 package = "formal/lean/fastpay-v3"
-covers = "hand-written model of recovery decision rules in crates/execution/src/owned_transfer_recovery.rs; single committee (does not cover committee rotation, cryptography, or crates/fastpay-prototype)"
+covers = "the program that runs today: hand-written model of recovery decision rules in crates/execution/src/owned_transfer_recovery.rs; single committee (does not cover committee rotation, cryptography, or crates/fastpay-prototype)"
 
 # What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
 # named here is pinned in the package's lean-check.toml.
@@ -142,6 +148,101 @@ detail = "These are left out of the written rules."
 says = "The prototype and the fast path's own machinery."
 checked_by = "tests"
 detail = "crates/fastpay-prototype, block anchoring, checkpoints and the mempool are not modelled."
+
+[[proofs]]
+package = "formal/lean/fastpay-epoch"
+covers = "the protocol in docs/specs/fastpay-v2.md, parts 2 to 7. These proofs are about the specification. The new program is not built yet, so they say nothing about code that runs today."
+
+[[proofs.rules_out]]
+says = "Two different payments that spend the same coin cannot both be certified in one epoch."
+detail = "An epoch is about one day. A certificate is an order with the votes of enough validators, five of six. Whatever a faulty validator does, two certificates of one epoch that share a coin are for the same order."
+needs = "Fewer than one validator in three is faulty in an epoch, an honest one remembers which order it has locked a coin for, and signatures cannot be forged."
+theorems = ["FastPayEpoch.no_two_certificates", "FastPayEpoch.quorum_intersection_honest"]
+
+[[proofs.rules_out]]
+says = "A coin cannot be spent twice, on any day."
+detail = "When a payment enters a block, no earlier payment has spent its coins, over all epochs together. Within an epoch a coin leaves the ledger only through a certificate."
+needs = "As above, and all honest validators see the same blocks."
+theorems = ["FastPayEpoch.no_coin_spent_twice", "FastPayEpoch.coin_leaves_only_by_certificate"]
+
+[[proofs.rules_out]]
+says = "A settled payment cannot get lost when an epoch ends."
+detail = "A payment is settled once enough validators have signed that they carried it out. When the next epoch begins, every such payment stands in a block. What a validator takes back at the change was never settled, and never becomes settled."
+needs = "As above."
+theorems = ["FastPayEpoch.settled_survives", "FastPayEpoch.takes_back_only_unsettled"]
+
+[[proofs.rules_out]]
+says = "A coin cannot stay locked for good because its owner signed two orders for it."
+detail = "If neither order gets enough votes, all locks fall at the end of the epoch. In the next epoch the honest validators alone can certify and settle one new order for the coin. The package also runs one such case from start to end."
+needs = "The owner signs only one order for the coin that may be voted in the new epoch, and the validators can reach each other."
+theorems = ["FastPayEpoch.locks_fall", "FastPayEpoch.honest_order_settles", "FastPayEpoch.stuck_coin_example"]
+
+[[proofs.rules_out]]
+says = "Changing the key of an account cannot be used to spend a coin twice."
+detail = "Two orders under different keys of one account cannot both be certified for the same coin in one epoch, also if validators see the change at different moments. A key that was replaced in an earlier epoch authorises nothing any more."
+needs = "As for the first claim."
+theorems = ["FastPayEpoch.key_change_makes_no_second_certificate", "FastPayEpoch.replaced_key_is_dead", "FastPayEpoch.voted_key_counts"]
+
+[[proofs.rules_out]]
+says = "FastPay cannot create or lose money."
+detail = "At every step the coins, the storage fund, the amounts paid out to accounts and the burned fees together equal what was there and what was paid in. The fund can always give back what it owes for the coins that exist."
+needs = "This is a model of the sums alone. No theorem joins it with the model of votes and epochs."
+theorems = ["FastPayEpoch.conservation", "FastPayEpoch.never_more_out_than_in", "FastPayEpoch.fund_covers"]
+
+[[proofs.rules_out]]
+says = "Two honest validators cannot judge the same block differently."
+detail = "Whether a block is valid depends only on the blocks before it and on the block itself, never on what a validator has carried out on its own. They also agree on when an epoch closes and on the price for the next one."
+needs = "Both have the same blocks before it."
+theorems = ["FastPayEpoch.Blocks.all_judge_alike", "FastPayEpoch.Blocks.same_closing", "FastPayEpoch.Blocks.same_price"]
+
+[[proofs.rules_out]]
+says = "A payment that an honest validator has carried out cannot be kept out of the blocks for ever."
+detail = "Each validator hands in what it has carried out, in one queue. Nothing new gets in front of a payment but a limited number of words that end the epoch. So its turn comes."
+needs = "The validator gets its turn to propose again and again, and its blocks are accepted."
+theorems = ["FastPayEpoch.carried_out_gets_in", "FastPayEpoch.queue_never_grows_before", "FastPayEpoch.queue_can_go_on"]
+
+[[proofs.rules_out]]
+says = "Faulty validators cannot keep an epoch from ending once it closes."
+detail = "Whatever they do or leave out, a closing epoch reaches the next one."
+needs = "Honest validators learn of every block in the end, and what they have to hand in gets into a block in the end."
+theorems = ["FastPayEpoch.closing_epoch_ends"]
+
+[[proofs.found]]
+says = "A shortcut in the block check would have split the validators."
+numbers = "Two validators hold the same blocks. One of them has already carried out a payment and skips the checks for it. A block holds this payment without any votes. The first validator accepts the block, the other refuses it."
+size = "Validators would disagree about which blocks are valid, and blocks could stop."
+status = "Found while the specification was written, before any code of the new version. The specification now demands every check for every payment in a block."
+theorems = ["FastPayEpoch.Blocks.shortcut_splits"]
+
+[[proofs.not_covered]]
+says = "Any program. The new one is not built yet."
+checked_by = "nobody"
+detail = "There is no comparison between these rules and Rust code so far. The program that runs today follows other rules. The package fastpay-v3 is about those."
+
+[[proofs.not_covered]]
+says = "That all validators see the same blocks."
+checked_by = "nobody"
+detail = "It is assumed here. The proofs about it belong to the part on consensus."
+
+[[proofs.not_covered]]
+says = "How long the end of an epoch takes, and that enough validators say they are ready for it."
+checked_by = "nobody"
+detail = "Proved is only that a closing epoch ends. If the validators of the next epoch are not ready, the running one goes on."
+
+[[proofs.not_covered]]
+says = "That the limits on load and on the size of a block are well chosen."
+checked_by = "nobody"
+detail = "The specification lists what has to be measured before the start."
+
+[[proofs.not_covered]]
+says = "What the wallet does."
+checked_by = "nobody"
+detail = "Its checks of votes and receipts, the search for a lost order and the questions to the validators are in the specification only."
+
+[[proofs.not_covered]]
+says = "Signatures, digests, the format of messages, and that two coins never get the same ID."
+checked_by = "nobody"
+detail = "Signatures are entries that only their owner can add, and different contents have different digests. The numbers in the specification are recomputed by the programs on its page of checks."
 
 [[live]]
 kind = "deployment record"
