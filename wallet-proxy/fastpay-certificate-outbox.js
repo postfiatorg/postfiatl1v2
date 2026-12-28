@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { parseJsonWithBigInts } = require('./json-exact');
 
 const LEGACY_SCHEMA = 'postfiat-fastpay-certificate-outbox-v1';
 const SCHEMA = 'postfiat-fastpay-certificate-outbox-v2';
@@ -11,6 +12,7 @@ const RECORD_SCHEMA = 'postfiat-fastpay-certificate-outbox-record-v2';
 const COMPLETED_SCHEMA = 'postfiat-fastpay-certificate-completed-v1';
 const MAX_PENDING_CERTIFICATES = 1024;
 const MAX_COMPLETED_CERTIFICATES = 1024;
+const MAX_EXPIRED_CERTIFICATES = 1024;
 const COMPLETED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_OUTBOX_BYTES = 16 * 1024 * 1024;
 // Room one pending record may still need in the JSON form: a receipt of up to 12 KiB from each of at most 25
@@ -126,6 +128,26 @@ function clone(value) {
   return structuredClone(value);
 }
 
+function blockHeight(value) {
+  if (typeof value === 'string' && /^(0|[1-9]\d{0,19})$/.test(value)) value = BigInt(value);
+  if (Number.isSafeInteger(value)) value = BigInt(value);
+  return typeof value === 'bigint' && value >= 0n && value <= 0xffffffffffffffffn ? value : null;
+}
+
+// Read the signed window, never a caller-supplied expiry on the outbox entry.
+const closingHeights = new WeakMap();
+function closingHeight(record) {
+  if (!closingHeights.has(record)) {
+    let height = null;
+    try {
+      const recovery = parseJsonWithBigInts(record.request.params.cert_json)?.order?.recovery;
+      height = blockHeight(recovery?.recovery_closes_at_height);
+    } catch { /* Unknown windows must remain pending. */ }
+    closingHeights.set(record, height);
+  }
+  return closingHeights.get(record);
+}
+
 function canonicalJson(value) {
   if (Array.isArray(value)) {
     return `[${value.map(canonicalJson).join(',')}]`;
@@ -225,6 +247,12 @@ class FastpayCertificateOutbox {
       : COMPLETED_RETENTION_MS;
     this.records = new Map();
     this.completedRecords = new Map();
+    this.expiredRecords = new Map();
+    const margin = options.expireMarginBlocks ?? process.env.FASTPAY_OUTBOX_EXPIRE_MARGIN_BLOCKS ?? 16;
+    if (!/^\d+$/.test(String(margin)) || !Number.isSafeInteger(Number(margin))) {
+      throw new Error('Invalid FASTPAY_OUTBOX_EXPIRE_MARGIN_BLOCKS');
+    }
+    this.expireMarginBlocks = Number(margin);
     this.applyBatches = new Map();
     this.wal = options.wal === true;
     this.compactBytes = options.compactBytes || 4 * 1024 * 1024;
@@ -234,7 +262,7 @@ class FastpayCertificateOutbox {
     this.acquireLock();
     try {
       this.load();
-      for (const record of [...this.records.values(), ...this.completedRecords.values()]) {
+      for (const record of [...this.records.values(), ...this.completedRecords.values(), ...this.expiredRecords.values()]) {
         this.trackSize(record.certificate_id, Buffer.byteLength(JSON.stringify(record)) + 1);
       }
       this.assertLockHeld();
@@ -342,11 +370,13 @@ class FastpayCertificateOutbox {
       throw new Error('FastPay certificate outbox has an invalid schema');
     }
     const completed = legacy ? [] : document.completed;
+    const expired = document.expired ?? [];
     if (!Array.isArray(completed)) {
       throw new Error('FastPay certificate outbox has an invalid completed-record set');
     }
     if (document.records.length > MAX_PENDING_CERTIFICATES
-        || completed.length > MAX_COMPLETED_CERTIFICATES) {
+        || completed.length > MAX_COMPLETED_CERTIFICATES
+        || !Array.isArray(expired) || expired.length > MAX_EXPIRED_CERTIFICATES) {
       throw new Error('FastPay certificate outbox exceeds its record limit');
     }
     for (const value of document.records) {
@@ -364,18 +394,31 @@ class FastpayCertificateOutbox {
       }
       this.completedRecords.set(record.certificate_id, record);
     }
+    for (const record of expired) {
+      const id = record?.certificate_id;
+      if (typeof id !== 'string' || record.status !== 'expired' || this.records.has(id)
+          || this.completedRecords.has(id) || this.expiredRecords.has(id)) {
+        throw new Error('Invalid FastPay expired certificate');
+      }
+      this.expiredRecords.set(id, record);
+    }
     if (lines) {
       this.replaying = true;
       for (const line of lines) {
         const { op, id, value, at, evicted } = decodeLine(line);
         this.now = () => at;
         if (op === 'enqueue') this.enqueue(value);
+        else if (op === 'reveal' && this.records.has(id)) this.markReveal(id, value);
+        else if (op === 'expire') this.#moveExpired(value);
         else if (op === 'ack' && this.records.has(id)) this.markAppliedBatch(id, value);
         else if (op === 'terminal' && this.records.has(id)) this.markTerminal(id, value);
         else if (op === 'complete') {
           if (!this.complete(id)) throw new Error('Invalid FastPay WAL completion');
         } else if (op !== 'compact') throw new Error('Invalid FastPay WAL transition');
-        for (const key of evicted || []) this.completedRecords.delete(key);
+        for (const key of evicted || []) {
+          this.completedRecords.delete(key);
+          this.expiredRecords.delete(key);
+        }
       }
       this.now = clock;
       this.replaying = false;
@@ -399,6 +442,7 @@ class FastpayCertificateOutbox {
       certificate_id: value.certificate_id,
       method: value.method,
       request: clone(value.request),
+      ...(value.reveal && { reveal: clone(value.reveal) }),
       ...(value.verified_transfer ? { verified_transfer: true } : {}),
       operation_digest: digest,
       created_at_ms: Number.isSafeInteger(value.created_at_ms) && value.created_at_ms >= 0
@@ -449,6 +493,85 @@ class FastpayCertificateOutbox {
     return record ? clone(record) : null;
   }
 
+  hasPending(certificateId) {
+    return this.records.has(certificateId);
+  }
+
+  expired() {
+    return [...this.expiredRecords.values()].map(clone);
+  }
+
+  markReveal(id, value) {
+    const before = this.records.get(id);
+    if (!before || before.terminal_result) return;
+    const record = { ...before, reveal: clone(value) };
+    this.records.set(id, record);
+    try {
+      this.persist({ op: 'reveal', id, value }, record);
+    } catch (error) {
+      this.records.set(id, before);
+      throw error;
+    }
+  }
+
+  // Replay checks the original observation and margin, even after a config change.
+  #moveExpired(entries) {
+    for (const entry of entries) {
+      const id = entry.certificate_id;
+      const record = this.records.get(id);
+      const close = record && closingHeight(record);
+      const tip = blockHeight(entry.tip_height);
+      const margin = blockHeight(entry.margin_blocks);
+      if (!record || record.terminal_result || close === null || margin === null || tip === null
+          || entry.status !== 'expired' || blockHeight(entry.recovery_closes_at_height) !== close
+          || tip <= close + margin || record.operation_digest !== entry.operation_digest) {
+        throw new Error('Invalid FastPay expiry transition');
+      }
+      this.records.delete(id);
+      this.expiredRecords.set(id, entry);
+    }
+  }
+
+  sweepExpired(tipHeight) {
+    const tip = blockHeight(tipHeight);
+    if (tip === null) return 0;
+    const entries = [];
+    for (const record of this.records.values()) {
+      const close = closingHeight(record);
+      if (close === null || tip <= close + BigInt(this.expireMarginBlocks)) continue;
+      // A signed quorum still awaiting stragglers is a successful replay.
+      if (record.terminal_result) {
+        this.complete(record.certificate_id);
+        continue;
+      }
+      entries.push({
+        status: 'expired', certificate_id: record.certificate_id, method: record.method,
+        operation_digest: record.operation_digest, expired_at_ms: this.now(),
+        tip_height: String(tip), recovery_closes_at_height: String(close),
+        margin_blocks: this.expireMarginBlocks, reveal_status: record.reveal?.status ?? null,
+      });
+    }
+    if (!entries.length) return 0;
+    const pendingBefore = new Map(this.records);
+    const expiredBefore = new Map(this.expiredRecords);
+    try {
+      this.#moveExpired(entries);
+      const evicted = [];
+      while (this.expiredRecords.size > MAX_EXPIRED_CERTIFICATES) {
+        const id = this.expiredRecords.keys().next().value;
+        this.expiredRecords.delete(id);
+        evicted.push(id);
+      }
+      this.persist({ op: 'expire', value: entries, evicted });
+    } catch (error) {
+      this.records = pendingBefore;
+      this.expiredRecords = expiredBefore;
+      throw error;
+    }
+    for (const entry of entries) console.error(JSON.stringify({ event: 'fastpay_certificate_expired', ...entry }));
+    return entries.length;
+  }
+
   completed() {
     this.compact();
     return [...this.completedRecords.values()].map(clone);
@@ -470,6 +593,7 @@ class FastpayCertificateOutbox {
 
   enqueue(record) {
     if (this.failed) throw new Error('FastPay outbox requires restart');
+    if (this.expiredRecords.has(record.certificate_id)) throw new Error('FastPay certificate expired');
     const existing = this.records.get(record.certificate_id)
       || this.completedRecords.get(record.certificate_id);
     if (existing) {
@@ -649,6 +773,7 @@ class FastpayCertificateOutbox {
       schema: SCHEMA,
       records: [...this.records.values()],
       completed: [...this.completedRecords.values()],
+      expired: [...this.expiredRecords.values()],
     };
     return this.wal ? WAL_HEADER + walLine(document) : JSON.stringify(document) + '\n';
   }
@@ -675,13 +800,21 @@ class FastpayCertificateOutbox {
         if (pendingBytes > MAX_OUTBOX_BYTES) throw new Error('FastPay outbox pending byte budget exhausted');
       }
       let total = this.liveBytes + size + 128 - (this.sizes.get(record?.certificate_id) || 0);
+      const replacements = new Map();
+      if (event.op === 'expire') {
+        for (const entry of event.value) {
+          const bytes = Buffer.byteLength(JSON.stringify(entry)) + 1;
+          replacements.set(entry.certificate_id, bytes);
+          total += bytes - this.sizes.get(entry.certificate_id);
+        }
+      }
       for (const id of evicted) total -= this.sizes.get(id) || 0;
       // A completed replay cache must never crowd out a pending receipt.
       if (total > MAX_OUTBOX_BYTES) {
-        for (const id of this.completedRecords.keys()) {
+        for (const id of [...this.expiredRecords.keys(), ...this.completedRecords.keys()]) {
           if (id === record?.certificate_id) continue;
           evicted.push(id);
-          total -= this.sizes.get(id) || 0;
+          total -= replacements.get(id) || this.sizes.get(id) || 0;
           if (total <= MAX_OUTBOX_BYTES) break;
         }
         if (total > MAX_OUTBOX_BYTES) throw new Error('FastPay certificate outbox exceeds its byte limit');
@@ -705,8 +838,10 @@ class FastpayCertificateOutbox {
       } finally { fs.closeSync(fd); }
       this.tail?.push(line);
       this.appendedBytes += Buffer.byteLength(line);
+      for (const [id, bytes] of replacements) this.trackSize(id, bytes);
       for (const id of evicted) {
         this.completedRecords.delete(id);
+        this.expiredRecords.delete(id);
         this.trackSize(id, 0);
       }
       if (record) this.trackSize(record.certificate_id, size);
@@ -732,18 +867,20 @@ class FastpayCertificateOutbox {
       // Finished records are only a replay cache. A six-validator certificate record is about 184 KB, so the byte
       // limit is reached long before the record cap; drop the oldest finished ones, never a pending one.
       const kept = new Map(this.completedRecords);
+      const expired = new Map(this.expiredRecords);
       const oldest = [...kept.values()].sort((left, right) => left.completed_at_ms - right.completed_at_ms
         || left.certificate_id.localeCompare(right.certificate_id));
       let excess = Buffer.byteLength(body) - MAX_OUTBOX_BYTES;
-      for (const stale of oldest) {
+      for (const stale of [...expired.values(), ...oldest]) {
         if (excess <= 0) break;
         if (stale.certificate_id === record?.certificate_id) continue;
         this.completedRecords.delete(stale.certificate_id);
+        this.expiredRecords.delete(stale.certificate_id);
         excess -= Buffer.byteLength(JSON.stringify(stale)) + 1;
       }
       body = this.snapshot();
-      if (Buffer.byteLength(body) > MAX_OUTBOX_BYTES) this.completedRecords = kept;
-      else keptBeforeEviction = kept;
+      keptBeforeEviction = { completedRecords: kept, expiredRecords: expired };
+      if (Buffer.byteLength(body) > MAX_OUTBOX_BYTES) Object.assign(this, keptBeforeEviction);
     }
     if (Buffer.byteLength(body) > (this.wal ? MAX_WAL_BYTES : MAX_OUTBOX_BYTES)) {
       throw new Error('FastPay certificate outbox exceeds its byte limit');
@@ -760,7 +897,7 @@ class FastpayCertificateOutbox {
       fs.renameSync(temp, this.filePath);
     } catch (error) {
       // The file still holds the evicted records, so memory must too, whatever the cleanup below does.
-      if (keptBeforeEviction) this.completedRecords = keptBeforeEviction;
+      if (keptBeforeEviction) Object.assign(this, keptBeforeEviction);
       if (fd !== undefined) fs.closeSync(fd);
       if (temp) fs.rmSync(temp, { force: true });
       throw error;
@@ -809,6 +946,7 @@ class FastpayCertificateOutbox {
 }
 
 module.exports = {
+  blockHeight,
   COMPLETED_RETENTION_MS,
   FastpayCertificateOutbox,
   LOCK_STALE_MS,

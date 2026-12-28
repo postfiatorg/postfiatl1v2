@@ -1,13 +1,40 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { signingBytes, transferContext, ackBytes, ackContext, verifyTransfer } = require('../fastpay-verification');
 const hex = bytes => Buffer.from(bytes).toString('hex');
 
-module.exports = async function fixture(root = true, size = 6) {
+// FastPayRecoveryCommitteeV1::computed_root, needed by the wallet filing encoder.
+function registryRoot(roster) {
+  const domain = 'postfiat.fastpay.recovery-committee.root.v2\0';
+  const hash = createHash('sha3-384').update(domain).update(domain);
+  const u64 = n => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64BE(BigInt(n));
+    hash.update(bytes);
+  };
+  const text = value => { u64(Buffer.byteLength(value)); hash.update(value); };
+  text(roster.chain_id);
+  text(roster.genesis_hash);
+  const protocol = Buffer.alloc(4);
+  protocol.writeUInt32BE(roster.protocol_version);
+  hash.update(protocol);
+  u64(roster.committee_epoch);
+  u64(roster.valid_from_height);
+  u64(roster.new_orders_through_height);
+  u64(roster.validators.length);
+  for (const v of roster.validators) {
+    text(v.validator_id);
+    text(v.algorithm_id);
+    text(v.public_key_hex);
+  }
+  return hash.digest('hex');
+}
+
+module.exports = async function fixture(root = true, size = 6, { recoveryFiling = false } = {}) {
   const wasm = await import('../../wallet-extension/wasm/postfiat_wallet_wasm.js');
   wasm.initSync({ module: readFileSync(join(__dirname, '../../wallet-extension/wasm/postfiat_wallet_wasm_bg.wasm')) });
   const suites = await import('@noble/post-quantum/ml-dsa.js');
@@ -18,6 +45,11 @@ module.exports = async function fixture(root = true, size = 6) {
   const quorum = Math.floor(size * 2 / 3) + 1;
   const roster = { ...chain, validators, committee_epoch: 1, registry_root: 'cc'.repeat(48), quorum,
     valid_from_height: 1, new_orders_through_height: 100 };
+  if (recoveryFiling) {
+    roster.schema = 'postfiat-fastpay-recovery-committee-v2';
+    for (const v of validators) v.algorithm_id = root ? 'ML-DSA-87' : 'ML-DSA-65';
+    roster.registry_root = registryRoot(roster);
+  }
   const domain = { ...chain, schema: 'postfiat-owned-certificate-domain-v3', registry_id: roster.registry_root };
   const wallet = wasm.root_wallet_keygen(chain.chain_id, chain.genesis_hash, 1, hex(randomBytes(32)), hex(randomBytes(32)));
   const owner = suite.keygen();
