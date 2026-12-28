@@ -6,14 +6,22 @@ applies cargo's package and target selection (--workspace, --exclude, -p,
 --lib, --bin, --test) and libtest's filter rules (positional filters, --skip,
 --exact) to the listing of `cargo test --workspace --locked -- --list`, and
 fails when any listed test is selected by no command, or by more than one
-command that builds its package with the same features.
+command in the same build.
 Commands with --ignored only add #[ignore] tests on top and are not part of
 the split.
+
+Some tests exist only with the feature new-devnet-accounts, so the default
+listing does not show them. `--build "-p postfiat-node --features
+new-devnet-accounts"` checks the listing of that build the same way. A command
+counts for a listing only when it builds the package with that feature on or
+off as the listing does. The node's release checks are supplemental: some
+tests change under cfg(debug_assertions), so release filters cannot stand
+in for a missing test in either debug listing.
 
 `-p` and `--exclude` resolve features over fewer packages than `--workspace`.
 A selected package that loses a feature could compile fewer tests than the
 listing shows, so the check also fails when a selected package's own features
-differ from its features under `--workspace`.
+omit any features enabled in the listing.
 """
 
 from __future__ import annotations
@@ -32,6 +40,8 @@ import yaml
 
 # Cargo options that change how tests are built or reported, not which run.
 NOT_SELECTING = ("--locked", "--no-fail-fast", "--release")
+# Turns on the root-account node, a second build with tests of its own.
+ROOT_FEATURE = "new-devnet-accounts"
 LIB_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 RUNNING_RE = re.compile(r"^\s*Running (?:unittests )?(\S+) \((\S+)\)$")
@@ -181,12 +191,14 @@ def selects(name: str, filters: list[str], skips: list[str], exact: bool) -> boo
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--listing", type=Path, required=True)
+    parser.add_argument("--build", default="--workspace", help="cargo arguments the listing was made with")
     parser.add_argument("--workflow", type=Path, default=Path(".github/workflows/rust-ci.yml"))
     options = parser.parse_args()
 
     binaries = read_listing(options.listing)
     targets, tested = workspace_targets()
     members = set(tested)
+    build_args, build_packages, _ = packages_and_targets(shlex.split(options.build), members)
     owner = {}
     for binary in binaries:
         found = targets.get(binary, [])
@@ -194,12 +206,12 @@ def main() -> int:
             sys.exit(f"{options.listing}: binary {binary} matches {len(found)} workspace targets")
         owner[binary] = found[0]
     listed = {package for package, _ in owner.values()}
-    if missing := sorted(p for p, has_tests in tested.items() if has_tests and p not in listed):
-        sys.exit(f"{options.listing}: not a complete `cargo test --workspace -- --list` listing, "
+    if missing := sorted(p for p, has_tests in tested.items() if has_tests and p in build_packages and p not in listed):
+        sys.exit(f"{options.listing}: not a complete `cargo test {options.build} -- --list` listing, "
                  f"no binary of {', '.join(missing)}")
-    # How often each test runs, per feature set of its own package.
+    # Count the node once per listing, other packages per feature set.
     counts = {(binary, test): Counter() for binary, tests in binaries.items() for test in tests}
-    workspace_features = member_features(["--workspace"], members)
+    listed_features = member_features(build_args, members)
 
     for job, tokens in cargo_test_commands(options.workflow):
         cargo_args, filters, skips, exact, ignored = selection(tokens)
@@ -210,11 +222,23 @@ def main() -> int:
             select_args, packages, wanted = packages_and_targets(cargo_args, members)
         except ValueError as error:
             sys.exit(f"{job}: unknown cargo test form ({error}), extend this check: {shlex.join(tokens)}")
-        features = workspace_features
-        if select_args != ["--workspace"]:
+        if "--release" in tokens:
+            packages.discard("postfiat-node")
+        packages &= listed
+        if not packages:
+            continue
+        features = listed_features
+        if select_args != build_args:
             features = member_features(select_args, members)
+            same_build = {package for package in packages
+                          if (ROOT_FEATURE in features.get(package, set()))
+                          == (ROOT_FEATURE in listed_features.get(package, set()))}
+            if not same_build:
+                print(f"{job}: another build: {shlex.join(tokens)}")
+                continue
+            packages = same_build
             for package in sorted(packages):
-                if lost := workspace_features.get(package, set()) - features.get(package, set()):
+                if lost := listed_features.get(package, set()) - features.get(package, set()):
                     sys.exit(f"{job}: {package} loses features {sorted(lost)} under "
                              f"{shlex.join(select_args)}; its listed tests may not all compile there")
         selected = 0
@@ -223,7 +247,8 @@ def main() -> int:
                 continue
             for test in binaries[binary]:
                 if selects(test, filters, skips, exact):
-                    counts[(binary, test)][frozenset(features.get(package, ()))] += 1
+                    build = listed_features if package == "postfiat-node" else features
+                    counts[(binary, test)][frozenset(build.get(package, ()))] += 1
                     selected += 1
         print(f"{job}: {selected} tests: {shlex.join(tokens)}")
 

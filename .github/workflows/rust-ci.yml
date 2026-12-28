@@ -153,7 +153,6 @@ jobs:
       - name: Keyed ledger lock order
         run: |
           cargo test --locked -p postfiat-storage --features ledger-engine,admission-work-counts,block-work-counts,test-ledger-faults --lib -- cached_fence_read_and_committing_checkpoint_install_both_finish
-          cargo test --locked -p postfiat-node --features new-devnet-accounts --lib -- block_commit_checkpoint_install_and_fence_read_both_finish
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --features postfiat-state-engine/work-counts --locked -- -D warnings
 
@@ -163,17 +162,19 @@ jobs:
     # in test-workspace.
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    env:
+    env: &node-test-env
       CARGO_TERM_COLOR: always
       # A smaller debug build for the same tests: panics and backtraces keep
       # file and line.
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_INCREMENTAL: "0"
     steps:
-      - name: Record the job's start time
+      - &record-start
+        name: Record the job's start time
         # For the time warning in the job's last step.
         run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
-      - name: Free runner disk
+      - &free-runner-disk
+        name: Free runner disk
         # Removes preinstalled software this repository never uses.
         run: |
           df -h /
@@ -181,17 +182,21 @@ jobs:
           docker image prune --all --force
           sudo apt-get clean
           df -h /
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install pinned Rust toolchain
+      - &checkout-node-tests
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - &install-rust
+        name: Install pinned Rust toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - &setup-node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20.20.2"
           cache: npm
           cache-dependency-path: |
             wallet-web/package-lock.json
             wallet-proxy/package-lock.json
-      - name: Install wallet test dependencies
+      - &install-wallet-deps
+        name: Install wallet test dependencies
         # wallet-proxy's modules let crates/node/tests/private_actions_gateway.rs run the real proxy.
         run: |
           npm ci --prefix wallet-web
@@ -231,7 +236,8 @@ jobs:
           cargo test -p postfiat-node --locked -- --exact --test-threads=1 \
             transport_batch_payload_tests::a_peer_refusing_past_the_retry_budget_is_asked_until_the_deadline_and_the_round_certifies \
             transport_batch_payload_tests::a_prepare_answered_8s_late_does_not_delay_an_early_quorum_round
-      - name: Warn when the job comes close to its time limit
+      - &warn-test-time
+        name: Warn when the job comes close to its time limit
         # A warning only: this step never fails the job.
         if: always()
         continue-on-error: true
@@ -282,6 +288,58 @@ jobs:
         if: always()
         continue-on-error: true
         run: scripts/ci-test-job-time-warning
+
+  test-node-root:
+    # Run the root suite except the groups assigned to test-node-root-orchard.
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env: *node-test-env
+    steps:
+      - *record-start
+      - *free-runner-disk
+      - *checkout-node-tests
+      - *install-rust
+      - *setup-node
+      - *install-wallet-deps
+      - *install-lean
+      - name: Every test of this build runs in a test job
+        # The step below reuses the build of the listing.
+        run: |
+          cargo test -p postfiat-node --features new-devnet-accounts --locked -- --list > "$RUNNER_TEMP/test-list.txt" 2>&1 \
+            || { tail -50 "$RUNNER_TEMP/test-list.txt"; exit 1; }
+          scripts/check-rust-ci-test-split --listing "$RUNNER_TEMP/test-list.txt" \
+            --build "-p postfiat-node --features new-devnet-accounts"
+      - name: cargo test
+        run: |
+          cargo test -p postfiat-node --features new-devnet-accounts --locked --no-fail-fast -- --skip pq_ --skip orchard --skip fastpay_account_epoch:: \
+            --skip transport_batch_payload_tests::a_peer_refusing_past_the_retry_budget_is_asked_until_the_deadline_and_the_round_certifies \
+            --skip transport_batch_payload_tests::a_prepare_answered_8s_late_does_not_delay_an_early_quorum_round
+      - name: Transport timing tests, alone on one thread
+        # As in the job test: their wall-clock bounds need a quiet machine.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p postfiat-node --features new-devnet-accounts --locked -- --exact --test-threads=1 \
+            transport_batch_payload_tests::a_peer_refusing_past_the_retry_budget_is_asked_until_the_deadline_and_the_round_certifies \
+            transport_batch_payload_tests::a_prepare_answered_8s_late_does_not_delay_an_early_quorum_round
+      - *warn-test-time
+
+  test-node-root-orchard:
+    # Share the slower FastPay epoch fixtures with this shorter job.
+    # One invocation runs a test matching several filters just once.
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env: *node-test-env
+    steps:
+      - *record-start
+      - *free-runner-disk
+      - *checkout-node-tests
+      - *install-rust
+      - *setup-node
+      - *install-wallet-deps
+      - name: Orchard, PQ and FastPay epoch tests with root accounts
+        run: |
+          cargo test -p postfiat-node --features new-devnet-accounts --locked --no-fail-fast -- orchard pq_ fastpay_account_epoch::
+      - *warn-test-time
 
   test-node-validator-loop:
     # Six validators in one process running the validator block loop
