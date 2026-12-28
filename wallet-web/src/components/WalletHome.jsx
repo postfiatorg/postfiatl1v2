@@ -315,7 +315,8 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
       );
       const label = fastPayStatusLabel(result);
       const message = `FastPay unwrap ${label} for ${formatBalance(atoms)} PFT to Account.`;
-      recovery.setNotice(result.cert?.order?.recovery ? '' : message);
+      if (result.storageWarning) recovery.retain(result.recovery, result.storageWarning);
+      else recovery.setNotice(result.cert?.order?.recovery ? '' : message);
       if (label === 'final') setWrapSuccess(message);
       else closeWrap();
       onCopy(`FastPay unwrap ${label}`);
@@ -327,7 +328,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     } catch (e) {
       if (e?.code === 'fastpay_recovery_pending' && e.recovery) {
         closeWrap();
-        recovery.retain(e.recovery);
+        recovery.retain(e.recovery, e.storageWarning);
       } else if (e?.code === 'fastpay_not_sent') {
         closeWrap();
         recovery.setNotice(<>{e.message} <button className="pf-ghost" onClick={() => go('send')}>Use normal payment</button></>);

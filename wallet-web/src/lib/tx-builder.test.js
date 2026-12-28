@@ -3372,11 +3372,24 @@ for (const unwrap of [false, true]) {
     assert.equal(calls.some(c => c.method === 'sign'), false);
   });
 
-  test(`A1 ${kind} sends no votes when persistence fails`, async () => {
-    const { builder, send, calls } = fastPayDelivery({ unwrap });
-    builder.recoveryStorage = { getItem: () => null, setItem() { throw new Error('quota exceeded'); } };
-    await assert.rejects(send(), /quota exceeded/);
-    assert.equal(calls.some(c => c.method.endsWith('_sign_v3')), false);
+  test(`A1 ${kind} delivers the certificate and warns on storage quota errors`, async () => {
+    for (const [failAt, pending] of [[2, false], [1, false], [3, false], [2, true]]) {
+      const { builder, send, calls, direct, replies } = fastPayDelivery({ unwrap });
+      const { setItem } = builder.recoveryStorage;
+      let writes = 0;
+      builder.recoveryStorage.setItem = (...args) => {
+        if (++writes >= failAt) throw new DOMException('quota', 'QuotaExceededError');
+        setItem(...args);
+      };
+      replies.push(pending ? recoveryResponse('pending') : { ok: true, result: direct });
+      const result = await send().catch(error => error);
+      const applies = calls.filter(c => c.method === direct.method);
+      assert.equal(applies.length, 1);
+      assert.match(result.storageWarning, /browser storage is full.*keep this tab open/i);
+      if (pending) assert.ok(result instanceof FastPayRecoveryPendingError);
+      else assert.equal(result.status, 'finalized');
+      assert.deepEqual(parseRpcJsonWithBigInts(applies[0].params.cert_json), pending ? result.recovery.certificate : result.cert);
+    }
   });
 
   test(`A1 ${kind} clears only unanimous pre-lock refusals and offers a normal payment`, async () => {

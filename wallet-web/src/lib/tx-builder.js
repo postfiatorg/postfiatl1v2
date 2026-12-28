@@ -433,24 +433,38 @@ export class TxBuilder {
       throw new Error('A FastPay input is already reserved by another payment');
     }
     const pending = { signed_order: { operation, signed_order: signedOrder } };
-    // Fail closed before dispatch. A tab can disappear during the very first vote.
-    const lockId = saveFastPayRecovery(storage, owner, pending);
+    const lockId = signedOrder.order.recovery.lock_id;
+    let recovery, storageWarning;
+    function save(record) {
+      recovery = record;
+      try {
+        saveFastPayRecovery(storage, owner, record);
+      } catch (error) {
+        const reason = error?.name === 'QuotaExceededError' ? ' (browser storage is full)' : '';
+        storageWarning = `Could not save the FastPay recovery record${reason}. Keep this tab open and stay on this screen until settlement.`;
+      }
+    }
     this.#delivering.add(lockId);
     try {
-      return await this.#collectAndApply(pending, validators, validatorContext, capabilities, storage);
+      save(pending);
+      const result = await this.#collectAndApply(pending, validators, validatorContext, capabilities, save);
+      return storageWarning ? { ...result, storageWarning, recovery } : result;
+    } catch (error) {
+      if (error.code === 'fastpay_not_sent' && !storageWarning) removeFastPayRecovery(storage, lockId);
+      if (storageWarning && error instanceof FastPayRecoveryPendingError) error.storageWarning = storageWarning;
+      throw error;
     } finally {
       this.#delivering.delete(lockId);
     }
   }
 
-  async #collectAndApply(pending, validators, validatorContext, capabilities, storage) {
+  async #collectAndApply(pending, validators, validatorContext, capabilities, save) {
     const { operation, signed_order: signedOrder } = pending.signed_order;
     const owner = signedOrder.owner_pubkey_hex;
     const { votes, failures, allRefusedBeforeLock } = await this.collectFastPayV3Votes(
       signedOrder, validators, validatorContext.quorum, operation === 'unwrap',
     );
     if (!votes.length && allRefusedBeforeLock) {
-      removeFastPayRecovery(storage, signedOrder.order.recovery.lock_id);
       throw Object.assign(new Error('FastPay is unavailable. Nothing was sent and no coin is locked. Try a normal payment.'),
         { code: 'fastpay_not_sent' });
     }
@@ -466,11 +480,11 @@ export class TxBuilder {
     };
     const retained = { certificate };
     try {
-      saveFastPayRecovery(storage, owner, retained);
+      save(retained);
       const result = await this.#applyFastPayV3(certificate, capabilities, validatorContext);
       if (result.status === 'finalized') retained.apply_acknowledgements = result.acknowledgements;
       if (['expired', 'retired'].includes(result.status)) retained.proxy_status = result.status;
-      if (retained.apply_acknowledgements || retained.proxy_status) saveFastPayRecovery(storage, owner, retained);
+      if (retained.apply_acknowledgements || retained.proxy_status) save(retained);
       return { ...result, order: signedOrder.order, cert: certificate, votes };
     } catch (error) {
       if (error instanceof FastPayRecoveryPendingError) throw error;

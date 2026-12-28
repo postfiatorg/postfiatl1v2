@@ -66,15 +66,16 @@ export function useFastPayRecovery(publicKeyHex, txBuilder, onSettled) {
     };
   }, [publicKeyHex]);
 
-  const retain = useCallback(pending => {
+  const retain = useCallback((pending, storageWarning) => {
     const order = pending.certificate?.order || pending.signed_order.signed_order.order;
     const lock_id = order.recovery.lock_id;
     try {
       saveFastPayRecovery(window.localStorage, publicKeyHex, pending);
     } catch (error) {
-      setNotice(`FastPay recovery could not be saved. Keep this screen open. ${error.message}`);
+      storageWarning ||= `FastPay recovery could not be saved. Keep this screen open. ${error.message}`;
       setRecords(previous => [...previous.filter(record => record.lock_id !== lock_id), { lock_id, pending }]);
     }
+    if (storageWarning) setNotice(storageWarning);
   }, [publicKeyHex]);
 
   const check = useCallback(async ({ lock_id, pending }, options = {}) => {
@@ -112,17 +113,18 @@ export function useFastPayRecovery(publicKeyHex, txBuilder, onSettled) {
   }, [txBuilder, onSettled, retain]);
 
   // One height read for the screen. Never replay on an unchanged or lagging
-  // tip. Transport errors slow the next read, capped at one minute.
+  // tip. Back off only while there is time before the next filing window.
   useEffect(() => {
     if (!txBuilder || !records.length) return;
     let disposed = false;
     let pause = HEIGHT_INTERVAL;
     let timer;
     async function poll() {
+      let tip;
       try {
         const response = await txBuilder.rpc.status();
         if (disposed) return;
-        const tip = response?.ok && response.result?.block_height;
+        tip = response?.ok && response.result?.block_height;
         if (!Number.isSafeInteger(tip) || tip < 0) throw Error('Missing height');
         const due = records.filter(({ lock_id }) =>
           !checking.current.has(lock_id) && tip > (lastHeight.current.get(lock_id) ?? -1));
@@ -132,7 +134,18 @@ export function useFastPayRecovery(publicKeyHex, txBuilder, onSettled) {
         }));
         pause = failures.some(Boolean) ? Math.min(MAX_PAUSE, pause * 2) : HEIGHT_INTERVAL;
       } catch {
+        tip = undefined;
         pause = Math.min(MAX_PAUSE, pause * 2);
+      }
+      // Leave one block of margin. An unknown tip could already be in the window.
+      for (const { lock_id, pending } of records) {
+        if (pause === HEIGHT_INTERVAL) break;
+        const recovery = pending.certificate?.order?.recovery;
+        if (!recovery || pending.proxy_status || pending.cancel_requested
+          || (tip ?? lastHeight.current.get(lock_id)) >= recovery.recovery_closes_at_height) continue;
+        const beforeExpiry = recovery.expires_at_height - 1;
+        const blocks = tip != null && tip < beforeExpiry ? beforeExpiry - tip : 1;
+        pause = Math.min(pause, blocks * HEIGHT_INTERVAL);
       }
       if (!disposed) timer = setTimeout(poll, pause);
     }

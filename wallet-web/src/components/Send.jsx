@@ -235,16 +235,17 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
     }
   };
 
-  function retainFastPay(pending) {
+  function retainFastPay(error) {
     invalidateQuote();
     setAmt('');
-    recovery.retain(pending);
+    recovery.retain(error.recovery, error.storageWarning);
   }
 
   function showFastPayStatus(operation, result) {
     const label = fastPayStatusLabel(result);
     const message = `FastPay ${operation} ${label}`;
-    recovery.setNotice(result.cert?.order?.recovery ? '' : message);
+    if (result.storageWarning) recovery.retain(result.recovery, result.storageWarning);
+    else recovery.setNotice(result.cert?.order?.recovery ? '' : message);
     if (label === 'final') setSuccess(message);
     onToast(message);
   }
@@ -296,7 +297,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         fetchAccountBalance(),
       ]);
     } catch (e) {
-      if (e?.code === 'fastpay_recovery_pending' && e.recovery) retainFastPay(e.recovery);
+      if (e?.code === 'fastpay_recovery_pending' && e.recovery) retainFastPay(e);
       else if (e?.code === 'fastpay_not_sent') offerNormalPayment(e);
       else setError('Unwrap error: ' + e.message);
     } finally {
@@ -481,7 +482,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
       fetchFastpayBalance().catch(() => {});
     } catch (e) {
       if (e?.code === 'fastpay_recovery_pending' && e.recovery && publicKeyHex) {
-        retainFastPay(e.recovery);
+        retainFastPay(e);
       } else if (e?.code === 'fastpay_not_sent') {
         offerNormalPayment(e);
       } else {
