@@ -85,6 +85,11 @@ jobs:
               exit 1
             }
           done
+      - name: FastSwap service tests with root accounts
+        # Two of them exist only with this feature, so the default test jobs and
+        # check-rust-ci-test-split do not see them.
+        run: |
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --bin postfiat-node -- fastswap_service::tests::
       - name: Execute the appointed account transaction inventory
         run: scripts/test-appointed-account-kinds
       - name: Request size limits
