@@ -19,8 +19,5 @@ postfiat-ordering-fast = { path = "../ordering_fast" }
 postfiat-pfusdc-proofs = { path = "../pfusdc_proofs" }
 postfiat-types = { path = "../types" }
 
-[dev-dependencies]
-serde_cbor = { workspace = true }
-
 [lints]
 workspace = true

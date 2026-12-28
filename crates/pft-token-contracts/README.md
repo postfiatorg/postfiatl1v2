@@ -52,6 +52,10 @@ cd crates/pft-token-contracts
 forge test
 ```
 
+> The tests under `test/` that this page describes were removed on 28 December 2026, because the
+> token is not in use yet. Bring them back before the contracts are deployed:
+> `git log --diff-filter=D --oneline -- crates/pft-token-contracts/test`.
+
 `test/PFTTokenBoundary.t.sol` holds the ERC-20 and permit boundary cases, the
 exact 13-function allowlist (selectors pushed with PUSH1..PUSH4 and compared
 in the deployed dispatcher, cross-checked against the artifact's

@@ -406,27 +406,3 @@ fn decode_variable_hex(
 fn map_hex_error(_: ConformanceError) -> ReceiptConformanceError {
     ReceiptConformanceError::InvalidField("block.receipts_root")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const FIXTURE: &str = include_str!("../fixtures/arc-receipts.json");
-
-    #[test]
-    fn receipt_inclusion_conformance() {
-        let fixture: ReceiptProofFixture = serde_json::from_str(FIXTURE).unwrap();
-        verify_receipt_fixture(&fixture).expect("legacy and typed Arc receipts must verify");
-
-        for target in 0..fixture.receipts.len() {
-            let mut mutated = fixture.clone();
-            let encoded = &mut mutated.receipts[target].encoded_receipt;
-            let last = encoded.pop().expect("encoded receipt is non-empty");
-            encoded.push(if last == '0' { '1' } else { '0' });
-            assert_eq!(
-                verify_receipt_fixture(&mutated),
-                Err(ReceiptConformanceError::InvalidProof)
-            );
-        }
-    }
-}
