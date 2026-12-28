@@ -10,6 +10,19 @@ include!("external_lane_export_type_tests.rs");
 include!("external_lane_egress_type_tests.rs");
 
 #[test]
+fn ledger_engine_requires_root_account_hash_but_legacy_genesis_does_not() {
+    let mut genesis = Genesis::new("engine-profile");
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.replicated_state_v2_activation_height = Some(1);
+    assert!(genesis.root_account_hash.is_none());
+    genesis.validate().unwrap();
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    assert_eq!(genesis.validate().unwrap_err(), "ledger engine requires root_account_hash");
+    assert!(Genesis::from_json(&genesis.to_json().unwrap()).is_err());
+}
+
+#[test]
 fn genesis_round_trip() {
     let genesis = Genesis::new("postfiat-local");
     let json = genesis.to_json().expect("serialize genesis");

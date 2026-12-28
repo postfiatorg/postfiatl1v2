@@ -36,11 +36,11 @@ mod tests {
     mod escrow_offer_quote_native_lock;
     mod external_lane_amendment_tests;
     #[cfg(feature = "new-devnet-accounts")]
-    mod fastpay_account_epoch;
+    pub(crate) mod fastpay_account_epoch;
     mod fastpay_commitment_versions;
     mod fastpay_committee_any_size;
     mod fastpay_committee_rules_v1;
-    #[cfg(feature = "keyed-ledger")]
+    #[cfg(feature = "new-devnet-accounts")]
     mod fastpay_compact_fences;
     mod fastpay_non_signer_anchor;
     mod fastpay_payment_safety;
@@ -68,6 +68,30 @@ mod tests {
     #[cfg(feature = "new-devnet-accounts")]
     mod root_fee_schedule;
     mod replicated_state_activation;
+    #[cfg(feature = "new-devnet-accounts")]
+    mod validator_loop_tests {
+        use crate as node;
+        include!("validator_loop_tests/engine.rs");
+
+        #[test]
+        fn mempool_transfers_update_the_engine_tip_and_replay() -> std::io::Result<()> {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            let mut genesis = postfiat_types::Genesis::new("validator-loop-engine");
+            super::fastpay_account_epoch::init_engine_profile(dir, &mut genesis)?;
+            let store = postfiat_storage::NodeStore::new(dir);
+            commit_engine_mempool_transfers(
+                dir, &genesis,
+                |dir, batch| super::fastpay_account_epoch::certify(dir, batch, "transparent"),
+                |height| assert_eq!(store.read_chain_tip().unwrap().height, height),
+            );
+            let replay = node::verify_blocks(node::NodeOptions { data_dir: dir.into() })?;
+            assert!(replay.verified);
+            assert_eq!(replay.block_count, 3);
+            assert_eq!(replay.state_root, store.read_chain_tip()?.state_root);
+            Ok(())
+        }
+    }
     mod rpc_read_summary_commit_tests;
     mod signer_committee_rotation_dry_run;
     mod signer_two_user_units;

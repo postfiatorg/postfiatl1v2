@@ -110,6 +110,10 @@ impl FastPayProfileRules {
         require_input_commitment: false,
     };
 
+    pub fn is_compact(self) -> bool {
+        self.compact
+    }
+
     pub fn with_input_commitment(mut self, required: bool) -> Self {
         self.require_input_commitment = required;
         self

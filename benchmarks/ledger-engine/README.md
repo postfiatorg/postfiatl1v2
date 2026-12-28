@@ -154,7 +154,7 @@ Before the changed-account conservation check, the same harness measured 942.57,
 
 With the keyed-ledger feature, candidates share persistent row vectors, identity indexes and ordered maps with their parent. A native transfer copies the changed tree paths and journals the affected identities. Each native custody collection carries its parent total and adjusts it for changed rows. The offline `engine-audit-native-supply` command compares the result with a full scan. Legacy iteration order and persisted predecessor links still govern order-sensitive operations.
 
-The growth harness certifies 20 consecutive transfers, restarts the next proposer, and certifies a 21st. It checks all six state roots and block hashes and records them in the individual round reports. It also records the largest framed WAL record, per-validator RSS, restart-to-ready time, and time to the restarted proposer's first vote file. Each validator keeps its own store and signer. The round timer includes proposal, voting and commit. Initialization, restart and client batch construction are timed separately or excluded. The account-count sweep uses native transfers; issued-custody validation and shielded-state hashing have separate component tests. Restart rebuilds in-memory indexes and authenticates the pack.
+The original growth run certified 20 consecutive transfers, restarted the next proposer, and certified a 21st. It checks all six state roots and block hashes and records them in the individual round reports. It also records the largest framed WAL record, per-validator RSS, restart-to-ready time, and time to the restarted proposer's first vote file. Each validator keeps its own store and signer. The round timer includes proposal, voting and commit. Initialization, restart and client batch construction are timed separately or excluded. The account-count sweep uses native transfers; issued-custody validation and shielded-state hashing have separate component tests. Restart rebuilds in-memory indexes and authenticates the pack.
 
 | Starting accounts | Median block (ms) | Worst block (ms) | Restart to first vote (s) | Peak sampled RSS per validator (MiB) |
 |---:|---:|---:|---:|---:|
@@ -164,11 +164,15 @@ The growth harness certifies 20 consecutive transfers, restarts the next propose
 
 All 63 transfers certified in view zero. RSS is sampled after each block. Restart uses existing files on the same host after height 20. The first-vote timer includes listener readiness, client batch construction, proposal and the local vote.
 
+The current root-key fixture appoints the faucet’s everyday key at height 1. Transfers begin at height 2. The restart timer ends when the proposer persists its consensus-v2 prepare vote digest. The table reports the original transfer-only run.
+
+Build the profile generator and account CLI alongside the node. Both harnesses create disposable credentials in the scratch directory. `--fastpay-fixture` and `--cobalt-transition` rely on legacy ML-DSA-65 committee/governance tooling and now fail fast on registered root-key engine chains. `growth-network.py` records `signing_ms: null` on registered-profile runs because consensus-v2 profile vote signing is not broken out in `block_vote_breakdown.mldsa_signing_ms`.
+
 ```sh
-cargo build --locked -p postfiat-node --features keyed-ledger --bin postfiat-node --example engine-network-fixture
-python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --fastpay-fixture "$CARGO_TARGET_DIR/debug/examples/engine-network-fixture" --blocks 29 --work-parent "$SCRATCH" --results "$RESULTS/network"
-python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --late-start --blocks 5 --work-parent "$SCRATCH" --results "$RESULTS/late-join"
-python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --cobalt-transition --blocks 3 --work-parent "$SCRATCH" --results "$RESULTS/cobalt"
-cargo build --locked -p postfiat-node --features engine-growth-fixture --bin postfiat-node
-python3 benchmarks/ledger-engine/growth-network.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --work-parent "$SCRATCH" --results "$RESULTS/growth"
+cargo build --locked --release -p postfiat-node --features engine-growth-fixture --bin postfiat-node --example validator_profile_network
+cargo build --locked --release -p postfiat-rpc-sdk --features new-devnet-accounts --bin postfiat-root-account
+NODE="${CARGO_TARGET_DIR:-target}/release/postfiat-node"
+python3 benchmarks/ledger-engine/six-validator-run.py --binary "$NODE" --blocks 2 --work-parent "$SCRATCH" --results "$RESULTS/network"
+python3 benchmarks/ledger-engine/six-validator-run.py --binary "$NODE" --late-start --blocks 5 --work-parent "$SCRATCH" --results "$RESULTS/late-join"
+python3 benchmarks/ledger-engine/growth-network.py --binary "$NODE" --work-parent "$SCRATCH" --results "$RESULTS/growth"
 ```

@@ -398,6 +398,7 @@ pub fn unwrap_v3_semantic_order(
 }
 
 fn verify_fastpay_votes_v3<VoteId, VoteSignature>(
+    profile_rules: postfiat_types::FastPayProfileRules,
     scheme: postfiat_crypto_provider::SignatureScheme,
     signing_bytes: &[u8],
     context: &[u8],
@@ -409,7 +410,7 @@ where
     VoteSignature: AsRef<str>,
 {
     let mut seen = std::collections::BTreeSet::new();
-    let mut valid = 0usize;
+    let mut valid = 0;
     for (validator_id, signature_hex) in votes {
         let validator_id = validator_id.as_ref();
         if !seen.insert(validator_id) {
@@ -421,22 +422,33 @@ where
         else {
             return Err(OwnedTransferError::InvalidRecovery);
         };
-        let (Ok(public_key), Ok(signature)) = (
-            postfiat_crypto_provider::hex_to_bytes(public_key_hex),
-            postfiat_crypto_provider::hex_to_bytes(signature_hex.as_ref()),
-        ) else {
-            continue;
-        };
-        if postfiat_crypto_provider::signature::verify(
-            scheme,
-            &public_key,
-            context,
-            signing_bytes,
-            &signature,
-        )
-        .is_ok()
+        let signature_hex = signature_hex.as_ref();
+        // Historical replay counts only verified votes. Compact certificates
+        // must authenticate every listed voter, even after reaching quorum.
+        if profile_rules.is_compact()
+            && (public_key_hex.len() != 2 * scheme.public_key_len()
+                || signature_hex.len() != 2 * scheme.signature_len())
         {
+            return Err(OwnedTransferError::InvalidRecovery);
+        }
+        let verified = match (
+            postfiat_crypto_provider::hex_to_bytes(public_key_hex),
+            postfiat_crypto_provider::hex_to_bytes(signature_hex),
+        ) {
+            (Ok(public_key), Ok(signature)) => postfiat_crypto_provider::signature::verify(
+                scheme,
+                &public_key,
+                context,
+                signing_bytes,
+                &signature,
+            )
+            .is_ok(),
+            _ => false,
+        };
+        if verified {
             valid += 1;
+        } else if profile_rules.is_compact() {
+            return Err(OwnedTransferError::InvalidRecovery);
         }
     }
     Ok(valid)
@@ -952,6 +964,7 @@ pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        profile_rules,
         authority.committee_scheme(),
         &signing_bytes,
         OWNED_TRANSFER_CONTEXT_V3,
@@ -1041,6 +1054,7 @@ pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        profile_rules,
         authority.committee_scheme(),
         &signing_bytes,
         OWNED_UNWRAP_CONTEXT_V3,

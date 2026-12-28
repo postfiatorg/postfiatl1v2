@@ -1,13 +1,9 @@
 fn certificate_at_bound(
     unwrap: bool,
 ) -> (postfiat_types::FastPayCertificateV1, Vec<(String, String)>) {
-    use postfiat_crypto_provider::{
-        bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context,
-    };
+    use postfiat_crypto_provider::{bytes_to_hex, ml_dsa_65_keygen_from_seed};
     use postfiat_types::*;
 
-    let owner = ml_dsa_65_keygen_from_seed(&[200; 32]);
-    let owner_pubkey_hex = bytes_to_hex(&owner.public_key);
     let validators = (0..MAX_FASTPAY_RECOVERY_VALIDATORS)
         .map(|i| {
             (
@@ -46,6 +42,21 @@ fn certificate_at_bound(
         protocol_version: 3,
         registry_id: "815244a0a64d8f5959bc09ea9658ad7ee7facd0a855552146124bb64221032176648a6c4dc9ac5712b7278180045a8fe".into(),
     };
+    (signed_v3_certificate(unwrap, domain, &validators), public_keys)
+}
+
+fn signed_v3_certificate(
+    unwrap: bool,
+    domain: postfiat_types::OwnedCertificateDomain,
+    validators: &[(String, postfiat_crypto_provider::MlDsa65KeyPair)],
+) -> postfiat_types::FastPayCertificateV1 {
+    use postfiat_crypto_provider::{
+        bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context,
+    };
+    use postfiat_types::*;
+
+    let owner = ml_dsa_65_keygen_from_seed(&[200; 32]);
+    let owner_pubkey_hex = bytes_to_hex(&owner.public_key);
     let recovery = FastPayOrderRecoveryV1 {
         owner_key_epoch: None,
         schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
@@ -62,7 +73,7 @@ fn certificate_at_bound(
     let sign = |key: &[u8], bytes: &[u8], context: &[u8]| {
         bytes_to_hex(&ml_dsa_65_sign_with_context(key, bytes, context).unwrap())
     };
-    let certificate = if unwrap {
+    if unwrap {
         let mut order = OwnedUnwrapOrderV3 {
             domain,
             recovery,
@@ -116,8 +127,119 @@ fn certificate_at_bound(
                 })
                 .collect(),
         })
+    }
+}
+
+fn assert_every_v3_vote_verified(unwrap: bool) {
+    use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
+    use postfiat_types::FastPayCertificateV1;
+
+    let validators = recovery_validator_keys();
+    let public_keys = validators
+        .iter()
+        .map(|(id, key)| (id.clone(), bytes_to_hex(&key.public_key)))
+        .collect::<Vec<_>>();
+    let domain = domain();
+    let certificate = signed_v3_certificate(unwrap, domain.clone(), &validators);
+    use postfiat_types::FastPayProfileRules as Rules;
+    let policy = policy();
+    let verify = |cert: &FastPayCertificateV1, keys: &[(String, String)], profile_rules| {
+        let context = FastPayRecoveryVerificationContext {
+            validator_public_keys: keys,
+            expected_domain: &domain,
+            committee_epoch: 7,
+            policy: &policy,
+            quorum: 3,
+            profile_rules,
+        };
+        match cert {
+            FastPayCertificateV1::Transfer(c) => {
+                verify_owned_transfer_certificate_v3_with_owner_profile(
+                    c,
+                    context,
+                    105,
+                    OwnedAccountAuthority::Legacy,
+                )
+            }
+            FastPayCertificateV1::Unwrap(c) => {
+                verify_owned_unwrap_certificate_v3_with_owner_profile(
+                    c,
+                    context,
+                    105,
+                    OwnedAccountAuthority::Legacy,
+                )
+            }
+        }
     };
-    (certificate, public_keys)
+    let mut quorum = certificate.clone();
+    let extra = match &mut quorum {
+        FastPayCertificateV1::Transfer(c) => c.votes.pop().unwrap().signature_hex,
+        FastPayCertificateV1::Unwrap(c) => c.votes.pop().unwrap().signature_hex,
+    };
+    for rules in [Rules::LEGACY, Rules::COMPACT] {
+        assert_eq!(verify(&certificate, &public_keys, rules), Ok(4));
+        assert_eq!(verify(&quorum, &public_keys, rules), Ok(3));
+    }
+
+    let check_invalid = |mut changed: FastPayCertificateV1, keys: &[(String, String)]| {
+        assert_eq!(
+            verify(&changed, keys, Rules::COMPACT),
+            Err(OwnedTransferError::InvalidRecovery)
+        );
+        assert_eq!(verify(&changed, keys, Rules::LEGACY), Ok(3));
+        match &mut changed {
+            FastPayCertificateV1::Transfer(c) => {
+                c.votes.remove(0);
+            }
+            FastPayCertificateV1::Unwrap(c) => {
+                c.votes.remove(0);
+            }
+        }
+        assert_eq!(
+            verify(&changed, keys, Rules::COMPACT),
+            Err(OwnedTransferError::InvalidRecovery)
+        );
+        assert_eq!(
+            verify(&changed, keys, Rules::LEGACY),
+            Err(OwnedTransferError::InsufficientQuorum { have: 2, need: 3 })
+        );
+    };
+    let mut flipped = hex_to_bytes(&extra).unwrap();
+    flipped[0] ^= 1;
+    for invalid in [
+        extra[2..].to_owned(),
+        format!("{extra}00"),
+        format!("zz{}", &extra[2..]),
+        bytes_to_hex(&flipped),
+    ] {
+        let mut changed = certificate.clone();
+        match &mut changed {
+            FastPayCertificateV1::Transfer(c) => c.votes[3].signature_hex = invalid,
+            FastPayCertificateV1::Unwrap(c) => c.votes[3].signature_hex = invalid,
+        }
+        check_invalid(changed, &public_keys);
+    }
+    let rotated = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[99; 32]);
+    for invalid in [
+        public_keys[3].1[2..].to_owned(),
+        format!("{}00", public_keys[3].1),
+        format!("zz{}", &public_keys[3].1[2..]),
+        bytes_to_hex(&rotated.public_key),
+    ] {
+        let mut keys = public_keys.clone();
+        keys[3].1 = invalid;
+        check_invalid(certificate.clone(), &keys);
+    }
+}
+
+#[test]
+fn fastpay_certificate_bound_transfer_v3_vote_rules() {
+    assert_every_v3_vote_verified(false);
+}
+
+#[test]
+fn fastpay_certificate_bound_unwrap_v3_vote_rules() {
+    assert_every_v3_vote_verified(true);
 }
 
 fn assert_certificate_bound(unwrap: bool) {

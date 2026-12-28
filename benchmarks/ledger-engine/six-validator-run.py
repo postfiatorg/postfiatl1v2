@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Certify transfers with six separate local signers on the carried-over profile."""
+"""Certify transfers with six separate local signers on a registered root-key engine chain."""
 import argparse
 import contextlib
 import json
@@ -12,6 +12,7 @@ import tempfile
 import time
 import threading
 
+from engine_profile import create_profile, install_signer, payment_batch, prepare_payments
 from resident_session import read_rounds, receive_round
 
 
@@ -21,7 +22,11 @@ def main():
     parser.add_argument("--work-parent", required=True, type=Path)
     parser.add_argument("--results", required=True, type=Path)
     scenario = parser.add_mutually_exclusive_group()
-    scenario.add_argument("--fastpay-fixture", type=Path, help="exercise the signed multi-domain fixture sequence")
+    scenario.add_argument(
+        "--fastpay-fixture",
+        type=Path,
+        help="legacy ML-DSA-65 multi-domain fixture (unsupported on registered root-key engine chains)",
+    )
     parser.add_argument("--blocks", default=4, type=int)
     parser.add_argument("--chain", default="ledger-engine-local-v1")
     parser.add_argument("--bootstrap-with-init", action="store_true")
@@ -29,13 +34,20 @@ def main():
                         help="start validator 5 from the height-2 checkpoint after the original five certify it")
     parser.add_argument("--resident-from-height", type=int,
                         help="keep six rotating signers resident for the remaining transfer heights")
-    scenario.add_argument("--cobalt-transition", action="store_true",
-                        help="certify the validator-set, crypto-policy and bridge-witness amendments from devnet-cobalt-transition")
+    scenario.add_argument(
+        "--cobalt-transition",
+        action="store_true",
+        help="legacy ML-DSA-65 Cobalt amendment scenario (unsupported on registered root-key engine chains)",
+    )
     args = parser.parse_args()
-    if args.cobalt_transition and args.late_start:
-        parser.error("--late-start requires a transfer or mixed sequence")
-    if args.cobalt_transition and args.blocks != 3:
-        parser.error("--cobalt-transition requires --blocks 3")
+    if args.fastpay_fixture:
+        parser.error(
+            "--fastpay-fixture relies on legacy ML-DSA-65 committee/governance tooling and is unsupported on registered root-key engine chains"
+        )
+    if args.cobalt_transition:
+        parser.error(
+            "--cobalt-transition relies on legacy ML-DSA-65 governance authorization signing and is unsupported on registered root-key engine chains"
+        )
     if args.late_start and (args.bootstrap_with_init or args.blocks < 3):
         parser.error("--late-start requires checkpoint bootstrap and at least three blocks")
     if args.resident_from_height is not None:
@@ -58,16 +70,13 @@ def main():
 
     with tempfile.TemporaryDirectory(dir=args.work_parent, prefix="six-engine-") as tmp:
         root = Path(tmp)
-        genesis = root / "genesis.json"
-        genesis.write_text(json.dumps(dict(chain_id=args.chain, protocol_version=1, validator_count=6,
-            native_supply_atoms=1000000000, replicated_state_v2_activation_height=1,
-            ordered_history_v2_activation_height=1, ledger_engine_activation_height=1, ledger_engine_row_version=1,
-            consensus_v2_activation_height=1, heartbeat_block_activation_height=1, block_clock_activation_height=1)))
+        genesis = create_profile(args.binary, root, args.chain)
         dirs = [root / f"validator-{i}" for i in range(6)]
         key = root / "faucet.json"
         init = node("init", "--genesis-file", genesis, "--data-dir", dirs[0], "--node-id", dirs[0].name,
                     "--faucet-key-output", key)
-        committee = json.loads((dirs[0] / "validator_keys.json").read_text())["validators"]
+        if not args.fastpay_fixture and not args.cobalt_transition:
+            prepare_payments(args.binary, root)
         faucet = dirs[0] / "faucet_account.json"
         registry = dirs[0] / "validator_registry_genesis.json"
         def restore(d, snapshot, expected):
@@ -80,18 +89,13 @@ def main():
         for index in list(initial_signers)[1:]:
             d = dirs[index]
             if args.bootstrap_with_init:
-                d.mkdir()
-                (d/"validator_keys.json").write_text(json.dumps(dict(validators=committee)))
                 state = node("init", "--genesis-file", genesis, "--data-dir", d, "--node-id", d.name,
                      "--faucet-account-file", faucet)
                 assert state["state_root"] == init["state_root"]
             else:
                 restore(d, snapshot, init["state_root"])
-        def isolate(i):
-            (dirs[i]/"validator_keys.json").write_text(json.dumps(dict(validators=[next(
-                r for r in committee if r["node_id"] == dirs[i].name)])))
         for i in initial_signers:
-            isolate(i)
+            install_signer(genesis, dirs[i])
         with contextlib.ExitStack() as reservations:
             # Keep restart listeners outside the Linux ephemeral source-port range.
             for base in range(20010, 22000, 20):
@@ -423,8 +427,11 @@ def main():
                             recovered_value = owned_value(0, owner)
                             assert recovered_value == speculative_value
                         if height==4: extra=["--allow-peer-failures","--quorum-early-full-propagation"]
-                    node("batch-transfer", "--data-dir", d, "--key-file", key,
-                         "--to", "pf"+"a"*40, "--amount", 100, "--batch-file", batch)
+                    if args.fastpay_fixture:
+                        node("batch-transfer", "--data-dir", d, "--key-file", key,
+                             "--to", "pf"+"a"*40, "--amount", 100, "--batch-file", batch)
+                    else:
+                        payment_batch(node, root, d, height, batch)
                 started = time.monotonic()
                 report = node("transport-peer-certified-batch-round", "--data-dir", d, "--topology", topology,
                     "--batch-kind", kind, "--batch-file", batch, "--key-file", d/"validator_keys.json",
@@ -455,7 +462,7 @@ def main():
                     else:
                         dirs[late].rename(old)
                     joined = restore(dirs[late], cut, exported["state_root"])
-                    isolate(late)
+                    install_signer(genesis, dirs[late])
                     assert joined == exported
                     start(late)
                     wait(late)
