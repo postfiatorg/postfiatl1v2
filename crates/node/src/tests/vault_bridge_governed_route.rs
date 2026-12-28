@@ -1063,6 +1063,158 @@ fn execute_route_candidate(
 }
 
 #[test]
+fn vault_bridge_proof_lock_ratification_requires_the_approved_nav_contract() {
+    use postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT as LOCK;
+
+    let route = ethereum_sepolia_p0_route(2);
+    let mut ledger = route_ledger(&route);
+    let mut governance = GovernanceState::new(1);
+    governance.apply(amendment(
+        GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+        1,
+        0,
+    ));
+    assert!(activate_route(&mut governance, &mut ledger, &route).accepted);
+    assert_eq!(
+        governance.vault_bridge_proof_lock_v1_activation_height(),
+        None
+    );
+
+    // Simulate a pre-lock rebind. The hash alone still matches the approved route.
+    let approved = ledger.nav_assets[0].proof_profile.clone();
+    let mut sibling = ledger.nav_proof_profiles[0].clone();
+    sibling.sp1_program_vkey = format!("0x{}", "72".repeat(32));
+    let sibling = sibling
+        .with_vault_bridge_route_policy_hash(route.profile_hash().unwrap())
+        .unwrap();
+    ledger.nav_assets[0].proof_profile = sibling.profile_id.clone();
+    ledger.nav_proof_profiles.push(sibling);
+    let dir = tempfile::tempdir().unwrap();
+    let store = NodeStore::new(dir.path());
+    store
+        .write_genesis(&Genesis::new("postfiat-local"))
+        .unwrap();
+    persist_governed_bridge_state(&store, &governance, &ledger, 2, 1);
+    let draft = || {
+        ratify_governance(RatifyGovernanceOptions {
+            data_dir: dir.path().into(),
+            validators: vec!["validator-0".into()],
+            support: vec!["validator-0".into()],
+            kind: LOCK.into(),
+            value: 10,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            amendment_file: dir.path().join("lock.json"),
+        })
+    };
+    let error = draft().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("vault_bridge_route_authority_mismatch"),
+        "{error}"
+    );
+    assert!(!dir.path().join("lock.json").exists());
+
+    let batch = GovernanceActionBatch::new("proof-lock", vec![amendment(LOCK, 10, 0)]);
+    let before = (governance.clone(), ledger.clone());
+    for execute in [
+        execute_governance_batch,
+        crate::execution_actions::execute_archived_governance_batch,
+    ] {
+        let receipts = execute(&mut governance, Some(&mut ledger), None, &batch, 3);
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            receipts[0].code, "vault_bridge_route_authority_mismatch",
+            "{receipts:?}"
+        );
+        assert_eq!((&governance, &ledger), (&before.0, &before.1));
+    }
+
+    ledger.nav_assets[0].proof_profile = approved;
+    store.write_ledger(&ledger).unwrap();
+    assert_eq!(draft().unwrap().value, 10);
+    let receipts = execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 3);
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(
+        governance.vault_bridge_proof_lock_v1_activation_height(),
+        Some(10)
+    );
+}
+
+#[test]
+fn vault_bridge_proof_lock_ratification_requires_a_match_for_older_live_buckets() {
+    use postfiat_types::{
+        VaultBridgeBucketState,
+        GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT as LOCK,
+    };
+
+    let old = ethereum_sepolia_p0_route(2);
+    let mut latest = ethereum_sepolia_p0_route(3);
+    latest.route_epoch = 2;
+    let mut governance = GovernanceState::new(1);
+    governance.apply(amendment(
+        GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+        1,
+        0,
+    ));
+    let mut ledger = route_ledger(&old);
+    assert!(activate_route(&mut governance, &mut ledger, &old).accepted);
+    let mut approved = ledger.nav_proof_profiles.pop().unwrap();
+    ledger = route_ledger(&latest);
+    assert!(activate_route(&mut governance, &mut ledger, &latest).accepted);
+
+    let hash = old.profile_hash().unwrap();
+    let mut mismatch = approved.clone();
+    mismatch.sp1_program_vkey = format!("0x{}", "72".repeat(32));
+    ledger
+        .nav_proof_profiles
+        .push(mismatch.with_vault_bridge_route_policy_hash(&hash).unwrap());
+    let mut bucket =
+        VaultBridgeBucketState::new(&old.asset_id, old.source_domain(), &hash, 3).unwrap();
+    bucket.gross_receipt_atoms = 1;
+    ledger.vault_bridge_bucket_states.push(bucket);
+    let batch = GovernanceActionBatch::new("proof-lock", vec![amendment(LOCK, 10, 0)]);
+    // Gross history alone does not keep a withdrawn route live.
+    assert!(
+        execute_governance_batch(
+            &mut governance.clone(),
+            Some(&mut ledger.clone()),
+            None,
+            &batch,
+            4,
+        )[0]
+        .accepted
+    );
+    let bucket = &mut ledger.vault_bridge_bucket_states[0];
+    bucket.counted_value_atoms = 1;
+    bucket.outstanding_vault_bridge_atoms = 1;
+    bucket.validate().unwrap();
+    let before = (governance.clone(), ledger.clone());
+    for execute in [
+        execute_governance_batch,
+        crate::execution_actions::execute_archived_governance_batch,
+    ] {
+        let receipts = execute(&mut governance, Some(&mut ledger), None, &batch, 4);
+        assert_eq!(
+            receipts[0].code, "vault_bridge_route_authority_mismatch",
+            "{receipts:?}"
+        );
+        assert_eq!((&governance, &ledger), (&before.0, &before.1));
+    }
+    approved.registered_by = "another-account".into();
+    approved.validate().unwrap();
+    ledger.nav_proof_profiles.push(approved);
+    let receipts = execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 4);
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(
+        governance.vault_bridge_proof_lock_v1_activation_height(),
+        Some(10)
+    );
+}
+
+#[test]
 fn ethereum_p0_route_registration_converges_on_six_replicas_and_rejects_substitution() {
     let route = ethereum_sepolia_p0_route(2);
     route.validate().expect("banked Ethereum P0 route");

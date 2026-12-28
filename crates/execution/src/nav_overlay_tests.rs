@@ -31,6 +31,9 @@ impl Chain {
         Self::setup_with_allocation(None)
     }
     fn setup_with_allocation(retired: Option<u64>) -> Self {
+        Self::setup_with_route(retired, None)
+    }
+    fn setup_with_route(retired: Option<u64>, route: Option<&VaultBridgeRouteProfileV1>) -> Self {
         let (g, mut l, _, redeem) = facility_fixture(true);
         let owner = redeem.owner;
         let id = l.nav_assets[0].asset_id.clone();
@@ -55,10 +58,18 @@ impl Chain {
         l.nav_assets[0].finalized_epoch = 6;
         l.nav_assets[0].finalized_at_height = 890;
         l.nav_proof_profiles.push(profile);
-        let (_, arc, op) = crate::tests::arc_real_proof_propose_fixture();
+        let (_, arc, mut op) = crate::tests::arc_real_proof_propose_fixture();
         let mut settlement = arc.nav_proof_profiles[0].clone();
         settlement.registered_by = l.nav_assets[1].issuer.clone();
         settlement.max_snapshot_age_blocks = 2000;
+        if let Some(route) = route {
+            op.policy_hash = route.profile_hash().unwrap();
+            op.evidence.route_binding =
+                vault_bridge_route_binding(&op.policy_hash, route.route_epoch).unwrap();
+            settlement = settlement
+                .with_vault_bridge_route_policy_hash(&op.policy_hash)
+                .unwrap();
+        }
         l.nav_assets[1].proof_profile = settlement.profile_id.clone();
         l.nav_proof_profiles.push(settlement);
         let total = 50_000 * V;
@@ -511,6 +522,49 @@ impl Chain {
         assert_eq!(pin, c.l.nav_cutoff);
         c
     }
+}
+
+#[test]
+fn vault_bridge_proof_lock_resolves_rotated_backing_in_the_parent_projection() {
+    use crate::tests::vault_bridge_proof_lock::{amendment, govern};
+
+    let mut route: VaultBridgeRouteProfileV1 = serde_json::from_slice(include_bytes!(
+        "../../../docs/evidence/arc-mvp-20260828/route-profile.corrected.json"
+    ))
+    .unwrap();
+    route.asset_id = facility_fixture(true).1.nav_assets[1].asset_id.clone();
+    route.max_snapshot_age_blocks = 2000;
+    let mut c = Chain::setup_with_route(None, Some(&route));
+    let mut gov = GovernanceState::new(1);
+    gov.amendments.push(amendment(
+        GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+        1,
+    ));
+    gov.amendments.push(amendment(
+        GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
+        1000,
+    ));
+    govern(&mut gov, route);
+    let original = c.l.nav_proof_profiles.last().unwrap().clone();
+    let next = original
+        .clone()
+        .with_vault_bridge_route_policy_hash("de".repeat(48))
+        .unwrap();
+    c.l.nav_assets[1].proof_profile = next.profile_id.clone();
+    c.l.nav_proof_profiles.push(next);
+    let root = "42".repeat(48);
+    let expected = project_nav_parent(&c.l, &[], 1000, &root, GATE);
+    assert!(expected.assets[&c.id].bucket_errors.is_empty());
+    let mut sibling = original.clone();
+    sibling.sp1_program_vkey = format!("0x{}", "72".repeat(32));
+    c.l.nav_proof_profiles.push(
+        sibling
+            .with_vault_bridge_route_policy_hash(&original.vault_bridge_route_policy_hash)
+            .unwrap(),
+    );
+    let project = |h| project_nav_parent_with_governance(&c.l, &[], h, &root, GATE, Some(&gov));
+    assert_eq!(project(999).assets[&c.id].bucket_errors.len(), 1);
+    assert_eq!(project(1000), expected);
 }
 
 #[test]
@@ -1059,9 +1113,15 @@ fn n19_retirement_race_and_impairment() {
     assert!(!slash.l.nav_flow.get(&slash.id).unwrap().impaired);
     c.l.pftl_uniswap_source_custody[0].principal_atoms -= 1;
     assert_eq!(
-        active(&c.l, &c.l.nav_assets[0], 1012, GATE, &[])
-            .unwrap_err()
-            .0,
+        active(
+            &c.l,
+            &c.l.nav_assets[0],
+            1012,
+            GATE,
+            BackingContext::default()
+        )
+        .unwrap_err()
+        .0,
         LOSS
     );
 }
@@ -1552,9 +1612,15 @@ fn expired_receipts_admit_fresh_ingress_without_redating_old_claims() {
     c.claim_deposit(&fresh, 1015).unwrap();
     assert_eq!(c.l.vault_bridge_receipts[0].expires_at_height, 1012);
     assert_eq!(
-        active(&c.l, &c.l.nav_assets[0], 1016, GATE, &[])
-            .unwrap_err()
-            .0,
+        active(
+            &c.l,
+            &c.l.nav_assets[0],
+            1016,
+            GATE,
+            BackingContext::default()
+        )
+        .unwrap_err()
+        .0,
         STALE
     );
 

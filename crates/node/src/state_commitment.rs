@@ -113,12 +113,13 @@ pub(crate) fn checkpoint_nav_parent(
         } else {
             // Release the cache lock before taking any store locks.
             let parent = store.read_block_ledger()?;
-            let a = postfiat_execution::project_nav_parent(
+            let a = postfiat_execution::project_nav_parent_with_governance(
                 &parent,
                 shielded.asset_orchard_balances(),
                 tip.height,
                 &tip.state_root,
                 gate,
+                Some(governance),
             );
             *LAST.lock().unwrap() = Some((gate, a.clone()));
             a

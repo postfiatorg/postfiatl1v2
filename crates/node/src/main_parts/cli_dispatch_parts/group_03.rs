@@ -2295,6 +2295,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-dex-tick-lot-v1"
         | "ratify-orchard-deposit-binding-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-vault-bridge-proof-lock-v1-activation-height"
         | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
         | "ratify-arbitrum-bridge-retirement-v1-activation-height"
         | "ratify-pfusdc-arc-recovery-v1-activation-height"
@@ -2394,6 +2395,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-navcoin-vault-safety-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
                     "--navcoin-vault-safety-v1-activation-height",
+                ),
+                "ratify-vault-bridge-proof-lock-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
+                    "--vault-bridge-proof-lock-v1-activation-height",
                 ),
                 "ratify-vault-bridge-deposit-liveness-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,

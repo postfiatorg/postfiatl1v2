@@ -105,7 +105,7 @@
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
     "crates/types/src/pfusdc_tier4_types.rs": "67d3df0572745a9818470666f3202c15d497ee53bcfdf4d9381e1189981f1500",
-    "crates/execution/src/nav_vault_asset_execution.rs": "3a075fbaea2aeece559a46ff3288cb81a17e3afe44771e2172005234a299af50",
+    "crates/execution/src/nav_vault_asset_execution.rs": "b83c1867688a50018d64c79d0fdc61a7fa13a59e0308d79c2bd9009a6894f15c",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "d62ce57101d9e792d5d55c7cc2bf2c1f06bb8e20595566173555ac694e0b5c52",
@@ -121,8 +121,8 @@
     "crates/types/src/account_owned_asset_types.rs": "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144",
     "crates/types/src/market_nav_asset_types.rs": "1c22798cb8ae3a06a059e4a732122b8e2449919ecc9f48e653bfe4c76f9e7da5",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
-    "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "d6748d049521253514ff4ddbacf7fc8ace179e9ed219aeba490266085ecb4ba2",
+    "crates/execution/src/vault_bridge_profile_resolution.rs": "8116f6be97d14ad162f4a260b80a40c36a22a22416aec0f8887579f7635c6028",
+    "crates/node/src/execution_actions.rs": "c0cbcf5fc4192ae465c94ebe058202e59be6bdfa80803c9f418977c56432fdc9",
     "programs/ethereum-beacon-header/Cargo.toml": "275050329d04cb18ba5b3884600e8ba3e97a70b0ee10ee5088847fa00387f304",
     "programs/ethereum-beacon-header/Cargo.lock": "a811538bba8a9aa69afbafd3e1c8005fb7b540a3b65ee9300d5b1a864be3e9a1",
     "programs/ethereum-beacon-header/src/lib.rs": "740745e65225e9140dd12c3abd4ee50e35837201c853226302ffaf40a9ec30a7",
@@ -1873,6 +1873,16 @@
     "scope": "Retire the Nitro and bonded ingress guests. The remaining guest identities and public inputs are unchanged.",
     "sources": {
       "crates/node/src/execution_actions.rs": "PR #898 closes Arbitrum route changes, deposit proposals, direct receipts and receipt-based mints at activation. Ratification permits outstanding supply. Pinned claims, burns and settlement remain available without changing proof public inputs."
+    }
+  },
+  "vault_bridge_proof_lock_source_refresh": {
+    "date": "2026-12-28",
+    "branch": "fix/pfusdc-issuer-bridge-downgrade",
+    "scope": "PR #896 changes host profile selection and governance checks. The lock is unset by default. No guest, proof encoding, public input layout or verifying key changed.",
+    "sources": {
+      "crates/execution/src/vault_bridge_profile_resolution.rs": "Scope duplicate checks to the issuer and reserve operator. Match approved verifier contracts regardless of registrant. Trace EVM receipts to finalized deposits by asset, evidence and bucket policy. Recognize verified Solana evidence and resolve its governed subscription route.",
+      "crates/execution/src/nav_vault_asset_execution.rs": "Apply the approved route's proof requirement at finalization, claim, receipt counting, minting and NAV subscription allocation. Skip ineligible receipts when funding redemption top-ups.",
+      "crates/node/src/execution_actions.rs": "Before scheduling the lock, check the latest NAV binding and the approved contract for every live NAV bucket, including older routes. At activation, check Solana subscriptions against their own governed route."
     }
   }
 }
