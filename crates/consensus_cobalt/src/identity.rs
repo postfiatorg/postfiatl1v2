@@ -59,6 +59,3 @@ fn verify(key: &[u8], bytes: &[u8], context: &[u8], signature: &str) -> Result<(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

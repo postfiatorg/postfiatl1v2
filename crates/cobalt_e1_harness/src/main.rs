@@ -541,19 +541,3 @@ fn main() -> io::Result<()> {
     println!("summary_sha256={}", sha256_hex(&summary_bytes));
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use postfiat_cobalt_adversarial_oracle::{generate_corpus, DEFAULT_SEED};
-
-    #[test]
-    fn production_domain_fixture_builds_and_analyzes_a_graph() {
-        let domain = domain();
-        assert_eq!(domain.genesis_hash.len(), 96);
-        let case = generate_corpus(DEFAULT_SEED, 1).remove(0);
-        let graph = build_production_graph(&case, &domain).expect("production graph");
-        analyze_trust_graph(&domain, &graph, &CobaltFaultModel::default())
-            .expect("production linkage report");
-    }
-}

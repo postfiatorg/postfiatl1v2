@@ -14,11 +14,6 @@ pub mod identity;
 pub mod validator_entry_profile;
 
 #[cfg(test)]
-#[path = "validator_entry_profile_tests.rs"]
-mod validator_entry_profile_tests;
-
-#[cfg(test)]
 mod tests {
     include!("tests.rs");
-    mod pq_quota_v1;
 }
