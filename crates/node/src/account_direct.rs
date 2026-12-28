@@ -31,17 +31,16 @@ pub(super) fn settle(
     ledger: &mut LedgerState,
     shielded: &ShieldedState,
     effects: &[&FastPayVersionFenceV1],
-    fee_activation: super::block_replay_wallet::FastPayFenceRules,
-    height: u64,
+    rules: super::block_replay_wallet::FastPayFenceRules,
 ) -> io::Result<Vec<Receipt>> {
     let mut receipts = Vec::with_capacity(effects.len());
     for &effect in effects {
         super::block_replay_wallet::validate_fastpay_anchor_height(
             ledger,
             std::slice::from_ref(effect),
-            height,
+            rules.anchor_height,
         )?;
-        super::replay_confirmed_fastpay_fence(ledger, shielded, effect, fee_activation)?;
+        super::replay_confirmed_fastpay_fence(ledger, shielded, effect, rules)?;
         let FastPayRecoveryDecisionV1::Confirmed { order_digest, .. } = &effect.decision else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -73,8 +72,7 @@ fn single_phase_section(
     ledger: &mut LedgerState,
     shielded: &ShieldedState,
     effects: &[FastPayVersionFenceV1],
-    fee_activation: super::block_replay_wallet::FastPayFenceRules,
-    height: u64,
+    rules: super::block_replay_wallet::FastPayFenceRules,
     root_payer: bool,
     execute: impl FnOnce(&mut LedgerState) -> io::Result<Vec<Receipt>>,
 ) -> io::Result<Vec<Receipt>> {
@@ -83,24 +81,12 @@ fn single_phase_section(
     }
     let [_, root, daily] = phases(ledger, effects)?;
     let mut staged = ledger.clone();
-    let mut receipts = settle(&mut staged, shielded, &root, fee_activation, height)?;
+    let mut receipts = settle(&mut staged, shielded, &root, rules)?;
     if root_payer {
         receipts.extend(execute(&mut staged)?);
-        receipts.extend(settle(
-            &mut staged,
-            shielded,
-            &daily,
-            fee_activation,
-            height,
-        )?);
+        receipts.extend(settle(&mut staged, shielded, &daily, rules)?);
     } else {
-        receipts.extend(settle(
-            &mut staged,
-            shielded,
-            &daily,
-            fee_activation,
-            height,
-        )?);
+        receipts.extend(settle(&mut staged, shielded, &daily, rules)?);
         receipts.extend(execute(&mut staged)?);
     }
     *ledger = staged;
@@ -116,8 +102,9 @@ pub(super) fn bridge(
     batch: &BridgeActionBatch,
     registry: &ValidatorRegistry,
     effects: &[FastPayVersionFenceV1],
-    height: u64,
+    rules: super::block_replay_wallet::FastPayFenceRules,
 ) -> io::Result<Vec<Receipt>> {
+    let height = rules.anchor_height;
     crate::policy::check_bridge(genesis, height)?;
     super::execution_actions::with_fastpay_block_pruning(
         ledger,
@@ -126,24 +113,15 @@ pub(super) fn bridge(
         height,
         effects,
         |ledger| {
-            single_phase_section(
-                genesis,
-                ledger,
-                shielded,
-                effects,
-                super::block_replay_wallet::FastPayFenceRules::at(genesis, governance, height),
-                height,
-                false,
-                |_| {
-                    Ok(super::execute_bridge_batch(
-                        genesis,
-                        bridge,
-                        batch,
-                        governance.bridge_witness_epoch,
-                        registry,
-                    ))
-                },
-            )
+            single_phase_section(genesis, ledger, shielded, effects, rules, false, |_| {
+                Ok(super::execute_bridge_batch(
+                    genesis,
+                    bridge,
+                    batch,
+                    governance.bridge_witness_epoch,
+                    registry,
+                ))
+            })
         },
     )
 }
@@ -188,7 +166,6 @@ pub(super) fn governance(
                 shielded,
                 effects,
                 super::block_replay_wallet::FastPayFenceRules::at(genesis, governance, height),
-                height,
                 root_payer,
                 |state| {
                     super::execution_actions::governance_relay_account(

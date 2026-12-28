@@ -129,6 +129,18 @@ fn certify_until(
     values: &[u64],
     expiry: u64,
 ) -> OwnedTransferCertificateV3 {
+    certify_window(net, committee, input, nonce, values, expiry, 10)
+}
+
+fn certify_window(
+    net: &LoopTestNet,
+    committee: &FastPayRecoveryCommitteeV1,
+    input: OwnedObjectRef,
+    nonce: u64,
+    values: &[u64],
+    expiry: u64,
+    recovery_blocks: u64,
+) -> OwnedTransferCertificateV3 {
     let owner = ml_dsa_65_keygen_from_seed(&[80; 32]);
     let mut order = postfiat_types::OwnedTransferOrderV3 {
         domain: committee.certificate_domain(),
@@ -139,7 +151,7 @@ fn certify_until(
             lock_id: "00".repeat(48),
             valid_from_height: 1,
             expires_at_height: expiry,
-            recovery_closes_at_height: expiry + 10,
+            recovery_closes_at_height: expiry + recovery_blocks,
         },
         inputs: vec![input],
         outputs: values

@@ -1,5 +1,7 @@
 # Payment latency v1
 
+> **[FastPay v2](fastpay-v2.md) replaces this document.** It describes FastPay as it runs until version 2 starts.
+
 ## 1. Scope, guarantees and trust boundaries
 
 **When can a wallet say the payment is final?** Collect a committee certificate, verify it and wait for the proxy to put it on durable storage. Show **Final (certified)** then. Keep both the recipient's funds and the sender's change unavailable until verified apply quorum. Show **Spendable** only once that quorum and existing spend eligibility checks hold. Use the same durable boundary for HTTP 402 certificate mode. Keep ordinary transfers on certified blocks.

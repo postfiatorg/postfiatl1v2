@@ -1,5 +1,7 @@
 # FastPay Payment Recovery v1
 
+> **[FastPay v2](fastpay-v2.md) replaces this document.** It describes FastPay as it runs until version 2 starts.
+
 **Status:** production implementation locally integrated; deployment and WAN latency gates pending
 **Scope:** single-owner FastPay transfer and unwrap payments only
 **Not in scope:** multi-owner atomic swaps or FastSwap DvP

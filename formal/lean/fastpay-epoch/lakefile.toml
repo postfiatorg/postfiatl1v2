@@ -1,0 +1,10 @@
+name = "fastpay_epoch"
+version = "0.1.0"
+defaultTargets = ["FastPayEpoch"]
+
+# Strict gate: any warning (unused variable, deprecated lemma, `sorry`) fails the build.
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "FastPayEpoch"

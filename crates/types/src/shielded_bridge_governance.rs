@@ -149,6 +149,8 @@ pub const GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT: &str =
     "fastpay_pruning_v1_activation_height";
 pub const GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT: &str =
     "fastpay_redemption_v1_activation_height";
+pub const GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT: &str =
+    "fastpay_strict_votes_v1_activation_height";
 pub const GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT: &str =
     "escrow_security_v2_activation_height";
 /// Solana bridge epoch-history pruning and `MAX_EPOCH_LAG` enforcement gate.
@@ -2323,6 +2325,9 @@ impl GovernanceState {
     }
     pub fn fastpay_redemption_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT)
+    }
+    pub fn fastpay_strict_votes_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT)
     }
 
     pub fn escrow_security_v2_activation_height(&self) -> Option<u64> {
