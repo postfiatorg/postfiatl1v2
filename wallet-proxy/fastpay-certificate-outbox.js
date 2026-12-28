@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { FastpayWitnesses } = require('./fastpay-witnesses');
 const { parseJsonWithBigInts } = require('./json-exact');
 
 const LEGACY_SCHEMA = 'postfiat-fastpay-certificate-outbox-v1';
@@ -274,7 +275,9 @@ class FastpayCertificateOutbox {
     this.liveBytes = 0;
     this.acquireLock();
     try {
+      this.witnesses = new FastpayWitnesses(filePath);
       this.load();
+      this.witnesses.collect(this.witnessNames());
       for (const record of [...this.records.values(), ...this.completedRecords.values(), ...this.archivedRecords.values()]) {
         this.trackSize(record.certificate_id, Buffer.byteLength(JSON.stringify(record)) + 1);
       }
@@ -393,14 +396,14 @@ class FastpayCertificateOutbox {
       throw new Error('FastPay certificate outbox exceeds its record limit');
     }
     for (const value of document.records) {
-      const record = this.normalizeRecord(value, false);
+      const record = this.restoreRecord(value, false);
       if (this.records.has(record.certificate_id)) {
         throw new Error('FastPay certificate outbox contains a duplicate pending certificate');
       }
       this.records.set(record.certificate_id, record);
     }
     for (const value of completed) {
-      const record = this.normalizeRecord(value, true);
+      const record = this.restoreRecord(value, true);
       if (this.records.has(record.certificate_id)
           || this.completedRecords.has(record.certificate_id)) {
         throw new Error('FastPay certificate outbox contains a duplicate certificate');
@@ -408,9 +411,10 @@ class FastpayCertificateOutbox {
       this.completedRecords.set(record.certificate_id, record);
     }
     for (const record of archived) {
+      if (record?.witness) windows.set(record, signedWindow(this.expand(record)));
       const id = record?.certificate_id;
       if (typeof id !== 'string' || !['expired', 'confirmed', 'cancelled'].includes(record.status)
-          || (record.request ? operationDigest(record) !== record.operation_digest : record.status !== 'expired')
+          || (!record.witness && (record.request ? operationDigest(record) !== record.operation_digest : record.status !== 'expired'))
           || this.records.has(id)
           || this.completedRecords.has(id) || this.archivedRecords.has(id)) {
         throw new Error('Invalid FastPay archived certificate');
@@ -420,15 +424,15 @@ class FastpayCertificateOutbox {
     if (lines) {
       this.replaying = true;
       for (const line of lines) {
-        const { op, id, value, at, evicted, resume } = decodeLine(line);
+        const { op, id, value, at, evicted, resume, witness, tracked } = decodeLine(line);
         this.now = () => at;
         if (op === 'enqueue') this.enqueue(value, resume);
         else if (op === 'reveal' && (this.records.has(id) || this.completedRecords.has(id))) this.markReveal(id, value);
         else if (op === 'expire' || op === 'archive') this.#moveToArchive(value);
         else if (op === 'ack' && this.records.has(id)) this.markAppliedBatch(id, value);
-        else if (op === 'terminal' && this.records.has(id)) this.markTerminal(id, value);
+        else if (op === 'terminal' && this.records.has(id)) this.markTerminal(id, value, witness);
         else if (op === 'complete') {
-          if (!this.complete(id)) throw new Error('Invalid FastPay WAL completion');
+          if (!this.complete(id, tracked === true)) throw new Error('Invalid FastPay WAL completion');
         } else if (op !== 'compact') throw new Error('Invalid FastPay WAL transition');
         for (const key of evicted || []) {
           this.completedRecords.delete(key);
@@ -441,6 +445,41 @@ class FastpayCertificateOutbox {
     const compacted = this.compact(false);
     // Upgrade and rollback both finish before accepting new work.
     if (legacy || compacted || lines || this.wal) this.persist();
+  }
+
+  witnessNames() {
+    const names = new Set();
+    for (const records of [this.records, this.completedRecords, this.archivedRecords]) {
+      for (const record of records.values()) if (record.witness) names.add(record.witness);
+    }
+    return names;
+  }
+
+  // Derive the timer's window from the original signed bytes, including
+  // after restart. Neither checkpoints nor WAL pointers supply an expiry.
+  compactRecord(record, witness) {
+    if (!witness) return record;
+    const { request, terminal_result, apply_acknowledgements, ...index } = record;
+    index.witness = witness;
+    windows.set(index, signedWindow(record));
+    return index;
+  }
+
+  expand(record) {
+    if (!record.witness) return clone(record);
+    const { request, terminal_result } = this.witnesses.read(record.witness);
+    const result = { ...clone(record), request, apply_acknowledgements: terminal_result.apply_acknowledgements,
+      terminal_result: record.terminal_digest ? terminal_result : null };
+    if (operationDigest(result) !== record.operation_digest
+        || (record.terminal_digest && terminalDigest(terminal_result) !== record.terminal_digest)) {
+      throw Error('FastPay witness does not match its record');
+    }
+    return result;
+  }
+
+  restoreRecord(value, completed) {
+    if (!value?.witness) return this.normalizeRecord(value, completed);
+    return this.compactRecord(this.normalizeRecord(this.expand(value), completed), value.witness);
   }
 
   normalizeRecord(value, completed) {
@@ -482,6 +521,7 @@ class FastpayCertificateOutbox {
       throw new Error('FastPay certificate outbox has a terminal digest without a result');
     }
     if (completed) {
+      if (value.settlement_tracked) record.settlement_tracked = true;
       if (record.terminal_result === null
           || !Number.isSafeInteger(value.completed_at_ms)
           || value.completed_at_ms < 0) {
@@ -500,12 +540,12 @@ class FastpayCertificateOutbox {
   }
 
   pending() {
-    return [...this.records.values()].map(clone);
+    return [...this.records.values()].map(record => this.expand(record));
   }
 
   pendingRecord(certificateId) {
     const record = this.records.get(certificateId);
-    return record ? clone(record) : null;
+    return record ? this.expand(record) : null;
   }
 
   hasPending(certificateId) {
@@ -513,7 +553,7 @@ class FastpayCertificateOutbox {
   }
 
   archived() {
-    return [...this.archivedRecords.values()].map(clone);
+    return [...this.archivedRecords.values()].map(record => this.expand(record));
   }
 
   expired() {
@@ -524,31 +564,51 @@ class FastpayCertificateOutbox {
   forLock(id) {
     for (const records of [this.archivedRecords, this.records, this.completedRecords]) {
       for (const record of records.values()) {
-        if (signedWindow(record).lockId === id) return clone(record);
+        if (signedWindow(record).lockId === id) return this.expand(record);
       }
     }
     return null;
   }
 
+  // Sort and filter the timer queue without loading a window of witnesses.
+  pendingWindows() {
+    return [...this.records.values()].map(record => ({ id: record.certificate_id, close: closingHeight(record) }));
+  }
+
   deliveredWindows() {
     return [...this.completedRecords.values()].filter(needsSettlement)
-      .map(record => ({ id: record.certificate_id, expiry: signedWindow(record).expiry }));
+      .map(record => ({ id: record.certificate_id, delivered: true, ...signedWindow(record) }));
   }
 
   deliveredRecord(id) {
     const record = this.completedRecords.get(id);
-    return record && clone(record);
+    return record && this.expand(record);
+  }
+
+  // Only called for an expired delivery after a fleet majority explicitly
+  // reports unknown_epoch. No pending lock or tracked delivery can be retired.
+  retireLegacyDelivery(id) {
+    const record = this.completedRecords.get(id);
+    if (!record || record.witness || record.settlement_tracked || record.reveal || !needsSettlement(record)) return false;
+    this.completedRecords.delete(id);
+    try { this.persist({ op: 'compact', evicted: [id] }); }
+    catch (error) {
+      this.completedRecords.set(id, record);
+      throw error;
+    }
+    return true;
   }
 
   markReveal(id, value) {
     // A pre-expiry terminal result is a direct acknowledgement, not proof
-    // of block inclusion. Return it to active recovery after a failed probe.
+    // of block inclusion. Only a signed absence quorum reopens delivery.
     const completed = this.completedRecords.has(id);
     const before = this.records.get(id) || this.completedRecords.get(id);
     if (!before) throw new Error('Missing FastPay recovery record');
     const record = { ...before, schema: RECORD_SCHEMA, reveal: clone(value),
       terminal_result: null, terminal_digest: null,
       status: value.revealed ? 'revealed' : value.status };
+    windows.set(record, signedWindow(before));
     delete record.completed_at_ms;
     if (completed) {
       if (this.records.size >= MAX_PENDING_CERTIFICATES) throw new Error('FastPay certificate outbox is full');
@@ -584,7 +644,9 @@ class FastpayCertificateOutbox {
       }
       this.records.delete(id);
       this.completedRecords.delete(id);
-      this.archivedRecords.set(id, { ...record, ...entry });
+      const archived = { ...record, ...entry };
+      windows.set(archived, signedWindow(record));
+      this.archivedRecords.set(id, archived);
     }
   }
 
@@ -643,7 +705,7 @@ class FastpayCertificateOutbox {
 
   completed() {
     this.compact();
-    return [...this.completedRecords.values()].map(clone);
+    return [...this.completedRecords.values()].map(record => this.expand(record));
   }
 
   terminal(record) {
@@ -652,12 +714,13 @@ class FastpayCertificateOutbox {
       || this.completedRecords.get(record.certificate_id);
     if (!existing) return null;
     this.assertMatchingOperation(existing, record);
-    if (existing.reveal || existing.terminal_result === null) return null;
-    validateTerminalResult(existing, existing.terminal_result);
-    if (terminalDigest(existing.terminal_result) !== existing.terminal_digest) {
+    if (existing.reveal || !existing.terminal_digest) return null;
+    const full = this.expand(existing);
+    validateTerminalResult(full, full.terminal_result);
+    if (terminalDigest(full.terminal_result) !== full.terminal_digest) {
       throw new Error('FastPay certificate outbox terminal digest mismatch');
     }
-    return clone(existing.terminal_result);
+    return full.terminal_result;
   }
 
   enqueue(record, resume = false) {
@@ -671,7 +734,7 @@ class FastpayCertificateOutbox {
       || this.completedRecords.get(record.certificate_id);
     if (existing) {
       this.assertMatchingOperation(existing, record);
-      return clone(existing);
+      return this.expand(existing);
     }
     const reserved = this.replaying ? 0 : this.deliveredWindows().length;
     if (this.records.size + reserved >= MAX_PENDING_CERTIFICATES) {
@@ -730,7 +793,7 @@ class FastpayCertificateOutbox {
   markAppliedBatch(certificateId, entries) {
     const before = this.records.get(certificateId);
     if (!before) return null;
-    const record = clone(before);
+    const record = this.expand(before);
     const applied = new Set(record.applied_validators);
     const acknowledgements = new Map(record.apply_acknowledgements.map(ack => [ack.validator_id, ack]));
     let changed = false;
@@ -748,9 +811,10 @@ class FastpayCertificateOutbox {
     record.applied_validators = [...applied].sort();
     record.apply_acknowledgements = [...acknowledgements.values()]
       .sort((left, right) => left.validator_id.localeCompare(right.validator_id));
-    this.records.set(certificateId, record);
+    const updated = this.compactRecord(record, before.witness);
+    this.records.set(certificateId, updated);
     try {
-      this.persist({ op: 'ack', id: certificateId, value: entries }, record);
+      this.persist({ op: 'ack', id: certificateId, value: entries }, updated);
     } catch (error) {
       this.records.set(certificateId, before);
       throw error;
@@ -758,14 +822,21 @@ class FastpayCertificateOutbox {
     return clone(record);
   }
 
-  markTerminal(certificateId, terminalResultValue) {
-    const record = this.records.get(certificateId);
-    if (!record) return null;
+  markTerminal(certificateId, terminalResultValue, replayWitness) {
+    const before = this.records.get(certificateId);
+    if (!before || before.reveal) return null;
+    const record = this.expand(before);
+    if (replayWitness) {
+      const saved = this.witnesses.read(replayWitness);
+      if (operationDigest({ ...record, request: saved.request }) !== record.operation_digest) {
+        throw Error('FastPay WAL witness operation mismatch');
+      }
+      terminalResultValue = saved.terminal_result;
+    }
     if (!terminalResultValue || typeof terminalResultValue !== 'object'
         || Array.isArray(terminalResultValue)) {
       throw new Error('FastPay terminal result must be an object');
     }
-    const before = clone(record);
     validateTerminalResult(record, terminalResultValue);
     const digest = terminalDigest(terminalResultValue);
     if (record.terminal_result !== null && record.terminal_digest !== digest) {
@@ -773,8 +844,13 @@ class FastpayCertificateOutbox {
     }
     record.terminal_result = clone(terminalResultValue);
     record.terminal_digest = digest;
+    this.assertLockHeld();
+    const witness = this.replaying ? replayWitness : needsSettlement(record)
+      && this.witnesses.save(record.request, terminalResultValue);
+    const updated = this.compactRecord(record, witness);
+    this.records.set(certificateId, updated);
     try {
-      this.persist({ op: 'terminal', id: certificateId, value: terminalResultValue }, record);
+      this.persist({ op: 'terminal', id: certificateId, ...(witness ? { witness } : { value: terminalResultValue }) }, updated);
     } catch (error) {
       this.records.set(certificateId, before);
       throw error;
@@ -782,10 +858,10 @@ class FastpayCertificateOutbox {
     return clone(record);
   }
 
-  complete(certificateId) {
+  complete(certificateId, tracked = true) {
     if (this.completedRecords.has(certificateId)) return true;
     const record = this.records.get(certificateId);
-    if (!record || record.reveal || record.terminal_result === null) return false;
+    if (!record || record.reveal || !record.terminal_digest) return false;
     if (!this.replaying && this.deliveredWindows().length >= this.maxCompletedCertificates) return false;
     const pendingBefore = new Map(this.records);
     const completedBefore = new Map(this.completedRecords);
@@ -793,12 +869,14 @@ class FastpayCertificateOutbox {
       ...clone(record),
       schema: COMPLETED_SCHEMA,
       completed_at_ms: this.now(),
+      ...(tracked && needsSettlement(record) && { settlement_tracked: true }),
     };
+    windows.set(completed, signedWindow(record));
     this.records.delete(certificateId);
     this.completedRecords.set(certificateId, completed);
     if (!this.replaying) this.compact(false);
     try {
-      this.persist({ op: 'complete', id: certificateId, at: completed.completed_at_ms,
+      this.persist({ op: 'complete', id: certificateId, at: completed.completed_at_ms, tracked: completed.settlement_tracked,
         evicted: [...completedBefore.keys()].filter(id => !this.completedRecords.has(id)) }, completed);
     } catch (error) {
       this.records = pendingBefore;
@@ -879,7 +957,7 @@ class FastpayCertificateOutbox {
         let pendingBytes = protectedBytes;
         for (const item of this.records.values()) {
           const actual = item === record ? size : this.sizes.get(item.certificate_id);
-          const reserve = needsSettlement(item) || item.verified_transfer ? 4 * Buffer.byteLength(item.request.params.cert_json) + 4096 : 0;
+          const reserve = !item.witness && (needsSettlement(item) || item.verified_transfer) ? 4 * Buffer.byteLength(item.request.params.cert_json) + 4096 : 0;
           pendingBytes += Math.max(actual, reserve);
         }
         if (pendingBytes > MAX_OUTBOX_BYTES) throw new Error('FastPay outbox pending byte budget exhausted');
@@ -924,6 +1002,7 @@ class FastpayCertificateOutbox {
         }
       } finally { fs.closeSync(fd); }
       this.tail?.push(line);
+      if (event.witness) this.tailWitnesses?.add(event.witness);
       this.appendedBytes += Buffer.byteLength(line);
       for (const [id, bytes] of replacements) this.trackSize(id, bytes);
       for (const id of evicted) {
@@ -946,7 +1025,7 @@ class FastpayCertificateOutbox {
       let pendingBytes = protectedBytes;
       for (const item of this.records.values()) {
         const actual = Buffer.byteLength(JSON.stringify(item)) + 1;
-        pendingBytes += actual + PENDING_RECEIPT_RESERVE_BYTES;
+        pendingBytes += actual + (item.witness ? 0 : PENDING_RECEIPT_RESERVE_BYTES);
       }
       if (pendingBytes > MAX_OUTBOX_BYTES) throw new Error('FastPay outbox pending byte budget exhausted');
     }
@@ -991,6 +1070,7 @@ class FastpayCertificateOutbox {
     }
     try { syncDirectory(parent); }
     catch (error) { this.failed = true; throw error; }
+    if (!this.wal && this.witnesses.files.size) this.witnesses.collect(this.witnessNames());
   }
 
   compactInBackground() {
@@ -1009,6 +1089,7 @@ class FastpayCertificateOutbox {
     try {
       // Capture the snapshot and start recording concurrent appends in one turn.
       this.tail = [];
+      this.tailWitnesses = this.witnessNames();
       await file.writeFile(this.snapshot());
       for (;;) {
         const batch = this.tail.splice(0);
@@ -1024,8 +1105,10 @@ class FastpayCertificateOutbox {
       try { syncDirectory(path.dirname(this.filePath)); }
       catch (error) { this.failed = true; throw error; }
       this.appendedBytes = 0;
+      this.witnesses.collect(this.tailWitnesses);
     } finally {
       this.tail = null;
+      this.tailWitnesses = null;
       await file.close();
       await fs.promises.rm(temp, { force: true });
     }

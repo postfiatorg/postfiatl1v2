@@ -45,3 +45,54 @@ test('offline rollback produces a main-readable checkpoint and keeps a private r
   copy.close();
   assert.throws(() => prepareRollback(file), /EEXIST/);
 });
+
+test('compact deliveries survive rollback without relying on a companion directory', () => {
+  const file = join(process.env.HOME, 'compact');
+  const box = new FastpayCertificateOutbox(file, { wal: true });
+  const request = { method: 'owned_apply_v3', params: { cert_json: JSON.stringify({
+    order: { recovery: { expires_at_height: 10, recovery_closes_at_height: 20 } },
+  }) } };
+  const record = { method: request.method, certificate_id: 'complete', request };
+  const ack = { schema: 'postfiat-fastpay-apply-ack-v1', validator_id: 'v1' };
+  const result = { schema: 'postfiat-fastpay-certificate-finality-v1', method: record.method,
+    certificate_id: record.certificate_id, certificate_final: true, certificate_quorum: 1,
+    apply_acknowledgements: [ack] };
+  box.enqueue(record);
+  box.markApplied('complete', 'v1', ack);
+  box.markTerminal('complete', result);
+  box.complete('complete');
+  box.close();
+  const backup = prepareRollback(file);
+  assert.deepEqual(fs.readdirSync(file + '.witnesses'), []);
+  for (const checkpoint of [file, backup]) {
+    const { completed } = JSON.parse(fs.readFileSync(checkpoint, 'utf8').split('\n')[1].slice(65));
+    assert.equal(completed[0].witness, undefined);
+    assert.deepEqual(completed[0].request, request);
+    const reopened = new FastpayCertificateOutbox(checkpoint);
+    assert.deepEqual(reopened.terminal(record), result);
+    reopened.close();
+  }
+});
+
+test('an archived witness remains verifiable in the independent rollback copy', () => {
+  const file = join(process.env.HOME, 'archived');
+  const box = new FastpayCertificateOutbox(file, { wal: true });
+  const request = { method: 'owned_apply_v3', params: { cert_json: JSON.stringify({
+    order: { recovery: { expires_at_height: 10, recovery_closes_at_height: 20 } },
+  }) } };
+  const ack = { schema: 'postfiat-fastpay-apply-ack-v1', validator_id: 'v1' };
+  box.enqueue({ method: request.method, certificate_id: 'archived', request });
+  box.markApplied('archived', 'v1', ack);
+  box.markTerminal('archived', { schema: 'postfiat-fastpay-certificate-finality-v1', method: request.method,
+    certificate_id: 'archived', certificate_final: true, certificate_quorum: 1, apply_acknowledgements: [ack] });
+  box.finishRecovery('archived', { status: 'confirmed', tip_height: '15' });
+  box.close();
+  const backup = prepareRollback(file);
+  fs.rmSync(file + '.witnesses', { recursive: true });
+  const copy = new FastpayCertificateOutbox(backup);
+  assert.deepEqual(copy.archived()[0].request, request);
+  copy.close();
+  const [name] = fs.readdirSync(backup + '.witnesses');
+  fs.appendFileSync(join(backup + '.witnesses', name), 'corrupt');
+  assert.throws(() => new FastpayCertificateOutbox(backup), /witness checksum mismatch/);
+});

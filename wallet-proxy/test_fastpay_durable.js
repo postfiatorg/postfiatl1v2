@@ -67,6 +67,7 @@ async function main() {
   });
   const snapshot = () => {
     fs.copyFileSync(file, join(dir, 'copy'));
+    if (fs.existsSync(file + '.witnesses')) fs.cpSync(file + '.witnesses', join(dir, 'copy.witnesses'), { recursive: true });
     const copy = new FastpayCertificateOutbox(join(dir, 'copy'), { wal: true });
     copy.close();
     return copy;

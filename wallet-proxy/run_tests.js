@@ -19,7 +19,8 @@ for (const test of tests) {
     cwd: join(root, '..'),
     encoding: 'utf8',
     stdio: 'pipe',
-    timeout: 120_000,
+    // The load fixture generates and verifies thousands of real ML-DSA signatures.
+    timeout: test === 'test_fastpay_window_load.js' ? 300_000 : 120_000,
   });
   if (result.status !== 0 || result.error) {
     process.stderr.write(result.stdout || '');

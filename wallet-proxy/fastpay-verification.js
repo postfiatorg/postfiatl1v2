@@ -5,6 +5,7 @@
 const { createHash } = require('node:crypto');
 const transferContext = Buffer.from('postfiat-l1-v2/owned-transfer/v3');
 const unwrapContext = Buffer.from('postfiat-l1-v2/owned-unwrap/v3');
+const fenceContext = Buffer.from('postfiat-l1-v2/fastpay-fence-status/v2');
 const ackContext = Buffer.from('postfiat-l1-v2/fastpay-apply-ack/v1');
 const digest = (domain, bytes) => createHash('sha3-384').update(domain + '\0').update(bytes).digest('hex');
 const hash = s => typeof s === 'string' && /^[0-9a-f]{96}$/.test(s);
@@ -49,6 +50,52 @@ function ackBytes(a) {
       a.certificate_digest, a.terminal_state_digest, a.validator_id].map(text),
     integer(d.protocol_version, 4), integer(a.committee_epoch)]);
 }
+
+// FastPayFenceStatusV2 and FastPayRecoveryCommitteeV1 use big-endian
+// integers and byte lengths, unlike the order and apply encodings above.
+const be = (n, width) => integer(n, width).reverse();
+const commitText = value => Buffer.concat([be(Buffer.byteLength(value)), Buffer.from(value)]);
+
+function validFenceCommittee(group) {
+  const v2 = group.schema === 'postfiat-fastpay-recovery-committee-v2';
+  if ((!v2 && group.schema !== 'postfiat-fastpay-recovery-committee-v1')
+      || !group.chain_id || group.valid_from_height <= 0
+      || group.new_orders_through_height < group.valid_from_height) return false;
+  const domain = 'postfiat.fastpay.recovery-committee.root.' + (v2 ? 'v2' : 'v1');
+  const parts = [Buffer.from(domain + '\0'), commitText(group.chain_id), commitText(group.genesis_hash),
+    be(group.protocol_version, 4), be(group.committee_epoch)];
+  if (v2) parts.push(be(group.valid_from_height), be(group.new_orders_through_height));
+  parts.push(be(group.validators.length));
+  let previous = Buffer.alloc(0);
+  for (const v of group.validators) {
+    const id = Buffer.from(v.validator_id);
+    const root = v.public_key_hex.length === 2592 * 2;
+    if (id.length > 255 || Buffer.compare(previous, id) >= 0 || (root && !v2)
+        || v.algorithm_id !== (root ? 'ML-DSA-87' : 'ML-DSA-65')) return false;
+    previous = id;
+    parts.push(commitText(v.validator_id), commitText(v.algorithm_id), commitText(v.public_key_hex));
+  }
+  return digest(domain, Buffer.concat(parts)) === group.registry_root;
+}
+
+function fenceStatusBytes(s) {
+  const confirmed = s.decision?.confirmed;
+  const present = s.decision !== null;
+  return Buffer.concat([
+    Buffer.from('postfiat.fastpay.fence-status.v2\0'),
+    commitText(s.schema), commitText(s.chain_id), commitText(s.genesis_hash),
+    be(s.protocol_version, 4), be(s.committee_epoch), commitText(s.registry_root), commitText(s.lock_id),
+    Buffer.from([confirmed ? 1 : present ? 2 : 0]),
+    ...(confirmed ? [commitText(confirmed.order_digest), commitText(confirmed.certificate_digest)] : []),
+    Buffer.from([s.operation === 'transfer' ? 1 : s.operation === 'unwrap' ? 2 : 0, present ? 1 : 0]),
+    ...(present ? [commitText(s.fence_digest), Buffer.from([1]), be(s.anchored_at_or_before_height)] : [Buffer.from([0])]),
+    be(s.observed_height), commitText(s.validator_id),
+  ]);
+}
+
+const fenceFields = ['schema', 'chain_id', 'genesis_hash', 'protocol_version', 'committee_epoch',
+  'registry_root', 'lock_id', 'decision', 'operation', 'fence_digest', 'anchored_at_or_before_height',
+  'observed_height', 'validator_id', 'signature_hex'];
 
 function verify(dsa, key, signature, bytes, context) {
   if (typeof key !== 'string' || typeof signature !== 'string'
@@ -144,6 +191,28 @@ async function verifyCertificate(cert, committee, unwrap) {
 function transferProof(dsa, keys, { certificateDigest, orderDigest, recovery: r, domain: d }) {
   return {
     certificateDigest, orderDigest,
+    validFence(s, operation, tip) {
+      try {
+        checkFields(s, fenceFields);
+        if (Object.keys(s).length !== fenceFields.length || s.schema !== 'postfiat-fastpay-fence-status-v2'
+            || s.chain_id !== d.chain_id || s.genesis_hash !== d.genesis_hash || s.protocol_version !== d.protocol_version
+            || s.committee_epoch !== r.committee_epoch || s.registry_root !== d.registry_id
+            || s.lock_id !== r.lock_id || s.observed_height < tip) return false;
+        if (s.decision === null) {
+          if (s.operation !== null || s.fence_digest !== null || s.anchored_at_or_before_height !== null) return false;
+        } else {
+          if (s.operation !== operation || !hash(s.fence_digest)
+              || s.anchored_at_or_before_height <= 0 || s.anchored_at_or_before_height > s.observed_height) return false;
+          if (s.decision !== 'cancelled') {
+            checkFields(s.decision, ['confirmed']);
+            checkFields(s.decision.confirmed, ['order_digest', 'certificate_digest']);
+            if (s.decision.confirmed.order_digest !== orderDigest
+                || s.decision.confirmed.certificate_digest !== certificateDigest) return false;
+          }
+        }
+        return verify(dsa, keys.get(s.validator_id), s.signature_hex, fenceStatusBytes(s), fenceContext);
+      } catch { return false; }
+    },
     validAck(a) {
       try {
         return a.schema === 'postfiat-fastpay-apply-ack-v1' && a.lock_id === r.lock_id
@@ -156,4 +225,4 @@ function transferProof(dsa, keys, { certificateDigest, orderDigest, recovery: r,
   };
 }
 
-module.exports = { verifyUnwrap, unwrapContext, verifyTransfer, transferProof, voteVerifier, ackBytes, signingBytes, transferContext, ackContext };
+module.exports = { validFenceCommittee, fenceStatusBytes, verifyUnwrap, unwrapContext, verifyTransfer, transferProof, voteVerifier, ackBytes, signingBytes, transferContext, ackContext };

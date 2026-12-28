@@ -3,93 +3,12 @@ require('./isolated-test-home');
 
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { once } = require('node:events');
 const fs = require('node:fs');
-const net = require('node:net');
-const { tmpdir } = require('node:os');
-const { join } = require('node:path');
 const { test } = require('node:test');
 const { setImmediate: nextTurn } = require('node:timers/promises');
-const fixture = require('./fixtures/fastpay-transfer');
-const { FastpayCertificateOutbox } = require('./fastpay-certificate-outbox');
-const { create } = require('./rpc-routing');
+const fleetTest = require('./fixtures/fastpay-fleet');
 
-async function fleetTest(t, options = {}) {
-  const payment = await fixture(true, 4, { recoveryFiling: true, ...options });
-  const { roster, acks, cert } = payment;
-  const file = join(fs.mkdtempSync(join(tmpdir(), 'fastpay-reveal-')), 'box');
-  const servers = [], fleet = [];
-  const state = { fleet, ...payment, height: 10, accepts: 4, filings: [], applies: 0, compact: 15,
-    redemption: null, recoveryStatus: 'open_or_unknown', policy: { max_validity_blocks: 10, max_recovery_blocks: 10 } };
-  const stop = () => {
-    state.router?.stopUpstreamRpc();
-    state.box?.close();
-  };
-  state.open = () => {
-    stop();
-    state.box = new FastpayCertificateOutbox(file, { wal: true, expireMarginBlocks: 16 });
-    state.router = create({
-      crypto, fs, net, FASTPAY_CERTIFY_ENABLED: true, FASTPAY_CERTIFICATE_FINALITY_ENABLED: true,
-      fastpayCertificateOutbox: state.box, RPC_FLEET: fleet, RPC_FLEET_CONFIGURED: true,
-      TCP_TIMEOUT_MS: 2500, FASTPAY_ROUTE_TIMEOUT_MS: 1000, FASTPAY_CERTIFICATE_RETRY_MS: 60_000,
-      FASTPAY_FLEET_STATUS_CACHE_MS: 10000, FINALITY_METHODS: new Set(),
-    });
-  };
-  t.after(() => {
-    stop();
-    servers.forEach(s => s.close());
-    fs.rmSync(join(file, '..'), { recursive: true, force: true });
-  });
-  for (const [index, { validator_id }] of roster.validators.entries()) {
-    const server = net.createServer(socket => {
-      let line = '';
-      socket.on('data', chunk => {
-        line += chunk;
-        if (!line.includes('\n')) return;
-        const { id, method, params } = JSON.parse(line);
-        let result, error;
-        if (method === 'status') {
-          result = { validator_id, block_height: index === 0 && !state.converged ? 999 : state.height, state_root: 'root',
-            block_tip_hash: 'tip', fastpay_compact_recovery_activation_height: state.disagree && index === 1 ? 1 : state.compact,
-            fastpay_redemption_v1_activation_height: state.redemption };
-        } else if (method === 'fastpay_recovery_committee') {
-          result = { schema: 'postfiat-fastpay-recovery-committee-v1', active: true, committee: roster, policy: state.policy };
-        } else if (method === 'owned_recovery_status') {
-          result = { schema: 'postfiat-fastpay-recovery-status-v1', lock_id: params.lock_id, status: state.recoveryStatus };
-        } else if (method === 'owned_apply_v3' || method === 'owned_unwrap_apply_v3') {
-          state.applies++;
-          if (state.advance) state.height = state.advance;
-          if (index > state.accepts) error = { code: method + '_failed' };
-          else result = acks[index];
-        } else {
-          assert.equal(method, 'mempool_submit_fastlane_primary_finality');
-          assert.deepEqual(Object.keys(params), ['fastlane_primary_json']);
-          const filing = JSON.parse(params.fastlane_primary_json);
-          state.filings.push(filing.operation);
-          if (state.refuse) error = { code: state.refuse };
-          else {
-            const tx_id = 'ab'.repeat(48);
-            const code = state.code || 'fastpay_recovery_certificate_revealed';
-            result = { tx_id, finality: { confirmed: true, receipt: { tx_id, accepted: true, code } } };
-          }
-        }
-        socket.end(JSON.stringify({ id, ok: !error, result, error }) + '\n');
-      });
-    });
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    servers.push(server);
-    fleet.push({ validatorId: validator_id, host: '127.0.0.1', port: server.address().port });
-  }
-  state.open();
-  state.send = (value = cert, suffix = '') => state.router.broadcastFastpayMutation({
-    version: 'postfiat-local-rpc-v1', id: 'cert', method: options.unwrap ? 'owned_unwrap_apply_v3' : 'owned_apply_v3',
-    params: { cert_json: JSON.stringify(value) + suffix, ...(!options.unwrap && { return_on_durable_enqueue: true }) },
-  });
-  return state;
-}
-
-test('fresh tip, last block refusal, one post-expiry check and one reveal per lock across restart', async t => {
+test('fresh tip, last block refusal, signed post-expiry checks and one reveal per lock across restart', async t => {
   const f = await fleetTest(t);
   f.height = 4;
   await f.router.collectFastpayFleetStatuses(f.fleet);
@@ -111,7 +30,7 @@ test('fresh tip, last block refusal, one post-expiry check and one reveal per lo
   const responses = await Promise.all([f.send(), f.send(f.cert, ' '), f.send({ ...f.cert, votes: f.votes })]);
   assert(responses.every(r => !r.ok && r.error.reveal_status === 'revealed' && !r.error.certificate_final));
   assert.equal(f.filings.length, 2, 'busy permits immediate retry, aliases coalesce');
-  assert.equal(f.applies, f.quorum);
+  assert.equal(f.applies, 0);
   f.open();
   f.height = 14;
   assert.equal((await f.send()).error.status, 'revealed');
@@ -126,7 +45,7 @@ test('fresh tip, last block refusal, one post-expiry check and one reveal per lo
   assert.deepEqual(f.box.expired(), []);
   assert.equal(f.box.archived()[0].request.params.cert_json, JSON.stringify(f.cert));
   assert.equal((await f.send()).result.settled, true);
-  assert.equal(f.applies, f.quorum);
+  assert.equal(f.applies, 0);
 });
 
 test('terminal replay after expiry checks validators despite pre-expiry quorum', async t => {
@@ -140,13 +59,13 @@ test('terminal replay after expiry checks validators despite pre-expiry quorum',
   f.height = 14;
   f.accepts = 0;
   assert.equal((await f.send()).error.status, 'revealed');
-  assert.equal(f.applies, 6);
+  assert.equal(f.applies, 3);
   assert.equal(f.filings[0].kind, 'fast_pay_compact_recovery_reveal');
   assert(f.filings[0].compact.length > 0);
 });
 
 test('height crossing during direct quorum suppresses the final response', async t => {
-  const f = await fleetTest(t);
+  const f = await fleetTest(t, { cacheMs: 1000 });
   f.advance = 11;
   assert.equal((await f.send()).error.certificate_final, false);
 });
@@ -160,18 +79,19 @@ for (const stored of [false, true]) {
     if (stored) for (const ack of f.acks.slice(1)) f.box.markApplied(id, ack.validator_id, ack);
     f.open();
     f.height = 44;
-    f.accepts = stored ? 0 : 4;
+    f.decision = 'confirmed';
     const result = await f.send();
     assert.equal(result.result.status, 'confirmed');
     assert.equal(result.result.certificate_final, false);
-    assert.equal(result.result.apply_acknowledgements.length, f.quorum);
-    assert.equal(f.applies, stored ? 3 : 6);
+    assert.deepEqual(result.result.apply_acknowledgements, []);
+    assert(f.fences >= f.quorum);
+    assert.equal(f.applies, 3);
     assert.equal(f.filings.length, 0);
     assert.equal(f.box.pending().length, 0);
     f.open();
     assert.equal(f.box.archived()[0].status, 'confirmed');
     assert.equal((await f.send()).result.settled, true);
-    assert.equal(f.applies, stored ? 3 : 6);
+    assert.equal(f.applies, 3);
   });
 }
 
@@ -185,16 +105,16 @@ test('legacy expiry preserves the entire record and distinguishes cancellation',
   assert.equal((await f.send()).error.status, 'expired');
   f.open();
   assert.equal(f.box.expired()[0].request.params.cert_json, JSON.stringify(f.cert));
-  assert.equal(f.applies, f.quorum);
+  assert.equal(f.applies, 0);
   const other = await f.make({ nonce: 51 });
-  f.recoveryStatus = 'cancelled';
+  f.decision = 'cancelled';
   assert.equal((await f.send(other.cert)).error.status, 'cancelled');
   assert.equal(f.box.expired().length, 1);
   assert.equal(f.box.archived()[1].status, 'cancelled');
   assert.equal(f.filings.length, 0);
 
   // A later switch also covers older unfiled certificates.
-  f.recoveryStatus = 'open_or_unknown';
+  f.decision = null;
   f.redemption = 40;
   f.code = 'fastpay_recovery_confirmed';
   assert.equal((await f.send()).result.status, 'confirmed');
@@ -265,7 +185,7 @@ test('unsent encoding disagreement releases the same-block budget after restart'
   f.disagree = false;
   assert.equal((await f.send()).error.status, 'revealed');
   assert.equal(f.filings.length, 1);
-  assert.equal(f.applies, 3);
+  assert.equal(f.applies, 0);
 });
 
 test('complete direct delivery survives cache TTL and the timer reconciles it', async t => {
@@ -284,5 +204,173 @@ test('complete direct delivery survives cache TTL and the timer reconciles it', 
     await nextTurn();
   }
   assert.equal(f.filings.length, 1);
-  assert.equal(f.applies, 8);
+  assert.equal(f.applies, 4);
+});
+
+test('pruning retires the applied effect but a signed anchor quorum still confirms after expiry', async t => {
+  const f = await fleetTest(t);
+  f.converged = true;
+  const direct = await f.send();
+  assert.equal(direct.result.certificate_final, true);
+  await nextTurn();
+  f.open();
+  // A block carried this payment. The next block pruned it, so repeat apply refuses.
+  f.height = 15;
+  f.decision = 'confirmed';
+  const settled = await f.send();
+  assert.equal(settled.result?.status, 'confirmed');
+  assert(f.fences >= f.quorum);
+  assert.equal(f.applies, 4);
+  f.open();
+  f.height++;
+  assert.equal((await f.send()).result.settled, true);
+  assert.equal(f.filings.length, 0);
+});
+
+test('stored pre-expiry receipts without a terminal write cannot prove block inclusion', async t => {
+  const f = await fleetTest(t);
+  f.accepts = 1;
+  await assert.rejects(f.send(), /1\/3 signed/);
+  const id = f.box.pending()[0].certificate_id;
+  for (const ack of f.acks.slice(1)) f.box.markApplied(id, ack.validator_id, ack);
+  f.open();
+  f.height = 13;
+  assert.equal((await f.send()).error?.status, 'revealed');
+  assert(f.fences >= f.quorum);
+  assert.equal(f.filings.length, 1);
+  assert.equal(f.applies, 3);
+});
+
+test('fresh height and direct delivery bypass one silent validator and reuse the quorum', async t => {
+  const f = await fleetTest(t, { cacheMs: 1000 });
+  f.silent = 0;
+  f.height = 7;
+  const start = performance.now();
+  const deliver = async () => {
+    const direct = await f.router.broadcastFastpayMutation({
+      id: 'fast', method: 'owned_apply_v3', params: { cert_json: JSON.stringify(f.cert) },
+    });
+    assert.equal(direct.result?.certificate_final, true);
+    const route = await f.router.waitForFastpayConvergedGroup(f.fleet, { committeeEpoch: 1, freshHeight: true });
+    assert.equal(route.majority.length, f.quorum);
+    assert.equal(f.statuses, f.quorum);
+  };
+  let timer;
+  try {
+    await Promise.race([deliver(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('fresh height blocked behind a silent validator')), 800);
+    })]);
+  } finally { clearTimeout(timer); }
+  assert(performance.now() - start < 800);
+  await nextTurn();
+});
+
+test('a hanging filing does not starve the next expired lock in the same timer pass', async t => {
+  const f = await fleetTest(t);
+  const urgent = await f.make({ close: 16 });
+  f.hang = urgent.id;
+  f.height = 11;
+  await f.send();
+  await f.send(urgent.cert);
+  f.height = 13;
+  f.router.startFastpayCertificateRecovery();
+  const until = Date.now() + 1500;
+  while (f.box.forLock(f.id)?.status !== 'revealed') {
+    assert(Date.now() < until, 'timer stalled behind the first submission');
+    await nextTurn();
+  }
+  assert.equal(f.filings.length, 2);
+  assert.equal(f.box.forLock(urgent.id).status, 'submitting');
+  for (const socket of f.held) socket.destroy();
+  while (f.box.forLock(urgent.id).status === 'submitting') {
+    assert(Date.now() < until + 1000, 'the timed-out submission did not return');
+    await nextTurn();
+  }
+});
+
+test('the timer retires only untracked legacy completions for an unknown historical epoch', async t => {
+  const f = await fleetTest(t, { wal: false });
+  f.converged = true;
+  await f.send();
+  const [legacy] = f.box.completed();
+  delete legacy.witness;
+  delete legacy.settlement_tracked;
+  f.box.close();
+  const snapshot = JSON.parse(fs.readFileSync(f.file));
+  snapshot.completed = [legacy];
+  fs.writeFileSync(f.file, JSON.stringify(snapshot));
+  f.open();
+  f.height = 15;
+  f.unknownEpoch = true;
+  f.router.startFastpayCertificateRecovery();
+  const until = Date.now() + 3000;
+  while (f.box.deliveredWindows().length) {
+    assert(Date.now() < until, 'legacy completion is still pinned');
+    await nextTurn();
+  }
+  f.open();
+  assert.equal(f.box.completed().length, 0);
+  assert.equal(f.filings.length, 0);
+});
+
+test('split, refused, stale and invalid fence answers leave the direct result intact across restart', async t => {
+  const f = await fleetTest(t, { wal: false });
+  f.converged = true;
+  const direct = await f.send();
+  const [original] = f.box.completed();
+  assert.equal(original.terminal_result.certificate_id, direct.result.certificate_id);
+  assert.equal(f.box.retireLegacyDelivery(original.certificate_id), false);
+  f.height = 15;
+  const anchored = [0, 1, 2, 3].map(i => f.fence(i, 15 + i, 'confirmed'));
+  const absent = [0, 1, 2, 3].map(i => f.fence(i, 15, null));
+  for (const minority of [
+    [anchored[0], anchored[1], null, absent[3]],
+    [anchored[0], anchored[1], f.fence(2, 15, 'confirmed', { fence_digest: 'cd'.repeat(48) }), absent[3]],
+    [absent[0], absent[1], f.fence(2, 11, null), anchored[3]],
+    [absent[0], absent[1], { ...absent[2], signature_hex: absent[0].signature_hex }, anchored[3]],
+    [absent[0], absent[1], { ...absent[2], extra: true }, anchored[3]],
+    [absent[0], absent[1], absent[0], anchored[3]],
+    [absent[0], absent[1], f.fence(2, 15, null, { committee_epoch: 2 }), anchored[3]],
+    [absent[0], absent[1], f.fence(2, 15, null, { chain_id: 'other' }), anchored[3]],
+    [absent[0], absent[1], f.fence(2, 15, null, { lock_id: 'ab'.repeat(48) }), anchored[3]],
+    [anchored[0], anchored[1], f.fence(2, 15, 'confirmed', { operation: 'unwrap' }), absent[3]],
+    [anchored[0], anchored[1], f.fence(2, 15, 'confirmed', { anchored_at_or_before_height: 16 }), absent[3]],
+    [anchored[0], anchored[1], f.fence(2, 15, 'confirmed', {
+      decision: { confirmed: { ...anchored[2].decision.confirmed, certificate_digest: 'ab'.repeat(48) } },
+    }), absent[3]],
+  ]) {
+    f.answer = i => minority[i];
+    assert.equal((await f.send()).error?.status, 'pending');
+    assert.equal(f.filings.length, 0);
+    f.open();
+    assert.deepEqual(f.box.terminal(original), original.terminal_result);
+  }
+  f.answer = i => i ? anchored[i] : absent[i];
+  assert.equal((await f.send()).result.status, 'confirmed');
+  assert.equal(f.filings.length, 0);
+});
+
+test('fence status signing bytes match the Rust and Python v2 vector', () => {
+  const { fenceStatusBytes } = require('./fastpay-verification');
+  const bytes = fenceStatusBytes({
+    schema: 'postfiat-fastpay-fence-status-v2', chain_id: 'fence-status', genesis_hash: '11'.repeat(48),
+    protocol_version: 1, committee_epoch: 3, registry_root: '44'.repeat(48), lock_id: '22'.repeat(48),
+    decision: { confirmed: { order_digest: '55'.repeat(48), certificate_digest: '66'.repeat(48) } },
+    operation: 'unwrap', fence_digest: '33'.repeat(48), anchored_at_or_before_height: 7, observed_height: 9,
+    validator_id: 'validator-0',
+  });
+  assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'),
+    '78a70cda3b47c57f2ce98138145aae1fde90fa4374a057620bc1a40f3c05ea89');
+});
+
+test('missing compact filing encoder gives a structured warning before any payment', t => {
+  const { checkFilingEncoder } = require('./fastpay-recovery');
+  const warnings = [];
+  t.mock.method(console, 'warn', line => warnings.push(JSON.parse(line)));
+  checkFilingEncoder();
+  assert.deepEqual(warnings, []);
+  t.mock.method(fs, 'existsSync', file => !file.endsWith('_bg.wasm'));
+  checkFilingEncoder();
+  assert.equal(warnings[0].event, 'fastpay_compact_recovery_encoder_missing');
+  assert.deepEqual(warnings[0].missing, ['postfiat_wallet_wasm_bg.wasm']);
 });

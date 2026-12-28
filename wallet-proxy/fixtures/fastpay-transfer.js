@@ -87,7 +87,23 @@ module.exports = async function fixture(root = true, size = 6, { recoveryFiling 
     assert(wasm.wallet_verify_fastpay_apply_ack(JSON.stringify(a), validators[i].public_key_hex));
     return a;
   });
-  return { make: options => fixture(root, size, { recoveryFiling, committeeKeys: keys, ...options }),
+  // Produce the signed response of a validator, including explicit nulls.
+  function fence(i, height, decision, overrides = {}) {
+    const { fenceStatusBytes } = require('../fastpay-verification');
+    const terminal = decision !== null;
+    const { order_digest } = acks[i];
+    const status = {
+      schema: 'postfiat-fastpay-fence-status-v2', ...chain, committee_epoch: roster.committee_epoch,
+      registry_root: roster.registry_root, lock_id: id, decision: decision === 'confirmed'
+        ? { confirmed: { order_digest, certificate_digest } } : decision,
+      operation: terminal ? operation : null, fence_digest: terminal ? acks[i].terminal_state_digest : null,
+      anchored_at_or_before_height: terminal ? 10 + i : null, observed_height: height,
+      validator_id: validators[i].validator_id, ...overrides,
+    };
+    status.signature_hex = sign(keys[i], fenceStatusBytes(status), Buffer.from('postfiat-l1-v2/fastpay-fence-status/v2'));
+    return status;
+  }
+  return { fence, make: options => fixture(root, size, { recoveryFiling, committeeKeys: keys, ...options }),
     roster, signed, votes, acks, cert, id, quorum, certificate_digest,
     members: new Map(validators.map(v => [v.validator_id, v.public_key_hex])) };
 };
