@@ -510,6 +510,8 @@ fn ml_dsa_87_verify(
     signature: &[u8],
     context: &[u8],
 ) -> Result<bool, SignatureError> {
+    #[cfg(feature = "admission-work-counts")]
+    crate::WORK_COUNT.with(|n| n.set(n.get() + 1));
     let scheme = SignatureScheme::MlDsa87;
     let public_key_bytes: [u8; ml_dsa_87::PK_LEN] =
         public_key

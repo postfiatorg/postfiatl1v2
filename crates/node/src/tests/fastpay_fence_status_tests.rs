@@ -984,6 +984,20 @@ fn clearing_fastpay_fence_status_cache_for_one_data_dir_preserves_other_dirs() {
 }
 
 #[test]
+fn fastpay_legacy_ledger_read_does_not_reconstruct_the_tip() {
+    let (dir, _, _) = fastpay_committee_fixture(4);
+    let store = NodeStore::new(&dir);
+    assert!(!store.transactional_storage_active().unwrap());
+    let expected = store.read_ledger().unwrap();
+    std::fs::remove_file(dir.join(postfiat_storage::CHAIN_TIP_FILE)).unwrap();
+    std::fs::write(dir.join(postfiat_storage::BLOCKS_FILE), b"unreadable log").unwrap();
+    assert!(crate::fastpay_recovery_node::fastpay_height(&store).is_err());
+    assert_eq!(read_fastpay_ledger(&store).unwrap(), expected);
+    assert_eq!(read_fastpay_ledger_with_tip(&store).unwrap(), (expected, None));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn fastpay_rollback_rejects_an_unrestored_version_fence() {
     let (root, dirs, owner) = active_fastpay_fixture();
     let transfer = active_fastpay_transfer(&dirs, &owner);
@@ -1021,6 +1035,7 @@ fn fastpay_parent_mismatch_retries_only_after_a_tip_advance() {
     take_fastpay_step(&dirs[..1], &transfer);
     let store = NodeStore::new(&dirs[0]);
     let (snapshot, snapshot_tip) = read_fastpay_ledger_with_tip(&store).unwrap();
+    assert_eq!(snapshot_tip, Some(store.read_chain_tip().unwrap().height));
     let local = crate::fastpay_pre_state_effects_for_next_block(&store, &snapshot).unwrap();
     let rollback_error = |mut ledger: LedgerState, tip: Option<u64>| {
         let before = ledger.clone();
@@ -1041,7 +1056,7 @@ fn fastpay_parent_mismatch_retries_only_after_a_tip_advance() {
     corrupt.owned_objects = std::iter::once(extra)
         .chain(corrupt.owned_objects.iter().cloned())
         .collect();
-    let error = rollback_error(corrupt.clone(), Some(snapshot_tip));
+    let error = rollback_error(corrupt.clone(), snapshot_tip);
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(
         error
@@ -1070,7 +1085,7 @@ fn fastpay_parent_mismatch_retries_only_after_a_tip_advance() {
     );
     take_fastpay_step(&dirs[..1], &transfer);
     assert_eq!(
-        rollback_error(snapshot.clone(), Some(snapshot_tip)).kind(),
+        rollback_error(snapshot.clone(), snapshot_tip).kind(),
         std::io::ErrorKind::WouldBlock
     );
 
@@ -1090,7 +1105,7 @@ fn fastpay_parent_mismatch_retries_only_after_a_tip_advance() {
         std::io::ErrorKind::WouldBlock
     );
     assert_eq!(
-        rollback_error(snapshot, Some(snapshot_tip)).kind(),
+        rollback_error(snapshot, snapshot_tip).kind(),
         std::io::ErrorKind::WouldBlock
     );
     assert_eq!(

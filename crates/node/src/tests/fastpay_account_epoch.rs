@@ -294,6 +294,7 @@ enum Anchor {
     TwoOrders,
     MixedOrders,
     CarriedRetry,
+    Voter,
 }
 
 impl Anchor {
@@ -708,7 +709,7 @@ fn exercise_epoch_mode(
         }
         let batch_file = first.join("keyed-fee.batch.json");
         // The governance receipt: its id, whether it is accepted, and its code if not.
-        let governance = if matches!(anchor, Anchor::Transparent | Anchor::Switch(_)) {
+        let governance = if matches!(anchor, Anchor::Transparent | Anchor::Switch(_) | Anchor::Voter) {
             let batch = postfiat_mempool_dag::build_transaction_batch(
                 &mempool_batch_domain(&genesis),
                 vec![],
@@ -848,6 +849,41 @@ fn exercise_epoch_mode(
         }
         if anchor == Anchor::Policy {
             rebuild_account_tx_index(AccountTxIndexOptions { data_dir: first.clone() }).unwrap();
+        }
+        if anchor == Anchor::Voter {
+            // An unsigned, empty payload isolates the certificate in the same
+            // proposal reconstruction used by a remote profile voter.
+            let proposal_file = first.join("voter.proposal.json");
+            let proposal = propose_batch(BatchProposalOptions {
+                data_dir: first.clone(),
+                verify_block_log: false,
+                batch_kind: Some(kind.into()),
+                batch_file: batch_file.clone(),
+                proposal_file: proposal_file.clone(),
+                view: None,
+                timeout_certificate_file: None,
+                key_file: None,
+                validator_id: None,
+            })
+            .unwrap();
+            assert_eq!(proposal.fastpay_pre_state_effects.len(), 1);
+            assert_eq!(proposal.fastpay_pre_state_effects[0].lock_id, cert.order.recovery.lock_id);
+            rewrite_fastpay_node_id(&fresh, &validators[1]);
+            postfiat_crypto_provider::take_signature_verifications();
+            validate_profile_vote_target(
+                &fresh, &validators[1], &batch_file, &proposal_file, None, proposal.block_height,
+            )
+            .unwrap();
+            // Main settles once during execution: one owner and each vote.
+            assert_eq!(
+                postfiat_crypto_provider::take_signature_verifications(),
+                1 + cert.votes.len() as u64,
+            );
+            for dir in [&first, &fresh] {
+                crate::keyed_ledger::forget_test_parent(dir).unwrap();
+            }
+            fs::remove_dir_all(root_dir).unwrap();
+            return;
         }
         let block_cert = certify(&first, &batch_file, kind);
         let burned = if direct { fee } else { 0 };
@@ -3556,6 +3592,11 @@ fn keyed_mixed_fastpay_suffix_survives_restart_and_minority_omission() {
 }
 
 #[test]
+fn keyed_root_account_voter_checks_each_fastpay_certificate_once() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::Voter));
+}
+
+#[test]
 fn keyed_root_account_declined_whole_offer_uses_identity_rollback() {
     on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::CarriedRetry));
 }
@@ -4020,13 +4061,57 @@ fn exercise_carried_retry(
     };
 
     // Two separately omitted certificates for the same input (`objects[2]`).
-    // Both pass the carry filter, but replaying the whole offer must fail and
-    // retry one-at-a-time through `ordered_account_effects` + identity rollback.
+    // Both pass the carry filter. The proposer must refuse the conflict
+    // before checking signatures, then retry with identity rollback.
     for (i, deposit_nonce) in [80u8, 81u8].into_iter().enumerate() {
         step(&objects[2], (i + 1) as u64);
         let proposal = certify_and_commit(&peer, &format!("omit-{}", i + 1), deposit_nonce);
         assert!(proposal.fastpay_pre_state_effects.is_empty());
     }
+
+    // The projected fee floor is absent on disk. Both old certificates
+    // must be declined under the caller's rules, with no change to the parent.
+    let empty =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(genesis), vec![])
+            .unwrap()
+            .batch;
+    let shielded = store.read_shielded().unwrap();
+    let governance = store.read_governance().unwrap();
+    let mut projected = governance.clone();
+    let validators = local_validator_ids(genesis.validator_count).unwrap();
+    projected.amendments.push(
+        postfiat_consensus_cobalt::ratify_governance_amendment(
+            &cobalt_domain(genesis),
+            &EssentialSubsetConfig::all_of(validators.clone()),
+            GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT,
+            1,
+            validators,
+        )
+        .unwrap(),
+    );
+    let (parent, tip) = read_fastpay_ledger_with_tip(&store).unwrap();
+    let mut declined = parent.clone();
+    let effects = crate::account_block_budget::proposal_effects(
+        &store, genesis, &projected, &mut declined, &shielded, &empty, None, tip,
+    )
+    .unwrap();
+    assert!(effects.is_empty());
+    assert_eq!(declined, parent);
+
+    // A stale snapshot during a retry must escape the offer loop, even
+    // though the proposer could otherwise fall back to an empty local list.
+    struct StaleBatch;
+    impl crate::account_block_budget::BatchAccountWork for StaleBatch {
+        fn checks_with_effects(&self, _: &Genesis, _: u64) -> io::Result<()> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+    let stale = crate::account_block_budget::proposal_effects(
+        &store, genesis, &governance, &mut declined, &shielded, &StaleBatch, None, tip,
+    )
+    .unwrap_err();
+    assert_eq!(stale.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(declined, parent);
 
     let mut ids = store
         .read_block_ledger()
@@ -4064,27 +4149,26 @@ fn exercise_carried_retry(
         .is_err()
     );
 
-    let empty =
-        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(genesis), vec![])
-            .unwrap()
-            .batch;
     let mut candidate = ledger;
-    let shielded = store.read_shielded().unwrap();
-    let start = std::time::Instant::now();
-    let selected = crate::account_block_budget::block_effects_at_tip(
+    postfiat_crypto_provider::take_signature_verifications();
+    let selected = crate::account_block_budget::proposal_effects(
         &store,
         genesis,
+        &governance,
         &mut candidate,
         &shielded,
         &empty,
         None,
-        false,
-        Some(snapshot_tip),
+        snapshot_tip,
     )
     .unwrap();
-    let elapsed = start.elapsed();
-    eprintln!(
-        "root-account keyed FastPay carry retry with identity rollback finished in {elapsed:?}"
+    // Whole and second retry share an input. Only the first retry may
+    // verify signatures, once each for the two locals and the first carry.
+    let checks = postfiat_crypto_provider::take_signature_verifications();
+    assert_eq!(checks, (local.len() + 1) as u64 * (1 + committee.quorum as u64));
+    assert_eq!(
+        crate::keyed_ledger::full_root(&candidate).unwrap(),
+        crate::keyed_ledger::full_root(&store.read_block_ledger().unwrap()).unwrap()
     );
     let mut expected = local;
     expected.push(carried[0].clone());

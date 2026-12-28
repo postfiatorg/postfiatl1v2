@@ -1495,8 +1495,11 @@ fn load_fastpay_state(
         .is_some()
     {
         let genesis = store.read_genesis()?;
-        let ledger = read_shared_fastpay_ledger_with_tip(store)?.0;
-        let height = fastpay_height(store)?;
+        let (ledger, tip) = read_shared_fastpay_ledger_with_tip(store)?;
+        let height = match tip {
+            Some(height) => height,
+            None => fastpay_height(store)?,
+        };
         let pending_unanchored_count =
             fastpay_pre_state_effects_for_next_block(store, &ledger)?.len();
         let fee_v1_active = store
@@ -1633,20 +1636,22 @@ pub(super) fn read_fastpay_ledger(store: &NodeStore) -> io::Result<LedgerState> 
     read_fastpay_ledger_with_tip(store).map(|(ledger, _)| ledger)
 }
 
-/// Business-state view paired with the finalized tip height it was built on.
-pub(super) fn read_fastpay_ledger_with_tip(store: &NodeStore) -> io::Result<(LedgerState, u64)> {
+/// Only transactional snapshots have a journal bound to a finalized tip.
+/// Reading a legacy file ledger must not reconstruct a tip from the block log.
+pub(super) fn read_fastpay_ledger_with_tip(
+    store: &NodeStore,
+) -> io::Result<(LedgerState, Option<u64>)> {
     read_shared_fastpay_ledger_with_tip(store)
         .map(|(ledger, tip_height)| (std::sync::Arc::unwrap_or_clone(ledger), tip_height))
 }
 
 fn read_shared_fastpay_ledger_with_tip(
     store: &NodeStore,
-) -> io::Result<(std::sync::Arc<LedgerState>, u64)> {
+) -> io::Result<(std::sync::Arc<LedgerState>, Option<u64>)> {
     if !store.transactional_storage_active()? {
-        let tip = fastpay_height(store)?;
         return store
             .read_ledger()
-            .map(|ledger| (std::sync::Arc::new(ledger), tip));
+            .map(|ledger| (std::sync::Arc::new(ledger), None));
     }
     let _db_lease = store.transactional_store_lease()?;
     for _ in 0..3 {
@@ -1708,7 +1713,7 @@ fn read_shared_fastpay_ledger_with_tip(
             .collect::<Vec<_>>();
         if effects.is_empty() {
             if store.read_chain_tip()? == tip {
-                return Ok((ledger, tip.height));
+                return Ok((ledger, Some(tip.height)));
             }
             continue;
         }
@@ -1734,7 +1739,7 @@ fn read_shared_fastpay_ledger_with_tip(
             ),
         )?;
         if store.read_chain_tip()? == tip {
-            return Ok((ledger, tip.height));
+            return Ok((ledger, Some(tip.height)));
         }
     }
     Err(io::Error::new(
@@ -4064,7 +4069,19 @@ fn require_committed_parent_owned_objects(
 /// rolls back the speculative suffix, and speculative FastPay effects never
 /// mutate policy or committee records.
 fn require_committed_parent_fastpay(ledger: &LedgerState, parent: &LedgerState) -> io::Result<()> {
-    if ledger.fastpay_version_fences != parent.fastpay_version_fences
+    // Match each full fence exactly once. Consuming the entries also rejects
+    // duplicate lock IDs on either side, even if the lengths agree.
+    let mut fences = parent
+        .fastpay_version_fences
+        .iter()
+        .map(|fence| (fence.lock_id.as_str(), fence))
+        .collect::<BTreeMap<_, _>>();
+    if fences.len() != parent.fastpay_version_fences.len()
+        || fences.len() != ledger.fastpay_version_fences.len()
+        || ledger
+            .fastpay_version_fences
+            .iter()
+            .any(|fence| fences.remove(fence.lock_id.as_str()) != Some(fence))
         || ledger.fastpay_mint_version != parent.fastpay_mint_version
         || ledger.fastpay_recovery_reveals != parent.fastpay_recovery_reveals
     {
@@ -5307,6 +5324,22 @@ mod process_local_order_rollback_tests {
         let mut objects = ledger.owned_objects.to_vec();
         objects.sort_by(|left, right| left.id.cmp(&right.id));
         objects
+    }
+
+    #[test]
+    fn rollback_matches_complete_fences_by_lock_id() {
+        let fence = |id| payment(id, &object(id, "owner"), "owner", "recipient", 5).fence;
+        let mut parent = LedgerState::empty();
+        parent.fastpay_version_fences = postfiat_types::ledger_vec(vec![fence(1), fence(2)]);
+        let mut undone = parent.clone();
+        undone.fastpay_version_fences = postfiat_types::ledger_vec(vec![fence(2), fence(1)]);
+        require_committed_parent_fastpay(&undone, &parent).unwrap();
+
+        undone.fastpay_version_fences[0].decided_at_height += 1;
+        assert!(require_committed_parent_fastpay(&undone, &parent).is_err());
+        undone.fastpay_version_fences[0] = fence(1);
+        assert!(require_committed_parent_fastpay(&undone, &parent).is_err());
+        assert!(require_committed_parent_fastpay(&parent, &undone).is_err());
     }
 
     /// Two processes share one data directory and hold the same owned objects

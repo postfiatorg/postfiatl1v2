@@ -61,6 +61,9 @@ jobs:
         shell: bash
         run: |
           tests=(
+            tests::fastpay_account_epoch::keyed_mixed_fastpay_suffix_survives_restart_and_minority_omission
+            tests::fastpay_account_epoch::keyed_root_account_declined_whole_offer_uses_identity_rollback
+            tests::fastpay_account_epoch::keyed_root_account_voter_checks_each_fastpay_certificate_once
             tests::appointed_profile_native_note_action_preserves_account_balances
             tests::mempool_admission_pending_view::debug_note_relay_preserves_an_appointed_accounts_balance_and_counters
             tests::mempool_admission_pending_view::root_controls_use_the_existing_mempool_and_block_executor
