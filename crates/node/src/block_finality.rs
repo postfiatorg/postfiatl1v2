@@ -142,7 +142,8 @@ fn tx_finality_from_store(
         &block,
         &tx_id,
         |block| history.receipts_of(block),
-    );
+    )
+    .unwrap_or_default();
     Ok(TxFinalityReport {
         schema: "postfiat-tx-finality-v1".to_string(),
         proof_id,
@@ -460,42 +461,31 @@ fn keyed_finality_history(store: &NodeStore, tx_id: &str) -> io::Result<Option<F
     }))
 }
 
-/// The `account_tx` rows of `tx_id`, decoded from the archived batch of the
-/// block that finalized it. This is a read-only decoration of the finality
-/// report: any failure to read or decode the archived batch (for example a
-/// pruned payload) leaves the list empty instead of failing the lookup.
+/// FastPay orders are self-contained in the block. Only batch transactions
+/// need the archive and receipt map. Decoration of a receipt remains best effort.
 fn tx_finality_transaction_rows(
     store: &NodeStore,
     account_profile: bool,
     block: &BlockRecord,
     tx_id: &str,
     receipts_of: impl FnOnce(&BlockRecord) -> io::Result<HashMap<String, Receipt>>,
-) -> Vec<AccountTxRow> {
-    if !account_tx_indexes_batch_kind(&block.header.batch_kind) {
-        return Vec::new();
-    }
-    let Ok(Some(archive_entry)) = read_archived_batch_for_block(store, block) else {
-        return Vec::new();
-    };
-    let Ok(receipts) = receipts_of(block) else {
-        return Vec::new();
-    };
-    let receipt_by_tx = receipts
-        .iter()
-        .map(|(tx_id, receipt)| (tx_id.as_str(), receipt))
-        .collect::<HashMap<_, _>>();
-    let Ok(ledger) = fastpay_index_ledger(store, block) else {
-        return Vec::new();
-    };
-    account_tx_rows_for_archived_block(
-        account_profile,
-        ledger.as_ref(),
+) -> io::Result<Vec<AccountTxRow>> {
+    collect_account_tx_rows(
+        fastpay_index_ledger(store, block)?.as_ref(),
         block,
-        &archive_entry,
-        &receipt_by_tx,
+        Some(tx_id),
+        || {
+            let Some(entry) = read_archived_batch_for_block(store, block)? else {
+                return Ok(Vec::new());
+            };
+            let receipts = receipts_of(block)?;
+            let receipt_by_tx = receipts
+                .iter()
+                .map(|(tx_id, receipt)| (tx_id.as_str(), receipt))
+                .collect::<HashMap<_, _>>();
+            account_tx_batch_rows(account_profile, block, &entry, &receipt_by_tx)
+        },
     )
-    .map(|rows| rows.into_iter().filter(|row| row.tx_id == tx_id).collect())
-    .unwrap_or_default()
 }
 
 fn read_archived_batch_for_block(
@@ -751,10 +741,11 @@ fn account_tx_scan(
     }
     for block_index in scan_order {
         let block = &block_log.blocks[block_index];
-        if !account_tx_indexes_batch_kind(&block.header.batch_kind) {
-            continue;
+        match account_tx_source(block) {
+            AccountTxSource::None => continue,
+            AccountTxSource::ArchivedBatch => archive_lookup_count += 1,
+            AccountTxSource::FastPayOnly => {}
         }
-        archive_lookup_count = archive_lookup_count.saturating_add(1);
         let matching = account_tx_rows_for_block(
             genesis.root_account_hash.is_some(),
             fastpay_index_ledger(store, block)?.as_ref(),
@@ -857,8 +848,8 @@ fn account_tx_from_rows(
 /// governance block (postfiat-wan-devnet-2: heights 64/66 and 940/941/945).
 /// Such a repeat is accepted only when every block linking the id is a
 /// governance block and the receipt count equals the link count; the map then
-/// holds the latest receipt, which no `account_tx` row reads (governance
-/// blocks have no rows). Every other repeat is refused as before.
+/// holds the latest receipt. Amendment receipts produce no account rows.
+/// FastPay rows come from the block's effects. Every other repeat is refused.
 fn receipt_by_tx_id<'a>(
     receipts: &'a [Receipt],
     block_log: &BlockLog,
@@ -902,15 +893,47 @@ fn receipt_by_tx_id<'a>(
     Ok(receipt_by_tx)
 }
 
-/// Block kinds whose archived batches contribute `account_tx` rows: every
-/// transparent transaction, and the transparent credits of shielded
-/// withdrawals.
-fn account_tx_indexes_batch_kind(batch_kind: &str) -> bool {
-    matches!(batch_kind, BATCH_KIND_TRANSPARENT | BATCH_KIND_SHIELDED)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountTxSource {
+    None,
+    FastPayOnly,
+    ArchivedBatch,
 }
 
-/// The `account_tx` rows of one block. The disk index, the index rebuild, the
-/// archive scan and `tx` all build rows through this function.
+/// FastPay effects can accompany any batch, including governance and bridge.
+/// Only transparent and shielded batches also contribute rows from the archive.
+fn account_tx_source(block: &BlockRecord) -> AccountTxSource {
+    match block.header.batch_kind.as_str() {
+        BATCH_KIND_TRANSPARENT | BATCH_KIND_SHIELDED => AccountTxSource::ArchivedBatch,
+        _ if !block.fastpay_pre_state_effects.is_empty() => AccountTxSource::FastPayOnly,
+        _ => AccountTxSource::None,
+    }
+}
+
+/// Shared by live commits, catch-up, rebuild, archive scans and both `tx` paths.
+/// A single order lookup needs neither the batch nor unrelated certificates.
+fn collect_account_tx_rows(
+    ledger: Option<&LedgerState>,
+    block: &BlockRecord,
+    tx_id: Option<&str>,
+    batch_rows: impl FnOnce() -> io::Result<Vec<AccountTxRow>>,
+) -> io::Result<Vec<AccountTxRow>> {
+    let source = account_tx_source(block);
+    if source == AccountTxSource::None {
+        return Ok(Vec::new());
+    }
+    let effects = account_tx_rows_for_fastpay_effects(ledger, block, tx_id)?;
+    if source == AccountTxSource::FastPayOnly || (tx_id.is_some() && !effects.is_empty()) {
+        return Ok(effects);
+    }
+    let mut rows = batch_rows()?;
+    if let Some(id) = tx_id {
+        rows.retain(|row| row.tx_id == id);
+    }
+    rows.extend(effects);
+    Ok(rows)
+}
+
 fn account_tx_rows_for_block(
     account_profile: bool,
     ledger: Option<&LedgerState>,
@@ -918,8 +941,8 @@ fn account_tx_rows_for_block(
     archive: &BatchArchive,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
-    let mut rows = if account_tx_indexes_batch_kind(&block.header.batch_kind) {
-        let archive_entry = archive
+    collect_account_tx_rows(ledger, block, None, || {
+        let entry = archive
             .find(&block.header.batch_kind, &block.header.batch_id)
             .ok_or_else(|| {
                 io::Error::new(
@@ -930,41 +953,28 @@ fn account_tx_rows_for_block(
                     ),
                 )
             })?;
-        account_tx_rows_for_archived_block(
-            account_profile,
-            ledger,
-            block,
-            archive_entry,
-            receipt_by_tx,
-        )?
-    } else {
-        account_tx_rows_for_fastpay_effects(ledger, block)?
-    };
-    let _ = &mut rows;
-    Ok(rows)
+        account_tx_batch_rows(account_profile, block, entry, receipt_by_tx)
+    })
 }
 
-fn account_tx_rows_for_archived_block(
+fn account_tx_batch_rows(
     account_profile: bool,
-    ledger: Option<&LedgerState>,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
-    let mut rows = match block.header.batch_kind.as_str() {
+    match block.header.batch_kind.as_str() {
         BATCH_KIND_TRANSPARENT => account_tx_rows_for_transparent_batch(
             account_profile,
             block,
             archive_entry,
             receipt_by_tx,
-        )?,
+        ),
         BATCH_KIND_SHIELDED => {
-            account_tx_rows_for_shielded_batch(account_profile, block, archive_entry, receipt_by_tx)?
+            account_tx_rows_for_shielded_batch(account_profile, block, archive_entry, receipt_by_tx)
         }
-        _ => Vec::new(),
-    };
-    rows.extend(account_tx_rows_for_fastpay_effects(ledger, block)?);
-    Ok(rows)
+        _ => Ok(Vec::new()),
+    }
 }
 
 fn fastpay_order_tx_finality_from_store(
@@ -1008,11 +1018,12 @@ fn fastpay_order_tx_finality_from_store(
     let Some((block, effect, effect_index)) = found else {
         return Ok(None);
     };
-    let transaction_rows = account_tx_rows_for_fastpay_effect(
-        fastpay_index_ledger(store, &block)?.as_ref(),
+    let transaction_rows = tx_finality_transaction_rows(
+        store,
+        genesis.root_account_hash.is_some(),
         &block,
-        &effect,
-        effect_index,
+        order_hash,
+        |block| history.receipts_of(block),
     )?;
     let fee = match effect.certificate.as_ref() {
         Some(postfiat_types::FastPayCertificateV1::Transfer(cert)) => cert.order.fee,
@@ -1068,23 +1079,30 @@ fn fastpay_address_from_pubkey_hex(pubkey_hex: &str) -> io::Result<String> {
 fn account_tx_rows_for_fastpay_effects(
     ledger: Option<&LedgerState>,
     block: &BlockRecord,
+    tx_id: Option<&str>,
 ) -> io::Result<Vec<AccountTxRow>> {
     let mut rows = Vec::new();
     for (effect_index, effect) in block.fastpay_pre_state_effects.iter().enumerate() {
-        let effect_index = match &effect.decision {
-            postfiat_types::FastPayRecoveryDecisionV1::Confirmed { order_digest, .. }
-                if effect
-                    .certificate
-                    .as_ref()
-                    .is_some_and(|c| c.recovery().owner_key_epoch.is_some()) =>
-            {
-                block
-                    .receipt_ids
-                    .iter()
-                    .position(|id| id == order_digest)
-                    .unwrap_or(effect_index)
-            }
-            _ => effect_index,
+        let postfiat_types::FastPayRecoveryDecisionV1::Confirmed { order_digest, .. } =
+            &effect.decision
+        else {
+            continue;
+        };
+        if tx_id.is_some_and(|id| id != order_digest) {
+            continue;
+        }
+        let effect_index = if effect
+            .certificate
+            .as_ref()
+            .is_some_and(|c| c.recovery().owner_key_epoch.is_some())
+        {
+            block
+                .receipt_ids
+                .iter()
+                .position(|id| id == order_digest)
+                .unwrap_or(effect_index)
+        } else {
+            effect_index
         };
         rows.extend(account_tx_rows_for_fastpay_effect(
             ledger,
