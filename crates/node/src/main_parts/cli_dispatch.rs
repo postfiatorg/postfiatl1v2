@@ -755,6 +755,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-dex-tick-lot-v1"
         | "ratify-orchard-deposit-binding-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-vault-bridge-proof-lock-v1-activation-height"
         | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
         | "ratify-arbitrum-bridge-retirement-v1-activation-height"
         | "ratify-pfusdc-arc-recovery-v1-activation-height"

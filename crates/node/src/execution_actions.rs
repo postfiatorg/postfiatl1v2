@@ -3868,54 +3868,7 @@ pub(super) fn validate_vault_bridge_route_profile_against_ledger(
     validate_route_nav_profile(route, route_hash, profile)
 }
 
-pub(super) fn validate_route_nav_profile(
-    route: &postfiat_types::VaultBridgeRouteProfileV1,
-    route_hash: &str,
-    profile: &postfiat_types::NavProofProfile,
-) -> Result<(), String> {
-    let expected_source_class = format!("vault_bridge:{}", route.source_domain());
-    let effective_route_policy_hash = if profile.vault_bridge_route_policy_hash.is_empty() {
-        &profile.valuation_policy_hash
-    } else {
-        &profile.vault_bridge_route_policy_hash
-    };
-    let verifier_contract_matches = if matches!(
-        route.verifier_kind.as_str(),
-        postfiat_types::NAV_PROFILE_VERIFIER_SP1_GROTH16
-            | postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1
-            | postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1
-            | postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1
-    ) {
-        profile.valuation_policy_hash == route.verifier_policy_hash
-            && profile.sp1_program_vkey == route.verifier_program_vkey
-            && profile.sp1_proof_encoding == route.verifier_proof_encoding
-            && profile.max_proof_bytes == route.max_proof_bytes
-            && profile.max_public_values_bytes == route.max_public_values_bytes
-    } else {
-        profile.valuation_policy_hash == route_hash
-            && profile.sp1_program_vkey.is_empty()
-            && profile.sp1_proof_encoding.is_empty()
-            && profile.max_proof_bytes == 0
-            && profile.max_public_values_bytes == 0
-    };
-    if profile.source_class != expected_source_class
-        || effective_route_policy_hash != route_hash
-        || profile.verifier_kind != route.verifier_kind
-        || profile.max_snapshot_age_blocks != route.max_snapshot_age_blocks
-        || profile.challenge_window_blocks != route.challenge_window_blocks
-        || profile.max_epoch_gap_blocks != route.max_epoch_gap_blocks
-        || profile.settle_deadline_blocks != route.settle_deadline_blocks
-        || profile.min_challenge_bond != route.min_challenge_bond
-        || profile.min_attestations != route.min_attestations
-        || profile.bridge_observer_min_confirmations != route.minimum_confirmations
-        || !verifier_contract_matches
-    {
-        return Err(
-            "vault bridge route does not exactly match the active NAV proof profile".to_string(),
-        );
-    }
-    Ok(())
-}
+pub(super) use postfiat_execution::validate_route_nav_profile;
 
 /// The ledger-bound refusal of a committee move of an external lane
 /// (`external_lane_committee_move_refusal`), `None` for any other kind. Every
@@ -4445,6 +4398,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "navcoin-vault-safety-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
+            "invalid_vault_bridge_proof_lock_v1_activation_height",
+            "vault-bridge-proof-lock-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
             "invalid_vault_bridge_deposit_liveness_v1_activation_height",
             "vault-bridge-deposit-liveness-v1",
@@ -4843,6 +4801,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => governance
             .navcoin_vault_safety_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT => governance
+            .vault_bridge_proof_lock_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT => {

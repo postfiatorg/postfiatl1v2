@@ -882,6 +882,7 @@ pub type AssetExecutionCacheKey = (
     AssetExecutionCompatibility,
     Vec<postfiat_types::GovernanceAmendmentActivationRecord>,
     Vec<(String, u32)>,
+    Option<(Option<u64>, Option<u64>, Vec<String>)>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1047,7 +1048,22 @@ impl<'g> AssetExecutionRules<'g> {
             .filter(|am| am.kind.starts_with(postfiat_types::DEX_GRID_PREFIX))
             .map(|am| (am.kind.clone(), am.value))
             .collect();
-        (self.without_bridge_bindings(), records, grids)
+        // Each canonical route hash commits the asset, epoch and verifier contract.
+        let routes = self.bridge_governance.map(|g| (
+            g.vault_bridge_proof_lock_v1_activation_height(),
+            g.vault_bridge_route_authority_activation_height(),
+            g.vault_bridge_route_profiles.iter().map(|r| r.profile_hash.clone()).collect(),
+        ));
+        (self.without_bridge_bindings(), records, grids, routes)
+    }
+
+    pub fn vault_bridge_proof_lock_v1_active(&self, height: u64) -> bool {
+        // Live and archive execution both carry the committed governance snapshot.
+        // Standalone strict execution follows its explicit bridge verification gate.
+        match self.bridge_governance {
+            Some(g) => g.vault_bridge_proof_lock_v1_activation_height().is_some_and(|h| height >= h),
+            None => self.bridge_verification_rules_active(height),
+        }
     }
 
     pub fn with_account_profile(mut self, genesis: &Genesis) -> Self {
@@ -2877,40 +2893,34 @@ fn apply_asset_operation<'a>(
             {
                 return Err(("nav_source_policy_mismatch", "NAV reserve route fixes the proof profile".into()));
             }
-            if compatibility.bridge_verification_rules_active(block_height)
-                && is_nav_profile_id_shaped(&operation.proof_profile)
-            {
-                let profile = ledger
-                    .nav_proof_profile(&operation.proof_profile)
-                    .ok_or_else(|| {
-                        (
-                            "unknown_nav_profile",
-                            "nav_asset_register proof_profile is profile-id shaped but no such profile is registered"
-                                .to_string(),
-                        )
-                    })?;
-                if profile.verifier_kind == NAV_PROFILE_VERIFIER_MULTI_FETCH
-                    && profile
-                        .source_class
-                        .starts_with(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX)
-                    && profile.bridge_observer_min_confirmations == 0
-                {
-                    return Err((
-                        "vault_bridge_observer_policy_not_configured",
-                        "active bridge verification rules forbid binding a vault-bridge asset to a multi-fetch profile without an explicit observer confirmation minimum"
+            let profile = if is_nav_profile_id_shaped(&operation.proof_profile) {
+                Some(ledger.nav_proof_profile(&operation.proof_profile).ok_or_else(|| {
+                    (
+                        "unknown_nav_profile",
+                        "nav_asset_register proof_profile is profile-id shaped but no such profile is registered"
                             .to_string(),
-                    ));
-                }
+                    )
+                })?)
+            } else {
+                None
+            };
+            if compatibility.bridge_verification_rules_active(block_height)
+                && profile.is_some_and(|p| {
+                    p.verifier_kind == NAV_PROFILE_VERIFIER_MULTI_FETCH
+                        && p.source_class.starts_with(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX)
+                        && p.bridge_observer_min_confirmations == 0
+                })
+            {
+                return Err((
+                    "vault_bridge_observer_policy_not_configured",
+                    "active bridge verification rules forbid binding a vault-bridge asset to a multi-fetch profile without an explicit observer confirmation minimum"
+                        .to_string(),
+                ));
+            }
+            if bridge_rules.vault_bridge_proof_lock_v1_active(block_height) {
+                ensure_vault_bridge_registration(ledger, operation, profile, bridge_rules, block_height)?;
             }
             if ledger.nav_asset(&operation.asset_id).is_some() {
-                if is_nav_profile_id_shaped(&operation.proof_profile)
-                    && ledger.nav_proof_profile(&operation.proof_profile).is_none()
-                {
-                    return Err((
-                        "unknown_nav_profile",
-                        "nav_asset_register proof_profile is profile-id shaped but no such profile is registered".to_string(),
-                    ));
-                }
                 let existing = ledger
                     .nav_asset_mut(&operation.asset_id)
                     .expect("nav asset exists");
@@ -2925,14 +2935,6 @@ fn apply_asset_operation<'a>(
                 existing.valuation_unit = operation.valuation_unit.clone();
                 existing.redemption_account = operation.redemption_account.clone();
                 return Ok(());
-            }
-            if is_nav_profile_id_shaped(&operation.proof_profile)
-                && ledger.nav_proof_profile(&operation.proof_profile).is_none()
-            {
-                return Err((
-                    "unknown_nav_profile",
-                    "nav_asset_register proof_profile is profile-id shaped but no such profile is registered".to_string(),
-                ));
             }
             let nav_asset = NavTrackedAsset::new(
                 operation.asset_id.clone(),
@@ -4507,6 +4509,7 @@ fn apply_asset_operation<'a>(
                     "vault_bridge_deposit_propose transaction kind mismatch".to_string(),
                 ));
             }
+            ensure_vault_bridge_ingress_profile(ledger, &operation.asset_id, bridge_rules, block_height)?;
             apply_vault_bridge_deposit_propose_with_genesis(
                 genesis,
                 ledger,
@@ -4604,6 +4607,7 @@ fn apply_asset_operation<'a>(
                     "vault_bridge_receipt_submit transaction kind mismatch".to_string(),
                 ));
             }
+            ensure_vault_bridge_ingress_profile(ledger, &operation.asset_id, bridge_rules, block_height)?;
             apply_vault_bridge_receipt_submit(genesis, ledger, operation, block_height)
         }
         AssetTransactionOperation::VaultBridgeReceiptCount(operation) => {
@@ -4682,6 +4686,7 @@ fn apply_asset_operation<'a>(
                     "vault_bridge_nav_subscription_allocate transaction kind mismatch".to_string(),
                 ));
             }
+            ensure_vault_bridge_ingress_profile(ledger, &operation.settlement_asset_id, bridge_rules, block_height)?;
             apply_vault_bridge_nav_subscription_allocate_with_compatibility(
                 genesis,
                 ledger,
