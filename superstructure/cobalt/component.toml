@@ -6,14 +6,20 @@ kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Validators decide together who the validators are, each trusting its own list. Not live on postfiat-testnet-1."
+summary = "Validators decide together who the validators are and under which rules they work, each trusting its own list. The specification is for the version that will be built. Not live on postfiat-testnet-1."
 depends_on = ["consensus"]
 promise = "Cobalt ratifies validator trust changes: https://postfiat.org/blog/cobalt-further-evaluation/"
 promise_status = "false"
 promise_reason = "It ran on the earlier devnet. It is not active on postfiat-testnet-1."
 
 [spec]
-path = "docs/governance/cobalt-research-spec.md"
+path = "docs/specs/cobalt-v2.md"
+
+[[docs]]
+path = "docs/specs/cobalt-v2-history.md"
+
+[[docs]]
+path = "docs/specs/cobalt-coin-dealing-v1.md"
 
 [code]
 paths = [
@@ -51,6 +57,115 @@ path = "docs/governance/cobalt-live-deployment-research-spec.md"
 
 [[docs]]
 path = "docs/governance/cobalt-transition-safety-proof.md"
+
+[[proofs]]
+package = "formal/lean/cobalt-v2"
+covers = "the protocol in docs/specs/cobalt-v2.md. These proofs are about the specification, not about code. The program that ran on the earlier devnet follows older documents, and the new one is not built yet."
+
+[[proofs.rules_out]]
+says = "Two validators that share a sound group of trusted validators cannot decide differently."
+detail = "They ratify the same changes, in the same order, with the same times. They need not have the same lists. One group that both trust is enough, if not too many in it lie."
+needs = "At most as many members of the shared group lie as its numbers allow, for six validators one. Signatures cannot be forged."
+theorems = ["CobaltV2.Slots.one_order", "CobaltV2.Slots.ratify_same", "CobaltV2.Value.consistency", "CobaltV2.Broadcast.consistency"]
+
+[[proofs.rules_out]]
+says = "A minority cannot push a change through."
+detail = "Whatever a validator ratifies had the yes of the operators of a majority of the honest members of one of its own trusted groups. That yes was given for exactly this change in exactly this place, so an old yes cannot bring back a change that has been undone."
+needs = "The validator is not surrounded by liars, and it is linked with those it can reach."
+theorems = ["CobaltV2.Slots.operators_decide", "CobaltV2.Slots.democracy", "CobaltV2.Slots.ratified_context", "CobaltV2.Slots.no_replay"]
+
+[[proofs.rules_out]]
+says = "The rules of the ledger cannot change without everybody who makes blocks knowing it."
+detail = "No block misses a new rule that is due. Of rules that are switched on or off, two competing blocks have the same ones in force. If one honest validator may accept a block, every other one may too, as soon as it knows all changes up to the time that the block names."
+needs = "The network is strongly connected, and at least one honest validator in it voted for each block."
+theorems = ["CobaltV2.Blocks.no_due_change_missed", "CobaltV2.Blocks.same_rules", "CobaltV2.Blocks.all_judge_alike"]
+
+[[proofs.rules_out]]
+says = "A new validator cannot sign its own admission."
+detail = "Its signature never counts for the block that admits it, or for an earlier one. The same holds for one that was removed and comes back."
+needs = "The committee that signs a block comes from the state after an earlier one."
+theorems = ["CobaltV2.Replay.not_its_own_admission", "CobaltV2.Replay.not_its_own_return"]
+
+[[proofs.rules_out]]
+says = "Somebody who reads only the blocks cannot end up with other validators, rules or settings."
+detail = "Whoever applies the blocks from the start gets the same state at every height as those who went along, and it is the state that the rules demand."
+needs = "At least one honest validator of the network voted for each block."
+theorems = ["CobaltV2.Replay.went_along", "CobaltV2.Replay.replay_right", "CobaltV2.Replay.replay_right_voted"]
+
+[[proofs.rules_out]]
+says = "Linked validators cannot get different coins, and a coin key cannot die while the network stays as it is."
+detail = "The coin is the shared random number that breaks ties. Every validator that is not cut off gets it, from its keys at the start of Cobalt. A key that was removed never comes back, and the last one cannot be removed."
+needs = "A key has only one valid signature for each coin, enough good shares give it, the holders of the start do hold their shares and answer, and nobody leaves or changes its trust list."
+theorems = ["CobaltV2.Coin.same_coin", "CobaltV2.Coin.unblocked_gets_coin", "CobaltV2.Coin.start_key_answers", "CobaltV2.Keys.removed_key_never_returns", "CobaltV2.Keys.last_key_stays"]
+
+[[proofs.rules_out]]
+says = "A newcomer cannot be misled about old decisions."
+detail = "It checks each old decision with its own trust list. It ratifies what the first ones did, or nothing. Then it reports this and does not vote."
+needs = "A line of validators leads from the first ones to it, each linked with the next, and each has ratified that decision."
+theorems = ["CobaltV2.Changing.newcomer_not_misled", "CobaltV2.Slots.proof_agrees", "CobaltV2.Slots.proof_suffices"]
+
+[[proofs.found]]
+says = "An earlier draft let one liar stop all further changes."
+numbers = "Six validators. One of them deals two keys for the shared coin at the same time, and both become possible values for one decision. One key wins. The rules then waited for the other key and allowed nobody to support it, so nothing could be supported any more."
+size = "No change could be decided from then on. The first repair still left a way, in which four validators waited for a key that the fifth did not know."
+status = "Found while the specification was written, before any code of the new version. The specification adds no coin keys after the start for now. A draft of its own describes how they could be added."
+theorems = ["CobaltV2.KeyFaults.Old.one_liar_stops_all", "CobaltV2.KeyFaults.Between.stopping_early_blocks"]
+
+[[proofs.not_covered]]
+says = "Any program. The new one is not built yet."
+checked_by = "nobody"
+detail = "There is no comparison between these rules and Rust code so far."
+
+[[proofs.not_covered]]
+says = "How Cobalt starts."
+checked_by = "nobody"
+detail = "The proofs begin with a valid first block. How operators agree on its content, how the ledger binds it, how the first committee gets its new names, and what happens to late or second decisions (rule COB-21, steps 2 to 5) is not in the model."
+
+[[proofs.not_covered]]
+says = "Adding a coin key after the start."
+checked_by = "nobody"
+detail = "There is only a draft, and nobody builds it yet. Until it is finished, the keys of the start are the only ones. The package holds some theorems for the draft. They are not about the specification."
+
+[[proofs.not_covered]]
+says = "A block committee that has stopped."
+checked_by = "nobody"
+detail = "Cobalt cannot replace it, because the change of the committee needs a block signed by the old one. Appendix A of the paper describes a way around this. The specification does not include it."
+
+[[proofs.not_covered]]
+says = "That every decision comes, and how long it takes."
+checked_by = "nobody"
+detail = "The paper proves that decisions end with probability 1. Our proofs show that validators agree if they decide, and, in the package cobalt-not-stuck, that a way to a decision is always there."
+
+[[proofs.not_covered]]
+says = "Trust lists that all change, one after another."
+checked_by = "nobody"
+detail = "Changes of trust lists are covered only while one group stays linked throughout and few enough members are replaced at a time. Nobody can enforce this, because every operator chooses alone."
+
+[[proofs.not_covered]]
+says = "Signatures, digests, how messages are encoded, and that the coin is secret and random."
+checked_by = "nobody"
+detail = "Messages are values in the model. That signatures cannot be forged and that different contents have different digests is assumed."
+
+[[proofs]]
+package = "formal/lean/cobalt-not-stuck"
+covers = "whether decisions can get stuck: the agreement steps of docs/specs/cobalt-v2.md, compared with the rules of the XRP Ledger protocol as its authors describe them. Not about code."
+
+[[proofs.rules_out]]
+says = "Cobalt cannot get into a state without a way on, where the XRP Ledger protocol can."
+detail = "The example is that of the authors of the XRP analysis: 102 validators, no liar, any two trust lists share at least 99 percent. Half of them are on one ledger and half on another. Under the XRP rules nobody ever changes sides and no new ledger is ever fully validated, whatever happens later. With the same 102 validators and the same lists, Cobalt always has a way on in which all get a result, and it is the same one."
+needs = "The network is strongly connected, linked validators get the same coin, and coins come. The theorem says that a way on exists, not that it is taken. The model of the XRP rules never forgets a last message. Its program forgets one after about three minutes, so a network that loses messages for minutes is not covered."
+theorems = ["NotStuck.Xrp.xrp_can_get_stuck", "NotStuck.Xrp.never_switches", "NotStuck.Xrp.never_validated", "NotStuck.Example9.same_lists", "NotStuck.Example9.split_not_stuck", "NotStuck.Example9.one_result"]
+
+[[proofs.rules_out]]
+says = "No reachable state of a Cobalt decision is a dead end."
+detail = "This holds for any finite, strongly connected network, whatever liars did before. From every state that can be reached there is a way on in which every validator that is not cut off gets a result."
+needs = "Some honest validator holds a value for valid, linked validators get the same coin, and coins come. Without a coin nobody gets a result, which is proved too."
+theorems = ["NotStuck.cobalt_not_stuck", "NotStuck.cobalt_binary_not_stuck", "NotStuck.no_coin_no_result"]
+
+[[proofs.not_covered]]
+says = "Which of the two protocols is better in practice."
+checked_by = "nobody"
+detail = "The two decide different things. The XRP Ledger protocol decides ledgers, Cobalt decides changes of the rules. Speed and probability are not in the models."
 
 [[verification]]
 path = "crates/cobalt_adversarial_oracle"
