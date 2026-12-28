@@ -182,6 +182,8 @@ jobs:
         with:
           name: candidate-linux-x86_64
           path: candidate
+      - name: Make the candidate executable
+        run: chmod +x candidate/postfiat-node-linux-x86_64
       - name: Build the test harness
         run: |
           cargo test --locked -p postfiat-node --no-run \
