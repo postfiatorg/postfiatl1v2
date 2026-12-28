@@ -292,6 +292,9 @@ enum Anchor {
     /// Four instances of one state, two holding the owned objects in another
     /// order, propose, vote on and apply the same blocks.
     TwoOrders,
+    MixedOrders,
+    CarriedRetry,
+    Voter,
 }
 
 impl Anchor {
@@ -498,6 +501,34 @@ fn exercise_epoch_mode(
         fs::remove_dir_all(root_dir).unwrap();
         return;
     }
+    if anchor == Anchor::MixedOrders {
+        let asset = prepare_issued_objects(&genesis, &domain, &first, &root, &old, &deposit_tx, 1, true);
+        exercise_mixed_orders(
+            &root_dir,
+            &genesis,
+            &old,
+            &deposit_tx,
+            &committee,
+            &keys,
+            &asset,
+            &root.address.to_string(),
+        );
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
+    if anchor == Anchor::CarriedRetry {
+        exercise_carried_retry(
+            &root_dir,
+            &genesis,
+            &old,
+            &deposit_tx,
+            &committee,
+            &keys,
+            &root.address.to_string(),
+        );
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
     if anchor == Anchor::IssuedRecovery {
         exercise_issued_recovery_commit(
             &genesis,
@@ -678,7 +709,7 @@ fn exercise_epoch_mode(
         }
         let batch_file = first.join("keyed-fee.batch.json");
         // The governance receipt: its id, whether it is accepted, and its code if not.
-        let governance = if matches!(anchor, Anchor::Transparent | Anchor::Switch(_)) {
+        let governance = if matches!(anchor, Anchor::Transparent | Anchor::Switch(_) | Anchor::Voter) {
             let batch = postfiat_mempool_dag::build_transaction_batch(
                 &mempool_batch_domain(&genesis),
                 vec![],
@@ -818,6 +849,41 @@ fn exercise_epoch_mode(
         }
         if anchor == Anchor::Policy {
             rebuild_account_tx_index(AccountTxIndexOptions { data_dir: first.clone() }).unwrap();
+        }
+        if anchor == Anchor::Voter {
+            // An unsigned, empty payload isolates the certificate in the same
+            // proposal reconstruction used by a remote profile voter.
+            let proposal_file = first.join("voter.proposal.json");
+            let proposal = propose_batch(BatchProposalOptions {
+                data_dir: first.clone(),
+                verify_block_log: false,
+                batch_kind: Some(kind.into()),
+                batch_file: batch_file.clone(),
+                proposal_file: proposal_file.clone(),
+                view: None,
+                timeout_certificate_file: None,
+                key_file: None,
+                validator_id: None,
+            })
+            .unwrap();
+            assert_eq!(proposal.fastpay_pre_state_effects.len(), 1);
+            assert_eq!(proposal.fastpay_pre_state_effects[0].lock_id, cert.order.recovery.lock_id);
+            rewrite_fastpay_node_id(&fresh, &validators[1]);
+            postfiat_crypto_provider::take_signature_verifications();
+            validate_profile_vote_target(
+                &fresh, &validators[1], &batch_file, &proposal_file, None, proposal.block_height,
+            )
+            .unwrap();
+            // Main settles once during execution: one owner and each vote.
+            assert_eq!(
+                postfiat_crypto_provider::take_signature_verifications(),
+                1 + cert.votes.len() as u64,
+            );
+            for dir in [&first, &fresh] {
+                crate::keyed_ledger::forget_test_parent(dir).unwrap();
+            }
+            fs::remove_dir_all(root_dir).unwrap();
+            return;
         }
         let block_cert = certify(&first, &batch_file, kind);
         let burned = if direct { fee } else { 0 };
@@ -1849,24 +1915,17 @@ fn recovery_decision(signed: FastPaySignedOrderV1, height: u64) -> FastLanePrima
     }
 }
 
-/// On the keyed root-key chain at `dir`: funds and appoints an issuer account,
-/// creates its asset, sets the holder's trustline and issues 100 to it, all by
-/// committed transactions; wraps the 100 and `fee` native atoms into owned
-/// objects; then reveals and confirms by ordered recovery, in blocks committed
-/// by the keyed engine, a certified transfer of the issued objects (first
-/// output issued) paying `fee` from the native object.
 #[allow(clippy::too_many_arguments)]
-fn exercise_issued_recovery_commit(
+fn prepare_issued_objects(
     genesis: &Genesis,
     domain: &Domain,
     dir: &Path,
     root: &RootBackup,
     wallet: &EverydayBackup,
     template: &FastLanePrimaryTransactionV1,
-    committee: &FastPayRecoveryCommitteeV1,
-    keys: &ValidatorKeyFile,
     fee: u64,
-) {
+    extra_input: bool,
+) -> String {
     use postfiat_rpc_sdk::root_accounts::{
         approve_business, approve_payment, sign_root_payment, sign_root_unsigned,
     };
@@ -1971,8 +2030,8 @@ fn exercise_issued_recovery_commit(
         }),
     );
     let key = wallet.restore().unwrap();
-    let public = bytes_to_hex(&key.public_key);
-    for (asset, amount, nonce) in [(id.as_str(), 100, 50), ("PFT", fee, 51)] {
+    let deposits = [(id.as_str(), 100, 50), ("PFT", fee, 51)];
+    for (asset, amount, nonce) in deposits.into_iter().chain(extra_input.then_some(("PFT", 50, 52))) {
         let mut tx = template.clone();
         let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut tx.operation else {
             unreachable!()
@@ -1992,6 +2051,31 @@ fn exercise_issued_recovery_commit(
         let receipt = commit_fastlane_primary_for_test(dir, &format!("wrap-{nonce}"), tx);
         assert!(receipt.accepted, "{receipt:?}");
     }
+    id
+}
+
+/// On the keyed root-key chain at `dir`: funds and appoints an issuer account,
+/// creates its asset, sets the holder's trustline and issues 100 to it, all by
+/// committed transactions; wraps the 100 and `fee` native atoms into owned
+/// objects; then reveals and confirms by ordered recovery, in blocks committed
+/// by the keyed engine, a certified transfer of the issued objects (first
+/// output issued) paying `fee` from the native object.
+#[allow(clippy::too_many_arguments)]
+fn exercise_issued_recovery_commit(
+    genesis: &Genesis,
+    domain: &Domain,
+    dir: &Path,
+    root: &RootBackup,
+    wallet: &EverydayBackup,
+    template: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    keys: &ValidatorKeyFile,
+    fee: u64,
+) {
+    let id = prepare_issued_objects(genesis, domain, dir, root, wallet, template, fee, false);
+    let store = NodeStore::new(dir);
+    let key = wallet.restore().unwrap();
+    let public = bytes_to_hex(&key.public_key);
     let tip = store.read_chain_tip().unwrap().height;
     let ledger = store.read_ledger().unwrap();
     let object = |asset: &str, value: u64| {
@@ -3500,6 +3584,612 @@ fn filing_form_refusal_keeps_store_errors_apart_from_refusals() {
     });
     assert!(opened.expect("no panic").is_err());
     fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn keyed_mixed_fastpay_suffix_survives_restart_and_minority_omission() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::MixedOrders));
+}
+
+#[test]
+fn keyed_root_account_voter_checks_each_fastpay_certificate_once() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::Voter));
+}
+
+#[test]
+fn keyed_root_account_declined_whole_offer_uses_identity_rollback() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::CarriedRetry));
+}
+
+#[test]
+#[ignore = "started in a fresh process by keyed_mixed_fastpay_suffix"]
+fn reopen_mixed_fastpay_journal() {
+    on_large_stack(|| {
+        crate::keyed_ledger::install_ledger_reader();
+        let dir = PathBuf::from(std::env::var_os("POSTFIAT_TEST_MIXED_RESTART").unwrap());
+        let store = NodeStore::new(&dir);
+        let parent = store.read_block_ledger().unwrap();
+        assert!(parent.owned_objects.iter().map(|o| &o.id).is_sorted());
+        check_mixed_projection(&dir, true);
+        fs::write(dir.join("reopened"), b"ok").unwrap();
+    });
+}
+
+/// The dependent spend makes the wallet project the eligible subset. The
+/// ordered account path independently selects it when building the proposal.
+fn check_mixed_projection(dir: &Path, decoded: bool) -> Vec<FastPayVersionFenceV1> {
+    let store = NodeStore::new(dir);
+    let mut ledger = read_fastpay_ledger(&store).unwrap();
+    let local = fastpay_pre_state_effects_for_next_block(&store, &ledger).unwrap();
+    assert_eq!(local.len(), 3);
+    let positional = rollback_unanchored_fastpay_effects_with_order_rule(
+        &store,
+        &mut ledger.clone(),
+        &local,
+        false,
+    );
+    if decoded {
+        assert!(
+            positional.is_err(),
+            "fresh order must exercise identity rollback"
+        );
+    } else {
+        positional.unwrap();
+    }
+    let projected = crate::block_replay_wallet::fastpay_block_effects(
+        &store,
+        &mut ledger,
+        &store.read_shielded().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(projected.len(), 2);
+    assert_eq!(ledger.fastpay_version_fences.len(), 2);
+    assert!(ledger
+        .owned_objects
+        .iter()
+        .any(|o| o.asset == "PFT" && o.value == 99));
+    projected
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exercise_mixed_orders(
+    root: &Path,
+    genesis: &Genesis,
+    wallet: &EverydayBackup,
+    deposit_tx: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    keys: &ValidatorKeyFile,
+    asset: &str,
+    holder: &str,
+) {
+    let writer = root.join("validator-0");
+    let fresh = root.join("validator-1");
+    let minority = root.join("validator-2");
+    let options = |dir: &Path| NodeOptions {
+        data_dir: dir.into(),
+    };
+    let store = NodeStore::new(&writer);
+    let tip = crate::keyed_ledger::export_checkpoint(&writer, &root.join("cut"))
+        .unwrap()
+        .height;
+    crate::keyed_ledger::forget_test_parent(&writer).unwrap();
+    let parent = store.read_block_ledger().unwrap();
+    let object = |asset: &str, value| {
+        parent
+            .owned_objects
+            .iter()
+            .find(|o| o.asset == asset && o.value == value)
+            .unwrap()
+    };
+    let native = object("PFT", 100);
+    let spare = object("PFT", 50);
+    let issued = object(asset, 100);
+    let fee = object("PFT", 1);
+    // After consuming the native input, the issued unwrap swap-removes
+    // two of the first three objects. The transfer output lands at slot 0
+    // iff the spare is in the middle. Put it in the opposite slot from a
+    // fresh decode, so undoing the child by position misplaces issued change.
+    let mut sorted = parent.owned_objects.to_vec();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    sorted.swap_remove(sorted.iter().position(|o| o.id == native.id).unwrap());
+    let mut order = [issued, spare, fee, native];
+    if sorted[1].id == spare.id {
+        order.swap(0, 1);
+    }
+    crate::keyed_ledger::set_owned_object_order_for_test(&writer, &order.map(|o| o.id.clone()))
+        .unwrap();
+
+    let key = wallet.restore().unwrap();
+    let owner = bytes_to_hex(&key.public_key);
+    let input = |o: &OwnedObject| OwnedObjectRef {
+        id: o.id.clone(),
+        version: o.version,
+    };
+    let transfer = |o: &OwnedObject, nonce| {
+        certified_transfer(
+            committee,
+            keys,
+            &key,
+            vec![input(o)],
+            vec![OwnedOutputSpec {
+                owner_pubkey_hex: owner.clone(),
+                asset: "PFT".into(),
+                value: o.value - 1,
+            }],
+            1,
+            nonce,
+            (tip, tip + 2, tip + 4),
+        )
+        .1
+    };
+    let first = transfer(native, 60);
+    owned_apply_v3_typed(options(&writer), first.clone(), "validator-0").unwrap();
+    let mut order = OwnedUnwrapOrderV3 {
+        domain: committee.certificate_domain(),
+        recovery: first.order.recovery.clone(),
+        inputs: vec![input(issued), input(fee)],
+        to_address: holder.into(),
+        asset: asset.into(),
+        amount: 75,
+        fee: 1,
+        nonce: 61,
+        memos: vec![],
+    };
+    order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&order);
+    let context = postfiat_execution::OWNED_UNWRAP_CONTEXT_V3;
+    let bytes = postfiat_execution::owned_unwrap_v3_signing_bytes(&order);
+    let mut unwrap = OwnedUnwrapCertificateV3 {
+        order,
+        owner_pubkey_hex: owner.clone(),
+        owner_signature_hex: bytes_to_hex(
+            &signature::sign(
+                EVERYDAY,
+                &key.private_key,
+                &everyday_lane_context(context, 1),
+                &bytes,
+            )
+            .unwrap(),
+        ),
+        votes: keys
+            .validators
+            .iter()
+            .take(committee.quorum)
+            .map(|v| OwnedUnwrapVote {
+                validator_id: v.node_id.clone(),
+                signature_hex: bytes_to_hex(
+                    &signature::sign(
+                        signature::SignatureScheme::from_algorithm_id(&v.algorithm_id).unwrap(),
+                        &hex_to_bytes(&v.private_key_hex).unwrap(),
+                        context,
+                        &bytes,
+                    )
+                    .unwrap(),
+                ),
+            })
+            .collect(),
+    };
+    unwrap.canonicalize_votes();
+    owned_unwrap_apply_v3(
+        options(&writer),
+        &serde_json::to_string(&unwrap).unwrap(),
+        "validator-0",
+    )
+    .unwrap();
+    let pending = read_fastpay_ledger(&store).unwrap();
+    let output = pending
+        .owned_objects
+        .iter()
+        .find(|o| o.value == 99)
+        .unwrap();
+    let child = transfer(output, 62);
+    let refused = owned_apply_v3_typed(options(&writer), child.clone(), "validator-0").unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("waiting for its first certified block"),
+        "{refused}"
+    );
+    crate::fastpay_recovery_node::retain_pending_child_for_test(&store, &child);
+    let eligible = check_mixed_projection(&writer, false);
+    for (dir, id) in [(&fresh, "validator-1"), (&minority, "validator-2")] {
+        copy_fastpay_node_dir(&writer, dir);
+        rewrite_fastpay_node_id(dir, id);
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::fastpay_account_epoch::reopen_mixed_fastpay_journal",
+            "--ignored",
+        ])
+        .env("POSTFIAT_TEST_MIXED_RESTART", &fresh)
+        .status()
+        .unwrap();
+    assert!(status.success() && fresh.join("reopened").exists());
+    assert_eq!(check_mixed_projection(&fresh, true), eligible);
+    let extra = transfer(spare, 63);
+    owned_apply_v3_typed(options(&minority), extra.clone(), "validator-2").unwrap();
+
+    for round in 1..=2 {
+        let batch_file = root.join(format!("mixed-round-{round}.batch.json"));
+        let proposal_name = format!("mixed-round-{round}.proposal.json");
+        let extra_receipts = if round == 1 {
+            let batch = postfiat_mempool_dag::build_transaction_batch(
+                &mempool_batch_domain(genesis),
+                vec![],
+            )
+            .unwrap()
+            .batch;
+            atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+            0
+        } else {
+            let mut next_deposit = deposit_tx.clone();
+            let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut next_deposit.operation
+            else {
+                unreachable!()
+            };
+            let current_seq = NodeStore::new(&writer)
+                .read_ledger()
+                .unwrap()
+                .account(holder)
+                .unwrap()
+                .sequence;
+            signed.deposit.asset = "PFT".into();
+            signed.deposit.amount_atoms = 1;
+            signed.deposit.nonce = [55; 32];
+            signed.deposit.sequence = current_seq + 1;
+            signed.deposit.valid_through_height = tip + 10;
+            signed.signature = signature::sign(
+                EVERYDAY,
+                &key.private_key,
+                &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+                &signed.deposit.signing_bytes().unwrap(),
+            )
+            .unwrap();
+            admit_fastlane_primary_to_mempool(&writer, next_deposit).unwrap();
+            create_mempool_batch(MempoolBatchOptions {
+                data_dir: writer.clone(),
+                batch_file: batch_file.clone(),
+                max_transactions: 1,
+            })
+            .unwrap();
+            1
+        };
+        let propose = |dir: &Path| {
+            propose_batch(BatchProposalOptions {
+                data_dir: dir.into(),
+                verify_block_log: false,
+                batch_kind: Some(BATCH_KIND_TRANSPARENT.into()),
+                batch_file: batch_file.clone(),
+                proposal_file: dir.join(&proposal_name),
+                view: None,
+                timeout_certificate_file: None,
+                key_file: None,
+                validator_id: None,
+            })
+            .unwrap()
+        };
+        let a = propose(&writer);
+        let b = propose(&fresh);
+        assert_eq!(
+            serde_json::to_vec(&a).unwrap(),
+            serde_json::to_vec(&b).unwrap()
+        );
+        if round == 1 {
+            assert_eq!(a.fastpay_pre_state_effects, eligible);
+        } else {
+            assert_eq!(a.fastpay_pre_state_effects.len(), 1);
+            assert_eq!(
+                a.fastpay_pre_state_effects[0].lock_id,
+                child.order.recovery.lock_id
+            );
+        }
+        let vote = |dir: &Path, proposer: &Path| {
+            crate::block_vote_target(
+                &NodeStore::new(dir),
+                genesis,
+                Some(&batch_file),
+                Some(&proposer.join(&proposal_name)),
+                None,
+                Some(tip + round),
+            )
+            .map(drop)
+        };
+        vote(&writer, &fresh).unwrap();
+        vote(&fresh, &writer).unwrap();
+        if round == 1 {
+            let error = vote(&minority, &writer).unwrap_err();
+            assert!(
+                error.to_string().contains("omitted a locally durable"),
+                "{error}"
+            );
+        } else {
+            vote(&minority, &fresh).unwrap();
+        }
+        let cert = certify(
+            if round == 1 { &fresh } else { &writer },
+            &batch_file,
+            BATCH_KIND_TRANSPARENT,
+        );
+        let mut results = Vec::new();
+        for dir in [&writer, &fresh, &minority] {
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: dir.clone(),
+                batch_file: batch_file.clone(),
+                certificate_file: Some(cert.clone()),
+            })
+            .unwrap();
+            assert_eq!(receipts.len(), a.fastpay_pre_state_effects.len() + extra_receipts);
+            assert!(receipts.iter().all(|r| r.accepted));
+            let node = NodeStore::new(dir);
+            let ledger = node.read_ledger().unwrap();
+            assert_eq!(
+                ledger
+                    .trustline_for_account_asset(holder, asset)
+                    .unwrap()
+                    .balance,
+                75
+            );
+            assert!(ledger
+                .fastpay_fence(&extra.order.recovery.lock_id)
+                .is_none());
+            assert_eq!(ledger.owned_object(&spare.id), Some(spare));
+            assert_eq!(ledger.owned_object(&output.id).is_some(), round == 1);
+            assert_eq!(ledger.fastpay_version_fences.len(), round as usize + 1);
+            results.push((
+                receipts,
+                node.read_chain_tip().unwrap(),
+                crate::keyed_ledger::full_root(&ledger).unwrap(),
+            ));
+        }
+        assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+    for dir in [&writer, &fresh, &minority] {
+        crate::keyed_ledger::forget_test_parent(dir).unwrap();
+        verify_blocks(options(dir)).unwrap();
+        verify_state(options(dir)).unwrap();
+        crate::keyed_ledger::forget_test_parent(dir).unwrap();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exercise_carried_retry(
+    root: &Path,
+    genesis: &Genesis,
+    wallet: &EverydayBackup,
+    deposit_tx: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    keys: &ValidatorKeyFile,
+    holder: &str,
+) {
+    let source = root.join("validator-0");
+    let peer = root.join("validator-1");
+    let options = |dir: &Path| NodeOptions {
+        data_dir: dir.into(),
+    };
+    let key = wallet.restore().unwrap();
+    let owner = bytes_to_hex(&key.public_key);
+    let make_deposit = |dir: &Path, amount: u64, nonce: u8| {
+        let store = NodeStore::new(dir);
+        let mut tx = deposit_tx.clone();
+        let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut tx.operation else {
+            unreachable!()
+        };
+        signed.deposit.asset = "PFT".into();
+        signed.deposit.amount_atoms = amount;
+        signed.deposit.nonce = [nonce; 32];
+        signed.deposit.sequence = store.read_ledger().unwrap().account(holder).unwrap().sequence + 1;
+        signed.deposit.valid_through_height = store.read_chain_tip().unwrap().height + 10;
+        signed.signature = signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+            &signed.deposit.signing_bytes().unwrap(),
+        )
+        .unwrap();
+        tx
+    };
+    for (amount, nonce) in [(60, 70), (50, 71)] {
+        let tx = make_deposit(&source, amount, nonce);
+        let receipt = commit_fastlane_primary_for_test(&source, &format!("carry-wrap-{nonce}"), tx);
+        assert!(receipt.accepted, "{receipt:?}");
+    }
+    copy_fastpay_node_dir(&source, &peer);
+    rewrite_fastpay_node_id(&peer, "validator-1");
+
+    let store = NodeStore::new(&source);
+    let objects = store.read_ledger().unwrap().owned_objects.to_vec();
+    assert_eq!(objects.len(), 3);
+    let step = |obj: &OwnedObject, nonce: u64| {
+        let tip = store.read_chain_tip().unwrap().height;
+        let cert = certified_transfer(
+            committee,
+            keys,
+            &key,
+            vec![OwnedObjectRef {
+                id: obj.id.clone(),
+                version: obj.version,
+            }],
+            vec![OwnedOutputSpec {
+                owner_pubkey_hex: owner.clone(),
+                asset: "PFT".into(),
+                value: obj.value - 1,
+            }],
+            1,
+            nonce,
+            (tip, tip + 4, tip + 6),
+        )
+        .1;
+        owned_apply_v3_typed(options(&source), cert, "validator-0").unwrap();
+    };
+    let certify_and_commit = |proposer: &Path, label: &str, deposit_nonce: u8| {
+        let batch_file = root.join(format!("carry-{label}.batch.json"));
+        let tx = make_deposit(proposer, 1, deposit_nonce);
+        admit_fastlane_primary_to_mempool(proposer, tx).unwrap();
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: proposer.into(),
+            batch_file: batch_file.clone(),
+            max_transactions: 1,
+        })
+        .unwrap();
+        let proposal = propose_batch(BatchProposalOptions {
+            data_dir: proposer.into(),
+            verify_block_log: false,
+            batch_kind: Some(BATCH_KIND_TRANSPARENT.into()),
+            batch_file: batch_file.clone(),
+            proposal_file: proposer.join(format!("carry-{label}.proposal.json")),
+            view: None,
+            timeout_certificate_file: None,
+            key_file: None,
+            validator_id: None,
+        })
+        .unwrap();
+        let cert = certify(proposer, &batch_file, BATCH_KIND_TRANSPARENT);
+        for dir in [&source, &peer] {
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: dir.clone(),
+                batch_file: batch_file.clone(),
+                certificate_file: Some(cert.clone()),
+            })
+            .unwrap();
+            assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+        }
+        assert_eq!(
+            store.read_chain_tip().unwrap(),
+            NodeStore::new(&peer).read_chain_tip().unwrap()
+        );
+        proposal
+    };
+
+    // Two separately omitted certificates for the same input (`objects[2]`).
+    // Both pass the carry filter. The proposer must refuse the conflict
+    // before checking signatures, then retry with identity rollback.
+    for (i, deposit_nonce) in [80u8, 81u8].into_iter().enumerate() {
+        step(&objects[2], (i + 1) as u64);
+        let proposal = certify_and_commit(&peer, &format!("omit-{}", i + 1), deposit_nonce);
+        assert!(proposal.fastpay_pre_state_effects.is_empty());
+    }
+
+    // The projected fee floor is absent on disk. Both old certificates
+    // must be declined under the caller's rules, with no change to the parent.
+    let empty =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(genesis), vec![])
+            .unwrap()
+            .batch;
+    let shielded = store.read_shielded().unwrap();
+    let governance = store.read_governance().unwrap();
+    let mut projected = governance.clone();
+    let validators = local_validator_ids(genesis.validator_count).unwrap();
+    projected.amendments.push(
+        postfiat_consensus_cobalt::ratify_governance_amendment(
+            &cobalt_domain(genesis),
+            &EssentialSubsetConfig::all_of(validators.clone()),
+            GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT,
+            1,
+            validators,
+        )
+        .unwrap(),
+    );
+    let (parent, tip) = read_fastpay_ledger_with_tip(&store).unwrap();
+    let mut declined = parent.clone();
+    let effects = crate::account_block_budget::proposal_effects(
+        &store, genesis, &projected, &mut declined, &shielded, &empty, None, tip,
+    )
+    .unwrap();
+    assert!(effects.is_empty());
+    assert_eq!(declined, parent);
+
+    // A stale snapshot during a retry must escape the offer loop, even
+    // though the proposer could otherwise fall back to an empty local list.
+    struct StaleBatch;
+    impl crate::account_block_budget::BatchAccountWork for StaleBatch {
+        fn checks_with_effects(&self, _: &Genesis, _: u64) -> io::Result<()> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+    let stale = crate::account_block_budget::proposal_effects(
+        &store, genesis, &governance, &mut declined, &shielded, &StaleBatch, None, tip,
+    )
+    .unwrap_err();
+    assert_eq!(stale.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(declined, parent);
+
+    let mut ids = store
+        .read_block_ledger()
+        .unwrap()
+        .owned_objects
+        .iter()
+        .map(|o| o.id.clone())
+        .collect::<Vec<_>>();
+    // Put objects[0] and objects[1] at slots 0 and 1, apply local steps, then
+    // swap slots 1 and 2 so positional rollback must fail.
+    let pos0 = ids.iter().position(|id| id == &objects[0].id).unwrap();
+    ids.swap(0, pos0);
+    let pos1 = ids.iter().position(|id| id == &objects[1].id).unwrap();
+    ids.swap(1, pos1);
+    crate::keyed_ledger::set_owned_object_order_for_test(&source, &ids).unwrap();
+    step(&objects[0], 3);
+    step(&objects[1], 4);
+    ids.swap(1, 2);
+    crate::keyed_ledger::set_owned_object_order_for_test(&source, &ids).unwrap();
+
+    let (ledger, snapshot_tip) = read_fastpay_ledger_with_tip(&store).unwrap();
+    assert!(genesis.root_account_hash.is_some());
+    assert!(ledger.everyday_key_owners.is_some());
+    let local = crate::fastpay_pre_state_effects_for_next_block(&store, &ledger).unwrap();
+    let carried = crate::carried_over_fastpay_effects(&store, &ledger).unwrap();
+    assert_eq!((local.len(), carried.len()), (2, 2));
+    assert_eq!(carried[0].inputs, carried[1].inputs);
+    assert!(
+        crate::rollback_unanchored_fastpay_effects_with_order_rule(
+            &store,
+            &mut ledger.clone(),
+            &local,
+            false,
+        )
+        .is_err()
+    );
+
+    let mut candidate = ledger;
+    postfiat_crypto_provider::take_signature_verifications();
+    let selected = crate::account_block_budget::proposal_effects(
+        &store,
+        genesis,
+        &governance,
+        &mut candidate,
+        &shielded,
+        &empty,
+        None,
+        snapshot_tip,
+    )
+    .unwrap();
+    // Whole and second retry share an input. Only the first retry may
+    // verify signatures, once each for the two locals and the first carry.
+    let checks = postfiat_crypto_provider::take_signature_verifications();
+    assert_eq!(checks, (local.len() + 1) as u64 * (1 + committee.quorum as u64));
+    assert_eq!(
+        crate::keyed_ledger::full_root(&candidate).unwrap(),
+        crate::keyed_ledger::full_root(&store.read_block_ledger().unwrap()).unwrap()
+    );
+    let mut expected = local;
+    expected.push(carried[0].clone());
+    expected.sort_by(|a, b| a.lock_id.cmp(&b.lock_id));
+    assert_eq!(selected, expected);
+
+    let proposal = certify_and_commit(&source, "retry", 82);
+    assert_eq!(proposal.fastpay_pre_state_effects, expected);
+    for dir in [&source, &peer] {
+        crate::keyed_ledger::forget_test_parent(dir).unwrap();
+        let node = NodeStore::new(dir);
+        let final_ledger = read_fastpay_ledger(&node).unwrap();
+        assert!(crate::carried_over_fastpay_effects(&node, &final_ledger)
+            .unwrap()
+            .is_empty());
+        assert_eq!(final_ledger.fastpay_version_fences.len(), 3);
+        assert!(final_ledger.fastpay_fence(&carried[1].lock_id).is_none());
+        verify_blocks(options(dir)).unwrap();
+        verify_state(options(dir)).unwrap();
+        crate::keyed_ledger::forget_test_parent(dir).unwrap();
+    }
 }
 
 fn exercise_two_object_orders(
