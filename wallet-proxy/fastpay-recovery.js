@@ -80,9 +80,17 @@ function filingReceipt(reply, action) {
   const tx_id = reply.result?.tx_id;
   const finality = reply.result?.finality;
   const receipt = finality?.receipt;
-  if (!reply.ok || typeof tx_id !== 'string' || !tx_id || tx_id.length > 128
-      || finality?.confirmed !== true || receipt?.accepted !== true || receipt.tx_id !== tx_id) {
-    throw Object.assign(Error('Recovery filing unconfirmed'), { code: reply.error?.code });
+  const confirmed = reply.ok === true && typeof tx_id === 'string' && tx_id.length > 0 && tx_id.length <= 128
+    && finality?.confirmed === true && receipt?.tx_id === tx_id;
+  if (!confirmed || receipt.accepted !== true) {
+    // Older nodes return only the code. With details, distinguish an
+    // admission or execution refusal from a failed round or local I/O.
+    const { code, message } = reply.error || {};
+    const refused = confirmed ? receipt.accepted === false
+      : reply.ok === false && code === 'rpc_finality_submit_failed'
+        && (!message || message.startsWith('mempool_submit_fastlane_primary_finality admission failed:')
+          || message.startsWith('FastLane primary finality round did not emit '));
+    throw Object.assign(Error('Recovery filing unconfirmed'), { code, refused });
   }
   if (receipt.code === 'fastpay_recovery_confirmed') return { status: 'confirmed', tx_id };
   if (action === 'confirm' && receipt.code === 'fastpay_recovery_cancelled') return { status: 'cancelled', tx_id };
@@ -100,6 +108,7 @@ function createRecovery({ box, request, submit, fleet }) {
   function readQuorum({ certificate }, method, members, answer) {
     const { lock_id } = certificate.order.recovery;
     const groups = new Map();
+    let absentQuorum = false;
     return new Promise(resolve => {
       const requests = fleet.filter(endpoint => members.has(endpoint.validatorId)).map(async endpoint => {
         const reply = await request(endpoint, {
@@ -112,9 +121,13 @@ function createRecovery({ box, request, submit, fleet }) {
         const voters = groups.get(key) || new Set();
         groups.set(key, voters);
         voters.add(endpoint.validatorId);
-        if (voters.size >= committee.quorum) resolve(key);
+        if (voters.size < committee.quorum) return;
+        if (key === 'absent') absentQuorum = true;
+        else resolve(key);
       });
-      Promise.allSettled(requests).then(() => resolve(null));
+      // A pruned seat can sign absence. Even one valid decision from the
+      // original committee vetoes it, including a reply that arrives last.
+      Promise.allSettled(requests).then(() => resolve(absentQuorum && groups.size === 1 ? 'absent' : null));
     });
   }
 
@@ -132,7 +145,7 @@ function createRecovery({ box, request, submit, fleet }) {
       return { committee, key: s.decision === 'cancelled' ? 'cancelled:' + s.fence_digest
         : 'confirmed:' + s.fence_digest + ':' + s.decision.confirmed.certificate_digest };
     });
-    return key?.split(':')[0];
+    return key?.split(':')[0] ?? null;
   }
 
   // Unsigned recovery status can locate an earlier reveal for confirmation.
@@ -174,7 +187,10 @@ function createRecovery({ box, request, submit, fleet }) {
         && last !== null && last >= tip) return previous;
 
     let action = 'reveal';
-    let unknownAttempts = 0;
+    let unknownRedemption = false;
+    const lastRefused = blockHeight(previous.last_refused_height);
+    // Older records counted before sending, so only trust counts with a refusal height.
+    const unknownAttempts = lastRefused === null ? 0 : previous.unknown_redemption_attempts ?? 0;
     if (atClose || previous.status === 'submitted' || previous.status === 'submitting') {
       const status = await recoveryStatus(ctx);
       if (status === 'cancelled' || status === 'confirmed') {
@@ -193,26 +209,23 @@ function createRecovery({ box, request, submit, fleet }) {
           box.markReveal(id, { ...previous, status: 'unfiled', checked_at_height: checked, can_expire: true });
           return { status: box.sweepExpired(tip, id) ? 'expired' : 'unfiled' };
         };
-        // Older nodes leave the gate to execution. Persist the attempt count
-        // before submitting so a restart cannot replenish the budget.
-        if (redemption === undefined) {
-          unknownAttempts = (previous.unknown_redemption_attempts ?? 0) + 1;
-          if (unknownAttempts > MAX_UNKNOWN_REDEMPTION_ATTEMPTS) {
-            if (!admitted || tip <= close + BigInt(box.expireMarginBlocks)) return previous;
-            if (!revealed && status === 'open_or_unknown') return expireUnfiled();
-            // Preserve an unresolved reveal without claiming it expired.
-            box.retireRecovery(id, tip);
-            return { status: 'retired' };
-          }
+        // Older nodes leave the gate to execution. A known reveal must
+        // keep trying confirmation regardless of earlier redemption refusals.
+        unknownRedemption = redemption === undefined && !revealed;
+        if (unknownRedemption && unknownAttempts >= MAX_UNKNOWN_REDEMPTION_ATTEMPTS) {
+          if (!admitted || tip <= close + BigInt(box.expireMarginBlocks)) return previous;
+          if (status === 'open_or_unknown') return expireUnfiled();
+          box.retireRecovery(id, tip);
+          return { status: 'retired' };
         }
-        if (redemption === true || (redemption === undefined && !revealed)) action = 'redeem';
+        if (redemption === true || unknownRedemption) action = 'redeem';
         else if (revealed) action = 'confirm';
         else return status === 'open_or_unknown' && admitted ? expireUnfiled() : { status: 'pending' };
       }
     }
 
     const attempt = { tip_height: height, action, checked_at_height: checked, revealed,
-      ...(unknownAttempts && { unknown_redemption_attempts: unknownAttempts }) };
+      ...(unknownAttempts && { unknown_redemption_attempts: unknownAttempts, last_refused_height: String(lastRefused) }) };
     let sending = false, outcome;
     try {
       const json = await filing(ctx, action);
@@ -223,6 +236,10 @@ function createRecovery({ box, request, submit, fleet }) {
       const code = String(error?.transportClass || error?.code || 'reveal_unavailable').slice(0, 96);
       const attempted = sending && !error.beforeWrite && !['rpc_finality_submit_busy', 'rpc_upstream_busy'].includes(code);
       outcome = { ...attempt, status: 'failed', code, attempted };
+      if (unknownRedemption && attempted && error.refused && (lastRefused === null || tip > lastRefused)) {
+        outcome.unknown_redemption_attempts = unknownAttempts + 1;
+        outcome.last_refused_height = height;
+      }
       console.error(JSON.stringify({ event: 'fastpay_recovery_reveal_failed', certificate_id: id, ...outcome }));
     }
     if (['confirmed', 'cancelled'].includes(outcome.status)) return finish(outcome);

@@ -38,6 +38,31 @@ test('epoch 2 absence quorum reveals an epoch 1 certificate before close after r
   assert.equal((await f.send()).result.status, 'confirmed', 'the decision still needs the original committee');
 });
 
+test('a signed decision vetoes rotated absence in either arrival order', async t => {
+  const f = await fleetTest(t, { size: 6 });
+  const next = await fixture(true, 4, { recoveryFiling: true, epoch: 2 });
+  f.converged = true;
+  const direct = await f.send();
+  await nextTurn();
+  const original = f.box.forLock(f.id);
+  assert.equal(original.terminal_result.certificate_id, direct.result.certificate_id);
+  f.height = 16;
+  f.activeRoster = next.roster;
+  const absent = [0, 1, 2].map(i => next.fence(i, f.height, null, { lock_id: f.id }));
+  for (const decision of ['confirmed', 'cancelled']) {
+    const answers = [...absent, null, f.fence(4, f.height, decision),
+      decision === 'confirmed' ? f.fence(5, f.height, decision) : null];
+    f.answer = i => answers[i];
+    for (const absentFirst of [true, false]) {
+      f.delayFence = i => absentFirst ? i >= 4 : i < 3;
+      assert.equal((await f.send()).error.status, 'pending');
+      assert.equal(f.filings.length, 0);
+      f.open();
+      assert.deepEqual(f.box.terminal(original), original.terminal_result);
+    }
+  }
+});
+
 test('a signed quorum for the same order with a different certificate settles it', async t => {
   const f = await fleetTest(t);
   const other = await verifyTransfer({ ...f.cert, votes: f.votes.slice(1) }, f);
@@ -224,33 +249,94 @@ test('redemption at close files a full certificate, retries only a new block aft
   assert.equal(f.box.expired().length, 0);
 });
 
-for (const revealed of [false, true]) {
-  test(`missing redemption height bounds post-close submissions across restart, revealed = ${revealed}`, async t => {
+for (const [refuse, heights] of [
+  ['rpc_finality_submit_busy', [21, 21, 21, 21, 21]],
+  ['rpc_finality_submit_failed', [21, 22, 23, 39]],
+]) {
+  test(`a revealed payment keeps confirming after ${refuse} without a redemption height`, async t => {
     const f = await fleetTest(t);
-    if (revealed) {
-      f.height = 13;
-      assert.equal((await f.send()).error.status, 'revealed');
-      f.filings.length = 0;
-    }
-    Object.assign(f, { compact: null, redemption: undefined, refuse: 'rpc_finality_submit_failed' });
-    for (const height of [21, 22, 23, 24, 38]) {
+    f.height = 13;
+    assert.equal((await f.send()).error.status, 'revealed');
+    Object.assign(f, { compact: null, redemption: undefined, refuse });
+    for (const height of heights) {
       f.height = height;
       assert.equal((await f.send()).error.status, 'failed');
       f.open();
+      assert.equal(f.box.forLock(f.id).status, 'revealed');
     }
-    assert.equal(f.filings.length, 3);
-    assert.equal(f.box.pending().length, 1, 'keep checking for a signed decision through the margin');
-    f.height = 39;
-    const status = revealed ? 'retired' : 'expired';
-    assert.equal((await f.send()).error.status, status);
-    f.open();
-    assert.equal(f.box.pending().length, 0);
-    assert.equal(f.box.forLock(f.id).status, status);
-    f.height = 50;
-    assert.equal((await f.send()).error.status, status);
-    assert.equal(f.filings.length, 3);
+    if (refuse !== 'rpc_finality_submit_busy') f.height++;
+    Object.assign(f, { refuse: null, code: 'fastpay_recovery_confirmed' });
+    assert.equal((await f.send()).result.status, 'confirmed');
+    assert.equal(f.filings.length, heights.length + 2);
+    assert(f.filings.slice(1).every(op => op.kind === 'fast_pay_recovery_decision'));
+    assert.equal(f.box.forLock(f.id).status, 'confirmed');
   });
 }
+
+test('only three refused redemption heights count across busy, unsent and repeated tries', async t => {
+  const f = await fleetTest(t);
+  Object.assign(f, { height: 21, compact: null, redemption: undefined, refuse: 'rpc_finality_submit_busy' });
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await f.send()).error.status, 'failed');
+    f.open();
+  }
+  f.hang = f.id;
+  const interrupted = f.send();
+  const until = Date.now() + 3000;
+  while (!f.held.size) {
+    assert(Date.now() < until, 'submission did not reach the node');
+    await nextTurn();
+  }
+  for (const socket of f.held) socket.destroy();
+  assert.equal((await interrupted).error.status, 'failed');
+  f.open();
+  f.hang = null;
+  f.refuse = 'rpc_finality_submit_failed';
+  for (const [count, height] of [22, 23, 24].entries()) {
+    f.height = height;
+    f.disagree = true;
+    assert.equal((await f.send()).error.status, 'failed');
+    f.open();
+    assert.equal(f.box.forLock(f.id).reveal.unknown_redemption_attempts ?? 0, count);
+    f.disagree = false;
+    assert.equal((await f.send()).error.status, 'failed');
+    f.open();
+    assert.equal((await f.send()).error.status, 'failed');
+    const { reveal } = f.box.forLock(f.id);
+    assert.equal(reveal.unknown_redemption_attempts, count + 1);
+    assert.equal(reveal.last_refused_height, String(height));
+  }
+  f.height = 38;
+  assert.equal((await f.send()).error.status, 'failed');
+  assert.equal(f.box.pending().length, 1, 'keep checking for a signed decision through the margin');
+  f.height = 39;
+  assert.equal((await f.send()).error.status, 'expired');
+  f.open();
+  assert.equal(f.box.pending().length, 0);
+  assert.equal(f.box.forLock(f.id).status, 'expired');
+  assert.equal(f.filings.length, 8, 'four busy slots, a transport failure and three refusals');
+});
+
+test('an unresolved retired payment resumes only once redemption activates', async t => {
+  const f = await fleetTest(t);
+  Object.assign(f, { compact: null, redemption: undefined, refuse: 'rpc_finality_submit_failed' });
+  for (const height of [21, 22, 23]) {
+    f.height = height;
+    assert.equal((await f.send()).error.status, 'failed');
+  }
+  f.height = 39;
+  f.recoveryStatus = null;
+  assert.equal((await f.send()).error.status, 'retired');
+  f.open();
+  f.redemption = 41;
+  assert.equal((await f.send()).error.status, 'retired');
+  assert.equal(f.filings.length, 3);
+  Object.assign(f, { height: 40, refuse: null, code: 'fastpay_recovery_confirmed' });
+  assert.equal((await f.send()).result.status, 'confirmed');
+  assert.deepEqual(f.filings[3].certificate.certificate, f.cert);
+  f.open();
+  assert.deepEqual(f.box.archived().map(r => r.status), ['confirmed']);
+});
 
 test('unwrap admission requires acceptance, valid signatures and bounded policy', async t => {
   const f = await fleetTest(t, { unwrap: true });

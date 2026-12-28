@@ -35,9 +35,14 @@ class FastpayWitnesses {
     const bytes = zlib.deflateRawSync(raw, { level: 1 });
     if (bytes.length > MAX_PACKED) return null;
     const name = digest(bytes);
-    if (this.files.has(name)) return name;
+    // A wallet retry can reproduce the name of a quarantined, corrupt file.
+    // Reuse it only if the bytes on disk still match.
+    if (this.files.has(name)) {
+      try { this.read(name); return name; }
+      catch { /* Replace the damaged copy atomically below. */ }
+    }
     // Bound even uncheckpointed WAL tails and orphaned writes to 512 MiB.
-    if (this.files.size >= 4096) return null;
+    if (!this.files.has(name) && this.files.size >= 4096) return null;
     if (fs.mkdirSync(this.dir, { mode: 0o700, recursive: true })) syncDirectory(path.dirname(this.dir));
     const file = path.join(this.dir, name);
     const temp = file + '.tmp';

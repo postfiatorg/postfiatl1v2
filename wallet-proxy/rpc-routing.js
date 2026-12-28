@@ -3613,7 +3613,8 @@ wss } = runtime;
                 return response && { ...response, id: request.id };
             }
             // Redemption may activate after a historical order was archived.
-            if (existing?.status === 'expired' && tip > window.expiry && redemptionActive(majority, active, tip)) {
+            if (['expired', 'retired'].includes(existing?.status) && tip > window.expiry
+                && redemptionActive(majority, active, tip)) {
                 existing = fastpayCertificateOutbox.enqueue(record, true);
             }
             if (['confirmed', 'cancelled', 'expired', 'retired'].includes(existing?.status)) {

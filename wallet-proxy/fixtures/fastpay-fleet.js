@@ -94,7 +94,8 @@ module.exports = async function fleetTest(t, options = {}) {
           }
         }
         const respond = () => socket.end(JSON.stringify({ id, ok: !error, result, error }) + '\n');
-        if (method === 'status' && index === state.slowStatus) setTimeout(respond, 60);
+        if (method === 'owned_fence_status' && state.delayFence?.(index)) setTimeout(respond, 60);
+        else if (method === 'status' && index === state.slowStatus) setTimeout(respond, 60);
         else respond();
       });
     });

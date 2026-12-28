@@ -11,6 +11,7 @@ const LEGACY_SCHEMA = 'postfiat-fastpay-certificate-outbox-v1';
 const SCHEMA = 'postfiat-fastpay-certificate-outbox-v2';
 const RECORD_SCHEMA = 'postfiat-fastpay-certificate-outbox-record-v2';
 const COMPLETED_SCHEMA = 'postfiat-fastpay-certificate-completed-v1';
+const ARCHIVED_STATUSES = new Set(['expired', 'confirmed', 'cancelled', 'retired']);
 const MAX_PENDING_CERTIFICATES = 1024;
 const MAX_COMPLETED_CERTIFICATES = 1024;
 const MAX_ARCHIVED_CERTIFICATES = 1024;
@@ -425,7 +426,7 @@ class FastpayCertificateOutbox {
     }
     for (const record of archived) {
       const id = record?.certificate_id;
-      if (typeof id !== 'string' || !['expired', 'confirmed', 'cancelled', 'retired'].includes(record.status)
+      if (typeof id !== 'string' || !ARCHIVED_STATUSES.has(record.status)
           || (!record.witness && (record.request ? operationDigest(record) !== record.operation_digest : record.status !== 'expired'))
           || this.records.has(id) || this.quarantinedRecords.has(id)
           || this.completedRecords.has(id) || this.archivedRecords.has(id)) {
@@ -443,9 +444,17 @@ class FastpayCertificateOutbox {
       for (const line of lines) {
         const { op, id, value, at, evicted, resume, witness, tracked } = decodeLine(line);
         this.now = () => at;
-        const target = op === 'enqueue' && resume ? value.certificate_id : id;
-        if (this.quarantinedRecords.has(target) && ['terminal', 'ack', 'complete', 'reveal', 'enqueue'].includes(op)) {
-          // Skip dependent transitions but still replay any unrelated evictions.
+        const isolated = this.quarantinedRecords.get(id);
+        if (isolated && ['terminal', 'ack', 'complete', 'reveal'].includes(op)) {
+          // The witness holds the receipts. Keep subsequent index changes
+          // so a restored witness returns to the right queue after replay.
+          if (op === 'complete') Object.assign(isolated, {
+            schema: COMPLETED_SCHEMA, completed_at_ms: at, settlement_tracked: tracked === true,
+          });
+          if (op === 'reveal') Object.assign(isolated, {
+            schema: RECORD_SCHEMA, reveal: value, status: value.revealed ? 'revealed' : value.status,
+            terminal_digest: null, restore_terminal: false,
+          });
         } else if (op === 'enqueue') this.enqueue(value, resume);
         else if (op === 'reveal' && (this.records.has(id) || this.completedRecords.has(id))) this.markReveal(id, value);
         else if (op === 'expire' || op === 'archive') this.#moveToArchive(value);
@@ -463,10 +472,17 @@ class FastpayCertificateOutbox {
       this.now = clock;
       this.replaying = false;
     }
+    // Replay wallet replacements first. A previously missing file may have
+    // reappeared since the replacement was synced.
+    const isolated = this.quarantinedRecords.size;
+    for (const record of quarantined) {
+      if (this.quarantinedRecords.get(record.certificate_id) === record) this.restoreQuarantined(record);
+    }
     if (requireWitnesses && this.quarantinedRecords.size) throw Error('FastPay outbox has quarantined witnesses');
     const compacted = this.compact(false);
     // Upgrade and rollback both finish before accepting new work.
-    if (legacy || compacted || lines || this.wal || this.quarantinedRecords.size !== quarantined.length) this.persist();
+    if (legacy || compacted || lines || this.wal || isolated !== quarantined.length
+        || this.quarantinedRecords.size !== isolated) this.persist();
   }
 
   witnessNames() {
@@ -487,11 +503,11 @@ class FastpayCertificateOutbox {
     return index;
   }
 
-  expand(record) {
+  expand(record, restoreTerminal = false) {
     if (!record.witness) return clone(record);
     const { request, terminal_result } = this.witnesses.read(record.witness);
     const result = { ...clone(record), request, apply_acknowledgements: terminal_result.apply_acknowledgements,
-      terminal_result: record.terminal_digest ? terminal_result : null };
+      terminal_result: record.terminal_digest || restoreTerminal ? terminal_result : null };
     if (operationDigest(result) !== record.operation_digest
         || (record.terminal_digest && terminalDigest(terminal_result) !== record.terminal_digest)) {
       throw Error('FastPay witness does not match its record');
@@ -503,6 +519,28 @@ class FastpayCertificateOutbox {
     if (!value?.witness) return this.normalizeRecord(value, completed);
     const full = this.restoreWitness(value);
     return full && this.compactRecord(this.normalizeRecord(full, completed), value.witness);
+  }
+
+  restoreQuarantined(record) {
+    const { restore_terminal, ...index } = record;
+    const { certificate_id: id, witness } = index;
+    let full;
+    try { full = this.expand(index, restore_terminal ?? !index.reveal); }
+    catch { return; } // Still missing or damaged. Keep the original quarantine.
+    // An archive can inherit the completed schema, so check its status first.
+    if (ARCHIVED_STATUSES.has(record.status)) {
+      if (restore_terminal) {
+        validateTerminalResult(full, full.terminal_result);
+        index.terminal_digest = terminalDigest(full.terminal_result);
+      }
+      windows.set(index, signedWindow(full));
+      this.archivedRecords.set(id, index);
+    } else {
+      const completed = record.schema === COMPLETED_SCHEMA;
+      const target = completed ? this.completedRecords : this.records;
+      target.set(id, this.compactRecord(this.normalizeRecord(full, completed), witness));
+    }
+    this.quarantinedRecords.delete(id);
   }
 
   // Isolate only failures reading the immutable companion file. Index,
@@ -575,6 +613,7 @@ class FastpayCertificateOutbox {
 
   assertMatchingOperation(existing, candidate) {
     if (operationDigest(candidate) !== existing.operation_digest
+        || (candidate.operation_digest !== undefined && candidate.operation_digest !== existing.operation_digest)
         || candidate.method !== existing.method) {
       throw new Error(`FastPay certificate ${candidate.certificate_id} conflicts with its durable record`);
     }
@@ -683,7 +722,14 @@ class FastpayCertificateOutbox {
   #moveToArchive(entries) {
     for (const entry of entries) {
       const id = entry.certificate_id;
-      if (this.replaying && this.quarantinedRecords.has(id)) continue;
+      if (this.replaying && this.quarantinedRecords.has(id)) {
+        const isolated = this.quarantinedRecords.get(id);
+        if (!ARCHIVED_STATUSES.has(entry.status) || entry.operation_digest !== isolated.operation_digest) {
+          throw new Error('Invalid FastPay archive transition');
+        }
+        Object.assign(isolated, entry);
+        continue;
+      }
       const record = this.records.get(id) || this.completedRecords.get(id);
       const close = record && closingHeight(record);
       const tip = blockHeight(entry.tip_height);
@@ -778,10 +824,11 @@ class FastpayCertificateOutbox {
 
   enqueue(record, resume = false) {
     if (this.failed) throw new Error('FastPay outbox requires restart');
-    if (this.quarantinedRecords.has(record.certificate_id)) throw new Error('FastPay certificate quarantined');
+    const quarantined = this.quarantinedRecords.get(record.certificate_id);
+    if (quarantined) this.assertMatchingOperation(quarantined, record);
     const archived = this.archivedRecords.get(record.certificate_id);
     if (archived) {
-      if (!resume || archived.status !== 'expired') throw new Error(`FastPay certificate ${archived.status}`);
+      if (!resume || !['expired', 'retired'].includes(archived.status)) throw new Error(`FastPay certificate ${archived.status}`);
       this.assertMatchingOperation(archived, record);
     }
     const existing = this.records.get(record.certificate_id)
@@ -796,6 +843,8 @@ class FastpayCertificateOutbox {
     }
     const stored = this.normalizeRecord({
       ...record,
+      ...(quarantined?.reveal && !ARCHIVED_STATUSES.has(quarantined.status)
+        && { reveal: quarantined.reveal, status: quarantined.status }),
       schema: RECORD_SCHEMA,
       operation_digest: operationDigest(record),
       created_at_ms: Number(record.created_at_ms) || this.now(),
@@ -805,12 +854,14 @@ class FastpayCertificateOutbox {
       terminal_digest: null,
     }, false);
     if (archived) this.archivedRecords.delete(stored.certificate_id);
+    if (quarantined) this.quarantinedRecords.delete(stored.certificate_id);
     this.records.set(stored.certificate_id, stored);
     try {
       this.persist({ op: 'enqueue', value: stored, ...(archived && { resume: true }) }, stored);
     } catch (error) {
       this.records.delete(stored.certificate_id);
       if (archived) this.archivedRecords.set(stored.certificate_id, archived);
+      if (quarantined) this.quarantinedRecords.set(stored.certificate_id, quarantined);
       throw error;
     }
     return clone(stored);
@@ -886,7 +937,9 @@ class FastpayCertificateOutbox {
       catch (error) {
         if (!this.replaying) throw error;
         this.records.delete(certificateId);
-        return this.quarantine(this.compactRecord(record, replayWitness), error);
+        // A terminal WAL entry stores only the witness hash. Rebuild the
+        // terminal digest once the original signed answer is readable.
+        return this.quarantine({ ...this.compactRecord(record, replayWitness), restore_terminal: true }, error);
       }
       if (operationDigest({ ...record, request: saved.request }) !== record.operation_digest) {
         throw Error('FastPay WAL witness operation mismatch');
