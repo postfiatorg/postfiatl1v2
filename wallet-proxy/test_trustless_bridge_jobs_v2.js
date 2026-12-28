@@ -64,13 +64,15 @@ const routeRows = [
     },
 ];
 
+const retiredRoute = {
+    ...routeRows[0],
+    route_id: 'arbitrum-one-usdc-v1',
+    source_chain_id: 42161,
+    source_proof_kind: 'sp1-arbitrum-bonded-v1',
+    driver_bin: path.join(root, 'removed-arbitrum-driver'),
+};
 assert.throws(
-    () => normalizeRoute({
-        ...routeRows[0],
-        route_id: 'arbitrum-one-usdc-v1',
-        source_chain_id: 42161,
-        source_proof_kind: 'sp1-arbitrum-bonded-v1',
-    }),
+    () => normalizeRoute(retiredRoute),
     /unsupported trustless route\/chain\/proof binding/,
 );
 
@@ -495,9 +497,15 @@ async function assertOrphanWorkerSupervision() {
     }
 }
 
+assert.throws(
+    () => create({}, { root, routes: [...routeRows, ...routeRows] }),
+    /duplicate trustless bridge route_id/,
+);
+const startupWarnings = [];
 const bridge = create({}, {
     root,
-    routes: routeRows,
+    env: { TRUSTLESS_BRIDGE_ROUTES_JSON: JSON.stringify([retiredRoute, ...routeRows]) },
+    warn: (message) => startupWarnings.push(message),
     now: () => nowMs,
     execFileAsync,
     spawn: spawnMock,
@@ -512,6 +520,8 @@ const bridge = create({}, {
 });
 
 async function main() {
+    assert.strictEqual(startupWarnings.length, 1);
+    assert.match(startupWarnings[0], /skipping retired .*arbitrum-one-usdc-v1/i);
     await assertFailedReadinessRefreshesBeforeHealthyCacheExpiry();
     const ethReady = await bridge.refreshTrustlessBridgeReadiness('ethereum-mainnet-usdc-v1');
     await assert.rejects(

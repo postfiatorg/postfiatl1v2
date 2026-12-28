@@ -2015,6 +2015,20 @@ impl GovernanceState {
         asset_id: &str,
         current_height: u64,
     ) -> Result<&VaultBridgeRouteProfileRecordV1, String> {
+        let (latest, retired) = self.vault_bridge_route_profile_with_retirement(asset_id, current_height)?;
+        if retired {
+            return Err("Arbitrum bridge retired".into());
+        }
+        Ok(latest)
+    }
+
+    /// Return the latest governed profile and whether ingress has retired.
+    /// Conservation still needs the retired profile to validate the ledger.
+    pub fn vault_bridge_route_profile_with_retirement(
+        &self,
+        asset_id: &str,
+        current_height: u64,
+    ) -> Result<(&VaultBridgeRouteProfileRecordV1, bool), String> {
         let authority_height = self
             .vault_bridge_route_authority_activation_height()
             .ok_or_else(|| "vault bridge route authority is not activated".to_string())?;
@@ -2057,16 +2071,13 @@ impl GovernanceState {
             .ok_or_else(|| "vault bridge route has no active governed profile".to_string())?;
         // Never fall back to a superseded route. Pinned lifecycle lookups
         // still use authorized_vault_bridge_route_profile.
-        if self.arbitrum_bridge_retirement_v1_activation_height()
+        let retired = self.arbitrum_bridge_retirement_v1_activation_height()
             .is_some_and(|height| current_height >= height)
-            && is_arbitrum_bridge(&latest.profile.verifier_kind, latest.profile.source_chain_id)
-        {
-            return Err("Arbitrum bridge retired".into());
-        }
-        if current_height >= latest.profile.expires_at_height {
+            && is_arbitrum_bridge(&latest.profile.verifier_kind, latest.profile.source_chain_id);
+        if !retired && current_height >= latest.profile.expires_at_height {
             return Err("latest vault bridge route profile is expired".to_string());
         }
-        Ok(latest)
+        Ok((latest, retired))
     }
 
     pub fn active_vault_bridge_route_amendment(

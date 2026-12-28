@@ -512,45 +512,40 @@ python3 -B scripts/check-lean-formal-proofs --check-sources --strict-sources
 ### 7.3 Build coverage and other packages
 
 - The lane workflow builds two clean trees with Docker, compares bytes, derives the key and checks the record. Arc CI covers Arc ingress and egress for two named releases, including a native historical pfETH egress build. That job does not rebuild WETH ingress.
-- The inventory check reports **10 systems, 243 public fields, 123 source hashes** and `pfeth_ingress=source_changed_after_committed_build`. The check accepts this known drift in shared Ethereum guest source, so a passing result leaves the warning open.
+- The inventory check reports **10 systems, 244 public fields, 126 source hashes** and `pfeth_ingress=source_changed_after_committed_build`. The check accepts this known drift in shared Ethereum guest source, so a passing result leaves the warning open.
 - Uniswap V1 records an ELF and key with no Groth16 proof generated. V2 has its own entry point and identity record. Neither record establishes a deployed contract.
 - Separate packages cover Ethereum Sepolia, older Solana ingress and Arc deposit, header sync and refund. Their presence establishes source scope only.
 
 #### Arbitrum retirement
 
-The Nitro and bonded ingress guests and their capture and proving commands are retired.
-The wallet proxy and deposit CLI refuse new Arbitrum work. Historical verifier identifiers,
-public values, finality checkpoints and escrow records remain part of replay.
-The Ethereum and Arc contracts still use the legacy field name `arbitrumChainId` for the
-destination chain. Their bindings and the shared egress proof layout remain unchanged.
-
-Validators can schedule `arbitrum_bridge_retirement_v1_activation_height` with
+The consensus setting `arbitrum_bridge_retirement_v1_activation_height` defaults to
+`None`. Validators can schedule it with
 `postfiat-node ratify-arbitrum-bridge-retirement-v1-activation-height` and the usual
-signed governance process. The earliest committed positive value wins and must be
-strictly later than its inclusion block. Drafting and consensus ratification reject
-the amendment with `arbitrum_bridge_outstanding_exposure` while any Arbitrum bonded
-exposure, pending redemption, outstanding bucket supply, redemption queue, live
-unclaimed deposit or live receipt remains. Bonded exposure includes bad debt
-still charged to a campaign after reversion. Historical rules apply until activation.
+signed governance process. The earliest committed positive height wins and must be
+strictly later than the amendment block. Outstanding supply, pending claims and
+redemptions do not block ratification. Until activation, execution and replay use the
+historical rules, including for deposits made after ratification.
 
-At and after that height, either Arbitrum SP1 kind or an Arbitrum One/Sepolia source
-(42161 or 421614) closes profile registration, asset binding, route activation and
-verifier updates, deposit proposals including renewals, and direct receipt submission.
-`VaultBridgeMintFromReceipts` fails with `arbitrum_bridge_mint_retired` for an
-Arbitrum bucket, and `VaultBridgeBurnToRedeem` fails with
-`arbitrum_bridge_burn_retired` for an Arbitrum bucket or destination, independent
-of the asset's active profile.
-A retired latest route cannot expose an older route. Pinned settlement and
-existing bonded lifecycle verification remain available.
+At and after activation, either Arbitrum SP1 verifier kind or an Arbitrum One or
+Sepolia source (42161 or 421614) closes new profile registrations, asset bindings,
+route activations, verifier updates, deposit proposals (including renewals) and direct
+receipt submissions. `VaultBridgeMintFromReceipts` also closes for Arbitrum buckets.
+A retired latest route never reactivates an older route.
 
-Obtain separate founder approval for any custody change, withdrawal, drain or pause.
-Reconcile the [legacy vault and claims](../runbooks/pfusdc-backing-headroom.md)
-against each deployed contract. Drain Arbitrum exposure and complete all bonded
-lifecycle and withdrawal proofs with the pre-retirement prover first. Then pause
-or let Arbitrum ingress expire, since the V2 pause also blocks proof withdrawals.
-Keep ingress closed, ratify retirement and wait for the activation height before
-deploying the binary without the prover. Governance leaves EVM contracts and
-balances unchanged.
+Deposits admitted before activation can still finalize and be claimed under their
+pinned rules. Holders can continue to use `VaultBridgeBurnToRedeem` against their
+backed buckets, prove withdrawals with the shared pfUSDC egress guest and settle
+redemptions. Conservation reports still include retired vaults and outstanding
+claims. Ethereum, Arc and Solana routes keep their existing rules.
+
+The deposit CLI and wallet proxy no longer start Arbitrum ingress jobs. The proxy
+warns and skips a leftover `arbitrum-one-usdc-v1` row. The Nitro and bonded ingress
+guests and capture commands have been removed. Retain the prover needed to complete
+any existing bonded lifecycle and keep withdrawal proving available until exits finish.
+Reconcile [legacy vaults and claims](../runbooks/pfusdc-backing-headroom.md) against
+each deployment. Governance leaves EVM custody unchanged. Obtain separate founder
+approval for custody changes, withdrawals, drains or pauses. A V2 vault pause also
+blocks proof withdrawals.
 
 ## 8. Open Gaps & Pre-Mainnet Promotion Gates
 

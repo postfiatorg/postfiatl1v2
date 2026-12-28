@@ -123,19 +123,19 @@ fn ethereum_sepolia_p0_route(activation_height: u64) -> VaultBridgeRouteProfileV
     }
 }
 
-fn deposit_transaction(
-    genesis: &Genesis,
+fn deposit_proposal(
     route: &VaultBridgeRouteProfileV1,
-) -> SignedAssetTransaction {
-    let recipient = "route-test-proposer".to_string();
+    recipient: &str,
+    amount_atoms: u64,
+) -> VaultBridgeDepositProposeOperation {
     let mut evidence = VaultBridgeDepositEvidence {
         source_chain_id: route.source_chain_id,
         vault_address: route.vault_address.clone(),
         token_address: route.token_address.clone(),
         depositor: "0x5555555555555555555555555555555555555555".to_string(),
-        pftl_recipient_hash: vault_bridge_pftl_recipient_hash(&recipient).expect("recipient hash"),
-        pftl_recipient: recipient,
-        amount_atoms: 1,
+        pftl_recipient_hash: vault_bridge_pftl_recipient_hash(recipient).expect("recipient hash"),
+        pftl_recipient: recipient.to_string(),
+        amount_atoms,
         nonce: "77".repeat(32),
         route_binding: vault_bridge_route_binding(
             &route.profile_hash().expect("route profile hash"),
@@ -148,6 +148,25 @@ fn deposit_transaction(
         log_index: 0,
     };
     evidence.deposit_id = vault_bridge_deposit_id(&evidence).expect("deposit id");
+    VaultBridgeDepositProposeOperation {
+        proposer: recipient.to_string(),
+        asset_id: route.asset_id.clone(),
+        evidence_root: vault_bridge_deposit_evidence_root(&evidence).expect("evidence root"),
+        evidence,
+        policy_hash: route.profile_hash().expect("route profile hash"),
+        source_proof_kind: String::new(),
+        source_proof_hash: String::new(),
+        source_public_values_hash: String::new(),
+        source_proof_bytes: Vec::new(),
+        source_public_values: Vec::new(),
+        expires_at_height: 1_000,
+    }
+}
+
+fn deposit_transaction(
+    genesis: &Genesis,
+    route: &VaultBridgeRouteProfileV1,
+) -> SignedAssetTransaction {
     SignedAssetTransaction {
         unsigned: UnsignedAssetTransaction {
             everyday_intent: None,
@@ -162,19 +181,7 @@ fn deposit_transaction(
             fee: 1,
             sequence: 1,
             operation: AssetTransactionOperation::VaultBridgeDepositPropose(
-                VaultBridgeDepositProposeOperation {
-                    proposer: "route-test-proposer".to_string(),
-                    asset_id: route.asset_id.clone(),
-                    evidence_root: "bb".repeat(48),
-                    evidence,
-                    policy_hash: route.profile_hash().expect("route profile hash"),
-                    source_proof_kind: String::new(),
-                    source_proof_hash: String::new(),
-                    source_public_values_hash: String::new(),
-                    source_proof_bytes: Vec::new(),
-                    source_public_values: Vec::new(),
-                    expires_at_height: 1_000,
-                },
+                deposit_proposal(route, "route-test-proposer", 1),
             ),
         },
         algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
@@ -549,72 +556,193 @@ fn escrowed_campaign(profile: &VaultBridgeRouteProfileV1) -> FastIngressCampaign
 }
 
 #[test]
-fn arbitrum_retirement_requires_drained_escrow_and_redemptions() {
-    use postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT as RETIRE;
-
-    let profile = tier4_route(2);
-    let mut ledger = route_ledger(&profile);
-    ledger
-        .fast_ingress_campaigns
-        .push(escrowed_campaign(&profile));
-    let mut governance = GovernanceState::new(1);
-    let batch = GovernanceActionBatch::new("retire", vec![amendment(RETIRE, 10, 0)]);
-    let reject = |gov: &mut GovernanceState, state: &mut LedgerState, reason: &str| {
-        let before = (gov.clone(), state.clone());
-        let receipts = execute_governance_batch(gov, Some(state), None, &batch, 3);
-        assert!(!receipts[0].accepted);
-        assert_eq!(receipts[0].code, "arbitrum_bridge_outstanding_exposure");
-        assert!(receipts[0].message.contains(reason), "{receipts:?}");
-        assert_eq!((&*gov, &*state), (&before.0, &before.1));
+fn arbitrum_retirement_allows_exit_for_deposit_between_ratification_and_activation() {
+    use postfiat_types::{
+        vault_bridge_deposit_observation_root, VaultBridgeBurnToRedeemOperation,
+        VaultBridgeDepositAttestOperation, VaultBridgeDepositClaimOperation,
+        VaultBridgeDepositObservation,
+        GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT as RETIRE,
     };
-    reject(&mut governance, &mut ledger, "bonded fast-ingress");
-
-    let campaign = &mut ledger.fast_ingress_campaigns[0];
-    campaign.exposure_total_atoms = 0;
-    campaign.mints[0].status = postfiat_types::FAST_INGRESS_MINT_STATUS_FINAL.into();
-    campaign.mints[0].claimed = true;
-    campaign.validate().unwrap();
-    let destination = "evm-erc20:42161:0x4444444444444444444444444444444444444444";
-    let bucket_id = "ab".repeat(48);
-    ledger.vault_bridge_redemptions.push(
-        postfiat_types::VaultBridgeRedemption::new(
-            "postfiat-local",
-            "holder",
-            "issuer",
-            &profile.asset_id,
-            &bucket_id,
-            profile.source_domain(),
-            1,
-            1,
-            1,
-            "cc".repeat(48),
-            destination,
-            "dd".repeat(48),
-            2,
-        )
-        .unwrap(),
-    );
-    reject(&mut governance, &mut ledger, "pending Arbitrum redemptions");
-
-    ledger.vault_bridge_redemptions[0].state = VAULT_BRIDGE_REDEMPTION_STATE_SETTLED.into();
-    ledger.vault_bridge_redemptions[0].settled_atoms = 1;
-    let receipts = execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 3);
-    assert!(receipts[0].accepted, "{receipts:?}");
-    assert_eq!(
-        governance.arbitrum_bridge_retirement_v1_activation_height(),
-        Some(10)
-    );
+    use AssetTransactionOperation as Op;
 
     let genesis = Genesis::new("postfiat-local");
-    let arb_bucket = VaultBridgeBucketState::new(
+    let key = ml_dsa_65_keygen().unwrap();
+    let holder = address_from_public_key(&key.public_key);
+    let asset = AssetDefinition::new(&genesis.chain_id, "issuer", "pfUSDC", 1, 6).unwrap();
+    let mut profile = route(1, 1, "22");
+    profile.asset_id = asset.asset_id.clone();
+    profile.min_attestations = 1;
+    profile.challenge_window_blocks = 1;
+    let mut ledger = route_ledger(&profile);
+    ledger.accounts.push(Account::new(
+        holder.clone(),
+        100_000,
+        Some(bytes_to_hex(&key.public_key)),
+    ));
+    ledger.asset_definitions.push(asset);
+    let reserve = "cc".repeat(48);
+    ledger.nav_assets[0].finalized_epoch = 1;
+    ledger.nav_assets[0].finalized_reserve_packet_hash = reserve.clone();
+    ledger.nav_assets[0].nav_per_unit = VAULT_BRIDGE_UNIT;
+    let mut governance = GovernanceState::new(1);
+    governance.apply(amendment(
+        GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+        1,
+        0,
+    ));
+    assert!(activate_route(&mut governance, &mut ledger, &profile).accepted);
+    assert_eq!(
+        governance.arbitrum_bridge_retirement_v1_activation_height(),
+        None
+    );
+    assert!(ledger.vault_bridge_bucket_states.is_empty());
+    assert!(ledger.vault_bridge_deposits.is_empty());
+    let batch = GovernanceActionBatch::new("retire", vec![amendment(RETIRE, 8, 0)]);
+    let receipts = execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 2);
+    assert!(receipts[0].accepted, "{receipts:?}");
+    let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    assert!(!rules.arbitrum_bridge_retirement_v1_active(7));
+    assert!(rules.arbitrum_bridge_retirement_v1_active(8));
+
+    let apply = |ledger: &mut LedgerState, height, sequence, op: Op| {
+        let tx = sign_governed_bridge_asset(&genesis, &key, op.transaction_kind(), sequence, op);
+        let batch =
+            TransactionBatch::new_with_asset_transactions("holder-exit", vec![], vec![], vec![tx]);
+        let receipts =
+            execute_transparent_batch(&genesis, &governance, ledger, &batch, height, rules);
+        assert!(receipts[0].accepted, "height {height}: {receipts:?}");
+    };
+    apply(
+        &mut ledger,
+        3,
+        1,
+        Op::NavAttestorRegister(NavAttestorRegisterOperation {
+            attestor: holder.clone(),
+            domain: "operator.local".into(),
+            bond: 1,
+        }),
+    );
+    let asset_id = &profile.asset_id;
+    let deposit = deposit_proposal(&profile, &holder, 100);
+    let root = deposit.evidence_root.clone();
+    let observation = VaultBridgeDepositObservation::success_for_evidence(
+        &deposit.evidence,
+        profile.minimum_confirmations,
+    );
+    apply(&mut ledger, 4, 2, Op::VaultBridgeDepositPropose(deposit));
+    apply(
+        &mut ledger,
+        5,
+        3,
+        Op::VaultBridgeDepositAttest(VaultBridgeDepositAttestOperation {
+            attestor: holder.clone(),
+            asset_id: asset_id.clone(),
+            evidence_root: root.clone(),
+            pass: true,
+            observation_root: vault_bridge_deposit_observation_root(&observation).unwrap(),
+            observation: Some(observation),
+        }),
+    );
+    apply(
+        &mut ledger,
+        6,
+        4,
+        Op::VaultBridgeDepositFinalize(VaultBridgeDepositFinalizeOperation {
+            finalizer: holder.clone(),
+            asset_id: asset_id.clone(),
+            evidence_root: root.clone(),
+        }),
+    );
+
+    // The deposit is pinned whether the holder claims before or after activation.
+    for claim_height in [7, 9] {
+        let mut state = ledger.clone();
+        apply(
+            &mut state,
+            claim_height,
+            5,
+            Op::VaultBridgeDepositClaim(VaultBridgeDepositClaimOperation {
+                claimer: holder.clone(),
+                asset_id: asset_id.clone(),
+                evidence_root: root.clone(),
+                policy_hash: profile.profile_hash().unwrap(),
+                route_epoch: 0, // This ledger predates source-series activation.
+                recipient: holder.clone(),
+                amount_atoms: 100,
+            }),
+        );
+        let bucket = &state.vault_bridge_bucket_states[0];
+        assert_eq!(bucket.outstanding_vault_bridge_atoms, 100);
+        assert_eq!(
+            state
+                .trustline_for_account_asset(&holder, asset_id)
+                .unwrap()
+                .balance,
+            100
+        );
+        let burn = VaultBridgeBurnToRedeemOperation {
+            venue: None,
+            owner: holder.clone(),
+            issuer: "issuer".into(),
+            asset_id: asset_id.clone(),
+            bucket_id: bucket.bucket_id.clone(),
+            amount_atoms: 100,
+            epoch: 1,
+            reserve_packet_hash: reserve.clone(),
+            destination_ref: "evm-erc20:42161:0x4444444444444444444444444444444444444444".into(),
+        };
+        apply(&mut state, 10, 6, Op::VaultBridgeBurnToRedeem(burn));
+        let bucket = &state.vault_bridge_bucket_states[0];
+        assert_eq!(bucket.outstanding_vault_bridge_atoms, 0);
+        assert_eq!(bucket.redemption_queue_atoms, 100);
+        assert_eq!(
+            state
+                .trustline_for_account_asset(&holder, asset_id)
+                .unwrap()
+                .balance,
+            0
+        );
+        let [exit] = state.vault_bridge_redemptions.as_slice() else {
+            panic!("expected one redemption")
+        };
+        assert_eq!(exit.bucket_id, bucket.bucket_id);
+        assert_eq!(exit.withdrawal_packet.source_chain_id, 42_161);
+        assert_eq!(exit.withdrawal_packet.amount_atoms, 100);
+        exit.validate_for_chain(&genesis.chain_id).unwrap();
+    }
+}
+
+#[test]
+fn arbitrum_retirement_allows_outstanding_supply_but_rejects_new_mints() {
+    use postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT as RETIRE;
+
+    let genesis = Genesis::new("postfiat-local");
+    let profile = tier4_route(2);
+    let mut ledger = route_ledger(&profile);
+    let mut bucket = VaultBridgeBucketState::new(
         &profile.asset_id,
         profile.source_domain(),
         profile.profile_hash().unwrap(),
         2,
     )
     .unwrap();
-    let arb_bucket_id = arb_bucket.bucket_id.clone();
-    ledger.vault_bridge_bucket_states.push(arb_bucket);
+    bucket.gross_receipt_atoms = 1;
+    bucket.counted_value_atoms = 1;
+    bucket.outstanding_vault_bridge_atoms = 1;
+    bucket.validate().unwrap();
+    let bucket_id = bucket.bucket_id.clone();
+    ledger.vault_bridge_bucket_states.push(bucket);
+    let mut governance = GovernanceState::new(1);
+    let batch = GovernanceActionBatch::new("retire", vec![amendment(RETIRE, 10, 0)]);
+    let before = ledger.clone();
+    let receipts = execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 3);
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(
+        governance.arbitrum_bridge_retirement_v1_activation_height(),
+        Some(10)
+    );
+    assert_eq!(ledger, before);
+
     let mut mint = deposit_transaction(&genesis, &profile);
     mint.unsigned.transaction_kind =
         postfiat_types::VAULT_BRIDGE_MINT_FROM_RECEIPTS_TRANSACTION_KIND.into();
@@ -622,7 +750,7 @@ fn arbitrum_retirement_requires_drained_escrow_and_redemptions() {
         postfiat_types::VaultBridgeMintFromReceiptsOperation {
             issuer: mint.unsigned.source.clone(),
             asset_id: profile.asset_id.clone(),
-            bucket_id: arb_bucket_id,
+            bucket_id,
             to: "holder".into(),
             amount_atoms: 1,
             epoch: 1,
@@ -630,36 +758,17 @@ fn arbitrum_retirement_requires_drained_escrow_and_redemptions() {
             receipt_ids: vec!["ee".repeat(48)],
         },
     );
-    let before_mint = ledger.clone();
-    let mint_result = execute_route_candidate(&genesis, &governance, &mut ledger, mint, 10);
-    assert!(!mint_result.accepted);
-    assert_eq!(mint_result.code, "arbitrum_bridge_mint_retired");
-    assert_eq!(ledger, before_mint);
-
-    let mut burn = deposit_transaction(&genesis, &profile);
-    burn.unsigned.transaction_kind = VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND.into();
-    burn.unsigned.operation = AssetTransactionOperation::VaultBridgeBurnToRedeem(
-        postfiat_types::VaultBridgeBurnToRedeemOperation {
-            venue: None,
-            owner: burn.unsigned.source.clone(),
-            issuer: "issuer".into(),
-            asset_id: profile.asset_id,
-            bucket_id,
-            amount_atoms: 1,
-            epoch: 1,
-            reserve_packet_hash: "cc".repeat(48),
-            destination_ref: destination.into(),
-        },
-    );
-    let before = ledger.clone();
-    let result = execute_route_candidate(&genesis, &governance, &mut ledger, burn, 10);
-    assert!(!result.accepted);
-    assert_eq!(result.code, "arbitrum_bridge_burn_retired");
-    assert_eq!(ledger, before);
+    for height in [10, 11] {
+        let result =
+            execute_route_candidate(&genesis, &governance, &mut ledger, mint.clone(), height);
+        assert!(!result.accepted);
+        assert_eq!(result.code, "arbitrum_bridge_mint_retired");
+        assert_eq!(ledger, before);
+    }
 }
 
 #[test]
-fn arbitrum_retirement_drafting_checks_ledger_before_writing_proposal() {
+fn arbitrum_retirement_drafting_allows_escrowed_deposits() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().to_path_buf();
     let store = NodeStore::new(&data_dir);
@@ -671,29 +780,19 @@ fn arbitrum_retirement_drafting_checks_ledger_before_writing_proposal() {
         .push(escrowed_campaign(&tier4_route(2)));
     persist_governed_bridge_state(&store, &GovernanceState::new(1), &ledger, 2, 0);
     let amendment_file = data_dir.join("retire.json");
-    let draft = || {
-        ratify_governance(RatifyGovernanceOptions {
-            data_dir: data_dir.clone(),
-            validators: vec!["validator-0".into()],
-            support: vec!["validator-0".into()],
-            kind: postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT
-                .into(),
-            value: 10,
-            activation_height: 0,
-            veto_until_height: 0,
-            paused: false,
-            amendment_file: amendment_file.clone(),
-        })
-    };
-    let err = draft().unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("arbitrum_bridge_outstanding_exposure"),
-        "{err}"
-    );
-    assert!(!amendment_file.exists());
-    store.write_ledger(&LedgerState::new(vec![])).unwrap();
-    draft().unwrap();
+    ratify_governance(RatifyGovernanceOptions {
+        data_dir: data_dir.clone(),
+        validators: vec!["validator-0".into()],
+        support: vec!["validator-0".into()],
+        kind: postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT
+            .into(),
+        value: 10,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        amendment_file: amendment_file.clone(),
+    })
+    .unwrap();
     assert!(amendment_file.exists());
 }
 

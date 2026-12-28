@@ -145,8 +145,12 @@ function routeConfigFromEnvironment(env) {
     return parsed;
 }
 
+function configuredRouteId(raw) {
+    return String(raw?.route_id || '').trim().toLowerCase();
+}
+
 function normalizeRoute(raw) {
-    const routeId = String(raw?.route_id || '').trim().toLowerCase();
+    const routeId = configuredRouteId(raw);
     const sourceChainId = positiveInteger(raw?.source_chain_id, 0);
     const proofKind = String(raw?.source_proof_kind || '').trim();
     const programVkey = String(raw?.program_vkey || '').trim().toLowerCase();
@@ -257,11 +261,18 @@ function create(runtime = {}, options = {}) {
     const root = path.resolve(options.root || env.TRUSTLESS_BRIDGE_JOB_ROOT
         || path.join(os.homedir(), '.postfiat', 'wallet-proxy-8080', 'bridge-jobs-v2'));
     const routeRows = options.routes || routeConfigFromEnvironment(env);
-    const routes = new Map(routeRows.map((row) => {
-        const normalized = normalizeRoute(row);
-        return [normalized.route_id, normalized];
-    }));
-    if (routes.size !== routeRows.length) throw new Error('duplicate trustless bridge route_id');
+    const warn = options.warn || console.warn;
+    const routes = new Map();
+    for (const row of routeRows) {
+        // A legacy config can still name drivers and artifacts that have been removed.
+        if (configuredRouteId(row) === 'arbitrum-one-usdc-v1') {
+            warn('Skipping retired trustless bridge route arbitrum-one-usdc-v1. Remove it from the route configuration.');
+            continue;
+        }
+        const route = normalizeRoute(row);
+        if (routes.has(route.route_id)) throw new Error('duplicate trustless bridge route_id');
+        routes.set(route.route_id, route);
+    }
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const jobsRoot = path.join(root, 'jobs');
     fs.mkdirSync(jobsRoot, { recursive: true, mode: 0o700 });

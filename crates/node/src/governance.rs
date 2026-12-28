@@ -69,10 +69,7 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let is_binding = amendment.kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX);
-    let is_retirement = amendment.kind
-        == postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT;
     if is_binding
-        || is_retirement
         || matches!(
             amendment.kind.as_str(),
             postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT
@@ -81,9 +78,7 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
         )
     {
         let height = next_block_height_from_chain_tip(&store, &genesis)?;
-        let ledger = (is_binding || is_retirement)
-            .then(|| store.read_ledger())
-            .transpose()?;
+        let ledger = is_binding.then(|| store.read_ledger()).transpose()?;
         if let Some((code, message)) = crate::execution_actions::bridge_amendment_rejection(
             &store.read_governance()?,
             ledger.as_ref(),

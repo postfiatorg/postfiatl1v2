@@ -500,6 +500,25 @@ fn nav_asset_lifecycle_finalizes_mints_redeems_and_halts() {
     assert_eq!(receipt.code, "nav_asset_halted");
 }
 
+fn assert_arbitrum_ingress_closed(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    tx: &SignedAssetTransaction,
+    activation: u64,
+    code: &str,
+) {
+    let rules = AssetExecutionCompatibility::strict()
+        .with_arbitrum_bridge_retirement_v1_activation_height(Some(activation));
+    for height in [activation, activation + 1] {
+        let mut trial = ledger.clone();
+        let rejected =
+            execute_asset_transaction_with_compatibility(genesis, &mut trial, tx, height, rules);
+        assert!(!rejected.accepted);
+        assert_eq!(rejected.code, code);
+        assert_eq!(&trial, ledger);
+    }
+}
+
 #[test]
 fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
     let genesis = fixture_genesis("postfiat-local");
@@ -648,6 +667,9 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
             expires_at_height: 1_000,
             bridge_deposit_evidence: Some(bridge_evidence.clone()),
         }),
+    );
+    assert_arbitrum_ingress_closed(
+        &genesis, &ledger, &receipt_submit, 6, "arbitrum_bridge_receipt_retired",
     );
     assert!(execute_asset_transaction(&genesis, &mut ledger, &receipt_submit, 6).accepted);
     let receipt_id = ledger.vault_bridge_receipts[0].receipt_id.clone();
@@ -887,6 +909,9 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
                 reserve_packet_hash: reserve_packet_hash.clone(),
             },
         ),
+    );
+    assert_arbitrum_ingress_closed(
+        &genesis, &ledger, &mint, 14, "arbitrum_bridge_mint_retired",
     );
     assert!(execute_asset_transaction(&genesis, &mut ledger, &mint, 14).accepted);
     assert_eq!(
@@ -2247,14 +2272,7 @@ fn arbitrum_retirement_replays_signed_transactions_only_before_cutover() {
             let tx = signed_asset_transaction_with_minimum_fee(
                 &genesis, &ledger, &key, tx_kind, seq, op,
             );
-            let mut trial = ledger.clone();
-            let rejected = execute_asset_transaction_with_compatibility(
-                &genesis, &mut trial, &tx, 10, scheduled,
-            );
-            assert_eq!(rejected.code, code, "{kind}: {rejected:?}");
-            assert!(!rejected.accepted);
-            assert_eq!(trial, ledger);
-
+            assert_arbitrum_ingress_closed(&genesis, &ledger, &tx, 10, code);
             let mut replay = ledger.clone();
             let old = execute_asset_transaction_with_compatibility(
                 &genesis,
@@ -2282,7 +2300,7 @@ fn arbitrum_retirement_replays_signed_transactions_only_before_cutover() {
 }
 
 #[test]
-fn arbitrum_retirement_burn_replay_and_pinned_bucket_cutover() {
+fn arbitrum_retirement_preserves_pinned_burn_execution_and_replay() {
     let genesis = fixture_genesis("postfiat-local");
     let (mut ledger, key, issuer, asset_id, _) = vault_bridge_stage2_redemption_fixture();
     let owner = fixture_address(&key.public_key);
@@ -2348,275 +2366,52 @@ fn arbitrum_retirement_burn_replay_and_pinned_bucket_cutover() {
     };
     let historical = AssetExecutionCompatibility::strict();
     let scheduled = historical.with_arbitrum_bridge_retirement_v1_activation_height(Some(13));
-    let tx = burn(&arb_id, 42161);
-    let mut original = ledger.clone();
-    let mut replay = ledger.clone();
-    let old =
-        execute_asset_transaction_with_compatibility(&genesis, &mut original, &tx, 12, historical);
-    let restored = execute_asset_transaction_with_replay_compatibility(
-        &genesis,
-        &mut replay,
-        &tx,
-        12,
-        scheduled,
+    assert_eq!(
+        historical.arbitrum_bridge_retirement_v1_activation_height,
+        None
     );
-    assert!(old.accepted, "{old:?}");
-    assert_eq!(original, replay);
-    assert_eq!(old, restored);
-
+    for (bucket_id, chain) in [(&arb_id, 42_161), (&eth_id, 1)] {
+        let tx = burn(bucket_id, chain);
+        for height in [12, 13, 14] {
+            let mut original = ledger.clone();
+            let old = execute_asset_transaction_with_compatibility(
+                &genesis,
+                &mut original,
+                &tx,
+                height,
+                historical,
+            );
+            assert!(old.accepted, "{old:?}");
+            let mut trial = ledger.clone();
+            let result = execute_asset_transaction_with_compatibility(
+                &genesis, &mut trial, &tx, height, scheduled,
+            );
+            assert_eq!(result, old);
+            assert_eq!(trial, original);
+            let mut replay = ledger.clone();
+            let restored = execute_asset_transaction_with_replay_compatibility(
+                &genesis,
+                &mut replay,
+                &tx,
+                height,
+                scheduled,
+            );
+            assert_eq!(restored, old);
+            assert_eq!(replay, original);
+        }
+    }
+    // Open exits still require the destination to match the pinned bucket.
     for tx in [
-        tx,
         burn(&arb_id, 1),
-        burn(&eth_id, 42161),
-        burn(&eth_id, 421614),
+        burn(&eth_id, 42_161),
+        burn(&eth_id, 421_614),
     ] {
         let mut trial = ledger.clone();
-        let result =
+        let rejected =
             execute_asset_transaction_with_compatibility(&genesis, &mut trial, &tx, 13, scheduled);
-        assert!(!result.accepted);
-        assert_eq!(result.code, "arbitrum_bridge_burn_retired");
+        assert_eq!(rejected.code, "bad_vault_bridge_redemption");
         assert_eq!(trial, ledger);
     }
-    let mut trial = ledger.clone();
-    let result = execute_asset_transaction_with_compatibility(
-        &genesis,
-        &mut trial,
-        &burn(&eth_id, 1),
-        14,
-        scheduled,
-    );
-    assert!(result.accepted, "{result:?}");
-    assert_eq!(
-        trial
-            .vault_bridge_bucket(&eth_id)
-            .unwrap()
-            .redemption_queue_atoms,
-        10
-    );
-}
-
-#[test]
-fn arbitrum_retirement_checks_pending_redemptions_and_bucket_balances() {
-    use arbitrum_bridge_outstanding_exposure_reason as exposure;
-    let pending = Some("Arbitrum bridge retirement requires zero pending Arbitrum redemptions");
-    let supply = Some("Arbitrum bridge retirement requires zero outstanding Arbitrum bucket supply and redemption queue");
-    let (mut ledger, ..) = vault_bridge_stage2_redemption_fixture();
-    assert_eq!(exposure(&ledger, 12), pending);
-    // Isolate each of the three ways a pending redemption identifies Arbitrum.
-    for (source, destination, bucket) in [
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
-    ] {
-        let mut trial = ledger.clone();
-        let r = &mut trial.vault_bridge_redemptions[0];
-        if !source {
-            r.withdrawal_packet.source_chain_id = 0;
-        }
-        if !destination {
-            r.destination_ref = r.destination_ref.replace(":42161:", ":1:");
-        }
-        if !bucket {
-            trial.vault_bridge_bucket_states.clear();
-        }
-        assert_eq!(exposure(&trial, 12), pending);
-    }
-    ledger.vault_bridge_redemptions[0].state = VAULT_BRIDGE_REDEMPTION_STATE_SETTLED.into();
-    ledger.vault_bridge_bucket_states[0].redemption_queue_atoms = 0;
-    assert_eq!(exposure(&ledger, 12), supply);
-    ledger.vault_bridge_bucket_states[0].outstanding_vault_bridge_atoms = 0;
-    assert_eq!(exposure(&ledger, 12), None);
-    ledger.vault_bridge_bucket_states[0].redemption_queue_atoms = 1;
-    assert_eq!(exposure(&ledger, 12), supply);
-    ledger.vault_bridge_bucket_states[0].source_domain = "erc20_bridge_vault:1:vault:token".into();
-    assert_eq!(exposure(&ledger, 12), None);
-}
-
-fn arbitrum_deposit_and_claim() -> (VaultBridgeDepositRecord, VaultBridgeAllocation) {
-    let (_, asset, policy, evidence, root) = vault_bridge_stage2_fixture(1, 6);
-    let claim = VaultBridgeAllocation::new(
-        "postfiat-local",
-        "aa".repeat(48),
-        &asset,
-        "bb".repeat(48),
-        evidence.amount_atoms,
-        VAULT_BRIDGE_ALLOCATION_PURPOSE_SUPPLY,
-        format!("vault_bridge_deposit_claim:{root}"),
-        5,
-    )
-    .unwrap();
-    let deposit =
-        VaultBridgeDepositRecord::new(asset, root, evidence, policy, "", "", "", "proposer", 1, 10)
-            .unwrap();
-    (deposit, claim)
-}
-
-#[test]
-fn arbitrum_retirement_checks_live_deposits_and_receipts_through_expiry() {
-    use arbitrum_bridge_outstanding_exposure_reason as exposure;
-    let deposits = Some("Arbitrum bridge retirement requires zero live Arbitrum deposits");
-    let receipts = Some("Arbitrum bridge retirement requires zero live Arbitrum receipts");
-    let (deposit, claim) = arbitrum_deposit_and_claim();
-    let e = &deposit.evidence;
-    let receipt = VaultBridgeReceipt::new(
-        "postfiat-local",
-        &deposit.asset_id,
-        e.source_domain(),
-        e.source_asset_ref(),
-        VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT,
-        e.amount_atoms,
-        e.source_tx_or_attestation(),
-        e.finality_ref(),
-        e.vault_id(),
-        &deposit.policy_hash,
-        1,
-        10,
-        Some(e.clone()),
-    )
-    .unwrap();
-    let mut ledger = LedgerState::new(vec![]);
-    ledger.vault_bridge_deposits.push(deposit.clone());
-    assert_eq!(exposure(&ledger, 10), deposits);
-    ledger.vault_bridge_deposits[0].status = VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED.into();
-    assert_eq!(exposure(&ledger, 10), deposits);
-    assert_eq!(exposure(&ledger, 11), None);
-    let mut other = claim.clone();
-    other.asset_id = "cd".repeat(48);
-    ledger.vault_bridge_allocations.push(other);
-    assert_eq!(exposure(&ledger, 10), deposits);
-    ledger.vault_bridge_allocations.push(claim);
-    assert_eq!(exposure(&ledger, 10), None);
-
-    ledger.vault_bridge_receipts.push(receipt);
-    for status in [
-        VAULT_BRIDGE_RECEIPT_STATUS_PENDING,
-        VAULT_BRIDGE_RECEIPT_STATUS_FINALIZED,
-    ] {
-        ledger.vault_bridge_receipts[0].status = status.into();
-        assert_eq!(exposure(&ledger, 10), receipts);
-        assert_eq!(exposure(&ledger, 11), None);
-    }
-    ledger.vault_bridge_receipts[0].status = VAULT_BRIDGE_RECEIPT_STATUS_COUNTED.into();
-    ledger.vault_bridge_receipts[0].counted_value_atoms = e.amount_atoms;
-    ledger.vault_bridge_receipts[0].allocated_value_atoms = 0;
-    assert_eq!(exposure(&ledger, 10), receipts);
-    assert_eq!(exposure(&ledger, 11), None);
-    ledger.vault_bridge_receipts[0].allocated_value_atoms = e.amount_atoms;
-    assert_eq!(exposure(&ledger, 10), None);
-
-    // Post-cutover minting from a retired Arbitrum bucket is also rejected.
-    let mut bucket_ledger = LedgerState::new(vec![]);
-    let arb_bucket = VaultBridgeBucketState::new(
-        &deposit.asset_id,
-        e.source_domain(),
-        &deposit.policy_hash,
-        1,
-    )
-    .unwrap();
-    let arb_bucket_id = arb_bucket.bucket_id.clone();
-    bucket_ledger.vault_bridge_bucket_states.push(arb_bucket);
-    let mint_op = AssetTransactionOperation::VaultBridgeMintFromReceipts(
-        VaultBridgeMintFromReceiptsOperation {
-            issuer: "issuer".into(),
-            asset_id: deposit.asset_id.clone(),
-            bucket_id: arb_bucket_id,
-            to: "holder".into(),
-            amount_atoms: 1,
-            epoch: 1,
-            reserve_packet_hash: "dd".repeat(48),
-            receipt_ids: vec![ledger.vault_bridge_receipts[0].receipt_id.clone()],
-        },
-    );
-    assert_eq!(
-        arbitrum_bridge_retirement_rejection(&bucket_ledger, &mint_op)
-            .unwrap()
-            .0,
-        "arbitrum_bridge_mint_retired"
-    );
-}
-
-#[test]
-fn arbitrum_retirement_checks_bonded_mints_even_with_zero_campaign_total() {
-    use arbitrum_bridge_outstanding_exposure_reason as exposure;
-    use postfiat_types::{
-        FAST_INGRESS_MINT_STATUS_ESCROWED, FAST_INGRESS_MINT_STATUS_RELEASED_UNCONFIRMED,
-        FAST_INGRESS_MINT_STATUS_REVERTED_ESCROWED, FAST_INGRESS_MINT_STATUS_REVERTED_RELEASED,
-    };
-    let bonded =
-        Some("Arbitrum bridge retirement requires zero open Arbitrum bonded fast-ingress exposure");
-    let (mut deposit, claim) = arbitrum_deposit_and_claim();
-    deposit.status = VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED.into();
-    deposit.source_proof_kind = NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1.into();
-    let e = &deposit.evidence;
-    let mut ledger = LedgerState::new(vec![]);
-    ledger
-        .fast_ingress_campaigns
-        .push(FastIngressCampaignStateV1 {
-            schema: FAST_INGRESS_CAMPAIGN_SCHEMA_V1.into(),
-            route_profile_hash: deposit.policy_hash.clone(),
-            route_epoch: 1,
-            manifest_hash: "94".repeat(32),
-            asset_id: deposit.asset_id.clone(),
-            cap_atoms: e.amount_atoms,
-            age_margin_blocks: 64,
-            age_release_enabled: false,
-            exposure_total_atoms: 0,
-            paused: false,
-            mints: vec![FastIngressMintRecordV1 {
-                mint_id: "95".repeat(32),
-                deposit_key: "96".repeat(32),
-                source_chain_id: e.source_chain_id,
-                vault_address: e.vault_address.clone(),
-                deposit_id: e.deposit_id.clone(),
-                amount_atoms: e.amount_atoms,
-                recipient: e.pftl_recipient.clone(),
-                route_id: "pfusdc-tier4-arbitrum-one-v1".into(),
-                route_epoch: 1,
-                source_assertion_id: "97".repeat(32),
-                initial_latest_confirmed_assertion_id: "98".repeat(32),
-                source_l1_block_hash: "99".repeat(32),
-                source_l2_block_hash: "9a".repeat(32),
-                accepted_height: 1,
-                status: FAST_INGRESS_MINT_STATUS_FINAL.into(),
-                claimed: false,
-            }],
-        });
-    for (status, claimed, expected) in [
-        (FAST_INGRESS_MINT_STATUS_ESCROWED, false, bonded),
-        (FAST_INGRESS_MINT_STATUS_RELEASED_UNCONFIRMED, true, bonded),
-        (FAST_INGRESS_MINT_STATUS_REVERTED_ESCROWED, false, None),
-        (FAST_INGRESS_MINT_STATUS_REVERTED_RELEASED, true, None),
-        (FAST_INGRESS_MINT_STATUS_FINAL, true, None),
-        (FAST_INGRESS_MINT_STATUS_FINAL, false, bonded),
-    ] {
-        let mint = &mut ledger.fast_ingress_campaigns[0].mints[0];
-        mint.status = status.into();
-        mint.claimed = claimed;
-        assert_eq!(
-            exposure(&ledger, 11),
-            expected,
-            "{status} claimed={claimed}"
-        );
-    }
-    ledger.vault_bridge_deposits.push(deposit.clone());
-    assert_eq!(exposure(&ledger, 10), bonded);
-    assert_eq!(exposure(&ledger, 11), None);
-    let mut other = claim.clone();
-    other.asset_id = "cd".repeat(48);
-    ledger.vault_bridge_allocations.push(other);
-    assert_eq!(exposure(&ledger, 10), bonded);
-    ledger.vault_bridge_allocations.push(claim);
-    assert_eq!(exposure(&ledger, 10), None);
-
-    // Reversion itself is terminal, but the campaign still charges bad debt.
-    let campaign = &mut ledger.fast_ingress_campaigns[0];
-    campaign.mints[0].status = FAST_INGRESS_MINT_STATUS_REVERTED_ESCROWED.into();
-    campaign.exposure_total_atoms = campaign.mints[0].amount_atoms;
-    campaign.paused = true;
-    campaign.validate().unwrap();
-    assert_eq!(exposure(&ledger, 10), bonded);
-    ledger.fast_ingress_campaigns[0].mints[0].source_chain_id = 1;
-    assert_eq!(exposure(&ledger, 10), None);
 }
 
 #[test]

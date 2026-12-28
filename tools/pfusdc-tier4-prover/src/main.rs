@@ -575,12 +575,6 @@ async fn prove_egress(
         .with_context(|| format!("read egress witness {}", witness_path.display()))?;
     let witness: PfUsdcEgressProofWitnessV1 = serde_json::from_slice(&witness_bytes)
         .with_context(|| format!("decode egress witness {}", witness_path.display()))?;
-    let route = &witness.route_profile.profile;
-    anyhow::ensure!(
-        !postfiat_types::is_arbitrum_bridge(&route.verifier_kind, route.source_chain_id)
-            && !postfiat_types::is_arbitrum_bridge("", witness.withdrawal_packet.source_chain_id),
-        "Arbitrum bridge proving is retired"
-    );
     let expected = verify_egress_witness_v1(&witness)
         .map_err(|error| anyhow::anyhow!("native egress witness verification failed: {error}"))?;
     let expected_public_values = expected

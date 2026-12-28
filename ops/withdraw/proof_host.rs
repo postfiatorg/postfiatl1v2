@@ -14,12 +14,6 @@ async fn run()->Result<()> {
  let bytes=fs::read(&a[2])?;ensure!(hex::encode(Sha256::digest(&bytes))==ELF_HASH,"frozen ELF mismatch");
  let (input,expected)=if a[1]=="withdrawal" {
    let w:PfUsdcEgressProofWitnessV1=serde_json::from_slice(&fs::read(&a[3])?)?;
-   // This host also builds against historical types for the frozen guest.
-   // Check the actual destination, including legacy observer routes.
-   ensure!(!matches!(w.withdrawal_packet.source_chain_id, 42_161 | 421_614)
-       && !matches!(w.route_profile.profile.source_chain_id, 42_161 | 421_614)
-       && !matches!(w.route_profile.profile.verifier_kind.as_str(), "sp1-arbitrum-finality-v1" | "sp1-arbitrum-bonded-v1"),
-       "Arbitrum bridge proving is retired");
    let v=postfiat_pfusdc_proofs::verify_egress_witness_v1(&w).map_err(anyhow::Error::msg)?;
    (PfUsdcEgressProgramInputV1::Withdrawal(w),v.canonical_bytes_without_commitment().map_err(anyhow::Error::msg)?)
  } else {ensure!(a[1]=="checkpoint","invalid mode");let w:PfUsdcCheckpointProofWitnessV1=serde_json::from_slice(&fs::read(&a[3])?)?;
