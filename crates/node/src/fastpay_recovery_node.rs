@@ -4450,7 +4450,8 @@ fn owned_apply_at_parent(
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
-            strict_votes: rules.strict_votes,
+            strict_votes: rules
+                .strict_votes_for_direct_apply(certificate.order.recovery.expires_at_height),
             profile_rules: rules.profile,
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
@@ -4630,7 +4631,8 @@ fn owned_unwrap_apply_at_parent(
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
-            strict_votes: rules.strict_votes,
+            strict_votes: rules
+                .strict_votes_for_direct_apply(certificate.order.recovery.expires_at_height),
             profile_rules: rules.profile,
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
@@ -6294,7 +6296,7 @@ pub(crate) fn retain_pending_child_for_test(
         committee_epoch: committee.committee_epoch,
         policy: &policy,
         quorum: committee.quorum,
-        strict_votes: rules.strict_votes,
+        strict_votes: rules.strict_votes_for_direct_apply(cert.order.recovery.expires_at_height),
         profile_rules: rules.profile,
     };
     postfiat_execution::apply_owned_transfer_certificate_v3(&mut ledger, cert, context, height)

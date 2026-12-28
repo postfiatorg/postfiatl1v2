@@ -1177,7 +1177,9 @@ fn strict_votes_fixture(offset: u64) -> io::Result<(Fixture, u64)> {
     Ok((f, h))
 }
 
-fn invalid_sixth_vote(mut cert: OwnedTransferCertificateV3) -> OwnedTransferCertificateV3 {
+pub(super) fn invalid_sixth_vote(
+    mut cert: OwnedTransferCertificateV3,
+) -> OwnedTransferCertificateV3 {
     assert_eq!(cert.votes.len(), 5);
     cert.votes.push(OwnedTransferVote {
         validator_id: "validator-5".into(),
@@ -1194,20 +1196,53 @@ fn fastpay_rejects_an_invalid_sixth_vote_before_persisting_a_fence() -> io::Resu
     assert!(before.fastpay_version_fences.is_empty());
     let error = apply(&f.dir, &invalid_sixth_vote(f.reversed.clone())).unwrap_err();
     assert!(error.to_string().contains("InvalidRecovery"), "{error}");
-    assert_eq!(crate::fastpay_recovery_node::read_fastpay_ledger(&f.store)?, before);
+    assert_eq!(
+        crate::fastpay_recovery_node::read_fastpay_ledger(&f.store)?,
+        before
+    );
     apply(&f.dir, &f.reversed)?;
-    assert_eq!(crate::fastpay_recovery_node::read_fastpay_ledger(&f.store)?.fastpay_version_fences.len(), 1);
+    assert_eq!(
+        crate::fastpay_recovery_node::read_fastpay_ledger(&f.store)?
+            .fastpay_version_fences
+            .len(),
+        1
+    );
 
     let (early, h) = strict_votes_fixture(3)?;
-    assert_eq!(early.store.read_chain_tip()?.height + 1, h - 1);
-    apply(&early.dir, &invalid_sixth_vote(early.reversed))
+    let parent = early.store.read_chain_tip()?;
+    assert_eq!(parent.height, h - 2);
+    let mut unwrap = early.reversed_unwrap;
+    assert_eq!(unwrap.order.recovery.expires_at_height, h - 1);
+    unwrap.votes.push(OwnedUnwrapVote {
+        validator_id: "validator-5".into(),
+        signature_hex: unwrap.votes[0].signature_hex.clone(),
+    });
+    let from_peer = |cert| {
+        crate::fastpay_recovery_node::apply_fastpay_from_peer(
+            &early.dir,
+            "validator-0",
+            &parent.block_hash,
+            FastPayCertificateV1::Unwrap(cert),
+        )
+    };
+    let error = from_peer(unwrap.clone()).unwrap_err();
+    assert!(error.to_string().contains("InvalidRecovery"), "{error}");
+    assert!(
+        crate::fastpay_recovery_node::read_fastpay_ledger(&early.store)?
+            .fastpay_version_fences
+            .is_empty()
+    );
+    unwrap.votes.pop();
+    from_peer(unwrap)
 }
 
 #[test]
 fn fastpay_strict_votes_replay_across_activation() -> io::Result<()> {
-    let (f, h) = strict_votes_fixture(3)?;
+    let (f, h) = strict_votes_fixture(4)?;
+    apply_block(&f.dir, &transfer_batch(&f.dir, "advance")?, None, false)?;
     let parent = f.store.read_ledger()?;
     let invalid = invalid_sixth_vote(f.reversed);
+    assert_eq!(invalid.order.recovery.expires_at_height, h - 2);
     apply(&f.dir, &invalid)?;
     apply_block(&f.dir, &transfer_batch(&f.dir, "anchor")?, None, false)?;
     let blocks = f.store.read_blocks()?;
@@ -1215,8 +1250,6 @@ fn fastpay_strict_votes_replay_across_activation() -> io::Result<()> {
     assert_eq!(block.header.height, h - 1);
     let effect = &block.fastpay_pre_state_effects[0];
     assert_eq!(effect.certificate, Some(FastPayCertificateV1::Transfer(invalid)));
-    let error = apply(&f.dir, &invalid_sixth_vote(f.other)).unwrap_err();
-    assert!(error.to_string().contains("InvalidRecovery"), "{error}");
     apply_block(&f.dir, &transfer_batch(&f.dir, "cross")?, None, false)?;
     assert_eq!(f.store.read_chain_tip()?.height, h);
     assert!(verify_blocks(NodeOptions { data_dir: f.dir })?.verified);

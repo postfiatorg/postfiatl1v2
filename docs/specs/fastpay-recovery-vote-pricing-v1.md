@@ -472,9 +472,13 @@ The reserve remains 1,024 throughout. Under the old count rule 17 votes would co
 
 ## 6. Activation and historical invariance
 
-**Strict certificate votes.** Governance sets `fastpay_strict_votes_v1_activation_height` independently of pricing, redemption and compact filings. The earliest committed positive height wins and must be later than the amendment block. The default is unset. While unset or below that height, duplicate and unknown voters still fail and only verified votes count toward quorum. At and above that height, every listed transfer or unwrap vote must have a valid hex public key and signature of the committee scheme’s exact lengths and pass signature verification. One invalid vote rejects the certificate even after quorum.
+**Strict certificate votes.** Governance sets `fastpay_strict_votes_v1_activation_height` independently of pricing, redemption and compact filings. It defaults to unset. An amendment in block `b` must specify a height strictly greater than `b`. Governance should set the activation height to at least `b + max_validity_blocks + 1`. A payment accepted before the node learns of the amendment can first anchor as late as block `b + max_validity_blocks`. The earliest committed positive height wins. Once scheduled, activation can only move earlier. It cannot be postponed or cancelled.
 
-Direct apply uses the next block height. First anchoring and replay use the anchoring block’s height. A reveal or redemption uses its own block height. Confirmation rechecks the selected stored certificate under the vote rule at `revealed_at_height`, so a pre-activation reveal can confirm after activation. A fresh redemption still uses the redemption block height even when a reveal exists for the same order.
+First anchoring and replay use the anchoring block’s height. With the gate unset or the block below activation height `h`, duplicate and unknown voters still fail and only verified votes count toward quorum. From block `h` onward, every listed transfer or unwrap vote must have a valid hex public key and signature of the committee scheme’s exact lengths and pass signature verification. One invalid vote rejects the certificate even after quorum.
+
+Direct apply requires strict votes if the next block is at or above `h` or the order’s window reaches activation (`expires_at_height + 1 >= h`). The last eligible parent is `expires_at_height`, so a payment expiring at `h - 1` can still first anchor in block `h` if it misses the preceding block. An order expiring at `h - 2` can still use the earlier rule for block `h - 1`.
+
+A reveal or redemption uses its own block height. Confirmation rechecks the selected stored certificate under the vote rule at `revealed_at_height`, so a pre-activation reveal can confirm after activation. A fresh redemption still uses the redemption block height even when a reveal exists for the same order.
 
 **Vote pricing.** Add the following field to `Genesis` next to the existing recovery and pruning gates (`crates/types/src/core_chain.rs:415-431`). It is available on both chain profiles.
 

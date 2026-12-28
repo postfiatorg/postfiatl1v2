@@ -3306,7 +3306,7 @@ fn verify_replayed_blocks_observing(
 #[derive(Clone, Copy, Debug)]
 pub struct FastPayFenceRules {
     pub fee_v1_activation_height: Option<u64>,
-    pub(crate) strict_votes: bool,
+    strict_votes_v1_activation_height: Option<u64>,
     pub(crate) fees: postfiat_execution::FastPayFeeSchedule,
     pub(crate) anchor_height: u64,
     pub profile: postfiat_types::FastPayProfileRules,
@@ -3332,11 +3332,23 @@ impl FastPayFenceRules {
     ) -> Self {
         Self {
             fee_v1_activation_height,
-            strict_votes: strict_votes_v1_activation_height.is_some_and(|h| anchor_height >= h),
+            strict_votes_v1_activation_height,
             fees,
             anchor_height,
             profile: genesis.fastpay_profile_rules_at(anchor_height),
         }
+    }
+
+    fn strict_votes_at(&self, height: u64) -> bool {
+        self.strict_votes_v1_activation_height
+            .is_some_and(|h| h > 0 && height >= h)
+    }
+
+    pub(crate) fn strict_votes_for_direct_apply(&self, expires_at_height: u64) -> bool {
+        // A certified block can omit a local payment. Carry-over and
+        // check_fastpay_direct_window both include the expiry *parent*.
+        let last_anchor = expires_at_height.saturating_add(1);
+        self.strict_votes_at(self.anchor_height.max(last_anchor))
     }
 }
 
@@ -3407,7 +3419,7 @@ pub(super) fn replay_confirmed_fastpay_fence(
         policy: &policy,
         quorum: committee.quorum,
         // The fence's decision reference can predate its first anchoring block.
-        strict_votes: rules.strict_votes,
+        strict_votes: rules.strict_votes_at(rules.anchor_height),
         profile_rules: rules.profile,
     };
     let supply_before = native_pft_live_total(ledger, shielded)?;
