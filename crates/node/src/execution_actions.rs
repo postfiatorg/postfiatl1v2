@@ -696,7 +696,7 @@ fn execute_transparent_input(
     })
 }
 
-fn governed_vault_bridge_route_rejection(
+pub(super) fn governed_vault_bridge_route_rejection(
     transaction: &SignedAssetTransaction,
     governance: &GovernanceState,
     ledger: &LedgerState,
@@ -733,7 +733,17 @@ fn governed_vault_bridge_route_rejection(
             let Some(target) = target else {
                 return Ok(());
             };
-            let record = if target.require_active {
+            let solana_route = match &transaction.unsigned.operation {
+                AssetTransactionOperation::VaultBridgeNavSubscriptionAllocate(op) => {
+                    AssetExecutionCompatibility::strict()
+                        .with_governance_bindings(governance)
+                        .active_solana_nav_subscription_route(ledger, op, block_height)
+                }
+                _ => None,
+            };
+            let record = if let Some(route) = solana_route {
+                route
+            } else if target.require_active {
                 governance.active_vault_bridge_route_profile(&target.asset_id, block_height)?
             } else {
                 governance

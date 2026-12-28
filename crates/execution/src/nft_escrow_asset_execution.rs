@@ -4697,7 +4697,9 @@ fn apply_asset_operation<'a>(
                     "vault_bridge_nav_subscription_allocate transaction kind mismatch".to_string(),
                 ));
             }
-            ensure_vault_bridge_ingress_profile(ledger, &operation.settlement_asset_id, bridge_rules, block_height)?;
+            if bridge_rules.active_solana_nav_subscription_route(ledger, operation, block_height).is_none() {
+                ensure_vault_bridge_ingress_profile(ledger, &operation.settlement_asset_id, bridge_rules, block_height)?;
+            }
             apply_vault_bridge_nav_subscription_allocate_with_compatibility(
                 genesis,
                 ledger,

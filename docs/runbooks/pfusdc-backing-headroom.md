@@ -15,6 +15,9 @@
 ## Before voting on the vault bridge proof lock
 
 Leave `vault_bridge_proof_lock_v1_activation_height` unset by default.
+`vault_bridge_route_authority_activation_height` must be active whenever
+`vault_bridge_proof_lock_v1_activation_height` is active because the proof
+checks depend on route authority.
 At a common finalized height, check each governed EVM asset before voting.
 
 1. Match the bound NAV profile against the latest approved route, including

@@ -146,6 +146,33 @@ impl<'g> AssetExecutionRules<'g> {
                     .is_some_and(|h| height >= h)
         })
     }
+
+    /// The active EVM route lookup excludes Solana. For subscriptions backed
+    /// by a verified Solana receipt, use its own governed series instead.
+    pub fn active_solana_nav_subscription_route(
+        self,
+        ledger: &LedgerState,
+        operation: &VaultBridgeNavSubscriptionAllocateOperation,
+        height: u64,
+    ) -> Option<&'g postfiat_types::VaultBridgeRouteProfileRecordV1> {
+        let governance = self.locked_route_authority(height)?;
+        let receipt = ledger.vault_bridge_receipt(&operation.settlement_receipt_id)?;
+        if receipt.solana_deposit_evidence.is_none()
+            || receipt.asset_id != operation.settlement_asset_id
+            || receipt.bucket_id != operation.settlement_bucket_id
+        {
+            return None;
+        }
+        let route = governance
+            .authorized_vault_bridge_route_profile(&receipt.asset_id, &receipt.policy_hash)
+            .ok()?;
+        let profile = &route.profile;
+        (profile.solana.is_some()
+            && profile.source_domain() == receipt.source_domain
+            && (profile.activation_height..profile.expires_at_height).contains(&height)
+            && !ledger.solana_route_superseded(profile))
+            .then_some(route)
+    }
 }
 
 /// None means neither protected nor governed. A proof-backed asset stays
@@ -531,8 +558,8 @@ fn ensure_locked_vault_bridge_deposit_proof(
     Ok(())
 }
 
-/// A receipt counted before activation carries the event, but only the
-/// matching finalized deposit carries the proof commitments.
+/// Solana evidence is stored only after proof verification. EVM receipts
+/// carry the event but rely on the finalized deposit for proof commitments.
 fn ensure_locked_vault_bridge_receipt_proof(
     ledger: &LedgerState,
     receipt: &VaultBridgeReceipt,
@@ -540,7 +567,7 @@ fn ensure_locked_vault_bridge_receipt_proof(
     rules: AssetExecutionRules<'_>,
     height: u64,
 ) -> Result<(), (&'static str, String)> {
-    if !rules.vault_bridge_proof_lock_v1_active(height) {
+    if !rules.vault_bridge_proof_lock_v1_active(height) || receipt.solana_deposit_evidence.is_some() {
         return Ok(());
     }
     let evidence = receipt.bridge_deposit_evidence.as_ref().ok_or_else(|| {

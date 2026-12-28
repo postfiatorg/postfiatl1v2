@@ -990,13 +990,17 @@ fn apply_nav_redeem_vault_bridge_settlement(
             if available == 0 {
                 continue;
             }
-            ensure_locked_vault_bridge_receipt_proof(
+            if ensure_locked_vault_bridge_receipt_proof(
                 ledger,
                 candidate_receipt,
                 &bucket,
                 compatibility,
                 block_height,
-            )?;
+            )
+            .is_err()
+            {
+                continue;
+            }
             let planned_atoms = remaining_top_up_atoms.min(available);
             let top_up_allocation = VaultBridgeAllocation::new(
                 &genesis.chain_id,

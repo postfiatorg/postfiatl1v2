@@ -674,22 +674,7 @@ fn receipt_operations(
         )
         .unwrap(),
     );
-    let receipt = VaultBridgeReceipt::new(
-        &genesis.chain_id,
-        &record.asset_id,
-        evidence.source_domain(),
-        evidence.source_asset_ref(),
-        VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT,
-        evidence.amount_atoms,
-        evidence.source_tx_or_attestation(),
-        evidence.finality_ref(),
-        evidence.vault_id(),
-        &record.policy_hash,
-        9,
-        record.expires_at_height,
-        Some(evidence.clone()),
-    )
-    .unwrap();
+    let receipt = pending_receipt(genesis, record);
     let count = VaultBridgeReceiptCountOperation {
         operator: nav.issuer.clone(),
         asset_id: record.asset_id.clone(),
@@ -719,6 +704,26 @@ fn receipt_operations(
         AssetTransactionOperation::VaultBridgeMintFromReceipts(mint),
     );
     (count, tx)
+}
+
+fn pending_receipt(genesis: &Genesis, record: &VaultBridgeDepositRecord) -> VaultBridgeReceipt {
+    let evidence = &record.evidence;
+    VaultBridgeReceipt::new(
+        &genesis.chain_id,
+        &record.asset_id,
+        evidence.source_domain(),
+        evidence.source_asset_ref(),
+        VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT,
+        evidence.amount_atoms,
+        evidence.source_tx_or_attestation(),
+        evidence.finality_ref(),
+        evidence.vault_id(),
+        &record.policy_hash,
+        9,
+        record.expires_at_height,
+        Some(evidence.clone()),
+    )
+    .unwrap()
 }
 
 fn finalized_proofless_fixture() -> (Genesis, LedgerState, MlDsa65KeyPair, GovernanceState) {
@@ -966,16 +971,16 @@ fn proofless_receipt_cannot_fund_nav_subscription_or_redemption_top_up_across_ac
     let (count, _) = receipt_operations(&genesis, &mut ledger, &key, &owner);
     apply_vault_bridge_receipt_count(&mut ledger, &count, 9, false, rules).unwrap();
 
-    let check_boundary = |state: &mut LedgerState, tx: &SignedAssetTransaction| {
+    let check_boundary = |state: &mut LedgerState, tx: &SignedAssetTransaction, expected: &str| {
         let before = state.clone();
         let refused =
             crate::execute_asset_transaction_with_compatibility(&genesis, state, tx, 10, rules);
-        assert_eq!(refused.code, "vault_bridge_proof_required", "{refused:?}");
+        assert_eq!(refused.code, expected, "{refused:?}");
         assert_eq!(*state, before);
         assert_pre_activation_replay(&genesis, state, tx, rules);
     };
     let allocate = nav_subscription(&genesis, &mut ledger, &key);
-    check_boundary(&mut ledger, &allocate);
+    check_boundary(&mut ledger, &allocate, "vault_bridge_proof_required");
 
     // Releasing existing collateral alone must remain possible.
     let mut release = ledger.clone();
@@ -990,7 +995,77 @@ fn proofless_receipt_cannot_fund_nav_subscription_or_redemption_top_up_across_ac
     assert!(result.accepted, "{result:?}");
 
     let top_up = nav_settlement(&genesis, &mut ledger, &key, &owner, 2);
-    check_boundary(&mut ledger, &top_up);
+    check_boundary(
+        &mut ledger,
+        &top_up,
+        "insufficient_vault_bridge_receipt_capacity",
+    );
+}
+
+#[test]
+fn nav_redemption_top_up_skips_an_older_proofless_receipt_in_the_same_bucket() {
+    let (genesis, mut ledger, key, route) = finalized_proved_fixture();
+    let mut governance = GovernanceState::new(1);
+    governance
+        .amendments
+        .extend([amendment(AUTHORITY, 5), amendment(LOCK, 10)]);
+    govern(&mut governance, route);
+    let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&governance);
+    let owner = fixture_address(&ml_dsa_65_keygen().unwrap().public_key);
+
+    // Count a distinct legacy deposit before the real Arc receipt in this bucket.
+    let proved = ledger.vault_bridge_deposits.remove(0);
+    let mut old = proved.clone();
+    old.evidence.nonce = "ab".repeat(32);
+    old.evidence.log_index += 1;
+    old.evidence.deposit_id = vault_bridge_deposit_id(&old.evidence).unwrap();
+    old.evidence_root = vault_bridge_deposit_evidence_root(&old.evidence).unwrap();
+    old.source_proof_kind.clear();
+    old.source_proof_hash.clear();
+    old.source_public_values_hash.clear();
+    old.validate().unwrap();
+    ledger.vault_bridge_deposits.push(old);
+    ledger.vault_bridge_deposits.push(proved);
+    let (count, _) = receipt_operations(&genesis, &mut ledger, &key, &owner);
+    apply_vault_bridge_receipt_count(&mut ledger, &count, 9, false, rules).unwrap();
+    let allocate = nav_subscription(&genesis, &mut ledger, &key);
+    assert_pre_activation_replay(&genesis, &mut ledger, &allocate, rules);
+    // Restore the approved binding while retaining the historical bucket.
+    ledger.nav_assets[0].proof_profile = ledger.nav_proof_profiles[0].profile_id.clone();
+    let top_up = nav_settlement(&genesis, &mut ledger, &key, &owner, 2);
+    let settle = |state: &mut LedgerState| {
+        crate::execute_asset_transaction_with_compatibility(&genesis, state, &top_up, 11, rules)
+    };
+    let before = ledger.clone();
+    assert_eq!(
+        settle(&mut ledger).code,
+        "insufficient_vault_bridge_receipt_capacity"
+    );
+    assert_eq!(ledger, before);
+
+    let proved = &ledger.vault_bridge_deposits[1];
+    let receipt = pending_receipt(&genesis, proved);
+    assert_eq!(receipt.bucket_id, ledger.vault_bridge_receipts[0].bucket_id);
+    let proved_count = VaultBridgeReceiptCountOperation {
+        receipt_id: receipt.receipt_id.clone(),
+        evidence_root: proved.evidence_root.clone(),
+        ..count
+    };
+    ledger.vault_bridge_receipts.push(receipt);
+    apply_vault_bridge_receipt_count(&mut ledger, &proved_count, 9, false, rules).unwrap();
+    let mut replay = ledger.clone();
+    assert_pre_activation_replay(&genesis, &mut replay, &top_up, rules);
+    assert_eq!(replay.vault_bridge_receipts[0].allocated_value_atoms, 2);
+    assert_eq!(replay.vault_bridge_receipts[1].allocated_value_atoms, 0);
+
+    let result = settle(&mut ledger);
+    assert!(result.accepted, "{result:?}");
+    assert_eq!(
+        ledger.vault_bridge_receipts[0],
+        before.vault_bridge_receipts[0]
+    );
+    assert_eq!(ledger.vault_bridge_receipts[1].allocated_value_atoms, 1);
+    assert_eq!(ledger.trustlines[0].balance, 2);
 }
 
 #[test]
