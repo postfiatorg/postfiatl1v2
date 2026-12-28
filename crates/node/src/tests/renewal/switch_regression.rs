@@ -105,7 +105,7 @@ fn signed_window(conflict: bool) {
                     installed.authorized_height,
                     installed.profile.expires_at_height
                 ),
-                (132, 195, 132 + 8192)
+                (132, 195, 132 + RENEWAL_TERM_BLOCKS)
             );
         }
         (state, l, receipts)

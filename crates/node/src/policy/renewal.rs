@@ -6,6 +6,8 @@ use postfiat_types::{
     VaultBridgeRouteProfileV1 as Profile, SOLANA_USDC_ROUTE,
 };
 
+pub(crate) const RENEWAL_TERM_BLOCKS: u64 = 8_192;
+
 fn successor(old: &Profile, source: &SolanaRoutePins, first: u64) -> io::Result<Profile> {
     let mut next = old.clone();
     let bad = || invalid_data("invalid Solana renewal");
@@ -30,7 +32,7 @@ fn successor(old: &Profile, source: &SolanaRoutePins, first: u64) -> io::Result<
     }
     next.route_epoch = old.route_epoch.checked_add(1).ok_or_else(bad)?;
     next.activation_height = first;
-    next.expires_at_height = first.checked_add(8192).ok_or_else(bad)?;
+    next.expires_at_height = first.checked_add(RENEWAL_TERM_BLOCKS).ok_or_else(bad)?;
     pins.anchor_slot = source.anchor_slot;
     pins.anchor.epoch = source.anchor.epoch;
     pins.anchor
