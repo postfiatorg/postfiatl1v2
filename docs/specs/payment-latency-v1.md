@@ -1,5 +1,7 @@
 # Payment latency v1
 
+> **[FastPay v2](fastpay-v2.md) replaces this document.** It describes FastPay as it runs until version 2 starts.
+
 ## 1. Scope, guarantees and trust boundaries
 
 **When can a wallet say the payment is final?** Follow [FastPay settlement (§1)](fast-lanes-v1.md#1-what-a-payment-or-a-swap-gets-you). Show **pending** for durable custody or a recovery reveal. A verified apply quorum, even with `certificate_final: true`, means **accepted by validators, on its way**. A certified block can still omit the effect. Show **final** only when the wallet verifies that a certified block holds the payment or verifies a recovery confirmation. Show **cancelled** only after verifying cancellation. **Expired** and **retired** mean the proxy stopped work. Keep the record and offer cancellation because the coin may still be locked. Check settlement and spend eligibility before showing recipient funds or change as **spendable**. Use the same durable boundary for HTTP 402 certificate mode. Keep ordinary transfers on certified blocks.

@@ -3302,14 +3302,13 @@ fn verify_replayed_blocks_observing(
     Ok(replay_state_root)
 }
 
-/// What a block-anchored FastPay fence is judged by: the governance fee v1
-/// activation height and the FastPay profile rules of the anchoring block's
-/// height (genesis `fastpay_compact_recovery_activation_height`).
+/// Fee, vote and profile rules for the block first anchoring this fence.
 #[derive(Clone, Copy, Debug)]
 pub struct FastPayFenceRules {
     pub fee_v1_activation_height: Option<u64>,
-    fees: postfiat_execution::FastPayFeeSchedule,
-    anchor_height: u64,
+    strict_votes_v1_activation_height: Option<u64>,
+    pub(crate) fees: postfiat_execution::FastPayFeeSchedule,
+    pub(crate) anchor_height: u64,
     pub profile: postfiat_types::FastPayProfileRules,
 }
 
@@ -3318,6 +3317,7 @@ impl FastPayFenceRules {
         Self::with_fees(
             genesis,
             governance.fastpay_fee_v1_activation_height(),
+            governance.fastpay_strict_votes_v1_activation_height(),
             postfiat_execution::FastPayFeeSchedule::resolve(genesis, governance),
             anchor_height,
         )
@@ -3326,15 +3326,29 @@ impl FastPayFenceRules {
     pub(crate) fn with_fees(
         genesis: &Genesis,
         fee_v1_activation_height: Option<u64>,
+        strict_votes_v1_activation_height: Option<u64>,
         fees: postfiat_execution::FastPayFeeSchedule,
         anchor_height: u64,
     ) -> Self {
         Self {
             fee_v1_activation_height,
+            strict_votes_v1_activation_height,
             fees,
             anchor_height,
             profile: genesis.fastpay_profile_rules_at(anchor_height),
         }
+    }
+
+    fn strict_votes_at(&self, height: u64) -> bool {
+        self.strict_votes_v1_activation_height
+            .is_some_and(|h| h > 0 && height >= h)
+    }
+
+    pub(crate) fn strict_votes_for_direct_apply(&self, expires_at_height: u64) -> bool {
+        // A certified block can omit a local payment. Carry-over and
+        // check_fastpay_direct_window both include the expiry *parent*.
+        let last_anchor = expires_at_height.saturating_add(1);
+        self.strict_votes_at(self.anchor_height.max(last_anchor))
     }
 }
 
@@ -3404,8 +3418,8 @@ pub(super) fn replay_confirmed_fastpay_fence(
         committee_epoch: committee.committee_epoch,
         policy: &policy,
         quorum: committee.quorum,
-        // The caps of the anchoring block's height: main's 7/16 on a chain
-        // without the activation height, so block validity is unchanged.
+        // The fence's decision reference can predate its first anchoring block.
+        strict_votes: rules.strict_votes_at(rules.anchor_height),
         profile_rules: rules.profile,
     };
     let supply_before = native_pft_live_total(ledger, shielded)?;
@@ -4617,7 +4631,7 @@ pub(super) fn execute_block_payload(
                 &batch,
                 state.validator_registry,
                 &block.fastpay_pre_state_effects,
-                block.header.height,
+                FastPayFenceRules::at(genesis, state.governance, block.header.height),
             )
         }
         other => Err(io::Error::new(
