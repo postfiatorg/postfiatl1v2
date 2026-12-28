@@ -1,20 +1,19 @@
 id = "consensus"
 layer = "consensus"
 stage = "live"
-title = "Consensus (Cobalt)"
+title = "Consensus (block finality)"
 kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Consensus v2 finality and Cobalt validator-trust governance"
+summary = "Validators order blocks and make them final. Choosing the validators is the job of Cobalt, a part of its own."
 
 [spec]
 path = "docs/architecture/finality.md"
 
 [code]
-# The node crate also holds consensus code: votes, vote locks, finality and the Cobalt runtime. These files are claimed here, file by file. The most specific claim wins.
+# The node crate also holds consensus code: votes, vote locks and finality. These files are claimed here, file by file. The most specific claim wins.
 paths = [
-    "crates/consensus_cobalt", "crates/cobalt_decision_oracle",
     "crates/types/src/compact_vote.rs",
     "crates/types/src/compact_vote/",
     "scripts/compact-vote-size-model",
@@ -22,19 +21,12 @@ paths = [
     "crates/node/src/consensus_v2_finality.rs",
     "crates/node/src/consensus_v2_store.rs",
     "crates/node/src/consensus_v2_delayed_certificate_tests.rs",
-    "crates/node/src/cobalt_authority_certificate.rs",
-    "crates/node/src/cobalt_e5_live_drill.rs",
-    "crates/node/src/cobalt_handoff.rs",
-    "crates/node/src/cobalt_handoff_rehearsal.rs",
-    "crates/node/src/cobalt_shadow.rs",
-    "crates/node/src/cobalt_shadow_runtime.rs",
-    "crates/node/src/cobalt_shadow_tests.rs",
     "crates/node/src/block_vote_records.rs",
     "crates/node/src/node_types_block_vote_timing.rs",
     "crates/node/src/storage_vote_guard.rs",
     "crates/node/src/vote_locks.rs",
 ]
-keywords = ["cobalt", "compact_vote", "CompactVote", "compact vote", "compact-vote", "vote bloat"]   # source files that name one of these belong to this component
+keywords = ["compact_vote", "CompactVote", "compact vote", "compact-vote", "vote bloat"]   # source files that name one of these belong to this component
 
 [[docs]]
 path = "docs/specs/consensus-compact-vote-v1.md"
@@ -46,31 +38,7 @@ path = "docs/specs/block-and-vote-format-v1.md"
 path = "docs/architecture/consensus-signing-rounds.md"
 
 [[docs]]
-path = "docs/governance/cobalt-research-spec.md"
-
-[[docs]]
 path = "docs/status/vote-bloat-work-state.md"
-
-[[docs]]
-path = "docs/governance/cobalt-activate-or-retire-research-spec.md"
-
-[[docs]]
-path = "docs/governance/cobalt-adversarial-verification-research-spec.md"
-
-[[docs]]
-path = "docs/governance/cobalt-adversarial-verification-results.md"
-
-[[docs]]
-path = "docs/governance/cobalt-implementation.md"
-
-[[docs]]
-path = "docs/governance/cobalt-independent-operator-proposal-path-research-spec.md"
-
-[[docs]]
-path = "docs/governance/cobalt-live-deployment-research-spec.md"
-
-[[docs]]
-path = "docs/governance/cobalt-transition-safety-proof.md"
 
 [[docs]]
 path = "docs/research/validator-set-size/2026-12-04-16-25-35-validators-on-separate-machines.md"
@@ -154,39 +122,9 @@ checked_by = "tests"
 detail = "The proofs assume an honest validator's signature cannot be forged. Signature checking and hashing are left out of the written rules."
 
 [[proofs.not_covered]]
-says = "The older Cobalt consensus code."
-checked_by = "tests"
-detail = "crates/consensus_cobalt has no Lean model. The adversarial harnesses listed under verification exercise it."
-
-[[proofs.not_covered]]
 says = "Networking, timers, storage, restarts and changes to the validator set."
 checked_by = "tests"
 detail = "None of these are in the written rules. The switch that turns on the new timeout rule at an activation height is also left out."
-
-[[verification]]
-path = "crates/cobalt_adversarial_oracle"
-kind = "adversarial harness"
-
-[[verification]]
-path = "crates/cobalt_e1_harness"
-kind = "adversarial harness"
-
-[[verification]]
-path = "crates/cobalt_e2_harness"
-kind = "adversarial harness"
-
-[[verification]]
-path = "crates/cobalt_e3_harness"
-kind = "adversarial harness"
-
-[[posts]]
-url = "https://postfiat.org/blog/cobalt-further-evaluation/"
-
-[[posts]]
-url = "https://postfiat.org/blog/cobalt-implementation-evidence/"
-
-[[posts]]
-url = "https://postfiat.org/research/cobalt-consensus-governance-decision/"
 
 [[kpi]]
 name = "Latest block signers"
@@ -195,15 +133,6 @@ measurement = "Percentage of validators on the latest indexed block whose accept
 source = "rpc:tip-signers"
 informational = true
 max_age_seconds = 3600
-
-[[research]]
-title = "Cobalt: BFT Governance in Open Networks"
-url = "https://arxiv.org/pdf/1802.07240"
-authors = "Ethan MacBrough"
-year = 2018
-kind = "paper"
-venue = "arXiv:1802.07240"
-note = "Direct academic basis for Post Fiat's Cobalt trust-graph governance, essential subsets, and asynchronous Byzantine agreement."
 
 [[research]]
 title = "Practical Byzantine Fault Tolerance (PBFT)"
@@ -222,12 +151,3 @@ year = 2019
 kind = "paper"
 venue = "ACM PODC '19"
 note = "Linear view-change and quorum-certificate locking lineage informing Post Fiat's Consensus v2 design."
-
-[[research]]
-title = "The Stellar Consensus Protocol: A Federated Model for Internet-level Consensus"
-url = "https://www.stellar.org/papers/stellar-consensus-protocol.pdf"
-authors = "David Mazieres"
-year = 2015
-kind = "paper"
-venue = "Stanford / Stellar"
-note = "Canonical reference for Federated Byzantine Agreement and quorum-slice intersection properties compared with Cobalt."
