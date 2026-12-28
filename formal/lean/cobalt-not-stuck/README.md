@@ -2,7 +2,7 @@
 
 Example 9 of [Chase and MacBrough](https://arxiv.org/abs/1802.07242) has 102 validators and no liar. The first 51 listen to P1 to P101, the others to P2 to P102, so any two lists share at least 99 percent. The first group validates a ledger L, the second a ledger L′. This package proves two things about these 102 validators:
 
-- **XRP Ledger protocol:** from that state no validator ever changes sides, and no new ledger is ever fully validated, whatever happens later.
+- **XRP Ledger protocol, as the paper describes it:** from that state no validator ever changes sides, and no new ledger is ever fully validated, whatever happens later.
 - **Cobalt:** with the same lists and the same split, there is always a way to go on in which all 102 get the same result.
 
 Lean 4.20, no library, no `sorry`, no axioms of our own.

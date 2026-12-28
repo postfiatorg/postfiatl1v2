@@ -1,6 +1,6 @@
 # FastPay with epochs: model and proofs
 
-Model of `docs/specs/fastpay-v2.md` (SHA-256 `b8d88d7b185b…`), sections 2 to 7.
+Model of `docs/specs/fastpay-v2.md`, sections 2 to 7. The SHA-256 of the text is pinned in `lean-check.toml`.
 
 | Rules | Theorem | File |
 | --- | --- | --- |
@@ -26,8 +26,7 @@ Model of `docs/specs/fastpay-v2.md` (SHA-256 `b8d88d7b185b…`), sections 2 to 7
 - Signatures are entries in lists that only their owner can add to. Digests do not collide. Agreement on blocks is assumed (A1 to A4).
 - Sums, fee, price and signature kind are one condition `good e o` that does not change within an epoch (FPAY-23). The money itself is a separate model (`Money`). The two are not joined by a theorem.
 - Coin IDs are given by a function `outs`. That two orders never make the same ID (FPAY-2) is not proved here.
-- The queue model puts Ready and End words first, and certificates before other transactions while the epoch is closing. `carried_out_gets_in` takes as conditions that the validator's turns keep coming, that the words are finitely many and each stands in one block only, and that the first certificate can stand. `other_gets_in` needs turns that keep coming while an epoch is open. `queue_can_go_on` proves the second one from the protocol model.
-
+- The queue model puts Ready and End words first, and certificates before other transactions while the epoch is closing. `carried_out_gets_in` takes as conditions that the validator's turns keep coming, that the words are finitely many and each stands in one block only, and that the first certificate can stand. `other_gets_in` needs turns that keep coming while an epoch is open. `queue_can_go_on` proves the last condition of `carried_out_gets_in` from the protocol model.
 - `closing_epoch_ends` is about endless runs. It assumes three things (`Run`), and nothing about faulty members. A validator that is honest in the running epoch learns every committed entry in the end. It gives its End word in the end if it may. An entry that an honest validator has to bring in, and that stays valid, gets into a block in the end. Entries of this kind are a certificate on its list, its End word and the handover. The third point is what `carried_out_gets_in` proves for the queue model, but no theorem joins the two models. `fairRun` shows that such runs exist. In that run epochs end again and again, but it holds no payments.
 
 **Not proved.** That the Ready words come and an epoch starts to close (FPAY-24), how long the closing takes, the bound V (FPAY-13), the price rule (FPAY-4), the wallet's checks (FPAY-16, 34), the formats (Appendix A). There is no comparison between this model and Rust yet, because the Rust code does not exist.

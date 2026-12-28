@@ -118,6 +118,17 @@ theorem Reachable.once {K : Type} (kind : M → Option K)
         · rfl
     | deliver a b x _ => exact ih hd hd'
 
+/-- Only who lies matters for what can happen, besides the rule. -/
+theorem Reachable.same_liars {net' : Net N} (hl : net.liar = net'.liar) {w : World N M}
+    (h : Reachable net rule w) : Reachable net' rule w := by
+  induction h with
+  | start => exact .start
+  | step _ hs ih =>
+    refine .step ih ?_
+    cases hs with
+    | act i m hi hr => exact .act i m (hl ▸ hi) hr
+    | deliver i j m hsrc => exact .deliver i j m (hl ▸ hsrc)
+
 /-! ### A protocol inside another one -/
 
 /-- What a world shows of an inner protocol, whose messages are sent wrapped by `f`. -/

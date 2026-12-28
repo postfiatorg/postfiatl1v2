@@ -56,6 +56,7 @@ executables = []
 "CobaltV2.Reachable.justified" = "0b7aa2602205a45a8b2c3b716824c7e1fcfcf26fce3906e82ebe78460358baf3"
 "CobaltV2.Reachable.once" = "127a7a58f98c02519cb77ae68aec6ac94a1dad3cf47471f7eddaf5f84a23399b"
 "CobaltV2.Reachable.pull" = "b562e885cd476056260793ff1bf31469e8dd808c9783ac15230ef30dd63d2d8b"
+"CobaltV2.Reachable.same_liars" = "51e7c341f34e34e601686db23135683c5496944638703315c4a5ce95994de538"
 "CobaltV2.Step.le" = "b8057cef0a50840484602492bcee032ebeed6a1c00bd6430acfab1439a125c89"
 "CobaltV2.Strong.later" = "a29992a0a8801e34036c394f59e8ca60dd114fc10ee302aad80f87bb1e3c3389"
 "CobaltV2.Strong.mono" = "2ec76f9ac90f0b6719da11209ed9ad38e154dd1eaa2ac662521a91bf5f834af4"

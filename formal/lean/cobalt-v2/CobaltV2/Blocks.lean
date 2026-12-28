@@ -108,8 +108,7 @@ theorem listed_covered {C : List (Block A)} (hC : Voted net p W D c w C)
       exact ⟨B1, List.mem_cons_of_mem _ h1, h2⟩
 
 /-- A chain lists everything that ever gets a time up to the `Z` of one of its blocks. "Ever"
-includes any time after the block. The argument is by a second reader for the times that need no
-CHECKs. -/
+includes any time after the block. Times that need no CHECKs (COB-16) count too. -/
 theorem covers (hc : net.StronglyConnected c) {C : List (Block A)}
     (hC : Voted net p W D c w C) {w' : World N (Msg N A K)}
     (hw' : Reachable net (rule net p) w') (hle : w.Le w') {j : N}

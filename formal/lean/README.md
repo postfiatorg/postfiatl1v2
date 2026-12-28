@@ -52,7 +52,7 @@ All gates are enforced in `.github/workflows/lean-formal-verification.yml`:
 ## Reproduce Locally
 
 ```bash
-# Check all 5 Mathlib-free model suites (Gates 1-8, 10, 12 warn mode)
+# Check all Mathlib-free model suites (Gates 1-8, 10, 12 warn mode)
 scripts/check-lean-formal-proofs
 
 # Run checker mutation self-tests (including Gate 10 & Gate 12 tests)

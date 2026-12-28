@@ -3,7 +3,7 @@ allow = []
 executables = []
 
 [sources]
-"docs/specs/fastpay-v2.md" = "b8d88d7b185b5d9d11d560d0072af7b44c5486ca6167fba1da4ddae89ca1859b"
+"docs/specs/fastpay-v2.md" = "bea6846e3431478905595619315acddb3c9c2f23614de3f7975245e648ca127c"
 
 [theorems]
 "FastPayEpoch.Cert.mono" = "0b222d286bd59070d00c2d5ff823f181f0d74030c14233c4b1f307dcdd43ec68"
