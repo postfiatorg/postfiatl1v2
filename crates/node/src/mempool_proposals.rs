@@ -5390,8 +5390,8 @@ fn decline_fresh_proposal_at_fence_limit(
     }
     let genesis = store.read_genesis()?;
     let governance = store.read_governance()?;
-    let mut ledger = read_fastpay_ledger(store)?;
-    crate::account_block_budget::block_effects(
+    let (mut ledger, snapshot_tip_height) = read_fastpay_ledger_with_tip(store)?;
+    crate::account_block_budget::block_effects_at_tip(
         store,
         &genesis,
         &mut ledger,
@@ -5400,6 +5400,7 @@ fn decline_fresh_proposal_at_fence_limit(
         // Model exactly the effects about to be signed.
         Some(&proposal.fastpay_pre_state_effects),
         false,
+        Some(snapshot_tip_height),
     )?;
     let compatibility =
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
@@ -5794,7 +5795,7 @@ fn build_transparent_batch_proposal(
     supplied_fastpay_effects: Option<&[postfiat_types::FastPayVersionFenceV1]>,
 ) -> io::Result<BlockProposalFile> {
     let genesis = store.read_genesis()?;
-    let mut ledger = read_fastpay_ledger(&store)?;
+    let (mut ledger, snapshot_tip_height) = read_fastpay_ledger_with_tip(store)?;
     let mut governance = store.read_governance()?;
     let batch = read_batch_file(batch_file)?;
     let batch_domain = mempool_batch_domain(&genesis);
@@ -5825,7 +5826,7 @@ fn build_transparent_batch_proposal(
         &mut ledger,
         &shielded,
     )?;
-    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects_at_tip(
         store,
         &genesis,
         &mut ledger,
@@ -5833,6 +5834,7 @@ fn build_transparent_batch_proposal(
         &batch,
         supplied_fastpay_effects,
         false,
+        Some(snapshot_tip_height),
     )?;
     let block_height = chain_tip
         .height
@@ -5901,7 +5903,7 @@ fn build_governance_batch_proposal(
     supplied_fastpay_effects: Option<&[postfiat_types::FastPayVersionFenceV1]>,
 ) -> io::Result<BlockProposalFile> {
     let genesis = store.read_genesis()?;
-    let mut ledger = read_fastpay_ledger(&store)?;
+    let (mut ledger, snapshot_tip_height) = read_fastpay_ledger_with_tip(store)?;
     let mut governance = store.read_governance()?;
     let batch = read_governance_action_batch_file(batch_file)?;
     verify_governance_action_batch_id(&genesis, &batch)?;
@@ -5924,7 +5926,7 @@ fn build_governance_batch_proposal(
         &mut ledger,
         &shielded,
     )?;
-    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects_at_tip(
         store,
         &genesis,
         &mut ledger,
@@ -5932,6 +5934,7 @@ fn build_governance_batch_proposal(
         &batch,
         supplied_fastpay_effects,
         false,
+        Some(snapshot_tip_height),
     )?;
     let block_height = chain_tip
         .height
@@ -6032,7 +6035,7 @@ fn build_shielded_batch_proposal_with_timings(
     timings.read_genesis_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
-    let mut ledger = read_fastpay_ledger(&store)?;
+    let (mut ledger, snapshot_tip_height) = read_fastpay_ledger_with_tip(store)?;
     timings.read_ledger_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -6109,7 +6112,7 @@ fn build_shielded_batch_proposal_with_timings(
         &mut ledger,
         &shielded,
     )?;
-    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects_at_tip(
         store,
         &genesis,
         &mut ledger,
@@ -6117,6 +6120,7 @@ fn build_shielded_batch_proposal_with_timings(
         &batch,
         supplied_fastpay_effects,
         false,
+        Some(snapshot_tip_height),
     )?;
 
     consensus_artifacts::check_pq_candidate(
@@ -6213,7 +6217,7 @@ fn build_bridge_batch_proposal(
 ) -> io::Result<BlockProposalFile> {
     crate::policy::check_bridge_at_tip(store.data_dir())?;
     let genesis = store.read_genesis()?;
-    let mut ledger = read_fastpay_ledger(&store)?;
+    let (mut ledger, snapshot_tip_height) = read_fastpay_ledger_with_tip(store)?;
     let mut governance = store.read_governance()?;
     let shielded = store.read_shielded()?;
     let mut bridge = store.read_bridge()?;
@@ -6228,7 +6232,7 @@ fn build_bridge_batch_proposal(
         &mut ledger,
         &shielded,
     )?;
-    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects_at_tip(
         store,
         &genesis,
         &mut ledger,
@@ -6236,6 +6240,7 @@ fn build_bridge_batch_proposal(
         &batch,
         supplied_fastpay_effects,
         false,
+        Some(snapshot_tip_height),
     )?;
     let validator_registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;

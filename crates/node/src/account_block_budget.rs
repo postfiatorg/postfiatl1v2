@@ -194,13 +194,46 @@ pub(super) fn block_effects(
     supplied: Option<&[FastPayVersionFenceV1]>,
     certified: bool,
 ) -> io::Result<Vec<FastPayVersionFenceV1>> {
+    block_effects_at_tip(
+        store, genesis, ledger, shielded, batch, supplied, certified, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn block_effects_at_tip(
+    store: &crate::NodeStore,
+    genesis: &Genesis,
+    ledger: &mut crate::LedgerState,
+    shielded: &crate::ShieldedState,
+    batch: &impl BatchAccountWork,
+    supplied: Option<&[FastPayVersionFenceV1]>,
+    certified: bool,
+    snapshot_tip_height: Option<u64>,
+) -> io::Result<Vec<FastPayVersionFenceV1>> {
     if supplied.is_none() && !certified {
         let carried = crate::carried_over_fastpay_effects(store, ledger)?;
         if !carried.is_empty() {
-            return offer_carried_over_effects(store, genesis, ledger, shielded, batch, carried);
+            return offer_carried_over_effects(
+                store,
+                genesis,
+                ledger,
+                shielded,
+                batch,
+                carried,
+                snapshot_tip_height,
+            );
         }
     }
-    bounded_block_effects(store, genesis, ledger, shielded, batch, supplied, certified)
+    bounded_block_effects(
+        store,
+        genesis,
+        ledger,
+        shielded,
+        batch,
+        supplied,
+        certified,
+        snapshot_tip_height,
+    )
 }
 
 /// The effects the one-at-a-time tries of one proposal may check in all. Each
@@ -223,6 +256,7 @@ fn offer_carried_over_effects(
     shielded: &crate::ShieldedState,
     batch: &impl BatchAccountWork,
     carried: Vec<FastPayVersionFenceV1>,
+    snapshot_tip_height: Option<u64>,
 ) -> io::Result<Vec<FastPayVersionFenceV1>> {
     let mut local_ledger = ledger.clone();
     let local = bounded_block_effects(
@@ -233,6 +267,7 @@ fn offer_carried_over_effects(
         batch,
         None,
         false,
+        snapshot_tip_height,
     )?;
     let local_lock_room =
         postfiat_execution::ensure_fastpay_new_lock_capacity(&local_ledger).is_ok();
@@ -245,6 +280,7 @@ fn offer_carried_over_effects(
             batch,
             Some(effects),
             false,
+            snapshot_tip_height,
         )
         .ok()
         .filter(|_| {
@@ -293,6 +329,7 @@ fn with_offered<'a>(
 }
 
 /// Bound supplied work before replaying owner or committee signatures.
+#[allow(clippy::too_many_arguments)]
 fn bounded_block_effects(
     store: &crate::NodeStore,
     genesis: &Genesis,
@@ -301,9 +338,19 @@ fn bounded_block_effects(
     batch: &impl BatchAccountWork,
     supplied: Option<&[FastPayVersionFenceV1]>,
     certified: bool,
+    snapshot_tip_height: Option<u64>,
 ) -> io::Result<Vec<FastPayVersionFenceV1>> {
     if genesis.root_account_hash.is_some() {
-        return ordered_account_effects(store, genesis, ledger, batch, supplied, certified);
+        return ordered_account_effects(
+            store,
+            genesis,
+            ledger,
+            shielded,
+            batch,
+            supplied,
+            certified,
+            snapshot_tip_height,
+        );
     }
     if let Some(effects) = supplied {
         check_batch(genesis, batch, effects)?;
@@ -322,13 +369,16 @@ fn bounded_block_effects(
 
 /// Undo speculative credits before ordered account inputs see the parent. A peer
 /// proposing an uncertified payload must carry every still-eligible local effect.
+#[allow(clippy::too_many_arguments)]
 fn ordered_account_effects(
     store: &crate::NodeStore,
     genesis: &Genesis,
     ledger: &mut crate::LedgerState,
+    shielded: &crate::ShieldedState,
     batch: &impl BatchAccountWork,
     supplied: Option<&[FastPayVersionFenceV1]>,
     certified: bool,
+    snapshot_tip_height: Option<u64>,
 ) -> io::Result<Vec<FastPayVersionFenceV1>> {
     let local = crate::fastpay_pre_state_effects_for_next_block(store, ledger)?;
     if local.is_empty() && supplied.is_none_or(|effects| effects.is_empty()) {
@@ -342,11 +392,12 @@ fn ordered_account_effects(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "FastPay height overflow"))?;
     let mut parent = ledger.clone();
-    crate::rollback_unanchored_fastpay_effects_for_certified_block(
+    crate::rollback_unanchored_fastpay_effects_for_certified_block_at_tip(
         store,
         genesis,
         &mut parent,
         &local,
+        snapshot_tip_height,
     )?;
     let versions = parent
         .owned_objects
@@ -392,6 +443,29 @@ fn ordered_account_effects(
         ));
     }
     crate::block_replay_wallet::validate_fastpay_anchor_height(&parent, effects, height)?;
+    if supplied.is_some() && !certified && !effects.is_empty() {
+        // Confirm the supplied set replays cleanly together on the rolled-back
+        // parent (including block pre-pruning when active) before accepting an
+        // uncertified proposal or carried-over offer (e.g., rejecting two
+        // carried-over certificates for one input).
+        let mut preview = parent.clone();
+        let governance = store.read_governance()?;
+        let activation =
+            crate::block_replay_wallet::FastPayFenceRules::at(genesis, &governance, height);
+        crate::execution_actions::with_fastpay_block_pruning(
+            &mut preview,
+            postfiat_types::fastpay_pruning_v1_activation_height(genesis, &governance),
+            governance.fastpay_redemption_v1_activation_height(),
+            height,
+            effects,
+            |preview| {
+                crate::block_replay_wallet::replay_confirmed_fastpay_fences_dependency_ordered(
+                    preview, shielded, effects, activation,
+                )?;
+                Ok(Vec::new())
+            },
+        )?;
+    }
     *ledger = parent;
     Ok(effects.to_vec())
 }

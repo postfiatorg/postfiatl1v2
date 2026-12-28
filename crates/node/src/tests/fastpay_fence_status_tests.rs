@@ -982,3 +982,120 @@ fn clearing_fastpay_fence_status_cache_for_one_data_dir_preserves_other_dirs() {
     clear_fastpay_fence_status_cache_for_data_dirs(&dirs);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn fastpay_rollback_rejects_an_unrestored_version_fence() {
+    let (root, dirs, owner) = active_fastpay_fixture();
+    let transfer = active_fastpay_transfer(&dirs, &owner);
+    take_fastpay_step(&dirs[..1], &transfer);
+    let store = NodeStore::new(&dirs[0]);
+    let mut ledger = read_fastpay_ledger(&store).unwrap();
+    let local = crate::fastpay_pre_state_effects_for_next_block(&store, &ledger).unwrap();
+    // Leave a spurious spent-version guard below the otherwise valid suffix.
+    let mut extra = local[0].clone();
+    extra.lock_id = "aa".repeat(48);
+    ledger.fastpay_version_fences = std::iter::once(extra)
+        .chain(ledger.fastpay_version_fences.iter().cloned())
+        .collect();
+    let before = ledger.clone();
+    let error = crate::rollback_unanchored_fastpay_effects_with_order_rule(
+        &store, &mut ledger, &local, true,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("committed parent's FastPay state"), "{error}");
+    assert_eq!(ledger, before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fastpay_parent_mismatch_retries_only_after_a_tip_advance() {
+    let (root, dirs, owner) = active_fastpay_fixture_with_inputs(
+        unique_test_dir("postfiat-fastpay-parent-mismatch-retry"),
+        0,
+        ACTIVE_INPUT,
+        &[ACTIVE_INPUT_ID, SECOND_ACTIVE_INPUT_ID],
+        true,
+    );
+    let transfer = active_fastpay_transfer(&dirs, &owner);
+    take_fastpay_step(&dirs[..1], &transfer);
+    let store = NodeStore::new(&dirs[0]);
+    let (snapshot, snapshot_tip) = read_fastpay_ledger_with_tip(&store).unwrap();
+    let local = crate::fastpay_pre_state_effects_for_next_block(&store, &snapshot).unwrap();
+    let rollback_error = |mut ledger: LedgerState, tip: Option<u64>| {
+        let before = ledger.clone();
+        let error = crate::rollback_unanchored_fastpay_effects_with_order_rule_at_tip(
+            &store,
+            &mut ledger,
+            &local,
+            true,
+            tip,
+        )
+        .unwrap_err();
+        assert_eq!(ledger, before);
+        error
+    };
+    let mut corrupt = snapshot.clone();
+    let mut extra = corrupt.owned_objects[0].clone();
+    extra.id = "bb".repeat(32);
+    corrupt.owned_objects = std::iter::once(extra)
+        .chain(corrupt.owned_objects.iter().cloned())
+        .collect();
+    let error = rollback_error(corrupt.clone(), Some(snapshot_tip));
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        error
+            .to_string()
+            .contains("committed parent's owned objects"),
+        "{error}"
+    );
+    assert_eq!(
+        rollback_error(corrupt, None).kind(),
+        std::io::ErrorKind::InvalidData
+    );
+
+    // Advance the finalized tip with a separate FastPay spend while omitting
+    // `transfer`, then reapply `transfer` at the newer tip so its journal
+    // binding moves forward to the new height. A stale rollback must still
+    // classify as WouldBlock when the original snapshot tip is preserved.
+    let mut other_order = active_fastpay_order(&dirs, ACTIVE_INPUT);
+    other_order.inputs[0].id = SECOND_ACTIVE_INPUT_ID.into();
+    other_order.nonce = 43;
+    let other_transfer = active_fastpay_transfer_of_order(&dirs, &owner, other_order);
+    take_fastpay_step(&dirs[1..2], &other_transfer);
+    NextBlock::certify(&root, &dirs, 1, "advance-unrelated").commit(&dirs);
+    assert_eq!(
+        rollback_error(snapshot.clone(), None).kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    take_fastpay_step(&dirs[..1], &transfer);
+    assert_eq!(
+        rollback_error(snapshot.clone(), Some(snapshot_tip)).kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // A certified competing spend also advances the store and clears `transfer`.
+    let unwrap = active_fastpay_unwrap(&dirs, &owner, &transfer);
+    owned_unwrap_apply_v3(
+        NodeOptions {
+            data_dir: dirs[1].clone(),
+        },
+        &serde_json::to_string(&unwrap).unwrap(),
+        "validator-1",
+    )
+    .unwrap();
+    NextBlock::certify(&root, &dirs, 1, "competing").commit(&dirs);
+    assert_eq!(
+        rollback_error(snapshot.clone(), None).kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        rollback_error(snapshot, Some(snapshot_tip)).kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        read_fastpay_ledger(&store).unwrap(),
+        store.read_ledger().unwrap()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
