@@ -795,6 +795,10 @@ pub(super) fn execute(
                     &tx.algorithm_id
                 ))
             );
+            // Deposits are class P. Even orchard_deposit_binding signs only
+            // bundle effects, so a proposer can replace the Halo2 proof without
+            // invalidating the transfer. Check funding on a copy and debit only
+            // after verification, never on proof_verification_failed.
             if !execute_orchard_deposit_funding_transfer(g, &mut ledger.clone(), tx).accepted {
                 return Ok(reject("orchard_deposit_funding_rejected"));
             }
@@ -905,6 +909,155 @@ pub(super) fn execute(
 mod tests {
     use super::*;
     use TxFamily::*;
+
+    #[test]
+    fn invalid_deposit_proof_invalidates_block_without_charging_funder() {
+        use orchard::{
+            primitives::redpallas::{Binding, SigningKey, SpendAuth, VerificationKey},
+            value::{NoteValue, ValueCommitTrapdoor, ValueCommitment},
+        };
+        use postfiat_privacy_orchard::*;
+        use rand::{rngs::StdRng, SeedableRng};
+
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = Genesis::for_new_chain("postfiat-local", 1);
+        lifecycle_queries::init_with_genesis(
+            dir.path().into(),
+            "validator-0".into(),
+            genesis.clone(),
+        )
+        .unwrap();
+        let store = NodeStore::new(dir.path());
+        let mut ledger = store.read_ledger().unwrap();
+        let mut shielded = store.read_shielded().unwrap();
+        let governance = store.read_governance().unwrap();
+        let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+        assert!(rules.fee_schedule_v1_active(1));
+        let domain = orchard_authorizing_domain(&genesis, ORCHARD_DEFAULT_POOL_ID).unwrap();
+        let (amount, fee) = (50_000, 15_000);
+
+        // A single synthetic output with real spend and binding signatures. Its
+        // value commitment uses the binding key as its sole blinding factor.
+        let spend = SigningKey::<SpendAuth>::try_from([1; 32]).unwrap();
+        let rk = VerificationKey::from(&spend);
+        let binding = SigningKey::<Binding>::try_from([2; 32]).unwrap();
+        let cv = ValueCommitment::derive(
+            NoteValue::from_raw(0) - NoteValue::from_raw(amount),
+            ValueCommitTrapdoor::from_bytes((&binding).into()).unwrap(),
+        );
+        let cmx = OrchardOutputCommitment::from_bytes(&[3; 32]).unwrap();
+        let mut proof = vec![0xff; orchard::Proof::expected_proof_size(1)];
+        let mut action = OrchardShieldedAction {
+            pool_id: ORCHARD_DEFAULT_POOL_ID.into(),
+            proof_system_id: OrchardProofSystemId::production_v2(),
+            circuit_id: OrchardCircuitId::action_v2(),
+            flags: OrchardFlags::enabled(),
+            anchor: orchard_empty_anchor(),
+            nullifiers: vec![OrchardNullifier::from_bytes(&[4; 32]).unwrap()],
+            randomized_verification_keys: vec![OrchardRandomizedVerificationKey::from_orchard(&rk)],
+            value_commitments: vec![OrchardValueCommitment::from_orchard(&cv)],
+            output_commitments: vec![cmx.clone()],
+            encrypted_outputs: vec![EncryptedShieldedOutput::from_bytes(
+                cmx,
+                &(&rk).into(),
+                &[0; ORCHARD_ENC_CIPHERTEXT_BYTES],
+                &[0; ORCHARD_OUT_CIPHERTEXT_BYTES],
+                None,
+            )
+            .unwrap()],
+            value_balance: -(amount as i64),
+            external_binding_hash: None,
+            fee: 0,
+            proof: OrchardProofBytes::from_bytes(&proof).unwrap(),
+            spend_authorization_signatures: vec![OrchardSpendAuthSignature::parse_hex(
+                "00".repeat(64),
+            )
+            .unwrap()],
+            binding_signature: OrchardBindingSignature::parse_hex("00".repeat(64)).unwrap(),
+        };
+        let digest = orchard_deposit_funding_binding_for_action(&domain, &action).unwrap();
+        let funding_transfer = build_signed_transfer_with_orchard_deposit_binding(
+            &genesis,
+            &ledger,
+            dir.path(),
+            None,
+            FEE_COLLECTOR_ADDRESS.into(),
+            amount + fee,
+            Some(digest.clone()),
+        )
+        .unwrap();
+        let payer = funding_transfer.unsigned.from.clone();
+        let (policy_id, disclosure_hash) = orchard_deposit_payload_values(None, None).unwrap();
+        action.external_binding_hash = Some(
+            orchard_deposit_external_binding_hash(OrchardDepositExternalBindingInput {
+                genesis: &genesis,
+                pool_id: &action.pool_id,
+                funding_transfer_id: &transfer_tx_id(&funding_transfer),
+                from_address: &payer,
+                amount,
+                fee,
+                policy_id: &policy_id,
+                disclosure_hash: &disclosure_hash,
+            })
+            .unwrap(),
+        );
+        let sighash = orchard_authorizing_sighash_with_external_binding(
+            &domain,
+            0,
+            action.external_binding_hash.as_deref(),
+            &orchard_bundle_from_action(&action).unwrap(),
+        )
+        .unwrap();
+        let mut rng = StdRng::from_seed([5; 32]);
+        action.spend_authorization_signatures[0] =
+            OrchardSpendAuthSignature::from_orchard(&spend.sign(&mut rng, &sighash));
+        action.binding_signature =
+            OrchardBindingSignature::from_orchard(&binding.sign(&mut rng, &sighash));
+
+        proof[0] ^= 1;
+        action.proof = OrchardProofBytes::from_bytes(&proof).unwrap();
+        assert_eq!(
+            orchard_deposit_funding_binding_for_action(&domain, &action).unwrap(),
+            digest
+        );
+        assert_eq!(
+            verify_serialized_orchard_action_v1(&action, &domain)
+                .unwrap_err()
+                .code(),
+            "proof_verification_failed"
+        );
+        let deposit = ShieldedAction::OrchardDepositV1(OrchardDepositActionPayload {
+            action_json: serde_json::to_string(&action).unwrap(),
+            funding_transfer,
+            amount,
+            fee,
+            policy_id,
+            disclosure_hash,
+        });
+        let before = ledger.account(&payer).unwrap().clone();
+        let error = execute(
+            &genesis,
+            1,
+            rules,
+            &mut ledger,
+            &mut shielded,
+            &deposit,
+            &mut Budget::default(),
+            false,
+            "deposit",
+            0,
+            |_, _, _| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "invalid proof-authenticated Orchard action"
+        );
+        let after = ledger.account(&payer).unwrap();
+        assert_eq!(after.balance, before.balance);
+        assert_eq!(after.sequence, before.sequence);
+    }
 
     #[test]
     fn relayer_preimage_vector() {
