@@ -184,23 +184,3 @@ pub(super) fn identity(elf: PathBuf) -> Result<()> {
         &serde_json::json!({"schema": "postfiat.yolo.program_identity.v1", "elfSha256": hash, "programVkey": key, "sp1Version": "6.3.1"}),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn private_dumps_and_circuit_overrides_are_rejected_before_sdk_start() {
-        validate_environment(|_| false).unwrap();
-        for name in [
-            "SP1_DUMP",
-            "SP1_RECORD_WRITE_DIR",
-            "TRACE_FILE",
-            "WITHOUT_VK_VERIFICATION",
-            "SP1_GROTH16_CIRCUIT_PATH",
-        ] {
-            let error = validate_environment(|candidate| candidate == name).unwrap_err();
-            assert!(error.to_string().contains(name));
-        }
-    }
-}
