@@ -5317,6 +5317,133 @@
             .expect("valid semantic bridge receipt id");
     }
 
+    #[test]
+    fn status_response_validation_handles_optional_sound_circuits_fields() {
+        let hex96 = "aa".repeat(48);
+        let base_status = json!({
+            "chain_id": "postfiat-local",
+            "genesis_hash": hex96,
+            "protocol_version": 1,
+            "validator_count": 4,
+            "node_id": "validator-0",
+            "status": "running",
+            "last_run_unix": 1,
+            "state_root": hex96,
+            "block_height": 10,
+            "block_tip_hash": hex96,
+            "mempool_pending": 0
+        });
+        let unset_resp = success_response("status-unset", &base_status, vec![]).expect("unset");
+        validate_response_kind(&unset_resp, RpcResponseKind::Status)
+            .expect("status without sound-circuits fields passes");
+
+        let mut pending = base_status.clone();
+        pending["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        pending["asset_orchard_sound_circuits_v1_active"] = json!(false);
+        let pending_resp = success_response("status-pending", &pending, vec![]).expect("pending");
+        validate_response_kind(&pending_resp, RpcResponseKind::Status)
+            .expect("status with pending sound-circuits fields passes");
+
+        // Finalized tip H - 1 (block_height = 11, H = 12): active at block_height is false.
+        let mut pre_tip = base_status.clone();
+        pre_tip["block_height"] = json!(11);
+        pre_tip["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        pre_tip["asset_orchard_sound_circuits_v1_active"] = json!(false);
+        let pre_tip_resp = success_response("status-pre-tip", &pre_tip, vec![]).expect("pre tip");
+        validate_response_kind(&pre_tip_resp, RpcResponseKind::Status)
+            .expect("status at finalized tip H - 1 with active=false passes");
+
+        // Finalized tip H (block_height = 12, H = 12): active at block_height is true.
+        let mut active = base_status.clone();
+        active["block_height"] = json!(12);
+        active["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        active["asset_orchard_sound_circuits_v1_active"] = json!(true);
+        let active_resp = success_response("status-active", &active, vec![]).expect("active");
+        validate_response_kind(&active_resp, RpcResponseKind::Status)
+            .expect("status with active sound-circuits fields at finalized tip H passes");
+
+        // Cross-field consistency refusals:
+        let mut active_without_height = base_status.clone();
+        active_without_height["asset_orchard_sound_circuits_v1_active"] = json!(true);
+        let resp =
+            success_response("status-active-no-height", &active_without_height, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut active_with_null_height = base_status.clone();
+        active_with_null_height["asset_orchard_sound_circuits_v1_activation_height"] = json!(null);
+        active_with_null_height["asset_orchard_sound_circuits_v1_active"] = json!(true);
+        let resp =
+            success_response("status-active-null-height", &active_with_null_height, vec![])
+                .unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut premature_active = base_status.clone();
+        premature_active["block_height"] = json!(11);
+        premature_active["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        premature_active["asset_orchard_sound_circuits_v1_active"] = json!(true);
+        let resp = success_response("status-premature-active", &premature_active, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut stale_inactive = base_status.clone();
+        stale_inactive["block_height"] = json!(12);
+        stale_inactive["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        stale_inactive["asset_orchard_sound_circuits_v1_active"] = json!(false);
+        let resp = success_response("status-stale-inactive", &stale_inactive, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        // Matching cross-field checks for orchard_ingress_binding_v1_* and orchard_deposit_binding_v1_* fields:
+        let mut bad_ingress = base_status.clone();
+        bad_ingress["block_height"] = json!(11);
+        bad_ingress["orchard_ingress_binding_v1_activation_height"] = json!(12);
+        bad_ingress["orchard_ingress_binding_v1_active"] = json!(true);
+        let resp = success_response("status-bad-ingress", &bad_ingress, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut good_deposit = base_status.clone();
+        good_deposit["block_height"] = json!(12);
+        good_deposit["orchard_deposit_binding_v1_activation_height"] = json!(12);
+        good_deposit["orchard_deposit_binding_v1_active"] = json!(true);
+        let resp = success_response("status-good-deposit", &good_deposit, vec![]).unwrap();
+        validate_response_kind(&resp, RpcResponseKind::Status)
+            .expect("status with consistent orchard_deposit_binding_v1_* passes");
+
+        let mut bad_deposit = base_status.clone();
+        bad_deposit["block_height"] = json!(11);
+        bad_deposit["orchard_deposit_binding_v1_activation_height"] = json!(12);
+        bad_deposit["orchard_deposit_binding_v1_active"] = json!(true);
+        let resp = success_response("status-bad-deposit", &bad_deposit, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut zero_deposit = base_status.clone();
+        zero_deposit["orchard_deposit_binding_v1_activation_height"] = json!(0);
+        let resp = success_response("status-zero-deposit", &zero_deposit, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        for valid_hash in ["SHA3-384", "SHA-384"] {
+            let mut root_status = base_status.clone();
+            root_status["orchard_delivery_hash"] = json!(valid_hash);
+            let resp = success_response("status-root-hash", &root_status, vec![]).unwrap();
+            validate_response_kind(&resp, RpcResponseKind::Status)
+                .expect("status with valid orchard_delivery_hash passes");
+        }
+        let mut bad_hash = base_status.clone();
+        bad_hash["orchard_delivery_hash"] = json!("SHA-256");
+        let resp = success_response("status-bad-root-hash", &bad_hash, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut bad_height = base_status.clone();
+        bad_height["asset_orchard_sound_circuits_v1_activation_height"] = json!(0);
+        let bad_height_resp =
+            success_response("status-bad-height", &bad_height, vec![]).expect("bad height");
+        assert!(validate_response_kind(&bad_height_resp, RpcResponseKind::Status).is_err());
+
+        let mut bad_active = base_status;
+        bad_active["asset_orchard_sound_circuits_v1_active"] = json!("yes");
+        let bad_active_resp =
+            success_response("status-bad-active", &bad_active, vec![]).expect("bad active");
+        assert!(validate_response_kind(&bad_active_resp, RpcResponseKind::Status).is_err());
+    }
+
     #[cfg(feature = "new-devnet-accounts")]
     #[test]
     fn everyday_public_key_request_files() {
