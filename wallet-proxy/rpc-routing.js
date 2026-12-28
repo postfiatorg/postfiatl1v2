@@ -3487,11 +3487,17 @@ wss } = runtime;
         request: async (endpoint, request) => parseJsonWithBigInts(await rpcTcpRequestLine(
             endpoint.host, endpoint.port, request, TCP_TIMEOUT_MS, 'fastpay-apply',
         )),
-        async submit(id, fastlane_primary_json) {
+        refreshHeight: committee => waitForFastpayConvergedGroup(RPC_FLEET, {
+            committee, freshHeight: true, forceHeightRefresh: true,
+        }),
+        async submit(id, fastlane_primary_json, majority) {
+            // The expected proposer may itself be silent. Use a responder from the fresh tip.
+            const proposer = preferredNextProposerEndpoint(RPC_FLEET);
+            const target = majority.find(entry => entry.endpoint === proposer) || majority[0];
             const { line } = await rpcForwardLine({
                 version: 'postfiat-local-rpc-v1', id: `proxy-recovery-${id}`,
                 method: 'mempool_submit_fastlane_primary_finality', params: { fastlane_primary_json },
-            }, runtime.FINALITY_TCP_TIMEOUT_MS ?? TCP_TIMEOUT_MS, FINALITY_UPSTREAM_CHANNEL);
+            }, runtime.FINALITY_TCP_TIMEOUT_MS ?? TCP_TIMEOUT_MS, FINALITY_UPSTREAM_CHANNEL, target.endpoint);
             return parseJsonPreservingUnsafeIntegers(line);
         },
     });
@@ -3613,8 +3619,8 @@ wss } = runtime;
                 return response && { ...response, id: request.id };
             }
             // Redemption may activate after a historical order was archived.
-            if (['expired', 'retired'].includes(existing?.status) && tip > window.expiry
-                && redemptionActive(majority, active, tip)) {
+            if (['expired', 'retired'].includes(existing?.status) && existing.reason !== 'reveal_pruned'
+                && tip > window.expiry && redemptionActive(majority, active, tip)) {
                 existing = fastpayCertificateOutbox.enqueue(record, true);
             }
             if (['confirmed', 'cancelled', 'expired', 'retired'].includes(existing?.status)) {

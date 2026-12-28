@@ -38,7 +38,76 @@ test('epoch 2 absence quorum reveals an epoch 1 certificate before close after r
   assert.equal((await f.send()).result.status, 'confirmed', 'the decision still needs the original committee');
 });
 
-test('a signed decision vetoes rotated absence in either arrival order', async t => {
+test('one silent seat cannot exhaust a five-block recovery window', { timeout: 6000 }, async t => {
+  const f = await fleetTest(t, { size: 6, close: 17, tcpTimeoutMs: 30_000 });
+  // v3 would be the preferred proposer for block 15. It never replies.
+  Object.assign(f, { height: 13, converged: true, silent: 3, compact: null });
+  const clock = setInterval(() => f.height++, 1000);
+  t.after(() => clearInterval(clock));
+  assert.equal((await f.send()).error.status, 'revealed');
+  clearInterval(clock);
+  assert.equal(f.fences, 5);
+  assert(f.height >= 14 && f.height + 1 < f.cert.order.recovery.recovery_closes_at_height);
+  assert.equal(f.box.forLock(f.id).reveal.tip_height, String(f.height));
+  assert.equal(f.filings[0].kind, 'fast_pay_recovery_reveal');
+  Object.assign(f, { height: 16, code: 'fastpay_recovery_confirmed' });
+  assert.equal((await f.send()).result.status, 'confirmed');
+  assert.equal(f.filings[1].request.submitted_at_height, 17);
+});
+
+test('a fresh height crossing close switches to confirmation even with a warm cache', async t => {
+  const f = await fleetTest(t, { cacheMs: 1000 });
+  Object.assign(f, { height: 13, compact: null });
+  assert.equal((await f.send()).error.status, 'revealed');
+  f.open();
+  Object.assign(f, { height: 20, code: 'fastpay_recovery_confirmed', recoveryStatus: 'certificate_revealed' });
+  f.answer = i => {
+    f.height = 21;
+    return f.fence(i, 20, null);
+  };
+  assert.equal((await f.send()).result.status, 'confirmed');
+  assert.equal(f.filings[1].kind, 'fast_pay_recovery_decision');
+  assert.equal(f.filings[1].request.submitted_at_height, 22);
+});
+
+for (const absentFirst of [true, false]) {
+  test(`five absences and one confirmation file while pending, absence first = ${absentFirst}`, async t => {
+    const f = await fleetTest(t, { size: 6, wal: absentFirst });
+    f.converged = true;
+    assert.equal((await f.send()).result.certificate_final, true);
+    await nextTurn();
+    const original = f.box.forLock(f.id);
+    f.height = 15;
+    f.answer = i => f.fence(i, f.height, i === 5 ? 'confirmed' : null);
+    f.delayFence = i => absentFirst ? i === 5 : i !== 5;
+    if (!absentFirst) f.refuse = 'rpc_finality_submit_failed';
+    assert.equal((await f.send()).error.status, 'pending');
+    assert(f.height + 1 < f.cert.order.recovery.recovery_closes_at_height);
+    assert.equal(f.filings[0].kind, 'fast_pay_compact_recovery_reveal');
+    f.open();
+    assert.deepEqual(f.box.terminal(original), original.terminal_result);
+    assert.equal((await f.send()).error.status, 'pending');
+    assert.equal(f.filings.length, 1, 'no duplicate at the same height');
+    if (absentFirst) {
+      Object.assign(f, { height: 21, recoveryStatus: 'certificate_revealed', code: 'fastpay_recovery_confirmed' });
+      assert.equal((await f.send()).error.status, 'pending', 'a receipt cannot settle a disputed fence');
+      assert.equal(f.filings[1].kind, 'fast_pay_compact_recovery_decision');
+      f.open();
+    }
+    // Even if the dissenting seat goes away, only a signed decision can settle the dispute.
+    f.answer = i => i === 5 ? null : f.fence(i, f.height, null);
+    f.height = 39;
+    f.recoveryStatus = 'open_or_unknown';
+    assert.equal((await f.send()).error.status, 'pending');
+    f.open();
+    assert.deepEqual(f.box.forLock(f.id).terminal_result, original.terminal_result);
+    f.answer = i => i === 5 ? null : f.fence(i, f.height, 'confirmed');
+    assert.equal((await f.send()).result.status, 'confirmed');
+    assert.equal(f.box.forLock(f.id).status, 'confirmed');
+  });
+}
+
+test('a minority decision contests rotated absence in either arrival order', async t => {
   const f = await fleetTest(t, { size: 6 });
   const next = await fixture(true, 4, { recoveryFiling: true, epoch: 2 });
   f.converged = true;
@@ -46,17 +115,21 @@ test('a signed decision vetoes rotated absence in either arrival order', async t
   await nextTurn();
   const original = f.box.forLock(f.id);
   assert.equal(original.terminal_result.certificate_id, direct.result.certificate_id);
-  f.height = 16;
   f.activeRoster = next.roster;
-  const absent = [0, 1, 2].map(i => next.fence(i, f.height, null, { lock_id: f.id }));
+  f.height = 15;
+  f.refuse = 'rpc_finality_submit_failed';
   for (const decision of ['confirmed', 'cancelled']) {
-    const answers = [...absent, null, f.fence(4, f.height, decision),
-      decision === 'confirmed' ? f.fence(5, f.height, decision) : null];
-    f.answer = i => answers[i];
     for (const absentFirst of [true, false]) {
+      f.height++;
+      const absent = [0, 1, 2].map(i => next.fence(i, f.height, null, { lock_id: f.id }));
+      const answers = [...absent, null, f.fence(4, f.height, decision),
+        decision === 'confirmed' ? f.fence(5, f.height, decision) : null];
+      f.answer = i => answers[i];
       f.delayFence = i => absentFirst ? i >= 4 : i < 3;
+      const before = f.filings.length;
       assert.equal((await f.send()).error.status, 'pending');
-      assert.equal(f.filings.length, 0);
+      assert.equal(f.filings.length, before + 1);
+      assert.equal(f.filings.at(-1).kind, 'fast_pay_compact_recovery_reveal');
       f.open();
       assert.deepEqual(f.box.terminal(original), original.terminal_result);
     }
@@ -111,6 +184,7 @@ test('fresh tip, last block refusal, signed post-expiry checks and one reveal pe
   assert.equal((await f.send()).error.status, 'revealed');
   assert.equal(f.filings.length, 2);
   f.height = 39;
+  f.recoveryStatus = 'certificate_revealed';
   f.code = 'fastpay_recovery_confirmed';
   const confirmed = await f.send();
   assert.equal(confirmed.result.status, 'confirmed');
@@ -257,7 +331,7 @@ for (const [refuse, heights] of [
     const f = await fleetTest(t);
     f.height = 13;
     assert.equal((await f.send()).error.status, 'revealed');
-    Object.assign(f, { compact: null, redemption: undefined, refuse });
+    Object.assign(f, { compact: null, redemption: undefined, recoveryStatus: 'certificate_revealed', refuse });
     for (const height of heights) {
       f.height = height;
       assert.equal((await f.send()).error.status, 'failed');
@@ -270,6 +344,29 @@ for (const [refuse, heights] of [
     assert.equal(f.filings.length, heights.length + 2);
     assert(f.filings.slice(1).every(op => op.kind === 'fast_pay_recovery_decision'));
     assert.equal(f.box.forLock(f.id).status, 'confirmed');
+  });
+}
+
+for (const status of ['open_or_unknown', null]) {
+  test(`a pruned reveal retires past the margin and stays retired, recovery status = ${status}`, async t => {
+    const f = await fleetTest(t);
+    f.height = 13;
+    assert.equal((await f.send()).error.status, 'revealed');
+    Object.assign(f, { height: 38, recoveryStatus: status, refuse: 'rpc_finality_submit_failed' });
+    assert.equal((await f.send()).error.status, 'failed', 'still retry through close plus margin');
+    assert.equal(f.box.forLock(f.id).status, 'revealed');
+    f.open();
+    f.height++;
+    assert.equal((await f.send()).error.status, 'retired');
+    const filings = f.filings.length;
+    assert.equal(filings, status === 'open_or_unknown' ? 2 : 3);
+    f.open();
+    assert.equal(f.box.pendingWindows().length, 0);
+    assert.equal(f.box.forLock(f.id).status, 'retired');
+    f.redemption = 40;
+    f.height++;
+    assert.equal((await f.send()).error.status, 'retired');
+    assert.equal(f.filings.length, filings, 'redemption cannot reopen a pruned reveal');
   });
 }
 

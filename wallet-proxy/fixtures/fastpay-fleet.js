@@ -29,7 +29,7 @@ module.exports = async function fleetTest(t, options = {}) {
     state.router = create({
       crypto, fs, net, FASTPAY_CERTIFY_ENABLED: true, FASTPAY_CERTIFICATE_FINALITY_ENABLED: true,
       fastpayCertificateOutbox: state.box, RPC_FLEET: fleet, RPC_FLEET_CONFIGURED: true,
-      TCP_TIMEOUT_MS: 2500, FASTPAY_ROUTE_TIMEOUT_MS: 1000, FASTPAY_CERTIFICATE_RETRY_MS: 60_000,
+      TCP_TIMEOUT_MS: options.tcpTimeoutMs ?? 2500, FASTPAY_ROUTE_TIMEOUT_MS: 1000, FASTPAY_CERTIFICATE_RETRY_MS: 60_000,
       FASTPAY_FLEET_STATUS_CACHE_MS: 10000, FINALITY_METHODS: new Set(),
       // Tests advance simulated blocks without waiting a second.
       FASTPAY_FRESH_HEIGHT_CACHE_MS: options.cacheMs ?? 0, FASTPAY_RECOVERY_ITEM_TIMEOUT_MS: 120,

@@ -453,7 +453,7 @@ class FastpayCertificateOutbox {
           });
           if (op === 'reveal') Object.assign(isolated, {
             schema: RECORD_SCHEMA, reveal: value, status: value.revealed ? 'revealed' : value.status,
-            terminal_digest: null, restore_terminal: false,
+            ...(!value.contested && { terminal_digest: null, restore_terminal: false }),
           });
         } else if (op === 'enqueue') this.enqueue(value, resume);
         else if (op === 'reveal' && (this.records.has(id) || this.completedRecords.has(id))) this.markReveal(id, value);
@@ -678,7 +678,7 @@ class FastpayCertificateOutbox {
     return true;
   }
 
-  retireRecovery(id, tip) {
+  retireRecovery(id, tip, reason = 'redemption_height_unknown') {
     const record = this.records.get(id);
     const close = record && closingHeight(record);
     const height = blockHeight(tip);
@@ -686,18 +686,17 @@ class FastpayCertificateOutbox {
       throw new Error('Invalid FastPay recovery retirement');
     }
     this.#archive([{ certificate_id: id, operation_digest: record.operation_digest, status: 'retired',
-      reason: 'redemption_height_unknown', tip_height: String(tip), retired_at_ms: this.now() }]);
+      reason, tip_height: String(tip), retired_at_ms: this.now() }]);
     console.error(JSON.stringify({ event: 'fastpay_recovery_retired', certificate_id: id, tip_height: String(tip) }));
   }
 
   markReveal(id, value) {
-    // A pre-expiry terminal result is a direct acknowledgement, not proof
-    // of block inclusion. Only a signed absence quorum reopens delivery.
+    // A contested filing must retain the direct answer until a signed decision.
     const completed = this.completedRecords.has(id);
     const before = this.records.get(id) || this.completedRecords.get(id);
     if (!before) throw new Error('Missing FastPay recovery record');
     const record = { ...before, schema: RECORD_SCHEMA, reveal: clone(value),
-      terminal_result: null, terminal_digest: null,
+      ...(!value.contested && { terminal_result: null, terminal_digest: null }),
       status: value.revealed ? 'revealed' : value.status };
     windows.set(record, signedWindow(before));
     delete record.completed_at_ms;
@@ -813,7 +812,7 @@ class FastpayCertificateOutbox {
       || this.completedRecords.get(record.certificate_id);
     if (!existing) return null;
     this.assertMatchingOperation(existing, record);
-    if (existing.reveal || !existing.terminal_digest) return null;
+    if ((existing.reveal && !existing.reveal.contested) || !existing.terminal_digest) return null;
     const full = this.expand(existing);
     validateTerminalResult(full, full.terminal_result);
     if (terminalDigest(full.terminal_result) !== full.terminal_digest) {

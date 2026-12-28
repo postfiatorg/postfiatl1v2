@@ -7,6 +7,7 @@ const { blockHeight } = require('./fastpay-certificate-outbox');
 const { stringifyJsonWithBigInts } = require('./json-exact');
 
 const MAX_UNKNOWN_REDEMPTION_ATTEMPTS = 3;
+const ABSENT_GRACE_MS = 1000;
 
 function validateWindow(recovery, policy) {
   const start = blockHeight(recovery.valid_from_height);
@@ -100,7 +101,7 @@ function filingReceipt(reply, action) {
   throw Error('Unexpected FastPay receipt');
 }
 
-function createRecovery({ box, request, submit, fleet }) {
+function createRecovery({ box, request, submit, fleet, refreshHeight }) {
   const inFlight = new Map();
 
   // Ask the whole committee, including members outside the first converged
@@ -108,13 +109,23 @@ function createRecovery({ box, request, submit, fleet }) {
   function readQuorum({ certificate }, method, members, answer) {
     const { lock_id } = certificate.order.recovery;
     const groups = new Map();
-    let absentQuorum = false;
     return new Promise(resolve => {
+      let grace, done = false;
+      const finish = key => {
+        done = true;
+        clearTimeout(grace);
+        resolve(key);
+      };
+      const settle = () => {
+        if (done) return;
+        if (!grace) return finish(null);
+        finish(groups.size === 1 ? 'absent' : 'contested');
+      };
       const requests = fleet.filter(endpoint => members.has(endpoint.validatorId)).map(async endpoint => {
         const reply = await request(endpoint, {
           version: 'postfiat-local-rpc-v1', id: 'proxy-recovery-' + lock_id, method, params: { lock_id },
         });
-        if (!reply.ok || reply.result?.lock_id !== lock_id) return;
+        if (done || !reply.ok || reply.result?.lock_id !== lock_id) return;
         const vote = answer(reply.result, endpoint.validatorId);
         if (!vote || !vote.committee.members.has(endpoint.validatorId)) return;
         const { key, committee } = vote;
@@ -122,12 +133,11 @@ function createRecovery({ box, request, submit, fleet }) {
         groups.set(key, voters);
         voters.add(endpoint.validatorId);
         if (voters.size < committee.quorum) return;
-        if (key === 'absent') absentQuorum = true;
-        else resolve(key);
+        if (key !== 'absent') return finish(key);
+        // Give late decisions a chance without waiting out a silent seat's TCP timeout.
+        grace ??= setTimeout(settle, ABSENT_GRACE_MS);
       });
-      // A pruned seat can sign absence. Even one valid decision from the
-      // original committee vetoes it, including a reply that arrives last.
-      Promise.allSettled(requests).then(() => resolve(absentQuorum && groups.size === 1 ? 'absent' : null));
+      Promise.allSettled(requests).then(settle);
     });
   }
 
@@ -157,10 +167,11 @@ function createRecovery({ box, request, submit, fleet }) {
   }
 
   async function recover(ctx) {
-    const { record, majority, active, tip, close } = ctx;
+    const { record, active, close } = ctx;
+    let { tip } = ctx;
     const id = record.certificate_id;
     const previous = record.reveal || {};
-    const height = String(tip);
+    const pending = { status: 'pending' };
     let admitted = Boolean(record.operation_digest);
     const admit = () => {
       if (!admitted) box.enqueue(record);
@@ -168,84 +179,117 @@ function createRecovery({ box, request, submit, fleet }) {
     };
     const finish = outcome => {
       admit();
-      box.finishRecovery(id, { ...outcome, tip_height: height });
+      box.finishRecovery(id, { ...outcome, tip_height: String(tip) });
       return outcome;
     };
     // Neither synced apply receipts nor a prior check (possibly written
     // before upgrade) establish settlement at this certified tip.
     const decision = await fenceStatus(ctx);
-    if (!decision) return { status: 'pending' };
-    if (decision !== 'absent') return finish({ status: decision });
-    const checked = height;
-    if (admitted && !record.reveal) box.markReveal(id, { status: 'checked', checked_at_height: checked });
+    if (!decision) return pending;
+    if (decision === 'confirmed' || decision === 'cancelled') return finish({ status: decision });
 
-    let revealed = previous.revealed || previous.status === 'revealed';
+    // A minority decision cannot veto filing. Preserve the dispute across
+    // restarts and later absence reads until the original committee decides.
+    const contested = decision === 'contested' || previous.contested === true;
+    const checked = { checked_at_height: String(tip), ...(contested && { contested: true }) };
+    if (admitted && (!record.reveal || (contested && !previous.contested))) {
+      box.markReveal(id, { status: 'checked', ...previous, ...checked });
+    }
+    if (previous.status === 'awaiting_decision') return pending;
+
+    // Read the tip after the fence grace and any recovery status query.
+    // If the refresh itself crosses close, check status and refresh once more.
+    let majority, status;
+    do {
+      if (tip + 1n >= close || previous.status === 'submitted' || previous.status === 'submitting') {
+        status = await recoveryStatus(ctx);
+        if (status === 'cancelled' || status === 'confirmed') return pending;
+      }
+      ({ majority } = await refreshHeight(active));
+      const fresh = blockHeight(majority[0].status.block_height);
+      if (fresh === null || fresh < tip) return pending;
+      tip = fresh;
+    } while (tip + 1n >= close && status === undefined);
+
+    const height = String(tip);
+    const replay = contested ? pending : previous;
     const atClose = tip + 1n >= close;
-    if (revealed && !atClose) return previous;
+    const knownReveal = previous.revealed || previous.status === 'revealed';
+    const pastMargin = tip > close + BigInt(box.expireMarginBlocks);
+    const retirePruned = () => {
+      if (contested) return pending;
+      box.retireRecovery(id, tip, 'reveal_pruned');
+      return { status: 'retired' };
+    };
+    if (knownReveal && pastMargin && status === 'open_or_unknown') return retirePruned();
+    if (knownReveal && !atClose) return replay;
     const last = blockHeight(previous.tip_height);
     if (previous.attempted !== false && previous.code !== 'rpc_finality_submit_busy'
-        && last !== null && last >= tip) return previous;
+        && last !== null && last >= tip) return replay;
+
+    const revealed = knownReveal || status === 'certificate_revealed';
+    if (!atClose && revealed) {
+      const outcome = { status: 'revealed', revealed, ...checked, tip_height: height };
+      admit();
+      box.markReveal(id, outcome);
+      return contested ? pending : outcome;
+    }
 
     let action = 'reveal';
     let unknownRedemption = false;
     const lastRefused = blockHeight(previous.last_refused_height);
     // Older records counted before sending, so only trust counts with a refusal height.
     const unknownAttempts = lastRefused === null ? 0 : previous.unknown_redemption_attempts ?? 0;
-    if (atClose || previous.status === 'submitted' || previous.status === 'submitting') {
-      const status = await recoveryStatus(ctx);
-      if (status === 'cancelled' || status === 'confirmed') {
-        return { status: 'pending' };
+    if (atClose) {
+      const redemption = redemptionActive(majority, active, tip);
+      const expireUnfiled = () => {
+        if (contested) return pending;
+        box.markReveal(id, { ...previous, status: 'unfiled', ...checked, can_expire: true });
+        return { status: box.sweepExpired(tip, id) ? 'expired' : 'unfiled' };
+      };
+      // Older nodes leave the gate to execution. Refusals of redemption
+      // before a reveal do not count against a live confirmation.
+      unknownRedemption = redemption === undefined && !revealed;
+      if (unknownRedemption && unknownAttempts >= MAX_UNKNOWN_REDEMPTION_ATTEMPTS) {
+        if (contested || !admitted || !pastMargin) return replay;
+        if (status === 'open_or_unknown') return expireUnfiled();
+        box.retireRecovery(id, tip);
+        return { status: 'retired' };
       }
-      revealed ||= status === 'certificate_revealed';
-      if (!atClose && revealed) {
-        const outcome = { status: 'revealed', revealed, checked_at_height: checked, tip_height: height };
-        admit();
-        box.markReveal(id, outcome);
-        return outcome;
-      }
-      if (atClose) {
-        const redemption = redemptionActive(majority, active, tip);
-        const expireUnfiled = () => {
-          box.markReveal(id, { ...previous, status: 'unfiled', checked_at_height: checked, can_expire: true });
-          return { status: box.sweepExpired(tip, id) ? 'expired' : 'unfiled' };
-        };
-        // Older nodes leave the gate to execution. A known reveal must
-        // keep trying confirmation regardless of earlier redemption refusals.
-        unknownRedemption = redemption === undefined && !revealed;
-        if (unknownRedemption && unknownAttempts >= MAX_UNKNOWN_REDEMPTION_ATTEMPTS) {
-          if (!admitted || tip <= close + BigInt(box.expireMarginBlocks)) return previous;
-          if (status === 'open_or_unknown') return expireUnfiled();
-          box.retireRecovery(id, tip);
-          return { status: 'retired' };
-        }
-        if (redemption === true || unknownRedemption) action = 'redeem';
-        else if (revealed) action = 'confirm';
-        else return status === 'open_or_unknown' && admitted ? expireUnfiled() : { status: 'pending' };
-      }
+      if (redemption === true || unknownRedemption) action = 'redeem';
+      else if (revealed) action = 'confirm';
+      else return status === 'open_or_unknown' && admitted ? expireUnfiled() : pending;
     }
 
-    const attempt = { tip_height: height, action, checked_at_height: checked, revealed,
+    const attempt = { tip_height: height, action, ...checked, revealed,
       ...(unknownAttempts && { unknown_redemption_attempts: unknownAttempts, last_refused_height: String(lastRefused) }) };
     let sending = false, outcome;
     try {
-      const json = await filing(ctx, action);
+      const json = await filing({ ...ctx, tip, majority }, action);
       if (admitted) box.markReveal(id, { ...attempt, status: 'submitting' });
       sending = true;
-      outcome = { ...attempt, ...filingReceipt(await submit(id, json), action) };
+      outcome = { ...attempt, ...filingReceipt(await submit(id, json, majority), action) };
     } catch (error) {
       const code = String(error?.transportClass || error?.code || 'reveal_unavailable').slice(0, 96);
       const attempted = sending && !error.beforeWrite && !['rpc_finality_submit_busy', 'rpc_upstream_busy'].includes(code);
-      outcome = { ...attempt, status: 'failed', code, attempted };
+      if (knownReveal && pastMargin && status === null && attempted && error.refused) {
+        return retirePruned();
+      }
+      outcome = { ...attempt, status: contested ? 'pending' : 'failed', code, attempted };
       if (unknownRedemption && attempted && error.refused && (lastRefused === null || tip > lastRefused)) {
         outcome.unknown_redemption_attempts = unknownAttempts + 1;
         outcome.last_refused_height = height;
       }
       console.error(JSON.stringify({ event: 'fastpay_recovery_reveal_failed', certificate_id: id, ...outcome }));
     }
-    if (['confirmed', 'cancelled'].includes(outcome.status)) return finish(outcome);
+    if (['confirmed', 'cancelled'].includes(outcome.status)) {
+      if (!contested) return finish(outcome);
+      admit();
+      outcome.status = 'awaiting_decision';
+    }
     if (outcome.revealed) admit();
     if (admitted) box.markReveal(id, outcome);
-    return outcome;
+    return contested ? pending : outcome;
   }
 
   return ctx => {
