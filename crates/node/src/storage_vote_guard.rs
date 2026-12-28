@@ -227,16 +227,12 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "keyed-ledger")]
+    #[cfg(feature = "new-devnet-accounts")]
     #[test]
     fn engine_vote_guard_blocks_when_governance_row_corrupted_after_warm_catch_up() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut genesis = Genesis::new("postfiat-engine-vote-guard-tamper");
-        genesis.ordered_history_v2_activation_height = Some(1);
-        genesis.replicated_state_v2_activation_height = Some(1);
-        genesis.ledger_engine_row_version = Some(1);
-        genesis.ledger_engine_activation_height = Some(1);
-        init_with_genesis(dir.path().to_path_buf(), "validator-0".to_string(), genesis)
+        crate::tests::fastpay_account_epoch::init_engine_profile(dir.path(), &mut genesis)
             .expect("init engine node");
         let store = NodeStore::new(dir.path());
         // Hold the shared transactional store open so both BlockReads and

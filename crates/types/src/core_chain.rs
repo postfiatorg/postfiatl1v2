@@ -980,14 +980,15 @@ impl Genesis {
         match (self.ledger_engine_activation_height, self.ledger_engine_row_version) {
             (None, None) => {}
             (Some(1), Some(1)) => {
-                // Profile validators sign the replicated state from genesis. Legacy
-                // engine chains activate it with the first ordered block.
-                let replicated_height = if self.validator_profile.is_some() { 0 } else { 1 };
+                // Only the root profile binds ordered receipt IDs into validator finality.
+                if self.root_account_hash.is_none() {
+                    return Err("ledger engine requires root_account_hash".into());
+                }
                 if self.ordered_history_v2_activation_height != Some(1)
-                    || self.replicated_state_v2_activation_height != Some(replicated_height)
+                    || self.replicated_state_v2_activation_height != Some(0)
                     || self.chain_id.len() > 64
                 {
-                    return Err("ledger engine requires ordered history and replicated state v2 from block one and a chain ID of at most 64 bytes".into());
+                    return Err("ledger engine requires ordered history v2 from block one and replicated state v2 from genesis and a chain ID of at most 64 bytes".into());
                 }
             }
             _ => return Err("unsupported ledger engine activation height or row version".into()),

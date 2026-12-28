@@ -16,14 +16,14 @@ A **tip** is the last published height and block ID. A **witness** is a separate
 
 **R1. Read genesis first.** Read the pair (`ledger_engine_activation_height`, `ledger_engine_row_version`). The first number tells you when to begin. The second selects the row encoding. Neither is the protocol version used to hash the ledger in R4.
 
-| Pair | Validator profile in genesis | Required ordered history v2 activation | Required replicated state v2 activation |
+| Pair | `root_account_hash` and validator profile in genesis | Required ordered history v2 activation | Required replicated state v2 activation |
 | --- | --- | --- | --- |
 | Both absent | Either | No additional engine requirement | No additional engine requirement |
-| (1, 1) | Present | Height 1 | Height 0 |
-| (1, 1) | Absent | Height 1 | Height 1 |
+| (1, 1) | Both present | Height 1 | Height 0 |
+| (1, 1) | Either missing | Reject genesis | Reject genesis |
 | Any other pair | Either | Reject genesis | Reject genesis |
 
-An enabled genesis requires a node built with `keyed-ledger`. Reject an incompatible build before serving. Then choose the outer hash label in the ordered-history path.
+An enabled genesis requires a node built with `new-devnet-accounts`, which enables `keyed-ledger`. Reject an incompatible build before serving. Then choose the outer hash label in the ordered-history path.
 
 | Engine fields | Wrapped root | History and activation | Result |
 | --- | --- | --- | --- |

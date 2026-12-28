@@ -11,8 +11,49 @@ use postfiat_types::{
     *,
 };
 
-pub(super) mod registrations {
+pub(crate) mod registrations {
     include!("../../../types/test_support/validator_registrations.rs");
+}
+
+/// Register the engine profile before computing the genesis digest and retain
+/// the matching vote keys so the test can certify blocks after initialization.
+pub(crate) fn init_engine_profile(
+    dir: &Path,
+    genesis: &mut Genesis,
+) -> io::Result<signature::SignatureKeyPair> {
+    Ok(init_engine_profile_with_keys(dir, genesis)?.0)
+}
+
+pub(super) fn init_engine_profile_with_keys(
+    dir: &Path,
+    genesis: &mut Genesis,
+) -> io::Result<(signature::SignatureKeyPair, Vec<registrations::ValidatorKeys>)> {
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.replicated_state_v2_activation_height = Some(0);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    let (council, members) = registrations::register(genesis).unwrap();
+    init_with_genesis(dir.into(), "validator-0".into(), genesis.clone())?;
+    let validators = genesis
+        .validator_profile
+        .as_ref()
+        .unwrap()
+        .validators
+        .iter()
+        .zip(&members)
+        .map(|(member, (key, _, _))| ValidatorKeyRecord {
+            node_id: member.binding.validator_id.clone(),
+            algorithm_id: key.scheme.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&key.public_key),
+            private_key_hex: bytes_to_hex(&key.private_key),
+        })
+        .collect();
+    write_validator_key_file(
+        &dir.join(VALIDATOR_KEYS_FILE),
+        &ValidatorKeyFile { validators },
+    )?;
+    Ok((council, members))
 }
 
 /// Register before hashing genesis and retain the matching vote key for test blocks.
@@ -76,13 +117,13 @@ pub(super) fn approve_profile_batch(
     batch.profile_approval = Some(approval);
 }
 
-fn certify(dir: &Path, batch: &Path, kind: &str) -> PathBuf {
+pub(super) fn certify(dir: &Path, batch: &Path, kind: &str) -> PathBuf {
     super::genesis_external_lane_tests::release_path::signed_batch_certificate(
         dir, batch, "epoch", kind, &dir.join(VALIDATOR_KEYS_FILE),
     )
 }
 
-fn commit_control(dir: &Path, signed: &str) {
+pub(super) fn commit_control(dir: &Path, signed: &str) {
     submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
         data_dir: dir.to_owned(),
         signed_asset_transaction_json: signed.to_string(),
@@ -1722,7 +1763,7 @@ fn try_commit_fastlane_primary(
 /// One owned transfer order of `key`, signed by the owner and certified by a
 /// quorum of `keys`, valid at `window` (valid from, expires, closes).
 #[allow(clippy::too_many_arguments)]
-fn certified_transfer(
+pub(super) fn certified_transfer(
     committee: &FastPayRecoveryCommitteeV1,
     keys: &ValidatorKeyFile,
     key: &signature::SignatureKeyPair,
