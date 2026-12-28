@@ -26,8 +26,5 @@ sha2.workspace = true
 tempfile = "3"
 zeroize = { workspace = true }
 
-[dev-dependencies]
-rand_chacha = "0.3"
-
 [lints]
 workspace = true
