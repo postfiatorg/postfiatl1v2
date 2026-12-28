@@ -345,6 +345,30 @@ theorem other_gets_in (L : Life α) (W : Words L) (isCert : α → Bool) (closin
   obtain ⟨st, fi, h1, h2, h3⟩ := h hq
   exact ⟨_, st, fi, h1, h2, fun x hx => ahead_while_open (isCert := isCert) (hopen ▸ hx), h3⟩
 
+/-! ### One kind of other transactions in a block
+
+`stand` may ask what the block already holds, so the theorems above cover this rule. It changes
+nothing for the first entry of a block, and that is all they need. -/
+
+/-- `kind x = none` for certificates and words. The first other transaction in the block fixes
+the kind. -/
+def kindOk (kind : α → Option Nat) (acc : List α) (x : α) : Bool :=
+  match kind x, acc.findSome? kind with
+  | some a, some b => a == b
+  | _, _ => true
+/-- One turn with one kind for each block still takes `c` or an entry before it. -/
+theorem kind_turn_takes {ledger fits : List α → α → Bool} {kind : α → Option Nat} {c : α}
+    {l : List α} (one : ∀ x ∈ l, ledger [] x = true → fits [] x = true)
+    (can : ∃ x, (x = c ∧ c ∈ l ∨ x ∈ before c l) ∧ ledger [] x = true) :
+    ∃ y ∈ fill (fun acc x => ledger acc x && kindOk kind acc x) fits [] l,
+      y = c ∨ y ∈ before c l := by
+  have h0 : ∀ x, kindOk kind [] x = true := fun x => by
+    unfold kindOk; cases kind x <;> rfl
+  refine fill_takes (fun x hx h => one x hx ?_) ?_
+  · simpa [h0] using h
+  · obtain ⟨x, h1, h2⟩ := can
+    exact ⟨x, h1, by simp [h0, h2]⟩
+
 /-! ### The link to the model: the first certificate of an honest queue can stand -/
 
 /-- A word is an `other` entry here. -/

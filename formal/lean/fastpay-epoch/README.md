@@ -11,7 +11,7 @@ Model of `docs/specs/fastpay-v2.md`, sections 2 to 7. The SHA-256 of the text is
 | FPAY-12, 17, 22 | `working_state_exists`, `parents_come_first`, `oldest_can_stand`, `same_payments_same_coins` | Working |
 | FPAY-28 | `takes_back_only_unsettled` | Working |
 | FPAY-3, 14, 31, 32 | `conservation`, `never_more_out_than_in`, `fund_covers`, and the example of section 9 | Money |
-| FPAY-22 | `queue_never_grows_before`, `carried_out_gets_in` for certificates, `other_gets_in` for other transactions, `ahead_of_certificate`, `ahead_while_closing`, `certs_line`, `queue_can_go_on` | Queue |
+| FPAY-22 | `queue_never_grows_before`, `carried_out_gets_in` for certificates, `other_gets_in` for other transactions, `ahead_of_certificate`, `ahead_while_closing`, `certs_line`, `kind_turn_takes` for one kind of other transactions in a block, `queue_can_go_on` | Queue |
 | FPAY-20 | `block_proves_votes`, `replayed_has_no_rival` | Replay |
 | FPAY-11 | `certificate_stays_good` | Replay |
 | FPAY-25 to 27 | `closing_epoch_ends`, `epochs_go_on` | EpochEnd, RunExists |

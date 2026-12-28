@@ -29,6 +29,7 @@ import FastPayEpoch.RunExists
 #print axioms FastPayEpoch.closing_epoch_ends
 #print axioms FastPayEpoch.epochs_go_on
 #print axioms FastPayEpoch.other_gets_in
+#print axioms FastPayEpoch.kind_turn_takes
 #print axioms FastPayEpoch.ahead_while_closing
 #print axioms FastPayEpoch.block_proves_votes
 #print axioms FastPayEpoch.replayed_has_no_rival
