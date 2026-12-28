@@ -17,7 +17,7 @@ module.exports = async function fleetTest(t, options = {}) {
   const file = join(fs.mkdtempSync(join(tmpdir(), 'fastpay-reveal-')), 'box');
   const servers = [], fleet = [], held = new Set();
   const state = { fleet, file, held, ...payment, height: 10, accepts: roster.validators.length,
-    statuses: 0, fences: 0, decision: null, filings: [], applies: 0, compact: 15,
+    statuses: 0, fences: 0, decision: null, filings: [], submissions: [], applies: 0, compact: 15,
     redemption: null, recoveryStatus: 'open_or_unknown', policy: { max_validity_blocks: 10, max_recovery_blocks: 10 } };
   const stop = () => {
     state.router?.stopUpstreamRpc();
@@ -25,14 +25,18 @@ module.exports = async function fleetTest(t, options = {}) {
   };
   state.open = () => {
     stop();
-    state.box = new FastpayCertificateOutbox(file, { wal: options.wal ?? true, expireMarginBlocks: 16 });
+    state.box = new FastpayCertificateOutbox(file, { wal: options.wal ?? true, expireMarginBlocks: 16,
+      fleetSize: fleet.length });
     state.router = create({
       crypto, fs, net, FASTPAY_CERTIFY_ENABLED: true, FASTPAY_CERTIFICATE_FINALITY_ENABLED: true,
       fastpayCertificateOutbox: state.box, RPC_FLEET: fleet, RPC_FLEET_CONFIGURED: true,
-      TCP_TIMEOUT_MS: options.tcpTimeoutMs ?? 2500, FASTPAY_ROUTE_TIMEOUT_MS: 1000, FASTPAY_CERTIFICATE_RETRY_MS: 60_000,
+      ENABLE_UPSTREAM_KEEPALIVE: options.keepAlive,
+      FINALITY_CONNECTIONS_PER_VALIDATOR: options.connections,
+      TCP_TIMEOUT_MS: options.tcpTimeoutMs ?? 2500, FASTPAY_ROUTE_TIMEOUT_MS: 1000,
+      FASTPAY_CERTIFICATE_RETRY_MS: options.retryMs ?? 60_000,
       FASTPAY_FLEET_STATUS_CACHE_MS: 10000, FINALITY_METHODS: new Set(),
       // Tests advance simulated blocks without waiting a second.
-      FASTPAY_FRESH_HEIGHT_CACHE_MS: options.cacheMs ?? 0, FASTPAY_RECOVERY_ITEM_TIMEOUT_MS: 120,
+      FASTPAY_FRESH_HEIGHT_CACHE_MS: options.cacheMs ?? 0, FASTPAY_RECOVERY_ITEM_TIMEOUT_MS: options.itemMs ?? 120,
     });
   };
   t.after(() => {
@@ -43,11 +47,14 @@ module.exports = async function fleetTest(t, options = {}) {
   });
   for (const [index, { validator_id }] of roster.validators.entries()) {
     const server = net.createServer(socket => {
+      // Restart can close the client with the slower validator's reply still in flight.
+      socket.on('error', error => assert.equal(error.code, 'ECONNRESET'));
       let line = '';
       socket.on('data', chunk => {
         line += chunk;
         if (!line.includes('\n')) return;
         const { id, method, params } = JSON.parse(line);
+        line = '';
         let result, error;
         if (state.silent === index) {
           held.add(socket);
@@ -82,19 +89,32 @@ module.exports = async function fleetTest(t, options = {}) {
           assert.deepEqual(Object.keys(params), ['fastlane_primary_json']);
           const filing = JSON.parse(params.fastlane_primary_json);
           state.filings.push(filing.operation);
+          state.submissions.push({ id, validator_id, json: params.fastlane_primary_json });
+          if (state.dropFiling === index) return socket.destroy();
           if (state.hang === filing.operation.certificate?.certificate.order.recovery.lock_id && state.hang) {
             held.add(socket);
             return;
           }
-          if (state.refuse) error = { code: state.refuse };
+          if (state.refuseFiling === index) error = { code: 'rpc_finality_submit_failed' };
+          else if (state.refuse) error = { code: state.refuse };
           else {
             const tx_id = 'ab'.repeat(48);
             const code = state.code || 'fastpay_recovery_certificate_revealed';
             result = { tx_id, finality: { confirmed: true, receipt: { tx_id, accepted: true, code } } };
           }
         }
-        const respond = () => socket.end(JSON.stringify({ id, ok: !error, result, error }) + '\n');
-        if (method === 'owned_fence_status' && state.delayFence?.(index)) setTimeout(respond, 60);
+        const respond = () => {
+          const reply = JSON.stringify({ id, ok: !error, result, error }) + '\n';
+          if (options.keepAlive) socket.write(reply);
+          else socket.end(reply);
+        };
+        if (method === 'owned_apply_v3' && index === state.holdApply) {
+          held.add(socket);
+          state.releaseApply = respond;
+        } else if (method === 'mempool_submit_fastlane_primary_finality' && state.holdFilings) {
+          held.add(socket);
+          state.holdFilings.push(respond);
+        } else if (method === 'owned_fence_status' && state.delayFence?.(index)) setTimeout(respond, 60);
         else if (method === 'status' && index === state.slowStatus) setTimeout(respond, 60);
         else respond();
       });

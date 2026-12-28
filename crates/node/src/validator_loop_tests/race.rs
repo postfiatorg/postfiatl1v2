@@ -118,6 +118,17 @@ fn certify(
     nonce: u64,
     values: &[u64],
 ) -> OwnedTransferCertificateV3 {
+    certify_until(net, committee, input, nonce, values, 10)
+}
+
+fn certify_until(
+    net: &LoopTestNet,
+    committee: &FastPayRecoveryCommitteeV1,
+    input: OwnedObjectRef,
+    nonce: u64,
+    values: &[u64],
+    expiry: u64,
+) -> OwnedTransferCertificateV3 {
     let owner = ml_dsa_65_keygen_from_seed(&[80; 32]);
     let mut order = postfiat_types::OwnedTransferOrderV3 {
         domain: committee.certificate_domain(),
@@ -127,8 +138,8 @@ fn certify(
             committee_epoch: 1,
             lock_id: "00".repeat(48),
             valid_from_height: 1,
-            expires_at_height: 10,
-            recovery_closes_at_height: 20,
+            expires_at_height: expiry,
+            recovery_closes_at_height: expiry + 10,
         },
         inputs: vec![input],
         outputs: values
@@ -863,3 +874,6 @@ fn rolling_validator_payments() {
         epoch.elapsed()
     );
 }
+
+#[path = "fastpay_settlement.rs"]
+mod fastpay_settlement;

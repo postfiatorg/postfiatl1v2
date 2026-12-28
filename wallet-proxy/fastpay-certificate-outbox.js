@@ -17,10 +17,6 @@ const MAX_COMPLETED_CERTIFICATES = 1024;
 const MAX_ARCHIVED_CERTIFICATES = 1024;
 const COMPLETED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_OUTBOX_BYTES = 16 * 1024 * 1024;
-// Room one pending record may still need in the JSON form: a receipt of up to 12 KiB from each of at most 25
-// validators, held once as acknowledgements and once more in the terminal result, plus 64 KiB for validator ids,
-// the terminal result's own fields and its digest.
-const PENDING_RECEIPT_RESERVE_BYTES = 2 * 25 * 12 * 1024 + 64 * 1024;
 
 const WAL_HEADER = 'postfiat-fastpay-wal-v1\n';
 const MAX_WAL_BYTES = 4 * MAX_OUTBOX_BYTES;
@@ -270,6 +266,10 @@ class FastpayCertificateOutbox {
     }
     this.expireMarginBlocks = Number(margin);
     this.applyBatches = new Map();
+    // Reserve both copies of each possible signed receipt plus terminal metadata.
+    // Only configured endpoints can add receipts. Standalone tools assume the full fleet.
+    const seats = Number.isSafeInteger(options.fleetSize) && options.fleetSize > 0 ? options.fleetSize : 25;
+    this.receiptReserveBytes = 2 * Math.min(25, seats) * 12 * 1024 + 64 * 1024;
     this.wal = options.wal === true;
     this.compactBytes = options.compactBytes || 4 * 1024 * 1024;
     this.appendedBytes = 0;
@@ -652,7 +652,10 @@ class FastpayCertificateOutbox {
 
   // Sort and filter the timer queue without loading a window of witnesses.
   pendingWindows() {
-    return [...this.records.values()].map(record => ({ id: record.certificate_id, close: closingHeight(record) }));
+    return [...this.records.values()].map(record => ({
+      id: record.certificate_id, ...signedWindow(record),
+      awaitingClose: Boolean(record.reveal?.revealed && !record.reveal.contested),
+    }));
   }
 
   deliveredWindows() {
@@ -896,7 +899,8 @@ class FastpayCertificateOutbox {
 
   markAppliedBatch(certificateId, entries) {
     const before = this.records.get(certificateId);
-    if (!before) return null;
+    // Check at flush time too: a reply queued before the handoff may arrive after it.
+    if (!before || before.reveal) return null;
     const record = this.expand(before);
     const applied = new Set(record.applied_validators);
     const acknowledgements = new Map(record.apply_acknowledgements.map(ack => [ack.validator_id, ack]));
@@ -1139,7 +1143,7 @@ class FastpayCertificateOutbox {
       let pendingBytes = protectedBytes;
       for (const item of this.records.values()) {
         const actual = Buffer.byteLength(JSON.stringify(item)) + 1;
-        pendingBytes += actual + (item.witness ? 0 : PENDING_RECEIPT_RESERVE_BYTES);
+        pendingBytes += actual + (item.witness ? 0 : this.receiptReserveBytes);
       }
       if (pendingBytes > MAX_OUTBOX_BYTES) throw new Error('FastPay outbox pending byte budget exhausted');
     }
