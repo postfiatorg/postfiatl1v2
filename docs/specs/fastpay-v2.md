@@ -213,7 +213,7 @@ A block is the lasting record. Every node can replay it without having seen a vo
 3. all entries together have at most **2,000,000 bytes**, and
 4. all entries together need at most **4,096 units of signature work**. An ML-DSA signature counts 1 and an SLH-DSA signature 128.
 
-Both limits are settings of the epoch and part of the committee root. They may never be so small that the largest certificate does not fit into an empty block. All checks use the block and the ledger, and none uses a validator's working state. An order that already stands in a block cannot come again, because its coins are gone.
+Both limits are settings of the epoch and part of the committee root. They may never be so small that the largest certificate does not fit into an empty block. A certificate counts with its bytes from Appendix A, every other transaction with the bytes in which the block carries it. All checks use the block and the ledger, and none uses a validator's working state. An order that already stands in a block cannot come again, because its coins are gone.
 
 **What is kept for good.** The signatures on the block cover, for each certificate, one digest of the order with the owner's signature and one digest of the rest with the votes (Appendix A). Once the block is final, a validator may delete the votes. Order and owner's signature stay for good. Whoever replays an old block checks everything of FPAY-10 except the votes. For these it relies on the quorum that signed the block.
 
@@ -229,7 +229,7 @@ Both limits are settings of the epoch and part of the committee root. They may n
 2. Then comes **one queue** for certificates and all other transactions, in the order in which they reached this validator. A new entry always goes to the end. The order survives a restart.
 3. **While the epoch is closing,** all certificates in the queue come before all other transactions.
 4. The proposer goes on until the next entry would pass a limit of FPAY-20. That entry stays at the front for its next block.
-5. An entry that cannot stand in this block yet, such as a transaction whose predecessor is missing, is passed over and keeps its place. An entry leaves the queue when a committed block holds it or when it can never become valid. An entry that would not fit into an empty block is refused at the door.
+5. An entry that cannot stand in this block yet is passed over and keeps its place. This is so for a transaction whose predecessor is missing, and for one of another kind than this block holds. The first other transaction that can stand fixes the kind. An entry leaves the queue when a committed block holds it or when it can never become valid. An entry that would not fit into an empty block is refused at the door.
 
 A higher fee does not move an entry forward. Validators also send each other the certificates on their lists. The receiver treats them like certificates from a user. When a committed block arrives, a validator applies it to the ledger, strikes its certificates from the list and rebuilds the working state on top.
 
@@ -291,7 +291,7 @@ An order that had some votes under the old key when the change came may never re
 
 ## 8. Start, and questions to validators
 
-**FPAY-33. Start.** Governance names a height C and the settings of epoch 1 (Appendix A) with its reference price. Block C opens epoch 1 with the committee in force. From C on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect. Coins of issued assets go back to the account by an ordinary signed transaction. Blocks before C replay under the rules of their time.
+**FPAY-33. Start.** Governance names a height C and the settings of epoch 1 (Appendix A) with its reference price. Block C opens epoch 1 with the committee in force. From C on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect. The ledger holds no coin of an issued asset at C. This is counted before C is named, and from then on a deposit of such an asset is refused. Blocks before C replay under the rules of their time.
 
 **FPAY-34. What a validator answers.** Every validator answers these questions without a fee and without a change of its state. It answers from a finished copy of its state, so that no question holds up a block. An answer has at most 1,000,000 bytes and says where to go on. Whoever asks too often gets no answers for a while.
 
