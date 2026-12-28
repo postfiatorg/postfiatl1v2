@@ -185,6 +185,11 @@ fn keyed_commit_burns_a_direct_fastpay_fee_once() {
     }
 }
 
+#[test]
+fn fastpay_strict_votes_direct_apply_across_activation() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::StrictVotes));
+}
+
 /// Several instances hold one committed state with the owned objects in two
 /// equivalent orders. Three direct FastPay effects are pending, written to the
 /// journal under one of the orders. Every instance undoes them to the same parent root, builds the same
@@ -270,6 +275,8 @@ fn switch_with_fastpay_anchor_replays_through_checkpoint() {
 #[derive(Clone, Copy, PartialEq)]
 enum Anchor {
     Switch(u64),
+    /// A payment misses the last pre-activation block and is carried into activation.
+    StrictVotes,
     /// An empty transparent batch.
     Transparent,
     /// A governance batch scheduling a future everyday-key retirement.
@@ -336,6 +343,7 @@ fn exercise_epoch_mode(
     let first = root_dir.join("validator-0");
     let mut genesis = Genesis::new_with_validator_count("postfiat-epoch-test", 6);
     genesis.ordered_history_v2_activation_height = transactional.then_some(1);
+    genesis.heartbeat_block_activation_height = (anchor == Anchor::StrictVotes).then_some(1);
     genesis.governance_bft_quorum_v1_activation_height = deposit_only.then_some(3);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
     if keyed_fee.is_some() {
@@ -544,7 +552,7 @@ fn exercise_epoch_mode(
         fs::remove_dir_all(root_dir).unwrap();
         return;
     }
-    if keyed_fee.is_none() {
+    if keyed_fee.is_none() || anchor == Anchor::StrictVotes {
         let mut second_deposit = deposit_tx;
         let FastLanePrimaryOperationV1::OwnedDeposit { signed: extra } = &mut second_deposit.operation else { unreachable!() };
         extra.deposit.sequence += 1;
@@ -553,6 +561,11 @@ fn exercise_epoch_mode(
             &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1), &extra.deposit.signing_bytes().unwrap()).unwrap();
         let receipt = commit_fastlane_primary_for_test(&first, "second-deposit", second_deposit);
         assert!(receipt.accepted, "{receipt:?}");
+    }
+    if anchor == Anchor::StrictVotes {
+        exercise_strict_votes(&first, &genesis, &council, &committee, &keys, &key);
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
     }
     if let Anchor::Switch(file_at) = anchor {
         let store = NodeStore::new(&first);
@@ -1892,6 +1905,122 @@ pub(super) fn certified_transfer(
     };
     cert.canonicalize_votes();
     (signed, cert)
+}
+
+fn exercise_strict_votes(
+    dir: &Path,
+    genesis: &Genesis,
+    council: &signature::SignatureKeyPair,
+    committee: &FastPayRecoveryCommitteeV1,
+    keys: &ValidatorKeyFile,
+    owner: &signature::SignatureKeyPair,
+) {
+    use super::fastpay_vote_order::invalid_sixth_vote;
+
+    let store = NodeStore::new(dir);
+    let tip = store.read_chain_tip().unwrap().height + 1;
+    let h = tip + 2;
+    let validators = local_validator_ids(genesis.validator_count).unwrap();
+    let amendment = postfiat_consensus_cobalt::ratify_governance_amendment(
+        &cobalt_domain(genesis),
+        &EssentialSubsetConfig::all_of(validators.clone()),
+        GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
+        h as u32,
+        validators,
+    )
+    .unwrap();
+    let mut batch = build_governance_action_batch(genesis, vec![amendment], vec![]).unwrap();
+    let nonce = store.read_governance().unwrap().profile_governance_nonce + 1;
+    approve_profile_batch(genesis, council, &mut batch, nonce, tip);
+    let batch_file = dir.join("strict-votes.json");
+    atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: dir.into(),
+        certificate_file: Some(certify(dir, &batch_file, BATCH_KIND_GOVERNANCE)),
+        batch_file,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(
+        store
+            .read_governance()
+            .unwrap()
+            .fastpay_strict_votes_v1_activation_height(),
+        Some(h)
+    );
+    assert_eq!(store.read_chain_tip().unwrap().height, h - 2);
+
+    let ledger = store.read_ledger().unwrap();
+    let payment = |index: usize, expiry| {
+        let input = &ledger.owned_objects[index];
+        certified_transfer(
+            committee,
+            keys,
+            owner,
+            vec![OwnedObjectRef {
+                id: input.id.clone(),
+                version: input.version,
+            }],
+            vec![OwnedOutputSpec {
+                owner_pubkey_hex: input.owner_pubkey_hex.clone(),
+                asset: input.asset.clone(),
+                value: input.value - 1,
+            }],
+            1,
+            index as u64,
+            (tip, expiry, expiry + 2),
+        )
+        .1
+    };
+    let options = NodeOptions {
+        data_dir: dir.into(),
+    };
+    let apply = |cert| owned_apply_v3_typed(options.clone(), cert, "validator-0");
+    let batch_file = dir.join("heartbeat.batch.json");
+    let certify_next = || {
+        let height = store.read_chain_tip().unwrap().height + 1;
+        let batch = postfiat_mempool_dag::build_heartbeat_batch(&mempool_batch_domain(genesis), height)
+            .unwrap()
+            .batch;
+        atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+        certify(dir, &batch_file, BATCH_KIND_TRANSPARENT)
+    };
+    let commit = |certificate_file, height, expected| {
+        apply_batch(ApplyBatchOptions {
+            data_dir: dir.into(),
+            batch_file: batch_file.clone(),
+            certificate_file: Some(certificate_file),
+        })
+        .unwrap();
+        let blocks = store.read_blocks().unwrap();
+        let block = blocks.blocks.last().unwrap();
+        assert_eq!(block.header.height, height);
+        assert_eq!(block.fastpay_pre_state_effects.len(), 1);
+        assert_eq!(
+            block.fastpay_pre_state_effects[0].certificate,
+            Some(FastPayCertificateV1::Transfer(expected))
+        );
+    };
+
+    // The last eligible parent is h-2. Only h-1 can anchor this payment.
+    let early = invalid_sixth_vote(payment(0, h - 2));
+    apply(early.clone()).unwrap();
+    let pre_activation = certify_next();
+
+    // The block is already certified when the second payment arrives.
+    let before = read_fastpay_ledger(&store).unwrap();
+    for expiry in [h, h - 1] {
+        let error = apply(invalid_sixth_vote(payment(1, expiry))).unwrap_err();
+        assert!(error.to_string().contains("InvalidRecovery"), "{error}");
+        assert_eq!(read_fastpay_ledger(&store).unwrap(), before);
+    }
+    let valid = payment(1, h);
+    apply(valid.clone()).unwrap();
+    commit(pre_activation, h - 1, early);
+    // No resubmission. The next proposal must pick up the journaled certificate.
+    commit(certify_next(), h, valid);
+    assert!(verify_blocks(options).unwrap().verified);
+    crate::keyed_ledger::forget_test_parent(dir).unwrap();
 }
 
 fn recovery_reveal(cert: OwnedTransferCertificateV3) -> FastLanePrimaryTransactionV1 {

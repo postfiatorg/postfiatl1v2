@@ -72,6 +72,7 @@ fn check_recovery(mut ledger: LedgerState, cert: &OwnedTransferCertificateV3) ->
         policy: &policy,
         committee_epoch: 1,
         quorum: 5,
+        strict_votes: false,
         profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
     };
     let mut mirror = Mirror::new(&mut ledger)?;
