@@ -702,6 +702,27 @@ fn governed_vault_bridge_route_rejection(
     ledger: &LedgerState,
     block_height: u64,
 ) -> Option<Receipt> {
+    // Only ingress can be masked by a generic route-authority error.
+    // Let the executor handle NAV registrations after normal preflight.
+    if matches!(
+        transaction.unsigned.operation,
+        AssetTransactionOperation::VaultBridgeDepositPropose(_)
+            | AssetTransactionOperation::VaultBridgeReceiptSubmit(_)
+    ) && governance
+        .arbitrum_bridge_retirement_v1_activation_height()
+        .is_some_and(|height| block_height >= height)
+    {
+        if let Some((code, message)) = postfiat_execution::arbitrum_bridge_retirement_rejection(
+            ledger,
+            &transaction.unsigned.operation,
+        ) {
+            return Some(Receipt::rejected(
+                asset_transaction_tx_id(transaction),
+                code,
+                message,
+            ));
+        }
+    }
     let authority_height = governance.vault_bridge_route_authority_activation_height()?;
     if block_height < authority_height {
         return None;
@@ -1042,6 +1063,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
         .with_vault_bridge_deposit_liveness_v1_activation_height(
             governance.vault_bridge_deposit_liveness_v1_activation_height(),
         )
+        .with_arbitrum_bridge_retirement_v1_activation_height(
+            governance.arbitrum_bridge_retirement_v1_activation_height(),
+        )
         .with_pfusdc_arc_recovery_v1_activation_height(
             governance.pfusdc_arc_recovery_v1_activation_height(),
             governance.bridge_exit_root_activation_height(),
@@ -1138,6 +1162,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
         )
         .with_vault_bridge_deposit_liveness_v1_activation_height(
             governance.vault_bridge_deposit_liveness_v1_activation_height(),
+        )
+        .with_arbitrum_bridge_retirement_v1_activation_height(
+            governance.arbitrum_bridge_retirement_v1_activation_height(),
         )
         .with_pfusdc_arc_recovery_v1_activation_height(
             governance.pfusdc_arc_recovery_v1_activation_height(),
@@ -3251,6 +3278,22 @@ fn execute_governance_actions(
     }
     for activation in &batch.vault_bridge_route_profile_activations {
         let amendment = &activation.amendment;
+        // Covers both a new epoch and a bonded verifier update on an old one.
+        if governance
+            .arbitrum_bridge_retirement_v1_activation_height()
+            .is_some_and(|height| block_height >= height)
+            && postfiat_types::is_arbitrum_bridge(
+                &activation.profile.verifier_kind,
+                activation.profile.source_chain_id,
+            )
+        {
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                "arbitrum_bridge_route_retired",
+                "Arbitrum bridge route activation and verifier updates are retired",
+            ));
+            continue;
+        }
         let existing_profile = activation
             .profile
             .profile_hash()
@@ -4476,6 +4519,16 @@ pub(super) fn governance_amendment_lifecycle_rejection(
         }
     }
     if amendment.kind
+        == postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some((
+            "invalid_arbitrum_bridge_retirement_v1_activation_height",
+            "Arbitrum bridge retirement must be scheduled strictly after the amendment block"
+                .to_string(),
+        ));
+    }
+    if amendment.kind
         == postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
         && u64::from(amendment.value) <= block_height
     {
@@ -4794,6 +4847,12 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
         postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT => {
             governance
                 .vault_bridge_deposit_liveness_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
+        postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT => {
+            governance
+                .arbitrum_bridge_retirement_v1_activation_height()
                 .and_then(|height| u32::try_from(height).ok())
                 .unwrap_or(0)
         }

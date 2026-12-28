@@ -2138,6 +2138,175 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
     .is_err());
 }
 
+#[test]
+fn arbitrum_retirement_replays_signed_transactions_only_before_cutover() {
+    use AssetTransactionOperation as Op;
+    let genesis = fixture_genesis("postfiat-local");
+    let key = ml_dsa_65_keygen().unwrap();
+    let issuer = fixture_address(&key.public_key);
+    let asset = AssetDefinition::new(&genesis.chain_id, &issuer, "PFUSDC", 1, 6).unwrap();
+    let evidence = vault_bridge_evidence(10, "91");
+    let policy = "42".repeat(48);
+    let historical = AssetExecutionCompatibility::strict();
+    let scheduled = historical.with_arbitrum_bridge_retirement_v1_activation_height(Some(10));
+
+    for kind in [
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1,
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
+        NAV_PROFILE_VERIFIER_MULTI_FETCH,
+    ] {
+        let observer = kind == NAV_PROFILE_VERIFIER_MULTI_FETCH;
+        let mut ledger = LedgerState::new_with_assets(
+            vec![fixture_account(
+                issuer.clone(),
+                100_000,
+                Some(fixture_public(&key)),
+            )],
+            vec![asset.clone()],
+            vec![],
+        );
+        let register = NavProfileRegisterOperation {
+            registrant: issuer.clone(),
+            verifier_kind: kind.into(),
+            source_class: format!("vault_bridge:{}", evidence.source_domain()),
+            max_snapshot_age_blocks: 100,
+            max_epoch_gap_blocks: 100,
+            min_attestations: u64::from(observer),
+            bridge_observer_min_confirmations: u64::from(observer),
+            valuation_policy_hash: if observer {
+                policy.clone()
+            } else {
+                "42".repeat(32)
+            },
+            vault_bridge_route_policy_hash: policy.clone(),
+            sp1_program_vkey: if observer {
+                String::new()
+            } else {
+                format!("0x{}", "66".repeat(32))
+            },
+            sp1_proof_encoding: if observer {
+                String::new()
+            } else {
+                NAV_SP1_PROOF_ENCODING_GROTH16.into()
+            },
+            max_proof_bytes: 4096,
+            max_public_values_bytes: 16384,
+            challenge_window_blocks: 0,
+            settle_deadline_blocks: 0,
+            min_challenge_bond: 0,
+            tolerance_bp: 0,
+            public_values_schema: String::new(),
+            source_manifest_hash: String::new(),
+            valuation_unit_id: String::new(),
+            max_observation_span_blocks: 0,
+            allow_controlled_sources: false,
+        };
+        let binding = NavAssetRegisterOperation {
+            issuer: issuer.clone(),
+            asset_id: asset.asset_id.clone(),
+            reserve_operator: issuer.clone(),
+            proof_profile: register.to_profile().unwrap().profile_id,
+            valuation_unit: "SOURCE_UNIT".into(),
+            redemption_account: issuer.clone(),
+        };
+        let mut deposit = vault_bridge_stage1_propose_operation(
+            asset.asset_id.clone(),
+            policy.clone(),
+            evidence.clone(),
+        );
+        deposit.proposer = issuer.clone();
+        if !observer {
+            deposit.source_proof_kind = kind.into();
+            deposit.source_proof_bytes = vec![1];
+            deposit.source_public_values = vec![2];
+            deposit.source_proof_hash = postfiat_types::pfusdc_ingress_proof_hash_v1(&[1]);
+            deposit.source_public_values_hash =
+                postfiat_types::pfusdc_ingress_public_values_hash_v1(&[2]);
+        }
+        deposit.validate().unwrap();
+        for (seq, tx_kind, op, code) in [
+            (
+                1,
+                NAV_PROFILE_REGISTER_TRANSACTION_KIND,
+                Op::NavProfileRegister(register),
+                "arbitrum_bridge_profile_retired",
+            ),
+            (
+                2,
+                NAV_ASSET_REGISTER_TRANSACTION_KIND,
+                Op::NavAssetRegister(binding),
+                "arbitrum_bridge_asset_retired",
+            ),
+            (
+                3,
+                VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND,
+                Op::VaultBridgeDepositPropose(deposit),
+                "arbitrum_bridge_deposit_retired",
+            ),
+        ] {
+            let tx = signed_asset_transaction_with_minimum_fee(
+                &genesis, &ledger, &key, tx_kind, seq, op,
+            );
+            let mut trial = ledger.clone();
+            let rejected = execute_asset_transaction_with_compatibility(
+                &genesis, &mut trial, &tx, 10, scheduled,
+            );
+            assert_eq!(rejected.code, code, "{kind}: {rejected:?}");
+            assert!(!rejected.accepted);
+            assert_eq!(trial, ledger);
+
+            let mut replay = ledger.clone();
+            let old = execute_asset_transaction_with_compatibility(
+                &genesis,
+                &mut ledger,
+                &tx,
+                9,
+                historical,
+            );
+            let restored = execute_asset_transaction_with_replay_compatibility(
+                &genesis,
+                &mut replay,
+                &tx,
+                9,
+                scheduled,
+            );
+            // The observer deposit was admissible. Dummy SP1 bytes must still fail verification.
+            assert_eq!(old.accepted, seq < 3 || observer, "{kind}: {old:?}");
+            assert_ne!(old.code, code);
+            assert_eq!(
+                serde_json::to_vec(&(&ledger, old)).unwrap(),
+                serde_json::to_vec(&(replay, restored)).unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+fn arbitrum_retirement_covers_direct_receipts_and_leaves_arc_admission_alone() {
+    let evidence = vault_bridge_evidence(7, "31");
+    let receipt = AssetTransactionOperation::VaultBridgeReceiptSubmit(VaultBridgeReceiptSubmitOperation {
+        operator: "operator".into(),
+        asset_id: "ab".repeat(48),
+        source_domain: evidence.source_domain(),
+        source_asset: evidence.source_asset_ref(),
+        claim_type: VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT.into(),
+        amount_atoms: evidence.amount_atoms,
+        source_tx_or_attestation: evidence.source_tx_or_attestation(),
+        finality_ref: evidence.finality_ref(),
+        vault_id: evidence.vault_id(),
+        policy_hash: "42".repeat(48),
+        expires_at_height: 100,
+        bridge_deposit_evidence: Some(evidence),
+    });
+    let (_, ledger, arc) = arc_real_proof_propose_fixture();
+    assert_eq!(
+        arbitrum_bridge_retirement_rejection(&ledger, &receipt).unwrap().0,
+        "arbitrum_bridge_receipt_retired"
+    );
+    let proposal = AssetTransactionOperation::VaultBridgeDepositPropose(arc);
+    assert!(arbitrum_bridge_retirement_rejection(&ledger, &proposal).is_none());
+}
+
 /// The one live Arc deposit with a real Groth16 proof, ready to propose on a
 /// ledger whose Arc finality state is the governed bootstrap.
 pub(crate) fn arc_real_proof_propose_fixture(

@@ -91,6 +91,10 @@ pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
 /// same evidence. Unset keeps the historical rules.
 pub const GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT: &str =
     "vault_bridge_deposit_liveness_v1_activation_height";
+/// A one-way admission cutoff. Existing records retain their original
+/// identifiers and remain available to verification and settlement.
+pub const GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT: &str =
+    "arbitrum_bridge_retirement_v1_activation_height";
 pub const GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT: &str =
     "pfusdc_arc_recovery_v1_activation_height";
 /// Asset-Orchard ingress commitment binding gate (one-way, earliest committed
@@ -1257,6 +1261,17 @@ pub struct VaultBridgeRouteProfileActivationV1 {
     pub beacon_finality_bootstrap: Option<PfUsdcBeaconFinalityStateV1>,
 }
 
+pub const ARBITRUM_SEPOLIA_CHAIN_ID: u64 = 421_614;
+
+/// Historical proof kinds and the older observer routes both identify Arbitrum.
+/// These identifiers remain valid in wire formats and committed state.
+pub fn is_arbitrum_bridge(verifier_kind: &str, chain_id: u64) -> bool {
+    matches!(
+        verifier_kind,
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1 | NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1
+    ) || matches!(chain_id, ARBITRUM_ONE_CHAIN_ID | ARBITRUM_SEPOLIA_CHAIN_ID)
+}
+
 impl VaultBridgeRouteProfileActivationV1 {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(state) = self.beacon_finality_bootstrap.as_ref() {
@@ -2040,6 +2055,14 @@ impl GovernanceState {
         }
         let latest = latest
             .ok_or_else(|| "vault bridge route has no active governed profile".to_string())?;
+        // Never fall back to a superseded route. Pinned lifecycle lookups
+        // still use authorized_vault_bridge_route_profile.
+        if self.arbitrum_bridge_retirement_v1_activation_height()
+            .is_some_and(|height| current_height >= height)
+            && is_arbitrum_bridge(&latest.profile.verifier_kind, latest.profile.source_chain_id)
+        {
+            return Err("Arbitrum bridge retired".into());
+        }
         if current_height >= latest.profile.expires_at_height {
             return Err("latest vault bridge route profile is expired".to_string());
         }
@@ -2216,6 +2239,11 @@ impl GovernanceState {
             GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
         )
     }
+
+    pub fn arbitrum_bridge_retirement_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT)
+    }
+
     pub fn pfusdc_arc_recovery_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT)
     }
@@ -3972,6 +4000,36 @@ mod shielded_bridge_governance_tests {
             governance.replicated_state_v2_activation_height(),
             Some(500),
             "a later amendment must not postpone an already scheduled root transition"
+        );
+    }
+
+    #[test]
+    fn arbitrum_retirement_matches_proof_or_domain_and_never_revives_an_older_route() {
+        for kind in [
+            NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1,
+            NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
+        ] {
+            assert!(is_arbitrum_bridge(kind, ETHEREUM_MAINNET_CHAIN_ID));
+        }
+        assert!(is_arbitrum_bridge(NAV_PROFILE_VERIFIER_SP1_GROTH16, ARBITRUM_SEPOLIA_CHAIN_ID));
+        assert!(!is_arbitrum_bridge(NAV_PROFILE_VERIFIER_SP1_GROTH16, ETHEREUM_MAINNET_CHAIN_ID));
+        assert!(!is_arbitrum_bridge(NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1, 5_042_002));
+        assert!(!is_arbitrum_bridge(SOLANA_DEPOSIT_PROOF, 0));
+
+        let mut gov = GovernanceState::new(6);
+        gov.apply(amendment(GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT, 1));
+        let mut first = vault_route(1, 2);
+        first.source_chain_id = ETHEREUM_MAINNET_CHAIN_ID;
+        first.route_id = "ethereum-pfusdc".into();
+        activate_route(&mut gov, &first);
+        let last = vault_route(2, 3);
+        activate_route(&mut gov, &last);
+        gov.apply(amendment(GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT, 5));
+        let restored: GovernanceState = serde_json::from_slice(&serde_json::to_vec(&gov).unwrap()).unwrap();
+        assert_eq!(restored.active_vault_bridge_route_profile(&last.asset_id, 4).unwrap().profile, last);
+        assert_eq!(
+            restored.active_vault_bridge_route_profile(&last.asset_id, 5).unwrap_err(),
+            "Arbitrum bridge retired"
         );
     }
 

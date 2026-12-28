@@ -188,6 +188,7 @@ pub(super) fn route_ledger(route: &VaultBridgeRouteProfileV1) -> LedgerState {
     let receipt_proven = matches!(
         route.verifier_kind.as_str(),
         NAV_PROFILE_VERIFIER_SP1_GROTH16 | NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1
+            | postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1
             | postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1
     );
     let profile = NavProofProfile::new_with_bridge_observer_min_confirmations(
@@ -512,6 +513,98 @@ fn archived_governance_identity_accepts_only_the_pre_age_release_schema() {
         .cap_atoms += 1;
     verify_archived_governance_action_batch_id(&genesis, &batch)
         .expect_err("historical compatibility still rejects payload tampering");
+}
+
+#[test]
+fn arbitrum_retirement_blocks_late_routes_and_updates_without_erasing_pins() {
+    use postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT as RETIRE;
+
+    let mut scheduled = GovernanceState::new(1);
+    scheduled.apply(amendment(
+        GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+        1,
+        0,
+    ));
+    scheduled.apply(amendment(RETIRE, 3, 0));
+    scheduled.apply(amendment(RETIRE, 50, 0));
+    assert_eq!(
+        scheduled.arbitrum_bridge_retirement_v1_activation_height(),
+        Some(3)
+    );
+
+    for kind in [
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1,
+        postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
+    ] {
+        let mut profile = tier4_route(2);
+        profile.verifier_kind = kind.into();
+        let initial = route_ledger(&profile);
+        let activation = VaultBridgeRouteProfileActivationV1 {
+            schema: VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V1.into(),
+            amendment: amendment(&vault_bridge_route_amendment_kind(&profile).unwrap(), 1, 2),
+            tier4_finality_bootstrap: Some(tier4_state(&profile, &"01".repeat(32))),
+            profile: profile.clone(),
+            beacon_finality_bootstrap: None,
+            arc_finality_bootstrap: None,
+        };
+        activation.validate().unwrap();
+        let batch = GovernanceActionBatch::with_vault_bridge_route_profile_activation(
+            "arbitrum-retirement",
+            activation,
+        );
+        let run = |gov: &mut GovernanceState, ledger: &mut LedgerState, height, replay| {
+            crate::execution_actions::execute_governance_batch_with_replay(
+                gov,
+                Some(ledger),
+                None,
+                &batch,
+                height,
+                replay,
+                &[],
+                None,
+            )
+        };
+        let mut gov = scheduled.clone();
+        let mut ledger = initial.clone();
+        let receipts = run(&mut gov, &mut ledger, 2, false);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        let mut replay_gov = scheduled.clone();
+        let mut replay_ledger = initial.clone();
+        let replay = run(&mut replay_gov, &mut replay_ledger, 2, true);
+        assert_eq!(
+            serde_json::to_vec(&(&gov, &ledger, &receipts)).unwrap(),
+            serde_json::to_vec(&(replay_gov, replay_ledger, replay)).unwrap()
+        );
+        let hash = profile.profile_hash().unwrap();
+        assert!(gov
+            .active_vault_bridge_route_profile(&profile.asset_id, 2)
+            .is_ok());
+        assert!(gov
+            .active_vault_bridge_route_profile(&profile.asset_id, 3)
+            .is_err());
+        assert!(gov
+            .authorized_vault_bridge_route_profile(&profile.asset_id, &hash)
+            .is_ok());
+
+        for replay in [false, true] {
+            for (before, state) in [(&scheduled, &initial), (&gov, &ledger)] {
+                let mut after = before.clone();
+                let mut trial = state.clone();
+                let rejected = run(&mut after, &mut trial, 3, replay);
+                assert!(!rejected[0].accepted);
+                assert_eq!(rejected[0].code, "arbitrum_bridge_route_retired");
+                assert_eq!(&after, before);
+                assert_eq!(&trial, state);
+            }
+        }
+        let genesis = Genesis::new("postfiat-local");
+        let tx = deposit_transaction(&genesis, &profile);
+        let result = execute_route_candidate(&genesis, &gov, &mut ledger.clone(), tx, 3);
+        assert_eq!(result.code, "arbitrum_bridge_deposit_retired");
+    }
+    let observer = route(1, 3, "22");
+    let result = activate_route(&mut scheduled, &mut route_ledger(&observer), &observer);
+    assert_eq!(result.code, "arbitrum_bridge_route_retired");
 }
 
 #[test]

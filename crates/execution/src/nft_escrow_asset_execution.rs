@@ -954,6 +954,7 @@ pub struct AssetExecutionRules<'g> {
     /// Governance `vault_bridge_deposit_liveness_v1_activation_height`. `None`
     /// keeps the historical deposit-proposal rules.
     pub vault_bridge_deposit_liveness_v1_activation_height: Option<u64>,
+    pub arbitrum_bridge_retirement_v1_activation_height: Option<u64>,
     pub pfusdc_arc_recovery_v1_activation_height: Option<u64>,
     pub bridge_exit_root_activation_height: Option<u64>,
     /// Governance `orchard_ingress_binding_v1_activation_height`. `None` keeps
@@ -1139,6 +1140,7 @@ impl<'g> AssetExecutionRules<'g> {
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            arbitrum_bridge_retirement_v1_activation_height: None,
             pfusdc_arc_recovery_v1_activation_height: None,
             bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
@@ -1201,6 +1203,7 @@ impl<'g> AssetExecutionRules<'g> {
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            arbitrum_bridge_retirement_v1_activation_height: None,
             pfusdc_arc_recovery_v1_activation_height: None,
             bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
@@ -1263,6 +1266,7 @@ impl<'g> AssetExecutionRules<'g> {
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            arbitrum_bridge_retirement_v1_activation_height: None,
             pfusdc_arc_recovery_v1_activation_height: None,
             bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
@@ -1325,6 +1329,7 @@ impl<'g> AssetExecutionRules<'g> {
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            arbitrum_bridge_retirement_v1_activation_height: None,
             pfusdc_arc_recovery_v1_activation_height: None,
             bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
@@ -1387,6 +1392,7 @@ impl<'g> AssetExecutionRules<'g> {
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            arbitrum_bridge_retirement_v1_activation_height: None,
             pfusdc_arc_recovery_v1_activation_height: None,
             bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
@@ -1665,6 +1671,20 @@ impl<'g> AssetExecutionRules<'g> {
         self.vault_bridge_deposit_liveness_v1_activation_height = activation_height;
         self
     }
+
+    pub const fn with_arbitrum_bridge_retirement_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.arbitrum_bridge_retirement_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn arbitrum_bridge_retirement_v1_active(&self, block_height: u64) -> bool {
+        self.arbitrum_bridge_retirement_v1_activation_height
+            .is_some_and(|height| height > 0 && block_height >= height)
+    }
+
     pub const fn with_pfusdc_arc_recovery_v1_activation_height(
         mut self,
         activation_height: Option<u64>,
@@ -2027,6 +2047,77 @@ fn check_reserve_nav_floor(
     Ok(())
 }
 
+/// Apply only after the governed cutover. Node route admission runs before
+/// execution, so both paths must return the same code for a retired deposit.
+/// Existing deposits, bonded escrow resolution and withdrawals stay pinned.
+pub fn arbitrum_bridge_retirement_rejection(
+    ledger: &LedgerState,
+    operation: &AssetTransactionOperation,
+) -> Option<(&'static str, &'static str)> {
+    use postfiat_types::is_arbitrum_bridge;
+    use AssetTransactionOperation as Op;
+
+    let domain_chain = |domain: &str| {
+        let (prefix, rest) = domain.split_once(':')?;
+        if prefix != VAULT_BRIDGE_DEPOSIT_SOURCE_DOMAIN_PREFIX {
+            return None;
+        }
+        rest.split(':').next()?.parse::<u64>().ok()
+    };
+    let retired_profile = |kind: &str, class: &str| {
+        let chain = class
+            .strip_prefix(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX)
+            .and_then(domain_chain);
+        is_arbitrum_bridge(kind, chain.unwrap_or_default())
+    };
+    let retired_binding = |id: &str| {
+        ledger
+            .nav_proof_profile(id)
+            .is_some_and(|p| retired_profile(&p.verifier_kind, &p.source_class))
+    };
+    let retired_asset = |id: &str| {
+        ledger
+            .nav_asset(id)
+            .is_some_and(|asset| retired_binding(&asset.proof_profile))
+    };
+
+    match operation {
+        Op::NavProfileRegister(op) if retired_profile(&op.verifier_kind, &op.source_class) => {
+            Some((
+                "arbitrum_bridge_profile_retired",
+                "Arbitrum bridge profile registration is retired",
+            ))
+        }
+        Op::NavAssetRegister(op) if retired_binding(&op.proof_profile) => Some((
+            "arbitrum_bridge_asset_retired",
+            "Arbitrum bridge asset binding is retired",
+        )),
+        Op::VaultBridgeDepositPropose(op)
+            if is_arbitrum_bridge(&op.source_proof_kind, op.evidence.source_chain_id)
+                || retired_asset(&op.asset_id) =>
+        {
+            Some((
+                "arbitrum_bridge_deposit_retired",
+                "Arbitrum bridge deposit proposals are retired",
+            ))
+        }
+        Op::VaultBridgeReceiptSubmit(op)
+            if domain_chain(&op.source_domain).is_some_and(|id| is_arbitrum_bridge("", id))
+                || op
+                    .bridge_deposit_evidence
+                    .as_ref()
+                    .is_some_and(|e| is_arbitrum_bridge("", e.source_chain_id))
+                || retired_asset(&op.asset_id) =>
+        {
+            Some((
+                "arbitrum_bridge_receipt_retired",
+                "Arbitrum bridge receipt submission is retired",
+            ))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_asset_operation<'a>(
     genesis: &Genesis,
@@ -2043,6 +2134,11 @@ fn apply_asset_operation<'a>(
     let compatibility = compatibility.without_bridge_bindings();
     use AssetTransactionOperation as Op;
     let op = &transaction.unsigned.operation;
+    if compatibility.arbitrum_bridge_retirement_v1_active(block_height) {
+        if let Some((code, message)) = arbitrum_bridge_retirement_rejection(prior, op) {
+            return Err((code, message.into()));
+        }
+    }
     let nav_gate = genesis
         .navcoin_overlay_guardrails_v1_activation_height
         .or(compatibility.navcoin_overlay_guardrails_v1_activation_height)

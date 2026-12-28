@@ -514,7 +514,32 @@ python3 -B scripts/check-lean-formal-proofs --check-sources --strict-sources
 - The lane workflow builds two clean trees with Docker, compares bytes, derives the key and checks the record. Arc CI covers Arc ingress and egress for two named releases, including a native historical pfETH egress build. That job does not rebuild WETH ingress.
 - The inventory check reports **10 systems, 243 public fields, 123 source hashes** and `pfeth_ingress=source_changed_after_committed_build`. The check accepts this known drift in shared Ethereum guest source, so a passing result leaves the warning open.
 - Uniswap V1 records an ELF and key with no Groth16 proof generated. V2 has its own entry point and identity record. Neither record establishes a deployed contract.
-- Separate packages cover Arbitrum Nitro, Sepolia, older Solana ingress and Arc deposit, header sync and refund. Their presence establishes source scope only.
+- Separate packages cover Ethereum Sepolia, older Solana ingress and Arc deposit, header sync and refund. Their presence establishes source scope only.
+
+#### Arbitrum retirement
+
+The Nitro and bonded ingress guests and their capture and proving commands are retired.
+The wallet proxy and deposit CLI refuse new Arbitrum work. Historical verifier identifiers,
+public values, finality checkpoints and escrow records remain part of replay.
+The Ethereum and Arc contracts still use the legacy field name `arbitrumChainId` for the
+destination chain. Their bindings and the shared egress proof layout remain unchanged.
+
+Validators can schedule `arbitrum_bridge_retirement_v1_activation_height` with
+`postfiat-node ratify-arbitrum-bridge-retirement-v1-activation-height` and the usual
+signed governance process. The earliest committed positive value wins and must be
+strictly later than its inclusion block. Until then the historical rules apply.
+At and after that height, either Arbitrum SP1 kind or an Arbitrum One/Sepolia source
+(42161 or 421614) closes profile registration, asset binding, route activation and
+verifier updates, deposit proposals including renewals, and direct receipt submission.
+A retired latest route cannot expose an older route. Pinned settlement and existing
+bonded lifecycle verification remain available.
+
+Before cutover, reconcile the [legacy vault and claims](../runbooks/pfusdc-backing-headroom.md)
+against each deployed contract, including pending deposits, exits and bonded exposure.
+Resolve any outstanding proof requirements before retiring the old prover. Obtain
+founder approval separately for any custody change, withdrawal, drain or pause.
+The V2 pause also blocks proof withdrawals. A governance cutoff leaves EVM contracts
+and balances unchanged.
 
 ## 8. Open Gaps & Pre-Mainnet Promotion Gates
 
@@ -591,7 +616,7 @@ Paths refer to the baseline unless a dependency revision or version follows `@`.
 | §7.2 | PFT lane export | `programs/pft-lane-export/src/main.rs:13-27`<br>`programs/pft-lane-export/releases.json:1-6,608-669`<br>`programs/pft-lane-export/program-info.json:4-24`<br>`docs/handoffs/2026-12-11___dravlic__validator_3_started_677_merged_r9_install_note_604_cut_to_its_core.md:87-89` |
 | §7.3 | Build workflows and inventory | `.github/workflows/pft-lane-export-identity.yml:74-114,135-155`<br>`.github/workflows/arc-proof-identities.yml:28-30,54-81,84-110,135-142`<br>`scripts/test-proof-public-input-inventory:35-76,129-165,253-274,297-302`<br>`programs/pfeth-eth-mainnet-ingress/src/main.rs:5-12` |
 | §7.3 | Uniswap packages | `programs/pftl-uniswap-receipt/src/main.rs:11-25`<br>`programs/pftl-uniswap-receipt/program-info.json:3-21`<br>`programs/pftl-uniswap-receipt-v2/src/main.rs:5-10`<br>`programs/pftl-uniswap-receipt-v2/program-info.json:1-5` |
-| §7.3 | Other guests | `programs/pfusdc-ingress/src/lib.rs:367-417`<br>`programs/pfusdc-eth-ingress/src/lib.rs:286-299`<br>`programs/pfusdc-sol-ingress/src/main.rs:5-10`<br>`programs/pfusdc-arc-ingress/src/main.rs:4-11`<br>`programs/pfusdc-arc-ingress/src/header_sync.rs:3-9`<br>`programs/pfusdc-egress/src/arc_refund.rs:4-7` |
+| §7.3 | Other guests | `programs/pfusdc-eth-ingress/src/lib.rs:286-299`<br>`programs/pfusdc-sol-ingress/src/main.rs:5-10`<br>`programs/pfusdc-arc-ingress/src/main.rs:4-11`<br>`programs/pfusdc-arc-ingress/src/header_sync.rs:3-9`<br>`programs/pfusdc-egress/src/arc_refund.rs:4-7` |
 
 ## What a return certificate establishes
 

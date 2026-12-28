@@ -31,11 +31,6 @@ const ETH_STAGES = new Set([
     'capturing_state_proof', 'proving', 'verifying', 'growing_backed_cap',
     'claiming', 'accepted', 'failed',
 ]);
-const ARBITRUM_STAGES = new Set([
-    'queued', 'confirming_deposit', 'waiting_for_arbitrum_finality',
-    'capturing_state_proof', 'proving', 'verifying', 'growing_backed_cap',
-    'claiming', 'accepted', 'failed',
-]);
 // Deposit amounts are consensus u64 values. There is deliberately no smaller
 // operator-configurable or route-specific business cap: every amount the
 // protocol can represent must be relayable after the vault accepts it.
@@ -55,10 +50,6 @@ const ROUTE_PROFILES = new Map([
     ['ethereum-mainnet-usdc-v1', {
         source_chain_id: 1,
         source_proof_kind: 'sp1-ethereum-finality-v1',
-    }],
-    ['arbitrum-one-usdc-v1', {
-        source_chain_id: 42161,
-        source_proof_kind: 'sp1-arbitrum-bonded-v1',
     }],
 ]);
 
@@ -196,7 +187,6 @@ function normalizeRoute(raw) {
         && (programVkey === SEPOLIA_P0_PROGRAM_VKEY || manifestHash === SEPOLIA_P0_MANIFEST_HASH)) {
         throw new Error('Sepolia P0 verifier identity cannot authorize the Ethereum mainnet route');
     }
-    const ethereum = proofKind === 'sp1-ethereum-finality-v1';
     const driverBin = validatePinnedFile(
         driverBinRaw, String(raw.driver_sha256 || '').toLowerCase(), 'bridge driver',
     );
@@ -228,7 +218,7 @@ function normalizeRoute(raw) {
         readiness_sha256: String(raw.readiness_sha256 || raw.driver_sha256).toLowerCase(),
         pinned_files: pinnedFiles,
         cwd: path.resolve(String(raw.cwd || process.cwd())),
-        stages: ethereum ? ETH_STAGES : ARBITRUM_STAGES,
+        stages: ETH_STAGES,
         readiness_timeout_ms: positiveInteger(
             raw.readiness_timeout_ms, 60_000, 1_000, MAX_READINESS_TIMEOUT_MS,
             `bridge route ${routeId} readiness_timeout_ms`,

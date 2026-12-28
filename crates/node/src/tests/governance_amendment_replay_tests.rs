@@ -726,6 +726,10 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             KindSemantics::EarliestWins,
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,
         ),

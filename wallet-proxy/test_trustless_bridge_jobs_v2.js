@@ -62,27 +62,17 @@ const routeRows = [
         readiness_args: ['readiness', '--route', '{route_id}'],
         cwd: root,
     },
-    {
+];
+
+assert.throws(
+    () => normalizeRoute({
+        ...routeRows[0],
         route_id: 'arbitrum-one-usdc-v1',
         source_chain_id: 42161,
         source_proof_kind: 'sp1-arbitrum-bonded-v1',
-        program_vkey: `0x${'7b'.repeat(32)}`,
-        manifest_hash: '7c'.repeat(32),
-        route_profile_hash: '7d'.repeat(48),
-        asset_id: '7e'.repeat(48),
-        vault_address: `0x${'21'.repeat(20)}`,
-        vault_runtime_code_hash: `0x${'22'.repeat(32)}`,
-        token_address: `0x${'23'.repeat(20)}`,
-        token_runtime_code_hash: `0x${'24'.repeat(32)}`,
-        driver_bin: process.execPath,
-        driver_sha256: fileSha256(process.execPath),
-        driver_args: ['run-job', '--job-file', '{job_file}'],
-        readiness_bin: process.execPath,
-        readiness_sha256: fileSha256(process.execPath),
-        readiness_args: ['readiness', '--route', '{route_id}'],
-        cwd: root,
-    },
-];
+    }),
+    /unsupported trustless route\/chain\/proof binding/,
+);
 
 assert.throws(
     () => normalizeRoute({ ...routeRows[0], source_chain_id: 42161 }),
@@ -524,12 +514,14 @@ const bridge = create({}, {
 async function main() {
     await assertFailedReadinessRefreshesBeforeHealthyCacheExpiry();
     const ethReady = await bridge.refreshTrustlessBridgeReadiness('ethereum-mainnet-usdc-v1');
-    const arbReady = await bridge.refreshTrustlessBridgeReadiness('arbitrum-one-usdc-v1');
+    await assert.rejects(
+        () => bridge.refreshTrustlessBridgeReadiness('arbitrum-one-usdc-v1'),
+        (error) => error.code === 'unsupported_bridge_route',
+    );
     assert.strictEqual(ethReady.ready, true);
     assert.strictEqual(ethReady.execution_rpc_sources_reachable, 2);
-    assert.strictEqual(arbReady.ready, true);
     assert.ok(readinessCalls.includes('ethereum-mainnet-usdc-v1'));
-    assert.ok(readinessCalls.includes('arbitrum-one-usdc-v1'));
+    assert.ok(!readinessCalls.includes('arbitrum-one-usdc-v1'));
 
     const request = {
         route_id: 'ethereum-mainnet-usdc-v1',
@@ -624,9 +616,11 @@ async function main() {
         source_chain_id: 42161,
         idempotency_key: 'arb-deposit-1',
     };
-    const arb = await bridge.submitTrustlessBridgeJob(arbRequest);
-    assert.notStrictEqual(arb.job_id, expectedJobId, 'route and chain must domain-separate job IDs');
-    assert.strictEqual(spawns.at(-1).bin, process.execPath);
+    await assert.rejects(
+        () => bridge.submitTrustlessBridgeJob(arbRequest),
+        (error) => error.code === 'invalid_trustless_bridge_job',
+    );
+    assert.strictEqual(spawns.length, 2);
 
     const protocolMaximumRequest = {
         ...request,
