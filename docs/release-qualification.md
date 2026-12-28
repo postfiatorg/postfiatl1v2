@@ -34,7 +34,7 @@ and the closure-table check.
 | Workflow and trigger | What to inspect |
 |---|--- |
 | `rust-ci` on PRs and pushes to `main` | `check` runs fmt, locked workspace checks, keyed-ledger tests and Clippy with warnings denied. `release-node` builds the default binary, tests bundle generation and exercises opt-in accounts separately. `collection-dependency` uses nightly-2026-10-27. |
-| `rust-ci` test jobs | Read `test` together with `test-node-orchard`, `test-node-validator-loop`, `test-workspace`, `test-pq` and `test-pq-local-chain`. The workspace job checks test allocation. `seeded-fuzz-harness` runs 256 iterations. |
+| `rust-ci` test jobs | Read `test` together with `test-node-orchard`, `test-node-validator-loop` and `test-workspace`. The workspace job checks test allocation. `seeded-fuzz-harness` runs 256 iterations. |
 | `docs-build` on PRs and pushes to `main` | Python 3.12, hash-locked requirements, index, redaction, implementation boundary and link checks, strict MkDocs build and site upload. |
 | `product-security-ci` on PRs, pushes to `main` and dispatch | `public-tree-hygiene` checks tracked text, artifacts, runtime defaults, RPC policy, determinism, crypto, redaction, closure coverage and vectors. `rust-supply-chain` runs cargo-deny, Halo2 checks and SBOM comparison. |
 | Product regressions | `python-sdk` runs Python and ops tests including chain-watch. `wallet-and-proxy` tests the proxy and wallets. `open-reserve-proof-kit` tests, fuzzes and rebuilds reader and guest identities. |

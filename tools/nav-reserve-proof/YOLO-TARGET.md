@@ -110,6 +110,9 @@ The offline container qualification also requires explicit shared memory
 
 ## Qualification
 
+> The tests `guest_qualification`, `nitro_guest_qualification` and `proof_qualification` were
+> removed on 28 December 2026. Restore them from the history before a qualification.
+
 ```bash
 cargo test --locked --no-default-features -p reserve-proof-types
 YOLO_TARGET_GUEST_ELF="$ELF" YOLO_EXPECTED_ELF_SHA256="$APPROVED_ELF_SHA256" \

@@ -132,9 +132,9 @@ through `[patch.crates-io]`.
 | `cobalt_e1_harness` | `postfiat-cobalt-e1-harness` | Cross-checks both oracles against production Cobalt. | bin |
 | `cobalt_e2_harness` | `postfiat-cobalt-e2-harness` | Byzantine-validator campaign (E2). | bin |
 | `cobalt_e3_harness` | `postfiat-cobalt-e3-harness` | Adversarial durable-recovery campaign (E3). | bin |
-| `consensus_cobalt` | `postfiat-consensus-cobalt` | Cobalt: essential subsets, trust graphs, RBC/ABBA/MVBA, DABC ratification, validator-admission policy, cover extractor. | 24 examples (14 need `cobalt-unsafe-simulation`); test `genesis_registry_checker` |
-| `crypto_provider` | `postfiat-crypto-provider` | ML-DSA-65 wrappers over vendored `fips204`; signing contexts; SHA3-384 domain hashing; address derivation. | example `ml_dsa_budget`; features `mldsa-guest-acceleration`, `sp1-cycle-tracking` |
-| `ethereum-contracts` | — (Foundry) | Solidity 0.8.24 contracts: bridge vaults, PFTL finality and withdrawal verifiers, Uniswap primary market, mint controller, NAV guard. | 24 test files |
+| `consensus_cobalt` | `postfiat-consensus-cobalt` | Cobalt: essential subsets, trust graphs, RBC/ABBA/MVBA, DABC ratification, validator-admission policy, cover extractor. | 4 examples (one needs `cobalt-unsafe-simulation`) |
+| `crypto_provider` | `postfiat-crypto-provider` | ML-DSA-65 wrappers over vendored `fips204`; signing contexts; SHA3-384 domain hashing; address derivation. | features `mldsa-guest-acceleration`, `sp1-cycle-tracking` |
+| `ethereum-contracts` | — (Foundry) | Solidity 0.8.24 contracts: bridge vaults, PFTL finality and withdrawal verifiers, Uniswap primary market, mint controller, NAV guard. | 21 test files |
 | `execution` | `postfiat-execution` | Deterministic state transition and receipts: fees, reserve, transfers, `payment_v2`, issued assets, NAV, SP1 Groth16 verification. | — |
 | `fastpay-prototype` | `postfiat-fastpay-prototype` | Research prototype of FastPay owned-object payments with 2f+1 certificates. | `fastpay-m1-bench`, `fastpay-flow` |
 | `fastswap_model` | `postfiat-fastswap-model` | Explicit-state safety model of FastSwap v1. | `fastswap-model-check` |
@@ -143,11 +143,11 @@ through `[patch.crates-io]`.
 | `nav_reserve_protocol` | `postfiat-nav-reserve-protocol` | Host-side construction of NAV reserve packets and composite source roots. | — |
 | `network` | `postfiat-network` | Bounded validator networking, message framing, fault plans. | — |
 | `node` | `postfiat-node` | Validator node, RPC server, CLI, wallet flows, Orchard actions, Cobalt handoff, storage commit. | bins `postfiat-node` ([Cargo.toml:13-15](../../../crates/node/Cargo.toml)), `asset-orchard-local-service`, six `postfiat-cobalt-*` tools, `pftl_swapd`, `pftl_swapctl` and others; integration tests `atomic_swap_local_six`, `fastpay_default_rpc`, `fastswap_local_six`, `wallet_test_vector_redaction` |
-| `ordering_fast` | `postfiat-ordering-fast` | Quorum arithmetic, QC/TC primitives, Consensus v2 signer safety and certificates. | example `hotstuff_ordering_evidence` |
+| `ordering_fast` | `postfiat-ordering-fast` | Quorum arithmetic, QC/TC primitives, Consensus v2 signer safety and certificates. | — |
 | `pftl_uniswap_proofs` | `postfiat-pftl-uniswap-proofs` | Proof statement for finalized PFTL-to-Uniswap primary-mint receipts. | — |
 | `pfusdc_proofs` | `postfiat-pfusdc-proofs` | Tier-4 pfUSDC proof-statement verification. | — |
 | `privacy` | `postfiat-privacy` | Debug shielded-value semantics and the boundary to the proof adapter. | — |
-| `privacy_orchard` | `postfiat-privacy-orchard` | Orchard/Halo2 adapter and the Asset-Orchard circuits, notes, note encryption and pinned keys. | example `orchard_verification_budget` |
+| `privacy_orchard` | `postfiat-privacy-orchard` | Orchard/Halo2 adapter and the Asset-Orchard circuits, notes, note encryption and pinned keys. | — |
 | `proofs` | `postfiat-proofs` | Proof interfaces and verification policies; debug proof system flagged in the cryptography inventory. | — |
 | `rpc_sdk` | `postfiat-rpc-sdk` | Client RPC, response validation, wallet SDK (backup, identity, quote-bound signing). | `postfiat-rpc-sdk`, FastSwap tools; 11 integration tests |
 | `storage` | `postfiat-storage` | Persistence and replay storage (redb, keyed integrity). | `transactional_crash_fixture` |

@@ -25,6 +25,11 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 postfiat-types = { path = "../types", features = ["test-second-release"] }
+postfiat-mempool-dag = { path = "../mempool_dag" }
+
+[[example]]
+name = "cobalt_crash_restart"
+required-features = ["cobalt-unsafe-simulation"]
 
 [lints]
 workspace = true

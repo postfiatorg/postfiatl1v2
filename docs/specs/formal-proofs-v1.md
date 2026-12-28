@@ -158,15 +158,12 @@ cargo test --locked -p postfiat-execution --test lean_fee_schedule_v1_conformanc
 
 ### PFSH02 Round 34 sampler
 
-This comparison runs in the Mathlib job. Rust supplies three SHA-512
-outputs to the Lean decoder. The test compares the PFSH03 parameters, prefix
+The Rust test of this comparison, `lean_pfsh02_conformance`, was removed on
+28 December 2026 with the other tests of the PQ payments. In it, Rust supplied three SHA-512
+outputs to the Lean decoder. The test compared the PFSH03 parameters, prefix
 decision and all 52 ordered draws for a winning nonce and a one-bit mutation.
 A failed prefix must return 52 zeros. The test leaves hash computation in Rust.
 General verifier correspondence and the proposed PFSH04 relation remain open.
-
-```sh
-cargo test --locked --manifest-path tools/pft-binius-shielded-pq/rust-prover/Cargo.toml --test lean_pfsh02_conformance -- --nocapture
-```
 
 ## What PFSH02 proves about proximity
 
