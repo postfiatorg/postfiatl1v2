@@ -1,5 +1,7 @@
 # FastPay recovery committee vote verification pricing v1
 
+> **[FastPay v2](fastpay-v2.md) replaces this document.** It describes FastPay as it runs until version 2 starts.
+
 **Proposed consensus change and local admission policy for `postfiatl1v2@c845b0632`.** Source locations below refer to that snapshot. The rules, new declarations and acceptance tests are a specification. They have no effect on an unmodified validator.
 
 ## 1. Executive summary

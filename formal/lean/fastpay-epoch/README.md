@@ -1,0 +1,33 @@
+# FastPay with epochs: model and proofs
+
+Model of `docs/specs/fastpay-v2.md` (SHA-256 `b8d88d7b185b…`), sections 2 to 7.
+
+| Rules | Theorem | File |
+| --- | --- | --- |
+| FPAY-7, 9 | `no_two_certificates` | Safety |
+| FPAY-5, 20 | `no_coin_spent_twice`, `coin_leaves_only_by_certificate` | Safety |
+| FPAY-15, 26 to 28 | `settled_survives` | Safety |
+| FPAY-30 | `key_change_makes_no_second_certificate`, `replaced_key_is_dead`, `voted_key_counts` | Keys |
+| FPAY-12, 17, 22 | `working_state_exists`, `parents_come_first`, `oldest_can_stand`, `same_payments_same_coins` | Working |
+| FPAY-28 | `takes_back_only_unsettled` | Working |
+| FPAY-3, 14, 31, 32 | `conservation`, `never_more_out_than_in`, `fund_covers`, and the example of section 9 | Money |
+| FPAY-22 | `queue_never_grows_before`, `carried_out_gets_in` for certificates, `other_gets_in` for other transactions, `ahead_of_certificate`, `ahead_while_closing`, `certs_line`, `queue_can_go_on` | Queue |
+| FPAY-20 | `block_proves_votes`, `replayed_has_no_rival` | Replay |
+| FPAY-11 | `certificate_stays_good` | Replay |
+| FPAY-25 to 27 | `closing_epoch_ends`, `epochs_go_on` | EpochEnd, RunExists |
+| FPAY-18, 28 | `locks_fall`, `honest_order_settles`, `stuck_coin_example` | Free, Example |
+
+**How the model differs from the text.**
+
+- The history is a list of single entries, not of blocks. A validator can stop between any two of them. That allows more than the text does.
+- *Closing* may happen at any time. The Ready words (FPAY-24) are not in the model, so nothing is proved about when an epoch closes.
+- That block H + 1 holds nothing but the handover (FPAY-27) is not in the model. Any valid entry may follow the handover entry. The limits of a block (FPAY-20) are the condition `fits` in the queue model only.
+- Certificates may still enter after the q-th End word and before the handover entry. That too allows more than the text does.
+- Signatures are entries in lists that only their owner can add to. Digests do not collide. Agreement on blocks is assumed (A1 to A4).
+- Sums, fee, price and signature kind are one condition `good e o` that does not change within an epoch (FPAY-23). The money itself is a separate model (`Money`). The two are not joined by a theorem.
+- Coin IDs are given by a function `outs`. That two orders never make the same ID (FPAY-2) is not proved here.
+- The queue model puts Ready and End words first, and certificates before other transactions while the epoch is closing. `carried_out_gets_in` takes as conditions that the validator's turns keep coming, that the words are finitely many and each stands in one block only, and that the first certificate can stand. `other_gets_in` needs turns that keep coming while an epoch is open. `queue_can_go_on` proves the second one from the protocol model.
+
+- `closing_epoch_ends` is about endless runs. It assumes three things (`Run`), and nothing about faulty members. A validator that is honest in the running epoch learns every committed entry in the end. It gives its End word in the end if it may. An entry that an honest validator has to bring in, and that stays valid, gets into a block in the end. Entries of this kind are a certificate on its list, its End word and the handover. The third point is what `carried_out_gets_in` proves for the queue model, but no theorem joins the two models. `fairRun` shows that such runs exist. In that run epochs end again and again, but it holds no payments.
+
+**Not proved.** That the Ready words come and an epoch starts to close (FPAY-24), how long the closing takes, the bound V (FPAY-13), the price rule (FPAY-4), the wallet's checks (FPAY-16, 34), the formats (Appendix A). There is no comparison between this model and Rust yet, because the Rust code does not exist.

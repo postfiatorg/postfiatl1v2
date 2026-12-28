@@ -1,5 +1,7 @@
 # Cobalt Implementation
 
+> **[Cobalt](../specs/cobalt-v2.md) replaces this document** as the definition of the protocol. It is kept as history.
+
 ## Boundaries
 
 | Component | Source | Responsibility |
