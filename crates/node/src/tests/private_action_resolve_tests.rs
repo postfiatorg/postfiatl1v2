@@ -356,16 +356,13 @@
         fs::remove_dir_all(&fixture.data_dir).ok();
     }
 
-    #[test]
-    fn unknown_non_pq_inclusion_wins_over_64_block_expiry() {
-        let fixture = private_action_fixture("postfiat-private-action-unknown-inclusion-wins");
-        let (landed, landed_record) = stuck_private_action(&fixture, 3, 84);
-        apply_reserved_batch(&fixture.data_dir, &landed_record);
-        let faucet = read_transfer_key_file(&fixture.data_dir, None).unwrap();
-        let batch_file = fixture.data_dir.join("advance.batch.json");
-        for _ in 0..64 {
+    fn advance_private_action_chain(data_dir: &Path, blocks: u64) {
+        let _lease = NodeStore::new(data_dir).transactional_store_lease().unwrap();
+        let faucet = read_transfer_key_file(data_dir, None).unwrap();
+        let batch_file = data_dir.join("advance.batch.json");
+        for _ in 0..blocks {
             create_transfer_batch(BatchTransferOptions {
-                data_dir: fixture.data_dir.clone(),
+                data_dir: data_dir.to_path_buf(),
                 key_file: None,
                 to: faucet.address.clone(),
                 amount: 1,
@@ -373,13 +370,153 @@
             })
             .unwrap();
             let receipts = apply_batch(ApplyBatchOptions {
-                data_dir: fixture.data_dir.clone(),
+                data_dir: data_dir.to_path_buf(),
                 batch_file: batch_file.clone(),
                 certificate_file: None,
             })
             .unwrap();
             assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
         }
+    }
+
+    fn pending_swap_record(
+        label: &str,
+        height: u64,
+        state: PrivateActionState,
+    ) -> PrivateActionRecord {
+        let mut record = receipt_test_record(
+            label,
+            None,
+            None,
+            height,
+            "native:test-install",
+            serde_json::json!({"kind": "shielded_swap_v1", "swap_json": "{}"}),
+        );
+        record.state = state;
+        record
+    }
+
+    #[test]
+    fn unknown_private_action_release_on_transactional_store() {
+        let data_dir = active_transactional_store("postfiat-private-action-redb");
+        let disk = NodeStore::new(&data_dir);
+        let record = pending_swap_record(
+            "redb-expiry",
+            disk.read_chain_tip().unwrap().height,
+            PrivateActionState::Unknown,
+        );
+        PrivateActionAdmissionStore::open(&data_dir)
+            .unwrap()
+            .write(record)
+            .unwrap();
+        advance_private_action_chain(&data_dir, 64);
+        // No outer lease: the service must acquire its own before the commit lock.
+        assert!(disk.transactional_storage_active().unwrap());
+        let steps = private_action_service_step(&data_dir, |_| Ok(true), |_, _| {
+            panic!("unknown records must never be redispatched")
+        })
+        .unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].from, PrivateActionState::Unknown);
+        assert_eq!(steps[0].to, PrivateActionState::Abandoned);
+        assert_eq!(steps[0].code, "private_action_queue_expired");
+        fs::remove_dir_all(data_dir).ok();
+    }
+
+    #[test]
+    fn queued_non_pq_private_action_expires_at_64_blocks_without_dispatch() {
+        let fixture = private_action_fixture("postfiat-private-action-queued-expiry");
+        let dir = &fixture.data_dir;
+        let request = private_submit_request(&fixture, &private_ingress_action_json(&fixture, 3, 85));
+        let queued = private_action_submit(dir, &request).unwrap().record;
+        advance_private_action_chain(dir, 63);
+        let mut eligible = false;
+        let steps = private_action_service_step(
+            dir,
+            |height| {
+                assert_eq!(height, queued.received_height + 64);
+                eligible = true;
+                Ok(false)
+            },
+            |_, _| panic!("not the proposer"),
+        )
+        .unwrap();
+        assert!(eligible && steps.is_empty());
+
+        advance_private_action_chain(dir, 1);
+        let steps = private_action_service_step(dir, |_| Ok(true), |_, _| {
+            panic!("expired queued record must never dispatch")
+        })
+        .unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].from, PrivateActionState::Queued);
+        assert_eq!(steps[0].to, PrivateActionState::Abandoned);
+        assert_eq!(steps[0].code, "private_action_queue_expired");
+        let store = PrivateActionAdmissionStore::open(dir).unwrap();
+        let record = store.get(&request.intent_id).unwrap();
+        assert_eq!(record.dispatch_count, 0);
+        assert_eq!(record.outcome.as_ref().unwrap().message, "queue lifetime elapsed");
+        drop(store);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn private_action_expiry_requires_retained_history_since_receipt() {
+        let dir = unique_test_dir("postfiat-private-action-pruned");
+        init(InitOptions {
+            data_dir: dir.clone(),
+            chain_id: "postfiat-private-action-pruned".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        advance_private_action_chain(&dir, 1);
+        let proof = dir.join("handoff.json");
+        create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+            data_dir: dir.clone(),
+            from_height: 1,
+            to_height: 1,
+            archive_uri: None,
+            output_file: proof.clone(),
+            overwrite: false,
+        })
+        .unwrap();
+        let mut options = HistoryOptions::with_defaults(dir.clone());
+        options.retain_recent_blocks = 0;
+        options.minimum_replay_window_blocks = 0;
+        options.archive_handoff_file = Some(proof);
+        assert!(history_prune(options).unwrap().pruned);
+        advance_private_action_chain(&dir, 64);
+        let tip = NodeStore::new(&dir).read_chain_tip().unwrap();
+        assert_eq!((tip.history_base_height, tip.height), (1, 65));
+
+        let unknown = pending_swap_record("pruned-unknown", 0, PrivateActionState::Unknown);
+        let queued = pending_swap_record("pruned-queued", 0, PrivateActionState::Queued);
+        let retained = pending_swap_record("at-base", 1, PrivateActionState::Queued);
+        let mut store = PrivateActionAdmissionStore::open(&dir).unwrap();
+        for record in [&unknown, &queued, &retained] {
+            store.write(record.clone()).unwrap();
+        }
+        drop(store);
+        let steps = private_action_service_step(&dir, |_| Ok(true), |_, _| {
+            panic!("expired records must never dispatch")
+        })
+        .unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].intent_id, retained.intent_id);
+        assert_eq!(steps[0].code, "private_action_queue_expired");
+        let store = PrivateActionAdmissionStore::open(&dir).unwrap();
+        assert_eq!(store.get(&unknown.intent_id), Some(&unknown));
+        assert_eq!(store.get(&queued.intent_id), Some(&queued));
+        drop(store);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unknown_non_pq_inclusion_wins_over_64_block_expiry() {
+        let fixture = private_action_fixture("postfiat-private-action-unknown-inclusion-wins");
+        let (landed, landed_record) = stuck_private_action(&fixture, 3, 84);
+        advance_private_action_chain(&fixture.data_dir, 64);
         let disk = NodeStore::new(&fixture.data_dir);
         let tip = read_chain_tip_or_reconstruct_for_genesis(&disk, &fixture.genesis).unwrap();
         assert!(
@@ -389,6 +526,11 @@
             landed_record.received_height
         );
 
+        // Commit after the first scan missed the batch and expiry was selected.
+        // Only the inclusion re-check under the commit lock can now settle it.
+        private_action_admission::BEFORE_RELEASE_LOCK.set(Some(|dir, record| {
+            assert!(apply_reserved_batch(dir, record)[0].accepted);
+        }));
         let steps = private_action_service_step(&fixture.data_dir, |_| Ok(true), |_, _| {
             panic!("included batch settles without dispatch")
         })
