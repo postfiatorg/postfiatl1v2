@@ -105,10 +105,10 @@ The **reference price** is an amount in atoms for each unit, fixed for an epoch.
 | Member | Its quote |
 | --- | --- |
 | It has a Ready word for this very committee in the ledger | The one in that word |
-| It has none, but it is in the running committee and has named a quote in a Ready word that came into force since it last joined | The last such quote |
+| It has none, but it is in the running committee and has named a quote in a Ready word that came into force at or since it last joined | The last such quote |
 | Everybody else, also one that was away and comes back | The running price |
 
-The ledger keeps the quotes of the second kind beside the committee. A running price that only stood in for a missing quote is never kept as one.
+The ledger keeps each member's last quote from a Ready word that came into force, beside the committee. A running price that only stood in for a missing quote is never kept as one.
 
 *Why:* the fee pays for the work and for the room in blocks. The 128 units are what this chain already adds for an SLH-DSA signature in an ordinary transaction. The limit for signature work counts the same number (FPAY-20), so filling blocks with such orders costs nearly as much as filling them with ordinary ones. A quorum is willing to work at the price, and one member alone cannot push it up. Members earn nothing from it, because fees are burned. They still have a reason to quote well: they carry the cost of the load, and a price that is too low fills their blocks.
 
@@ -146,7 +146,7 @@ If a coin or the key number is not known yet, the answer is "missing" with its n
 
 ### 4.3 Carrying it out
 
-**FPAY-10. Checks on a certificate.** The checks are always the same, for a certificate from a user and for one in a block. They cover the chain fields, that the certificate's epoch is the running one and not later than the last epoch in the order, all votes, the owner's signature, the coins, the sums and the fee. Nothing is left out, also if the validator has carried out the same order before. The owner's key is the one whose number stands in the order, and it must be allowed in this epoch, with its kind (FPAY-30).
+**FPAY-10. Checks on a certificate.** The checks are always the same, for a certificate from a user and for one in a block. They cover the chain fields, that the certificate's epoch is the running one and not later than the last epoch in the order, that its committee root is that of the running committee, all votes, the owner's signature, the coins, the sums and the fee. Nothing is left out, also if the validator has carried out the same order before. Only the state differs in which coins and key are looked up: for a user the validator's working state, for a block the ledger and the certificates before it in the same block (FPAY-20). The owner's key is the one whose number stands in the order, and it must be allowed in this epoch, with its kind (FPAY-30).
 
 *Why:* a certificate with a wrong content is refused even if more than f members were faulty (SL 5.2). And all validators judge a block alike, whatever each has carried out itself (proved: `all_judge_alike`).
 
@@ -250,7 +250,7 @@ Both limits are settings of the epoch and part of the committee root. They may n
 
 A higher fee does not move an entry forward. Validators also send each other the certificates on their lists. The receiver treats them like certificates from a user. When a committed block arrives, a validator applies it to the ledger, strikes its certificates from the list and rebuilds the working state on top.
 
-*Why every carried-out certificate gets in:* take a certificate c that one honest validator has carried out. A finite number of entries stand before it. Later, only Ready and End words can come before it. Each member has at most one of each for one root, and the root changes only by a governance decision. So their number is limited as long as only finitely many such decisions fall into the wait. The certificates c depends on are before it or already in a block, because this validator carried them out first. So whenever a block of this validator is committed, either c is in it or at least one entry before c has gone. By A4 its turn keeps coming. One honest holder is enough. Other transactions get in by the same argument, if the validator's turns also keep coming while an epoch is open. Only a limited number of certificates can pass them during a closing. (Proved: `carried_out_gets_in`, `other_gets_in`.)
+*Why every carried-out certificate gets in:* take a certificate c that one honest validator has carried out. A finite number of entries stand before it. Later, only Ready and End words can come before it. Each member has at most one of each for one root, and the root changes only by a governance decision or when a signature kind is retired. So their number is limited as long as only finitely many such changes fall into the wait. The certificates c depends on are before it or already in a block, because this validator carried them out first. So whenever a block of this validator is committed, either c is in it or at least one entry before c has gone. By A4 its turn keeps coming. One honest holder is enough. Other transactions get in by the same argument, if the validator's turns also keep coming while an epoch is open. Only a limited number of certificates can pass them during a closing. (Proved: `carried_out_gets_in`, `other_gets_in`.)
 
 ## 6. The epoch and its end
 
@@ -318,7 +318,7 @@ An order that had some votes under the old key when the change came may never re
 max(22, ceil(B / 512) + price of each signature + 10)
 ```
 
-`B` is the size in bytes of the deposit with its signatures (Appendix A). An ML-DSA-87 signature costs 10 and an SLH-DSA signature 128. These are the numbers of the [fee schedule](fee-schedule-v1.md). It takes 129 for the two signatures of a guarded account. Here it is the sum, 138, so one rule fits all kinds of keys. For the limit of a block, a deposit counts like every other transaction (FPAY-20).
+`B` is the size in bytes of the deposit with its signatures (Appendix A). An ML-DSA-87 signature costs 10 and an SLH-DSA signature 128. These are the numbers of the [fee schedule](fee-schedule-v1.md). It takes 129 for the two signatures of a guarded account. Here it is the sum, 138, so one rule fits all kinds of keys. For the limit of a block, a deposit counts like every other transaction (FPAY-20). In the compact JSON of the block, the signed deposit is **one string**: the base64 of its bytes from Appendix A with its signatures, in the standard alphabet with padding (RFC 4648, section 4). A reader refuses any other way to write the same bytes.
 
 **FPAY-32. Exit.** An exit is an order whose receiver is an account balance (FP 4.3). It gets votes, a certificate and receipts like any payment. The block that holds the certificate credits the account, in the same step that spends the coins. The money is settled with five receipts and can be used from the account after that block. The spent coin is the proof that the exit was used, so no list of redeemed numbers is needed.
 
@@ -326,7 +326,7 @@ max(22, ceil(B / 512) + price of each signature + 10)
 
 ## 8. Start, and questions to validators
 
-**FPAY-33. Start.** Governance names a height C and the settings of epoch 1 (Appendix A) with its reference price. Block C opens epoch 1 with the committee in force. From C on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect. The ledger holds no coin of an issued asset at C. A decision that names C is invalid if the ledger holds such a coin at that moment, and from the block that records C on a deposit of such an asset is refused. Blocks before C replay under the rules of their time.
+**FPAY-33. Start.** Governance names a height C and the settings of epoch 1 (Appendix A) with its reference price. Block C opens epoch 1 with the committee in force and with these settings, but without every signature kind whose retirement height is C or lower. The root of epoch 1 is computed from that. From C on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect. The ledger holds no coin of an issued asset at C. A decision that names C is invalid if the ledger holds such a coin at that moment, and from the block that records C on a deposit of such an asset is refused. Blocks before C replay under the rules of their time.
 
 **FPAY-34. What a validator answers.** Every validator answers these questions without a fee and without a change of its state. It answers from a finished copy of its state, so that no question holds up a block. An answer has at most 1,000,000 bytes and says where to go on. Whoever asks too often gets no answers for a while.
 
@@ -463,7 +463,7 @@ Before the start, a shared test history has to run in the model and in Rust: two
 | **Receipt** `postfiat.fastpay.receipt.v2` | Chain. Order digest (48). Epoch (u64). Committee root (48). Result digest (48) | `SignedTransactionEffects` |
 | **Deposit** `postfiat.fastpay.deposit.v2` | Chain. Account (32). Key number (u64). Sequence number of the account (u64). Amount (u64). Fee (u64). `p` (u64). Last height at which it may stand in a block (u64) | authors' `FundingTransaction` |
 | **Committee** `postfiat.fastpay.committee.v2`, its digest is the root | Chain. Epoch (u64). Members: count (u8), then member ID (32) and public key (2,592) each, sorted by member ID. Digest of the settings (48) | `Committee` |
-| **Settings** `postfiat.fastpay.settings.v2` | Storage price (u64). V (u32). Largest block in bytes (u32). Largest signature work of a block (u32). The numbers 25, 512, 16 and 128 of FPAY-4 and 22, 10, 10 and 128 of FPAY-31: smallest fee, new coin, ML-DSA-87, SLH-DSA (u32 each). Accepted kinds of owner's signature: count (u8), then kind (u8: 1 ML-DSA-87, 2 SLH-DSA-SHAKE-256s) each, rising | `EpochStartConfiguration` |
+| **Settings** `postfiat.fastpay.settings.v2` | Storage price (u64). V (u32). Largest block in bytes (u32). Largest signature work of a block (u32). The numbers 25, 512, 16 and 128 of FPAY-4 and 22, 10, 10 and 128 of FPAY-31: smallest fee, new coin, ML-DSA-87, SLH-DSA (u32 each). The 512 holds for both. Accepted kinds of owner's signature: count (u8), then kind (u8: 1 ML-DSA-87, 2 SLH-DSA-SHAKE-256s) each, rising | `EpochStartConfiguration` |
 | **Ready** `postfiat.fastpay.ready.v2` | Chain. Next epoch (u64). Root of the next committee (48). Price quote (u64) | algorithm 5, `Ready` |
 | **End** `postfiat.fastpay.end.v2` | Chain. Epoch (u64). Committee root (48) | `EndOfPublish` |
 
