@@ -106,8 +106,13 @@ jobs:
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- keyed_commit_burns_a_recovery_confirmed_issued_transfer_fee
       - name: Recovery and direct FastPay receipts are pinned
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- recovery_and_direct_fastpay_receipts_are_pinned
-      - name: Governance receipt count on an engine chain without a root key
+      - name: Live and replay parity at registry activation on a root-key engine chain
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- live_and_replay_execution_parity_at_registry_activation
+      - name: Root-key engine mempool, vote-order, and compact-fence coverage
+        run: |
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- mempool_transfers_update_the_engine_tip_and_replay
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- tests::fastpay_vote_order::
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- fastpay_compact_fence_budget_and_two_node_restore
       - name: Admission cost and ordering improvement
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
       - name: FastPay root-profile limits and compact recovery filings
@@ -142,7 +147,7 @@ jobs:
       - name: Keyed ledger lock order
         run: |
           cargo test --locked -p postfiat-storage --features ledger-engine,admission-work-counts,block-work-counts,test-ledger-faults --lib -- cached_fence_read_and_committing_checkpoint_install_both_finish
-          cargo test --locked -p postfiat-node --features keyed-ledger --lib -- block_commit_checkpoint_install_and_fence_read_both_finish
+          cargo test --locked -p postfiat-node --features new-devnet-accounts --lib -- block_commit_checkpoint_install_and_fence_read_both_finish
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --features postfiat-state-engine/work-counts --locked -- -D warnings
 

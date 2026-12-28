@@ -876,6 +876,11 @@ pub fn finality_payload_commitment(
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<String> {
     let Some(hash) = genesis.root_account_hash else {
+        if genesis.ledger_engine_activation_height.is_some() {
+            return Err(invalid_data(
+                "ledger engine finality requires root_account_hash",
+            ));
+        }
         return Ok(payload.to_owned());
     };
     let fields = serde_json::to_vec(&(payload, receipts, effects)).map_err(io::Error::other)?;
@@ -981,6 +986,37 @@ mod tests {
         SnapshotExportOptions, SnapshotImportOptions, BLOCK_PROPOSAL_FILE_SCHEMA,
         VALIDATOR_KEYS_FILE, VALIDATOR_REGISTRY_FILE,
     };
+
+    #[test]
+    fn ledger_engine_finality_requires_root_hash_and_binds_each_receipt() {
+        let mut genesis = Genesis::new("finality-binding");
+        let payload = "ab".repeat(48);
+        let receipts = ["11".repeat(48), "22".repeat(48), "33".repeat(48)];
+        let commit =
+            |g: &Genesis, ids: &[String]| finality_payload_commitment(g, &payload, ids, &[]);
+        assert_eq!(commit(&genesis, &receipts).unwrap(), payload);
+
+        genesis.ledger_engine_activation_height = Some(1);
+        genesis.ledger_engine_row_version = Some(1);
+        genesis.ordered_history_v2_activation_height = Some(1);
+        assert_eq!(
+            commit(&genesis, &receipts).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(commit(&genesis, &[]).is_err());
+
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let expected = commit(&genesis, &receipts).unwrap();
+        for i in 0..receipts.len() {
+            let mut changed = receipts.clone();
+            changed[i] = "ff".repeat(48);
+            assert_ne!(commit(&genesis, &changed).unwrap(), expected);
+        }
+        assert_ne!(commit(&genesis, &receipts[..2]).unwrap(), expected);
+        let mut reordered = receipts;
+        reordered.swap(0, 1);
+        assert_ne!(commit(&genesis, &reordered).unwrap(), expected);
+    }
 
     fn unique_root() -> PathBuf {
         std::env::temp_dir().join(format!(

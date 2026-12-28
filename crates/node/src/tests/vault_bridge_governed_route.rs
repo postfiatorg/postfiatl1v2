@@ -1153,7 +1153,7 @@ fn governed_route_reads_transactional_ledger() {
     check_route_activation(transactional_route_genesis());
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn governed_route_reads_engine_without_ledger_blob() {
     let mut genesis = transactional_route_genesis();
@@ -1166,8 +1166,50 @@ fn check_route_activation(genesis: Genesis) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let data_dir = root.join("source");
-    lifecycle_queries::init_with_genesis(data_dir.clone(), "validator-0".into(), genesis.clone())
+    let engine = genesis.ledger_engine_activation_height.is_some();
+    #[cfg(feature = "new-devnet-accounts")]
+    let (genesis, credentials) = {
+        use postfiat_rpc_sdk::root_accounts::{
+            sign_control, Domain, EverydayBackup, Operation, RootBackup,
+        };
+        let mut genesis = genesis;
+        let credentials = engine.then(|| {
+            let council =
+                super::fastpay_account_epoch::init_engine_profile(&data_dir, &mut genesis).unwrap();
+            let faucet: RootBackup =
+                serde_json::from_slice(&fs::read(data_dir.join(FAUCET_KEY_FILE)).unwrap()).unwrap();
+            let domain = Domain {
+                chain_id: genesis.chain_id.clone(),
+                genesis: hex_to_bytes(&genesis_hash(&genesis))
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                chain_hash: genesis.root_account_hash.unwrap(),
+                protocol_version: genesis.protocol_version,
+            };
+            let day = EverydayBackup::generate().unwrap();
+            let consent = day.consent(&domain, faucet.address, 0).unwrap();
+            let signed =
+                sign_control(&faucet, &domain, Operation::Appoint(consent), 1, 0, 5000).unwrap();
+            super::fastpay_account_epoch::commit_control(
+                &data_dir,
+                std::str::from_utf8(&signed).unwrap(),
+            );
+            (faucet, day, domain, council)
+        });
+        (genesis, credentials)
+    };
+    if !engine {
+        lifecycle_queries::init_with_genesis(
+            data_dir.clone(),
+            "validator-0".into(),
+            genesis.clone(),
+        )
         .expect("initialize route state matrix");
+    }
+    let setup_height = 1 + u64::from(engine);
+    let authority_height = setup_height + 1;
+    let route_height = authority_height + 1;
     let store = NodeStore::new(&data_dir);
     let transactional = genesis.ordered_history_v2_activation_height.is_some();
     let certificate = |batch: &Path, label: &str, kind: &str| {
@@ -1181,21 +1223,47 @@ fn check_route_activation(genesis: Genesis) {
             )
         })
     };
-    let faucet = read_transfer_key_file(&data_dir, None).expect("route matrix faucet key");
+    let address = store.read_ledger().unwrap().accounts[0].address.clone();
+    let sign_asset = |ledger: &LedgerState, kind: &str, sequence, operation| {
+        #[cfg(feature = "new-devnet-accounts")]
+        if let Some((faucet, day, domain, _)) = &credentials {
+            use postfiat_rpc_sdk::root_accounts::{approve_business, sign_root_unsigned};
+            let mut tx = crate::storage_commit::quote_asset_for_scheme(
+                &genesis,
+                postfiat_types::root_accounts::EVERYDAY,
+                address.clone(),
+                5000,
+                sequence + 1,
+                operation,
+            )
+            .unwrap()
+            .unsigned;
+            approve_business(day, &mut tx, 1).unwrap();
+            return serde_json::from_slice(&sign_root_unsigned(faucet, domain, tx).unwrap())
+                .unwrap();
+        }
+        let faucet = read_transfer_key_file(&data_dir, None).unwrap();
+        signed_asset_transaction_for_test(
+            &genesis,
+            ledger,
+            &address,
+            &faucet.public_key_hex,
+            &faucet.private_key_hex,
+            kind,
+            sequence,
+            operation,
+        )
+    };
     let asset_code = "pfUSDC-route-matrix";
     let asset_version = 1;
-    let asset_id = postfiat_types::issued_asset_id(
-        &genesis.chain_id,
-        &faucet.address,
-        asset_code,
-        asset_version,
-    )
-    .expect("route matrix asset id");
-    let mut profile = route(1, 3, "22");
+    let asset_id =
+        postfiat_types::issued_asset_id(&genesis.chain_id, &address, asset_code, asset_version)
+            .expect("route matrix asset id");
+    let mut profile = route(1, route_height, "22");
     profile.asset_id = asset_id.clone();
     let route_hash = profile.profile_hash().expect("route matrix profile hash");
     let nav_profile = NavProofProfile::new_with_bridge_observer_min_confirmations(
-        &faucet.address,
+        &address,
         profile.verifier_kind.clone(),
         format!("vault_bridge:{}", profile.source_domain()),
         profile.max_snapshot_age_blocks,
@@ -1217,16 +1285,12 @@ fn check_route_activation(genesis: Genesis) {
     .expect("bind route matrix policy");
 
     let mut setup_ledger = store.read_ledger().expect("route matrix initial ledger");
-    let create_asset = signed_asset_transaction_for_test(
-        &genesis,
+    let create_asset = sign_asset(
         &setup_ledger,
-        &faucet.address,
-        &faucet.public_key_hex,
-        &faucet.private_key_hex,
         ASSET_CREATE_TRANSACTION_KIND,
         1,
         AssetTransactionOperation::AssetCreate(AssetCreateOperation {
-            issuer: faucet.address.clone(),
+            issuer: address.clone(),
             code: asset_code.to_string(),
             version: asset_version,
             precision: 6,
@@ -1242,20 +1306,16 @@ fn check_route_activation(genesis: Genesis) {
             &genesis,
             &mut setup_ledger,
             &create_asset,
-            1,
+            setup_height,
         )
         .accepted
     );
-    let register_profile = signed_asset_transaction_for_test(
-        &genesis,
+    let register_profile = sign_asset(
         &setup_ledger,
-        &faucet.address,
-        &faucet.public_key_hex,
-        &faucet.private_key_hex,
         NAV_PROFILE_REGISTER_TRANSACTION_KIND,
         2,
         AssetTransactionOperation::NavProfileRegister(NavProfileRegisterOperation {
-            registrant: faucet.address.clone(),
+            registrant: address.clone(),
             verifier_kind: profile.verifier_kind.clone(),
             source_class: format!("vault_bridge:{}", profile.source_domain()),
             max_snapshot_age_blocks: profile.max_snapshot_age_blocks,
@@ -1284,25 +1344,21 @@ fn check_route_activation(genesis: Genesis) {
             &genesis,
             &mut setup_ledger,
             &register_profile,
-            1,
+            setup_height,
         )
         .accepted
     );
-    let register_asset = signed_asset_transaction_for_test(
-        &genesis,
+    let register_asset = sign_asset(
         &setup_ledger,
-        &faucet.address,
-        &faucet.public_key_hex,
-        &faucet.private_key_hex,
         NAV_ASSET_REGISTER_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::NavAssetRegister(NavAssetRegisterOperation {
-            issuer: faucet.address.clone(),
+            issuer: address.clone(),
             asset_id: asset_id.clone(),
-            reserve_operator: faucet.address.clone(),
+            reserve_operator: address.clone(),
             proof_profile: nav_profile.profile_id.clone(),
             valuation_unit: "USDC".to_string(),
-            redemption_account: faucet.address.clone(),
+            redemption_account: address.clone(),
         }),
     );
     assert!(
@@ -1310,7 +1366,7 @@ fn check_route_activation(genesis: Genesis) {
             &genesis,
             &mut setup_ledger,
             &register_asset,
-            1,
+            setup_height,
         )
         .accepted
     );
@@ -1344,23 +1400,45 @@ fn check_route_activation(genesis: Genesis) {
         validators: vec!["validator-0".to_string()],
         support: vec!["validator-0".to_string()],
         kind: GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT.to_string(),
-        value: 2,
+        value: authority_height as u32,
         activation_height: 0,
         veto_until_height: 0,
         paused: false,
         amendment_file: authority_amendment_file.clone(),
     })
     .expect("create route authority amendment");
-    let signed_authority =
-        sign_single_validator_amendment(&data_dir, &authority_amendment_file, 2, "authority");
     let authority_batch_file = root.join("authority.batch.json");
+    let authority = if engine {
+        authority_amendment_file
+    } else {
+        sign_single_validator_amendment(
+            &data_dir,
+            &authority_amendment_file,
+            authority_height,
+            "authority",
+        )
+    };
     create_governance_batch(GovernanceBatchOptions {
         data_dir: data_dir.clone(),
-        amendment_file: Some(signed_authority),
+        amendment_file: Some(authority),
         registry_update_file: None,
         batch_file: authority_batch_file.clone(),
     })
     .expect("build route authority batch");
+    #[cfg(feature = "new-devnet-accounts")]
+    let approve = |path: &Path, nonce, height| {
+        let mut batch: GovernanceActionBatch =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let council = &credentials.as_ref().unwrap().3;
+        super::fastpay_account_epoch::approve_profile_batch(
+            &genesis, council, &mut batch, nonce, height,
+        );
+        atomic_write(path, serde_json::to_vec(&batch).unwrap()).unwrap();
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    if engine {
+        approve(&authority_batch_file, 1, authority_height);
+    }
     let authority_receipts = apply_governance_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
         certificate_file: certificate(&authority_batch_file, "authority", BATCH_KIND_GOVERNANCE),
@@ -1372,7 +1450,7 @@ fn check_route_activation(genesis: Genesis) {
         data_dir: data_dir.clone(),
     })
     .expect("status before route activation");
-    assert_eq!(before_route.block_height, 2);
+    assert_eq!(before_route.block_height, authority_height);
     assert_eq!(store.transactional_storage_active().unwrap(), transactional);
     if transactional {
         let db = store.transactional_store().unwrap();
@@ -1401,7 +1479,7 @@ fn check_route_activation(genesis: Genesis) {
     );
     assert!(
         inactive.to_string().starts_with(&format!(
-            "vault_bridge_route_not_activated: vault bridge route not activated for asset {asset_id} at height 2:"
+            "vault_bridge_route_not_activated: vault bridge route not activated for asset {asset_id} at height {authority_height}:"
         )),
         "{inactive}"
     );
@@ -1438,20 +1516,26 @@ fn check_route_activation(genesis: Genesis) {
         batch_file: root.join("route.unsigned.batch.json"),
     })
     .expect("create route activation amendment");
-    let signed_route_amendment =
-        sign_single_validator_amendment(&data_dir, &route_amendment_file, 3, "route");
     let route_batch_file = root.join("route.signed.batch.json");
-    assemble_signed_vault_bridge_route_profile_governance(
-        SignedVaultBridgeRouteProfileGovernanceOptions {
-            data_dir: data_dir.clone(),
-            profile_file,
-            tier4_finality_bootstrap_file: None,
-            signed_amendment_file: signed_route_amendment,
-            proposal_slot: 3,
-            batch_file: route_batch_file.clone(),
-        },
-    )
-    .expect("assemble route activation batch");
+    if engine {
+        fs::copy(root.join("route.unsigned.batch.json"), &route_batch_file).unwrap();
+        #[cfg(feature = "new-devnet-accounts")]
+        approve(&route_batch_file, 2, route_height);
+    } else {
+        let signed_route_amendment =
+            sign_single_validator_amendment(&data_dir, &route_amendment_file, 3, "route");
+        assemble_signed_vault_bridge_route_profile_governance(
+            SignedVaultBridgeRouteProfileGovernanceOptions {
+                data_dir: data_dir.clone(),
+                profile_file,
+                tier4_finality_bootstrap_file: None,
+                signed_amendment_file: signed_route_amendment,
+                proposal_slot: 3,
+                batch_file: route_batch_file.clone(),
+            },
+        )
+        .expect("assemble route activation batch");
+    }
     let route_certificate_file = certificate(&route_batch_file, "route", BATCH_KIND_GOVERNANCE)
         .unwrap_or_else(|| {
             let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
@@ -1485,13 +1569,13 @@ fn check_route_activation(genesis: Genesis) {
         data_dir: data_dir.clone(),
     })
     .expect("status after route activation");
-    assert_eq!(after_route.block_height, 3);
+    assert_eq!(after_route.block_height, route_height);
     let active_route = vault_bridge_route(VaultBridgeRouteOptions {
         data_dir: data_dir.clone(),
         asset_id: asset_id.clone(),
     })
     .expect("discover active route after activation");
-    assert_eq!(active_route.current_height, 3);
+    assert_eq!(active_route.current_height, route_height);
     assert_eq!(active_route.profile, profile);
     assert_eq!(active_route.profile_hash, route_hash);
     assert_eq!(
@@ -1501,7 +1585,7 @@ fn check_route_activation(genesis: Genesis) {
     #[cfg(feature = "keyed-ledger")]
     if let Some(snapshot) = old_snapshot {
         let error = crate::keyed_ledger::runtime::parent_at_snapshot(&store, &genesis, &snapshot)
-            .expect_err("height-three ledger must not pair with height-two governance");
+            .expect_err("new ledger must not pair with stale governance");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
     if transactional {

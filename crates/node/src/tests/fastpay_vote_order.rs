@@ -219,20 +219,119 @@ fn fixture() -> io::Result<Fixture> {
 
 /// `transactional: false` keeps legacy JSON storage (no ordered history v2).
 fn fixture_with(transactional: bool) -> io::Result<Fixture> {
-    fixture_with_fee(transactional, 1)
+    #[cfg(feature = "new-devnet-accounts")]
+    if transactional {
+        return engine_fixture();
+    }
+    legacy_fixture(transactional, 1)
 }
 
-fn fixture_with_fee(transactional: bool, fee: u64) -> io::Result<Fixture> {
+#[cfg(feature = "new-devnet-accounts")]
+fn engine_fixture() -> io::Result<Fixture> {
+    use super::fastpay_compact_fences::{fund_inputs, install_committee};
+    use postfiat_crypto_provider::signature::sign;
+    use postfiat_execution::{owned_unwrap_v3_signing_bytes, OWNED_UNWRAP_CONTEXT_V3};
+    use root_accounts::{everyday_lane_context, EVERYDAY};
+
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("validator");
+    let mut genesis = Genesis::new_with_validator_count("vote-order", 6);
+    genesis.fastpay_recovery_v2_activation_height = Some(1);
+    genesis.fastpay_compact_recovery_activation_height = Some(1);
+    let council = super::fastpay_account_epoch::init_engine_profile(&dir, &mut genesis)?;
+    let store = NodeStore::new(&dir);
+    let keys = read_validator_key_file(&dir.join(VALIDATOR_KEYS_FILE))?;
+    let committee = install_committee(&dir, &keys, &genesis, &council)?;
+    let owner = fund_inputs(&dir, &genesis, 2, 101)?;
+    let parent = store.read_ledger()?;
+    let height = store.read_chain_tip()?.height;
+    let payment = |input: &OwnedObject, nonce| {
+        super::fastpay_account_epoch::certified_transfer(
+            &committee,
+            &keys,
+            &owner,
+            vec![OwnedObjectRef {
+                id: input.id.clone(),
+                version: input.version,
+            }],
+            vec![OwnedOutputSpec {
+                owner_pubkey_hex: input.owner_pubkey_hex.clone(),
+                value: input.value - 1,
+                asset: input.asset.clone(),
+            }],
+            1,
+            nonce,
+            (height, height + 2, height + 4),
+        )
+        .1
+    };
+    let input = &parent.owned_objects[0];
+    let reversed = reversed_votes(payment(input, 1));
+    let other = payment(&parent.owned_objects[1], 3);
+    let mut order = OwnedUnwrapOrderV3 {
+        domain: reversed.order.domain.clone(),
+        recovery: reversed.order.recovery.clone(),
+        inputs: reversed.order.inputs.clone(),
+        to_address: input.owner_address.clone().unwrap(),
+        amount: input.value - 1,
+        fee: 1,
+        asset: input.asset.clone(),
+        nonce: 2,
+        memos: vec![],
+    };
+    order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&order);
+    let bytes = owned_unwrap_v3_signing_bytes(&order);
+    let reversed_unwrap = OwnedUnwrapCertificateV3 {
+        order,
+        owner_pubkey_hex: input.owner_pubkey_hex.clone(),
+        owner_signature_hex: bytes_to_hex(
+            &sign(
+                EVERYDAY,
+                &owner.private_key,
+                &everyday_lane_context(OWNED_UNWRAP_CONTEXT_V3, 1),
+                &bytes,
+            )
+            .unwrap(),
+        ),
+        votes: keys
+            .validators
+            .iter()
+            .take(committee.quorum)
+            .rev()
+            .map(|v| OwnedUnwrapVote {
+                validator_id: v.node_id.clone(),
+                signature_hex: bytes_to_hex(
+                    &sign(
+                        validator_profile::ACTIVE,
+                        &hex_to_bytes(&v.private_key_hex).unwrap(),
+                        OWNED_UNWRAP_CONTEXT_V3,
+                        &bytes,
+                    )
+                    .unwrap(),
+                ),
+            })
+            .collect(),
+    };
+    assert!(store.transactional_store()?.ledger()?.is_none());
+    Ok(Fixture {
+        _tmp: tmp,
+        dir,
+        store,
+        genesis,
+        reversed,
+        reversed_unwrap,
+        other,
+    })
+}
+
+fn legacy_fixture(transactional: bool, fee: u64) -> io::Result<Fixture> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("validator");
     let mut genesis = Genesis::new_with_validator_count("vote-order", 6);
     genesis.replicated_state_v2_activation_height = Some(1);
     genesis.ordered_history_v2_activation_height = transactional.then_some(1);
-    #[cfg(feature = "keyed-ledger")]
-    {
-        genesis.ledger_engine_activation_height = Some(1);
-        genesis.ledger_engine_row_version = Some(1);
-    }
+    // These archived V3 orders use legacy owner and committee keys even
+    // when the binary also supports root-account engine chains.
     genesis.fastpay_recovery_v2_activation_height = Some(1);
     init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone())?;
     let store = NodeStore::new(&dir);
@@ -453,6 +552,14 @@ fn certify_block(
     let batch_file = batch_file.to_path_buf();
     let keys = read_validator_key_file(&proposer.join(VALIDATOR_KEYS_FILE))?;
     let proposal_file = proposer.join("anchor.proposal.json");
+    #[cfg(feature = "new-devnet-accounts")]
+    if NodeStore::new(&proposer).read_genesis()?.validator_profile.is_some() {
+        let certificate = super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+            &proposer, &batch_file, "anchor", kind, &proposer.join(VALIDATOR_KEYS_FILE),
+        );
+        let proposal: BlockProposalFile = serde_json::from_slice(&fs::read(proposal_file)?)?;
+        return Ok((proposal.fastpay_pre_state_effects, certificate));
+    }
     let proposal = propose_batch(BatchProposalOptions {
         data_dir: proposer.clone(),
         verify_block_log: true,
@@ -578,6 +685,20 @@ fn bridge_batch(dir: &Path, name: &str) -> io::Result<PathBuf> {
 
 fn transfer_batch(dir: &Path, name: &str) -> io::Result<PathBuf> {
     let batch_file = dir.join(format!("{name}.batch.json"));
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let store = NodeStore::new(dir);
+        let genesis = store.read_genesis()?;
+        if genesis.validator_profile.is_some() {
+            let batch = super::replicated_state_activation::engine_transfer_batch(
+                &store,
+                &genesis,
+                &store.read_ledger()?,
+            );
+            write_batch_file(&batch_file, &batch)?;
+            return Ok(batch_file);
+        }
+    }
     create_transfer_batch(BatchTransferOptions {
         data_dir: dir.to_path_buf(),
         key_file: None,
@@ -594,12 +715,33 @@ fn apply_block(
     certificate_file: Option<&Path>,
     bridge: bool,
 ) -> io::Result<()> {
+    #[cfg(feature = "new-devnet-accounts")]
+    let generated = if certificate_file.is_none()
+        && NodeStore::new(dir)
+            .read_genesis()?
+            .validator_profile
+            .is_some()
+    {
+        Some(super::fastpay_account_epoch::certify(
+            dir,
+            batch_file,
+            BATCH_KIND_TRANSPARENT,
+        ))
+    } else {
+        None
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    let certificate_file = certificate_file.or(generated.as_deref());
     let options = ApplyBatchOptions {
         data_dir: dir.to_path_buf(),
         batch_file: batch_file.to_path_buf(),
         certificate_file: certificate_file.map(Path::to_path_buf),
     };
-    let receipts = if bridge { apply_bridge_batch(options)? } else { apply_batch(options)? };
+    let receipts = if bridge {
+        apply_bridge_batch(options)?
+    } else {
+        apply_batch(options)?
+    };
     assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
     Ok(())
 }
@@ -982,7 +1124,8 @@ fn fastpay_vote_order_forwarded_rebuild_uses_the_requested_effects() -> io::Resu
 
 #[test]
 fn fastpay_late_unwrap_through_governance_mempool_commit_and_replay() -> io::Result<()> {
-    let f = fixture()?;
+    // This scenario exercises legacy amendment signatures and text recovery filings.
+    let f = legacy_fixture(true, 1)?;
     let dir = &f.dir;
     let mut cert = f.reversed_unwrap;
     cert.canonicalize_votes();
@@ -1058,7 +1201,7 @@ fn fastpay_late_unwrap_through_governance_mempool_commit_and_replay() -> io::Res
 #[test]
 fn fastlane_primary_native_recovery_without_root_accounts_replays() -> io::Result<()> {
     use super::fastpay_payment_safety::commit_fastlane_primary_for_test;
-    let f = fixture_with_fee(true, 500)?;
+    let f = legacy_fixture(true, 500)?;
     let cert = sorted_votes(f.reversed);
     let close = cert.order.recovery.recovery_closes_at_height;
     let signed_order = FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
@@ -1105,7 +1248,7 @@ fn fastlane_primary_native_recovery_without_root_accounts_replays() -> io::Resul
 #[test]
 fn fastpay_history_preserves_each_output_asset_and_unwrap_asset() -> io::Result<()> {
     let fixture = fixture()?;
-    let (_, [mut effect, ..]) = local_and_variants(&fixture)?;
+    let (ledger, [mut effect, ..]) = local_and_variants(&fixture)?;
     let block = dummy_block_record(4);
     let asset = "a1".repeat(48);
     let Some(FastPayCertificateV1::Transfer(cert)) = &mut effect.certificate else {
@@ -1114,7 +1257,7 @@ fn fastpay_history_preserves_each_output_asset_and_unwrap_asset() -> io::Result<
     let mut issued = cert.order.outputs[0].clone();
     issued.asset = asset.clone();
     cert.order.outputs.push(issued);
-    let rows = account_tx_rows_for_fastpay_effect(None, &block, &effect, 0)?;
+    let rows = account_tx_rows_for_fastpay_effect(Some(&ledger), &block, &effect, 0)?;
     assert_eq!(rows[0].asset_id, None);
     assert_eq!(rows[1].asset_id.as_ref(), Some(&asset));
 
@@ -1122,7 +1265,7 @@ fn fastpay_history_preserves_each_output_asset_and_unwrap_asset() -> io::Result<
     unwrap.order.asset = asset.clone();
     effect.operation = FastPayOperationKindV1::Unwrap;
     effect.certificate = Some(FastPayCertificateV1::Unwrap(unwrap));
-    let rows = account_tx_rows_for_fastpay_effect(None, &block, &effect, 0)?;
+    let rows = account_tx_rows_for_fastpay_effect(Some(&ledger), &block, &effect, 0)?;
     assert_eq!(rows[0].asset_id, Some(asset));
     #[cfg(feature = "keyed-ledger")]
     crate::keyed_ledger::forget_test_parent(&fixture.dir)?;

@@ -100,6 +100,11 @@ opt-level = 3
 [profile.test.package.fips204]
 opt-level = 3
 
+# Registered engine fixtures sign the root and validator registrations before
+# exercising timed checkpoint and vote paths.
+[profile.test.package.fips205]
+opt-level = 3
+
 [profile.test.package.keccak]
 opt-level = 3
 
