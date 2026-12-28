@@ -39,6 +39,7 @@ test('vault relay carries the session proxy token outside the request body', asy
     assert.equal(captured[0].options.headers.Authorization, 'Bearer session-only-token');
     assert.equal(captured[0].options.headers['Idempotency-Key'], 'vault-relay:test');
     assert.doesNotMatch(captured[0].options.body, /session-only-token/);
+    assert.equal(captured[1].options.headers.Authorization, 'Bearer session-only-token');
     assert.match(captured[1].url, /^\/api\/bridge\/jobs\//);
     assert.equal(captured[1].options.method, undefined);
   } finally {

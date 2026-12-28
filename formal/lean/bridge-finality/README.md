@@ -1,13 +1,15 @@
 # Bridge finality: hand-written Lean 4 models
 
-This package holds three hand-written Lean 4 models of Post Fiat bridge logic, and
+This package holds hand-written Lean 4 models of Post Fiat bridge logic, and
 theorems about those models. It is **not** a verification of the Rust or Solidity
 code.
 
-- The models were written by hand from the source files named below, at commit
-  `cade001b`.
-- Nothing links a model to its source. If the code changes, these files do not
-  change or break.
+- Parts A–C (`VerifierV2.lean`, `ExportRefund.lean`, `SolanaBridge.lean`) were
+  originally written from `cade001b`. The verifier examples there are historical.
+- Part D (`OptionDSolanaAndGenesis.lean`) was written by hand from the post-Option D
+  hardening sources (`#571`, `#586`, `#608`) at commit `2d80c1a98`.
+- Wave A models and the differential oracle use the bridge sources at
+  `117110071`. The manifest also pins the Rust trace producers and both specs.
 - A green CI run means: the models build with no warnings; every declaration in
   every module was re-checked by the Lean 4.20.0 kernel through lean4checker
   `v4.20.0` (commit `aeaca0f1`), replaying the compiled `.olean` files; every
@@ -15,18 +17,38 @@ code.
   axioms (`propext`, `Classical.choice`, `Quot.sound`); and every theorem
   statement and transitively referenced package-local definition matches its
   SHA-256 fingerprint in `lean-check.toml`. The Lean toolchain's own library
-  (`Init`) is trusted, not replayed. It says nothing about whether the models
-  match the code.
+  (`Init`) is trusted, not replayed.
 
 Run the checks with `scripts/check-lean-formal-proofs` from the repository root.
 
+## Differential oracle
+
+Run `cargo test -p postfiat-execution --test lean_bridge_finality_conformance -- --nocapture`.
+The integration test runs two private Rust fixture producers under `cfg(test)`,
+exercises the public Arc and bridge ledger APIs, builds `bridge_finality_check`
+and sends it a trace via `--trace FILE`. Each row compares the modeled
+pre-state, action, outcome and post-state. Lean computes its own next state.
+Eight deliberate mismatches must fail at their exact rows.
+
+The projection uses fixed IDs for hashes and keys. It includes Solana receipts,
+exclusions, balances and NAV cap, retained Beacon headers, the complete Arc
+rotation table and pinned ordinary headers, and packet status and supply totals.
+Arc cases cover skipped heights, conflicting hashes and the 256-block age limit. Rust verifies real PoPs
+and trie proofs. The fixtures supply positive SP1 verification outcomes.
+Arc settlement accounting is a separate model beyond the traced finality API.
+
 ## What is modelled
 
-| File | Written from (commit `cade001b`) |
+| File | Written from |
 | --- | --- |
-| `BridgeFinality/VerifierV2.lean` | `crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol` (`constructor`, `verifyAndAccept`, `advanceCheckpoint`, `_requireAncestry`, `_advanceTipIfStrictlyGreater`, `_requireReceiptBindings`); `PFTLReceiptFinalityVerifierV1.sol` (`verifyAndAccept`, `_recordCheckpoint`) for one example |
-| `BridgeFinality/ExportRefund.lean` | `crates/bridge/src/lib.rs`; `crates/execution/src/nav_vault_asset_execution.rs` (`apply_pftl_uniswap_export_debit`, `_destination_consume`, `_refund_source`, `_return_import`); `crates/execution/src/pftl_uniswap_ethereum_verification.rs` (`verify_destination_consume`, `verify_source_refund`, `verify_return_import`); `crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol` (`consumeMintOnly`, `cancelExpiredPacket`, `burnForPftlReturn`) |
-| `BridgeFinality/SolanaBridge.lean` | `crates/types/src/solana_bridge.rs` (`SolanaLightClient::validate`, `slot_epoch`, `client_at`, `apply_verified_handoff`, `successor_from`); `crates/execution/src/solana_bridge.rs` (`apply_proof`, `credit_verified`) |
+| `BridgeFinality/GovernedIngress.lean` | Solana anchor admission, gross limits, expiry and refund gates |
+| `BridgeFinality/ExternalFinality.lean` | Arc era retention, proof admission and single-use accounting, Beacon updates and native MPT read gates |
+| `BridgeFinality/Conformance.lean` | Rust differential scenarios and exact trace comparison |
+| `BridgeFinality/CheckpointAuthority.lean` | Current `PFTLReceiptFinalityVerifierV2.sol` ancestry, checkpoint recording and replay checks at `db159c4e1` |
+| `BridgeFinality/VerifierV2.lean` | `crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol` (`constructor`, `verifyAndAccept`, `advanceCheckpoint`, `_requireAncestry`, `_advanceTipIfStrictlyGreater`, `_requireReceiptBindings`); `PFTLReceiptFinalityVerifierV1.sol` (`verifyAndAccept`, `_recordCheckpoint`) for one example (commit `cade001b`) |
+| `BridgeFinality/ExportRefund.lean` | `crates/bridge/src/lib.rs`; `crates/execution/src/nav_vault_asset_execution.rs` (`apply_pftl_uniswap_export_debit`, `_destination_consume`, `_refund_source`, `_return_import`); `crates/execution/src/pftl_uniswap_ethereum_verification.rs` (`verify_destination_consume`, `verify_source_refund`, `verify_return_import`); `crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol` (`consumeMintOnly`, `cancelExpiredPacket`, `burnForPftlReturn`) (commit `cade001b`) |
+| `BridgeFinality/SolanaBridge.lean` | `crates/types/src/solana_bridge.rs` (`SolanaLightClient::validate`, `slot_epoch`, `client_at`, `apply_verified_handoff`, `successor_from`); `crates/execution/src/solana_bridge.rs` (`apply_proof`, `credit_verified`) (commit `cade001b`) |
+| `BridgeFinality/OptionDSolanaAndGenesis.lean` | `#586`: `crates/pfusdc_proofs/src/lib.rs` (`authenticated_compact_vote_activation_height`), `crates/pftl_uniswap_proofs/src/lib.rs`, `crates/types/src/external_lane_egress_types.rs` (`Genesis::validated_hash`); `#608`: `crates/pfusdc_proofs/src/lib.rs` (`COMMITTEE_TRANSITION_PAYLOAD_KEYS`, `verify_committee_transition`); `#571`: `crates/types/src/root_accounts/address.rs` (`RootAddress::is_canonical`), `crates/types/src/solana_bridge.rs` (`SolanaDepositPublicValues::decode`), `crates/execution/src/solana_bridge.rs` (`credit_verified`), `crates/execution/src/issued_asset_ledger_helpers.rs` (`credit_bridge_hold`), `crates/execution/src/nft_escrow_asset_execution.rs` (`BridgeHoldClaim`, `BridgeHoldReturn`), `programs/pfusdc-sol-ingress/src/lib.rs`, `solana/pfusdc-vault/src/lib.rs` (commit `2d80c1a98`) |
 
 **Not covered at all:** the live B24 contracts under `ops/b24-replacement/contracts`.
 They are a different contract set.
@@ -35,16 +57,19 @@ They are a different contract set.
 
 - **The SP1 guests are sound.** `ProofSound` (Part A) and `HandoffProofSound`
   (Part C) are hypotheses, not results. The package does not check any guest.
+- **Genesis hash collision resistance** (Part D). `HashCollisionResistant hashGenesis`
+  is an explicit cryptographic hypothesis on `Genesis::validated_hash`.
 - **Ethereum event proofs are correct and final** (Part B). On BFT_CHECKPOINT
   routes L1 reads the Ethereum-side flags (`ethMinted`, `ethCancelled`,
   `ethReturnBurned`) directly. The checkpoint and receipt-proof code is not
-  modelled.
+  modelled. `allowUnverifiedReplay` denotes the effective bypass. It must be
+  false on hardened BFT routes even when the legacy replay option is set.
 - Hashes and addresses are natural numbers. Heights and amounts are unbounded
   `Nat`, not `uint64` / `uint256` / `u64`.
 
 ## Checks in the code that the models leave out
 
-**V2 verifier contract**
+**Historical V2 verifier contract**
 - `block.chainid` checks (constructor and per receipt).
 - `controller.code.length != 0`.
 - `wrappedToken.codehash == wrappedTokenRuntimeCodeHash` (constructor and per receipt).
@@ -84,6 +109,15 @@ They are a different contract set.
 - The live-path history insert uses a `historyEnabled` flag; Rust tests
   `!epoch_history.is_empty()`.
 
+**Option D Solana, `#586` genesis binding, and `#608` governance exclusivity (Part D)**
+- JSON serialization/deserialization (`serde_json`) is abstracted: raw key presence
+  is modeled directly via `rawSignedPayloadKeys`.
+- Asset-gate eligibility checks (`Allow`, `RouteToHold`, `AllowReturnOnly`) and
+  credit-count overflow (`u64::checked_add`) are abstracted as step constructors
+  over unbounded `Nat`.
+- Full Solana account lattice hashing and SP1 proof verification in
+  `programs/pfusdc-sol-ingress/src/lib.rs` are not modeled.
+
 ## Known limits of specific theorems
 
 - `solana_batch_fails_atomically_when_supply_exceeds_cap` is "atomic" only because
@@ -97,14 +131,19 @@ They are a different contract set.
   has no such log. (A model-only receipt counter and its theorem were removed.)
 - `l1_supply_conservation` is an L1 bookkeeping identity. It does not mention
   `ethTotalMinted` and does not rule out a double spend by itself.
-- The executable checks in `Main.lean` (`bridge_finality_check`) run the model
-  against itself on fixed inputs. They do not touch the Rust or Solidity code.
+- With no arguments, `bridge_finality_check` runs the original Lean examples.
 
 ## The theorems, by weight
 
-59 theorems in total. `lean-check.toml` lists all of them in these groups.
+The manifest pins 125 theorems. The 19 Wave A results are mapped in [bridge core §6.3](../../../docs/specs/bridge-core-v1.md#63-lean-4-proof-coverage-and-source-drift) and [Solana ingress §11](../../../docs/specs/pfusdc-solana-alpenglow-ingress-spec.md#11-formal-verification-boundary-and-regression-evidence). Eight cover changes through `db159c4e1`.
 
-**Results over every reachable state or trace (17).** These carry the real content,
+- `CheckpointAuthority.commit_spec` and the two replay lemmas cover committed calls after proof, packet and controller checks. They assume successful external verification.
+- `verified_refund_is_final_step` relates hardened, verified refunds to the accounting model. It checks finality, receipt height, event version and upgraded event fields. Authenticated history, event commitments and weighted signature verification are external.
+- The four bounded-history lemmas cover the 16-epoch lag, inclusive boundary, stale deposits and preservation of client authentication after pruning and handoff. Retaining the anchor does not authorize stale deposits.
+
+The original 98 theorems are grouped below.
+
+**Results over every reachable state, trace, or input domain (29).** These carry the real content,
 under the assumptions above.
 - Part A: `v2_inductive_committee_ancestry_soundness`, `v2_pinned_tip_is_canonical`
   (both assume `ProofSound`); `v2_tip_height_monotone`; `v2_no_receipt_replay`,
@@ -122,11 +161,25 @@ under the assumptions above.
 - Part C: `solana_no_duplicate_deposit_credit`,
   `solana_epoch_authenticated_validator_binding` (assumes `HandoffProofSound`),
   `solana_batch_cap_bound` (one call, by induction over the batch).
+- Part D:
+  - `#586`: `genesis_hash_binding_unique`, `activation_height_determined_by_genesis`,
+    `forged_activation_height_rejected`, `certificate_format_determined_by_committed_genesis`
+    (all under `HashCollisionResistant hashGenesis`).
+  - `#608`: `validator_update_rejects_extra_payload_fields`,
+    `only_single_registry_update_accepted`.
+  - `#571`: `pfsolrc2_recipient_roundtrip`,
+    `pfsolrc2_rejects_legacy_recipient_on_option_d_route`,
+    `legacy_route_rejects_option_d_journal`,
+    `bridge_hold_conservation` (over every reachable trace of deposits, claims,
+    and returns/burns), `bridge_hold_release_preserves_total`,
+    `bridge_hold_overclaim_rejected`.
 
-**One-step restatements of a guard (5).** Each follows from unfolding one function:
+**One-step restatements of a guard (8).** Each follows from unfolding one function:
 `v2_rejects_unauthenticated_committee`, `v2_non_advancing_does_not_record_checkpoint`,
 `v2_advanceCheckpoint_strictly_increases_tip`, `solana_single_receipt_cap_bound`,
-`solana_batch_fails_atomically_when_supply_exceeds_cap`.
+`solana_batch_fails_atomically_when_supply_exceeds_cap`,
+`authenticated_genesis_binds_fields`, `pfsolrc2_receipt_layout_disjoint_from_pfsolrc1`,
+`legacy_recipient_not_canonical_option_d`.
 
 **Worked examples (4).** One concrete trace each:
 - `v1_p0_01_forge_checkpoint_and_accept_unauthenticated_committee`: the V1 P0-01
@@ -139,19 +192,15 @@ under the assumptions above.
   and operator-attested, and the model has no operator, so the example says nothing
   about it.
 
-**Lemmas (33).** The rest: elimination lemmas, invariant init/step/reachable, and list
-sums.
+**Lemmas (57).** The rest: elimination lemmas, hex round-trip lemmas, hold list
+aggregation/pruning lemmas, invariant init/step/reachable, and list sums.
 
-## Hardening notes on the V2 contract
+## Historical V2 counterexamples
 
-Both are safe only under a property of the SP1 guest that this package does not check.
-
-- **A, issue #372.** `_advanceTipIfStrictlyGreater` overwrites
-  `canonicalCheckpointHeight[resulting]` without checking it is zero. Safe only if
-  the guest binds each checkpoint commitment to exactly one height.
-- **B, issue #373.** `verifyAndAccept` can advance the tip from an older canonical
-  checkpoint, not the current tip. Safe only if the guest guarantees a single linear
-  chain above the anchor.
+The original model permits a height overwrite (#372) and a new child of a retired
+tip (#373). In the current model, `commit_spec` proves that recorded heights and
+authorities are immutable. A new checkpoint must extend the tip. Distinct receipts
+may share an existing checkpoint with matching height and authority.
 
 ## The checker
 

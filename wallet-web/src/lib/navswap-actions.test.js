@@ -793,8 +793,10 @@ test('verifyNavswapPreparedAssetAction rejects custody key material in request p
 
 test('submitNavswapPreparedAssetAction verifies and submits exact reviewed operation', async () => {
   const request = allocateRequest();
+  const reviewedQuote = { operation: request.operation, minimum_fee: 1 };
   const calls = [];
   const txBuilder = {
+    requireAccepted: async (_kind, result) => result,
     async sendAssetTransfer(backupJson, source, fields) {
       calls.push([backupJson, source, fields]);
       return { txId: 'tx-navswap-action', receipt: { accepted: true } };
@@ -802,7 +804,7 @@ test('submitNavswapPreparedAssetAction verifies and submits exact reviewed opera
   };
 
   const result = await submitNavswapPreparedAssetAction({
-    request,
+    request, reviewedQuote,
     walletAddress: wallet,
     backupJson: 'backup-json',
     txBuilder,
@@ -810,13 +812,14 @@ test('submitNavswapPreparedAssetAction verifies and submits exact reviewed opera
 
   assert.equal(result.txId, 'tx-navswap-action');
   assert.equal(result.navswap_action.stage, 'nav_subscription_allocate');
-  assert.deepEqual(calls, [['backup-json', wallet, { operation: request.operation }]]);
+  assert.deepEqual(calls, [['backup-json', wallet, { operation: request.operation, reviewedQuote }]]);
 });
 
 test('submitNavswapPreparedAssetAction rejects expired quote before signing', async () => {
   const now = Date.now();
   let signed = false;
   const txBuilder = {
+    requireAccepted: async (_kind, result) => result,
     async sendAssetTransfer() {
       signed = true;
       return { txId: 'tx-should-not-sign' };
@@ -846,6 +849,7 @@ test('submitNavswapPreparedAssetActions verifies all actions before sequential s
   const calls = [];
   const progress = [];
   const txBuilder = {
+    requireAccepted: async (_kind, result) => result,
     async sendAssetTransfer(backupJson, source, fields) {
       calls.push([backupJson, source, fields.operation.operation]);
       return {
@@ -882,6 +886,7 @@ test('submitNavswapPreparedAssetActions verifies all actions before sequential s
 test('submitNavswapPreparedAssetActions rejects invalid batch before signing anything', async () => {
   const calls = [];
   const txBuilder = {
+    requireAccepted: async (_kind, result) => result,
     async sendAssetTransfer() {
       calls.push(['submit']);
       return { txId: 'should-not-submit' };
@@ -910,6 +915,7 @@ test('submitNavswapPreparedAssetActions rejects invalid batch before signing any
 
 test('submitNavswapPreparedAssetActions exposes partial results when a submit fails', async () => {
   const txBuilder = {
+    requireAccepted: async (_kind, result) => result,
     async sendAssetTransfer(backupJson, source, fields) {
       if (fields.operation.operation === 'vault_bridge_nav_subscription_allocate') {
         throw new Error('asset submit failed');
@@ -939,6 +945,7 @@ test('submitNavswapPreparedAssetActions exposes partial results when a submit fa
 
 test('submitNavswapPreparedAssetActions preserves string signer failures', async () => {
   const txBuilder = {
+    requireAccepted: async (_kind, result) => result,
     async sendAssetTransfer() {
       throw 'asset transaction chain_id mismatch';
     },

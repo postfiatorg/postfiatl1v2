@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Generate a source change in a disposable release tree. Review the diff before building.
+This is an exceptional coordinated fork. No manifest is loaded by a running validator.
+"""
+import json
+from pathlib import Path
+import re
+import sys
+
+if len(sys.argv) != 3:
+    sys.exit("usage: prepare-policy-recovery EXTRACTED_TREE PUBLIC_PINS.json")
+root = Path(sys.argv[1]) / "crates/node/src"
+pins = json.loads(Path(sys.argv[2]).read_text())
+height = pins["height"]
+digest = pins["genesis"]
+parent = pins["block"]
+updates = pins["replacements"]
+if (type(height) is not int or not 0 < height < 2**64-1
+        or not all(re.fullmatch("[0-9a-f]{96}", x) for x in (digest, parent))
+        or len(updates) != 2 or len({u["member"] for u in updates}) != 2
+        or len({u[k] for u in updates for k in ("old", "new")}) != 4):
+    sys.exit("require one finalized parent and two distinct replacement positions")
+rows = []
+for u in updates:
+    name, old, new = u["member"], u["old"], u["new"]
+    if (not re.fullmatch("[a-zA-Z0-9_-]{1,128}", name)
+            or not all(re.fullmatch("[0-9a-f]{5184}", key) for key in (old, new))):
+        sys.exit("invalid member or ML-DSA-87 public key")
+    rows.append(f'("{name}", "{old}", "{new}")')
+
+def patch(file, pattern, replacement):
+    path = root / file
+    before = path.read_text()
+    if before.count(pattern) != 1 or replacement in before:
+        sys.exit(f"review {file} for this source version")
+    path.write_text(before.replace(pattern, replacement))
+
+patch("cobalt_authority.rs", "    g.validator_profile\n        .as_ref()",
+      "    let mut epoch = g.validator_profile\n        .as_ref()")
+patch("cobalt_authority.rs", "        )\n}\n\n#[derive(Clone, Copy, serde::Serialize)]",
+      f'''        )?;
+    if height > {height} && genesis_hash(g) == "{digest}" {{
+        if epoch.scheme != postfiat_types::validator_profile::ACTIVE || !active(g, {height}) {{
+            return Err("unexpected recovery epoch".into());
+        }}
+        for (name, old, new) in [{", ".join(rows)}] {{
+            if epoch.members.iter().any(|m| m.vote_key == new) {{
+                return Err("duplicate replacement key".into());
+            }}
+            let member = epoch.members.iter_mut().find(|m| m.validator_id == name && m.vote_key == old)
+                .ok_or("incorrect recovery predecessor")?;
+            member.vote_key = new.into();
+        }}
+        epoch.number = epoch.number.checked_add(1).ok_or("epoch overflow")?;
+    }}
+    Ok(epoch)
+}}
+
+pub(crate) fn recovery_parent(genesis: &str, height: u64, parent: &str) -> io::Result<()> {{
+    if height == {height+1} && genesis == "{digest}" && parent != "{parent}" {{
+        return Err(invalid_data("wrong recovery checkpoint"));
+    }}
+    Ok(())
+}}
+
+#[derive(Clone, Copy, serde::Serialize)]''')
+hook = "    crate::cobalt_authority::recovery_parent(&genesis_hash(genesis), block.header.height, &block.header.parent_hash)?;\n"
+pattern = "    let expected_proposer =\n        leader_for_view(expected_validators,"
+patch("consensus_artifacts.rs", pattern, hook + pattern)
+pattern = "    if let Some(time_and_late_votes_root) = postfiat_types::block_time_and_late_votes_root_for(\n        proposal.block_time_ms,"
+patch("consensus_artifacts.rs", pattern, "    crate::cobalt_authority::recovery_parent(&proposal.genesis_hash, proposal.block_height, &proposal.parent_hash)?;\n" + pattern)
+pattern = "    if Some(height) != view.height().checked_add(1)"
+patch("keyed_ledger/certified.rs", pattern, hook.replace("genesis_hash(genesis)", "postfiat_execution::genesis_hash(genesis)") + pattern)

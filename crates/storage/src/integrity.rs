@@ -59,12 +59,33 @@ const HMAC_BLOCK_BYTES: usize = 104;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Node-local secret used to key every on-disk integrity tag.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IntegrityKey {
-    bytes: [u8; MAC_BYTES],
+    inner_pad: Sha3_384,
+    outer_pad: Sha3_384,
+}
+
+impl std::fmt::Debug for IntegrityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IntegrityKey([redacted])")
+    }
 }
 
 impl IntegrityKey {
+    fn new(bytes: [u8; MAC_BYTES]) -> Self {
+        let padded = |mask| {
+            let mut pad = [mask; HMAC_BLOCK_BYTES];
+            for (dst, byte) in pad.iter_mut().zip(bytes) {
+                *dst ^= byte;
+            }
+            Sha3_384::new_with_prefix(pad)
+        };
+        Self {
+            inner_pad: padded(0x36),
+            outer_pad: padded(0x5c),
+        }
+    }
+
     /// Load the node-local integrity key, creating it with `0600` perms on
     /// first use. Refuses keys that are group/world-accessible.
     pub fn load_or_create(data_dir: &Path) -> io::Result<Self> {
@@ -114,7 +135,20 @@ impl IntegrityKey {
 
     /// Keyed HMAC-SHA3-384 over `domain || 0x00 || payload`.
     pub fn mac(&self, domain: &[u8], payload: &[u8]) -> [u8; MAC_BYTES] {
-        hmac_sha3_384(&self.bytes, domain, payload)
+        self.mac_slices(domain, &[payload])
+    }
+
+    /// Authenticate concatenated slices without adding framing between them.
+    pub fn mac_slices(&self, domain: &[u8], parts: &[&[u8]]) -> [u8; MAC_BYTES] {
+        let mut inner = self.inner_pad.clone();
+        inner.update(domain);
+        inner.update([0]);
+        for part in parts {
+            inner.update(part);
+        }
+        let mut outer = self.outer_pad.clone();
+        outer.update(inner.finalize());
+        outer.finalize().into()
     }
 }
 
@@ -249,7 +283,7 @@ fn read_key_file(path: &Path) -> io::Result<Option<IntegrityKey>> {
             ),
         )
     })?;
-    Ok(Some(IntegrityKey { bytes }))
+    Ok(Some(IntegrityKey::new(bytes)))
 }
 
 fn create_key_file(path: &Path) -> io::Result<IntegrityKey> {
@@ -278,7 +312,7 @@ fn create_key_file(path: &Path) -> io::Result<IntegrityKey> {
     if let Some(parent) = path.parent() {
         fs::File::open(parent)?.sync_all()?;
     }
-    Ok(IntegrityKey { bytes })
+    Ok(IntegrityKey::new(bytes))
 }
 
 fn random_key_bytes() -> io::Result<[u8; MAC_BYTES]> {
@@ -291,6 +325,25 @@ fn random_key_bytes() -> io::Result<[u8; MAC_BYTES]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_mac_matches_original_hmac() {
+        let bytes = [0xa5; MAC_BYTES];
+        let key = IntegrityKey::new(bytes);
+        let long = [0x42; 3 * HMAC_BLOCK_BYTES + 5];
+        for parts in [
+            &[][..] as &[&[u8]],
+            &[b"one"],
+            &[b"a", b"", b"bc"],
+            &[&long[..103], &long[103..]],
+        ] {
+            let payload = parts.concat();
+            let expected = hmac_sha3_384(&bytes, b"domain", &payload);
+            assert_eq!(key.mac_slices(b"domain", parts), expected);
+            assert_eq!(key.mac(b"domain", &payload), expected);
+        }
+        assert_eq!(format!("{key:?}"), "IntegrityKey([redacted])");
+    }
 
     #[test]
     fn hmac_is_key_sensitive_and_domain_sensitive() {

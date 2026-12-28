@@ -290,6 +290,7 @@ structure LedgerState where
   ownedObjects : List OwnedObject
   reveals      : List RecoveryRevealV1
   fences       : List VersionFenceV1
+  mintFloor    : Option Nat := none
   burnedFees   : Nat := 0
   deriving Repr, DecidableEq
 

@@ -273,6 +273,16 @@ def evaluate_check(
     prev_last_alert = prev_state.get("last_alert", 0)
     if not _is_finite_number(prev_last_alert) or prev_last_alert < 0:
         prev_last_alert = 0
+    # Problem kinds named in an alert since the last healthy check. A state file
+    # without the key (older versions) keeps the old rule: nothing new alerts
+    # inside the cooldown.
+    prev_alerted_kinds = prev_state.get("alerted_kinds")
+    if isinstance(prev_alerted_kinds, list) and all(
+        isinstance(kind, str) for kind in prev_alerted_kinds
+    ):
+        prev_alerted_kinds = set(prev_alerted_kinds)
+    else:
+        prev_alerted_kinds = None
 
     clamped_prev_height_since = (
         min(prev_height_since, now) if prev_height_since is not None else None
@@ -319,9 +329,12 @@ def evaluate_check(
     threshold = heartbeat_seconds * stall_heartbeats if heartbeat_seconds > 0 else None
 
     problems = []
+    kinds = []
     if down:
         problems.append("not answering: " + "; ".join(down))
+        kinds.append("not-answering")
     if len(tips) > 1:
+        kinds.append("disagree")
         problems.append(
             "validators disagree: "
             + "; ".join(
@@ -337,6 +350,7 @@ def evaluate_check(
         and stalled_seconds >= threshold
     )
     if stalled:
+        kinds.append("stall")
         problems.append(
             f"no new block for {_format_seconds(stalled_seconds)} "
             f"(stuck at height {tracked_height}, threshold {_format_seconds(threshold)})"
@@ -351,6 +365,8 @@ def evaluate_check(
         new_state = {
             "bad_checks": 0,
             "last_alert": 0,
+            "alerted_kinds": [],
+            "kind_checks": {},
             "height": tracked_height,
             "height_since": height_since,
             "checked": now,
@@ -367,17 +383,38 @@ def evaluate_check(
             or (now - clamped_prev_last_alert) >= repeat_alert_seconds
         )
         should_alert = stalled or bad_checks >= bad_checks_before_alert
-        alert = should_alert and cooldown_elapsed
+        # Consecutive checks per kind, so a new kind inside the cooldown meets
+        # its own rule: a stall at once, not answering / disagree after
+        # `bad_checks_before_alert` checks of that kind in a row.
+        prev_kind_checks = prev_state.get("kind_checks")
+        if not isinstance(prev_kind_checks, dict):
+            prev_kind_checks = {}
+        kind_checks = {}
+        for kind in kinds:
+            count = prev_kind_checks.get(kind, 0)
+            kind_checks[kind] = (count if _is_int(count) and count > 0 else 0) + 1
+        new_kind_due = prev_alerted_kinds is not None and any(
+            kind not in prev_alerted_kinds
+            and (stalled if kind == "stall" else kind_checks[kind] >= bad_checks_before_alert)
+            for kind in kinds
+        )
+        # The cooldown limits repeats of kinds already alerted, not a new kind.
+        alert = should_alert and (cooldown_elapsed or new_kind_due)
         last_alert = now if alert else clamped_prev_last_alert
         exit_code = 1 if alert else 0
         new_state = {
             "bad_checks": bad_checks,
             "last_alert": last_alert,
+            "kind_checks": kind_checks,
             "height": tracked_height,
             "height_since": height_since,
             "checked": now,
             "problems": problems,
         }
+        if alert:
+            new_state["alerted_kinds"] = sorted((prev_alerted_kinds or set()) | set(kinds))
+        elif prev_alerted_kinds is not None:
+            new_state["alerted_kinds"] = sorted(prev_alerted_kinds)
         message = "Error: chain watch: " + " | ".join(problems)
 
     report = {

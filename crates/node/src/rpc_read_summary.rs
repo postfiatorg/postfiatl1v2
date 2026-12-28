@@ -34,6 +34,10 @@ pub(super) struct RpcReadSummaryV1 {
     validator_count: u32,
     validator_registry_update_count: u64,
     storage_commitment_activation_height: Option<u64>,
+    /// Required when read (`null` when unset): a summary written before this
+    /// field would read as unset, so it is not answered and the store is read.
+    #[serde(deserialize_with = "present_option")]
+    orchard_deposit_binding_v1_activation_height: Option<u64>,
     orchard_ingress_binding_v1_activation_height: Option<u64>,
     /// Required when read (`null` when unset): a summary written before this
     /// field would read as unset, so it is not answered and the store is read.
@@ -105,7 +109,7 @@ pub(super) fn write_rpc_read_summary(
                 "read summary over the size limit",
             ));
         }
-        postfiat_storage::atomic_write(&path, bytes)
+        postfiat_storage::atomic_write_nosync(&path, bytes)
     });
     if written.is_err() {
         let _ = std::fs::remove_file(&path);
@@ -156,10 +160,12 @@ fn build_rpc_read_summary(
         storage_commitment_activation_height: effective_storage_commitment_activation_height(
             genesis, governance,
         ),
+        orchard_deposit_binding_v1_activation_height:
+            postfiat_types::orchard_deposit_binding_v1_activation_height(genesis, governance),
         orchard_ingress_binding_v1_activation_height:
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
-        asset_orchard_sound_circuits_v1_activation_height: governance
-            .asset_orchard_sound_circuits_v1_activation_height(),
+        asset_orchard_sound_circuits_v1_activation_height:
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, governance),
         active_nav_profiles: active_nav_profile_statuses(ledger)?,
         // The registry this commit writes: `validator_registry.json` mirrors
         // it only after the commit, and a key rotation reaches the health
@@ -172,7 +178,7 @@ fn build_rpc_read_summary(
             committed_registry,
         ),
         fastpay_recovery_policy: ledger.fastpay_recovery_policy.clone(),
-        fastpay_recovery_committees: ledger.fastpay_recovery_committees.clone(),
+        fastpay_recovery_committees: ledger.fastpay_recovery_committees.to_vec(),
     })
 }
 
@@ -235,6 +241,7 @@ fn summary_with_pending_count(
         validator_count,
         validator_registry_update_count,
         storage_commitment_activation_height,
+        orchard_deposit_binding_v1_activation_height,
         orchard_ingress_binding_v1_activation_height,
         asset_orchard_sound_circuits_v1_activation_height,
         active_nav_profiles,
@@ -246,11 +253,13 @@ fn summary_with_pending_count(
     let state_root = meta.finalized_state_root.clone();
     let storage = transactional_storage_status_report(
         meta,
-        storage_commitment_version(storage_commitment_activation_height, block_height),
+        storage_commitment_version(&genesis, storage_commitment_activation_height, block_height),
         postfiat_storage::transactional::TransactionalWorkCounters::default(),
     );
     let report = status_report_from_parts(StatusReportParts {
         genesis: &genesis,
+        governance_orchard_deposit_binding_activation_height:
+            orchard_deposit_binding_v1_activation_height,
         governance_orchard_activation_height: orchard_ingress_binding_v1_activation_height,
         governance_sound_circuits_activation_height:
             asset_orchard_sound_circuits_v1_activation_height,

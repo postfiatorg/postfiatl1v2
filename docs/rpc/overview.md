@@ -4,6 +4,17 @@ PostFiat RPC is read-first for the controlled network. Write paths exist, but
 they are bounded and explicit because public write exposure changes abuse and
 operator-risk assumptions.
 
+## Testnet-1 read replicas
+
+As of [21 December](../status/chain-state-current.md), the six validators
+run `r15`. Verify each of the two read replicas separately after a rollout.
+Both must follow the restarted chain and maintain the [account history
+index](../runbooks/account-tx-index.md#testnet-1-read-replicas) for wallet
+activity. A current tip alone does not establish indexed history.
+
+The devnet-2 endpoints and snapshot below are historical. Verify the chain ID
+and full genesis hash before using any endpoint for testnet-1.
+
 ## Packaged profiles (reviewed 2026-11-30)
 
 The `v0.5.0-devnet2` source includes key-free private/public read replicas,
@@ -21,7 +32,7 @@ that import from the release after `v0.5.0-devnet2`. Pruned snapshot seeding
 remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
 Use [signed snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md),
 not a validator-directory copy with selected key files removed.
-The fresh [fleet read](../status/chain-state-current.md) queried validators,
+The November [fleet read](../status/chain-state-current.md) queried validators,
 not replicas: it does not establish replica uptime, latency or NFT-read
 performance. The profile contract's SLOs are targets, not results of that read.
 

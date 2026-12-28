@@ -219,8 +219,9 @@ def initialize(c, vault, mint, route):
 def deposit(c, vault, mint, args):
     require(c.genesis != "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d", "test deposit requires a test cluster")
     nonce = bytes.fromhex(args.nonce)
-    recipient = bytes.fromhex(args.recipient)
-    require(len(nonce) == 32 and len(recipient) == 20, "invalid nonce or PFTL recipient")
+    recipient = bytes.fromhex(args.recipient.removeprefix("pf"))
+    receipt_magic = {32: b"PFSOLRC2", 20: b"PFSOLRC1"}.get(len(recipient))
+    require(len(nonce) == 32 and receipt_magic is not None, "invalid nonce or PFTL recipient")
     config, custody = pda(vault, b"config"), pda(vault, b"custody")
     receipt = pda(vault, b"receipt", nonce)
     source = pk(args.source)
@@ -231,7 +232,7 @@ def deposit(c, vault, mint, args):
         c.send("vault.deposit.1-atom", [ix])
     cfg, record = c.account(config), c.account(receipt)
     require(record["owner"] == str(vault) and record["data"] ==
-            b"PFSOLRC1" + cfg["data"][32:64] + recipient + struct.pack("<Q", 1) + nonce + bytes(c.owner),
+            receipt_magic + cfg["data"][32:64] + recipient + struct.pack("<Q", 1) + nonce + bytes(c.owner),
             "unexpected deposit receipt")
     c.event(receipt=str(receipt), amount_atoms=1, depositor=str(c.owner))
 
@@ -243,11 +244,14 @@ def main():
     p.add_argument("--payer", type=Path, required=True)
     p.add_argument("--log", type=Path, help="append-only transaction ledger, defaults to per-genesis file")
     p.add_argument("--mint", help="defaults to Circle USDC for public clusters")
+    p.add_argument("--chain-id", help="destination Post Fiat chain ID for route binding calculation")
+    p.add_argument("--pftl-genesis", help="destination Post Fiat genesis hash (96 hex chars) for route binding calculation")
+    p.add_argument("--route-id", help="optional Solana route ID override for route binding calculation")
     p.add_argument("--route", help="optional cross-check of the computed route binding, in hex")
     p.add_argument("--source", help="depositor's USDC token account")
     p.add_argument("--signature", help="landed deposit transaction for accounting")
     p.add_argument("--nonce", help="32-byte deposit nonce, hex")
-    p.add_argument("--recipient", help="20-byte PFTL recipient, hex")
+    p.add_argument("--recipient", help="32-byte PFTL root recipient (or legacy 20-byte recipient), hex with optional pf prefix")
     args = p.parse_args()
     vault, recorder = (load(DIRECTORY / f"{name}.json") for name in ("vault", "recorder"))
     c = Cluster(args)
@@ -269,7 +273,14 @@ def main():
             require(mint, "initialize needs the cluster mint")
             local_route = local or (c.genesis not in MINTS and urlparse(args.rpc).hostname in
                                     ("localhost", "127.0.0.1", "::1"))
-            route = route_binding(c.genesis, vault.pubkey(), local=local_route)
+            route = route_binding(
+                c.genesis,
+                vault.pubkey(),
+                local=local_route,
+                chain_id=args.chain_id,
+                pftl_genesis=args.pftl_genesis,
+                route_id=args.route_id,
+            )
             if args.route is not None:
                 require(bytes.fromhex(args.route.removeprefix("0x")) == route, "route binding mismatch")
             mint_account = c.account(pk(mint))

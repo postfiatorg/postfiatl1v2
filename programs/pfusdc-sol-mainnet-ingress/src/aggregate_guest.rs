@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 sp1_zkvm::entrypoint!(main);
 
 // HashableKey::hash_u32() of the pinned pfusdc-sol-delta-shard ELF.
-const LEAF_KEY: [u32; 8] = [378302003, 786075656, 1238870432, 1472516439, 547322397, 446999786, 1289002868, 196127062];
+const LEAF_KEY: [u32; 8] = [960272448, 381326715, 1985246472, 193751667, 1124613667, 690708325, 1152522130, 1493538735];
 
 pub fn main() {
     let frames = sp1_zkvm::io::read_vec();

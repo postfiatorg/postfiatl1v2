@@ -39,8 +39,7 @@ pub(super) fn create_dev_key_file() -> io::Result<DevKeyFile> {
 
 pub(super) fn derive_wallet_dev_key_file(backup: &WalletBackupFile) -> io::Result<DevKeyFile> {
     validate_wallet_backup_file(backup)?;
-    let seed = derive_wallet_seed(backup)?;
-    let key_pair = ml_dsa_65_keygen_from_seed(&seed);
+    let key_pair = postfiat_rpc_sdk::derive_wallet_key_pair(backup).map_err(invalid_data)?;
     let public_key_hex = bytes_to_hex(&key_pair.public_key);
     let key_file = DevKeyFile {
         algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
@@ -50,27 +49,6 @@ pub(super) fn derive_wallet_dev_key_file(backup: &WalletBackupFile) -> io::Resul
     };
     validate_dev_key_file(&key_file)?;
     Ok(key_file)
-}
-
-pub(super) fn derive_wallet_seed(backup: &WalletBackupFile) -> io::Result<[u8; 32]> {
-    let master_seed = Zeroizing::new(wallet_master_seed_bytes(&backup.master_seed_hex)?);
-    let derivation_payload = serde_json::to_vec(&(
-        WALLET_DERIVATION_DOMAIN,
-        backup.algorithm_id.as_str(),
-        backup.chain_id.as_str(),
-        backup.account_index,
-        backup.key_role.as_str(),
-        bytes_to_hex(&master_seed[..]),
-    ))
-    .map_err(invalid_data)?;
-    let digest = hash_bytes(WALLET_DERIVATION_DOMAIN, &derivation_payload);
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&digest[..32]);
-    Ok(seed)
-}
-
-pub(super) fn normalized_wallet_master_seed_hex(seed_hex: &str) -> io::Result<String> {
-    Ok(bytes_to_hex(&wallet_master_seed_bytes(seed_hex)?))
 }
 
 pub(super) fn wallet_master_seed_bytes(seed_hex: &str) -> io::Result<[u8; 32]> {
@@ -248,6 +226,31 @@ pub(super) fn validate_validator_key_file(key_file: &ValidatorKeyFile) -> io::Re
                 io::ErrorKind::InvalidData,
                 format!("duplicate validator key `{}`", record.node_id),
             ));
+        }
+        #[cfg(feature = "new-devnet-accounts")]
+        if record.algorithm_id != ML_DSA_65_ALGORITHM {
+            let scheme = postfiat_types::validator_profile::signer_scheme(&record.algorithm_id)
+                .map_err(invalid_data)?;
+            let public = hex_to_bytes(&record.public_key_hex).map_err(invalid_data)?;
+            let private =
+                Zeroizing::new(hex_to_bytes(&record.private_key_hex).map_err(invalid_data)?);
+            let message = validator_key_self_check_message(record)?;
+            let sig = postfiat_crypto_provider::signature::sign(
+                scheme,
+                &private,
+                VALIDATOR_KEY_SELF_CHECK_CONTEXT,
+                &message,
+            )
+            .map_err(invalid_data)?;
+            postfiat_crypto_provider::signature::verify(
+                scheme,
+                &public,
+                VALIDATOR_KEY_SELF_CHECK_CONTEXT,
+                &message,
+                &sig,
+            )
+            .map_err(invalid_data)?;
+            continue;
         }
         if record.algorithm_id != ML_DSA_65_ALGORITHM {
             return Err(io::Error::new(
@@ -448,6 +451,15 @@ pub(super) fn validate_validator_registry(registry: &ValidatorRegistry) -> io::R
                 io::ErrorKind::InvalidData,
                 format!("duplicate validator registry key `{}`", record.node_id),
             ));
+        }
+        #[cfg(feature = "new-devnet-accounts")]
+        if record.algorithm_id != ML_DSA_65_ALGORITHM {
+            let scheme = postfiat_types::validator_profile::signer_scheme(&record.algorithm_id)
+                .map_err(invalid_data)?;
+            let public = hex_to_bytes(&record.public_key_hex).map_err(invalid_data)?;
+            postfiat_crypto_provider::signature::validate_public_key(scheme, &public)
+                .map_err(invalid_data)?;
+            continue;
         }
         if record.algorithm_id != ML_DSA_65_ALGORITHM {
             return Err(io::Error::new(
@@ -866,6 +878,48 @@ pub(super) fn build_signed_transfer(
     to: String,
     amount: u64,
 ) -> io::Result<SignedTransfer> {
+    let store = NodeStore::new(data_dir);
+    let height = next_block_height_from_chain_tip(&store, genesis)?;
+    let active = fee_schedule_v1::active(genesis, &store.read_governance()?, height);
+    build_signed_transfer_at_tip(
+        genesis, ledger, data_dir, key_file, to, amount, None, active,
+    )
+}
+
+/// `build_signed_transfer` whose signature also covers `orchard_deposit_binding`.
+pub(super) fn build_signed_transfer_with_orchard_deposit_binding(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    data_dir: &Path,
+    key_file: Option<PathBuf>,
+    to: String,
+    amount: u64,
+    orchard_deposit_binding: Option<String>,
+) -> io::Result<SignedTransfer> {
+    // Funding uses execute_orchard_deposit_funding_transfer. The separate
+    // deposit envelope carries the height-dependent Orchard fee.
+    build_signed_transfer_at_tip(
+        genesis,
+        ledger,
+        data_dir,
+        key_file,
+        to,
+        amount,
+        orchard_deposit_binding,
+        false,
+    )
+}
+
+fn build_signed_transfer_at_tip(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    data_dir: &Path,
+    key_file: Option<PathBuf>,
+    to: String,
+    amount: u64,
+    orchard_deposit_binding: Option<String>,
+    v1: bool,
+) -> io::Result<SignedTransfer> {
     let key_file = read_transfer_key_file(data_dir, key_file)?;
     let sender = ledger.account(&key_file.address).ok_or_else(|| {
         io::Error::new(
@@ -882,9 +936,19 @@ pub(super) fn build_signed_transfer(
             ),
         )
     })?;
-    build_signed_transfer_for_key(genesis, ledger, &key_file, to, amount, sequence)
+    build_transfer_at_schedule(
+        genesis,
+        ledger,
+        &key_file,
+        to,
+        amount,
+        sequence,
+        orchard_deposit_binding,
+        v1,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn build_signed_transfer_for_key(
     genesis: &Genesis,
     ledger: &LedgerState,
@@ -892,6 +956,28 @@ pub(super) fn build_signed_transfer_for_key(
     to: String,
     amount: u64,
     sequence: u64,
+) -> io::Result<SignedTransfer> {
+    build_transfer_at_schedule(
+        genesis,
+        ledger,
+        key_file,
+        to,
+        amount,
+        sequence,
+        None,
+        fee_schedule_v1::active(genesis, &genesis.initial_governance(), 1),
+    )
+}
+
+pub(super) fn build_transfer_at_schedule(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    key_file: &DevKeyFile,
+    to: String,
+    amount: u64,
+    sequence: u64,
+    orchard_deposit_binding: Option<String>,
+    v1: bool,
 ) -> io::Result<SignedTransfer> {
     let _sender = ledger.account(&key_file.address).ok_or_else(|| {
         io::Error::new(
@@ -905,6 +991,7 @@ pub(super) fn build_signed_transfer_for_key(
     let mut fee = postfiat_execution::MIN_TRANSFER_FEE;
     for _ in 0..8 {
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -916,6 +1003,7 @@ pub(super) fn build_signed_transfer_for_key(
             amount,
             fee,
             sequence,
+            orchard_deposit_binding: orchard_deposit_binding.clone(),
         };
         unsigned
             .validate()
@@ -928,7 +1016,20 @@ pub(super) fn build_signed_transfer_for_key(
             public_key_hex: key_file.public_key_hex.clone(),
             signature_hex: bytes_to_hex(&signature),
         };
-        let minimum_fee = minimum_transfer_fee_for_ledger(ledger, &signed);
+        let minimum_fee = if v1 {
+            let reserve = postfiat_execution::transfer_state_expansion_fee(ledger, &signed);
+            postfiat_execution::signed_fee_v1(
+                serde_json::to_vec(&signed),
+                postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+                &signed.algorithm_id,
+                false,
+                reserve,
+                reserve > 0,
+            )
+            .ok_or_else(|| invalid_data("fee_overflow"))?
+        } else {
+            minimum_transfer_fee_for_ledger(ledger, &signed)
+        };
         if fee >= minimum_fee {
             return Ok(signed);
         }
@@ -942,6 +1043,7 @@ pub(super) fn build_signed_transfer_for_key(
 
 pub(super) fn quote_signed_transfer(
     genesis: &Genesis,
+    scheme: postfiat_crypto_provider::signature::SignatureScheme,
     from: String,
     to: String,
     amount: u64,
@@ -949,26 +1051,28 @@ pub(super) fn quote_signed_transfer(
     sequence: u64,
 ) -> io::Result<SignedTransfer> {
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: postfiat_types::TRANSFER_TRANSACTION_KIND.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         from,
         to,
         amount,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     unsigned
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedTransfer {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -988,8 +1092,10 @@ pub(super) fn payment_v2_quote_memos(
     Ok(vec![memo])
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn quote_signed_payment_v2(
     genesis: &Genesis,
+    scheme: postfiat_crypto_provider::signature::SignatureScheme,
     from: String,
     to: String,
     amount: u64,
@@ -998,12 +1104,13 @@ pub(super) fn quote_signed_payment_v2(
     memos: Vec<PaymentMemo>,
 ) -> io::Result<SignedPaymentV2> {
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: PAYMENT_V2_TRANSACTION_KIND.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         from,
         to,
         amount,
@@ -1016,9 +1123,9 @@ pub(super) fn quote_signed_payment_v2(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedPaymentV2 {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1029,14 +1136,28 @@ pub(super) fn quote_signed_asset_transaction(
     sequence: u64,
     operation: AssetTransactionOperation,
 ) -> io::Result<SignedAssetTransaction> {
+    let scheme = genesis.account_signature_scheme(operation.is_root_control());
+    quote_asset_for_scheme(genesis, scheme, source, fee, sequence, operation)
+}
+
+pub(super) fn quote_asset_for_scheme(
+    genesis: &Genesis,
+    scheme: postfiat_crypto_provider::signature::SignatureScheme,
+    source: String,
+    fee: u64,
+    sequence: u64,
+    operation: AssetTransactionOperation,
+) -> io::Result<SignedAssetTransaction> {
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind,
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         source,
         fee,
         sequence,
@@ -1047,9 +1168,9 @@ pub(super) fn quote_signed_asset_transaction(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedAssetTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1060,14 +1181,17 @@ pub(super) fn quote_signed_escrow_transaction(
     sequence: u64,
     operation: EscrowTransactionOperation,
 ) -> io::Result<SignedEscrowTransaction> {
+    let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind,
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         source,
         fee,
         sequence,
@@ -1078,9 +1202,9 @@ pub(super) fn quote_signed_escrow_transaction(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedEscrowTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1091,14 +1215,17 @@ pub(super) fn quote_signed_nft_transaction(
     sequence: u64,
     operation: NftTransactionOperation,
 ) -> io::Result<SignedNftTransaction> {
+    let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind,
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         source,
         fee,
         sequence,
@@ -1109,9 +1236,9 @@ pub(super) fn quote_signed_nft_transaction(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedNftTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1122,14 +1249,17 @@ pub(super) fn quote_signed_offer_transaction(
     sequence: u64,
     operation: OfferTransactionOperation,
 ) -> io::Result<SignedOfferTransaction> {
+    let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind,
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         source,
         fee,
         sequence,
@@ -1140,9 +1270,9 @@ pub(super) fn quote_signed_offer_transaction(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedOfferTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1184,7 +1314,8 @@ pub(super) fn next_pending_sender_sequence(
                 .pending_asset_transactions
                 .iter()
                 .filter_map(|entry| {
-                    (entry.transaction.unsigned.source == sender)
+                    (!entry.transaction.unsigned.uses_root_authority()
+                        && entry.transaction.unsigned.source == sender)
                         .then_some(entry.transaction.unsigned.sequence)
                 }),
         )
@@ -1208,7 +1339,10 @@ pub(super) fn next_pending_sender_sequence(
                 {
                     Some(signed.deposit.sequence)
                 }
-                _ => None,
+                op => op
+                    .submission_fee()
+                    .filter(|f| f.fee_payer == sender)
+                    .map(|f| f.sequence),
             }
         }))
         .chain(
@@ -1243,7 +1377,7 @@ pub(super) fn next_pending_sender_sequence(
     })
 }
 
-fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(super) fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1323,14 +1457,16 @@ pub(super) fn read_key_file(path: &Path) -> io::Result<DevKeyFile> {
 
 pub(super) fn write_wallet_backup_file(path: &Path, backup: &WalletBackupFile) -> io::Result<()> {
     validate_wallet_backup_file(backup)?;
-    let json = serde_json::to_string_pretty(backup).map_err(invalid_data)?;
-    atomic_write(path, format!("{json}\n"))?;
+    let mut json = Zeroizing::new(serde_json::to_string_pretty(backup).map_err(invalid_data)?);
+    json.push('\n');
+    atomic_write(path, json.as_bytes())?;
     set_private_file_permissions(path)
 }
 
 pub(super) fn read_wallet_backup_file(path: &Path) -> io::Result<WalletBackupFile> {
     validate_private_file_permissions(path, "wallet backup")?;
-    let backup = read_json_file(path, "wallet backup")?;
+    let json = Zeroizing::new(std::fs::read(path)?);
+    let backup = serde_json::from_slice(&json).map_err(invalid_data)?;
     validate_wallet_backup_file(&backup)?;
     Ok(backup)
 }
@@ -1370,59 +1506,7 @@ pub(super) fn read_orchard_view_key_file(path: &Path) -> io::Result<OrchardViewK
 }
 
 pub(super) fn validate_wallet_backup_file(backup: &WalletBackupFile) -> io::Result<()> {
-    if backup.schema != WALLET_BACKUP_FILE_SCHEMA {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("wallet backup uses unsupported schema `{}`", backup.schema),
-        ));
-    }
-    if backup.algorithm_id != ML_DSA_65_ALGORITHM {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "wallet backup uses unsupported algorithm `{}`",
-                backup.algorithm_id
-            ),
-        ));
-    }
-    if backup.kdf != WALLET_DERIVATION_KDF {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("wallet backup uses unsupported KDF `{}`", backup.kdf),
-        ));
-    }
-    if backup.derivation_domain != WALLET_DERIVATION_DOMAIN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "wallet backup uses unsupported derivation domain `{}`",
-                backup.derivation_domain
-            ),
-        ));
-    }
-    if backup.chain_id.trim().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "wallet backup chain id is empty",
-        ));
-    }
-    if backup.key_role != WALLET_KEY_ROLE_TRANSPARENT_SPEND {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "wallet backup uses unsupported key role `{}`",
-                backup.key_role
-            ),
-        ));
-    }
-    let normalized_seed = normalized_wallet_master_seed_hex(&backup.master_seed_hex)?;
-    if backup.master_seed_hex != normalized_seed {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "wallet backup master seed must be lowercase canonical hex",
-        ));
-    }
-    Ok(())
+    postfiat_rpc_sdk::validate_wallet_backup_file(backup).map_err(invalid_data)
 }
 
 pub(super) fn validate_orchard_wallet_key_file(key_file: &OrchardWalletKeyFile) -> io::Result<()> {
@@ -1660,6 +1744,22 @@ pub(super) fn validate_faucet_account(account: &Account) -> io::Result<()> {
             "faucet account sequence must start at zero",
         ));
     }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(root) = &account.root_authority {
+        use postfiat_types::root_accounts::ChainHash;
+        let key = hex_to_bytes(&root.root_public_key_hex).map_err(invalid_data)?;
+        for hash in [ChainHash::Sha384, ChainHash::Sha3_384] {
+            if crate::lifecycle_queries::root_faucet_account(hash, &key, account.balance)?
+                == *account
+            {
+                return Ok(());
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid genesis root faucet account",
+        ));
+    }
     let Some(public_key_hex) = account
         .public_key_hex
         .as_ref()
@@ -1716,8 +1816,36 @@ pub(super) fn write_block_proposal_file(
     atomic_write(path, format!("{json}\n"))
 }
 
-pub(super) fn read_block_proposal_file(path: &Path) -> io::Result<BlockProposalFile> {
-    read_json_file(path, "block proposal")
+/// A stored proposal or block record. The limit comes from the trusted
+/// genesis before the file is read: with `Genesis::large_block_files` (a
+/// profile chain with the compact recovery activation height) the profile
+/// block limit (64 MiB; 64 of the largest FastPay effects at 25 validators
+/// and 64 inputs are about 16.5 MB pretty), whatever suite signed the file;
+/// elsewhere the 8 MiB local limit.
+pub(super) fn read_block_proposal_file(
+    path: &Path,
+    profile_chain: bool,
+) -> io::Result<BlockProposalFile> {
+    read_chain_sized_json(path, "block proposal", profile_chain)
+}
+
+pub(super) fn read_block_record_file(
+    path: &Path,
+    label: &str,
+    profile_chain: bool,
+) -> io::Result<BlockRecord> {
+    read_chain_sized_json(path, label, profile_chain)
+}
+
+fn read_chain_sized_json<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    profile_chain: bool,
+) -> io::Result<T> {
+    if !profile_chain {
+        return read_json_file(path, label);
+    }
+    read_certificate_json(path, label, |_: &T| true)
 }
 
 #[allow(dead_code)]
@@ -1738,8 +1866,42 @@ pub(super) fn write_block_certificate_file(
     atomic_write(path, format!("{json}\n"))
 }
 
+/// Size the two standalone certificate formats by their on-disk representation.
+fn read_certificate_json<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    is_profile: impl FnOnce(&T) -> bool,
+) -> io::Result<T> {
+    if !cfg!(feature = "new-devnet-accounts")
+        || !std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOCAL_JSON_FILE_BYTES)
+    {
+        return read_json_file(path, label);
+    }
+    let limit = postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES as u64;
+    let mut raw = Vec::new();
+    use std::io::Read as _;
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(invalid_data("profile certificate exceeds its size limit"));
+    }
+    let file = serde_json::from_slice(&raw).map_err(invalid_data)?;
+    if !is_profile(&file) {
+        return Err(invalid_data(
+            "certificate exceeds the non-profile size limit",
+        ));
+    }
+    Ok(file)
+}
+
 pub(super) fn read_block_certificate_file(path: &Path) -> io::Result<BlockCertificateFile> {
-    read_json_file(path, "block certificate")
+    read_certificate_json(path, "block certificate", |file: &BlockCertificateFile| {
+        matches!(
+            file.certificate.votes,
+            postfiat_types::CertificateVotes::Precommit { .. }
+        )
+    })
 }
 
 pub(super) fn write_block_timeout_vote_file(
@@ -1759,13 +1921,41 @@ pub(super) fn write_block_timeout_certificate_file(
     certificate: &BlockTimeoutCertificateFile,
 ) -> io::Result<()> {
     let json = serde_json::to_string_pretty(certificate).map_err(invalid_data)?;
-    atomic_write(path, format!("{json}\n"))
+    let bytes = format!("{json}\n");
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    {
+        // Data directory is four levels above `validator-loop/timeouts/hH/vV/certificate.json`.
+        let marker_dir = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .unwrap_or_else(|| path.parent().unwrap_or(path));
+        let temp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        if crate::crash_injection::split_local_timeout_cert(
+            marker_dir,
+            certificate.block_height,
+            certificate.view,
+            &temp_path,
+            bytes.as_bytes(),
+        )? {
+            return Ok(());
+        }
+    }
+    atomic_write(path, bytes)
 }
 
 pub(super) fn read_block_timeout_certificate_file(
     path: &Path,
 ) -> io::Result<BlockTimeoutCertificateFile> {
-    read_json_file(path, "block timeout certificate")
+    read_certificate_json(
+        path,
+        "block timeout certificate",
+        |file: &BlockTimeoutCertificateFile| {
+            file.certificate.votes.is_empty() && file.consensus_v2_certificate.is_some()
+        },
+    )
 }
 
 pub(super) fn write_block_equivocation_evidence_file(
@@ -1860,8 +2050,11 @@ pub(super) struct HistoricalBlockReplay {
     pub(super) receipt_ids: Vec<String>,
 }
 
-pub(crate) fn historical_block_replay_from_file(path: &Path) -> io::Result<HistoricalBlockReplay> {
-    let block: BlockRecord = read_json_file(path, "historical replay block record")?;
+pub(crate) fn historical_block_replay_from_file(
+    path: &Path,
+    profile_chain: bool,
+) -> io::Result<HistoricalBlockReplay> {
+    let block = read_block_record_file(path, "historical replay block record", profile_chain)?;
     Ok(HistoricalBlockReplay {
         block: block.clone(),
         view: block.header.view,
@@ -1879,10 +2072,11 @@ pub(super) fn historical_replay_commit_inputs(
     certificate_material: &CommitCertificateMaterial,
     replay_block_file: Option<&Path>,
     batch_file: &Path,
+    profile_chain: bool,
 ) -> io::Result<(Option<HistoricalBlockReplay>, Option<Box<str>>)> {
     let historical_replay = if certificate_material.external_certificate.is_some() {
         replay_block_file
-            .map(historical_block_replay_from_file)
+            .map(|path| historical_block_replay_from_file(path, profile_chain))
             .transpose()?
     } else {
         None
@@ -2028,6 +2222,9 @@ fn historical_replay_state_root_matches(
     if replay.state_root == current_root {
         return Ok(true);
     }
+    if plan.genesis.ledger_engine_activation_height.is_some() {
+        return Ok(false);
+    }
     let archived_root = replay.state_root.as_str();
     let block = &replay.block;
     if legacy_nav_incomplete_replicated_state_root(
@@ -2111,24 +2308,7 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
     timings.ordered_batches_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
-    let simulated_state_root = match plan.ordered_history {
-        Some(ordered_history) => replicated_state_root_v2(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            ordered_history,
-            plan.shielded,
-            plan.bridge,
-        )?,
-        None => replicated_state_root(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            &ordered_batches,
-            plan.shielded,
-            plan.bridge,
-        )?,
-    };
+    let simulated_state_root = crate::block_state_work::commit_root(&plan, &ordered_batches)?;
     timings.state_root_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -2259,19 +2439,10 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
             "historical replay bridge exit root does not match recomputed exits",
         ));
     }
-    let recomputed_pftl_uniswap_receipt_root = if plan
+    let recomputed_pftl_uniswap_receipt_root = plan
         .ledger
-        .pftl_uniswap_routes
-        .iter()
-        .any(|route| route.v2.is_some())
-    {
-        Some(
-            postfiat_types::pftl_uniswap_consensus_receipt_root(&plan.ledger.pftl_uniswap_receipts)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-        )
-    } else {
-        None
-    };
+        .block_pftl_receipt_root()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let evidence_pftl_uniswap_receipt_root = historical_replay
         .map(|replay| replay.pftl_uniswap_receipt_root.clone())
         .unwrap_or_else(|| recomputed_pftl_uniswap_receipt_root.clone());
@@ -2354,6 +2525,18 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
                     "external block certificate requires validator registry",
                 )
             })?;
+            let compact_committee;
+            let (validators, registry) = if plan.genesis.compact_votes_at(height) {
+                compact_committee = consensus_artifacts::vote_registry_at(
+                    plan.genesis,
+                    plan.governance,
+                    registry,
+                    height,
+                )?;
+                (compact_committee.0.as_slice(), &compact_committee.1)
+            } else {
+                (plan.certificate_validators, registry)
+            };
             if plan.external_certificate_preverified {
                 verify_preverified_external_block_certificate_timed(
                     plan.genesis,
@@ -2361,7 +2544,7 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
                     external_certificate,
                     Some(&expected_proposal_hash),
                     registry,
-                    plan.certificate_validators,
+                    validators,
                     Some(&mut timings),
                 )?
             } else {
@@ -2371,7 +2554,7 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
                     external_certificate,
                     Some(&expected_proposal_hash),
                     registry,
-                    plan.certificate_validators,
+                    validators,
                     Some(&mut timings),
                 )?
             }
@@ -2414,7 +2597,13 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
             || commit.proposal.round.view != view
             || commit.proposal.proposer != proposer
             || commit.proposal.block.parent_block_id != expected_parent
-            || commit.proposal.block.payload_hash != payload_hash
+            || commit.proposal.block.payload_hash
+                != crate::consensus_v2_finality::finality_payload_commitment(
+                    plan.genesis,
+                    &payload_hash,
+                    block_evidence.receipt_ids,
+                    block_evidence.fastpay_pre_state_effects,
+                )?
             || commit.proposal.block.state_root != evidence_state_root
             || commit.proposal.block.bridge_exit_root != evidence_bridge_exit_root
             || commit.proposal.block.pftl_uniswap_receipt_root != evidence_pftl_uniswap_receipt_root
@@ -2497,12 +2686,6 @@ pub(super) fn verify_storage_commitment_action_readiness(
     let Some(activation) = batch.storage_commitment_activations.first() else {
         return Ok(());
     };
-    if genesis.ordered_history_v2_activation_height.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "storage_activation_genesis_conflict: genesis already fixes the storage activation height",
-        ));
-    }
     if activation.pre_activation_finalized_height != chain_tip.height
         || activation.pre_activation_block_hash != chain_tip.block_hash
         || activation.pre_activation_state_root != chain_tip.state_root
@@ -2636,14 +2819,18 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
             ));
         }
         let stage_start = std::time::Instant::now();
-        apply_transactional_ordered_commit_delta(
+        let (_, committed_tip) = apply_transactional_ordered_commit_delta(
             store,
             &genesis,
             &journal,
             scheduled_activation_height,
         )?;
         timings.write_blocks_ms = apply_batch_elapsed_ms(stage_start);
-        if let Some(registry) = journal.validator_registry.as_ref() {
+        if let Some(registry) = journal
+            .validator_registry
+            .as_ref()
+            .filter(|_| genesis.ledger_engine_activation_height.is_none())
+        {
             // This file is a compatibility mirror for legacy operator
             // commands. The authenticated transactional value committed above
             // is the durable authority after activation.
@@ -2657,7 +2844,10 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
         let stage_start = std::time::Instant::now();
         append_account_tx_index_after_durable_commit(store, &genesis, &journal);
         super::private_pool_snapshot_points::record_snapshot_point_after_durable_commit(
-            store, &genesis, &journal,
+            store,
+            &genesis,
+            &journal,
+            Some(&committed_tip),
         );
         timings.refresh_account_tx_index_ms = apply_batch_elapsed_ms(stage_start);
         timings.total_ms = apply_batch_elapsed_ms(total_start);
@@ -2666,9 +2856,10 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
 
     let stage_start = std::time::Instant::now();
     store.write_ordered_commit_journal(&journal)?;
+    crate::crash_injection::cut("C6b-journal", store.data_dir(), Some(journal.height), None);
     timings.write_journal_ms = apply_batch_elapsed_ms(stage_start);
 
-    apply_ordered_commit_delta_journal_timed(store, &journal, &mut timings)?;
+    apply_ordered_commit_delta_journal_timed(store, &journal, &mut timings, false)?;
 
     if backend_mode.is_transactional() && store.transactional_storage_configured()? {
         let stage_start = std::time::Instant::now();
@@ -2688,7 +2879,7 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
     let stage_start = std::time::Instant::now();
     append_account_tx_index_after_durable_commit(store, &genesis, &journal);
     super::private_pool_snapshot_points::record_snapshot_point_after_durable_commit(
-        store, &genesis, &journal,
+        store, &genesis, &journal, None,
     );
     timings.refresh_account_tx_index_ms = apply_batch_elapsed_ms(stage_start);
     timings.total_ms = apply_batch_elapsed_ms(total_start);
@@ -2736,12 +2927,12 @@ fn scheduled_storage_activation_after_journal(
     }
 }
 
-fn apply_transactional_ordered_commit_delta(
+pub(super) fn apply_transactional_ordered_commit_delta(
     store: &NodeStore,
     genesis: &Genesis,
     journal: &OrderedCommitDeltaJournal,
     scheduled_activation_height: Option<u64>,
-) -> io::Result<postfiat_storage::CommitOutcome> {
+) -> io::Result<(postfiat_storage::CommitOutcome, ChainTipState)> {
     let transactional = store.transactional_store()?;
     let meta = transactional.meta()?;
     let expected_tip = meta.chain_tip(CHAIN_TIP_SCHEMA);
@@ -2776,8 +2967,21 @@ fn apply_transactional_ordered_commit_delta(
             format!("the transactional database commit did not start: {error}"),
         )
     })?;
-    let outcome = transactional
-        .commit_finalized_block(postfiat_storage::CommitFinalizedBlock {
+    crate::crash_injection::cut("C6a-pre", store.data_dir(), Some(journal.height), None);
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    if genesis.ledger_engine_activation_height.is_some() {
+        crate::keyed_ledger::runtime::crash_boundary();
+    }
+    #[cfg(feature = "keyed-ledger")]
+    let redo = if genesis.ledger_engine_activation_height.is_some() {
+        crate::keyed_ledger::runtime::prepare_commit(store, genesis, journal)?
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "keyed-ledger"))]
+    let redo = Vec::new();
+    let (outcome, encoded_ledger) = crate::block_state_work::with_prepared_ledger(|prepared| {
+        let commit = postfiat_storage::CommitFinalizedBlock {
             expected_tip: &expected_tip,
             new_tip: &new_tip,
             block: &journal.block,
@@ -2786,7 +2990,10 @@ fn apply_transactional_ordered_commit_delta(
             batch_id: &journal.ordered_batch_id,
             ordered_history: &ordered_history,
             current_state: postfiat_storage::CurrentStateUpdate {
-                ledger: journal.ledger.as_ref(),
+                ledger: journal
+                    .ledger
+                    .as_ref()
+                    .filter(|_| genesis.ledger_engine_activation_height.is_none()),
                 governance: journal.governance.as_ref(),
                 shielded: journal.shielded.as_ref(),
                 bridge: journal.bridge.as_ref(),
@@ -2795,16 +3002,75 @@ fn apply_transactional_ordered_commit_delta(
             },
             scheduled_activation_height,
             allow_legacy_receipt_id_mismatch: false,
-        })
-        .map_err(io::Error::from)?;
+        };
+        if genesis.ledger_engine_activation_height.is_some() {
+            transactional
+                .commit_engine_domains(commit, &redo)
+                .map(|outcome| (outcome, None))
+        } else {
+            // Exercise a process death with the block and receipt staged in
+            // redb, immediately before the transaction's atomic commit.
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            if std::env::var("POSTFIAT_CRASH_CASE").as_deref() == Ok("A2-staged") {
+                return transactional
+                    .commit_finalized_block_with_precommit_hook(commit, || {
+                        crate::crash_injection::cut(
+                            "A2-staged",
+                            store.data_dir(),
+                            Some(journal.height),
+                            None,
+                        );
+                        Ok(())
+                    })
+                    .map(|outcome| (outcome, None));
+            }
+            transactional.commit_with_encoded_ledger(commit, prepared)
+        }
+    })
+    .map_err(io::Error::from)?;
+    #[cfg(target_os = "linux")]
+    transactional.notify_after_commit_close(store.data_dir());
+    crate::crash_injection::cut("C6a-post", store.data_dir(), Some(journal.height), None);
+    crate::crash_injection::cut(
+        "C6a-post-missing",
+        store.data_dir(),
+        Some(journal.height),
+        None,
+    );
+    #[cfg(feature = "keyed-ledger")]
+    if genesis.ledger_engine_activation_height.is_some() {
+        #[cfg(test)]
+        crate::keyed_ledger::runtime::crash_boundary();
+        #[cfg(test)]
+        crate::keyed_ledger::runtime::checkpoint_race_test::after_domains(store)?;
+        let ledger = crate::keyed_ledger::runtime::commit_parent(store, genesis)?;
+        #[cfg(test)]
+        crate::keyed_ledger::runtime::crash_boundary();
+        let meta = transactional.meta()?;
+        crate::fastpay_recovery_node::prune_fastpay_speculative_wal_after_block_commit(
+            store.data_dir(),
+            &transactional,
+            meta.finalized_height,
+            &ledger,
+        )?;
+        let db_path = transactional.database_path().to_path_buf();
+        drop(transactional);
+        let _ = crate::fastpay_recovery_node::write_chain_tip_generation_sidecar(
+            store.data_dir(),
+            &meta,
+            &db_path,
+        );
+        crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
+        return Ok((outcome, new_tip));
+    }
     if let Ok(updated_meta) = transactional.meta() {
         let snapshot_ledger = match journal.ledger.as_ref() {
             Some(ledger) => Some(std::borrow::Cow::Borrowed(ledger)),
             None => transactional
-                .ledger()
+                .shared_ledger()
                 .ok()
                 .flatten()
-                .map(std::borrow::Cow::Owned),
+                .map(|ledger| std::borrow::Cow::Owned(std::sync::Arc::unwrap_or_clone(ledger))),
         };
         if let Some(ledger) = snapshot_ledger {
             let _ = crate::fastpay_recovery_node::prune_fastpay_speculative_wal_after_block_commit(
@@ -2813,26 +3079,20 @@ fn apply_transactional_ordered_commit_delta(
                 updated_meta.finalized_height,
                 ledger.as_ref(),
             );
-            let fee_v1_activation = match journal.governance.as_ref() {
-                Some(gov) => gov.fastpay_fee_v1_activation_height(),
-                None => transactional
-                    .governance()
-                    .ok()
-                    .flatten()
-                    .and_then(|gov| gov.fastpay_fee_v1_activation_height()),
-            };
             let base_pending_unanchored_count =
                 fastpay_pre_state_effects_for_next_block(store, ledger.as_ref())
                     .map(|effects| effects.len())
                     .unwrap_or(0);
-            let _ = crate::fastpay_recovery_node::write_fastpay_ledger_snapshot_sidecar(
-                store.data_dir(),
-                &updated_meta,
-                ledger.as_ref(),
-                genesis,
-                fee_v1_activation,
-                base_pending_unanchored_count,
-            );
+            let sidecar_encoding = encoded_ledger.or_else(|| {
+                crate::block_state_work::with_prepared_ledger(|prepared| {
+                    prepared.and_then(|p| p.encoding_for(ledger.as_ref()))
+                })
+            });
+            use crate::fastpay_recovery_node::SidecarLedger;
+            let sidecar_ledger = match sidecar_encoding.as_deref() {
+                Some(raw) => SidecarLedger::Encoded(raw),
+                None => SidecarLedger::Decoded(ledger.as_ref()),
+            };
             let governance = match journal.governance.as_ref() {
                 Some(governance) => Some(std::borrow::Cow::Borrowed(governance)),
                 None => transactional
@@ -2842,6 +3102,14 @@ fn apply_transactional_ordered_commit_delta(
                     .map(std::borrow::Cow::Owned),
             };
             if let Some(governance) = governance {
+                let _ = crate::fastpay_recovery_node::write_fastpay_ledger_snapshot_sidecar(
+                    store.data_dir(),
+                    &updated_meta,
+                    sidecar_ledger,
+                    genesis,
+                    governance.as_ref(),
+                    base_pending_unanchored_count,
+                );
                 crate::rpc_read_summary::write_rpc_read_summary(
                     store,
                     genesis,
@@ -2861,9 +3129,12 @@ fn apply_transactional_ordered_commit_delta(
             &updated_meta,
             &db_path,
         );
+        crate::crash_injection::cut("A2-tip", store.data_dir(), Some(journal.height), None);
+        // Debug-only contention fixture for the four-validator receipt benchmark.
+        crate::crash_injection::barrier("receipt_lease");
     }
     crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
-    Ok(outcome)
+    Ok((outcome, new_tip))
 }
 
 pub(super) fn ordered_commit_delta_journal(
@@ -2939,6 +3210,25 @@ pub(super) fn receipts_for_block(
 }
 
 pub(super) fn recover_ordered_commit_journal(store: &NodeStore) -> io::Result<()> {
+    // Without a journal there is nothing to replay, so do not open the redb writer.
+    // The locked function re-reads the journal under the commit lock.
+    let Some(raw) = store.read_ordered_commit_journal_raw()? else {
+        return Ok(());
+    };
+    // A malformed journal fails here with its own error, before any open.
+    let schema: StoredOrderedCommitJournalSchema =
+        serde_json::from_str(&raw).map_err(invalid_data)?;
+    // Redb before commit lock, where the locked function opens it: the lease
+    // in a transactional mode, and for a delta journal the store that
+    // `transactional_storage_configured` opens in any mode, where the lease is
+    // `None`. Released after the lock.
+    let _store_lease = match store.transactional_store_lease()? {
+        Some(lease) => Some(lease),
+        None if schema.schema == "postfiat-ordered-commit-delta-journal-v1" => {
+            store.configured_transactional_store()?
+        }
+        None => None,
+    };
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(store, &commit_lock)
 }
@@ -3016,7 +3306,7 @@ pub(super) fn recover_ordered_commit_journal_locked(
         let genesis = store.read_genesis()?;
         append_account_tx_index_after_durable_commit(store, &genesis, journal);
         super::private_pool_snapshot_points::record_snapshot_point_after_durable_commit(
-            store, &genesis, journal,
+            store, &genesis, journal, None,
         );
     }
     Ok(())
@@ -3098,13 +3388,78 @@ pub(super) fn apply_ordered_commit_delta_journal(
     journal: &OrderedCommitDeltaJournal,
 ) -> io::Result<()> {
     let mut timings = empty_apply_batch_write_timing_report();
-    apply_ordered_commit_delta_journal_timed(store, journal, &mut timings)
+    apply_ordered_commit_delta_journal_timed(store, journal, &mut timings, true)
+}
+
+// Only recovery can encounter durable history ahead of the published tip.
+// Check every log before writing anything so a conflict leaves the prefix intact.
+#[derive(Default)]
+struct ExistingSuffix<'a> {
+    receipts: HashSet<&'a str>,
+    ordered_batch: bool,
+    archive: bool,
+    block: bool,
+}
+
+fn existing_commit_suffix<'a>(
+    store: &NodeStore,
+    journal: &'a OrderedCommitDeltaJournal,
+) -> io::Result<ExistingSuffix<'a>> {
+    // Repair any crash suffix (synced record ahead of `.head` or torn tail)
+    // before authenticated reads inspect the logs.
+    store.repair_jsonl_crash_tails()?;
+    let mut suffix = ExistingSuffix::default();
+    let receipts = store.read_receipts()?;
+    let by_id: HashMap<_, _> = receipts.iter().map(|r| (&r.tx_id, r)).collect();
+    // If the same tx_id appears twice in one journal (e.g. rejected-then-accepted),
+    // compare against its final receipt so an already-accepted row is recognized as
+    // complete rather than conflicting with the earlier rejected entry.
+    let mut final_by_id: HashMap<&str, &Receipt> = HashMap::new();
+    for receipt in &journal.receipt_delta {
+        final_by_id.insert(receipt.tx_id.as_str(), receipt);
+    }
+    for (tx_id, final_receipt) in final_by_id {
+        if let Some(&existing) = by_id.get(&tx_id.to_string()) {
+            if existing == final_receipt {
+                suffix.receipts.insert(tx_id);
+            } else if existing.accepted || !final_receipt.accepted {
+                return Err(invalid_data(format!("conflicting journal receipt {tx_id}")));
+            }
+        }
+    }
+    let batches = store.read_ordered_batches()?;
+    suffix.ordered_batch = batches.last() == Some(&journal.ordered_batch_id);
+    if !suffix.ordered_batch && batches.contains(&journal.ordered_batch_id) {
+        return Err(invalid_data("journal batch already present out of order"));
+    }
+    let archive = store.read_batch_archive()?;
+    let entry = &journal.archive_entry;
+    if let Some(existing) = archive.find(&entry.batch_kind, &entry.batch_id) {
+        if existing != entry {
+            return Err(invalid_data("conflicting journal archive entry"));
+        }
+        suffix.archive = true;
+    }
+    for block in store.read_blocks()?.blocks {
+        if block.header.height == journal.height {
+            if block != journal.block {
+                return Err(invalid_data("conflicting journal block at same height"));
+            }
+            suffix.block = true;
+        } else if block.header.height > journal.height {
+            return Err(invalid_data(
+                "existing block log is ahead of commit journal",
+            ));
+        }
+    }
+    Ok(suffix)
 }
 
 pub(super) fn apply_ordered_commit_delta_journal_timed(
     store: &NodeStore,
     journal: &OrderedCommitDeltaJournal,
     timings: &mut ApplyBatchWriteTimingReport,
+    check_existing_suffix: bool,
 ) -> io::Result<()> {
     if journal.schema != "postfiat-ordered-commit-delta-journal-v1" {
         return Err(io::Error::new(
@@ -3201,10 +3556,17 @@ pub(super) fn apply_ordered_commit_delta_journal_timed(
         }
     }
 
+    let suffix = (check_existing_suffix && !already_committed)
+        .then(|| existing_commit_suffix(store, journal))
+        .transpose()?;
+
     if let Some(ledger) = journal.ledger.as_ref() {
         let stage_start = std::time::Instant::now();
         store.write_ledger(ledger)?;
         crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
+        if !check_existing_suffix {
+            crate::crash_injection::cut("C6b-state", store.data_dir(), Some(journal.height), None);
+        }
         timings.write_ledger_ms = apply_batch_elapsed_ms(stage_start);
     }
     if let Some(governance) = journal.governance.as_ref() {
@@ -3226,14 +3588,21 @@ pub(super) fn apply_ordered_commit_delta_journal_timed(
     let stage_start = std::time::Instant::now();
     if !already_committed {
         for receipt in &journal.receipt_delta {
-            store.append_receipt_record(receipt)?;
+            if !suffix
+                .as_ref()
+                .is_some_and(|s| s.receipts.contains(receipt.tx_id.as_str()))
+            {
+                store.append_receipt_record(receipt)?;
+            }
         }
     }
     timings.write_receipts_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
     if !already_committed {
-        store.append_ordered_batch_record(&journal.ordered_batch_id)?;
+        if !suffix.as_ref().is_some_and(|s| s.ordered_batch) {
+            store.append_ordered_batch_record(&journal.ordered_batch_id)?;
+        }
         if bounded_index_active {
             let commitment =
                 store.append_ordered_history_index_record(&journal.ordered_batch_id)?;
@@ -3254,16 +3623,29 @@ pub(super) fn apply_ordered_commit_delta_journal_timed(
     timings.write_ordered_batches_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
-    if !already_committed {
+    if !already_committed && !suffix.as_ref().is_some_and(|s| s.archive) {
         store.append_batch_archive_entry(journal.archive_entry.clone())?;
+        if !check_existing_suffix {
+            crate::crash_injection::cut(
+                "C6b-history",
+                store.data_dir(),
+                Some(journal.height),
+                None,
+            );
+        }
     }
     timings.write_batch_archive_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
     let committed_tip = if !already_committed {
-        store.append_block_record(&journal.block)?;
+        if !suffix.as_ref().is_some_and(|s| s.block) {
+            store.append_block_record(&journal.block)?;
+        }
         let next_tip = chain_tip_after_delta(&chain_tip, journal)?;
         store.write_chain_tip(&next_tip)?;
+        if !check_existing_suffix {
+            crate::crash_injection::cut("C6b-tip", store.data_dir(), Some(journal.height), None);
+        }
         next_tip
     } else {
         chain_tip.clone()
@@ -3553,4 +3935,68 @@ pub(super) struct OwnedBlockEvidence {
     pub(super) time_and_late_votes_root: Option<String>,
     pub(super) receipt_ids: Vec<String>,
     pub(super) fastpay_pre_state_effects: Vec<postfiat_types::FastPayVersionFenceV1>,
+}
+
+#[cfg(test)]
+mod profile_reader_tests {
+    use super::*;
+
+    /// Read2 F5: a proposal above 8 MiB is read with the profile limit only
+    /// on a profile chain, whatever suite signed it (here the emergency
+    /// suite, as after a roster switch); elsewhere the 8 MiB local file
+    /// limit refuses it.
+    #[test]
+    fn large_profile_proposal_needs_a_profile_genesis() {
+        let dir =
+            std::env::temp_dir().join(format!("postfiat-proposal-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proposal.json");
+        let receipt_ids = vec!["ab".repeat(48); 9 * 1024 * 1024 / 96];
+        let proposal = serde_json::json!({
+            "schema": "postfiat-block-proposal-v1",
+            "chain_id": "c",
+            "genesis_hash": "00",
+            "protocol_version": 1,
+            "block_height": 1,
+            "parent_hash": "00",
+            "batch_kind": "transparent",
+            "batch_id": "b",
+            "payload_hash": "00",
+            "state_root": "00",
+            "receipt_count": receipt_ids.len(),
+            "receipt_ids": receipt_ids,
+            "signature": {
+                "signer": "v",
+                "algorithm_id": postfiat_types::validator_profile::EMERGENCY.algorithm_id(),
+                "public_key_hex": "00",
+                "signature_hex": "00",
+            },
+        });
+        std::fs::write(&path, serde_json::to_vec(&proposal).unwrap()).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_LOCAL_JSON_FILE_BYTES);
+        assert!(read_block_proposal_file(&path, false).is_err());
+        assert_eq!(
+            read_block_proposal_file(&path, true).is_ok(),
+            cfg!(feature = "new-devnet-accounts")
+        );
+        // A profile genesis without the compact recovery activation height
+        // keeps the 8 MiB limit; with it, the profile limit.
+        let mut genesis = Genesis::new("reader");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        genesis.validator_profile = Some(postfiat_types::validator_profile::ValidatorGenesis {
+            nonce_hex: String::new(),
+            validators: Vec::new(),
+            governance: Vec::new(),
+            governance_threshold: 0,
+        });
+        assert!(!genesis.large_block_files());
+        assert!(read_block_proposal_file(&path, genesis.large_block_files()).is_err());
+        genesis.fastpay_compact_recovery_activation_height = Some(10);
+        assert!(genesis.large_block_files());
+        assert_eq!(
+            read_block_proposal_file(&path, genesis.large_block_files()).is_ok(),
+            cfg!(feature = "new-devnet-accounts")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

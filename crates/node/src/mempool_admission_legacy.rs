@@ -9,9 +9,8 @@
 
 use super::mempool_pending_view::admission_exec;
 use super::mempool_proposals::{
-    admission_base_ledger, enforce_mempool_admission_limits,
-    ensure_destination_addresses_admissible, mempool_has_tx_id, pending_asset_orchard_balances,
-    PendingPrefix,
+    admission_base_ledger, admission_genesis_for_destinations, enforce_mempool_admission_limits,
+    mempool_has_tx_id, pending_asset_orchard_balances, PendingPrefix,
 };
 use super::*;
 
@@ -22,9 +21,9 @@ pub(super) fn admit_signed_transfer_to_mempool_legacy(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&transfer_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis =
+        admission_genesis_for_destinations(&store, &transfer_destination_addresses(&signed))?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -37,7 +36,9 @@ pub(super) fn admit_signed_transfer_to_mempool_legacy(
     let ledger = admission_base_ledger(&store)?;
     let mempool = store.read_mempool()?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     enforce_mempool_admission_limits(&mempool, &signed.unsigned.from)?;
     let tx_id = transfer_tx_id(&signed);
     if mempool_has_tx_id(&mempool, &tx_id) {
@@ -184,9 +185,9 @@ pub(super) fn admit_signed_payment_v2_to_mempool_legacy(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&payment_v2_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis =
+        admission_genesis_for_destinations(&store, &payment_v2_destination_addresses(&signed))?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -199,7 +200,9 @@ pub(super) fn admit_signed_payment_v2_to_mempool_legacy(
     let ledger = admission_base_ledger(&store)?;
     let mempool = store.read_mempool()?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     enforce_mempool_admission_limits(&mempool, &signed.unsigned.from)?;
     let tx_id = payment_v2_tx_id(&signed);
     if mempool_has_tx_id(&mempool, &tx_id) {
@@ -338,9 +341,11 @@ pub(super) fn admit_signed_escrow_transaction_to_mempool_legacy(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&escrow_transaction_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis = admission_genesis_for_destinations(
+        &store,
+        &escrow_transaction_destination_addresses(&signed),
+    )?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -353,7 +358,9 @@ pub(super) fn admit_signed_escrow_transaction_to_mempool_legacy(
     let ledger = admission_base_ledger(&store)?;
     let mempool = store.read_mempool()?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     enforce_mempool_admission_limits(&mempool, &signed.unsigned.source)?;
     let tx_id = escrow_transaction_tx_id(&signed);
     if mempool_has_tx_id(&mempool, &tx_id) {

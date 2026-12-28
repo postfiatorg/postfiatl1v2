@@ -10,14 +10,14 @@
   },
   "counts": {
     "authorized_protocol_mutation_public": 12,
-    "controlled_write_gated": 17,
+    "controlled_write_gated": 18,
     "operator_or_local_only": 40,
     "owned_lane_gated": 9,
     "privacy_alpha_gated": 4,
     "private_action_gated": 2,
     "read_only_public": 93,
     "sdk_only_or_unknown": 0,
-    "total_methods": 177
+    "total_methods": 178
   },
   "gaps": [
     {
@@ -36,10 +36,10 @@
       "severity": "authenticated_protocol_surface"
     }
   ],
-  "generated_utc": "2026-12-01T10:04:43Z",
+  "generated_utc": "2026-12-19T01:36:56Z",
   "git": {
     "dirty": true,
-    "revision": "e4be40e8cf03cd33dea9b61954d1c7ae6af8c369"
+    "revision": "276b64cbdb77b1e8acfc6445669561dc461f0d20"
   },
   "methods": [
     {
@@ -1433,6 +1433,22 @@
       "remote_rpc_implemented": true,
       "requires_finality_submit_switch": false,
       "sdk_constant": true
+    },
+    {
+      "authorized_protocol_mutation_public": false,
+      "controlled_write_allowed_when_enabled": true,
+      "method": "mempool_submit_signed_nft_transaction_finality",
+      "node_dispatch": false,
+      "notes": "",
+      "owned_lane_allowed_when_enabled": false,
+      "posture": "controlled_write_gated",
+      "privacy_alpha_allowed_when_enabled": false,
+      "python_client": false,
+      "remote_enabled_by_default": false,
+      "remote_read_allowed": false,
+      "remote_rpc_implemented": true,
+      "requires_finality_submit_switch": true,
+      "sdk_constant": false
     },
     {
       "authorized_protocol_mutation_public": false,

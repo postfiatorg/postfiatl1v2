@@ -48,7 +48,7 @@ fn write_replay_block_file(path: &Path, block: &BlockRecord) {
 // certified-delta apply: the canonical archived batch payload text, the
 // external certificate reconstructed from the archived block, and the
 // canonical replay block record.
-fn stage_certified_catch_up_artifacts(
+pub(super) fn stage_certified_catch_up_artifacts(
     source_dir: &Path,
     destination_dir: &Path,
     work_dir: &Path,
@@ -84,7 +84,7 @@ fn stage_certified_catch_up_artifacts(
     (block_file, batch_file, certificate_file)
 }
 
-fn status_tuple(data_dir: &Path) -> (u64, String, String) {
+pub(super) fn status_tuple(data_dir: &Path) -> (u64, String, String) {
     let report = status(NodeOptions {
         data_dir: data_dir.to_path_buf(),
     })
@@ -220,6 +220,8 @@ fn ar03_quorum_first_commit_with_offline_validator_converges_after_recovery() {
         block_one_certificate
             .certificate
             .votes
+            .legacy()
+            .unwrap()
             .iter()
             .all(|vote| vote.validator != AR03_OFFLINE_VALIDATOR),
         "offline validator must not contribute a vote to the first commit"
@@ -363,6 +365,8 @@ fn ar03_quorum_first_commit_with_offline_validator_converges_after_recovery() {
         block_two_certificate
             .certificate
             .votes
+            .legacy()
+            .unwrap()
             .iter()
             .any(|vote| vote.validator == AR03_OFFLINE_VALIDATOR),
         "recovered validator must vote in the post-recovery commit"

@@ -1,4 +1,4 @@
-// Disk layout of the `account_tx` history index (schema v5). Included from
+// Disk layout of the `account_tx` history index (schema v9). Included from
 // lib.rs next to block_finality.rs, which computes the rows.
 //
 // <data-dir>/account_tx_index_meta.json      disk index metadata (counts, ranges)
@@ -25,10 +25,13 @@ const ACCOUNT_TX_ACCOUNT_HEAD_FILE: &str = "head.json";
 // v4 rows attribute an `escrow_finish` to the recipient who signed it.
 // v5 also indexes the public account effects of PQ payments.
 // v6 also indexes confirmed FastPay v3 effects from `block.fastpay_pre_state_effects`.
-const ACCOUNT_TX_INDEX_SCHEMA: &str = "postfiat-account-tx-index-v6";
-const ACCOUNT_TX_DISK_INDEX_SCHEMA: &str = "postfiat-account-tx-disk-index-v6";
-const ACCOUNT_TX_ACCOUNT_HEAD_SCHEMA: &str = "postfiat-account-tx-account-head-v6";
-const ACCOUNT_TX_ACCOUNT_CHUNK_SCHEMA: &str = "postfiat-account-tx-account-chunk-v6";
+// v7 adds Solana deposit credits and labels Solana burns on root-account chains.
+// v8 resolves independent FastPay keys and preserves the asset of each output and unwrap.
+// v9 includes FastPay effects on governance and bridge blocks during live append.
+const ACCOUNT_TX_INDEX_SCHEMA: &str = "postfiat-account-tx-index-v9";
+const ACCOUNT_TX_DISK_INDEX_SCHEMA: &str = "postfiat-account-tx-disk-index-v9";
+const ACCOUNT_TX_ACCOUNT_HEAD_SCHEMA: &str = "postfiat-account-tx-account-head-v9";
+const ACCOUNT_TX_ACCOUNT_CHUNK_SCHEMA: &str = "postfiat-account-tx-account-chunk-v9";
 /// Rows per account chunk written by `account-tx-index-build`. Commits use the
 /// value recorded in the metadata.
 pub(crate) const ACCOUNT_TX_CHUNK_ROWS: u64 = 64;
@@ -177,7 +180,7 @@ pub fn rebuild_account_tx_index(
     })
 }
 
-/// Extends a v3 disk index whose tip is on the local chain by the blocks after
+/// Extends a current-schema disk index whose tip is on the local chain by the blocks after
 /// it, through the same per-block append the commit uses. `None` when there is
 /// no such index, so the caller rebuilds.
 fn catch_up_account_tx_disk_index(
@@ -213,7 +216,13 @@ fn catch_up_account_tx_disk_index(
         let receipt_by_tx = receipt_by_tx_id(receipts, block_log)?;
         let shards_dir = account_tx_account_shards_dir(store.data_dir());
         for block in &block_log.blocks[extension_start..] {
-            let rows = account_tx_rows_for_block(block, archive, &receipt_by_tx)?;
+            let rows = account_tx_rows_for_block(
+                genesis.root_account_hash.is_some(),
+                fastpay_index_ledger(store, block)?.as_ref(),
+                block,
+                archive,
+                &receipt_by_tx,
+            )?;
             if !append_block_to_account_tx_disk_index(&shards_dir, &mut disk_index, block, &rows)? {
                 return Ok(None);
             }
@@ -237,12 +246,16 @@ fn rebuild_account_tx_disk_index(
     let mut disk_index = AccountTxDiskIndex::empty(genesis, ACCOUNT_TX_CHUNK_ROWS);
     let mut accounts: BTreeMap<String, (Vec<AccountTxRow>, u64, u64, String)> = BTreeMap::new();
     for block in &block_log.blocks {
-        if !account_tx_indexes_batch_kind(&block.header.batch_kind)
-            && block.fastpay_pre_state_effects.is_empty()
-        {
+        if account_tx_source(block) == AccountTxSource::None {
             continue;
         }
-        let rows = account_tx_rows_for_block(block, archive, &receipt_by_tx)?;
+        let rows = account_tx_rows_for_block(
+            genesis.root_account_hash.is_some(),
+            fastpay_index_ledger(store, block)?.as_ref(),
+            block,
+            archive,
+            &receipt_by_tx,
+        )?;
         disk_index.record_block(block.header.height, rows.len());
         for (address, account_rows) in account_tx_rows_by_account(&rows) {
             let entry = accounts
@@ -349,7 +362,7 @@ pub(crate) fn append_account_tx_index_after_commit(
     if !meta_path.exists() && !account_tx_index_path(data_dir).exists() {
         return Ok(AccountTxIndexAppend::NotIndexed);
     }
-    let rows = account_tx_rows_for_committed_block(block, archive_entry, receipts)?;
+    let rows = account_tx_rows_for_committed_block(store, genesis, block, archive_entry, receipts)?;
     let mut disk_index = match read_account_tx_disk_index_file(&meta_path) {
         Ok(index) => index,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -387,31 +400,40 @@ pub(crate) fn append_account_tx_index_after_commit(
 /// The `account_tx` rows of one committed block, from the commit's own block,
 /// archive entry and receipts (never the full history).
 fn account_tx_rows_for_committed_block(
+    store: &NodeStore,
+    genesis: &Genesis,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipts: &[Receipt],
 ) -> io::Result<Vec<AccountTxRow>> {
-    if !account_tx_indexes_batch_kind(&block.header.batch_kind) {
-        return Ok(Vec::new());
-    }
-    if archive_entry.batch_kind != block.header.batch_kind
-        || archive_entry.batch_id != block.header.batch_id
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "block {} archive entry does not match its batch",
-                block.header.height
-            ),
-        ));
-    }
-    // The block's own receipts, under the same repeated-id rule as the build:
-    // only governance blocks may repeat an id, and they have no rows.
-    let block_log = BlockLog {
-        blocks: vec![block.clone()],
-    };
-    let receipt_by_tx = receipt_by_tx_id(receipts, &block_log)?;
-    account_tx_rows_for_archived_block(block, archive_entry, &receipt_by_tx)
+    collect_account_tx_rows(
+        fastpay_index_ledger(store, block)?.as_ref(),
+        block,
+        None,
+        || {
+            if archive_entry.batch_kind != block.header.batch_kind
+                || archive_entry.batch_id != block.header.batch_id
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "block {} archive entry does not match its batch",
+                        block.header.height
+                    ),
+                ));
+            }
+            let block_log = BlockLog {
+                blocks: vec![block.clone()],
+            };
+            let receipt_by_tx = receipt_by_tx_id(receipts, &block_log)?;
+            account_tx_batch_rows(
+                genesis.root_account_hash.is_some(),
+                block,
+                archive_entry,
+                &receipt_by_tx,
+            )
+        },
+    )
 }
 
 /// Moves the aggregate metadata to the disk index's tip when the disk index
@@ -458,7 +480,7 @@ fn append_block_to_account_tx_disk_index(
     block: &BlockRecord,
     rows: &[AccountTxRow],
 ) -> io::Result<bool> {
-    if account_tx_indexes_batch_kind(&block.header.batch_kind) {
+    if account_tx_source(block) != AccountTxSource::None {
         let height = block.header.height;
         for (address, account_rows) in account_tx_rows_by_account(rows) {
             let head_path = shards_dir

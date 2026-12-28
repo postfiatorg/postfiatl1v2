@@ -216,11 +216,10 @@ theorem pfsh03_spend_auth_dichotomy
       · exact Or.inr (Or.inr (Or.inl ⟨hHash, hAddr⟩))
       · exact Or.inr (Or.inr (Or.inr ⟨hAddr, hCoinMatch⟩))
 
-/-- **PFSH03 Theorem 4 (Spend Authorization — ZERO Appendix A.4, ZERO QROM-ZK, ZERO JointPRF):**
-    Unmodified-oracle extraction (`epsExt`, Theorem 2A — identical to Value Conservation Theorem 3)
-    plus standard NIST FIPS-204 ML-DSA-65 EUF-CMA and 384-bit SHAKE256/SHA-384 collision resistance
-    bounds ALL three modes (Mode 1 unspent-note theft, Mode 2 tx hijacking/malleation, and
-    Mode 3 deposit forgery for key-pinned accounts). -/
+/-- PFSH03 Theorem 4 is an identity and accounting placeholder. It records the
+    authorization error terms and takes the bound directly as the hypothesis
+    `hBound`. This declaration does not formalize or prove the cryptographic
+    extraction or EUF-CMA reduction. -/
 theorem pfsh03_theorem4_zero_appA4
     (advAuth epsExt advMLDSA_Spend advMLDSA_Mint
      advCR_TXCTX advCR_PK advCR_Addr advCR_Coin advCR_SN advCR_Node advZeroPre

@@ -436,7 +436,7 @@
 
         for (section, expected) in [
             ("commitments", pool.output_commitments.clone()),
-            ("nullifiers", pool.nullifiers.clone()),
+            ("nullifiers", pool.nullifiers.to_vec()),
         ] {
             for limit in [None, Some(500), Some(10_000)] {
                 let pages = private_pool_all_pages(&data_dir, &token, section, limit);

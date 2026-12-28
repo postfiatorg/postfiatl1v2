@@ -55,6 +55,10 @@ class FakeRunner:
     def run(self, argv, *, input_text=None, capture=True):
         args = list(argv)
         self.calls.append((args, input_text))
+        if len(args) > 1 and args[1].endswith("/scripts/verify-release"):
+            import hashlib
+            digest = hashlib.sha256(Path(args[-1]).read_bytes()).hexdigest()
+            return subprocess.CompletedProcess(args, 0, json.dumps({"verified": True, "binary_sha256": digest}))
         if args[0] == "scp" and "-r" in args:
             Path(args[-1]).mkdir(parents=True, exist_ok=False)
         if "snapshot-export-signed-finalized-checkpoint" in args:

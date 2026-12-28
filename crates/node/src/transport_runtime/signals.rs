@@ -11,6 +11,10 @@ extern "C" fn transport_validator_signal_handler(_: libc::c_int) {
 }
 
 #[cfg(unix)]
+#[expect(
+    clippy::fn_to_numeric_cast_any,
+    reason = "POSIX libc::signal requires casting extern C fn pointer to sighandler_t"
+)]
 pub(super) fn install_transport_validator_signal_handlers() -> Result<(), String> {
     // The command owns its process. A handler only flips an atomic flag; the
     // nonblocking accept loop performs all cleanup in normal Rust code.

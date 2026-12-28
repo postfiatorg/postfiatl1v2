@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+postfiat-bridge = { path = "../bridge" }
 alloy-sol-types = "=1.5.7"
 alloy-sol-macro = "=1.5.7"
 alloy-sol-type-parser = "=1.5.7"
@@ -20,3 +21,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha3.workspace = true
 thiserror = "2"
+
+[lints]
+workspace = true

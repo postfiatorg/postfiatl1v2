@@ -240,6 +240,7 @@ fn unsigned_transition(
         )
     };
     let mut transition = CobaltGovernanceAuthorityTransitionV1 {
+        cobalt_safety_witness: None,
         schema: COBALT_AUTHORITY_TRANSITION_SCHEMA_V1.to_string(),
         transition_id: String::new(),
         chain_id: manifest.genesis.chain_id.clone(),
@@ -260,6 +261,12 @@ fn unsigned_transition(
         approval_quorum,
         approvals: Vec::new(),
     };
+    transition.cobalt_safety_witness = Some(crate::cobalt_handoff::authority_witness(
+        &manifest.genesis,
+        governance,
+        &transition,
+        postfiat_consensus_cobalt::COBALT_CHALLENGE_STATE_CLEARED,
+    )?);
     transition.transition_id = cobalt_authority_transition_id(&transition)?;
     Ok(transition)
 }
@@ -771,12 +778,20 @@ fn prepare_update(
     updated_registry.validators[subject_index].public_key_hex = replacement.public_key_hex.clone();
     let validators = manifest.validators();
     let new_root = validator_registry_root(&updated_registry, &validators)?;
-    let new_graph_root = new_trust_graph_root.map(str::to_string).unwrap_or_else(|| {
-        hash_hex(
-            "postfiat.cobalt.handoff-rehearsal.trust-graph.v1",
-            new_root.as_bytes(),
-        )
-    });
+    let domain = crate::cobalt_domain(&manifest.genesis);
+    let new_graph_root = crate::cobalt_handoff::cobalt_successor_graph(
+        &domain,
+        &new_root,
+        &validators,
+        height,
+        Some(&manifest.trust_graph_root),
+    )?
+    .trust_graph_root;
+    if new_trust_graph_root.is_some_and(|root| root != new_graph_root) {
+        return Err(invalid(
+            "new trust graph root does not match the canonical successor",
+        ));
+    }
     let mut graph_transition = TrustGraphTransition {
         previous_registry_root: manifest.registry_root.clone(),
         new_registry_root: new_root.clone(),
@@ -784,11 +799,6 @@ fn prepare_update(
         new_trust_graph_root: new_graph_root.clone(),
         activation_height: height,
         transition_id: String::new(),
-    };
-    let domain = postfiat_consensus_cobalt::CobaltDomain {
-        chain_id: manifest.genesis.chain_id.clone(),
-        genesis_hash: genesis_hash(&manifest.genesis),
-        protocol_version: manifest.genesis.protocol_version,
     };
     graph_transition.transition_id =
         trust_graph_transition_id(&domain, &graph_transition).map_err(invalid)?;
@@ -813,7 +823,7 @@ fn prepare_update(
     };
     let quorum = crate::bft_quorum_threshold(manifest.validators().len())
         .map_err(|error| invalid(error.to_string()))?;
-    let update = certify_validator_registry_update_with_trust_graph_transition(
+    let mut update = certify_validator_registry_update_with_trust_graph_transition(
         &domain,
         &EssentialSubsetConfig {
             validators: manifest.validators(),
@@ -824,6 +834,13 @@ fn prepare_update(
         manifest.validators()[..quorum].to_vec(),
     )
     .map_err(invalid)?;
+    update.cobalt_safety_witness = Some(crate::cobalt_handoff::update_witness(
+        &domain,
+        &governance,
+        &manifest.registry,
+        &update,
+        postfiat_consensus_cobalt::COBALT_CHALLENGE_STATE_CLEARED,
+    )?);
     write_json(
         output,
         &serde_json::to_value(&update).map_err(|error| invalid(error.to_string()))?,

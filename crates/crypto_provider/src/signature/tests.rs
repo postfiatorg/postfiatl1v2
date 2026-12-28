@@ -24,6 +24,41 @@ fn slh_candidates() -> [SignatureScheme; 2] {
 }
 
 #[test]
+fn ml_dsa_import_rejects_out_of_range_secret_coefficients() {
+    // ML-DSA-44 is available only via the vendored decoder. The provider
+    // imports 65 and 87 private keys as part of signing.
+    let (_, key) = fips204::ml_dsa_44::KG::keygen_from_seed(&[42; 32]);
+    let bytes = key.into_bytes();
+    assert!(fips204::ml_dsa_44::PrivateKey::try_from_bytes(bytes).is_ok());
+    for start in [128, 128 + 4 * 96] {
+        let mut bad = bytes;
+        bad[start] = (bad[start] & !7) | 5;
+        assert!(fips204::ml_dsa_44::PrivateKey::try_from_bytes(bad).is_err());
+    }
+
+    for (scheme, l, bits, eta) in [
+        (SignatureScheme::MlDsa65, 5, 4, 4),
+        (SignatureScheme::MlDsa87, 7, 3, 2),
+    ] {
+        let pair = keygen_from_seed(scheme, &[42; 32]).unwrap();
+        let signature = sign(scheme, &pair.private_key, b"ctx", b"message").unwrap();
+        verify(scheme, &pair.public_key, b"ctx", b"message", &signature).unwrap();
+        for (start, reason) in [
+            (128, "Alg 25: s1 out of range"),
+            (128 + l * 32 * bits, "Alg 25: s2 out of range"),
+        ] {
+            let mut bad = pair.private_key.clone();
+            // BitUnpack decodes eta minus the packed value.
+            bad[start] = (bad[start] & (u8::MAX << bits)) | (2 * eta + 1);
+            assert_eq!(
+                sign(scheme, &bad, b"ctx", b"message"),
+                Err(SignatureError::MalformedKey { scheme, reason })
+            );
+        }
+    }
+}
+
+#[test]
 fn scheme_metadata_matches_standards_and_cnsa_policy() {
     assert_eq!(SignatureScheme::MlDsa65.algorithm_id(), "ML-DSA-65");
     assert_eq!(SignatureScheme::MlDsa65.public_key_len(), 1_952);
@@ -56,7 +91,12 @@ fn scheme_metadata_matches_standards_and_cnsa_policy() {
         assert_eq!(slh.security_category(), 5);
         assert_eq!(slh.family(), SignatureFamily::HashBased);
         assert!(!slh.in_cnsa_2_0());
-        assert_eq!(slh.is_built(), cfg!(feature = "experimental-slh"));
+        let built = match slh {
+            SignatureScheme::SlhDsaSha2_256s => cfg!(feature = "slh-sha2"),
+            SignatureScheme::SlhDsaShake256s => cfg!(feature = "experimental-slh"),
+            _ => unreachable!(),
+        };
+        assert_eq!(slh.is_built(), built);
     }
     assert_eq!(
         SignatureScheme::SlhDsaSha2_256s.algorithm_id(),
@@ -101,7 +141,7 @@ fn key_pair_debug_redacts_private_key() {
 #[cfg(not(feature = "experimental-slh"))]
 #[test]
 fn slh_dsa_variants_return_scheme_not_built_without_panicking() {
-    for scheme in slh_candidates() {
+    for scheme in slh_candidates().into_iter().filter(|s| !s.is_built()) {
         let err = keygen(scheme).expect_err("keygen not built");
         assert_eq!(err, SignatureError::SchemeNotBuilt { scheme });
         assert_eq!(err.code(), "signature_scheme_not_built");
@@ -657,6 +697,72 @@ fn acvp_external_pure_sigver_and_siggen_known_answer_vectors() {
 }
 
 #[test]
+fn ml_dsa_matches_0_4_6_bytes_and_cross_verifies_with_registry() {
+    use fips204_reference::traits::{KeyGen as _, Signer as _};
+    use sha3::{Digest, Sha3_256};
+
+    const MESSAGE: &[u8] = b"ML-DSA compatibility";
+    const KEY_SEED: [u8; 32] = [7; 32];
+    const SIGN_SEED: [u8; 32] = [9; 32];
+
+    // Pin the fixed-width public key, private key and signature from crates.io
+    // 0.4.6 without keeping the old library in the dependency graph.
+    macro_rules! check {
+        ($module:ident, $scheme:ident, $legacy_digest:literal) => {{
+            let scheme = SignatureScheme::$scheme;
+            let pair = keygen_from_seed(scheme, &KEY_SEED).expect("provider keygen");
+            let signature = sign_with_seed(
+                scheme,
+                &pair.private_key,
+                TX_SIGNATURE_CONTEXT,
+                MESSAGE,
+                &SIGN_SEED,
+            )
+            .expect("provider sign");
+            let digest = Sha3_256::new()
+                .chain_update(&pair.public_key)
+                .chain_update(pair.private_key.as_slice())
+                .chain_update(&signature)
+                .finalize();
+            assert_eq!(crate::bytes_to_hex(&digest), $legacy_digest);
+
+            let (pk, sk) = fips204_reference::$module::KG::keygen_from_seed(&KEY_SEED);
+            let reference = sk
+                .try_sign_with_seed(&SIGN_SEED, MESSAGE, TX_SIGNATURE_CONTEXT)
+                .expect("registry sign");
+            assert!(pk.verify(
+                MESSAGE,
+                signature.as_slice().try_into().expect("signature length"),
+                TX_SIGNATURE_CONTEXT
+            ));
+            let public_key = pk.into_bytes();
+            verify(
+                scheme,
+                &public_key,
+                TX_SIGNATURE_CONTEXT,
+                MESSAGE,
+                &reference,
+            )
+            .expect("provider verifies registry signature");
+            assert_eq!(pair.public_key, public_key);
+            assert!(pair.private_key.as_slice() == sk.into_bytes());
+            assert_eq!(signature, reference);
+        }};
+    }
+
+    check!(
+        ml_dsa_65,
+        MlDsa65,
+        "fdce03ccf77a4e7b44f1bb5c684c01e893b8e4333c445b224b5505bb7c39576b"
+    );
+    check!(
+        ml_dsa_87,
+        MlDsa87,
+        "b55aeadb64fbcb368637d419f17aac772c3253513d6db7986eb9bad8d6c2c9c5"
+    );
+}
+
+#[test]
 fn ml_dsa_87_verify_matches_upstream_fips204_reference() {
     fn reference_verify_87(pk: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
         let Ok(pk): Result<[u8; reference_ml_dsa_87::PK_LEN], _> = pk.try_into() else {
@@ -781,7 +887,7 @@ fn ml_dsa_65_and_87_median_verify_time() {
     );
 }
 
-#[cfg(feature = "experimental-slh")]
+#[cfg(feature = "slh-sha2")]
 fn acvp_slh_vectors() -> Value {
     serde_json::from_str(include_str!(
         "../../tests/fixtures/acvp-slh-dsa-external-pure.json"
@@ -789,12 +895,12 @@ fn acvp_slh_vectors() -> Value {
     .unwrap()
 }
 
-#[cfg(feature = "experimental-slh")]
+#[cfg(feature = "slh-sha2")]
 #[test]
 fn slh_pure_verification_matches_all_nist_external_256s_cases() {
     let vectors = acvp_slh_vectors();
     let cases = vectors["cases"].as_array().unwrap();
-    for scheme in slh_candidates() {
+    for scheme in slh_candidates().into_iter().filter(|s| s.is_built()) {
         let group: Vec<_> = cases
             .iter()
             .filter(|c| c["scheme"] == scheme.algorithm_id())
@@ -830,13 +936,12 @@ fn slh_pure_verification_matches_all_nist_external_256s_cases() {
     }
 }
 
-#[cfg(feature = "experimental-slh")]
+#[cfg(feature = "slh-sha2")]
 #[test]
 fn slh_keygen_matches_all_nist_256s_cases() {
-    use fips205::traits::{KeyGen, SerDes};
     let vectors = acvp_slh_vectors();
     let cases = vectors["keyGenCases"].as_array().expect("keyGen vectors");
-    for scheme in slh_candidates() {
+    for scheme in slh_candidates().into_iter().filter(|s| s.is_built()) {
         let group: Vec<_> = cases
             .iter()
             .filter(|c| c["scheme"] == scheme.algorithm_id())
@@ -848,12 +953,18 @@ fn slh_keygen_matches_all_nist_256s_cases() {
             let (a, b, c) = (seed("skSeed"), seed("skPrf"), seed("pkSeed"));
             let (pk, sk) = match scheme {
                 SignatureScheme::SlhDsaSha2_256s => {
-                    let (pk, sk) = fips205::slh_dsa_sha2_256s::KG::keygen_from_seed(&a, &b, &c);
-                    (pk.into_bytes(), sk.into_bytes())
+                    let mut seeds = [0; 96];
+                    seeds[..32].copy_from_slice(&a);
+                    seeds[32..64].copy_from_slice(&b);
+                    seeds[64..].copy_from_slice(&c);
+                    let key = root_key_from_seeds(&seeds);
+                    (key.public_key, key.private_key.to_vec())
                 }
+                #[cfg(feature = "experimental-slh")]
                 SignatureScheme::SlhDsaShake256s => {
+                    use fips205::traits::{KeyGen, SerDes};
                     let (pk, sk) = fips205::slh_dsa_shake_256s::KG::keygen_from_seed(&a, &b, &c);
-                    (pk.into_bytes(), sk.into_bytes())
+                    (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
                 }
                 _ => unreachable!(),
             };
@@ -863,11 +974,11 @@ fn slh_keygen_matches_all_nist_256s_cases() {
     }
 }
 
-#[cfg(feature = "experimental-slh")]
+#[cfg(feature = "slh-sha2")]
 #[test]
 fn slh_hedged_signatures_bind_message_context_and_scheme() {
     let message = b"synthetic transfer";
-    for scheme in slh_candidates() {
+    for scheme in slh_candidates().into_iter().filter(|s| s.is_built()) {
         assert_eq!(
             AllowedSchemes::default().parse(scheme.algorithm_id()),
             Err(SignatureError::UnsupportedAlgorithm {
@@ -910,7 +1021,10 @@ fn slh_hedged_signatures_bind_message_context_and_scheme() {
                 Err(SignatureError::VerificationFailed { scheme })
             );
         }
-        for other in slh_candidates().into_iter().filter(|s| *s != scheme) {
+        for other in slh_candidates()
+            .into_iter()
+            .filter(|s| *s != scheme && s.is_built())
+        {
             assert_eq!(
                 verify(
                     other,

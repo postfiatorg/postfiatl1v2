@@ -6,23 +6,51 @@ pub fn shield_mint(options: ShieldMintOptions) -> io::Result<ShieldedNote> {
     ))
 }
 
+fn fee_schedule_next(store: &NodeStore, genesis: &Genesis) -> io::Result<bool> {
+    Ok(fee_schedule_v1::active(
+        genesis,
+        &store.read_governance()?,
+        next_block_height_from_chain_tip(store, genesis)?,
+    ))
+}
+
+fn orchard_wire_floor(action: &ShieldedAction, count: usize, reserve: u64) -> io::Result<u64> {
+    use postfiat_execution::fee_schedule_v1::{minimum_fee_v1, TxFamily, TxMetrics};
+    let bytes = serde_json::to_vec(action).map_err(invalid_data)?.len();
+    let mut metrics = TxMetrics::new(TxFamily::OrchardNative, bytes as u64);
+    metrics.orchard_action_count = count as u64;
+    metrics.creation_reserve = reserve;
+    minimum_fee_v1(&metrics).ok_or_else(|| invalid_data("fee_overflow"))
+}
+
 pub fn verify_or_apply_orchard_action(
     options: OrchardActionOptions,
 ) -> io::Result<OrchardActionReport> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let action = read_orchard_action_file(&options.action_file)?;
+    let floor = if fee_schedule_next(&store, &genesis)? {
+        let envelope = ShieldedAction::OrchardV1(OrchardActionPayload {
+            action_json: serde_json::to_string(&action).map_err(invalid_data)?,
+        });
+        Some(check_native_builder_v1(&envelope, &store.read_ledger()?)?)
+    } else {
+        None
+    };
     let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
     let verified =
         verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
     let mut shielded = store.read_shielded()?;
     let (receipt, applied) = if options.apply {
-        let receipt = apply_verified_orchard_action_to_shielded_state(
+        let mut receipt = apply_verified_orchard_action_to_shielded_state(
             &genesis,
             &mut shielded,
             &action,
             &verified,
         )?;
+        if let Some(floor) = floor {
+            receipt.minimum_fee = floor;
+        }
         let applied = receipt.accepted;
         if applied {
             store.write_shielded(&shielded)?;
@@ -535,6 +563,44 @@ pub fn orchard_view_key_export(
     Ok(orchard_view_key_report(&options.view_key_file, &view_key))
 }
 
+/// Transparent funding has no Orchard FVK. Keep an independent sender OVK
+/// local to this wallet directory, separate from all replicated action files.
+fn native_output_ovk(data_dir: &Path) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+    use std::io::{Read, Write};
+    let path = data_dir.join("orchard-outgoing-viewing-key.bin");
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut file) => {
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut *key)?;
+            file.write_all(&*key)?;
+            file.sync_all()?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&path)?;
+            if !meta.is_file() || meta.len() != 32 {
+                return Err(io::Error::other("invalid Orchard outgoing key file"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(io::Error::other("Orchard outgoing key must be private"));
+                }
+            }
+            std::fs::File::open(path)?.read_exact(&mut *key)?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(key)
+}
+
 pub fn create_orchard_output_action(
     options: OrchardOutputActionOptions,
 ) -> io::Result<OrchardOutputActionReport> {
@@ -558,6 +624,7 @@ pub fn create_orchard_output_action(
         &recipient_address_raw_hex,
         options.value,
         memo,
+        &*native_output_ovk(&options.data_dir)?,
     )
     .map_err(invalid_data)?;
     let verified =
@@ -723,6 +790,14 @@ pub fn orchard_test_vector(
     })
 }
 
+fn check_native_orchard_deposit_launch(genesis: &Genesis) -> io::Result<()> {
+    if genesis.root_account_hash.is_some() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+            "native Orchard deposits are disabled by the root-profile private pool launch setting"));
+    }
+    Ok(())
+}
+
 pub fn create_orchard_deposit_action(
     options: OrchardDepositActionOptions,
 ) -> io::Result<OrchardDepositActionReport> {
@@ -740,6 +815,7 @@ pub fn create_orchard_deposit_action(
 
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    check_native_orchard_deposit_launch(&genesis)?;
     let ledger = store.read_ledger()?;
     let shielded = store.read_shielded()?;
     let anchor = orchard_latest_retained_anchor(&shielded, ORCHARD_DEFAULT_POOL_ID)?;
@@ -747,11 +823,20 @@ pub fn create_orchard_deposit_action(
     let memo = orchard_memo_bytes(options.memo_hex.as_deref())?;
     let (policy_id, disclosure_hash) =
         orchard_deposit_payload_values(options.policy_id.clone(), options.disclosure_hash.clone())?;
+    // Attach the signed funding binding only when the next block is at or past
+    // the `orchard_deposit_binding_v1` height; validators refuse it below that.
+    let bridge_governance = store.read_governance()?;
+    let bind_funding = asset_execution_compatibility_from_store(&store, &bridge_governance)?
+        .orchard_deposit_binding_v1_active(
+            &genesis,
+            next_block_height_from_chain_tip(&store, &genesis)?,
+        );
 
+    let v1 = fee_schedule_next(&store, &genesis)?;
     let mut fee = options.fee;
     let mut last_minimum_fee = 0;
     for _ in 0..3 {
-        let built = build_orchard_deposit_action_file(
+        let mut built = build_orchard_deposit_action_file(
             &genesis,
             &ledger,
             &options,
@@ -761,7 +846,20 @@ pub fn create_orchard_deposit_action(
             fee,
             &policy_id,
             &disclosure_hash,
+            bind_funding,
         )?;
+        if v1 {
+            let file = &built.file;
+            let envelope = ShieldedAction::OrchardDepositV1(OrchardDepositActionPayload {
+                action_json: serde_json::to_string(&file.action).map_err(invalid_data)?,
+                funding_transfer: file.funding_transfer.clone(),
+                amount: file.amount,
+                fee: file.fee,
+                policy_id: file.policy_id.clone(),
+                disclosure_hash: file.disclosure_hash.clone(),
+            });
+            built.report.minimum_fee = orchard_wire_floor(&envelope, built.report.action_count, 0)?;
+        }
         last_minimum_fee = built.report.minimum_fee;
         if fee < built.report.minimum_fee {
             if options.fee != 0 {
@@ -803,6 +901,7 @@ fn build_orchard_deposit_action_file(
     fee: u64,
     policy_id: &str,
     disclosure_hash: &str,
+    bind_funding: bool,
 ) -> io::Result<BuiltOrchardDepositAction> {
     let funding_amount = options.amount.checked_add(fee).ok_or_else(|| {
         io::Error::new(
@@ -810,39 +909,80 @@ fn build_orchard_deposit_action_file(
             "Orchard deposit amount plus fee overflowed",
         )
     })?;
-    let funding_transfer = build_signed_transfer(
-        genesis,
-        ledger,
-        &options.data_dir,
-        options.key_file.clone(),
-        FEE_COLLECTOR_ADDRESS.to_string(),
-        funding_amount,
-    )?;
-    let funding_transfer_id = transfer_tx_id(&funding_transfer);
-    let external_binding_hash = orchard_deposit_external_binding_hash(
-        OrchardDepositExternalBindingInput {
+    // Signs the burn-sink funding transfer, over `funding_binding` when the
+    // chain binds deposits, and derives the action's external binding from it.
+    let sign_funding = |funding_binding: Option<String>| -> io::Result<(SignedTransfer, String, String)> {
+        let funding_transfer = build_signed_transfer_with_orchard_deposit_binding(
             genesis,
-            pool_id: ORCHARD_DEFAULT_POOL_ID,
-            funding_transfer_id: &funding_transfer_id,
-            from_address: &funding_transfer.unsigned.from,
-            amount: options.amount,
-            fee,
-            policy_id,
-            disclosure_hash,
-        },
-    )?;
+            ledger,
+            &options.data_dir,
+            options.key_file.clone(),
+            FEE_COLLECTOR_ADDRESS.to_string(),
+            funding_amount,
+            funding_binding,
+        )?;
+        let funding_transfer_id = transfer_tx_id(&funding_transfer);
+        let external_binding_hash =
+            orchard_deposit_external_binding_hash(OrchardDepositExternalBindingInput {
+                genesis,
+                pool_id: ORCHARD_DEFAULT_POOL_ID,
+                funding_transfer_id: &funding_transfer_id,
+                from_address: &funding_transfer.unsigned.from,
+                amount: options.amount,
+                fee,
+                policy_id,
+                disclosure_hash,
+            })?;
+        Ok((funding_transfer, funding_transfer_id, external_binding_hash))
+    };
     let domain = orchard_authorizing_domain(genesis, ORCHARD_DEFAULT_POOL_ID)?;
-    let action = orchard_build_output_action_with_external_binding(
-        &domain,
-        ORCHARD_DEFAULT_POOL_ID,
-        0,
-        OrchardAnchor::parse_hex(anchor.clone()).map_err(invalid_data)?,
-        &recipient_address_raw_hex,
-        options.amount,
-        memo,
-        Some(&external_binding_hash),
-    )
-    .map_err(invalid_data)?;
+    let orchard_anchor = OrchardAnchor::parse_hex(anchor.clone()).map_err(invalid_data)?;
+    let ovk = native_output_ovk(&options.data_dir)?;
+    let (action, funding_transfer, funding_transfer_id, external_binding_hash) = if bind_funding {
+        // The transfer signs the unauthorized bundle and the bundle is then
+        // authorized against the transfer, so neither can be re-paired.
+        let mut signed = None;
+        let action = orchard_build_output_action_with_funding_binding(
+            &domain,
+            ORCHARD_DEFAULT_POOL_ID,
+            0,
+            orchard_anchor,
+            &recipient_address_raw_hex,
+            options.amount,
+            memo,
+            &ovk,
+            |funding_binding| {
+                let funding = sign_funding(Some(funding_binding.to_string())).map_err(|error| {
+                    postfiat_privacy_orchard::OrchardVerificationError::new(
+                        "funding_transfer_failed",
+                        error.to_string(),
+                    )
+                })?;
+                let external_binding_hash = funding.2.clone();
+                signed = Some(funding);
+                Ok(external_binding_hash)
+            },
+        )
+        .map_err(invalid_data)?;
+        let (funding_transfer, funding_transfer_id, external_binding_hash) = signed
+            .ok_or_else(|| io::Error::other("Orchard deposit funding transfer was not signed"))?;
+        (action, funding_transfer, funding_transfer_id, external_binding_hash)
+    } else {
+        let (funding_transfer, funding_transfer_id, external_binding_hash) = sign_funding(None)?;
+        let action = orchard_build_output_action_with_external_binding(
+            &domain,
+            ORCHARD_DEFAULT_POOL_ID,
+            0,
+            orchard_anchor,
+            &recipient_address_raw_hex,
+            options.amount,
+            memo,
+            &ovk,
+            Some(&external_binding_hash),
+        )
+        .map_err(invalid_data)?;
+        (action, funding_transfer, funding_transfer_id, external_binding_hash)
+    };
     let verified =
         verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
     let minimum_fee = orchard_minimum_resource_fee_for_action(&action);
@@ -973,17 +1113,15 @@ pub fn create_asset_orchard_ingress(
     let genesis = store.read_genesis()?;
     let ledger = store.read_ledger()?;
     let mempool = store.read_mempool()?;
-    let key_file = read_key_file(&options.key_file)?;
-    let source = key_file.address.clone();
-    let source_account = ledger.account(&source).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("source account `{source}` not found"),
-        )
-    })?;
-    let sequence = next_pending_sender_sequence(&mempool, &source, source_account.sequence)?;
+    let legacy_source = if genesis.root_account_hash.is_none() {
+        let source = read_key_file(&options.key_file)?.address.clone();
+        let committed = ledger.account(&source).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("source account `{source}` not found")))?.sequence;
+        let sequence = next_pending_sender_sequence(&mempool, &source, committed)?;
+        Some((source, sequence))
+    } else { None };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let quote_ledger = ledger_after_executable_mempool(
         &genesis,
         ledger,
@@ -992,6 +1130,25 @@ pub fn create_asset_orchard_ingress(
         asset_execution_compatibility,
         &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
     )?;
+    #[cfg(feature = "new-devnet-accounts")]
+    let appointment = if let Some(index) = &quote_ledger.everyday_key_owners {
+        let backup = crate::block_replay_wallet::read_everyday_backup(&options.key_file)?;
+        let key = backup.restore().map_err(io::Error::other)?;
+        let binding = index.get(&postfiat_types::root_accounts::everyday_key_fingerprint(&key.public_key))
+            .filter(|b| quote_ledger.account(&b.owner).is_some_and(|a| a.public_key_hex.as_deref() == Some(&bytes_to_hex(&key.public_key))))
+            .ok_or_else(|| io::Error::other("AssetOrchard ingress requires the current everyday backup"))?;
+        Some((binding.owner.clone(), binding.epoch))
+    } else { None };
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let appointment: Option<(String, u64)> = None;
+    let (source, sequence) = match (&appointment, legacy_source) {
+        (Some((owner, _)), _) => {
+            let account = quote_ledger.account(owner).ok_or_else(|| io::Error::other("appointed account missing"))?;
+            (owner.clone(), account.sequence.checked_add(1).ok_or_else(|| io::Error::other("source sequence exhausted"))?)
+        }
+        (None, Some(source)) => source,
+        _ => return Err(io::Error::other("appointed account missing")),
+    };
     let asset = quote_ledger
         .asset_definition(&options.asset_id)
         .ok_or_else(|| {
@@ -1000,45 +1157,6 @@ pub fn create_asset_orchard_ingress(
                 format!("asset `{}` not found", options.asset_id),
             )
         })?;
-    let burn_operation = AssetTransactionOperation::AssetBurn(AssetBurnOperation {
-        owner: source.clone(),
-        issuer: asset.issuer.clone(),
-        asset_id: options.asset_id.clone(),
-        amount: options.amount,
-    });
-    let mut fee = options.fee;
-    let (minimum_burn_fee, burn_fee) = loop {
-        let quoted = quote_signed_asset_transaction(
-            &genesis,
-            source.clone(),
-            fee,
-            sequence,
-            burn_operation.clone(),
-        )?;
-        let minimum_fee = minimum_asset_transaction_fee(&quoted)
-            .saturating_add(asset_transaction_state_expansion_fee(&quote_ledger, &quoted));
-        if fee >= minimum_fee {
-            break (minimum_fee, fee);
-        }
-        if options.fee != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("minimum AssetOrchard ingress burn fee is {minimum_fee}"),
-            ));
-        }
-        fee = minimum_fee;
-    };
-    let burn_transaction = wallet_sign_asset_transaction(WalletSignAssetTransactionOptions {
-        key_file: options.key_file,
-        chain_id: genesis.chain_id.clone(),
-        genesis_hash: genesis_hash(&genesis),
-        protocol_version: genesis.protocol_version,
-        fee: burn_fee,
-        sequence,
-        expected_source: Some(source.clone()),
-        operation: burn_operation,
-    })?;
-    let burn_transaction_id = asset_transaction_tx_id(&burn_transaction);
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
     let note_seed_hex = match options.note_seed_hex {
@@ -1079,6 +1197,58 @@ pub fn create_asset_orchard_ingress(
     let attach_commitment_opening = asset_execution_compatibility
         .orchard_ingress_binding_v1_activation_height
         .is_some();
+    let commitment_opening = attach_commitment_opening.then(|| asset_orchard_ingress_commitment_opening_from_public(&wallet_note.note));
+    let burn_operation = AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+        // Signed on every chain once the next block reaches the
+        // `orchard_deposit_binding_v1` height; refused below it.
+        orchard_delivery: asset_orchard_ingress_delivery_hash(
+            &genesis, asset_execution_compatibility, block_height,
+        ).map(|hash| postfiat_types::asset_orchard_account_delivery(
+            hash, ASSET_ORCHARD_POOL_ID_V1, &options.asset_id, options.amount, wallet_note.output_commitment.as_hex(),
+            &encrypted_output, commitment_opening.as_ref())),
+        owner: source.clone(),
+        issuer: asset.issuer.clone(),
+        asset_id: options.asset_id.clone(),
+        amount: options.amount,
+    });
+    let mut fee = options.fee;
+    let (minimum_burn_fee, burn_fee) = loop {
+        let quoted = if genesis.root_account_hash.is_some() {
+            let sender = quote_ledger.account(&source).ok_or_else(|| io::Error::other("missing burn source"))?;
+            let scheme = crate::lifecycle_queries::quoted_account_scheme(&genesis, sender, false);
+            crate::storage_commit::quote_asset_for_scheme(&genesis, scheme, source.clone(), fee, sequence, burn_operation.clone())
+        } else {
+            quote_signed_asset_transaction(&genesis, source.clone(), fee, sequence, burn_operation.clone())
+        }?;
+        let minimum_fee = minimum_asset_transaction_fee(&quoted)
+            .saturating_add(asset_transaction_state_expansion_fee(&quote_ledger, &quoted));
+        if fee >= minimum_fee {
+            break (minimum_fee, fee);
+        }
+        if options.fee != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("minimum AssetOrchard ingress burn fee is {minimum_fee}"),
+            ));
+        }
+        fee = minimum_fee;
+    };
+    let sign_options = WalletSignAssetTransactionOptions {
+        key_file: options.key_file,
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_hash(&genesis),
+        protocol_version: genesis.protocol_version,
+        fee: burn_fee,
+        sequence,
+        expected_source: Some(source.clone()),
+        operation: burn_operation,
+    };
+    let burn_transaction = match appointment {
+        #[cfg(feature = "new-devnet-accounts")]
+        Some((owner, epoch)) => wallet_sign_asset_transaction_appointed(sign_options, owner.parse().map_err(io::Error::other)?, epoch),
+        _ => wallet_sign_asset_transaction(sign_options),
+    }?;
+    let burn_transaction_id = asset_transaction_tx_id(&burn_transaction);
     let payload = AssetOrchardIngressV2ActionPayload {
         burn_transaction,
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
@@ -1086,9 +1256,7 @@ pub fn create_asset_orchard_ingress(
         amount: options.amount,
         output_commitment: wallet_note.output_commitment.as_hex().to_string(),
         encrypted_output,
-        commitment_opening: attach_commitment_opening.then(|| {
-            asset_orchard_ingress_commitment_opening_from_public(&wallet_note.note)
-        }),
+        commitment_opening,
     };
     validate_asset_orchard_ingress_v2_payload(&payload)?;
     if attach_commitment_opening {
@@ -1330,7 +1498,7 @@ pub(crate) fn sound_circuits_v1_state_for_next_block(
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
-    let activation_height = governance.asset_orchard_sound_circuits_v1_activation_height();
+    let activation_height = postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, &governance);
     let active = asset_execution_compatibility_for_genesis_and_governance(genesis, &governance)
         .asset_orchard_sound_circuits_v1_active(next_height);
     Ok((activation_height, next_height, active))
@@ -1418,6 +1586,21 @@ pub fn prewarm_asset_orchard_verifying_keys(
 pub fn create_asset_orchard_private_egress(
     options: AssetOrchardPrivateEgressCreateOptions,
 ) -> io::Result<AssetOrchardPrivateEgressReport> {
+    create_asset_orchard_private_egress_with_association(options, None)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedCommitments {
+    height: u64,
+    root_signature: Vec<u8>,
+    commitments: Vec<String>,
+}
+
+pub fn create_asset_orchard_private_egress_with_association(
+    options: AssetOrchardPrivateEgressCreateOptions,
+    association_file: Option<PathBuf>,
+) -> io::Result<AssetOrchardPrivateEgressReport> {
     let total_start = std::time::Instant::now();
     let mut timing = AssetOrchardPrivateEgressCreateTimingReport::default();
     let timing_file = private_egress_timing_report_path(&options.egress_file);
@@ -1462,21 +1645,28 @@ pub fn create_asset_orchard_private_egress(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let built = build_asset_orchard_private_egress_action_with_cutover(
-        &genesis.chain_id,
-        genesis_hash_32,
-        genesis.protocol_version,
-        note,
-        &options.to,
-        &asset_id,
-        amount,
-        options.fee,
-        &options.policy_id,
-        &options.disclosure_hash,
-        &pool_output_commitments,
-        sound_circuits_active,
-    )
-    .map_err(invalid_data)?;
+    let approved: Option<ApprovedCommitments> = association_file.as_deref()
+        .map(|path| read_json_file(path, "approved commitments")).transpose()?;
+    let guarded = genesis.shielded_funding.is_some();
+    if guarded != approved.is_some()
+        || guarded != (options.policy_id == "shielded-funding.v1")
+        || genesis.shielded_funding.as_ref().is_some_and(|p| p.asset_id != asset_id)
+        || (guarded && !sound_circuits_active)
+    {
+        return Err(invalid_data("funding requires the configured asset, sound circuits and --association-file"));
+    }
+    let prove = |input, commitments: &[String]| {
+        build_asset_orchard_private_egress_action_with_cutover(
+            &genesis.chain_id, genesis_hash_32, genesis.protocol_version, input,
+            &options.to, &asset_id, amount, options.fee, &options.policy_id,
+            &options.disclosure_hash, commitments, sound_circuits_active,
+        ).map_err(invalid_data)
+    };
+    let membership = approved.map(|set| {
+        prove(note.clone(), &set.commitments)
+            .map(|built| (set.height, set.root_signature, built.action))
+    }).transpose()?;
+    let built = prove(note, &pool_output_commitments)?;
     timing.action_build_ms = node_timing_elapsed_ms(stage_start);
     timing.action_build_breakdown = take_asset_orchard_private_egress_timings();
 
@@ -1499,13 +1689,31 @@ pub fn create_asset_orchard_private_egress(
 
     reset_asset_orchard_private_egress_timings();
     let stage_start = std::time::Instant::now();
-    let payload = asset_orchard_private_egress_payload_from_action(
+    let mut payload = asset_orchard_private_egress_payload_from_action(
         &built.action,
         options.to.clone(),
         asset_id.clone(),
         options.policy_id.clone(),
         options.disclosure_hash.clone(),
     );
+    if let Some((height, root_signature, proof)) = membership {
+        if proof.nullifier != built.action.nullifier || proof.exit_binding_hash != built.action.exit_binding_hash {
+            return Err(invalid_data("association proof differs from the spend"));
+        }
+        verify_serialized_asset_orchard_private_egress_action_with_cutover(
+            &proof, &domain, &payload.to, &asset_id, &payload.policy_id,
+            &payload.disclosure_hash, true,
+        ).map_err(invalid_data)?;
+        payload.association = Some(postfiat_types::AssociationProof {
+            root: proof.anchor.as_hex().to_string(),
+            root_signature,
+            randomized_verification_key: proof.randomized_verification_key.as_hex().to_string(),
+            proof: proof.proof.as_hex().to_string(),
+            spend_authorization_signature: proof.spend_authorization_signature.as_hex().to_string(),
+        });
+        postfiat_execution::shielded_funding::approved_tree(&genesis, "", &payload, height)
+            .map_err(invalid_data)?;
+    }
     validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
         &genesis,
         &payload,
@@ -1621,10 +1829,7 @@ pub fn create_asset_orchard_private_primary_issue(
         let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
         (genesis, ledger, pool, sound_circuits_active)
     };
-    let route = ledger
-        .pftl_uniswap_routes
-        .iter()
-        .find(|route| route.route_id == options.route_id)
+    let route = ledger.pftl_uniswap_route(&options.route_id)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1789,10 +1994,7 @@ pub fn create_asset_orchard_private_primary_redeem(
         let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
         (genesis, ledger, pool, sound_circuits_active)
     };
-    let route = ledger
-        .pftl_uniswap_routes
-        .iter()
-        .find(|route| route.route_id == options.route_id)
+    let route = ledger.pftl_uniswap_route(&options.route_id)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1999,16 +2201,21 @@ pub fn asset_orchard_scan(
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
     let mut encrypted_output_v1_count = 0usize;
+    let mut encrypted_output_v2_count = 0usize;
     let mut legacy_output_count = 0usize;
     let mut nonmatching_output_count = 0usize;
     let mut recovered = None;
     for record in &pool.asset_orchard_outputs {
         let encrypted_output = hex_to_bytes(&record.encrypted_output).map_err(invalid_data)?;
-        if !encrypted_output.starts_with(ASSET_ORCHARD_NOTE_CIPHERTEXT_MAGIC) {
+        if !postfiat_privacy_orchard::is_asset_orchard_ciphertext(&encrypted_output) {
             legacy_output_count += 1;
             continue;
         }
-        encrypted_output_v1_count += 1;
+        if encrypted_output.starts_with(postfiat_privacy_orchard::ASSET_ORCHARD_NOTE_CIPHERTEXT_MAGIC) {
+            encrypted_output_v2_count += 1;
+        } else {
+            encrypted_output_v1_count += 1;
+        }
         match decrypt_asset_orchard_wallet_note(
             &genesis.chain_id,
             genesis_hash_32,
@@ -2042,6 +2249,7 @@ pub fn asset_orchard_scan(
         pool_id: pool.pool_id.clone(),
         chain_output_count: pool.asset_orchard_outputs.len(),
         encrypted_output_v1_count,
+        encrypted_output_v2_count,
         legacy_output_count,
         nonmatching_output_count,
         output_commitment: note.output_commitment.as_hex().to_string(),
@@ -2297,6 +2505,8 @@ fn asset_orchard_private_egress_payload_from_action(
     disclosure_hash: String,
 ) -> AssetOrchardPrivateEgressActionPayload {
     AssetOrchardPrivateEgressActionPayload {
+        relayer: None,
+        association: None,
         version: action.version,
         schema: action.schema.clone(),
         pool_id: action.pool_id.clone(),
@@ -2359,6 +2569,7 @@ fn asset_orchard_private_primary_issue_payload_from_action(
     action: &AssetOrchardPrivatePrimaryIssueAction,
 ) -> io::Result<AssetOrchardPrivatePrimaryIssueActionPayload> {
     Ok(AssetOrchardPrivatePrimaryIssueActionPayload {
+        relayer: None,
         version: action.version,
         schema: action.schema.clone(),
         pool_id: action.pool_id.clone(),
@@ -2589,7 +2800,20 @@ pub fn create_orchard_spend_action(
     .map_err(invalid_data)?;
     let verified =
         verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
-    let minimum_fee = orchard_minimum_fee_for_action(&action, &verified);
+    let minimum_fee = if fee_schedule_next(&store, &genesis)? {
+        let envelope = ShieldedAction::OrchardV1(OrchardActionPayload {
+            action_json: serde_json::to_string(&action).map_err(invalid_data)?,
+        });
+        let floor = orchard_wire_floor(&envelope, verified.action_count, 0)?;
+        if action.fee < floor {
+            return Err(invalid_data(format!(
+                "minimum Orchard spend fee is {floor}"
+            )));
+        }
+        floor
+    } else {
+        orchard_minimum_fee_for_action(&action, &verified)
+    };
     if !verified
         .nullifiers
         .iter()
@@ -2767,8 +2991,19 @@ pub fn create_orchard_withdraw_action(
     let verified =
         verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
     let state_expansion_fee = orchard_withdraw_state_expansion_fee(&ledger, &options.to);
-    let minimum_fee =
-        orchard_minimum_fee_for_action(&action, &verified).saturating_add(state_expansion_fee);
+    let minimum_fee = if fee_schedule_next(&store, &genesis)? {
+        let envelope = ShieldedAction::OrchardWithdrawV1(OrchardWithdrawActionPayload {
+            action_json: serde_json::to_string(&action).map_err(invalid_data)?,
+            to: options.to.clone(),
+            amount: options.amount,
+            fee: options.fee,
+            policy_id: policy_id.clone(),
+            disclosure_hash: disclosure_hash.clone(),
+        });
+        orchard_wire_floor(&envelope, verified.action_count, state_expansion_fee)?
+    } else {
+        orchard_minimum_fee_for_action(&action, &verified).saturating_add(state_expansion_fee)
+    };
     if options.fee < minimum_fee {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -3576,10 +3811,10 @@ fn validate_asset_orchard_ingress_v2_payload(
         ASSET_ORCHARD_ENCRYPTED_OUTPUT_MAX_BYTES * 2,
     )?;
     let encrypted_output = hex_to_bytes(&payload.encrypted_output).map_err(invalid_data)?;
-    if !encrypted_output.starts_with(ASSET_ORCHARD_NOTE_CIPHERTEXT_MAGIC) {
+    if !postfiat_privacy_orchard::is_asset_orchard_ciphertext(&encrypted_output) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "AssetOrchard ingress v2 requires a PFAOENC1 authenticated note ciphertext",
+            "AssetOrchard ingress v2 requires a PFAOENC2 or historical PFAOENC1 authenticated note ciphertext",
         ));
     }
     let AssetTransactionOperation::AssetBurn(burn) =
@@ -3787,6 +4022,9 @@ fn validate_asset_orchard_egress_payload_for_genesis(
     payload: &AssetOrchardEgressActionPayload,
 ) -> io::Result<()> {
     validate_asset_orchard_egress_payload(payload)?;
+    if genesis.root_account_hash.is_some() && !postfiat_types::root_accounts::RootAddress::is_canonical(&payload.to) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "asset egress requires a root account destination"));
+    }
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(genesis))
         .map_err(invalid_data)?;
     let pool_domain = AssetOrchardSwapAction::expected_pool_domain(
@@ -3842,6 +4080,7 @@ fn validate_asset_orchard_egress_payload_for_genesis(
 }
 
 fn validate_asset_orchard_private_egress_payload_for_cutover(
+    genesis: &Genesis,
     payload: &AssetOrchardPrivateEgressActionPayload,
     sound_circuits_active: bool,
 ) -> io::Result<()> {
@@ -3853,6 +4092,9 @@ fn validate_asset_orchard_private_egress_payload_for_cutover(
                 ASSET_ORCHARD_POOL_ID_V1
             ),
         ));
+    }
+    if genesis.root_account_hash.is_some() && !postfiat_types::root_accounts::RootAddress::is_canonical(&payload.to) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "private asset egress requires a root account destination"));
     }
     validate_bounded_text("AssetOrchard private egress recipient", &payload.to)?;
     validate_hex_string(
@@ -3895,7 +4137,7 @@ fn validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
     payload: &AssetOrchardPrivateEgressActionPayload,
     sound_circuits_active: bool,
 ) -> io::Result<()> {
-    validate_asset_orchard_private_egress_payload_for_cutover(payload, sound_circuits_active)?;
+    validate_asset_orchard_private_egress_payload_for_cutover(genesis, payload, sound_circuits_active)?;
     let action = asset_orchard_private_egress_action_from_payload(payload)?;
     let domain = orchard_authorizing_domain(genesis, &payload.pool_id)?;
     verify_serialized_asset_orchard_private_egress_action_with_cutover(

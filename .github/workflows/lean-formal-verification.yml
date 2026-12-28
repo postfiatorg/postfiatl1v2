@@ -1,32 +1,193 @@
 name: lean-models
 
-# Builds the hand-written Lean 4 models under formal/lean/*/ and checks that they
-# are axiom-clean. This is NOT verification of the Rust or Solidity code: the models
-# are not mechanically linked to it, so code paths are deliberately not triggers.
+# Formal verification CI for Lean 4 suites under formal/lean/:
+#   - lean-models:         Mathlib-free packages and Rust and Lean differential oracles
+#                          (Gates 1-8 + Gate 10 allow=[] lock + Gate 12 drift warn + --self-test)
+#   - lean-pfsh02-mathlib: Cached Mathlib v4.20.0 job for formal/lean/PFSH02/ (Gate 9)
+#   - lean-source-drift:   Lightweight (<10s) Gate 10 + Gate 12 [sources] drift report
+#
+# rust-ci also exercises the differential tests in its workspace split.
+# Gate 12 surfaces modeled-source drift whenever tracked Rust/Solidity/spec files change.
 
 on:
   push:
     branches: [main]
-    paths:
-      - "formal/lean/**"
-      - "scripts/check-lean-formal-proofs"
+    paths: &lean-paths
       - ".github/workflows/lean-formal-verification.yml"
+      # Include each manifest source literally so scripts/test-lean-workflow can check coverage.
+      - "benchmarks/fee-sizing/provisional-shapes-20261215.jsonl"
+      - "docs/specs/fee-schedule-v1.md"
+      - "crates/**/fee_schedule_v1.rs"
+      - "crates/bridge/src/ethereum_beacon.rs"
+      - "crates/bridge/src/ethereum_receipt.rs"
+      - "crates/bridge/src/ethereum_state.rs"
+      - "crates/bridge/src/lib.rs"
+      - "crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol"
+      - "crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol"
+      - "crates/execution/src/b23_facility.rs"
+      - "crates/execution/src/deposit_authority.rs"
+      - "crates/execution/src/entrypoints.rs"
+      - "crates/execution/src/ethereum_beacon.rs"
+      - "crates/execution/src/ethereum_beacon/tests.rs"
+      - "crates/execution/src/ethereum_beacon/tests/lean_trace.rs"
+      - "crates/execution/src/fastlane_primary.rs"
+      - "crates/execution/src/fee_schedule_v1.rs"
+      - "crates/execution/src/input_commitment.rs"
+      - "crates/execution/src/issued_asset_ledger_helpers.rs"
+      - "crates/execution/src/lib.rs"
+      - "crates/execution/src/market_policy.rs"
+      - "crates/execution/src/nav_overlay.rs"
+      - "crates/execution/src/nav_overlay_tests.rs"
+      - "crates/execution/src/nav_provenance.rs"
+      - "crates/execution/src/nav_provenance_tests.rs"
+      - "crates/execution/src/nav_sp1_verifier.rs"
+      - "crates/execution/src/nav_vault_asset_execution.rs"
+      - "crates/execution/src/nft_escrow_asset_execution.rs"
+      - "crates/execution/src/owned_transfer.rs"
+      - "crates/execution/src/owned_transfer_recovery.rs"
+      - "crates/execution/src/pftl_uniswap_ethereum_verification.rs"
+      - "crates/execution/src/root_accounts.rs"
+      - "crates/execution/src/solana_bridge.rs"
+      - "crates/execution/src/solana_bridge/tests/lean_trace.rs"
+      - "crates/execution/src/verification.rs"
+      - "crates/execution/tests/lean/**"
+      - "crates/execution/tests/lean_*_conformance.rs"
+      - "crates/execution/tests/lean_bridge_finality_conformance.rs"
+      - "crates/execution/tests/lean_fastpay_v3_conformance.rs"
+      - "crates/execution/tests/lean_fee_schedule_v1_conformance.rs"
+      - "crates/node/src/consensus_v2_finality.rs"
+      - "crates/node/src/consensus_v2_store.rs"
+      - "crates/node/src/execution_actions.rs"
+      - "crates/node/src/fee_schedule_v1.rs"
+      - "crates/node/src/validator_signer.rs"
+      - "crates/node/src/validator_signer_guard.rs"
+      - "crates/node/tests/lean_consensus_v2_conformance.rs"
+      - "crates/ordering_fast/src/consensus_v2.rs"
+      - "crates/ordering_fast/src/consensus_v2/compact.rs"
+      - "crates/pftl_uniswap_proofs/src/lib.rs"
+      - "crates/pfusdc_proofs/src/lib.rs"
+      - "crates/privacy_binius/**"
+      - "crates/privacy_binius_wallet/**"
+      - "crates/types/src/account_owned_asset_types.rs"
+      - "crates/types/src/compact_vote.rs"
+      - "crates/types/src/consensus_v2_types.rs"
+      - "crates/types/src/core_chain.rs"
+      - "crates/types/src/external_lane_egress_types.rs"
+      - "crates/types/src/fastpay_recovery_types.rs"
+      - "crates/types/src/market_nav_asset_types.rs"
+      - "crates/types/src/nav_provenance.rs"
+      - "crates/types/src/nav_reserve_public_values.rs"
+      - "crates/types/src/pfusdc_tier4_types.rs"
+      - "crates/types/src/root_accounts.rs"
+      - "crates/types/src/root_accounts/address.rs"
+      - "crates/types/src/root_accounts/deposit.rs"
+      - "crates/types/src/solana_bridge.rs"
+      - "crates/types/src/transactions_mempool_receipts.rs"
+      - "docs/architecture/finality.md"
+      - "docs/evidence/arc-mvp-20260828/arc-finality-bootstrap.json"
+      - "docs/evidence/arc-mvp-20260828/arc-ingress-execute/public-values.bin"
+      - "docs/security/peel-binius-shielded-pq-payments.md"
+      - "docs/specs/bridge-core-v1.md"
+      - "docs/specs/fast-lanes-v1.md"
+      - "docs/specs/fastpay-v2.md"
+      - "docs/specs/mempool-and-ordering-v1.md"
+      - "docs/specs/navcoin-vault-v1.md"
+      - "docs/specs/pfusdc-solana-alpenglow-ingress-spec.md"
+      - "docs/specs/pq-private-payments-integration.md"
+      - "docs/specs/pq-private-payments-v4-pfsh04.md"
+      - "docs/specs/transparent-transaction-envelope.md"
+      - "formal/lean/**"
+      - "programs/ethereum-beacon-header/src/lib.rs"
+      - "programs/pfusdc-eth-mainnet-ingress/tests/fixtures/mainnet-deposit.json"
+      - "programs/pfusdc-sol-ingress/src/certificate.rs"
+      - "programs/pfusdc-sol-ingress/src/handoff.rs"
+      - "programs/pfusdc-sol-ingress/src/lib.rs"
+      - "scripts/check-lean-formal-proofs"
+      - "solana/pfusdc-vault/src/lib.rs"
+      - "tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs"
+      - "tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs"
+      - "tools/pft-binius-shielded-pq/rust-prover/src/field.rs"
+      - "tools/pft-binius-shielded-pq/rust-prover/tests/lean_pfsh02_conformance.rs"
   pull_request:
-    paths:
-      - "formal/lean/**"
-      - "scripts/check-lean-formal-proofs"
-      - ".github/workflows/lean-formal-verification.yml"
+    paths: *lean-paths
+  schedule:
+    # Nightly full run on main (models + PFSH02 Mathlib + source drift report)
+    - cron: "0 6 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same pull request cancels that pull request's older first-attempt runs.
+  # Every other run (main, manual, scheduled, and any rerun) has its own group and is never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
+  changes:
+    name: Classify Lean verification scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      models: ${{ steps.filter.outputs.models }}
+      pfsh02: ${{ steps.filter.outputs.pfsh02 }}
+      drift: ${{ steps.filter.outputs.drift }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - id: filter
+        name: Determine which Lean jobs apply
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+            echo "models=true" >> "$GITHUB_OUTPUT"
+            echo "pfsh02=true" >> "$GITHUB_OUTPUT"
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only --no-renames "${BASE_SHA}...HEAD")"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          models=false
+          pfsh02=false
+
+          while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            case "$f" in
+              scripts/check-lean-formal-proofs|.github/workflows/lean-formal-verification.yml|formal/lean/lean-release.sha256|formal/lean/lean4checker.sha256)
+                models=true
+                pfsh02=true
+                ;;
+              formal/lean/PFSH02/*|formal/lean/PFSH02.lean|formal/lean/lakefile.toml|formal/lean/lake-manifest.json|formal/lean/lean-toolchain|crates/privacy_binius/*|crates/privacy_binius_wallet/*|docs/security/peel-binius-shielded-pq-payments.md|docs/specs/pq-private-payments-*.md|tools/pft-binius-shielded-pq/rust-prover/*)
+                pfsh02=true
+                ;;
+              benchmarks/fee-sizing/*|crates/*|formal/lean/*|docs/*|programs/*|solana/*)
+                models=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "models=${models}" >> "$GITHUB_OUTPUT"
+          echo "pfsh02=${pfsh02}" >> "$GITHUB_OUTPUT"
+          echo "drift=true" >> "$GITHUB_OUTPUT"
+
   lean-models:
     name: Lean models build and are axiom-clean
+    needs: changes
+    if: needs.changes.outputs.models == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       LEAN_VERSION: "4.20.0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install Lean from the pinned release tarball (sha256 in formal/lean/lean-release.sha256)
@@ -52,9 +213,105 @@ jobs:
           tar -xzf "$tarball" -C lean4checker --strip-components=1
           (cd lean4checker && lake build lean4checker)
           echo "LEAN4CHECKER=$RUNNER_TEMP/lean4checker/.lake/build/bin/lean4checker" >> "$GITHUB_ENV"
-      - name: Check every formal/lean/*/ package (layout, lakefile, scan, build --wfail, axiom audit, kernel replay, manifest, executables)
+      - name: Check every formal/lean/*/ package (Gates 1-8, Gate 10 allow=[], Gate 12 drift warn)
         run: |
           lean --version
           scripts/check-lean-formal-proofs
       - name: Self-test the checker (each injected violation must be rejected)
         run: scripts/check-lean-formal-proofs --self-test
+      - name: Install pinned Rust for differential oracles
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Run consensus-v2 Rust and Lean differential oracle
+        run: |
+          set -euo pipefail
+          cargo test --locked -p postfiat-node --test lean_consensus_v2_conformance -- --nocapture | tee "$RUNNER_TEMP/consensus-v2.log"
+          grep -Fq 'consensus-v2 differential oracle passed' "$RUNNER_TEMP/consensus-v2.log"
+      - name: Run fastpay-v3 Rust and Lean differential oracle
+        run: |
+          set -euo pipefail
+          cargo test --locked -p postfiat-execution --test lean_fastpay_v3_conformance -- --nocapture | tee "$RUNNER_TEMP/fastpay-v3.log"
+          grep -Fq 'fastpay-v3 differential oracle passed' "$RUNNER_TEMP/fastpay-v3.log"
+      - name: Run bridge-finality Rust and Lean differential oracle
+        run: |
+          set -euo pipefail
+          cargo test --locked -p postfiat-execution --test lean_bridge_finality_conformance -- --nocapture | tee "$RUNNER_TEMP/bridge-finality.log"
+          grep -Fq 'bridge-finality differential oracle passed' "$RUNNER_TEMP/bridge-finality.log"
+      - name: Run fee-schedule-v1 Rust and Lean differential oracle
+        run: |
+          set -euo pipefail
+          cargo test --locked -p postfiat-execution --test lean_fee_schedule_v1_conformance -- --nocapture | tee "$RUNNER_TEMP/fee-schedule-v1.log"
+          grep -Fq 'fee-schedule-v1 differential oracle passed' "$RUNNER_TEMP/fee-schedule-v1.log"
+      - name: Run navcoin-vault Rust and Lean differential oracle
+        run: |
+          set -euo pipefail
+          cargo test --locked -p postfiat-execution --features new-devnet-accounts --test lean_navcoin_vault_conformance -- --nocapture | tee "$RUNNER_TEMP/navcoin-vault.log"
+          grep -Fq 'navcoin-vault differential oracle passed' "$RUNNER_TEMP/navcoin-vault.log"
+      - name: Run account-gov-v1 Rust and Lean differential oracle
+        run: |
+          set -euo pipefail
+          cargo test --locked -p postfiat-execution --features new-devnet-accounts --test lean_account_gov_v1_conformance -- --nocapture | tee "$RUNNER_TEMP/account-gov-v1.log"
+          grep -Fq 'account-gov-v1 differential oracle passed' "$RUNNER_TEMP/account-gov-v1.log"
+
+  lean-pfsh02-mathlib:
+    name: PFSH02 Mathlib proofs build and are axiom-clean (Gate 9)
+    needs: changes
+    if: needs.changes.outputs.pfsh02 == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LEAN_VERSION: "4.20.0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Lean from the pinned release tarball (sha256 in formal/lean/lean-release.sha256)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --proto '=https' --tlsv1.2 -sS \
+            --output "lean-${LEAN_VERSION}-linux.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean-release.sha256"
+          tar --zstd -xf "lean-${LEAN_VERSION}-linux.tar.zst"
+          echo "$RUNNER_TEMP/lean-${LEAN_VERSION}-linux/bin" >> "$GITHUB_PATH"
+      - name: Build lean4checker v4.20.0 from the pinned commit (sha256 in formal/lean/lean4checker.sha256)
+        run: |
+          cd "$RUNNER_TEMP"
+          tarball="$(awk '{print $2}' "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256")"
+          commit="${tarball#lean4checker-}"
+          commit="${commit%.tar.gz}"
+          curl --fail --location --proto '=https' --tlsv1.2 -sS --output "$tarball" \
+            "https://github.com/leanprover/lean4checker/archive/${commit}.tar.gz"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256"
+          mkdir lean4checker
+          tar -xzf "$tarball" -C lean4checker --strip-components=1
+          (cd lean4checker && lake build lean4checker)
+          echo "LEAN4CHECKER=$RUNNER_TEMP/lean4checker/.lake/build/bin/lean4checker" >> "$GITHUB_ENV"
+      - name: Cache PFSH02 Mathlib .lake packages and oleans
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: formal/lean/.lake
+          key: lean-pfsh02-mathlib-${{ runner.os }}-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lake-manifest.json') }}
+          restore-keys: |
+            lean-pfsh02-mathlib-${{ runner.os }}-
+      - name: Fetch prebuilt Mathlib oleans via lake exe cache get
+        working-directory: formal/lean
+        run: lake exe cache get
+      - name: "Check formal/lean/PFSH02 (Gate 9: --wfail, axiom audit, lean4checker, manifest, Gate 10)"
+        run: |
+          lean --version
+          scripts/check-lean-formal-proofs --pfsh02
+      - name: Run PFSH02 Round 34 Rust and Lean differential oracle
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo test --locked --manifest-path tools/pft-binius-shielded-pq/rust-prover/Cargo.toml --test lean_pfsh02_conformance -- --nocapture | tee "$RUNNER_TEMP/PFSH02.log"
+          grep -Fq 'PFSH02 differential oracle passed' "$RUNNER_TEMP/PFSH02.log"
+
+  lean-source-drift:
+    name: Lean modeled-source drift report (Gate 12)
+    needs: changes
+    if: needs.changes.outputs.drift == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check Gate 10 allow=[] lock and report Gate 12 [sources] drift
+        run: scripts/check-lean-formal-proofs --check-sources

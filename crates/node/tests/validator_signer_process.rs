@@ -3,9 +3,12 @@
 //! --finality-signer-socket` signs a finality vote through it on a local
 //! chain whose data directory holds no key file.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +18,7 @@ use postfiat_node::{
     TopologyConsensusV2Options, VALIDATOR_KEYS_FILE,
 };
 
+const TRANSPORT_OFFSET: u16 = 20;
 const CHAIN_ID: &str = "validator-signer-process-test";
 
 struct Children(Vec<Child>, PathBuf);
@@ -166,14 +170,12 @@ fn rpc_serve_signs_a_finality_vote_through_the_signer_process() {
     );
     wait_for("signer socket", || socket.exists());
 
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve port");
-    let port = listener.local_addr().expect("port").port();
-    drop(listener);
+    let port = ports::free_base_port(TRANSPORT_OFFSET + 1);
     let topology = root.join("topology.json");
     write_consensus_v2_topology(TopologyConsensusV2Options {
         chain_id: CHAIN_ID.to_string(),
         validators: 4,
-        base_port: port.saturating_add(20),
+        base_port: port + TRANSPORT_OFFSET,
         rpc_base_port: Some(port),
         hosts: Some(vec!["127.0.0.1".to_string(); 4]),
         output_file: topology.clone(),
@@ -407,14 +409,12 @@ fn rpc_serve_under_another_user_signs_through_the_group_socket() {
     .expect("status");
     let serve_dir = root.join("serve");
     fs::create_dir_all(&serve_dir).expect("serve dir");
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve port");
-    let port = listener.local_addr().expect("port").port();
-    drop(listener);
+    let port = ports::free_base_port(TRANSPORT_OFFSET + 1);
     let topology = serve_dir.join("topology.json");
     write_consensus_v2_topology(TopologyConsensusV2Options {
         chain_id: CHAIN_ID.to_string(),
         validators: 4,
-        base_port: port.saturating_add(20),
+        base_port: port + TRANSPORT_OFFSET,
         rpc_base_port: Some(port),
         hosts: Some(vec!["127.0.0.1".to_string(); 4]),
         output_file: topology.clone(),

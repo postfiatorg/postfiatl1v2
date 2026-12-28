@@ -352,7 +352,8 @@ mod tests {
         let validators = (0..4)
             .map(|index| FastSwapValidatorV1 {
                 validator_id: format!("validator-{index}"),
-                public_key: vec![index; 32],
+                public_key: postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[index; 32])
+                    .public_key,
             })
             .collect::<Vec<_>>();
         let mut committee = FastSwapCommitteeV1 {
@@ -398,6 +399,14 @@ mod tests {
     #[test]
     fn read_quorum_requires_distinct_committee_validators() {
         let committee = committee();
+        let mut malformed = committee.clone();
+        malformed.validators[0].public_key.truncate(32);
+        assert_eq!(
+            malformed.computed_root(),
+            Err(postfiat_types::BridgeCodecError::NonCanonical(
+                "validator key width"
+            ))
+        );
         let duplicate_objects = (0..3)
             .map(|_| objects_response(&committee, "validator-0"))
             .collect::<Vec<_>>();

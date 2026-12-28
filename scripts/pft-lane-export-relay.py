@@ -89,7 +89,7 @@ call_data = _ORDER.call_data
 PLACEHOLDER_PROOF = b'PFT-LANE-EXPORT-PLACEHOLDER: NOT AN SP1 PROOF; ONLY A MOCK SP1 VERIFIER ACCEPTS IT'
 # keccak256 of the runtime code of crates/ethereum-contracts/test/PFUSDCTier4.t.sol:Tier4MockSP1Verifier
 # built with Foundry 1.7.1 (python/tests/test_pft_lane_export_relay.py recomputes it).
-MOCK_SP1_VERIFIER_RUNTIME_CODE_HASH = '0x6490b3b327e89d9589158a48b0fe2bd6ebcc9cfaa91118130eff8a1c21e303f8'
+MOCK_SP1_VERIFIER_RUNTIME_CODE_HASH = '0xc9b56191bf21ae1cc4fdcfb9682d24666a19fda971b98559fdae92b97eea6b22'
 CANONICAL_MAGIC = b'PFTL-PFUSDC-TIER4'
 EGRESS_SCHEMA = b'postfiat.pfusdc.egress_public_values.v1'
 CHECKPOINT_SCHEMA = b'postfiat.pfusdc.checkpoint_public_values.v1'

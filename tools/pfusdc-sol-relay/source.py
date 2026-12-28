@@ -68,7 +68,14 @@ def deposit_location(result, signature, vault):
         data = (
             base58(call["data"]) if call["data"] and len(call["data"]) <= 128 else b""
         )
-        if len(data) != 61 or data[0] != 1 or len(call["accounts"]) != 8:
+        if len(data) == 73 and data[0] == 1 and len(call["accounts"]) == 8:
+            recipient = "pf" + data[9:41].hex()
+            nonce = data[41:73].hex()
+        elif len(data) == 61 and data[0] == 1 and len(call["accounts"]) == 8:
+            # Legacy v1/v2 20-byte recipient layout retained for replay compatibility.
+            recipient = "pf" + data[9:29].hex()
+            nonce = data[29:61].hex()
+        else:
             continue
         addresses = [base58(keys[i], 32).hex() for i in call["accounts"]]
         matches.append(
@@ -77,8 +84,8 @@ def deposit_location(result, signature, vault):
                 "receipt_address": addresses[5],
                 "depositor": addresses[0],
                 "amount_atoms": str(int.from_bytes(data[1:9], "little")),
-                "pftl_recipient": "pf" + data[9:29].hex(),
-                "nonce": data[29:].hex(),
+                "pftl_recipient": recipient,
+                "nonce": nonce,
             }
         )
     if not matches:
@@ -355,29 +362,45 @@ def build(config, location, job):
 
 def journal(data):
     u64 = lambda pos: int.from_bytes(data[pos : pos + 8], "little")
-    if data[:8] in (b"PFSOLDP1", b"PFSOLDP2") and len(data) >= 235:
-        ancestry = data[:8] == b"PFSOLDP2"
+    if data[:8] in (b"PFSOLDP1", b"PFSOLDP2", b"PFSOLDP3", b"PFSOLDP4") and len(data) >= 235:
+        root_recipient = data[:8] in (b"PFSOLDP3", b"PFSOLDP4")
+        ancestry = data[:8] in (b"PFSOLDP2", b"PFSOLDP4")
         certificate_slot = u64(len(data) - 8) if ancestry else u64(57)
         if ancestry and certificate_slot <= u64(57):
             raise Invalid("invalid descendant certificate slot")
         if ancestry:
             data = data[:-8]
+        row_len = 168 if root_recipient else 156
         count = int.from_bytes(data[231:235], "little")
-        if count == 0 or len(data) != 235 + count * 156:
+        if count == 0 or len(data) != 235 + count * row_len:
             raise Invalid("malformed deposit journal")
         receipts = []
-        for at in range(235, len(data), 156):
-            receipts.append(
-                {
-                    "deposit_id": data[at : at + 32].hex(),
-                    "receipt_address": data[at + 32 : at + 64].hex(),
-                    "pftl_recipient": "pf" + data[at + 64 : at + 84].hex(),
-                    "amount_atoms": str(u64(at + 84)),
-                    "nonce": data[at + 92 : at + 124].hex(),
-                    "depositor": data[at + 124 : at + 156].hex(),
-                    "program_id": data[163:195].hex(),
-                }
-            )
+        for at in range(235, len(data), row_len):
+            if root_recipient:
+                receipts.append(
+                    {
+                        "deposit_id": data[at : at + 32].hex(),
+                        "receipt_address": data[at + 32 : at + 64].hex(),
+                        "pftl_recipient": "pf" + data[at + 64 : at + 96].hex(),
+                        "amount_atoms": str(u64(at + 96)),
+                        "nonce": data[at + 104 : at + 136].hex(),
+                        "depositor": data[at + 136 : at + 168].hex(),
+                        "program_id": data[163:195].hex(),
+                    }
+                )
+            else:
+                # Legacy PFSOLDP1/PFSOLDP2 20-byte recipient row retained for replay.
+                receipts.append(
+                    {
+                        "deposit_id": data[at : at + 32].hex(),
+                        "receipt_address": data[at + 32 : at + 64].hex(),
+                        "pftl_recipient": "pf" + data[at + 64 : at + 84].hex(),
+                        "amount_atoms": str(u64(at + 84)),
+                        "nonce": data[at + 92 : at + 124].hex(),
+                        "depositor": data[at + 124 : at + 156].hex(),
+                        "program_id": data[163:195].hex(),
+                    }
+                )
         return {
             "kind": "deposit",
             **({"certificate_slot": certificate_slot} if ancestry else {}),

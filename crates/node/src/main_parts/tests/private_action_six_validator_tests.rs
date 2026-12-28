@@ -87,6 +87,8 @@ mod private_action_six_validator_tests {
         let mut fee = 1;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: postfiat_execution::genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -107,7 +109,12 @@ mod private_action_six_validator_tests {
                 public_key_hex: key.public_key_hex.clone(),
                 signature_hex: postfiat_crypto_provider::bytes_to_hex(&signature),
             };
-            let minimum = postfiat_execution::minimum_asset_transaction_fee_for_ledger(ledger, &signed);
+            let minimum = postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                ledger,
+                &signed,
+                1,
+                postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis),
+            );
             if fee >= minimum {
                 return signed;
             }
@@ -334,16 +341,18 @@ mod private_action_six_validator_tests {
         )
         .expect("parse validator keys");
         std::fs::create_dir_all(&root).expect("root");
-        let mut amendments = vec![
-            (
-                GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
-                ATOMIC_ACTIVATION as u32,
-            ),
-            (
+        let mut amendments = vec![(
+            GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+            ATOMIC_ACTIVATION as u32,
+        )];
+        // Only the pinned rehearsal genesis still needs a sound-circuit cutover.
+        let rehearsal = chain_id == postfiat_types::PQ_REHEARSAL_CHAIN_ID;
+        if rehearsal {
+            amendments.push((
                 postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
                 ATOMIC_ACTIVATION as u32,
-            ),
-        ];
+            ));
+        }
         if let Some(height) = pq_height {
             amendments.push(("pq_payment_rehearsal_v1:fee:1", height));
         }
@@ -378,16 +387,11 @@ mod private_action_six_validator_tests {
             .expect("apply governance");
             assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
         }
+        let governance = store.read_governance().unwrap();
+        assert_eq!(governance.shielded_atomic_batch_activation_height(), Some(ATOMIC_ACTIVATION));
         assert_eq!(
-            store.read_governance().unwrap().shielded_atomic_batch_activation_height(),
-            Some(ATOMIC_ACTIVATION)
-        );
-        assert_eq!(
-            store
-                .read_governance()
-                .unwrap()
-                .asset_orchard_sound_circuits_v1_activation_height(),
-            Some(ATOMIC_ACTIVATION)
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(&genesis, &governance),
+            Some(if rehearsal { ATOMIC_ACTIVATION } else { 1 })
         );
 
         let holder_pair = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[17u8; 32]);
@@ -493,6 +497,9 @@ mod private_action_six_validator_tests {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: postfiat_execution::genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
+            root_accounts: genesis.root_account_hash.is_some(),
+            account_verification_units: genesis.account_verification_units,
+            fastpay_compact_filings: false,
         };
         let setup = postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
             &domain,
@@ -568,7 +575,7 @@ mod private_action_six_validator_tests {
             storage_activation_height: None,
         })
         .expect("topology");
-        Fleet {
+        let fleet = Fleet {
             root,
             data_dirs,
             topology_file,
@@ -577,7 +584,13 @@ mod private_action_six_validator_tests {
             holder_key_file,
             asset_ids: [asset_ids[0].clone(), asset_ids[1].clone()],
             extra_asset_id: asset_ids.get(2).cloned(),
+        };
+        // Preserve the setup height used by the admission and pricing tests
+        // when genesis replaces the second governance block.
+        if !rehearsal {
+            fleet.transparent_round();
         }
+        fleet
     }
 
     impl Fleet {
@@ -636,7 +649,7 @@ mod private_action_six_validator_tests {
                             asset_orchard_private_egress_verifier_breakdown: None,
                         }),
                         false,
-                        Some(listener),
+                        &mut Some(listener),
                         &shutdown,
                     )
                 }));
@@ -718,7 +731,7 @@ mod private_action_six_validator_tests {
                 key_file: self.holder_key_file.clone(),
                 asset_id: asset_id.to_string(),
                 amount,
-                fee: 0,
+                fee: 100,
                 note_seed_hex: Some(postfiat_crypto_provider::bytes_to_hex(&[seed; 32])),
                 encrypted_output_hex: None,
                 ingress_file: ingress_file.clone(),
@@ -863,6 +876,8 @@ mod private_action_six_validator_tests {
                 .header
                 .certificate
                 .votes
+                .legacy()
+                .unwrap()
                 .iter()
                 .filter(|vote| vote.accept)
                 .count()

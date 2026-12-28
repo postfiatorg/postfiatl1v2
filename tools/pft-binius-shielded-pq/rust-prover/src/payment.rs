@@ -22,7 +22,7 @@ use fips204::traits::SerDes as DsaSerDes;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::Sha384;
+use sha2::{Digest, Sha384};
 use std::collections::HashSet;
 
 pub use crate::wire::{
@@ -94,17 +94,22 @@ impl ShieldedWallet {
         let dk = ml_kem_1024::DecapsKey::try_from_bytes(self.dk_bytes).ok()?;
         let ct = ml_kem_1024::CipherText::try_from_bytes(ct_bytes).ok()?;
         let ss = dk.try_decaps(&ct).ok()?.into_bytes();
-        let (key, nonce) = derive_aead_key_nonce(&ss, &ct_bytes, coin);
-        let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
-        let pt = cipher
-            .decrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: ct_aead,
-                    aad: coin.as_slice(),
-                },
-            )
-            .ok()?;
+        let open = |(key, nonce): ([u8; 32], [u8; 12])| {
+            Aes256Gcm::new_from_slice(&key)
+                .ok()?
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: ct_aead,
+                        aad: coin.as_slice(),
+                    },
+                )
+                .ok()
+        };
+        // V2 has no wire discriminator. Accept historical notes only after
+        // full AEAD and commitment verification, never emit V2 on live sends.
+        let pt = open(derive_aead_key_nonce(&ss, &self.ek_bytes, &ct_bytes, coin))
+            .or_else(|| open(legacy_key_nonce(&ss, &ct_bytes, coin)))?;
         if pt.len() != NOTE_PT_BYTES {
             return None;
         }
@@ -118,9 +123,36 @@ impl ShieldedWallet {
     }
 }
 
-/// Derive AES-256-GCM key (32 B) and nonce (12 B) from ML-KEM-1024 shared secret,
-/// ciphertext, and coin commitment using HMAC-SHA-384 with distinct versioned labels.
+/// SP 800-56C two-step extraction and SP 800-108 counter expansion.
+/// The context fields have fixed widths. L is the requested length in bits.
 pub fn derive_aead_key_nonce(
+    ss: &[u8; 32],
+    ek: &[u8; KEM_EK_BYTES],
+    ct: &[u8; KEM_CT_BYTES],
+    coin: &[u8; COIN_BYTES],
+) -> ([u8; 32], [u8; 12]) {
+    let mut extract = <Hmac<Sha384> as Mac>::new_from_slice(&[0; 48]).unwrap();
+    extract.update(ss);
+    let prk = extract.finalize().into_bytes();
+    let recipient = Sha384::digest(ek);
+    let derive = |label: &[u8], bits: u32| {
+        let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(&prk).unwrap();
+        mac.update(&1u32.to_be_bytes());
+        mac.update(label);
+        mac.update(&[0]);
+        mac.update(&recipient);
+        mac.update(ct);
+        mac.update(coin);
+        mac.update(&bits.to_be_bytes());
+        mac.finalize().into_bytes()
+    };
+    (
+        derive(b"PFT-SH-KEM-KEY-V3", 256)[..32].try_into().unwrap(),
+        derive(b"PFT-SH-KEM-NONCE-V3", 96)[..12].try_into().unwrap(),
+    )
+}
+
+fn legacy_key_nonce(
     ss: &[u8; 32],
     ct_kem: &[u8; KEM_CT_BYTES],
     coin: &[u8; COIN_BYTES],
@@ -144,16 +176,37 @@ pub fn seal_stealth_envelope(
     coin: &[u8; COIN_BYTES],
     value: u64,
     r_blind: &[u8; BLIND_SECRET_BYTES],
-    rng: &mut impl RngCore,
+    _rng: &mut impl RngCore,
+) -> Result<[u8; ENV_BYTES], String> {
+    seal_envelope(recipient_ek, coin, value, r_blind, None)
+}
+
+fn seal_envelope(
+    recipient_ek: &[u8; KEM_EK_BYTES],
+    coin: &[u8; COIN_BYTES],
+    value: u64,
+    r_blind: &[u8; BLIND_SECRET_BYTES],
+    legacy_fixture: Option<&mut dyn RngCore>,
 ) -> Result<[u8; ENV_BYTES], String> {
     let ek = ml_kem_1024::EncapsKey::try_from_bytes(*recipient_ek)
         .map_err(|e| format!("invalid ML-KEM-1024 encaps key: {e}"))?;
-    let mut m_seed = [0u8; 32];
-    rng.fill_bytes(&mut m_seed);
-    let (ss, ct) = ek.encaps_from_seed(&m_seed);
+    let fixture = legacy_fixture.is_some();
+    let (ss, ct) = if let Some(rng) = legacy_fixture {
+        // Reproduction of archived test vectors only.
+        let mut seed = [0; 32];
+        rng.fill_bytes(&mut seed);
+        ek.encaps_from_seed(&seed)
+    } else {
+        ek.try_encaps()
+            .map_err(|e| format!("ML-KEM-1024 Encaps: {e}"))?
+    };
     let ss_bytes = ss.into_bytes();
     let ct_bytes = ct.into_bytes();
-    let (key, nonce) = derive_aead_key_nonce(&ss_bytes, &ct_bytes, coin);
+    let (key, nonce) = if fixture {
+        legacy_key_nonce(&ss_bytes, &ct_bytes, coin)
+    } else {
+        derive_aead_key_nonce(&ss_bytes, recipient_ek, &ct_bytes, coin)
+    };
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "AES-256-GCM init failed")?;
     let mut pt = [0u8; NOTE_PT_BYTES];
     pt[0..8].copy_from_slice(&value.to_le_bytes());
@@ -187,6 +240,13 @@ pub enum SpendInput {
     Dummy,
 }
 
+/// Transaction and the two output blinders retained by the sender.
+pub type CreatedPayment = (
+    ShieldedTx,
+    [u8; BLIND_SECRET_BYTES],
+    [u8; BLIND_SECRET_BYTES],
+);
+
 /// Build a 0-round non-interactive shielded payment (supports ZK-shielded mint `v_mint > 0`,
 /// 2-real, 1-real+1-dummy, and partial transparent exit `v_unshield > 0`).
 pub fn create_shielded_tx(
@@ -203,15 +263,42 @@ pub fn create_shielded_tx(
     fee: u64,
     depositor: Option<&ml_dsa_65::PrivateKey>,
     rng: &mut impl RngCore,
-) -> Result<
-    (
-        ShieldedTx,
-        [u8; BLIND_SECRET_BYTES],
-        [u8; BLIND_SECRET_BYTES],
-    ),
-    String,
-> {
+) -> Result<CreatedPayment, String> {
     create_profiled_tx(
+        tree,
+        in0,
+        in1,
+        out0_dest,
+        out0_val,
+        out1_dest,
+        out1_val,
+        v_mint,
+        v_unshield,
+        unshield_dest,
+        fee,
+        depositor,
+        None,
+        rng,
+    )
+}
+
+/// Fixture generation only. Live payments use hedged signatures.
+pub fn create_shielded_tx_deterministic(
+    tree: &MerkleTree24,
+    in0: SpendInput,
+    in1: SpendInput,
+    out0_dest: &StealthAddress,
+    out0_val: u64,
+    out1_dest: &StealthAddress,
+    out1_val: u64,
+    v_mint: u64,
+    v_unshield: u64,
+    unshield_dest: [u8; UNSHIELD_DEST_BYTES],
+    fee: u64,
+    depositor: Option<&ml_dsa_65::PrivateKey>,
+    rng: &mut impl RngCore,
+) -> Result<CreatedPayment, String> {
+    create_profiled_tx_deterministic(
         tree,
         in0,
         in1,
@@ -259,14 +346,79 @@ pub fn create_profiled_tx(
     depositor: Option<&ml_dsa_65::PrivateKey>,
     l1_context: Option<&dyn Fn([u8; 48]) -> [u8; 48]>,
     rng: &mut impl RngCore,
-) -> Result<
-    (
-        ShieldedTx,
-        [u8; BLIND_SECRET_BYTES],
-        [u8; BLIND_SECRET_BYTES],
-    ),
-    String,
-> {
+) -> Result<CreatedPayment, String> {
+    create_profiled_tx_inner(
+        tree,
+        in0,
+        in1,
+        out0_dest,
+        out0_val,
+        out1_dest,
+        out1_val,
+        v_mint,
+        v_unshield,
+        unshield_dest,
+        fee,
+        depositor,
+        l1_context,
+        rng,
+        false,
+    )
+}
+
+/// Fixture generation only. Live payments use hedged signatures.
+pub fn create_profiled_tx_deterministic(
+    tree: &impl PaymentTree,
+    in0: SpendInput,
+    in1: SpendInput,
+    out0_dest: &StealthAddress,
+    out0_val: u64,
+    out1_dest: &StealthAddress,
+    out1_val: u64,
+    v_mint: u64,
+    v_unshield: u64,
+    unshield_dest: [u8; UNSHIELD_DEST_BYTES],
+    fee: u64,
+    depositor: Option<&ml_dsa_65::PrivateKey>,
+    l1_context: Option<&dyn Fn([u8; 48]) -> [u8; 48]>,
+    rng: &mut impl RngCore,
+) -> Result<CreatedPayment, String> {
+    create_profiled_tx_inner(
+        tree,
+        in0,
+        in1,
+        out0_dest,
+        out0_val,
+        out1_dest,
+        out1_val,
+        v_mint,
+        v_unshield,
+        unshield_dest,
+        fee,
+        depositor,
+        l1_context,
+        rng,
+        true,
+    )
+}
+
+fn create_profiled_tx_inner(
+    tree: &impl PaymentTree,
+    in0: SpendInput,
+    in1: SpendInput,
+    out0_dest: &StealthAddress,
+    out0_val: u64,
+    out1_dest: &StealthAddress,
+    out1_val: u64,
+    v_mint: u64,
+    v_unshield: u64,
+    unshield_dest: [u8; UNSHIELD_DEST_BYTES],
+    fee: u64,
+    depositor: Option<&ml_dsa_65::PrivateKey>,
+    l1_context: Option<&dyn Fn([u8; 48]) -> [u8; 48]>,
+    rng: &mut impl RngCore,
+    deterministic_signatures: bool,
+) -> Result<CreatedPayment, String> {
     if v_mint > 0 && v_unshield > 0 {
         return Err("Rule R5 violation: v_mint and v_unshield are mutually exclusive".into());
     }
@@ -372,8 +524,20 @@ pub fn create_profiled_tx(
     let coin_out0 = coin_commit(&out0_dest.addr, out0_val, &r_out0);
     let coin_out1 = coin_commit(&out1_dest.addr, out1_val, &r_out1);
 
-    let env0 = seal_stealth_envelope(&out0_dest.ek_bytes, &coin_out0, out0_val, &r_out0, rng)?;
-    let env1 = seal_stealth_envelope(&out1_dest.ek_bytes, &coin_out1, out1_val, &r_out1, rng)?;
+    let env0 = seal_envelope(
+        &out0_dest.ek_bytes,
+        &coin_out0,
+        out0_val,
+        &r_out0,
+        deterministic_signatures.then_some(&mut *rng),
+    )?;
+    let env1 = seal_envelope(
+        &out1_dest.ek_bytes,
+        &coin_out1,
+        out1_val,
+        &r_out1,
+        deterministic_signatures.then_some(&mut *rng),
+    )?;
 
     let tx_ctx = ShieldedTx::compute_tx_ctx(
         &anchor,
@@ -392,11 +556,19 @@ pub fn create_profiled_tx(
     );
 
     let statement_ctx = l1_context.map_or(tx_ctx, |bind| bind(tx_ctx));
-    let spend_auth0 = SpendAuth::sign(0, &sk_in0, &statement_ctx)?;
-    let spend_auth1 = SpendAuth::sign(1, &sk_in1, &statement_ctx)?;
-    let mint_auth = depositor
-        .map(|key| MintAuth::sign(key, &tx_ctx))
-        .transpose()?;
+    let sign_spend = if deterministic_signatures {
+        SpendAuth::sign_deterministic
+    } else {
+        SpendAuth::sign
+    };
+    let sign_mint = if deterministic_signatures {
+        MintAuth::sign_deterministic
+    } else {
+        MintAuth::sign
+    };
+    let spend_auth0 = sign_spend(0, &sk_in0, &statement_ctx)?;
+    let spend_auth1 = sign_spend(1, &sk_in1, &statement_ctx)?;
+    let mint_auth = depositor.map(|key| sign_mint(key, &tx_ctx)).transpose()?;
     let stmt = PaymentStatement {
         anchor,
         sn0,
@@ -699,5 +871,58 @@ impl LedgerState {
             }
         }
         Ok(st)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fips204::traits::KeyGen;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    #[test]
+    fn live_payment_refreshes_kem_and_authorizations() {
+        let (_, key) = ml_dsa_65::KG::keygen_from_seed(&[8; 32]);
+        let ledger = LedgerState::new();
+        let build = |deterministic| {
+            let mut rng = ChaCha20Rng::from_seed([3; 32]);
+            let dest = ShieldedWallet::from_seed(&mut rng).stealth_address();
+            let create = if deterministic {
+                create_shielded_tx_deterministic
+            } else {
+                create_shielded_tx
+            };
+            create(
+                &ledger.tree,
+                SpendInput::Dummy,
+                SpendInput::Dummy,
+                &dest,
+                6,
+                &dest,
+                3,
+                10,
+                0,
+                [0; UNSHIELD_DEST_BYTES],
+                1,
+                Some(&key),
+                &mut rng,
+            )
+            .unwrap()
+            .0
+        };
+        let vector = build(true);
+        let live = build(false);
+        ledger.verify_tx(&vector).unwrap();
+        ledger.verify_tx(&live).unwrap();
+        assert_ne!(live.spend_auth0.signature, vector.spend_auth0.signature);
+        assert_ne!(live.spend_auth1.signature, vector.spend_auth1.signature);
+        assert_ne!(
+            live.mint_auth.as_ref().unwrap().signature,
+            vector.mint_auth.as_ref().unwrap().signature
+        );
+        assert_ne!(live.env0, vector.env0);
+        assert_ne!(live.env1, vector.env1);
+        assert_eq!(live.coin_out0, vector.coin_out0);
     }
 }

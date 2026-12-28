@@ -290,5 +290,409 @@ class WarmProveTest(unittest.TestCase):
         self.assertEqual((job / "public.bin").read_bytes(), b"journal")
 
 
+class RootRecipientFormatTest(unittest.TestCase):
+    def _journal(self, magic, *, recipient_bytes, slot=1011, tip=None):
+        out = bytearray(magic)
+        out.extend(bytes([4]) * 32)
+        out.extend((600).to_bytes(16, "little"))
+        out.append(1)
+        out.extend(slot.to_bytes(8, "little"))
+        out.extend(bytes([3]) * 32)
+        out.extend((50093).to_bytes(2, "little"))
+        out.extend(bytes([6]) * 64)
+        out.extend(bytes.fromhex(VAULT))
+        out.extend(bytes([8]) * 32)
+        out.extend((1).to_bytes(4, "little"))
+        out.extend((1).to_bytes(4, "little"))
+        out.extend(bytes([9]) * 32)  # deposit_id
+        out.extend(bytes([6]) * 32)  # receipt_address (keys[5] in transaction())
+        out.extend(recipient_bytes)
+        out.extend((5_000_000).to_bytes(8, "little"))
+        out.extend(bytes([12]) * 32)  # nonce
+        out.extend(bytes([1]) * 32)  # depositor (keys[0] in transaction())
+        if tip is not None:
+            out.extend(tip.to_bytes(8, "little"))
+        return bytes(out)
+
+    def test_v3_32_byte_deposit_location_and_bind(self):
+        recipient = bytes([0xAB]) * 32
+        nonce = bytes([12]) * 32
+        data = bytes([1]) + (5_000_000).to_bytes(8, "little") + recipient + nonce
+        keys = [b58(bytes([i + 1]) * 32) for i in range(8)] + [b58(bytes.fromhex(VAULT))]
+        tx = {
+            "slot": 1011,
+            "transaction": {
+                "signatures": [SIG],
+                "message": {
+                    "accountKeys": keys,
+                    "recentBlockhash": keys[0],
+                    "instructions": [{"programIdIndex": 8, "accounts": list(range(8)), "data": b58(data)}],
+                },
+            },
+            "meta": {"err": None},
+        }
+        loc = source.deposit_location(tx, SIG, VAULT)
+        self.assertEqual(loc["receipts"][0]["pftl_recipient"], "pf" + recipient.hex())
+        self.assertEqual(loc["receipts"][0]["nonce"], nonce.hex())
+
+        pub = source.journal(self._journal(b"PFSOLDP3", recipient_bytes=recipient))
+        self.assertEqual(pub["receipts"][0]["pftl_recipient"], "pf" + recipient.hex())
+        self.assertEqual(pub["receipts"][0]["amount_atoms"], "5000000")
+        selected = source.bind(loc, pub)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["pftl_recipient"], "pf" + recipient.hex())
+
+        pub_anc = source.journal(self._journal(b"PFSOLDP4", recipient_bytes=recipient, tip=1101))
+        self.assertEqual(pub_anc["certificate_slot"], 1101)
+        self.assertEqual(pub_anc["receipts"][0]["pftl_recipient"], "pf" + recipient.hex())
+
+    def test_legacy_and_v3_journal_lengths_are_strictly_separated(self):
+        legacy = self._journal(b"PFSOLDP1", recipient_bytes=bytes([0x11]) * 20)
+        decoded_legacy = source.journal(legacy)
+        self.assertEqual(decoded_legacy["receipts"][0]["pftl_recipient"], "pf" + "11" * 20)
+
+        legacy_anc = self._journal(b"PFSOLDP2", recipient_bytes=bytes([0x11]) * 20, tip=1101)
+        self.assertEqual(source.journal(legacy_anc)["certificate_slot"], 1101)
+
+        with self.assertRaises(Invalid):
+            source.journal(self._journal(b"PFSOLDP3", recipient_bytes=bytes([0x11]) * 20))
+        with self.assertRaises(Invalid):
+            source.journal(self._journal(b"PFSOLDP1", recipient_bytes=bytes([0x11]) * 32))
+        with self.assertRaises(Invalid):
+            source.journal(self._journal(b"PFSOLDP4", recipient_bytes=bytes([0x11]) * 32, tip=1011))
+
+    def test_native_journal_selects_legacy_rc1_or_rc2_verifier_and_enforces_magic(self):
+        legacy_vkey = "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6"
+        v3_vkey = "0x0008c4d8abed7c608aec72b44bd29c6aceac9ea850619af9c68b55e3e21aef27"
+        self.assertEqual(prover.host_kind({"deposit_vkey": legacy_vkey}, "deposit"), "deposit-legacy-v1")
+        self.assertEqual(
+            prover.host_kind({"deposit_vkey": legacy_vkey, "deposit_receipt_format": "rc1"}, "deposit"),
+            "deposit-legacy-v1",
+        )
+        self.assertEqual(
+            prover.host_kind({"deposit_vkey": v3_vkey, "deposit_receipt_format": "rc2"}, "deposit"),
+            "deposit",
+        )
+        self.assertEqual(prover.host_kind({"deposit_vkey": v3_vkey}, "deposit"), "deposit")
+
+        # Verify native_journal passes the selected kind to the host inspect command.
+        job = Path(tempfile.mkdtemp())
+        (job / "witness.bin").write_bytes(b"w")
+        seen = []
+
+        def fake_run(argv, check):
+            seen.append(argv)
+            Path(argv[4]).write_bytes(b"out")
+
+        with mock.patch.object(prover.subprocess, "run", fake_run):
+            prover.native_journal({"host": "host", "deposit_receipt_format": "rc1"}, "deposit", job)
+            prover.native_journal({"host": "host", "deposit_receipt_format": "rc2"}, "deposit", job)
+        self.assertEqual(seen[0][1:3], ["inspect", "deposit-legacy-v1"])
+        self.assertEqual(seen[1][1:3], ["inspect", "deposit"])
+
+        # Strict journal magic check in Relay.run refuses cross-format native journals.
+        for fmt, vkey, bad_journal, expected_msg in [
+            ("rc1", legacy_vkey, self._journal(b"PFSOLDP3", recipient_bytes=bytes([0xAB]) * 32), "legacy RC1 route"),
+            ("rc2", v3_vkey, self._journal(b"PFSOLDP1", recipient_bytes=bytes([0x11]) * 20), "root RC2 route"),
+        ]:
+            work = Path(tempfile.mkdtemp())
+            cfg = {
+                "state": str(work / "state"),
+                "ledger": "stub",
+                "anchor": {},
+                "prover": "cpu",
+                "deposit_vkey": vkey,
+                "deposit_receipt_format": fmt,
+                "profile_hash": "H",
+            }
+            relay = jobs.Relay(cfg)
+            jpath = relay.create("deposit", SIG)[0]
+            location = {"kind": "deposit", "slot": 1011, "signature": SIG, "receipts": []}
+            with (
+                mock.patch.object(jobs, "locate", lambda *a: location),
+                mock.patch.object(jobs, "capture", lambda *a: None),
+                mock.patch.object(jobs, "build", lambda c, l, p: (p / "witness.bin").write_bytes(b"w")),
+                mock.patch.object(jobs, "native_journal", lambda c, k, p: bad_journal),
+            ):
+                with self.assertRaisesRegex(Invalid, expected_msg):
+                    relay.run(jpath, proof_only=True)
+
+    def test_cold_cache_proving_routes_rc2_and_legacy_rc1_safely(self):
+        rc2_vkey = "0x0008c4d8abed7c608aec72b44bd29c6aceac9ea850619af9c68b55e3e21aef27"
+        rc1_agg_vkey = "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6"
+        rc1_mono_vkey = "0x00261c92add760ef9bdb5e396780a70d473aa5cf967918af128da12a8a650226"
+        rc1_archived_vkey = "0x00d6660363b12c0f79e50ca5ec8217db5c852e3b24a4ffa2ae62a38bad5c2c77"
+
+        def run_cold_cache(cfg_overrides, journal_bytes):
+            work = Path(tempfile.mkdtemp())
+            cfg = {
+                "state": str(work / "state"),
+                "ledger": "stub",
+                "anchor": {},
+                "prover": "warm",
+                "prover_socket": "/run/rc2-warm.sock",
+                "host": "/bin/mock-host",
+                "deposit_elf": "/elf/rc2-agg",
+                "profile_hash": "H",
+                **cfg_overrides,
+            }
+            relay = jobs.Relay(cfg)
+            jpath = relay.create("deposit", SIG)[0]
+            location = {"kind": "deposit", "slot": 1011, "signature": SIG, "receipts": []}
+            calls = []
+
+            def fake_subprocess_run(argv, check=False, env=None):
+                calls.append(argv)
+                if argv[0] == "python3":
+                    # Warm prover client: [python3, prove.py, socket, mode, groth16, witness, response]
+                    report = {
+                        "witness_sha256": hashlib.sha256(b"w").hexdigest(),
+                        "public_values": list(journal_bytes),
+                        "proof_hex": "00",
+                        "program_vkey": cfg["deposit_vkey"],
+                    }
+                    Path(argv[6]).write_text(json.dumps(report))
+                elif argv[1] == "prove":
+                    # Host CPU prove: [host, prove, elf, witness, groth16, out_dir, host_kind]
+                    out_dir = Path(argv[5])
+                    (out_dir / "proof.bin").write_bytes(b"\x00")
+                    (out_dir / "public.bin").write_bytes(journal_bytes)
+                    (out_dir / "vkey").write_text(cfg["deposit_vkey"])
+                elif argv[1] == "inspect":
+                    Path(argv[4]).write_bytes(journal_bytes)
+
+            with (
+                mock.patch.object(jobs, "locate", lambda *a: location),
+                mock.patch.object(jobs, "capture", lambda *a: None),
+                mock.patch.object(jobs, "build", lambda c, l, p: (p / "witness.bin").write_bytes(b"w")),
+                mock.patch.object(prover.subprocess, "run", fake_subprocess_run),
+                mock.patch.object(prover, "verify", lambda *a: None),
+            ):
+                # Proof cache is empty before run.
+                self.assertEqual(list((relay.root / "proof-cache").glob("*")), [])
+                state = relay.run(jpath, proof_only=True)
+            return state, calls
+
+        rc2_journal = self._journal(b"PFSOLDP3", recipient_bytes=bytes([0xAB]) * 32)
+        rc1_journal = self._journal(b"PFSOLDP1", recipient_bytes=bytes([0x11]) * 20)
+
+        # 1. RC2 cold cache -> RC2 warm socket with parallel mode + native inspect deposit.
+        state, calls = run_cold_cache(
+            {"deposit_vkey": rc2_vkey, "deposit_receipt_format": "rc2"}, rc2_journal
+        )
+        self.assertIn("proof_done", state["timings"])
+        warm_calls = [c for c in calls if c[0] == "python3"]
+        inspect_calls = [c for c in calls if c[0] == "/bin/mock-host" and c[1] == "inspect"]
+        self.assertEqual((warm_calls[0][2], warm_calls[0][3]), ("/run/rc2-warm.sock", "parallel"))
+        self.assertEqual(inspect_calls[0][2], "deposit")
+
+        # 2. RC1 aggregate cold cache WITH legacy_prover_socket -> routes to legacy socket (never RC2 socket).
+        state, calls = run_cold_cache(
+            {
+                "deposit_vkey": rc1_agg_vkey,
+                "deposit_receipt_format": "rc1",
+                "legacy_prover_socket": "/run/rc1-legacy.sock",
+            },
+            rc1_journal,
+        )
+        self.assertIn("proof_done", state["timings"])
+        warm_calls = [c for c in calls if c[0] == "python3"]
+        inspect_calls = [c for c in calls if c[0] == "/bin/mock-host" and c[1] == "inspect"]
+        self.assertEqual((warm_calls[0][2], warm_calls[0][3]), ("/run/rc1-legacy.sock", "parallel"))
+        self.assertEqual(inspect_calls[0][2], "deposit-legacy-v1")
+
+        # 3. RC1 aggregate cold cache WITHOUT legacy_prover_socket -> fails closed, never calls RC2 warm socket.
+        with self.assertRaisesRegex(Invalid, "legacy_prover_socket"):
+            run_cold_cache(
+                {"deposit_vkey": rc1_agg_vkey, "deposit_receipt_format": "rc1", "deposit_elf": ""},
+                rc1_journal,
+            )
+
+        # 4. RC1 monolithic cold cache WITH legacy_deposit_elf -> routes to CPU host prove deposit-legacy-v1 (never RC2 warm socket).
+        state, calls = run_cold_cache(
+            {
+                "deposit_vkey": rc1_mono_vkey,
+                "deposit_receipt_format": "rc1",
+                "deposit_elf": "",
+                "legacy_deposit_elf": "/elf/rc1-mono",
+            },
+            rc1_journal,
+        )
+        self.assertIn("proof_done", state["timings"])
+        self.assertEqual([c for c in calls if c[0] == "python3"], [])
+        prove_calls = [c for c in calls if c[0] == "/bin/mock-host" and c[1] == "prove"]
+        self.assertEqual((prove_calls[0][2], prove_calls[0][6]), ("/elf/rc1-mono", "deposit-legacy-v1"))
+
+        # 5. RC1 monolithic (archived DP1 key) WITH legacy_prover_socket -> uses monolithic "deposit" mode, not "parallel".
+        state, calls = run_cold_cache(
+            {
+                "deposit_vkey": rc1_archived_vkey,
+                "deposit_receipt_format": "rc1",
+                "legacy_prover_socket": "/run/rc1-mono.sock",
+            },
+            rc1_journal,
+        )
+        self.assertIn("proof_done", state["timings"])
+        warm_calls = [c for c in calls if c[0] == "python3"]
+        self.assertEqual((warm_calls[0][2], warm_calls[0][3]), ("/run/rc1-mono.sock", "deposit"))
+
+        # 6. RC1 monolithic WITHOUT legacy ELF or legacy socket -> fails closed, never calls RC2 warm socket.
+        with self.assertRaisesRegex(Invalid, "legacy_deposit_elf or legacy_prover_socket"):
+            run_cold_cache(
+                {"deposit_vkey": rc1_archived_vkey, "deposit_receipt_format": "rc1", "deposit_elf": ""},
+                rc1_journal,
+            )
+
+        # 7. RC1 aggregate WITH legacy_prover_socket == RC2 prover_socket -> fails closed.
+        with self.assertRaisesRegex(Invalid, "distinct from RC2 prover_socket"):
+            run_cold_cache(
+                {
+                    "deposit_vkey": rc1_agg_vkey,
+                    "deposit_receipt_format": "rc1",
+                    "legacy_prover_socket": "/run/rc2-warm.sock",
+                },
+                rc1_journal,
+            )
+
+        # 8. RC1 aggregate WITH ELF only (no legacy_prover_socket) -> fails closed.
+        with self.assertRaisesRegex(Invalid, "legacy_prover_socket"):
+            run_cold_cache(
+                {
+                    "deposit_vkey": rc1_agg_vkey,
+                    "deposit_receipt_format": "rc1",
+                    "legacy_deposit_elf": "/elf/rc1-agg",
+                },
+                rc1_journal,
+            )
+
+    def test_legacy_rc1_readiness_and_prover_backend_agreement(self):
+        import http.client
+        import socket
+        import threading
+
+        import http_api
+        import prover
+
+        rc1_agg_vkey = "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6"
+        rc1_mono_vkey = "0x00d6660363b12c0f79e50ca5ec8217db5c852e3b24a4ffa2ae62a38bad5c2c77"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token_file = root / "token"
+            token_file.write_text("secret-token\n")
+            host_file = root / "host"
+            host_file.write_bytes(b"host")
+            key_file = root / "key"
+            key_file.write_bytes(b"key")
+            elf_file = root / "legacy.elf"
+            elf_file.write_bytes(b"elf")
+            rc2_sock_path = root / "rc2.sock"
+            legacy_sock_path = root / "legacy.sock"
+            alias_sock_path = root / "rc2-alias.sock"
+            alias_sock_path.symlink_to(rc2_sock_path)
+
+            rc2_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            legacy_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                rc2_sock.bind(str(rc2_sock_path))
+                legacy_sock.bind(str(legacy_sock_path))
+
+                class FakeLedger:
+                    def route(self):
+                        return {}
+
+                class FakeRelay:
+                    def __init__(self, cfg):
+                        self.cfg = cfg
+                        self.route = cfg["route_id"]
+                        self.ledger = FakeLedger()
+                        self.jobs = root / "jobs"
+                        self.jobs.mkdir(exist_ok=True)
+
+                def check_readiness(overrides):
+                    cfg = {
+                        "http_token_file": str(token_file),
+                        "host": str(host_file),
+                        "key_file": str(key_file),
+                        "ledger": "node",
+                        "prover": "warm",
+                        "prover_socket": str(rc2_sock_path),
+                        "route_id": "solana-mainnet-usdc-v1",
+                        "profile_hash": "99" * 48,
+                        "deposit_receipt_format": "rc1",
+                        "deposit_elf": "",
+                        **overrides,
+                    }
+                    server, workers = http_api.make_server(FakeRelay(cfg), 0)
+                    port = server.server_address[1]
+                    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                    thread.start()
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn.request("GET", "/api/bridge/readiness?route=solana-mainnet-usdc-v1")
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read())
+                        conn.close()
+                        return resp.status, body, cfg
+                    finally:
+                        server.shutdown()
+                        server.server_close()
+                        workers.shutdown(wait=False)
+                        thread.join(timeout=2)
+
+                # (a) Legacy aggregate + ELF-only (no legacy_prover_socket) -> 503 AND backend refusal.
+                status, body, cfg = check_readiness(
+                    {"deposit_vkey": rc1_agg_vkey, "legacy_deposit_elf": str(elf_file), "deposit_elf": str(elf_file)}
+                )
+                self.assertEqual(status, 503, body)
+                self.assertFalse(body["ready"])
+                with self.assertRaises(Invalid):
+                    prover.legacy_rc1_deposit_backend(cfg, check_paths=False)
+
+                # (b) Legacy aggregate + legacy_prover_socket == prover_socket (and symlink alias) -> 503 AND backend refusal.
+                for same_sock in (str(rc2_sock_path), str(alias_sock_path)):
+                    status, body, cfg = check_readiness(
+                        {"deposit_vkey": rc1_agg_vkey, "legacy_prover_socket": same_sock}
+                    )
+                    self.assertEqual(status, 503, body)
+                    self.assertIn("distinct", body["message"])
+                    with self.assertRaisesRegex(Invalid, "distinct"):
+                        prover.legacy_rc1_deposit_backend(cfg, check_paths=False)
+
+                # (c) Legacy aggregate + distinct usable legacy_prover_socket -> 200 readiness.
+                status, body, cfg = check_readiness(
+                    {"deposit_vkey": rc1_agg_vkey, "legacy_prover_socket": str(legacy_sock_path)}
+                )
+                self.assertEqual(status, 200, body)
+                self.assertTrue(body["ready"])
+                self.assertEqual(
+                    prover.legacy_rc1_deposit_backend(cfg, check_paths=True),
+                    ("warm", str(legacy_sock_path), "parallel", ""),
+                )
+
+                # (d) Legacy monolithic + ELF-only -> 200; same-as-RC2 socket -> 503.
+                status, body, cfg = check_readiness(
+                    {"deposit_vkey": rc1_mono_vkey, "legacy_deposit_elf": str(elf_file)}
+                )
+                self.assertEqual(status, 200, body)
+                self.assertEqual(
+                    prover.legacy_rc1_deposit_backend(cfg, check_paths=True),
+                    ("cpu", "", "", str(elf_file)),
+                )
+                status, body, cfg = check_readiness(
+                    {
+                        "deposit_vkey": rc1_mono_vkey,
+                        "legacy_deposit_elf": str(elf_file),
+                        "legacy_prover_socket": str(rc2_sock_path),
+                    }
+                )
+                self.assertEqual(status, 503, body)
+                with self.assertRaisesRegex(Invalid, "distinct"):
+                    prover.legacy_rc1_deposit_backend(cfg, check_paths=False)
+            finally:
+                rc2_sock.close()
+                legacy_sock.close()
+
+
 if __name__ == "__main__":
     unittest.main()

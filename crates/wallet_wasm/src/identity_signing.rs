@@ -282,6 +282,9 @@ pub fn validate_optional_identity_fields(
                 "message_key must be {IDENTITY_XWING_PUBKEY_HEX_LEN} lowercase hex chars"
             ));
         }
+        postfiat_crypto_provider::mlkem::check_xwing_public(
+            &postfiat_crypto_provider::hex_to_bytes(mk).map_err(|e| e.to_string())?,
+        )?;
     }
     if let Some(pq) = pq_receive_address {
         if !pq.starts_with("pfpq1")

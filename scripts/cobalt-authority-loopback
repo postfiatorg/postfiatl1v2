@@ -1,0 +1,851 @@
+#!/usr/bin/env python3
+"""Rehearse only locally generated profiles, with a disposable H=11 build.
+Use six fresh seats and an authenticated ranked-key fixture.
+"""
+import argparse
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+for flag in ("binary", "source", "fixture", "work"):
+    parser.add_argument("--" + flag, type=Path, required=True)
+parser.add_argument("--recover", type=Path, help="copy a stopped six-member rehearsal into a fresh recovery run")
+parser.add_argument("--payouts", action="store_true", help="require two seeded pending Solana burns and fake observer feeds")
+parser.add_argument("--backup-drill", action="store_true", help="test only disposable keys after stopping the network")
+args = parser.parse_args()
+if not __debug__:
+    parser.error("assertions must be enabled")
+os.umask(0o077)
+binary = args.binary.resolve()
+
+fixtures = args.fixture.resolve()
+genesis = fixtures / "genesis.json"
+run_dir = Path(tempfile.mkdtemp(dir=args.work.resolve(), prefix="authority-"))
+print(run_dir, flush=True)
+topology = run_dir / "topology.json"
+n = json.loads(genesis.read_text())["validator_count"]
+assert n == 6
+q = 2 * n // 3 + 1
+dirs = [run_dir / f"node-{i}" for i in range(n)]
+operator = binary.with_name("policy-operator")
+args.root_wallet = binary.with_name("postfiat-root-account")
+members = [v["binding"]["validator_id"] for v in json.loads(genesis.read_text())["validator_profile"]["validators"]]
+assert members == sorted(f"validator-{i}" for i in range(n))
+processes, signers = {}, {}
+
+
+def run(*argv, program=binary, timeout=600):
+    proc = subprocess.run([program, *map(str, argv)], capture_output=True, text=True, timeout=timeout)
+    if proc.returncode:
+        raise RuntimeError(f"{argv[0]} failed: {proc.stderr[:2000] or proc.stdout[:600]}")
+    return json.loads(proc.stdout)
+
+
+def socket_path(i):
+    return run_dir / f"s{i}"
+
+
+def signer(i, digest):
+    name = members[i]
+    guard = run_dir / f"guard-{i}"
+    replaced = args.recover and i in (3, 4)
+    key = fixtures / f"{name}-{'replacement' if replaced else 'active'}.json"
+    if args.recover and not replaced:
+        shutil.copytree(args.recover / guard.name, guard)
+    flags = [] if guard.exists() else ["--initialize-state"]
+    if replaced:
+        export = run_dir / f"swap-{i}.json"
+        run("fastswap-signer-export", "--data-dir", dirs[i], "--validator-id", name, "--output", export)
+        flags.extend(["--min-height", "17", "--import-owned-locks", dirs[i], "--import-fastswap-state", export])
+    with (run_dir / f"signer-{i}.log").open("a") as log:
+        signers[i] = subprocess.Popen([
+            binary, "validator-signer-serve", "--key-file", key,
+            "--link-key-file", fixtures / f"{name}-link.json",
+            "--state-dir", guard, "--socket", socket_path(i),
+            "--chain-id", json.loads(genesis.read_text())["chain_id"], "--genesis-hash", digest,
+            "--allow-peer-uid", str(os.getuid()), *flags,
+        ], stdout=log, stderr=log)
+    for _ in range(600):
+        if socket_path(i).exists():
+            return
+        if signers[i].poll() is not None:
+            break
+        time.sleep(0.05)
+    raise RuntimeError(f"guard {i} startup")
+
+
+def start(i):
+    ready = run_dir / f"ready-{i}"
+    ready.unlink(missing_ok=True)
+    with (run_dir / f"node-{i}.log").open("a") as log:
+        processes[i] = subprocess.Popen([
+            binary, "transport-validator-node", "--data-dir", dirs[i],
+            "--topology", topology, "--finality-signer-socket", socket_path(i),
+            "--vote-dir", dirs[i] / "transport_votes", "--bind-host", "127.0.0.1",
+            "--view-timeout-ms", "120000", "--round-timeout-ms", "120000",
+            "--heartbeat-ms", "300000", "--poll-ms", "100",
+            "--event-log", run_dir / f"events-{i}",
+        ], stdout=log, stderr=log, env=dict(os.environ, POSTFIAT_PREWARM_SHIELDED_VERIFIER="1", POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE=str(ready)))
+
+
+def stop(i):
+    proc = processes.pop(i, None)
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def ready(i):
+    deadline = time.monotonic() + 420
+    while not (run_dir / f"ready-{i}").exists():
+        if processes[i].poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError(f"validator {i} startup, see {run_dir}/node-{i}.log")
+        time.sleep(0.1)
+
+
+def report(i, program=binary):
+    return run("verify-blocks", "--data-dir", dirs[i], program=program)
+
+
+def wait_for(i, h):
+    deadline = time.monotonic() + 420
+    while time.monotonic() < deadline:
+        tip = run("status", "--data-dir", dirs[i])
+        if tip["block_height"] == h:
+            return tip
+        time.sleep(0.5)
+    raise RuntimeError(f"validator {i} did not reach {h}")
+
+
+def topology_file():
+    for port in range(23100, 32000, 137):
+        probes = []
+        try:
+            for i in range(n):
+                probe = socket.socket()
+                probes.append(probe)
+                probe.bind(("127.0.0.1", port + 2 * i))
+            break
+        except OSError:
+            continue
+        finally:
+            for probe in probes:
+                probe.close()
+    else:
+        raise RuntimeError("no loopback ports available")
+    data = run("topology", "--genesis-file", genesis, "--base-port", port,
+               "--rpc-base-port", port + 100, "--hosts", ",".join(["127.0.0.1"] * n), "--output", topology)
+    return data
+
+
+def inspect(i):
+    return run("inspect", dirs[i], program=operator)
+
+
+def refused(*args, program=operator, expected):
+    p = subprocess.run([program, *map(str, args)], capture_output=True, text=True, timeout=120)
+    assert p.returncode and expected in p.stderr, (args[0], p.stderr[:500])
+    print(args[0], expected, "must be refused", flush=True)
+
+
+def collect(command):
+    purpose = command[0]
+    label = purpose if purpose == "release" else Path(command[2]).stem
+    statement = run_dir / f"{label}.statement"
+    statement.write_text(json.dumps(run(*command, program=operator)))
+    votes = []
+    for p, member in enumerate(members[:q]):
+        secret = fixtures / member / "policy.key"
+        vote = run("sign", secret, statement, p, member, program=operator)
+        path = run_dir / f"{member}-{label}.vote"
+        path.write_text(json.dumps(vote))
+        votes.append(path)
+    if purpose == "release":
+        command = ["check-release", *command[1:]]
+    refused(*command, *votes[:-1], expected="invalid validator decision quorum")
+    result = run(*command, *votes, program=operator)
+    path = run_dir / f"{label}.signed"
+    path.write_text(json.dumps(result, separators=(",", ":")))
+    if purpose == "release":
+        assert result == json.loads(statement.read_text())
+    else:
+        assert run("check", command[1], path, program=operator) == members[:q]
+        assert path.stat().st_size <= 262144
+    print(purpose, q, "verified", members[:q], "bytes", path.stat().st_size, flush=True)
+    return path
+
+
+def committee_rpc(j, method, **params):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    ready_file = run_dir / f"rpc-ready-{j}.json"
+    ready_file.unlink(missing_ok=True)
+    request = dict(
+        version="postfiat-local-rpc-v1",
+        id=method,
+        method=method,
+        params=dict(validator_id=f"validator-{j}", **params),
+    )
+    with (run_dir / f"rpc-{j}.log").open("a") as log:
+        server = subprocess.Popen([
+            binary, "rpc-serve", "--finality-signer-socket", socket_path(j),
+            "--finality-topology", topology, "--data-dir", dirs[j], "--bind-host", "127.0.0.1",
+            "--port", str(port), "--ready-file", ready_file, "--allow-owned-lane", "--max-requests", "1",
+        ], stdout=log, stderr=log)
+        try:
+            until = time.monotonic() + 30
+            while not ready_file.exists():
+                if server.poll() is not None or time.monotonic() >= until:
+                    raise RuntimeError(f"validator {j} FastPay RPC startup failed")
+                time.sleep(0.02)
+            with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+                sock.sendall(json.dumps(request).encode() + b"\n")
+                with sock.makefile("rb") as reader:
+                    response = json.loads(reader.readline())
+            if response.get("error"):
+                raise RuntimeError(f"{method} validator {j}: {response['error']}")
+            return response["result"]
+        finally:
+            if server.poll() is None:
+                server.terminate()
+            server.wait(timeout=15)
+
+
+def account_batch(height, i):
+    def wallet(*arguments):
+        return subprocess.check_output([args.root_wallet, *map(str, arguments)], cwd=run_dir, text=True)
+
+    def rpc(method, **params):
+        request = run_dir / "request.json"
+        request.write_text(json.dumps(dict(version="postfiat-local-rpc-v1", id=method, method=method, params=params)))
+        response = run("rpc", "--data-dir", dirs[i], "--request-file", request)
+        return response["result"]
+
+    def submit(operation, family="asset", sender=None, key="daily.json"):
+        sender = sender or owner
+        quote = rpc(
+            f"{family}_fee_quote",
+            source=sender,
+            operation_json=json.dumps(operation, separators=(",", ":")),
+        )
+        fee = quote["minimum_fee"]
+        unsigned = dict(
+            chain_id=domain[0],
+            genesis_hash=domain[1],
+            protocol_version=domain[2],
+            address_namespace="postfiat.address.v1",
+            transaction_kind=operation["operation"],
+            signature_algorithm_id="ML-DSA-87",
+            source=sender,
+            fee=fee,
+            sequence=quote["sequence"],
+            **operation,
+        )
+        input_name = f"unsigned-{height}.json"
+        out_name = f"signed-{height}.json"
+        (run_dir / input_name).write_text(json.dumps(unsigned))
+        wallet("sign", family, key, 1, input_name, out_name)
+        param = f"signed_{family}_transaction_json"
+        rpc(f"mempool_submit_signed_{family}_transaction", **{param: (run_dir / out_name).read_text()})
+
+    def fund(dest, amount):
+        quote = rpc("transfer_fee_quote", **{"from": owner, "to": dest, "amount": amount})
+        quote_file = run_dir / "quote.json"
+        quote_file.write_text(json.dumps(quote))
+        signed = run("wallet-sign-transfer", "--key-file", run_dir / "daily.json", "--account", owner,
+                     "--key-epoch", 1, "--quote-file", quote_file)
+        rpc("mempool_submit_signed_transfer", signed_transfer_json=json.dumps(signed))
+
+    faucet = json.loads((run_dir / "faucet.json").read_text())
+    owner = faucet["address"].lower()
+    domain = (faucet["chain_id"], faucet["genesis_hex"], faucet["protocol_version"])
+    if height == 1:
+        wallet("everyday", "daily.json", "public.json")
+        (run_dir / "destination").write_text(wallet("create", *domain, "second-root.json").strip().lower())
+        wallet("consent", *domain, owner, 0, "daily.json", "consent.json")
+        op = dict(
+            operation="appoint_everyday_key",
+            **json.loads((run_dir / "consent.json").read_text()),
+        )
+        fee = rpc("asset_fee_quote", source=owner, operation_json=json.dumps(op))[
+            "minimum_fee"
+        ]
+        wallet(
+            "appoint", *domain, "faucet.json", "consent.json", fee, "appointment.json"
+        )
+        rpc(
+            "mempool_submit_signed_asset_transaction",
+            signed_asset_transaction_json=(run_dir / "appointment.json").read_text(),
+        )
+    elif height == 4:
+        quote = rpc(
+            "transfer_fee_quote", **{"from": owner, "to": owner, "amount": 1000}
+        )
+        public = list((run_dir / "public.json").read_bytes())
+        deposit = dict(
+            domain=dict(
+                chain_id=domain[0],
+                genesis_hash=list(bytes.fromhex(domain[1])),
+                protocol_version=domain[2],
+            ),
+            source_address=owner,
+            source_pubkey=public,
+            sequence=quote["sequence"],
+            fee_pft=max(90, quote["minimum_fee"]),
+            destination_owner_pubkey=public,
+            asset="PFT",
+            amount_atoms=10000,
+            valid_through_height=height + 16,
+            nonce=[height] * 32,
+        )
+        (run_dir / f"deposit-{height}.json").write_text(json.dumps(deposit))
+        wallet(
+            "sign",
+            "fastpay-deposit",
+            "daily.json",
+            1,
+            f"deposit-{height}.json",
+            f"signed-deposit-{height}.json",
+        )
+        rpc(
+            "mempool_submit_fastlane_primary",
+            fastlane_primary_json=(
+                run_dir / f"signed-deposit-{height}.json"
+            ).read_text(),
+        )
+    elif height == 5:
+        submit(
+            dict(
+                operation="asset_create",
+                issuer=owner,
+                code="TEST",
+                version=1,
+                precision=6,
+                max_supply=1000,
+                clawback_enabled=False,
+            )
+        )
+    elif height == 6:
+        submit(dict(operation="nav_profile_register", registrant=owner,
+                    source_class="local_route_reserve", verifier_kind="multi-fetch-quorum",
+                    max_snapshot_age_blocks=200, challenge_window_blocks=2, max_epoch_gap_blocks=200,
+                    min_attestations=1, valuation_policy_hash="ae" * 48))
+    elif height == 7:
+        ledger = inspect(i)["ledger"]
+        profile = next(p["profile_id"] for p in ledger["nav_proof_profiles"]
+                       if p["source_class"] == "local_route_reserve")
+        asset = next(a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "TEST")
+        submit(dict(operation="nav_asset_register", issuer=owner, asset_id=asset,
+                    reserve_operator=owner, proof_profile=profile, valuation_unit="usd_1e6",
+                    redemption_account=owner))
+    if height in (9, 11, 12):
+        ledger = inspect(i)["ledger"]
+        obj = next(o for o in ledger["owned_objects"] if o["owner_pubkey_hex"] == (run_dir / "public.json").read_bytes().hex())
+        (committee,) = ledger["fastpay_recovery_committees"]
+        order = dict(
+            domain=dict(
+                schema="postfiat-owned-certificate-domain-v3",
+                chain_id=domain[0],
+                genesis_hash=domain[1],
+                protocol_version=domain[2],
+                registry_id=committee["registry_root"],
+            ),
+            recovery=dict(
+                schema="postfiat-fastpay-order-recovery-v1",
+                committee_epoch=1,
+                owner_key_epoch=1,
+                lock_id="",
+                valid_from_height=height - 1,
+                expires_at_height=height + 3,
+                recovery_closes_at_height=height + 8,
+            ),
+            inputs=[dict(id=obj["id"], version=obj["version"])],
+            fee=350,
+            nonce=height,
+        )
+        order.update(to_address=(run_dir / "destination").read_text(), amount=50, asset=obj["asset"])
+        family = "fastpay-unwrap"
+        rpc_prefix = "owned_unwrap"
+        (run_dir / f"order-{height}.json").write_text(json.dumps(order))
+        wallet(f"{family}-lock", f"order-{height}.json", f"locked-{height}.json")
+        wallet(
+            "sign",
+            family,
+            "daily.json",
+            1,
+            f"locked-{height}.json",
+            f"signed-order-{height}.json",
+        )
+        order_file = run_dir / f"signed-order-{height}.json"
+        cert = json.loads(order_file.read_text())
+        def vote(j):
+            return committee_rpc(j, f"{rpc_prefix}_sign_v3", order_json=order_file.read_text())
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            cert["votes"] = list(pool.map(vote, range(5)))
+        if any(
+            len(bytes.fromhex(vote["signature_hex"])) != 4627 for vote in cert["votes"]
+        ):
+            raise RuntimeError(
+                "FastPay committee returned a signature with an unexpected width"
+            )
+        cert_file = run_dir / f"owned-certificate-{height}.json"
+        cert_file.write_text(json.dumps(cert))
+        def apply(j):
+            committee_rpc(j, f"{rpc_prefix}_apply_v3", cert_json=cert_file.read_text())
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(apply, range(5)))
+        print("FastPay unwrap to recipient and ordinary payment", height, "five committee votes", flush=True)
+    if height in (9, 11, 12, 17):
+        fund((run_dir / "destination").read_text(), 1000)
+
+
+def proposal(h, i, path):
+    return [
+        "transport-peer-certified-batch-round", "--data-dir", dirs[i], "--topology", topology,
+        "--batch-kind", "governance", "--batch-file", path, "--finality-signer-socket", socket_path(i),
+        "--require-local-proposer", "--local-apply-before-certified-send", "--artifact-dir",
+        run_dir / f"round-{h}-{path.stem}", "--height", h, "--view", 0, "--timeout-ms", 120000,
+        "--send-retries", 1, "--retry-backoff-ms", 50, "--quorum-early-full-propagation",
+    ]
+
+
+def compare(height):
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        tips = list(pool.map(lambda j: wait_for(j, height), processes))
+    assert len({(v["state_root"], v["block_tip_hash"]) for v in tips}) == 1
+    root = report(0)
+    assert root["verified"] and root["block_count"] == height
+    print(height, "equal", len(tips), root["tip_hash"], root["state_root"], flush=True)
+    return root
+
+
+def renew(h):
+    import struct
+    pins = json.loads((fixtures / f"snapshot-{(13, 15, 16).index(h)}.json").read_text())
+    ranks = bytes.fromhex(pins["safety"]["ranked_keys_hex"])
+    raw = int(pins["anchor"]["total_stake"]).to_bytes(16, "little") + struct.pack("<I", len(ranks)//56) + ranks
+    terms = run_dir / f"renew-{h}.json"
+    votes = []
+    for j, member in enumerate(members[:q]):
+        local = run_dir / f"observer-{j}"
+        local.mkdir(exist_ok=True)
+        observations = []
+        for source in ("a", "b"):
+            path = local / source
+            path.mkdir(exist_ok=True)
+            (path / "finalized.json").write_text(json.dumps(dict(pins=pins, finalized_slot=pins["anchor_slot"]+1)))
+            (path / "validators").write_bytes(raw)
+            observations.append(str(path))
+        config = local / "config.json"
+        config.write_text(json.dumps(dict(store=str(dirs[j]), vote_key=str(fixtures/f"{member}-active.json"),
+                                          journal=str(local), sources=observations)))
+        program = binary.with_name("route-renewer")
+        if j == 0:
+            (path / "validators").write_bytes(raw[:-1])
+            refused(config, program=program, expected="must match")
+            (path / "validators").write_bytes(raw)
+        signed = run(config, program=program)
+        if j == 0:
+            terms.write_text(json.dumps(signed["batch"]))
+        assert signed["batch"] == json.loads(terms.read_text())
+        vote = local / f"vote-{h}"
+        vote.write_text(json.dumps(signed["vote"]))
+        votes.append(vote)
+    command = ["decision", dirs[0], terms, h, h]
+    refused(*command, *votes[:-1], expected="invalid validator decision quorum")
+    disable = run_dir / "disable-attempt.json"
+    disable.write_text(json.dumps(dict(batch_id="", validator_decision_v2=dict(route_action="disable_renewal"))))
+    refused("decision", dirs[0], disable, h, h, *votes, expected="invalid validator decision signature")
+    signed = run(*command, *votes, program=operator)
+    batch = run_dir / f"renew-{h}.signed"
+    batch.write_text(json.dumps(signed, separators=(",", ":")))
+    assert batch.stat().st_size <= 262144
+    assert run("check", dirs[0], batch, program=operator) == members[:q]
+    print("automatic renewal", h, "epoch", pins["anchor"]["epoch"], "keys", len(ranks)//56,
+          "bytes", batch.stat().st_size, "four votes must be refused, five verified", flush=True)
+    return batch
+
+
+
+
+def fake_payment(row, number, lag):
+    """Produce the exact RPC subset consumed by the isolated payout rehearsal."""
+    from solders.pubkey import Pubkey
+    import base58
+    def pda(program, *seeds):
+        return str(Pubkey.find_program_address(list(seeds), Pubkey.from_string(program))[0])
+
+    program = "BsS37vrNUa3jzNqJ1qGDiZc9LmWAXZg3vBkUjcBp6RHF"
+    vault = "AebTncyxHCbe5hhJjYHXfNagvKWxyfEdhyCfVAhwaPPp"
+    token = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    associated = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    owner = bytes.fromhex(row["destination_ref"].split(":")[-1])
+    recipient = str(Pubkey.from_bytes(owner))
+    ata = pda(associated, owner, base58.b58decode(token), base58.b58decode(mint))
+    burn = bytes.fromhex(row["withdrawal_packet"]["burn_tx_id"])
+    marker = pda(program, b"egress-burn", hashlib.sha256(burn).digest())
+    config = pda(vault, b"config")
+    keys = [str(Pubkey.from_bytes(bytes([7])*32)), pda(program, b"egress-light"), *[str(Pubkey.from_bytes(bytes([i])*32)) for i in range(8,11)],
+            "11111111111111111111111111111111", marker, vault,
+            pda(program, b"egress-release", base58.b58decode(vault)), config, pda(vault, b"custody"),
+            ata, recipient, mint, token, "ComputeBudget111111111111111111111111111111", associated, program]
+    slot = 5000 + number
+    sig = base58.b58encode(bytes([number+1])*64).decode()
+    def balances(delta):
+        return [dict(accountIndex=i, owner=who, mint=mint, uiTokenAmount=dict(amount=str(amount), decimals=6))
+                for i, who, amount in [(10, config, 9000000-delta), (11, recipient, delta)]]
+    tx = dict(signatures=[sig], message=dict(accountKeys=keys, instructions=[
+        dict(programIdIndex=15), dict(programIdIndex=16),
+        dict(programIdIndex=17, accounts=list(range(15)), data=base58.b58encode(b"\x02"+bytes(356)).decode())]))
+    return dict(genesis="5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d", packet=row["withdrawal_packet_hash"],
+                signature=sig, status=dict(confirmationStatus="finalized", err=None, slot=slot),
+                marker=dict(address=marker, context=dict(slot=slot+lag), value=dict(owner=program, data=["AQ==", "base64"])),
+                transaction=dict(slot=slot, transaction=tx, meta=dict(err=None, logMessages=[f"Program {k} success" for k in (program, vault)], preTokenBalances=balances(0),
+                                 postTokenBalances=balances(row["amount_atoms"]))))
+
+
+def payouts(h):
+    rows = inspect(0)["ledger"]["vault_bridge_redemptions"]
+    assert len(rows) == 2 and all(r["settled_atoms"] == 0 for r in rows)
+    packets = [r["withdrawal_packet_hash"] for r in rows]
+    program = binary.with_name("route-renewer")
+    terms = run_dir / "payouts.json"
+    votes = []
+    for j, member in enumerate(members[:q]):
+        local = run_dir / f"observer-{j}"
+        config = local / "payouts.json"
+        props = json.loads((local / "config.json").read_text())
+        config.write_text(json.dumps(dict(props, payouts=packets)))
+        for lag, source in enumerate(props["sources"]):
+            for number, row in enumerate(rows):
+                file = Path(source) / (packets[number]+".json")
+                payment = fake_payment(row, number, lag)
+                file.write_text(json.dumps(payment))
+        if j == 0:
+            import copy
+            tx = "transaction.transaction.message."
+            changes = {
+                "status.confirmationStatus": "confirmed", "status.slot": 0, "status.err": "failure",
+                "transaction.meta.logMessages": [], "transaction.meta.err": "failure", "transaction.slot": 0, "signature": "wrong",
+                "genesis": "", "packet": packets[0], "marker.address": "", "marker.value.owner": "",
+                "marker.value.data.0": "Ag==", "marker.context.slot": 1,
+                tx+"accountKeys.3": "different", tx+"instructions.2.programIdIndex": 15, tx+"instructions.2.data": "2",
+            }
+            for index in [1, *range(5, 15)]:
+                changes[tx+f"accountKeys.{index}"] = "other"
+            for side in ("pre", "post"):
+                for index in (0, 1):
+                    for field, value in (("mint", "other"), ("owner", "other"), ("uiTokenAmount.decimals", 9),
+                                         ("uiTokenAmount.amount", "42"), ("accountIndex", 5)):
+                        changes[f"transaction.meta.{side}TokenBalances.{index}.{field}"] = value
+            for path, value in changes.items():
+                changed = copy.deepcopy(payment)
+                part = changed
+                keys = [int(k) if k.isnumeric() else k for k in path.split(".")]
+                for k in keys[:-1]:
+                    part = part[k]
+                part[keys[-1]] = value
+                file.write_text(json.dumps(changed))
+                refused(config, program=program, expected="must match")
+            print(len(changes), "payment field mismatches must be refused", flush=True)
+            file.write_text(json.dumps(payment))
+        signed = run(config, program=program)
+        if j == 0:
+            terms.write_text(json.dumps(signed["batch"]))
+        assert signed["batch"] == json.loads(terms.read_text())
+        path = local / "payout.vote"
+        path.write_text(json.dumps(signed["vote"]))
+        votes.append(path)
+    v = signed["batch"]["validator_decision_v2"]
+    cmd = ["decision", dirs[0], terms, v["first"], v["last"]]
+    refused(*cmd, *votes[:-1], expected="invalid validator decision quorum")
+    batch = run_dir / "payouts.signed"
+    batch.write_text(json.dumps(run(*cmd, *votes, program=operator), separators=(",", ":")))
+    assert batch.stat().st_size <= 262144
+    assert run("check", dirs[0], batch, program=operator) == members[:q]
+    print("automatic payout records", h, len(rows), "five block votes", batch.stat().st_size, "bytes", flush=True)
+    return batch
+
+
+
+
+def timer_drill():
+    import struct
+    timer = run_dir / "timer"
+    timer.mkdir()
+    feeds = [timer / name for name in ("one", "two")]
+    program = binary.with_name("route-renewer")
+
+    def publish(feed, index):
+        pins = json.loads((fixtures / f"snapshot-{index}.json").read_text())
+        pins["safety"]["window_blocks"] = 1440
+        ranks = bytes.fromhex(pins["safety"]["ranked_keys_hex"])
+        stake = int(pins["anchor"]["total_stake"]).to_bytes(16, "little")
+        feed.mkdir(exist_ok=True)
+        (feed / "validators").write_bytes(stake + struct.pack("<I", len(ranks)//56) + ranks)
+        (feed / "finalized.json").write_text(json.dumps(dict(pins=pins, finalized_slot=pins["anchor_slot"]+7)))
+
+    def config(height, first=None):
+        path = timer / "config.json"
+        path.write_text(json.dumps(dict(store=str(fixtures / f"timer-{height}"),
+            vote_key=str(fixtures / "validator-0-active.json"), journal=str(timer),
+            sources=list(map(str, feeds)), first=first)))
+        return path
+
+    publish(feeds[0], 0)
+    publish(feeds[1], 1)
+    refused(config(6870), program=program, expected="observations must match")
+    publish(feeds[1], 0)
+    refused(config(6869), program=program, expected="outside automatic signing window")
+    votes = [run(config(h, first), program=program)["batch"]
+             for h, first in [(6870, None), (6871, None), (6869, 6871)]]
+    assert votes[0] == votes[1] == votes[2]
+    assert votes[0]["validator_decision_v2"]["last"] == 6934
+    refused(config(6934, 6871), program=program, expected="outside automatic signing window")
+    retry = run(config(6934), program=program)["batch"]
+    assert retry == run(config(6935), program=program)["batch"]
+    assert retry["validator_decision_v2"]["first"] == 6935
+    assert retry["vault_bridge_route_profile_activations"][0]["profile"]["expires_at_height"] == 6935+8192
+    print("timer verified 1440 spacing, skew, disagreement, unused 6871-6934, retry 6935", flush=True)
+
+
+def exercise():
+    if not args.recover:
+        timer_drill()
+    digest = topology_file()["genesis_hash"]
+    if args.recover:
+        for name in ("daily.json", "faucet.json", "destination"):
+            shutil.copyfile(args.recover / name, run_dir / name)
+    else:
+        shutil.copyfile(fixtures / "workload-faucet.json", run_dir / "faucet.json")
+    for i, directory in enumerate(dirs):
+        if args.recover:
+            shutil.copytree(args.recover / directory.name, directory)
+            run("transport-certified-send-outbox-verify", "--data-dir", directory)
+        else:
+            run("init", "--genesis-file", genesis, "--data-dir", directory, "--node-id", members[i],
+                "--faucet-account-file", fixtures / "workload-faucet-public.json")
+        signer(i, digest)
+    for i in range(n if args.recover else n-1):
+        start(i)
+    for i in processes:
+        ready(i)
+    print("online", len(processes), flush=True)
+    if args.recover:
+        pins = json.loads((args.recover / "recovery.json").read_text())
+        assert compare(16)["tip_hash"] == pins["block"] and pins["genesis"] == digest
+        assert json.loads((args.recover / "ledger.json").read_text()) == inspect(0)["ledger"]
+    records = []
+    for h in range(17 if args.recover else 1, 20 if args.recover else 17):
+        i = h % n
+        if i == n-1:
+            i = 0
+        print("height", h, "proposer", i, flush=True)
+        if h == 11:
+            assert inspect(0)["governance"]["policy_cutover"]["pending"]
+            stop(0)
+            start(0)
+            ready(0)
+        if h in (13, 15, 16):
+            run(*proposal(h, i, renew(h)))
+        elif h == 14 and args.payouts:
+            before = inspect(0)
+            paid = payouts(h)
+            run(*proposal(h, i, paid))
+        elif h in (14, 18, 19):
+            terms = fixtures / "swap.json"
+            if h == 18:
+                marker = inspect(0)["governance"]["policy_cutover"]
+                terms = run_dir / "dismiss.json"
+                terms.write_text(json.dumps(dict(batch_id="", validator_decision_v2=dict(reference=next(iter(marker["pending"]))))))
+            if h == 19:
+                terms = run_dir / "disable.json"
+                terms.write_text(json.dumps(dict(batch_id="", validator_decision_v2=dict(route_action="disable_renewal"))))
+            path = collect(["decision", dirs[0], terms, h, h+2])
+            run(*proposal(h, i, path))
+        elif h in (2, 3, 8, 10):
+            run(*proposal(h, i, fixtures / ({2:"gates", 3:"fastpay-bootstrap", 8:"first", 10:"late"}[h] + ".json")))
+        else:
+            if h == 12:
+                for key in ("old", "account"):
+                    refused(*proposal(h, i, fixtures / f"{key}.json"), program=binary, expected="missing validator decision")
+            account_batch(h, i)
+        records.append(compare(h))
+        if h == 14 and args.payouts:
+            after = inspect(0)
+            assert after["governance"]["profile_governance_nonce"] == before["governance"]["profile_governance_nonce"]
+            assert after["ledger"]["accounts"] == before["ledger"]["accounts"]
+            assert all(r["settled_atoms"] == r["amount_atoms"] > 0 for r in after["ledger"]["vault_bridge_redemptions"])
+            refused("check", dirs[0], paid, expected="pending Solana burn")
+            print("two payouts settled, balances and decision nonce unchanged", flush=True)
+        receipts = run("receipts", "--data-dir", dirs[i])
+        assert all(r["accepted"] for r in receipts), [r["message"] for r in receipts if not r["accepted"]]
+        (run_dir / "report.json").write_text(json.dumps(records, indent=2))
+        if h == 1:
+            timing = run_dir / "timing"
+            with binary.with_name("route-renewer").open("rb") as f:
+                digest_renew = hashlib.file_digest(f, "sha256").hexdigest()
+            timing.write_text(f"fixture H=11 view_timeout_ms=120000\n{digest_renew}  route-renewer\n")
+            collect(["release", dirs[0], args.source, binary, operator, timing])
+        if h in (9, 11, 12, 17):
+            ledger = inspect(0)["ledger"]
+            recipient = (run_dir / "destination").read_text()
+            balance = next(a["balance"] for a in ledger["accounts"] if a["address"] == recipient)
+            print("recipient balance", h, balance, flush=True)
+            assert balance == {9:1050, 11:2100, 12:3150, 17:4150}[h]
+        if h == 11:
+            marker = inspect(0)["governance"]["policy_cutover"]
+            assert marker["parent"] == records[-2]["tip_hash"]
+            assert "amendments" in marker["pending"].values()
+            print("switch", marker, flush=True)
+    if not args.recover:
+        start(n-1)
+        ready(n-1)
+    end = records[-1]["block_count"]
+    assert compare(end) == records[-1]
+    receipts = run("receipts", "--data-dir", dirs[0])
+    after_replay = inspect(0)
+    for j in processes:
+        assert receipts == run("receipts", "--data-dir", dirs[j])
+        state = inspect(j)
+        assert state["block"] == records[-1]["tip_hash"]
+        assert max(r["profile"]["route_epoch"] for r in state["governance"]["vault_bridge_route_profiles"]) == 4
+        if args.payouts:
+            assert state == after_replay
+        if args.recover:
+            assert not state["governance"]["policy_cutover"]["pending"]
+            assert state["governance"]["policy_cutover"]["renewal_disabled"]
+    print("verified replay complete", n, flush=True)
+    if not args.recover:
+        (run_dir / "ledger.json").write_text(json.dumps(state["ledger"]))
+        replacements = []
+        for j in (3, 4):
+            key = json.loads((fixtures / f"validator-{j}-replacement.json").read_text())
+            binding = json.loads(genesis.read_text())["validator_profile"]["validators"][j]["binding"]
+            replacements.append(dict(member=members[j], old=binding["vote_key"],
+                                     new=key["validators"][0]["public_key_hex"]))
+        pins = dict(height=end, block=records[-1]["tip_hash"], genesis=digest, replacements=replacements)
+        (run_dir / "recovery.json").write_text(json.dumps(pins, indent=2))
+    else:
+        cmd = ["fastpay-committee-prepare", "--data-dir", dirs[0], "--new-orders-through", 20005]
+        terms = run_dir / "rotation.json"
+        terms.write_text(json.dumps(run(*cmd)["unsigned_transaction"]))
+        signed = collect(["decision", dirs[0], terms, 20, 22])
+        run(*cmd, "--verify-batch", signed, "--proposal-slot", 20)
+        print("verified signed FastPay rotation preview", flush=True)
+
+
+
+def backup_drill():
+    """Only use the stopped throwaway seats and a separate local guard copy."""
+    import secrets
+    import struct
+    root = Path(tempfile.mkdtemp(dir=run_dir, prefix="restore-"))
+    home = root / "gpg"
+    home.mkdir(mode=0o700)
+    env = dict(os.environ, GNUPGHOME=str(home))
+
+    def restore(src):
+        dest = root / (src.name + "-restored")
+        dest.mkdir(mode=0o700)
+        archive = root / (src.name + ".gpg")
+        secret = secrets.token_hex(32)
+        subprocess.run(["bash", "-euc", """
+            set -o pipefail
+            tar cf - -C "$1" . | gpg --no-symkey-cache --symmetric --batch --pinentry-mode loopback --passphrase-fd 3 3<<< "$PASS" --cipher-algo AES256 -o "$2"
+            gpg --no-symkey-cache --decrypt --batch --pinentry-mode loopback --passphrase-fd 3 3<<< "$PASS" "$2" | tar tf - >/dev/null
+            gpg --no-symkey-cache --decrypt --batch --pinentry-mode loopback --passphrase-fd 3 3<<< "$PASS" "$2" | tar xf - -C "$3"
+        """, "restore", src, archive, dest], check=True, env=dict(env, PASS=secret), stderr=subprocess.PIPE)
+
+        def inventory(folder):
+            return {f.relative_to(folder): hashlib.sha384(f.read_bytes()).digest()
+                    for f in folder.rglob("*") if f.is_file()}
+        assert inventory(src) == inventory(dest)
+        return dest
+
+    pins = json.loads((run_dir / "recovery.json").read_text())
+    height = pins["height"]
+    name = members[0]
+    bundle = root / "hot"
+    bundle.mkdir()
+    for role in ("active", "link"):
+        shutil.copy2(fixtures / f"{name}-{role}.json", bundle / f"{role}.json")
+    shutil.copytree(run_dir / "guard-0", bundle / "guard")
+    shutil.copytree(run_dir / "observer-0", bundle / "observations")
+    try:
+        hot = restore(bundle)
+        cold = restore(fixtures / name)
+    finally:
+        subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=env, check=True)
+    marks = root / "marks.json"
+    run("consensus-signer-export", "--data-dir", dirs[0], "--validator-id", name, "--output", marks)
+    exported = json.loads(marks.read_text())
+    assert exported["committed_height"] == height and exported["marks"]
+    endpoint = root / "vote.sock"
+    chain = json.loads(genesis.read_text())["chain_id"]
+
+    def request(h):
+        vote = [chain, pins["genesis"], 1, h, 0, "ab"*48, name, "transparent", "bc"*48, "cd"*48, [], name, True]
+        body = json.dumps(dict(schema="postfiat.validator_signer.request.v1", method="sign",
+                               validator_id=name, context="postfiat-l1-v2/block-certificate/v1",
+                               message_hex=json.dumps(vote, separators=(",", ":")).encode().hex())).encode()
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(10)
+            sock.connect(str(endpoint))
+            sock.sendall(struct.pack(">I", len(body)) + body)
+            with sock.makefile("rb") as src:
+                size, = struct.unpack(">I", src.read(4))
+                return json.loads(src.read(size))
+
+    with (root / "restore.log").open("w") as log:
+        server = subprocess.Popen([binary, "validator-signer-serve", "--key-file", hot / "active.json",
+            "--link-key-file", hot / "link.json", "--state-dir", hot / "guard", "--socket", endpoint,
+            "--chain-id", chain, "--genesis-hash", pins["genesis"], "--allow-peer-uid", str(os.getuid()),
+            "--min-height", str(height+1), "--import-consensus-marks", marks], stdout=log, stderr=log)
+        try:
+            for _ in range(300):
+                if endpoint.exists() or server.poll() is not None:
+                    break
+                time.sleep(0.05)
+            assert len(request(height+1)["signature_hex"]) == 9254
+            error = request(height)["error"]
+            assert error["code"] == "validator_signer_sign_failed"
+            assert error["message"].startswith("validator_signer_stale_round:")
+        finally:
+            server.terminate()
+            server.wait(timeout=15)
+    terms = root / "disable.json"
+    terms.write_text(json.dumps(dict(batch_id="", validator_decision_v2=dict(route_action="disable_payouts"))))
+    req = root / "decision.json"
+    req.write_text(json.dumps(run("decision", dirs[0], terms, height+1, height+5, program=operator)))
+    vote = run("sign", cold / "policy.key", req, 0, name, program=operator)
+    assert len(vote["signature"]) == 9254
+    print("restore verified, consensus marks imported, signed", height+1,
+          "old round must be refused, restored policy signed disable_payouts", flush=True)
+
+
+try:
+    exercise()
+finally:
+    for j in list(processes):
+        stop(j)
+    for proc in signers.values():
+        proc.terminate()
+        proc.wait(timeout=15)
+
+if args.backup_drill and not args.recover:
+    backup_drill()

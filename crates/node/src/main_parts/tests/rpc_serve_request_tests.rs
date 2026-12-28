@@ -1,4 +1,8 @@
 #[cfg(test)]
+#[path = "../../../tests/common/ports.rs"]
+mod ports;
+
+#[cfg(test)]
 mod rpc_serve_request_tests {
     use super::*;
     use postfiat_node::read_consensus_v2_safety_state;
@@ -117,9 +121,7 @@ mod rpc_serve_request_tests {
     #[test]
     fn rpc_serve_keep_alive_records_each_request_and_closes_one_connection() {
         let root = node_serving_read_only_root("keep-alive-events");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test port address").port();
+        let port = ports::free_base_port(1);
         let options = node_serving_read_only_options(&root, port, true);
         let ready_file = options.ready_file.clone();
         let server = std::thread::spawn(move || rpc_serve(options));
@@ -155,9 +157,7 @@ mod rpc_serve_request_tests {
     #[test]
     fn rpc_serve_logs_completed_request_while_keep_alive_socket_is_open() {
         let root = node_serving_read_only_root("open-keep-alive-event");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test port address").port();
+        let port = ports::free_base_port(1);
         let mut options = node_serving_read_only_options(&root, port, true);
         options.max_requests = 2;
         let ready_file = options.ready_file.clone();
@@ -199,11 +199,7 @@ mod rpc_serve_request_tests {
     #[test]
     fn rpc_serve_keep_alive_closes_at_retained_request_limit() {
         let root = node_serving_read_only_root("keep-alive-limit");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr()
-            .expect("test port address")
-            .port();
+        let port = ports::free_base_port(1);
         let mut options = node_serving_read_only_options(&root, port, true);
         options.timeout_ms = 10_000;
         let ready_file = options.ready_file.clone();
@@ -242,9 +238,7 @@ mod rpc_serve_request_tests {
     #[test]
     fn rpc_serve_closes_idle_keep_alive_and_continues_accepting() {
         let root = node_serving_read_only_root("idle-keep-alive");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test address").port();
+        let port = ports::free_base_port(1);
         let mut options = node_serving_read_only_options(&root, port, true);
         options.max_requests = 3;
         options.timeout_ms = 200;
@@ -297,9 +291,7 @@ mod rpc_serve_request_tests {
         if mempool.exists() {
             fs::remove_file(&mempool).expect("remove mempool stamp fixture");
         }
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test port address").port();
+        let port = ports::free_base_port(1);
         let options = node_serving_read_only_options(&root, port, false);
         let ready_file = options.ready_file.clone();
         let error = rpc_serve(options).expect_err("missing health stamp must fail startup");
@@ -376,9 +368,7 @@ mod rpc_serve_request_tests {
             }
         }
         let root = node_serving_read_only_root("budget-drain");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test port address").port();
+        let port = ports::free_base_port(1);
         let mut options = node_serving_read_only_options(&root, port, true);
         options.max_requests = 1;
         let ready_file = options.ready_file.clone();
@@ -457,11 +447,7 @@ mod rpc_serve_request_tests {
             storage_activation_height: None,
         })
         .expect("initialize timeout vote RPC fixture");
-        let rpc_port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve timeout RPC port")
-            .local_addr()
-            .expect("timeout RPC address")
-            .port();
+        let rpc_port = ports::free_base_port(1);
         let topology_file = root.join("topology.json");
         write_consensus_v2_topology(TopologyConsensusV2Options {
             chain_id: "timeout-vote-rpc-test".to_string(),
@@ -591,11 +577,7 @@ mod rpc_serve_request_tests {
             storage_activation_height: None,
         })
         .expect("initialize stalled client RPC fixture");
-        let rpc_port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve stalled client RPC port")
-            .local_addr()
-            .expect("stalled client RPC address")
-            .port();
+        let rpc_port = ports::free_base_port(1);
         let ready_file = root.join("readiness/stalled-client-rpc.json");
         let server_root = root.clone();
         let server = std::thread::spawn(move || {
@@ -781,6 +763,7 @@ mod rpc_serve_request_tests {
         let owner_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
         let mut ledger = store.read_ledger().expect("read RPC fixture ledger");
         ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 1,
             max_validity_blocks: 20,
@@ -807,10 +790,11 @@ mod rpc_serve_request_tests {
             .expect("build RPC recovery committee"),
         );
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: "fastpay-v3-rpc-input".to_string(),
             version: 7,
             owner_pubkey_hex: owner_pubkey_hex.clone(),
-            value: 100,
+            value: 300,
             asset: "PFT".to_string(),
         });
         store.write_ledger(&ledger).expect("activate v3 RPC policy");
@@ -819,6 +803,7 @@ mod rpc_serve_request_tests {
             domain: postfiat_node::owned_certificate_domain_v3(&root)
                 .expect("read v3 certificate domain"),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 1,
                 lock_id: "00".repeat(48),
@@ -832,10 +817,10 @@ mod rpc_serve_request_tests {
             }],
             outputs: vec![postfiat_types::OwnedOutputSpec {
                 owner_pubkey_hex: "fastpay-v3-rpc-recipient".to_string(),
-                value: 99,
+                value: 100,
                 asset: "PFT".to_string(),
             }],
-            fee: 1,
+            fee: 200,
             nonce: 1,
             memos: Vec::new(),
         };
@@ -853,11 +838,7 @@ mod rpc_serve_request_tests {
         };
         let signed_order_json = serde_json::to_string(&signed_order).expect("encode signed order");
 
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve loopback port")
-            .local_addr()
-            .expect("read loopback port")
-            .port();
+        let port = ports::free_base_port(1);
         let ready_file = root.join("readiness/fastpay-v3-rpc.json");
         let server_root = root.clone();
         let server = std::thread::spawn(move || {
@@ -976,7 +957,7 @@ mod rpc_serve_request_tests {
                 .iter()
                 .find(|object| object.owner_pubkey_hex == "fastpay-v3-rpc-recipient")
                 .map(|object| object.value),
-            Some(99)
+            Some(100)
         );
         assert_eq!(
             applied
@@ -986,7 +967,7 @@ mod rpc_serve_request_tests {
                 .map(|object| object.value)
                 .sum::<u64>()
                 + certificate.order.fee,
-            100
+            300
         );
 
         let lock_id = certificate.order.recovery.lock_id.clone();
@@ -1162,6 +1143,7 @@ mod rpc_serve_request_tests {
             .collect::<Vec<_>>();
         let mut ledger = store.read_ledger().expect("read ledger");
         ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 1,
             max_validity_blocks: 20,
@@ -1183,11 +1165,7 @@ mod rpc_serve_request_tests {
         }
         store.write_ledger(&ledger).expect("write committees");
 
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve loopback port")
-            .local_addr()
-            .expect("read loopback port")
-            .port();
+        let port = ports::free_base_port(1);
         let options = RpcServeOptions {
             max_requests: 5,
             ..node_serving_read_only_options(&root, port, false)
@@ -1866,11 +1844,7 @@ mod rpc_serve_request_tests {
         };
         assert_ne!(verified(&summary), verified(&store), "the condition");
 
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve port")
-            .local_addr()
-            .expect("port")
-            .port();
+        let port = ports::free_base_port(1);
         let options = node_serving_read_only_options(&root, port, false);
         let ready_file = options.ready_file.clone();
         let server = std::thread::spawn(move || {
@@ -2519,7 +2493,7 @@ mod rpc_serve_request_tests {
             .with_param("order_json_gzip_base64", encoded)
             .expect("compressed param");
         assert_eq!(
-            rpc_owned_sign_order_json(&compressed).expect("compressed order"),
+            rpc_owned_sign_order_json(&compressed, false).expect("compressed order"),
             order_json
         );
 
@@ -2527,7 +2501,7 @@ mod rpc_serve_request_tests {
             .with_param("order_json", order_json)
             .expect("legacy param");
         assert_eq!(
-            rpc_owned_sign_order_json(&legacy).expect("legacy order"),
+            rpc_owned_sign_order_json(&legacy, false).expect("legacy order"),
             order_json
         );
     }
@@ -2686,6 +2660,7 @@ mod rpc_serve_request_tests {
 
     fn recipient_format_rpc_signed_transfer_json(to: &str) -> String {
         let unsigned = postfiat_types::UnsignedTransfer {
+            everyday_intent: None,
             chain_id: "postfiat-local".to_string(),
             genesis_hash: "ab".repeat(48),
             protocol_version: 1,
@@ -2697,6 +2672,7 @@ mod rpc_serve_request_tests {
             amount: 25,
             fee: 64,
             sequence: 1,
+            orchard_deposit_binding: None,
         };
         serde_json::to_string(&postfiat_types::SignedTransfer {
             unsigned,
@@ -2747,11 +2723,7 @@ mod rpc_serve_request_tests {
                 "invalid_recipient_checksum",
             ),
         ];
-        let rpc_port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve recipient format RPC port")
-            .local_addr()
-            .expect("recipient format RPC address")
-            .port();
+        let rpc_port = ports::free_base_port(1);
         let ready_file = root.join("readiness/recipient-format-rpc.json");
         let server_root = root.clone();
         let max_requests = cases.len();
@@ -3112,6 +3084,84 @@ mod rpc_serve_request_tests {
         let (_, cache_hit) =
             rpc_serve_server_info(&root, &health_cache).expect("server_info");
         assert!(!cache_hit, "the count is not from the cached status's refresh");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rpc_serve_cached_status_stamps_after_slow_read_completes() {
+        let root = env::temp_dir().join(format!(
+            "postfiat-rpc-slow-status-stamp-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        init(InitOptions {
+            data_dir: root.clone(),
+            chain_id: "postfiat-local".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+
+        fn slow_read_status(options: NodeOptions) -> std::io::Result<StatusReport> {
+            let report = postfiat_node::read_status(options)?;
+            thread::sleep(RPC_SERVE_HEALTH_STAMP_MAX_AGE + Duration::from_millis(50));
+            Ok(report)
+        }
+
+        let cache = Mutex::new(RpcServeHealthCache::default());
+        let (first, hit_first) =
+            rpc_serve_cached_status_with(&root, &cache, slow_read_status).expect("slow refresh");
+        assert!(!hit_first);
+        let (second, hit_second) =
+            rpc_serve_cached_status_with(&root, &cache, slow_read_status).expect("immediate hit");
+        assert!(
+            hit_second,
+            "a slow successful refresh must not expire its own health stamp before insertion"
+        );
+        assert_eq!(first.block_tip_hash, second.block_tip_hash);
+
+        // A delayed refresh that captured an older tip must NOT overwrite a
+        // newer cached status published while it was stalled.
+        let shared_cache = Arc::new(Mutex::new(RpcServeHealthCache::default()));
+        let barrier_cache = Arc::clone(&shared_cache);
+        let root_for_slow = root.clone();
+        let slow_handle = thread::spawn(move || {
+            fn delayed_older_read(options: NodeOptions) -> std::io::Result<StatusReport> {
+                let report = postfiat_node::read_status(options)?;
+                thread::sleep(Duration::from_millis(200));
+                Ok(report)
+            }
+            rpc_serve_cached_status_with(&root_for_slow, &barrier_cache, delayed_older_read)
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut newer_report = first.clone();
+        newer_report.block_height = first.block_height + 5;
+        newer_report.block_tip_hash = "newer-tip-hash".to_string();
+        let newer_started = Instant::now();
+        {
+            let mut guard = shared_cache.lock().expect("lock cache");
+            guard.status = Some(newer_report.clone());
+            guard.status_started_at = Some(newer_started);
+            guard.status_checked_at = Some(newer_started);
+        }
+        slow_handle
+            .join()
+            .expect("slow thread")
+            .expect("slow read result");
+        {
+            let guard = shared_cache.lock().expect("lock cache");
+            let cached = guard.status.as_ref().expect("cached status");
+            assert_eq!(
+                cached.block_height, newer_report.block_height,
+                "delayed earlier refresh must not overwrite a newer cached height"
+            );
+            assert_eq!(cached.block_tip_hash, newer_report.block_tip_hash);
+            assert_eq!(guard.status_checked_at, Some(newer_started));
+        }
+
         let _ = fs::remove_dir_all(root);
     }
 }

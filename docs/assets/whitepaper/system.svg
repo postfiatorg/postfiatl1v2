@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 404" width="630" height="606" role="img" aria-labelledby="title desc">
+<title id="title">Proposal to payment</title><desc id="desc">A signed assignment leads to proposed holdings. Reserve evidence sets the share price. A deposit on Solana funds a wallet that can trade the shares. Validators certify the resulting ledger.</desc>
+<style>
+svg{--paper:#f6f3eb;--ink:#10191d;--faint:#555d5f;--rule:#b9b6ac;--teal:#035f61;--wash:#deebe5;--red:#822d25}
+@media(prefers-color-scheme:dark){svg{--paper:#131d21;--ink:#f4f0e7;--faint:#c3c6c1;--rule:#516164;--teal:#8be1d5;--wash:#20383a;--red:#ffa499}}
+text{fill:var(--ink);font:17px Georgia,serif}.small{font:15px Arial,sans-serif;fill:var(--faint)}
+.tag,.num{font:600 14px monospace;letter-spacing:1px;fill:var(--teal)}.num{fill:var(--paper);letter-spacing:0}
+.title{font:23px Georgia,serif}.bold{font-weight:bold}.note{font:600 15px Arial,sans-serif;fill:var(--red)}
+.rule,.line,.arrow,.dash,.outline{fill:none;stroke:var(--rule);stroke-width:1.2}
+.line,.arrow,.dash{stroke:var(--teal);stroke-width:1.8}.dash{stroke-dasharray:4 4}.outline{stroke:var(--ink);stroke-width:1.5}
+.paper{fill:var(--paper)}.wash{fill:var(--wash)}.ink{fill:var(--ink)}.teal{fill:var(--teal)}.red{fill:var(--red)}
+</style>
+<defs><marker id="tip" orient="auto" refX="5" refY="4" markerWidth="7" markerHeight="8"><path d="M0 0 6 4 0 8 1.5 4Z" class="teal"/></marker></defs>
+<rect x="0" y="0" width="420" height="404" class="paper"/>
+<text x="18" y="29" class="tag" text-anchor="start">FIG. 01</text>
+<text x="401" y="30" class="title" text-anchor="end">Proposal to payment</text>
+<path d="M18 46H402" class="outline"/>
+<text x="20" y="73" class="tag" text-anchor="start">DECISIONS</text>
+<text x="399" y="73" class="tag" text-anchor="end">VALUE</text>
+<rect x="19" y="84" width="174" height="62" class="wash"/>
+<text x="106" y="109" class="bold" text-anchor="middle">Task Node</text>
+<text x="106" y="131" class="small" text-anchor="middle">Signed assignment</text>
+<path d="M106 146v23" class="arrow" marker-end="url(#tip)"/>
+<rect x="227" y="84" width="174" height="62" class="wash"/>
+<text x="314" y="109" class="bold" text-anchor="middle">Solana vault</text>
+<text x="314" y="131" class="small" text-anchor="middle">USDC deposit</text>
+<path d="M314 146v23" class="arrow" marker-end="url(#tip)"/>
+<rect x="19" y="174" width="174" height="62" class="wash"/>
+<text x="106" y="199" class="bold" text-anchor="middle">AI proposal</text>
+<text x="106" y="221" class="small" text-anchor="middle">Holdings and weights</text>
+<path d="M106 236v25" class="arrow" marker-end="url(#tip)"/>
+<rect x="227" y="174" width="174" height="62" class="wash"/>
+<text x="314" y="199" class="bold" text-anchor="middle">Bridge</text>
+<text x="314" y="221" class="small" text-anchor="middle">pfUSDC credit</text>
+<path d="M314 236v25" class="arrow" marker-end="url(#tip)"/>
+<rect x="19" y="266" width="382" height="75" class="wash"/>
+<path d="M210 276V331" class="rule"/>
+<text x="106" y="295" class="bold" text-anchor="middle">Portfolio reserve</text>
+<text x="106" y="319" class="small" text-anchor="middle">Evidence sets price</text>
+<text x="314" y="295" class="bold" text-anchor="middle">Wallet</text>
+<text x="314" y="319" class="small" text-anchor="middle">Trades NAVCoins</text>
+<path d="M186 300H228" class="arrow" marker-end="url(#tip)"/>
+<path d="M106 341v13H314V341" class="line"/>
+<text x="210" y="383" class="" text-anchor="middle">Validators certify the ledger and receipts</text>
+</svg>

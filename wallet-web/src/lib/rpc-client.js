@@ -678,6 +678,14 @@ export class RpcClient {
   async ownedApply(certJson) {
     return this.call('owned_apply', { cert_json: certJson }, 30000);
   }
+  async fastpayRecoveryCommittee(epoch) {
+    return this.call('fastpay_recovery_committee', { epoch });
+  }
+  async ownedCancelAttestV3(orderJson, validatorId, attestingEpoch) {
+    return this.call('owned_cancel_attest_v3', {
+      order_json: orderJson, validator_id: validatorId, attesting_epoch: attestingEpoch,
+    }, 30000);
+  }
   async ownedRecoveryCapabilities() {
     return this.call('owned_recovery_capabilities');
   }

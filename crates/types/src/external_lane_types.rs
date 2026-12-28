@@ -340,7 +340,51 @@ pub const EXTERNAL_LANE_RELEASE_RECORDS_FULL: &str = "external_lane_release_reco
 /// gain a field later without a schema change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BaseSettlement {
+    pub registry: [u8; 20],
+    /// Explicit Ethereum finalized receipts checkpoints for historical imports.
+    pub finalized_receipts_roots: Vec<[u8; 32]>,
+    pub beacon: Option<BaseBeaconBootstrap>,
+    pub export_freeze_height: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseBeaconBootstrap {
+    pub vkey: [u8; 32],
+    pub slot: u64,
+    pub beacon_root: [u8; 32],
+    pub sync_committee_root: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseBeaconProof {
+    pub slot: u64,
+    pub beacon_root: [u8; 32],
+    pub sync_committee_root: [u8; 32],
+    pub block_number: u64,
+    pub state_root: [u8; 32],
+    pub parent_hash: [u8; 32],
+    pub proof: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseFinalityProof {
+    pub l1_receipts_root: [u8; 32],
+    pub beacon: Option<BaseBeaconProof>,
+    pub receipt: EthereumReceiptProofV1,
+    pub log_index: u32,
+    pub output_header: Vec<u8>,
+    pub message_passer_storage_root: [u8; 32],
+    /// Newest to oldest, ending at the lock block if it precedes the output.
+    pub parents: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GenesisExternalLanePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<BaseSettlement>,
     /// EVM chain id of the source chain: a parameter, so a test network such
     /// as Base Sepolia (84532) is configurable; Base mainnet is 8453.
     pub chain_id: u64,

@@ -21,7 +21,121 @@ ROOT = Path(__file__).resolve().parents[2]
 NATIVE = "00"*48
 
 
+class PqKeyReuse(unittest.TestCase):
+    def test_cli_key_range_and_per_order_consent(self):
+        from postfiat_rpc.pq_wallet import parser
+
+        parse = parser().parse_args
+        base = ["--wallet", "."]
+        self.assertEqual(parse(base + ["init"]).count, 16)
+        self.assertEqual(parse(base + ["init", "--count", "1"]).count, 1)
+        for command in ("shield", "pay", "unshield"):
+            args = base + [command, "--asset", "PFT", "--amount", "5", "--fee", "1"]
+            if command == "shield":
+                args += ["--payer", "payer", "--account-key", "key", "--sequence", "1"]
+            else:
+                args += ["--to", "recipient"]
+            with self.subTest(command=command):
+                self.assertIs(parse(args).allow_key_reuse, False)
+                self.assertIs(parse(args + ["--allow-key-reuse"]).allow_key_reuse, True)
+
+    def test_browser_binds_boolean_reuse_consent_to_one_review(self):
+        from unittest.mock import patch
+        from postfiat_rpc.pq_browser import BrowserWallet
+
+        browser = object.__new__(BrowserWallet)
+        browser.home = Path(".")
+        browser.issue = "cd" * 48
+        browser.overview = lambda db, *, public: dict(synced=True, key_ring_exhausted=True)
+        body = dict(mode="Exit", asset=NATIVE, amount="5", fee="1",
+                    recipient="pf" + "22" * 20, migration=False)
+        for invalid in (None, 0, 1, "true"):
+            with self.assertRaisesRegex(ValueError, "Invalid key reuse confirmation"):
+                browser.dispatch(None, "review", dict(body, allow_key_reuse=invalid))
+        review = browser.dispatch(None, "review", body)
+        with self.assertRaisesRegex(ValueError, "Reviewed terms changed"):
+            browser.dispatch(None, "prove", dict(review, terms=dict(review["terms"], allow_key_reuse=True)))
+        for consent in ({}, {"allow_key_reuse": False}, {"allow_key_reuse": True}):
+            review = browser.dispatch(None, "review", {**body, **consent})
+            terms = dict(body, **consent, payer=None, sequence=None)
+            self.assertEqual(review["terms"], terms)
+            with patch("postfiat_rpc.pq_browser.local", side_effect=RuntimeError("stop at prover")) as local:
+                with self.assertRaisesRegex(RuntimeError, "stop at prover"):
+                    browser.dispatch(None, "prove", review)
+                self.assertIs(local.call_args.kwargs["order"]["allow_key_reuse"], bool(consent.get("allow_key_reuse")))
+            self.assertEqual(review["terms"], terms)
+            with self.assertRaisesRegex(ValueError, "expired"):
+                browser.dispatch(None, "prove", review)
+
+
 class PqIssuedFee(unittest.TestCase):
+    def test_issued_fee_requires_canonical_mode_specific_quotes(self):
+        from postfiat_rpc.pq_wallet import issued_fee
+
+        issue = "ab" * 48
+        legacy = {"pq_issued_fee": [issue, "2"]}
+        effective = {"internal": "3", "exit": "2"}
+        snap = dict(legacy, issued_series_id=issue, effective_issued_fee=effective)
+        for mode in ("Internal", "internal", "Exit", "exit"):
+            self.assertEqual(issued_fee(snap, issue, mode), 3 if mode.lower() == "internal" else 2)
+            self.assertEqual(issued_fee(legacy, issue, mode), 2)
+        effective.update(internal=None, exit=None)
+        for mode in ("Internal", "Exit"):
+            with self.assertRaises(ValueError):
+                issued_fee(snap, issue, mode)
+        with self.assertRaises(ValueError):
+            issued_fee(snap, issue, "Shield")
+        with self.assertRaises(ValueError):
+            issued_fee(dict(snap, issued_series_id="cd" * 48), issue)
+        for raw in (None, "0", "03", " 3", "+3", "３", 3, str(2**64)):
+            effective["internal"] = raw
+            with self.assertRaisesRegex(ValueError, "No active fee schedule"):
+                issued_fee(snap, issue, "Internal")
+            effective["exit"] = raw
+            with self.assertRaises(ValueError):
+                issued_fee(snap, issue)
+        effective["internal"] = str(2**64 - 1)
+        self.assertEqual(issued_fee(snap, issue, "internal"), 2**64 - 1)
+
+    def test_browser_reviews_and_rechecks_each_mode(self):
+        from unittest.mock import Mock, patch
+        from postfiat_rpc.pq_browser import PQ_POOL_ID
+
+        with contextlib.ExitStack() as stack:
+            open_wallet, *_ = self.browser_fixture(stack, False)
+            browser = open_wallet()
+            db = stack.enter_context(contextlib.closing(browser.connection()))
+            browser.synced = True
+            fees = {"internal": "3", "exit": "2"}
+            snap = dict(browser.net, pool_id=PQ_POOL_ID, snapshot_token="token", finalized_height=1,
+                        issued_series_id=browser.issue, effective_issued_fee=fees,
+                        pq_issued_fee=[browser.issue, "2"])
+            browser.gateway.call.return_value = snap
+            browser.validator = Mock()
+            browser.validator.private_pool_snapshot.return_value = snap
+            replies = {"balance": dict(attempts=[], finalized={}, pending=None),
+                       "checkpoint": dict(height=1, last_page=None), "address": dict(address="local")}
+            stack.enter_context(patch("postfiat_rpc.pq_browser.local", side_effect=lambda _, op: replies[op]))
+            state = browser.overview(db)
+            self.assertIs(state["key_ring_exhausted"], False)
+            replies["balance"]["key_ring_exhausted"] = True
+            self.assertIs(browser.overview(db)["key_ring_exhausted"], True)
+            self.assertEqual(state["issued_fees"], {"Internal": "3", "Exit": "2"})
+            self.assertEqual(state["issued_fee"], "2")
+            for mode, recipient in (("Internal", "x" * 2241), ("Exit", "pf" + "22" * 20)):
+                body = dict(mode=mode, asset=browser.issue, amount="5", fee=fees[mode.lower()],
+                            recipient=recipient, migration=False)
+                other = "2" if mode == "Internal" else "3"
+                with self.assertRaisesRegex(ValueError, "fee changed"):
+                    browser.dispatch(db, "review", dict(body, fee=other))
+                review = browser.dispatch(db, "review", body)
+                self.assertEqual(review["terms"]["fee"], fees[mode.lower()])
+                fees[mode.lower()] = None
+                with self.assertRaisesRegex(ValueError, "fee changed"):
+                    browser.dispatch(db, "prove", review)
+                with self.assertRaisesRegex(ValueError, "fee changed"):
+                    browser.dispatch(db, "review", body)
+
     def test_private_spends_omit_the_depositor_from_review_and_relay(self):
         from postfiat_rpc.pq_browser import BrowserWallet, PQ_POOL_ID
         from postfiat_rpc.pq_wallet import parser
@@ -358,7 +472,7 @@ def exercise(root, stack):
     for w, key in [(alice, akey), (bob, bkey)]:
         cli(w, "keygen", "--key-file", key)
         daemons[w] = daemon(w, key)
-        cli(w, "init", "--count", 2)
+        cli(w, "init", "--count", 8)
         assert (root/w/"wallet.sock").stat().st_mode & 0o077 == 0
     cli(bob, "backup", "--file", backup)
     cli(bob, "backup", "--file", bkey, fail=True)
@@ -425,7 +539,7 @@ def exercise(root, stack):
     scan = cli(restored,"sync")
     elapsed = time.monotonic()-started
     assert not faults
-    assert scan["outputs"]==8 and scan["keys"]==2 and scan["sync_lag_blocks"]==0
+    assert scan["outputs"]==8 and scan["keys"]==8 and scan["sync_lag_blocks"]==0
     state = inspect(restored,bkey)
     assert state["notes"] == original["notes"] and state["point"]["assets"][NATIVE]["epoch"] == 1
     assert sorted(n["value"] for n in state["notes"].values()) == [25,30]

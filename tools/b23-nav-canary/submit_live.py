@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'.scratch-deposit'))
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'ops' / 'b23' / 'helpers'))
 import pftl
 import facility as f
 from live_snapshot import export_snapshot

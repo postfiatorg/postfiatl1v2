@@ -48,6 +48,7 @@ fn signed_payment_v2_from_faucet(data_dir: &Path, memos: Vec<PaymentMemo>) -> Si
     let mut fee = MIN_TRANSFER_FEE;
     loop {
         let unsigned = UnsignedPaymentV2 {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
@@ -255,6 +256,8 @@ fn append_shielded_withdrawal_block(data_dir: &Path) -> ShieldedWithdrawalBlock 
         })
     };
     let egress = ShieldedAction::AssetOrchardPrivateEgressV1(AssetOrchardPrivateEgressActionPayload {
+        relayer: None,
+        association: None,
         version: 1,
         schema: "asset-orchard-private-egress-v1".to_string(),
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
@@ -505,7 +508,7 @@ fn account_tx_index_rebuild_backfills_memos_and_shielded_withdrawals_over_a_v1_i
     assert_eq!(egress.rows, expected_egress_rows);
     assert_shielded_withdrawal_rows(&shielded, &withdraw.rows, &egress.rows);
     let rebuilt = read_account_tx_index_file(&index_path).expect("read rebuilt index");
-    assert_eq!(rebuilt.schema, "postfiat-account-tx-index-v6");
+    assert_eq!(rebuilt.schema, "postfiat-account-tx-index-v9");
 
     fs::remove_dir_all(data_dir).expect("remove test data dir");
 }
@@ -775,7 +778,7 @@ fn account_tx_results_are_byte_identical_after_the_v3_rebuild() {
         &fs::read(data_dir.join(ACCOUNT_TX_DISK_INDEX_FILE)).expect("meta"),
     )
     .expect("meta json");
-    assert_eq!(meta["schema"], "postfiat-account-tx-disk-index-v6");
+    assert_eq!(meta["schema"], "postfiat-account-tx-disk-index-v9");
     let v3_results = addresses
         .iter()
         .flat_map(|address| queries.map(|bounds| (address.clone(), bounds)))

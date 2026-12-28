@@ -1,28 +1,13 @@
 // Transaction builder - orchestrates quote -> sign -> submit -> poll.
 
 import { rpcErrorMessage, stringifyRpcJson } from './rpc-client.js';
-import { parsePftToAtomsBigInt } from './utils.js';
+import { assertWalletNetwork, parsePftToAtomsBigInt, webWalletApi } from './utils.js';
+
+import { hasAcceptedReceipt, submittedId } from '../../../wallet-extension/lib/reviewed-signing.js';
+export { assertTransferQuoteMatchesIntent } from '../../../wallet-extension/lib/tx-builder.js';
 
 const MAX_UINT64 = 18_446_744_073_709_551_615n;
 const MAX_SAFE_INT_BIG = BigInt(Number.MAX_SAFE_INTEGER);
-
-const QUOTE_UINT64_FIELDS = new Set([
-  'amount',
-  'sequence',
-  'sender_balance',
-  'sender_sequence',
-  'mempool_pending_for_sender',
-  'base_transfer_fee',
-  'state_expansion_fee',
-  'minimum_fee',
-  'account_reserve',
-  'transfer_account_creation_fee',
-  'transfer_fee_byte_quantum',
-  'transfer_fee_per_quantum',
-  'transfer_weight_bytes',
-  'sender_balance_after_amount_and_fee',
-  'recipient_balance_after_amount',
-]);
 
 function parseExactUint64(value) {
   if (typeof value === 'bigint') {
@@ -42,18 +27,6 @@ function jsonAtomValue(atomsBig) {
   return atomsBig <= MAX_SAFE_INT_BIG ? Number(atomsBig) : atomsBig;
 }
 
-function normalizeQuoteForWasm(quote) {
-  if (!quote || typeof quote !== 'object') return quote;
-  const normalized = { ...quote };
-  for (const key of QUOTE_UINT64_FIELDS) {
-    if (typeof normalized[key] === 'string') {
-      const parsed = parseExactUint64(normalized[key]);
-      if (parsed !== null) normalized[key] = parsed;
-    }
-  }
-  return normalized;
-}
-
 export const PAYMENT_MEMO_LIMITS = {
   memo_type: 64,
   memo_format: 64,
@@ -61,29 +34,30 @@ export const PAYMENT_MEMO_LIMITS = {
   total: 512,
 };
 
+export const FASTPAY_MIN_BFT_VALIDATORS = 4;
+export const FASTPAY_MAX_BFT_VALIDATORS = 128;
+export const FASTPAY_TOO_EARLY_RESENDS = 3;
+export const FASTPAY_TOO_EARLY_WAIT_MS = 1500;
+
+export function fastPayBftQuorum(validatorCount) {
+  if (
+    !Number.isSafeInteger(validatorCount)
+    || validatorCount < FASTPAY_MIN_BFT_VALIDATORS
+    || validatorCount > FASTPAY_MAX_BFT_VALIDATORS
+  ) {
+    throw new RangeError(
+      `FastPay BFT committee size must be an integer in ${FASTPAY_MIN_BFT_VALIDATORS}..=${FASTPAY_MAX_BFT_VALIDATORS}`,
+    );
+  }
+  return Math.floor((2 * validatorCount) / 3) + 1;
+}
+
 const MEMO_KEYS = ['memo_type', 'memo_format', 'memo_data'];
 const MEMO_LABELS = {
   memo_type: 'Memo Type',
   memo_format: 'Memo Format',
   memo_data: 'Memo Data',
 };
-
-export function assertTransferQuoteMatchesIntent(quote, fromAddress, toAddress, amount) {
-  if (!quote || typeof quote !== 'object') {
-    throw new Error('Transfer fee quote is missing');
-  }
-  const quoteAmount = parseExactUint64(quote.amount);
-  const intentAmount = parseExactUint64(amount);
-  if (
-    quote.from !== fromAddress
-    || quote.to !== toAddress
-    || quoteAmount === null
-    || intentAmount === null
-    || quoteAmount !== intentAmount
-  ) {
-    throw new Error('Transfer fee quote does not match the reviewed sender, recipient, and amount');
-  }
-}
 
 async function getDefaultWasm() {
   const { getWasm } = await import('./wasm-loader.js');
@@ -113,57 +87,10 @@ function strictHexToBytes(value, expectedBytes, label) {
   return Array.from({ length: expectedBytes }, (_, index) => Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16));
 }
 
-const INTEGER_OPERATION_FIELDS = new Set([
-  'amount',
-  'cancel_after',
-  'epoch',
-  'fee',
-  'finish_after',
-  'limit',
-  'mint_amount',
-  'mint_amount_atoms',
-  'nav_epoch',
-  'redeem_amount',
-  'redeem_amount_atoms',
-  'sequence',
-  'settlement_amount',
-  'settlement_amount_atoms',
-]);
-
-function normalizeOperationForWasm(value, key = null) {
-  if (INTEGER_OPERATION_FIELDS.has(key) && typeof value === 'string') {
-    const parsed = parseExactUint64(value);
-    if (parsed !== null) return parsed;
-  }
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(item => normalizeOperationForWasm(item, null));
-  const out = {};
-  for (const [childKey, childVal] of Object.entries(value)) {
-    out[childKey] = normalizeOperationForWasm(childVal, childKey);
-  }
-  return out;
-}
-
-function stableOperationJson(value, key = null) {
-  if (INTEGER_OPERATION_FIELDS.has(key)) {
-    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
-      return JSON.stringify(String(value));
-    }
-    if (typeof value === 'bigint' && value >= 0n) {
-      return JSON.stringify(value.toString());
-    }
-    if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) {
-      return JSON.stringify(BigInt(value).toString());
-    }
-  }
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(item => stableOperationJson(item, null)).join(',')}]`;
-  return `{${Object.keys(value).sort().map(childKey => `${JSON.stringify(childKey)}:${stableOperationJson(value[childKey], childKey)}`).join(',')}}`;
-}
-
 function receiptFromFinalityResult(txId, result) {
+  if (typeof txId !== 'string' || !txId) throw new Error('Submission has no transaction ID');
   const finality = result?.finality;
-  if (finality?.receipt) {
+  if (finality?.receipt?.tx_id === txId) {
     return finality.receipt;
   }
 
@@ -171,14 +98,6 @@ function receiptFromFinalityResult(txId, result) {
   const match = hotReceipts.find(r => r.receipt?.tx_id === txId);
   if (match?.receipt) {
     return match.receipt;
-  }
-
-  if (finality?.confirmed && finality?.tx_id === txId) {
-    return { accepted: true, confirmed: true, tx_id: txId };
-  }
-
-  if (finality?.block?.header?.certificate || result?.round_ok === true) {
-    return { accepted: true, certified: true, tx_id: txId };
   }
 
   return null;
@@ -254,17 +173,38 @@ export class FastPayRecoveryPendingError extends Error {
 }
 
 export class TxBuilder {
-  constructor(rpcClient, wasmProvider = getDefaultWasm) {
+  constructor(rpcClient, wasmProvider) {
     this.rpc = rpcClient;
-    this.getWasm = wasmProvider;
+    this.getWasm = wasmProvider ? async () => webWalletApi(await wasmProvider()) : getDefaultWasm;
   }
 
-  async signOwnedTransferOrder(wasm, backupJson, orderJson) {
-    return wasm.wallet_sign_owned_transfer(backupJson, orderJson);
+  async hasAcceptedReceipt(kind, { txId, receipt, signed }) {
+    const wasm = await this.getWasm();
+    const canonicalId = wasm.wallet_transaction_id(kind, stringifyRpcJson(signed));
+    return txId === canonicalId && hasAcceptedReceipt(kind, receipt, canonicalId);
   }
 
-  async signOwnedUnwrapOrder(wasm, backupJson, orderJson) {
-    return wasm.wallet_sign_owned_unwrap(backupJson, orderJson);
+  async #submissionResult(kind, response, signedJson, details) {
+    const txId = submittedId(await this.getWasm(), kind, signedJson, response);
+    const inline = receiptFromFinalityResult(txId, response);
+    const receipt = inline || await this.pollReceipt(txId, 30000);
+    if (receipt?.accepted === true && !hasAcceptedReceipt(kind, receipt, txId)) {
+      throw new Error('An explicit accepted receipt code and matching signed transaction ID are required');
+    }
+    return { ...details, txId, receipt, ...(inline ? { finality: response.finality } : {}) };
+  }
+
+  async requireAccepted(kind, result) {
+    if (!await this.hasAcceptedReceipt(kind, result)) {
+      throw new Error('An explicit accepted receipt code and matching signed transaction ID are required');
+    }
+    return result;
+  }
+
+  async quoteAsset(source, operation) {
+    const response = await this.rpc.assetFeeQuote(source, stringifyRpcJson(operation));
+    if (!response.ok) throw new Error('Asset fee quote failed: ' + rpcErrorMessage(response));
+    return response.result;
   }
 
   async fastPayRecoveryCapabilities() {
@@ -276,19 +216,47 @@ export class TxBuilder {
     return response.result;
   }
 
-  fastPayRecoveryWindow(capabilities) {
+  // Validators commit a block at slightly different moments. Starting one block
+  // back keeps those a block behind from refusing the order as too early.
+  async fastPayStartHeight(capabilities) {
+    const current = Number(capabilities.current_height);
+    let committee;
+    try {
+      const response = await this.rpc.fastpayRecoveryCommittee(capabilities.committee_epoch);
+      committee = response?.ok ? response.result?.committee : null;
+    } catch (error) {
+      console.warn('FastPay committee read failed:', error?.message || error);
+    }
+    const first = Number(committee?.valid_from_height);
+    // Without the committee's first block only the reported height is known to be allowed.
+    if (
+      Number(committee?.committee_epoch) !== Number(capabilities.committee_epoch)
+      || committee.registry_root !== capabilities.domain.registry_id
+      || !Number.isSafeInteger(first)
+      || first < 1
+      || first > current
+    ) {
+      return current;
+    }
+    return Math.max(first, current - 1);
+  }
+
+  fastPayRecoveryWindow(capabilities, start) {
     const current = Number(capabilities?.current_height);
     const validity = Number(capabilities?.policy?.max_validity_blocks);
     const recovery = Number(capabilities?.policy?.max_recovery_blocks);
     const committeeEpoch = Number(capabilities?.committee_epoch);
-    const expires = current + validity;
+    const expires = start + validity;
     const closes = expires + recovery;
     if (
       capabilities?.schema !== 'postfiat-fastpay-recovery-capabilities-v1'
       || capabilities?.domain?.schema !== 'postfiat-owned-certificate-domain-v3'
+      || typeof capabilities?.domain?.registry_id !== 'string'
+      || !/^[0-9a-f]{96}$/.test(capabilities.domain.registry_id)
       || capabilities?.policy?.schema !== 'postfiat-fastpay-recovery-policy-v1'
-      || ![current, validity, recovery, committeeEpoch, expires, closes].every(Number.isSafeInteger)
-      || current <= 0
+      || ![current, start, validity, recovery, committeeEpoch, expires, closes].every(Number.isSafeInteger)
+      || start <= 0
+      || start > current
       || validity <= 0
       || recovery <= 0
       || committeeEpoch <= 0
@@ -300,7 +268,7 @@ export class TxBuilder {
       schema: 'postfiat-fastpay-order-recovery-v1',
       committee_epoch: committeeEpoch,
       lock_id: '0'.repeat(96),
-      valid_from_height: current,
+      valid_from_height: start,
       expires_at_height: expires,
       recovery_closes_at_height: closes,
     };
@@ -309,31 +277,79 @@ export class TxBuilder {
   fastPayValidatorContext(validators, capabilities) {
     if (!Array.isArray(validators)) throw new Error('No FastPay validators available');
     const byId = new Map();
+    const seenKeys = new Set();
     for (const validator of validators) {
       const validatorId = validator?.node_id || validator?.validator_id || validator?.id;
       const publicKeyHex = validator?.public_key_hex;
-      if (!validatorId || !publicKeyHex || byId.has(validatorId)) {
+      if (
+        typeof validatorId !== 'string'
+        || validatorId.length === 0
+        || validatorId !== validatorId.trim()
+        || typeof publicKeyHex !== 'string'
+        || publicKeyHex.length === 0
+        || publicKeyHex.length % 2 !== 0
+        || !/^[0-9a-fA-F]+$/.test(publicKeyHex)
+        || byId.has(validatorId)
+      ) {
         throw new Error('FastPay validator roster is incomplete or non-distinct');
       }
-      byId.set(validatorId, publicKeyHex);
+      const normalizedKey = publicKeyHex.toLowerCase();
+      if (seenKeys.has(normalizedKey)) {
+        throw new Error('FastPay validator roster is incomplete or non-distinct');
+      }
+      seenKeys.add(normalizedKey);
+      byId.set(validatorId, normalizedKey);
     }
+    const rawCount = capabilities?.validator_count;
+    const rawQuorum = capabilities?.quorum;
+    const validatorCount = typeof rawCount === 'boolean' || rawCount === null || rawCount === ''
+      ? NaN
+      : Number(rawCount);
+    const quorum = typeof rawQuorum === 'boolean' || rawQuorum === null || rawQuorum === ''
+      ? NaN
+      : Number(rawQuorum);
     if (
-      byId.size !== Number(capabilities?.validator_count)
-      || !Number.isSafeInteger(Number(capabilities?.quorum))
-      || Number(capabilities.quorum) <= 0
-      || Number(capabilities.quorum) > byId.size
+      !Number.isSafeInteger(validatorCount)
+      || validatorCount < FASTPAY_MIN_BFT_VALIDATORS
+      || validatorCount > FASTPAY_MAX_BFT_VALIDATORS
+      || byId.size !== validatorCount
     ) {
-      throw new Error('FastPay validator roster does not match the governed recovery capability');
+      throw new Error(
+        `FastPay validator roster does not match a valid BFT committee (${FASTPAY_MIN_BFT_VALIDATORS}..=${FASTPAY_MAX_BFT_VALIDATORS} validators)`,
+      );
     }
-    return { byId, quorum: Number(capabilities.quorum) };
+    const expectedQuorum = fastPayBftQuorum(byId.size);
+    if (!Number.isSafeInteger(quorum) || quorum !== expectedQuorum) {
+      throw new Error(
+        `FastPay quorum ${quorum} does not match canonical BFT supermajority threshold ${expectedQuorum} for ${byId.size} validators`,
+      );
+    }
+    if (capabilities?.domain !== undefined) {
+      const registryId = capabilities.domain?.registry_id;
+      if (typeof registryId !== 'string' || !/^[0-9a-f]{96}$/.test(registryId)) {
+        throw new Error('FastPay recovery capability domain registry_id is invalid');
+      }
+    }
+    return { byId, quorum };
   }
 
   async collectFastPayV3Votes(signedOrder, validators, quorum, unwrap = false) {
     const signedOrderJson = stringifyRpcJson(signedOrder);
+    const sign = unwrap ? this.rpc.ownedUnwrapSignV3 : this.rpc.ownedSignV3;
+    let collecting = true;
+    // Resend only these signed bytes. A second order for the same input can lock it.
+    const requestVote = async validatorId => {
+      for (let resends = 0; ; resends += 1) {
+        const resp = await sign.call(this.rpc, signedOrderJson, validatorId);
+        const tooEarly = !resp?.ok && /\bNotYetValid\b/.test(resp?.error?.message);
+        if (!tooEarly || resends >= FASTPAY_TOO_EARLY_RESENDS) return resp;
+        await new Promise(resolve => setTimeout(resolve, FASTPAY_TOO_EARLY_WAIT_MS));
+        if (!collecting) return resp;
+      }
+    };
     const pending = new Set(validators.map((validator) => {
       const validatorId = validator.node_id || validator.validator_id || validator.id;
-      const request = (unwrap ? this.rpc.ownedUnwrapSignV3 : this.rpc.ownedSignV3)
-        .call(this.rpc, signedOrderJson, validatorId)
+      const request = requestVote(validatorId)
         .then(resp => ({ validatorId, resp }))
         .catch(error => ({ validatorId, error }));
       return { validatorId, request };
@@ -364,10 +380,19 @@ export class TxBuilder {
         });
       }
     }
+    collecting = false;
     return { votes, failures };
   }
 
   verifyFastPayV3Apply(wasm, response, certificate, certificateDigest, capabilities, validatorContext) {
+    if (
+      !(validatorContext?.byId instanceof Map)
+      || validatorContext.byId.size < FASTPAY_MIN_BFT_VALIDATORS
+      || validatorContext.byId.size > FASTPAY_MAX_BFT_VALIDATORS
+      || validatorContext.quorum !== fastPayBftQuorum(validatorContext.byId.size)
+    ) {
+      throw new Error('FastPay apply verification requires a valid BFT validator quorum context');
+    }
     const rows = Array.isArray(response?.result?.validators) ? response.result.validators : [];
     const accepted = [];
     const seen = new Set();
@@ -431,22 +456,109 @@ export class TxBuilder {
     if (!signedOrder || !recovery?.lock_id) {
       throw new Error('FastPay recovery requires the locally retained signed order');
     }
-    const [capabilities, statusResponse] = await Promise.all([
-      this.fastPayRecoveryCapabilities(),
+    const rootProfile = recovery.owner_key_epoch != null;
+    const [chain, statusResponse, chainStatusResponse] = await Promise.all([
+      rootProfile
+        ? this.rpc.fastpayRecoveryCommittee(recovery.committee_epoch).catch((err) => ({
+          ok: false,
+          error: { message: err?.message || String(err) },
+        }))
+        : this.fastPayRecoveryCapabilities(),
       this.rpc.ownedRecoveryStatus(recovery.lock_id),
+      rootProfile
+        ? this.rpc.status().catch((err) => ({
+          ok: false,
+          error: { message: err?.message || String(err) },
+        }))
+        : Promise.resolve(null),
     ]);
     const status = statusResponse?.ok ? statusResponse.result : null;
     if (status?.status === 'confirmed' || status?.status === 'cancelled') {
       return { status: status.status, recovery_status: status, receipt: null };
     }
-    const currentHeight = Number(capabilities.current_height);
-    if (currentHeight <= Number(recovery.expires_at_height)) {
+    if (rootProfile && !chain?.ok) throw new FastPayRecoveryPendingError(rpcErrorMessage(chain), pending);
+    let compactFilings = false;
+    let currentHeight = rootProfile ? 0 : Number(chain.current_height);
+    if (rootProfile) {
+      const rawCommitteeHeight = chain.result?.height;
+      if (
+        typeof rawCommitteeHeight !== 'number'
+        || !Number.isSafeInteger(rawCommitteeHeight)
+        || rawCommitteeHeight < 0
+      ) {
+        throw new FastPayRecoveryPendingError(
+          'FastPay recovery committee reported an invalid height',
+          pending,
+        );
+      }
+      if (!chainStatusResponse?.ok || !chainStatusResponse.result || typeof chainStatusResponse.result !== 'object') {
+        throw new FastPayRecoveryPendingError(
+          `FastPay recovery requires chain status: ${rpcErrorMessage(chainStatusResponse)}`,
+          pending,
+        );
+      }
+      const chainStatus = chainStatusResponse.result;
+      const rawStatusHeight = chainStatus.block_height !== undefined
+        ? chainStatus.block_height
+        : chainStatus.height;
+      if (typeof rawStatusHeight !== 'number' || !Number.isSafeInteger(rawStatusHeight) || rawStatusHeight < 0) {
+        throw new FastPayRecoveryPendingError('Chain status reported an invalid block_height for FastPay recovery', pending);
+      }
+      const rawActivation = chainStatus.fastpay_compact_recovery_activation_height;
+      if (
+        rawActivation !== undefined
+        && rawActivation !== null
+        && (typeof rawActivation !== 'number' || !Number.isSafeInteger(rawActivation) || rawActivation <= 0)
+      ) {
+        throw new FastPayRecoveryPendingError(
+          'Chain status reported an invalid fastpay_compact_recovery_activation_height',
+          pending,
+        );
+      }
+      const committeeNext = rawCommitteeHeight + 1;
+      const statusNext = rawStatusHeight + 1;
+      if (!Number.isSafeInteger(committeeNext) || !Number.isSafeInteger(statusNext)) {
+        throw new FastPayRecoveryPendingError('FastPay recovery height overflow', pending);
+      }
+      if (rawActivation != null && (committeeNext >= rawActivation) !== (statusNext >= rawActivation)) {
+        throw new FastPayRecoveryPendingError(
+          'Chain status and FastPay committee heights straddle compact recovery activation; retry on next block',
+          pending,
+        );
+      }
+      currentHeight = Math.max(rawCommitteeHeight, rawStatusHeight);
+      compactFilings = rawActivation != null && statusNext >= rawActivation;
+    }
+    // Admission evaluates the next block. A certificate can target the
+    // first recovery block as soon as the tip reaches expiry.
+    if (currentHeight < Number(recovery.expires_at_height)
+      || (!certificate && currentHeight === Number(recovery.expires_at_height))) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery opens after height ${recovery.expires_at_height}`,
         pending,
       );
     }
-    if (certificate && currentHeight < Number(recovery.recovery_closes_at_height)) {
+    const wasm = await this.getWasm();
+    if (rootProfile && typeof wasm.wallet_build_fastpay_recovery_filing !== 'function') {
+      throw new FastPayRecoveryPendingError('Load the new-devnet-accounts wallet to file root-profile recovery', pending);
+    }
+    const assertFilingKind = (json, expectedKind) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(json);
+      } catch (error) {
+        throw new FastPayRecoveryPendingError(`Invalid FastPay recovery filing JSON: ${error}`, pending);
+      }
+      if (parsed?.operation?.kind !== expectedKind) {
+        throw new FastPayRecoveryPendingError(
+          `FastPay recovery filing form mismatch: expected ${expectedKind}, got ${parsed?.operation?.kind || 'unknown'}`,
+          pending,
+        );
+      }
+    };
+    // Never request cancellation of a payment for which we hold a certificate.
+    // A historical node can refuse a late filing. Keep it pending for retry.
+    if (certificate && status?.status !== 'certificate_revealed') {
       const reveal = {
         operation: {
           kind: 'fast_pay_recovery_reveal',
@@ -456,15 +568,35 @@ export class TxBuilder {
           },
         },
       };
-      const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(reveal));
+      let filingJson = stringifyRpcJson(reveal);
+      if (rootProfile) {
+        try {
+          filingJson = wasm.wallet_build_fastpay_recovery_filing(
+            stringifyRpcJson(chain.result.committee),
+            filingJson,
+            compactFilings,
+          );
+        } catch (error) {
+          throw new FastPayRecoveryPendingError(String(error), pending);
+        }
+        assertFilingKind(
+          filingJson,
+          compactFilings ? 'fast_pay_compact_recovery_reveal' : 'fast_pay_recovery_reveal',
+        );
+      }
+      const submit = await this.rpc.submitFastlanePrimary(filingJson);
       if (!submit?.ok || !submit.result?.tx_id) {
         throw new FastPayRecoveryPendingError(
           `FastPay recovery reveal submit failed: ${rpcErrorMessage(submit)}`,
           pending,
         );
       }
-      const receipt = await this.pollReceipt(submit.result.tx_id, 30000);
-      if (!receipt?.accepted || receipt.code !== 'fastpay_recovery_certificate_revealed') {
+      const txId = submittedId(wasm, 'fastlane_primary', filingJson, submit.result);
+      const receipt = await this.pollReceipt(txId, 30000);
+      if (receipt?.code === 'fastpay_recovery_confirmed' && hasAcceptedReceipt('decision', receipt, txId)) {
+        return { status: 'confirmed_by_recovery', recovery_status: status, receipt };
+      }
+      if (!hasAcceptedReceipt('reveal', receipt, txId)) {
         throw new FastPayRecoveryPendingError(
           `FastPay recovery reveal was not accepted: ${receipt?.code || 'unknown'}`,
           pending,
@@ -481,6 +613,14 @@ export class TxBuilder {
     if (!Number.isSafeInteger(submittedAtHeight)) {
       throw new Error('FastPay recovery decision height overflow');
     }
+    if (status?.status === 'certificate_revealed' && submittedAtHeight < Number(recovery.recovery_closes_at_height)) {
+      return {
+        status: 'certificate_revealed',
+        recovery_status: status,
+        receipt: null,
+        next_action_height: recovery.recovery_closes_at_height,
+      };
+    }
     const decision = {
       operation: {
         kind: 'fast_pay_recovery_decision',
@@ -491,18 +631,78 @@ export class TxBuilder {
         },
       },
     };
-    const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(decision));
+    let filingJson = stringifyRpcJson(decision);
+    if (rootProfile && status?.status !== 'certificate_revealed') {
+      if (submittedAtHeight < Number(recovery.recovery_closes_at_height)) {
+        throw new FastPayRecoveryPendingError('Waiting for the FastPay cancellation window', pending);
+      }
+      // A later committee may be the sole cancellation witness after rotation.
+      // Query installed epochs explicitly so a closed order window can still be recovered.
+      let committee = chain.result.committee;
+      while (Number(committee.new_orders_through_height) < submittedAtHeight) {
+        const nextEpoch = Number(committee.committee_epoch) + 1;
+        const next = await this.rpc.fastpayRecoveryCommittee(nextEpoch);
+        if (next?.error?.code === 'fastpay_recovery_committee_unknown_epoch') break;
+        if (!next?.ok || Number(next.result.committee.committee_epoch) !== nextEpoch) {
+          throw new FastPayRecoveryPendingError('Cannot resolve the FastPay attesting committee', pending);
+        }
+        if (Number(next.result.committee.valid_from_height) > submittedAtHeight) break;
+        committee = next.result.committee;
+      }
+      const orderJson = stringifyRpcJson(signedOrder);
+      const responses = await Promise.allSettled(committee.validators.map(
+        v => this.rpc.ownedCancelAttestV3(orderJson, v.validator_id, committee.committee_epoch),
+      ));
+      decision.operation.request.cancel_attestations = responses
+        .filter(r => r.status === 'fulfilled' && r.value?.ok).map(r => r.value.result);
+      try {
+        filingJson = wasm.wallet_build_fastpay_recovery_filing(
+          stringifyRpcJson(committee),
+          stringifyRpcJson(decision),
+          compactFilings,
+        );
+      } catch (error) {
+        throw new FastPayRecoveryPendingError(String(error), pending);
+      }
+      assertFilingKind(
+        filingJson,
+        compactFilings ? 'fast_pay_compact_recovery_decision' : 'fast_pay_recovery_decision',
+      );
+    } else if (rootProfile && status?.status === 'certificate_revealed') {
+      if (compactFilings) {
+        if (typeof wasm.wallet_build_fastpay_recovery_confirmation !== 'function') {
+          throw new FastPayRecoveryPendingError(
+            'Load an updated new-devnet-accounts wallet to file compact FastPay recovery confirmations',
+            pending,
+          );
+        }
+        try {
+          filingJson = wasm.wallet_build_fastpay_recovery_confirmation(filingJson, true);
+        } catch (error) {
+          throw new FastPayRecoveryPendingError(String(error), pending);
+        }
+        assertFilingKind(filingJson, 'fast_pay_compact_recovery_decision');
+      } else {
+        if (typeof wasm.wallet_build_fastpay_recovery_confirmation === 'function') {
+          try {
+            filingJson = wasm.wallet_build_fastpay_recovery_confirmation(filingJson, false);
+          } catch (error) {
+            throw new FastPayRecoveryPendingError(String(error), pending);
+          }
+        }
+        assertFilingKind(filingJson, 'fast_pay_recovery_decision');
+      }
+    }
+    const submit = await this.rpc.submitFastlanePrimary(filingJson);
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery decision submit failed: ${rpcErrorMessage(submit)}`,
         pending,
       );
     }
-    const receipt = await this.pollReceipt(submit.result.tx_id, 30000);
-    if (
-      !receipt?.accepted
-      || !['fastpay_recovery_confirmed', 'fastpay_recovery_cancelled'].includes(receipt.code)
-    ) {
+    const txId = submittedId(wasm, 'fastlane_primary', filingJson, submit.result);
+    const receipt = await this.pollReceipt(txId, 30000);
+    if (!hasAcceptedReceipt('decision', receipt, txId)) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery decision was not accepted: ${receipt?.code || 'unknown'}`,
         pending,
@@ -521,44 +721,16 @@ export class TxBuilder {
       return this.sendPaymentV2(backupJson, fromAddress, toAddress, amount, memoFields, reviewedQuote);
     }
 
-    // 1. Get fee quote
-    const quote = reviewedQuote || await this.quoteTransfer(fromAddress, toAddress, amount);
-
-    // 2. Bind the untrusted RPC quote to the reviewed transfer intent.
-    assertTransferQuoteMatchesIntent(quote, fromAddress, toAddress, amount);
-    if (quote.sender_meets_reserve_after_transfer === false) {
-      throw new Error('Insufficient balance after transfer. Balance after: ' + quote.sender_balance_after_amount_and_fee);
-    }
-
-    // 3. Sign with WASM
+    const quote = reviewedQuote;
     const wasm = await this.getWasm();
-    const intentAmount = parseExactUint64(amount);
-    const signed = wasm.wallet_sign_transfer(
-      backupJson,
-      stringifyRpcJson(normalizeQuoteForWasm(quote)),
-      stringifyRpcJson({
-        from: fromAddress,
-        to: toAddress,
-        amount: intentAmount !== null ? jsonAtomValue(intentAmount) : amount,
-      }),
-    );
+    const signed = wasm.signReviewed(backupJson, 'transfer', quote, { from: fromAddress, to: toAddress, amount });
 
     // 4. Submit through the peer-certified finality RPC. The demo wallet must
     // not silently downgrade to a mempool-only submit.
     const signedJson = stringifyRpcJson(signed);
     const submitResp = await this.rpc.submitSignedTransferFinality(signedJson);
     if (!submitResp.ok) throw new Error('Finality submit failed: ' + (submitResp.error?.message || 'unknown'));
-    const txId = submitResp.result.tx_id;
-
-    const finalityReceipt = receiptFromFinalityResult(txId, submitResp.result);
-    if (finalityReceipt) {
-      return { txId, receipt: finalityReceipt, quote, signed, finality: submitResp.result.finality };
-    }
-
-    // 5. Poll for receipt
-    const receipt = await this.pollReceipt(txId, 30000);
-
-    return { txId, receipt, quote, signed };
+    return this.#submissionResult('transfer', submitResp.result, signedJson, { quote, signed });
   }
 
   /**
@@ -582,19 +754,14 @@ export class TxBuilder {
    * @param {string} fromAddress - the wallet's own pf address (also the recipient)
    * @returns {Promise<{txId, receipt, quote, signed}>} the transfer result
    */
-  async publishPublicKey(backupJson, fromAddress) {
+  async publishPublicKey(backupJson, fromAddress, reviewedQuote) {
     if (!backupJson) throw new Error('Wallet not unlocked');
     if (!fromAddress) throw new Error('Wallet address is missing');
     // 1 atom is the smallest representable amount (>0). A self-transfer at
     // 1 atom costs only the fee and returns the atom to the sender.
     const PUBLISH_AMOUNT = 1;
-    const result = await this.sendTransfer(backupJson, fromAddress, fromAddress, PUBLISH_AMOUNT);
-    if (result.receipt?.accepted !== true || result.receipt?.code !== 'accepted') {
-      throw new Error(
-        `Public-key activation requires an explicit accepted receipt code; received ${result.receipt?.code || 'none'}`,
-      );
-    }
-    return result;
+    const result = await this.sendTransfer(backupJson, fromAddress, fromAddress, PUBLISH_AMOUNT, undefined, reviewedQuote);
+    return this.requireAccepted('transfer', result);
   }
 
   /**
@@ -614,16 +781,15 @@ export class TxBuilder {
    *        from the account RPC. falsy => not published yet => publish now.
    * @returns {Promise<{published: boolean, result?: object}>}
    */
-  async ensurePublicKeyPublished(backupJson, fromAddress, publishedPublicKey) {
+  async ensurePublicKeyPublished(backupJson, fromAddress, publishedPublicKey, reviewedQuote) {
     if (publishedPublicKey) return { published: true };
-    const result = await this.publishPublicKey(backupJson, fromAddress);
+    const result = await this.publishPublicKey(backupJson, fromAddress, reviewedQuote);
     return { published: true, result };
   }
 
   // Fund the FastPay owned-object lane through a source-signed,
   // sequence-bound transaction committed by normal consensus.
-  async depositToFastPay(backupJson, sourceAddress, sourcePubkeyHex, amountPft) {
-    if (!backupJson) throw new Error('Wallet not unlocked');
+  async quoteDeposit(sourceAddress, sourcePubkeyHex, amountPft) {
     const amountAtomsBig = parsePftToAtomsBigInt(amountPft);
     if (amountAtomsBig === null || amountAtomsBig <= 0n || amountAtomsBig > MAX_UINT64) {
       throw new Error('FastPay deposit amount must be a positive u64 amount');
@@ -672,17 +838,26 @@ export class TxBuilder {
       valid_through_height: Number(capabilities.block_height) + 100,
       nonce: Array.from(nonce),
     };
+    assertWalletNetwork(capabilities);
+    return { chain_id: capabilities.chain_id, genesis_hash: capabilities.genesis_hash, protocol_version: capabilities.protocol_version,
+      kind: 'deposit', to: sourceAddress, amount: amountAtomsBig, fee: feePft, deposit };
+  }
+
+  async depositToFastPay(backupJson, sourceAddress, sourcePubkeyHex, amountPft, reviewedQuote) {
     const wasm = await this.getWasm();
-    const transaction = wasm.wallet_sign_owned_deposit(backupJson, stringifyRpcJson(deposit));
+    const transaction = wasm.signReviewed(backupJson, 'deposit', reviewedQuote, {
+      source: sourceAddress, publicKey: sourcePubkeyHex, amount: parsePftToAtomsBigInt(amountPft),
+    });
     const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(transaction));
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new Error('Signed FastPay deposit submit failed: ' + rpcErrorMessage(submit));
     }
-    const receipt = await this.pollReceipt(submit.result.tx_id, 30000);
-    if (receipt?.accepted !== true || receipt?.code !== 'owned_deposit_applied') {
+    const txId = submittedId(wasm, 'fastlane_primary', stringifyRpcJson(transaction), submit.result);
+    const receipt = await this.pollReceipt(txId, 30000);
+    if (!hasAcceptedReceipt('deposit', receipt, txId)) {
       throw new Error(`FastPay deposit requires accepted receipt code owned_deposit_applied; received ${receipt?.code || 'none'}`);
     }
-    return { txId: submit.result.tx_id, receipt, deposit, transaction };
+    return { txId, receipt, deposit: reviewedQuote.deposit, transaction };
   }
 
   async quoteTransfer(fromAddress, toAddress, amount, memoFields = undefined) {
@@ -694,41 +869,15 @@ export class TxBuilder {
   }
 
   async sendPaymentV2(backupJson, fromAddress, toAddress, amount, memoFields, reviewedQuote = null) {
-    const quote = reviewedQuote || await this.quoteTransfer(fromAddress, toAddress, amount, memoFields);
-
-    assertTransferQuoteMatchesIntent(quote, fromAddress, toAddress, amount);
-    if (quote.sender_meets_reserve_after_transfer === false) {
-      throw new Error('Insufficient balance after transfer. Balance after: ' + quote.sender_balance_after_amount_and_fee);
-    }
-
-    const intentAmount = parseExactUint64(amount);
-    const feeBig = parseExactUint64(quote.minimum_fee);
-    const fields = {
-      chain_id: quote.chain_id,
-      genesis_hash: quote.genesis_hash,
-      protocol_version: quote.protocol_version,
-      to: toAddress,
-      amount: intentAmount !== null ? jsonAtomValue(intentAmount) : amount,
-      fee: feeBig !== null ? jsonAtomValue(feeBig) : quote.minimum_fee,
-      sequence: quote.sequence,
-      memos: [memoFields],
-    };
-
+    const quote = reviewedQuote;
     const wasm = await this.getWasm();
-    const signed = wasm.wallet_sign_payment_v2(backupJson, stringifyRpcJson(fields));
+    const signed = wasm.signReviewed(backupJson, 'payment_v2', quote, {
+      from: fromAddress, to: toAddress, amount, memos: [memoFields],
+    });
     const signedJson = stringifyRpcJson(signed);
     const submitResp = await this.rpc.submitSignedPaymentV2Finality(signedJson);
     if (!submitResp.ok) throw new Error('Finality submit failed: ' + (submitResp.error?.message || 'unknown'));
-    const txId = submitResp.result.tx_id;
-
-    const finalityReceipt = receiptFromFinalityResult(txId, submitResp.result);
-    if (finalityReceipt) {
-      return { txId, receipt: finalityReceipt, quote, signed, paymentV2: true, memos: memoFields, finality: submitResp.result.finality };
-    }
-
-    const receipt = await this.pollReceipt(txId, 30000);
-
-    return { txId, receipt, quote, signed, paymentV2: true, memos: memoFields };
+    return this.#submissionResult('payment_v2', submitResp.result, signedJson, { quote, signed, paymentV2: true, memos: memoFields });
   }
 
   async sendAssetTransfer(backupJson, sourceAddress, fields) {
@@ -740,56 +889,14 @@ export class TxBuilder {
       : this.rpc.submitSignedAssetTransaction.bind(this.rpc);
     const submitResp = await submitAsset(signedJson);
     if (!submitResp.ok) throw new Error('Asset submit failed: ' + (submitResp.error?.message || 'unknown'));
-    const txId = submitResp.result?.tx_id;
-
-    const finalityReceipt = receiptFromFinalityResult(txId, submitResp.result);
-    if (finalityReceipt) {
-      return { txId, receipt: finalityReceipt, quote, signed, finality: submitResp.result.finality };
-    }
-
-    const receipt = await this.pollReceipt(txId, 30000);
-
-    return { txId, receipt, quote, signed };
+    return this.#submissionResult('asset', submitResp.result, signedJson, { quote, signed });
   }
 
   async signAssetTransaction(backupJson, sourceAddress, fields) {
-    // For asset transactions we use wallet_sign_asset_transaction_fields.
-    // fields: { chain_id, genesis_hash, protocol_version, source, fee, sequence, operation }
-    const wasm = await this.getWasm();
-
-    const operationJson = stringifyRpcJson(fields.operation);
-    const quoteResp = await this.rpc.assetFeeQuote(sourceAddress, operationJson);
-    if (!quoteResp.ok) throw new Error('Asset fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
-    const quote = quoteResp.result;
-
-    if (quote.sender_meets_reserve_after_fee === false) {
-      throw new Error('Insufficient balance for asset transaction fee.');
-    }
-    if (quote.source && quote.source !== sourceAddress) {
-      throw new Error('Asset fee quote source does not match the wallet address.');
-    }
-    if (quote.operation && stableOperationJson(quote.operation) !== stableOperationJson(fields.operation)) {
-      throw new Error('Asset fee quote operation does not match the reviewed action.');
-    }
-
-    const normalizedQuote = normalizeQuoteForWasm(quote);
-    const signFields = {
-      chain_id: normalizedQuote.chain_id,
-      genesis_hash: normalizedQuote.genesis_hash,
-      protocol_version: normalizedQuote.protocol_version,
-      source: normalizedQuote.source,
-      fee: normalizedQuote.minimum_fee,
-      sequence: normalizedQuote.sequence,
-      operation: normalizeOperationForWasm(quote.operation || fields.operation),
-    };
-
-    const signed = wasm.wallet_sign_asset_transaction_fields(backupJson, stringifyRpcJson(signFields));
-    return {
-      quote,
-      signed,
-      signedJson: stringifyRpcJson(signed),
-      signFields,
-    };
+    const quote = fields.reviewedQuote;
+    if (quote?.sender_meets_reserve_after_fee === false) throw new Error('Insufficient balance for asset transaction fee');
+    const signed = (await this.getWasm()).signReviewed(backupJson, 'asset', quote, { source: sourceAddress, operation: fields.operation });
+    return { quote, signed, signedJson: stringifyRpcJson(signed) };
   }
 
   async preparePftlUniswapMintPacket(policyHash, mintPacket) {
@@ -805,92 +912,33 @@ export class TxBuilder {
 
   async sendEscrowTransaction(backupJson, sourceAddress, fields, options = {}) {
     const wasm = await this.getWasm();
-    const operationJson = stringifyRpcJson(fields.operation);
-    const quoteResp = await this.rpc.escrowFeeQuote(sourceAddress, operationJson, options.sequence);
-    if (!quoteResp.ok) throw new Error('Escrow fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
-    const quote = quoteResp.result;
-
-    // For a native escrow_create the flag also counts the amount the escrow locks.
-    if (quote.sender_meets_reserve_after_fee === false) {
-      throw new Error('Insufficient balance for escrow transaction fee and locked amount.');
-    }
-    if (quote.source && quote.source !== sourceAddress) {
-      throw new Error('Escrow fee quote source does not match the wallet address.');
-    }
-    if (options.sequence !== undefined && options.sequence !== null && quote.sequence !== options.sequence) {
-      throw new Error('Escrow fee quote sequence does not match the reviewed template.');
-    }
-    if (quote.operation && stableOperationJson(quote.operation) !== stableOperationJson(fields.operation)) {
-      throw new Error('Escrow fee quote operation does not match the reviewed template.');
-    }
-
-    const normalizedQuote = normalizeQuoteForWasm(quote);
-    const signFields = {
-      chain_id: normalizedQuote.chain_id,
-      genesis_hash: normalizedQuote.genesis_hash,
-      protocol_version: normalizedQuote.protocol_version,
-      source: normalizedQuote.source,
-      fee: normalizedQuote.minimum_fee,
-      sequence: normalizedQuote.sequence,
-      operation: normalizeOperationForWasm(quote.operation || fields.operation),
-    };
-
-    const signed = wasm.wallet_sign_escrow_transaction_fields(backupJson, stringifyRpcJson(signFields));
+    const quote = fields.reviewedQuote;
+    if (quote?.sender_meets_reserve_after_fee === false) throw new Error('Insufficient balance for escrow transaction fee and locked amount.');
+    if (options.sequence != null && quote?.sequence !== options.sequence) throw new Error('Escrow fee quote sequence does not match the reviewed template');
+    const signed = wasm.signReviewed(backupJson, 'escrow', quote, { source: sourceAddress, operation: fields.operation });
     const signedJson = stringifyRpcJson(signed);
     const submitEscrow = typeof this.rpc.submitSignedEscrowTransactionFinality === 'function'
       ? this.rpc.submitSignedEscrowTransactionFinality.bind(this.rpc)
       : this.rpc.submitSignedEscrowTransaction.bind(this.rpc);
     const submitResp = await submitEscrow(signedJson);
     if (!submitResp.ok) throw new Error('Escrow submit failed: ' + (submitResp.error?.message || 'unknown'));
-    const txId = submitResp.result?.tx_id;
-
-    const finalityReceipt = receiptFromFinalityResult(txId, submitResp.result);
-    if (finalityReceipt) {
-      return { txId, receipt: finalityReceipt, quote, signed, finality: submitResp.result.finality };
-    }
-
-    const receipt = await this.pollReceipt(txId, 30000);
-    return { txId, receipt, quote, signed };
+    return this.#submissionResult('escrow', submitResp.result, signedJson, { quote, signed });
   }
 
   async sendOfferTransaction(backupJson, sourceAddress, fields) {
     const wasm = await this.getWasm();
 
-    // Get the offer fee quote
-    const operationJson = stringifyRpcJson(fields.operation);
-    const quoteResp = await this.rpc.offerFeeQuote(sourceAddress, operationJson);
-    if (!quoteResp.ok) throw new Error('Offer fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
-    const quote = quoteResp.result;
-
-    if (quote.sender_meets_reserve_after_fee === false) {
-      throw new Error('Insufficient balance for offer transaction fee.');
-    }
-    if (quote.sender_meets_reserve_after_fee_and_reserve === false) {
+    const quote = fields.reviewedQuote;
+    if (quote?.sender_meets_reserve_after_fee === false || quote?.sender_meets_reserve_after_fee_and_reserve === false) {
       throw new Error('Insufficient balance for offer transaction amount and reserve.');
     }
-
-    const normalizedQuote = normalizeQuoteForWasm(quote);
-    // Build fields for signing
-    const signFields = {
-      chain_id: normalizedQuote.chain_id,
-      genesis_hash: normalizedQuote.genesis_hash,
-      protocol_version: normalizedQuote.protocol_version,
-      source: normalizedQuote.source,
-      fee: normalizedQuote.minimum_fee,
-      sequence: normalizedQuote.sequence,
-      operation: normalizeOperationForWasm(fields.operation),
-    };
-
-    const signed = wasm.wallet_sign_offer_transaction_fields(backupJson, stringifyRpcJson(signFields));
+    const signed = wasm.signReviewed(backupJson, 'offer', quote, { source: sourceAddress, operation: fields.operation });
 
     // Submit
     const signedJson = stringifyRpcJson(signed);
     const submitResp = await this.rpc.submitSignedOfferTransaction(signedJson);
     if (!submitResp.ok) throw new Error('Offer submit failed: ' + (submitResp.error?.message || 'unknown'));
-    const txId = submitResp.result?.tx_id;
-
-    const receipt = await this.pollReceipt(txId, 30000);
-    return { txId, receipt, quote, signed };
+    return this.#submissionResult('offer', submitResp.result, signedJson, { quote, signed });
   }
 
   /**
@@ -906,11 +954,23 @@ export class TxBuilder {
    * @param {number} feePft - fee in PFT
    * @param {Array} validators - array of { node_id, public_key_hex } from validators RPC
    */
-  async sendOwnedTransfer(backupJson, ownerPubkeyHex, ownedObjects, recipientPubkeyHex, amountPft, feePft, validators) {
-    const wasm = await this.getWasm();
+  async quoteOwned(kind, to, amountPft, feePft, changeOwner) {
     const recoveryCapabilities = await this.fastPayRecoveryCapabilities();
+    const server = recoveryCapabilities ? null : await this.rpc.serverCapabilities();
+    const domain = recoveryCapabilities?.domain || (server?.owned_lane_enabled && server.owned_certificate_domain);
+    if (!domain) throw new Error('FastPay certificate domain is unavailable');
+    assertWalletNetwork(domain);
+    const startHeight = recoveryCapabilities ? await this.fastPayStartHeight(recoveryCapabilities) : null;
+    return { ...domain, kind, to, changeOwner, amount: parsePftToAtomsBigInt(amountPft),
+      fee: parsePftToAtomsBigInt(feePft, { allowZero: true }), domain, recoveryCapabilities, startHeight };
+  }
+
+  async sendOwnedTransfer(backupJson, ownerPubkeyHex, ownedObjects, recipientPubkeyHex, amountPft, feePft, validators, reviewedQuote) {
+    const wasm = await this.getWasm();
+    assertWalletNetwork(reviewedQuote);
+    const { recoveryCapabilities, domain: ownedDomain } = reviewedQuote;
     if (recoveryCapabilities) {
-      return this.sendOwnedTransferV3(
+      return this.#sendOwnedTransferV3(
         wasm,
         backupJson,
         ownerPubkeyHex,
@@ -920,12 +980,8 @@ export class TxBuilder {
         feePft,
         validators,
         recoveryCapabilities,
+        reviewedQuote,
       );
-    }
-    const capabilities = await this.rpc.serverCapabilities();
-    const ownedDomain = capabilities?.owned_certificate_domain;
-    if (!capabilities?.owned_lane_enabled || !ownedDomain) {
-      throw new Error('FastPay certificate domain is unavailable');
     }
     const amountAtomsBig = parsePftToAtomsBigInt(amountPft);
     const feeAtomsBig = parsePftToAtomsBigInt(feePft, { allowZero: true });
@@ -989,8 +1045,7 @@ export class TxBuilder {
       };
 
       // 1. Sign the order with the wallet owner's key (WASM)
-      const orderJson = stringifyRpcJson(order);
-      const signResult = await this.signOwnedTransferOrder(wasm, backupJson, orderJson);
+      const signResult = wasm.signReviewed(backupJson, 'owned_transfer', reviewedQuote, { order });
       const ownerSignatureHex = signResult.owner_signature_hex;
       const signedOwnerPubkeyHex = signResult.owner_pubkey_hex;
       const signedOrderEnvelopeJson = stringifyRpcJson({
@@ -1103,7 +1158,7 @@ export class TxBuilder {
     throw new Error(`FastPay could not collect ${quorum} validator votes from ${attempts.length} owned objects: ${attempts.map(summarizeAttempt).join(' | ')}`);
   }
 
-  async sendOwnedTransferV3(
+  async #sendOwnedTransferV3(
     wasm,
     backupJson,
     ownerPubkeyHex,
@@ -1113,6 +1168,7 @@ export class TxBuilder {
     feePft,
     validators,
     capabilities,
+    reviewedQuote,
   ) {
     const amountAtomsBig = parsePftToAtomsBigInt(amountPft);
     const feeAtomsBig = parsePftToAtomsBigInt(feePft, { allowZero: true });
@@ -1148,7 +1204,7 @@ export class TxBuilder {
     }
     const order = {
       domain: capabilities.domain,
-      recovery: this.fastPayRecoveryWindow(capabilities),
+      recovery: this.fastPayRecoveryWindow(capabilities, reviewedQuote.startHeight),
       inputs: [{ id: input.id, version: input.version }],
       outputs,
       fee: jsonAtomValue(feeAtomsBig),
@@ -1156,11 +1212,7 @@ export class TxBuilder {
       memos: [],
     };
     order.recovery.lock_id = wasm.wallet_fastpay_transfer_lock_id(stringifyRpcJson(order));
-    const signedOrder = wasm.wallet_sign_owned_transfer_v3(
-      backupJson,
-      stringifyRpcJson(order),
-      stringifyRpcJson(capabilities),
-    );
+    const signedOrder = wasm.signReviewed(backupJson, 'owned_transfer', reviewedQuote, { order, capabilities });
     if (
       signedOrder?.owner_pubkey_hex !== ownerPubkeyHex
       || signedOrder?.order?.recovery?.lock_id !== order.recovery.lock_id
@@ -1225,11 +1277,12 @@ export class TxBuilder {
    * and apply it via owned_unwrap_apply RPC. The UI supplies an amount; object
    * selection and change are internal wallet details.
    */
-  async unwrapOwnedTransfer(backupJson, ownerPubkeyHex, ownedObjects, toAddress, amountPft, feePft, validators) {
+  async unwrapOwnedTransfer(backupJson, ownerPubkeyHex, ownedObjects, toAddress, amountPft, feePft, validators, reviewedQuote) {
     const wasm = await this.getWasm();
-    const recoveryCapabilities = await this.fastPayRecoveryCapabilities();
+    assertWalletNetwork(reviewedQuote);
+    const { recoveryCapabilities, domain: ownedDomain } = reviewedQuote;
     if (recoveryCapabilities) {
-      return this.unwrapOwnedTransferV3(
+      return this.#unwrapOwnedTransferV3(
         wasm,
         backupJson,
         ownerPubkeyHex,
@@ -1239,12 +1292,8 @@ export class TxBuilder {
         feePft,
         validators,
         recoveryCapabilities,
+        reviewedQuote,
       );
-    }
-    const capabilities = await this.rpc.serverCapabilities();
-    const ownedDomain = capabilities?.owned_certificate_domain;
-    if (!capabilities?.owned_lane_enabled || !ownedDomain) {
-      throw new Error('FastPay certificate domain is unavailable');
     }
     const amountAtomsBig = parsePftToAtomsBigInt(amountPft, { allowZero: true, allowNegative: true });
     const feeAtomsBig = parsePftToAtomsBigInt(feePft, { allowZero: true, allowNegative: true });
@@ -1342,8 +1391,7 @@ export class TxBuilder {
         memos: [],
       };
 
-      const orderJson = stringifyRpcJson(order);
-      const signResult = await this.signOwnedUnwrapOrder(wasm, backupJson, orderJson);
+      const signResult = wasm.signReviewed(backupJson, 'unwrap', reviewedQuote, { order });
       const ownerSignatureHex = signResult.owner_signature_hex;
       const signedOwnerPubkeyHex = signResult.owner_pubkey_hex;
       if (
@@ -1457,7 +1505,7 @@ export class TxBuilder {
     throw new Error(`FastPay unwrap could not collect ${quorum} validator votes from ${attempts.length} owned objects: ${attempts.map(summarizeAttempt).join(' | ')}`);
   }
 
-  async unwrapOwnedTransferV3(
+  async #unwrapOwnedTransferV3(
     wasm,
     backupJson,
     ownerPubkeyHex,
@@ -1467,6 +1515,7 @@ export class TxBuilder {
     feePft,
     validators,
     capabilities,
+    reviewedQuote,
   ) {
     const amountAtomsBig = parsePftToAtomsBigInt(amountPft);
     const feeAtomsBig = parsePftToAtomsBigInt(feePft, { allowZero: true });
@@ -1502,7 +1551,7 @@ export class TxBuilder {
     }
     const order = {
       domain: capabilities.domain,
-      recovery: this.fastPayRecoveryWindow(capabilities),
+      recovery: this.fastPayRecoveryWindow(capabilities, reviewedQuote.startHeight),
       inputs: inputs.map(input => ({ id: input.id, version: input.version })),
       to_address: toAddress,
       amount: jsonAtomValue(amountAtomsBig),
@@ -1512,11 +1561,7 @@ export class TxBuilder {
       memos: [],
     };
     order.recovery.lock_id = wasm.wallet_fastpay_unwrap_lock_id(stringifyRpcJson(order));
-    const signedOrder = wasm.wallet_sign_owned_unwrap_v3(
-      backupJson,
-      stringifyRpcJson(order),
-      stringifyRpcJson(capabilities),
-    );
+    const signedOrder = wasm.signReviewed(backupJson, 'unwrap', reviewedQuote, { order, capabilities });
     if (
       signedOrder?.owner_pubkey_hex !== ownerPubkeyHex
       || signedOrder?.order?.recovery?.lock_id !== order.recovery.lock_id
@@ -1583,7 +1628,8 @@ export class TxBuilder {
       try {
         const resp = await this.rpc.receipts(txId);
         if (resp.ok && resp.result && Array.isArray(resp.result) && resp.result.length > 0) {
-          return resp.result[0];
+          const receipt = resp.result.find(row => row?.tx_id === txId);
+          if (receipt) return receipt;
         }
       } catch (e) {
         // keep polling

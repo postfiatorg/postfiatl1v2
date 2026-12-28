@@ -1,7 +1,7 @@
 {
  "expected_flags": {
-  "legitimacy_score_zero": 13,
-  "packet_not_established": 0
+  "legitimacy_score_zero": 33,
+  "packet_not_established": 10
  },
  "schema": "postfiat.identity_flag.fixture.worked_example.v1",
  "source": {

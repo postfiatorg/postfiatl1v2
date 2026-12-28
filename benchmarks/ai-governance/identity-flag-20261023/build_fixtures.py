@@ -58,7 +58,7 @@ def worked_example() -> dict:
             "index_sha256": hashlib.sha256((CORPUS / "index.json").read_bytes()).hexdigest(),
             "primary_run1_aggregate_sha256": run["aggregate_sha256"],
         },
-        "expected_flags": {"legitimacy_score_zero": 13, "packet_not_established": 0},
+        "expected_flags": {"legitimacy_score_zero": 33, "packet_not_established": 10},
         "validators": rows,
     }
 

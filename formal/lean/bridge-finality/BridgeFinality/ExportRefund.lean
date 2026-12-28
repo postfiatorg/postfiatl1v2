@@ -1564,3 +1564,53 @@ theorem controlled_route_model_without_eth_check_breaks_supply_bound :
   · simp [ethConsumeMint, s2, s3, s1, s0, pkt1, pkt2, JointBridgeState.init]
 
 end BridgeFinality.ExportRefund
+
+namespace BridgeFinality.ExportRefund
+
+/-- Hardened verified routes. The proof oracle still supplies authenticated
+    events and matching packet, receipt, route, sender and asset commitments.
+    The route creation height determines which event version is admissible. -/
+structure CancellationEvidence where
+  cancelled : Nat
+  finalized : Nat
+  tree : Nat
+  checkpointBlock : Nat
+  checkpointHead : Nat
+  eventV2 : Bool
+  eventBlock : Nat
+  weighted : Bool
+  refundAmount : Nat
+  settlementValue : Nat
+
+def verifiedRefund (s : JointBridgeState) (p proofHash height : Nat)
+    (upgraded : Bool) (settlement : Option Nat) (ev : CancellationEvidence) :
+    Except BridgeErr JointBridgeState :=
+  match s.exportPackets p with
+  | none => .error .unknownPacket
+  | some pkt =>
+    if s.enforcesEthProof ∧ ev.cancelled = ev.checkpointBlock ∧
+        ev.finalized = ev.checkpointHead ∧ ev.cancelled + s.returnFinalityBlocks ≤ ev.finalized ∧
+        pkt.sourceHeight ≤ ev.tree ∧ ev.tree < height ∧ ev.eventV2 = upgraded ∧
+        (upgraded = true → ev.weighted = true ∧ ev.eventBlock = ev.cancelled ∧
+          ev.refundAmount = pkt.amountAtoms ∧ ev.settlementValue > 0 ∧
+          settlement = some ev.settlementValue) then
+      l1RefundSource s p proofHash height
+    else .error .missingEthCancelProof
+
+theorem verified_refund_is_final_step {s t : JointBridgeState} {p proofHash height : Nat}
+    {upgraded : Bool} {settlement : Option Nat} {ev : CancellationEvidence}
+    (h : verifiedRefund s p proofHash height upgraded settlement ev = .ok t) :
+    JointStep s t ∧ ev.cancelled + s.returnFinalityBlocks ≤ ev.finalized ∧
+    ev.tree < height ∧ ev.eventV2 = upgraded ∧
+    (upgraded = true → ev.weighted = true ∧ ev.eventBlock = ev.cancelled) := by
+  unfold verifiedRefund at h
+  split at h
+  · cases h
+  · split at h
+    · next guards =>
+      rcases guards with ⟨_, _, _, finality, _, tree, version, extra⟩
+      exact ⟨.refundSource p proofHash height h, finality, tree, version,
+        fun active => ⟨(extra active).1, (extra active).2.1⟩⟩
+    · cases h
+
+end BridgeFinality.ExportRefund

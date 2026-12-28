@@ -200,6 +200,7 @@ fn local_evm_lane_roundtrip() {
         .unwrap()
         .address;
     build_external_lane_lock_proof(ExternalLaneLockProofOptions {
+            finality_file: None,
         data_dir: chain.data_dir.clone(),
         lane_id: "base-erc20".into(),
         base_rpc: url.into(),

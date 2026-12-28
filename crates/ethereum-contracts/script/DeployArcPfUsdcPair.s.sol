@@ -86,12 +86,12 @@ contract DeployArcPfUsdcPair {
 
         context.tokenRuntimeCodeHash = ARC_TESTNET_USDC.codehash;
         if (context.tokenRuntimeCodeHash == bytes32(0)) revert WrongValue("token_code_hash");
-        address gatewayAddress = _validatedGateway();
+        address groth16Verifier = _validatedGroth16Verifier();
         context.vaultRuntimeCodeHash = vm.envBytes32("ARC_VAULT_RUNTIME_CODE_HASH");
         if (context.vaultRuntimeCodeHash == bytes32(0)) revert WrongValue("vault_code_hash");
         PFTLFinalityVerifierV1.Config memory config;
         (config, context.routeBinding) =
-            _ceremonyConfig(gatewayAddress, context.vaultRuntimeCodeHash, context.tokenRuntimeCodeHash);
+            _ceremonyConfig(groth16Verifier, context.vaultRuntimeCodeHash, context.tokenRuntimeCodeHash);
 
         (finalityVerifier, anchor, vault) = _deploy(context, config);
 
@@ -138,19 +138,20 @@ contract DeployArcPfUsdcPair {
         vm.stopBroadcast();
     }
 
-    function _validatedGateway() private returns (address gatewayAddress) {
-        gatewayAddress = vm.envAddress("ARC_SP1_GATEWAY");
+    function _validatedGroth16Verifier() private returns (address) {
+        address gatewayAddress = vm.envAddress("ARC_SP1_GATEWAY");
         _requireCodeHash("sp1_gateway", gatewayAddress, SP1_GATEWAY_RUNTIME_CODE_HASH);
         (address routedVerifier, bool frozen) = IArcSp1Gateway(gatewayAddress).routes(SP1_GROTH16_SELECTOR);
         if (routedVerifier == address(0) || frozen) revert WrongSp1Route(routedVerifier, frozen);
         _requireCodeHash("sp1_verifier", routedVerifier, SP1_VERIFIER_RUNTIME_CODE_HASH);
+        return routedVerifier;
     }
 
-    function _ceremonyConfig(address gatewayAddress, bytes32 vaultRuntimeCodeHash, bytes32 tokenRuntimeCodeHash)
+    function _ceremonyConfig(address groth16Verifier, bytes32 vaultRuntimeCodeHash, bytes32 tokenRuntimeCodeHash)
         private
         returns (PFTLFinalityVerifierV1.Config memory config, bytes32 routeBinding)
     {
-        config.sp1Verifier = ISP1Verifier(gatewayAddress);
+        config.sp1Verifier = ISP1Verifier(groth16Verifier);
         config.programVKey = EGRESS_PROGRAM_VKEY;
         config.pftlChainIdHash = keccak256(bytes(vm.envString("PFTL_CHAIN_ID")));
         config.pftlProtocolVersion = 1;

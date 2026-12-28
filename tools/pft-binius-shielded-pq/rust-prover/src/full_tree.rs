@@ -1,8 +1,8 @@
 //! End-to-end benchmark at the real depth-24 epoch boundary.
 use fips204::{ml_dsa_65, traits::KeyGen};
 use pft_binius_shielded::payment::{
-    create_shielded_tx, LedgerState, ShieldedTx, ShieldedWallet, SpendInput, MAX_POOL_COINS,
-    W1_ARCHIVAL_BUDGET_BYTES,
+    create_shielded_tx_deterministic, LedgerState, ShieldedTx, ShieldedWallet, SpendInput,
+    MAX_POOL_COINS, W1_ARCHIVAL_BUDGET_BYTES,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -23,7 +23,7 @@ pub fn run(out: &Path) -> Result<(), String> {
     let build = start.elapsed();
     let initial_anchor = ledger.tree.root();
     // A real settlement fills the last two slots. Its second output becomes the deep input.
-    let (mint, _, blind) = create_shielded_tx(
+    let (mint, _, blind) = create_shielded_tx_deterministic(
         &ledger.tree,
         SpendInput::Dummy,
         SpendInput::Dummy,
@@ -54,7 +54,7 @@ pub fn run(out: &Path) -> Result<(), String> {
     assert_eq!(frozen.len(), MAX_POOL_COINS);
     let frozen_root = frozen.root();
     let start = Instant::now();
-    let (transfer, _, _) = create_shielded_tx(
+    let (transfer, _, _) = create_shielded_tx_deterministic(
         frozen,
         SpendInput::Real {
             leaf_index: index,

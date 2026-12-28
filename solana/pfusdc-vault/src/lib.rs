@@ -15,8 +15,9 @@ use spl_token_interface::{
 
 entrypoint!(process_instruction);
 
-pub const RECEIPT_MAGIC: &[u8; 8] = b"PFSOLRC1";
-pub const RECEIPT_LEN: usize = 132;
+pub const RECEIPT_MAGIC: &[u8; 8] = b"PFSOLRC2";
+pub const RECEIPT_LEN: usize = 144;
+pub const DEPOSIT_ARGS_LEN: usize = 72;
 const CONFIG_LEN: usize = 96;
 const CONFIG: &[u8] = b"config";
 const CUSTODY: &[u8] = b"custody";
@@ -26,9 +27,15 @@ const DECIMALS: u8 = 6;
 pub fn process_instruction(id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     match data.split_first() {
         Some((0, args)) if args.len() == 48 => initialize(id, accounts, args),
-        Some((1, args)) if args.len() == 60 => deposit(id, accounts, args),
+        Some((1, args)) if args.len() == DEPOSIT_ARGS_LEN => deposit(id, accounts, args),
         Some((2, args)) => pfusdc_egress_verifier::vault::release(
-            id, &Pubkey::new_from_array([107, 83, 226, 189, 147, 15, 167, 240, 182, 232, 164, 13, 92, 160, 101, 58, 243, 204, 24, 111, 175, 113, 155, 201, 19, 180, 78, 191, 28, 71, 79, 52]), accounts, args,
+            id,
+            &Pubkey::new_from_array([
+                107, 83, 226, 189, 147, 15, 167, 240, 182, 232, 164, 13, 92, 160, 101, 58, 243,
+                204, 24, 111, 175, 113, 155, 201, 19, 180, 78, 191, 28, 71, 79, 52,
+            ]),
+            accounts,
+            args,
         ),
         _ => Err(ProgramError::InvalidInstructionData),
     }
@@ -145,7 +152,7 @@ fn deposit(id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult 
     }
     pda(id, config.key, &[CONFIG])?;
     pda(id, custody.key, &[CUSTODY])?;
-    let nonce = &args[28..60];
+    let nonce = &args[40..72];
     let receipt_bump = pda(id, receipt.key, &[RECEIPT, nonce])?;
     // The ingress proof requires old lamports == 0. A prefunded nonce is unusable.
     if receipt.lamports() != 0 || !receipt.data_is_empty() || receipt.owner != &system_program::ID {
@@ -209,12 +216,75 @@ fn deposit(id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult 
     .create(receipt, id, RECEIPT_LEN, &[RECEIPT, nonce, &[receipt_bump]])?;
     // programs/pfusdc-sol-ingress/src/lib.rs::verify_state_witness
     let mut out = receipt.try_borrow_mut_data()?;
-    out[..8].copy_from_slice(RECEIPT_MAGIC);
-    out[8..40].copy_from_slice(&route);
-    out[40..60].copy_from_slice(&args[8..28]);
-    out[60..68].copy_from_slice(&args[..8]);
-    out[68..100].copy_from_slice(nonce);
-    out[100..].copy_from_slice(depositor.key.as_ref());
+    write_receipt_data(
+        &mut out,
+        &route,
+        &args[8..40],
+        &args[..8],
+        nonce,
+        depositor.key.as_ref(),
+    );
     config.try_borrow_mut_data()?[80..88].copy_from_slice(&new_total.to_le_bytes());
     Ok(())
+}
+
+fn write_receipt_data(
+    out: &mut [u8],
+    route: &[u8; 32],
+    recipient: &[u8],
+    amount_le: &[u8],
+    nonce: &[u8],
+    depositor: &[u8],
+) {
+    out[..8].copy_from_slice(RECEIPT_MAGIC);
+    out[8..40].copy_from_slice(route);
+    out[40..72].copy_from_slice(recipient);
+    out[72..80].copy_from_slice(amount_le);
+    out[80..112].copy_from_slice(nonce);
+    out[112..RECEIPT_LEN].copy_from_slice(depositor);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v3_receipt_layout_is_144_bytes_with_32_byte_recipient() {
+        assert_eq!(RECEIPT_MAGIC, b"PFSOLRC2");
+        assert_eq!(RECEIPT_LEN, 144);
+        assert_eq!(DEPOSIT_ARGS_LEN, 72);
+
+        let route = [0x11; 32];
+        let recipient = [0x22; 32];
+        let amount = 5_000_000u64.to_le_bytes();
+        let nonce = [0x33; 32];
+        let depositor = [0x44; 32];
+        let mut out = [0u8; RECEIPT_LEN];
+        write_receipt_data(&mut out, &route, &recipient, &amount, &nonce, &depositor);
+
+        assert_eq!(&out[..8], b"PFSOLRC2");
+        assert_eq!(&out[8..40], &route);
+        assert_eq!(&out[40..72], &recipient);
+        assert_eq!(&out[72..80], &amount);
+        assert_eq!(&out[80..112], &nonce);
+        assert_eq!(&out[112..144], &depositor);
+    }
+
+    #[test]
+    fn deposit_dispatch_requires_72_byte_args_and_rejects_legacy_60_byte_args() {
+        let program_id = Pubkey::new_from_array([0xaa; 32]);
+        let mut legacy = vec![1u8];
+        legacy.extend_from_slice(&[0u8; 60]);
+        assert_eq!(
+            process_instruction(&program_id, &[], &legacy),
+            Err(ProgramError::InvalidInstructionData)
+        );
+
+        let mut v3 = vec![1u8];
+        v3.extend_from_slice(&[0u8; 72]);
+        assert_eq!(
+            process_instruction(&program_id, &[], &v3),
+            Err(ProgramError::NotEnoughAccountKeys)
+        );
+    }
 }

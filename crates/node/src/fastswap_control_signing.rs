@@ -6,12 +6,15 @@
 //! active (last) FastSwap committee, as in `verify_fastlane_control_certificate`.
 
 use super::*;
-use postfiat_crypto_provider::{ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context};
+#[cfg(test)]
+use postfiat_crypto_provider::ml_dsa_65_sign_with_context;
+#[cfg(test)]
+use postfiat_types::FASTSWAP_SCHEMA_VERSION_V1;
 use postfiat_types::{
     FastLaneControlActionV1, FastLaneControlCertificateV1, FastLaneControlVoteV1,
     FastLanePrepareFenceV1, FastSwapChainDomainV1, FastSwapCommitteeDomainV1,
     FastSwapCommitteeRootV1, FastSwapCommitteeV1, FastSwapOpaqueHashV1, FastSwapValidatorV1,
-    FASTLANE_CONTROL_CONTEXT_V1, FASTSWAP_SCHEMA_VERSION_V1,
+    FASTLANE_CONTROL_CONTEXT_V1,
 };
 use zeroize::Zeroizing;
 
@@ -92,7 +95,11 @@ fn load_control_context(data_dir: &Path) -> io::Result<ControlContext> {
     active
         .validate()
         .map_err(|error| refused(format!("{error:?}")))?;
-    if active.domain.chain != chain_domain(&genesis)? {
+    if active.domain.chain != chain_domain(&genesis)?
+        || !active
+            .domain
+            .matches_validator_profile(genesis.validator_profile.is_some())
+    {
         return Err(refused(
             "active FastSwap committee domain does not match genesis",
         ));
@@ -193,7 +200,7 @@ pub fn fastswap_control_prepare(
                 .find(|certificate| {
                     certificate.votes.first().is_some_and(|vote| {
                         vote.checkpoint.committee == context.active.domain
-                            && vote.checkpoint.drain_ready
+                            && (vote.checkpoint.drain_ready || vote.checkpoint.handoff.is_some())
                     })
                 })
                 .cloned()
@@ -259,7 +266,7 @@ fn registry_committee(
     active: &FastSwapCommitteeV1,
     committee_epoch: u64,
 ) -> io::Result<FastSwapCommitteeV1> {
-    let mut validators = load_active_validator_pubkeys(data_dir)?
+    let mut validators = load_lane_registry_keys(data_dir)?
         .into_iter()
         .map(|(validator_id, public_key_hex)| {
             Ok(FastSwapValidatorV1 {
@@ -274,7 +281,7 @@ fn registry_committee(
     let mut committee = FastSwapCommitteeV1 {
         domain: FastSwapCommitteeDomainV1 {
             chain: active.domain.chain.clone(),
-            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            fastswap_schema_version: active.domain.fastswap_schema_version,
             committee_epoch,
             committee_root: FastSwapCommitteeRootV1::ZERO,
             validator_count: count,
@@ -313,7 +320,13 @@ pub fn fastswap_control_vote_sign(
         (Some(path), None) => {
             let key_file = read_validator_key_file(path)?;
             let key_record = validator_key_record(&key_file, &options.validator)?;
-            if key_record.algorithm_id != ML_DSA_65_ALGORITHM
+            if key_record.algorithm_id
+                != context
+                    .active
+                    .domain
+                    .signature_scheme()
+                    .map_err(|e| io::Error::other(format!("{e:?}")))?
+                    .algorithm_id()
                 || hex_to_bytes(&key_record.public_key_hex)
                     .map_err(|error| refused(format!("{error:?}")))?
                     != member.public_key
@@ -325,10 +338,8 @@ pub fn fastswap_control_vote_sign(
             Key::File(key_record.clone())
         }
         (None, Some(socket)) => {
-            let signer = crate::SocketSigner::connect(
-                socket,
-                std::time::Duration::from_millis(crate::VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS),
-            )?;
+            let signer =
+                crate::SocketSigner::connect(socket, crate::validator_signer_client_deadline())?;
             let described = crate::ValidatorSigner::validator_key(
                 &signer,
                 FASTLANE_CONTROL_CONTEXT_V1,
@@ -418,8 +429,17 @@ pub fn fastswap_control_vote_sign(
                 hex_to_bytes(&key_record.private_key_hex)
                     .map_err(|_| refused("validator key is not hex"))?,
             );
-            ml_dsa_65_sign_with_context(&private_key, &signing_bytes, FASTLANE_CONTROL_CONTEXT_V1)
-                .map_err(|_| refused("ML-DSA-65 signing failed"))?
+            postfiat_crypto_provider::signature::sign(
+                context
+                    .active
+                    .domain
+                    .signature_scheme()
+                    .map_err(|e| io::Error::other(format!("{e:?}")))?,
+                &private_key,
+                FASTLANE_CONTROL_CONTEXT_V1,
+                &signing_bytes,
+            )
+            .map_err(|_| refused("committee signing failed"))?
         }
         Key::Signer(signer) => {
             let payload = serde_json::to_string(&crate::FastSwapSigningPayloadV1::Control {
@@ -496,7 +516,7 @@ fn verify_control_vote(
         .map_err(|error| refused(format!("{error:?}")))?;
     if vote.committee != committee.domain
         || &vote.action_digest != action_digest
-        || !ml_dsa_65_verify_with_context(
+        || !committee.verify_member_signature(
             &member.public_key,
             &bytes,
             &vote.signature,
@@ -555,6 +575,88 @@ pub fn fastswap_control_assemble(
     Ok(certificate)
 }
 
+/// Sign only for the next block and only with the explicitly supplied fee key.
+pub fn fastlane_submission_fee_sign(
+    data_dir: &Path,
+    input: &Path,
+    sponsor_key_file: &Path,
+    output: &Path,
+) -> io::Result<postfiat_types::FastLaneSubmissionFeeV1> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let height = next_block_height_from_chain_tip(&store, &genesis)?;
+    if !fee_schedule_v1::active(&genesis, &store.read_governance()?, height) {
+        return Err(refused("fee schedule v1 is not active for the next block"));
+    }
+    let mut transaction: postfiat_types::FastLanePrimaryTransactionV1 =
+        read_json_file(input, "FastLane primary transaction")?;
+    if transaction.operation.submission_fee().is_some() {
+        return Err(refused("filing already has a submission fee"));
+    }
+    // The sponsor signs the certificate's domain, so check it against the
+    // ledger supplying the sequence before opening the key.
+    use postfiat_types::FastLanePrimaryOperationV1::*;
+    let chain = chain_domain(&genesis)?;
+    let local = match &transaction.operation {
+        Redeem { signed, .. } => signed.claim.committee.chain == chain,
+        AnchorCheckpoint { certificate, .. } => certificate
+            .votes
+            .iter()
+            .all(|vote| vote.checkpoint.committee.chain == chain),
+        Control { certificate, .. } | IssuerControl { certificate, .. } => certificate
+            .votes
+            .iter()
+            .all(|vote| vote.committee.chain == chain),
+        _ => return Err(refused("operation does not take a FastLane submission fee")),
+    };
+    if !local {
+        return Err(refused("FastLane filing belongs to a different chain"));
+    }
+    let key = read_key_file(sponsor_key_file)
+        .map_err(|error| invalid_data(format!("invalid sponsor key: {error}")))?;
+    let private_hex = Zeroizing::new(key.private_key_hex);
+    let public = hex_to_bytes(&key.public_key_hex).map_err(invalid_data)?;
+    let payer = postfiat_types::fee_payer_address_v1(genesis.root_account_hash, &public);
+    let ledger = store.read_ledger()?;
+    let account = ledger
+        .account(&payer)
+        .ok_or_else(|| refused(format!("sponsor account is unfunded: {payer}")))?;
+    let sequence = account
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| refused("sponsor sequence exhausted"))?;
+    let secret = Zeroizing::new(hex_to_bytes(&private_hex).map_err(invalid_data)?);
+    let amount =
+        sign_fastlane_submission_fee(&genesis, &mut transaction, sequence, &public, &secret)?;
+    let fee = transaction
+        .operation
+        .submission_fee()
+        .ok_or_else(|| invalid_data("missing signed submission fee"))?;
+    postfiat_execution::fee_schedule_v1::fee_payer_witness(
+        genesis.root_account_hash,
+        account,
+        &fee.public_key_hex,
+        &fee.signature_hex,
+    )
+    .map_err(|_| refused("sponsor key does not match an eligible fee account"))?;
+    if account
+        .balance
+        .checked_sub(amount)
+        .is_none_or(|left| left < postfiat_execution::required_account_reserve(&payer))
+    {
+        return Err(refused(
+            "insufficient sponsor balance for fee and account reserve",
+        ));
+    }
+    // Preserve compact JSON even for large certificates with nested votes.
+    let json = serde_json::value::to_raw_value(&transaction).map_err(invalid_data)?;
+    if json.get().len() >= postfiat_rpc_sdk::MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES {
+        return Err(refused("signed filing exceeds the FastLane RPC size limit"));
+    }
+    crate::storage_activation_cli::write_exclusive_json(output, &json, "signed FastLane filing")?;
+    Ok(fee.clone())
+}
+
 fn write_json_file(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let json = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
     atomic_write(path, format!("{json}\n"))
@@ -587,18 +689,20 @@ mod tests {
     }
 
     fn fixture(name: &str) -> Fixture {
+        fixture_with_genesis(
+            name,
+            Genesis::for_new_chain("postfiat-fastswap-control-test", 6),
+        )
+    }
+
+    fn fixture_with_genesis(name: &str, genesis: Genesis) -> Fixture {
         let root = std::env::temp_dir().join(format!(
             "postfiat-fastswap-control-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        init(InitOptions {
-            data_dir: root.clone(),
-            chain_id: "postfiat-fastswap-control-test".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 6,
-        })
-        .unwrap();
+        crate::lifecycle_queries::init_with_genesis(root.clone(), "validator-0".into(), genesis)
+            .unwrap();
         let store = NodeStore::new(&root);
         let genesis = store.read_genesis().unwrap();
         let pre_rotation_v5 = ml_dsa_65_keygen_from_seed(&[99; 32]).public_key;
@@ -627,6 +731,11 @@ mod tests {
         };
         epoch1.domain.committee_root = epoch1.computed_root().unwrap();
         let mut ledger = store.read_ledger().unwrap();
+        let sponsor = ml_dsa_65_keygen_from_seed(&[88; 32]);
+        ledger.accounts[0].balance -= 1_000_000;
+        ledger
+            .ensure_account(&address_from_public_key(&sponsor.public_key))
+            .balance = 1_000_000;
         ledger.fastswap_committees.push(epoch1.clone());
         store.write_ledger(&ledger).unwrap();
         Fixture { root, epoch1 }
@@ -722,7 +831,7 @@ mod tests {
         let mut committee = fx.epoch1.clone();
         committee.domain.chain = chain_domain(&genesis).unwrap();
         committee.domain.committee_root = committee.computed_root().unwrap();
-        ledger.fastswap_committees = vec![committee.clone()];
+        ledger.fastswap_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
         ledger
             .fast_lane_reserves
             .push(postfiat_types::FastLaneReserveBalanceV1 {
@@ -734,6 +843,7 @@ mod tests {
         let checkpoint = build_fastlane_checkpoint(&state, &ledger, None, 1).unwrap();
         let tx = postfiat_types::FastLanePrimaryTransactionV1 {
             operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
                 certificate: sign_checkpoint(&fx, &checkpoint),
             },
         };
@@ -748,6 +858,103 @@ mod tests {
         assert_eq!(ledger.fast_lane_reserves[0].amount_atoms, 7);
     }
 
+    fn sponsor(fx: &Fixture, tx: &mut postfiat_types::FastLanePrimaryTransactionV1) -> u64 {
+        let key = ml_dsa_65_keygen_from_seed(&[88; 32]);
+        let address = address_from_public_key(&key.public_key);
+        let ledger = NodeStore::new(&fx.root).read_ledger().unwrap();
+        let sequence = ledger.account(&address).unwrap().sequence + 1;
+        let path = fx.root.join("sponsor.json");
+        write_key_file(
+            &path,
+            &DevKeyFile {
+                algorithm_id: ML_DSA_65_ALGORITHM.into(),
+                address,
+                public_key_hex: bytes_to_hex(&key.public_key),
+                private_key_hex: bytes_to_hex(&key.private_key),
+            },
+        )
+        .unwrap();
+        let input = fx.root.join("primary.json");
+        let output = fx.root.join(format!("signed-{sequence}.json"));
+        write_json_file(&input, tx).unwrap();
+        let fee = fastlane_submission_fee_sign(&fx.root, &input, &path, &output).unwrap();
+        *tx = read_json_file(&output, "signed filing").unwrap();
+        assert_eq!(tx.operation.submission_fee(), Some(&fee));
+        assert_eq!(fee.sequence, sequence);
+        fee.fee_pft
+    }
+
+    #[test]
+    fn fastlane_submission_fee_sign_refuses_invalid_sponsors_and_foreign_filings() {
+        let fx = fixture("sponsor-errors");
+        let store = NodeStore::new(&fx.root);
+        let input = fx.root.join("primary.json");
+        let output = fx.root.join("signed.json");
+        let path = fx.root.join("sponsor.json");
+        let filing = |chain: &Fixture| postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
+                certificate: drained_checkpoint_certificate(chain),
+            },
+        };
+        write_json_file(&input, &filing(&fx)).unwrap();
+        let key = create_dev_key_file().unwrap();
+        write_key_file(&path, &key).unwrap();
+        let check = |reason: &str| {
+            let err = fastlane_submission_fee_sign(&fx.root, &input, &path, &output).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert!(!output.exists());
+        };
+        check("unfunded");
+        let mut wrong = create_dev_key_file().unwrap();
+        wrong.private_key_hex.clone_from(&key.private_key_hex);
+        std::fs::write(&path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        check("key mismatch");
+        write_key_file(&path, &key).unwrap();
+        let mut ledger = store.read_ledger().unwrap();
+        ledger.ensure_account(&key.address).balance = 0;
+        store.write_ledger(&ledger).unwrap();
+        check("insufficient sponsor balance");
+        ledger.accounts[0].balance -= 1_000_000;
+        let account = ledger.ensure_account(&key.address);
+        account.balance = 1_000_000;
+        account.public_key_hex = Some(create_dev_key_file().unwrap().public_key_hex);
+        store.write_ledger(&ledger).unwrap();
+        check("sponsor key does not match");
+        let account = ledger.ensure_account(&key.address);
+        account.public_key_hex = None;
+        account.sequence = u64::MAX;
+        store.write_ledger(&ledger).unwrap();
+        check("sequence exhausted");
+
+        let other = fixture_with_genesis("other-chain", Genesis::for_new_chain("other", 6));
+        write_json_file(&input, &filing(&other)).unwrap();
+        check("different chain");
+    }
+
+    #[test]
+    fn fastlane_submission_fee_sign_leaves_pre_activation_filing_unchanged() {
+        let mut genesis = Genesis::for_new_chain("before-fees", 6);
+        genesis.fee_schedule_v1_activation_height = Some(2);
+        let fx = fixture_with_genesis("sponsor-before", genesis);
+        let dir = &fx.root;
+        let input = dir.join("primary.json");
+        let output = dir.join("signed.json");
+        let tx = postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
+                certificate: drained_checkpoint_certificate(&fx),
+            },
+        };
+        write_json_file(&input, &tx).unwrap();
+        let original = std::fs::read(&input).unwrap();
+        let err =
+            fastlane_submission_fee_sign(dir, &input, &dir.join("absent"), &output).unwrap_err();
+        assert!(err.to_string().contains("not active"), "{err}");
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+        assert!(!output.exists());
+    }
+
     /// Executes `operation` as block execution does and asserts the RPC
     /// finality handler reports its receipt as success.
     fn execute_reported_success(
@@ -758,7 +965,15 @@ mod tests {
     ) {
         let store = NodeStore::new(&fx.root);
         let mut ledger = store.read_ledger().unwrap();
-        let transaction = postfiat_types::FastLanePrimaryTransactionV1 { operation };
+        let mut transaction = postfiat_types::FastLanePrimaryTransactionV1 { operation };
+        let unpaid = crate::execution_actions::execute_fastlane_primary_for_chain(
+            &store.read_genesis().unwrap(),
+            &mut ledger,
+            &transaction,
+            height,
+        );
+        assert_eq!(unpaid.code, "fee_too_low");
+        let floor = sponsor(fx, &mut transaction);
         let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(
             &store.read_genesis().unwrap(),
             &mut ledger,
@@ -767,6 +982,7 @@ mod tests {
         );
         assert!(receipt.accepted, "{receipt:?}");
         assert_eq!(receipt.code, expected_code);
+        assert_eq!((receipt.minimum_fee, receipt.fee_burned), (floor, floor));
         assert!(
             crate::fastlane_primary_receipt_is_success(&transaction.operation, &receipt),
             "finality submit must report {expected_code} as success"
@@ -781,7 +997,10 @@ mod tests {
         assert_eq!(certificate.votes.len(), 5);
         execute_reported_success(
             &fx,
-            postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint { certificate },
+            postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
+                certificate,
+            },
             1,
             postfiat_execution::fastlane_primary::FASTLANE_CHECKPOINT_ANCHORED,
         );
@@ -793,7 +1012,10 @@ mod tests {
         let certificate = assemble(&fx, &control, votes).unwrap();
         execute_reported_success(
             &fx,
-            postfiat_types::FastLanePrimaryOperationV1::Control { certificate },
+            postfiat_types::FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
+                certificate,
+            },
             1,
             postfiat_execution::fastlane_primary::FASTLANE_CONTROL_APPLIED,
         );
@@ -803,6 +1025,7 @@ mod tests {
         let rejected = postfiat_types::Receipt::rejected("x", "fastlane_control_rejected", "no");
         assert!(!crate::fastlane_primary_receipt_is_success(
             &postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
                 certificate: FastLaneCheckpointCertificateV1 { votes: Vec::new() },
             },
             &rejected
@@ -820,7 +1043,10 @@ mod tests {
         let certificate = assemble(&fx, &control, votes).unwrap();
         execute_reported_success(
             &fx,
-            postfiat_types::FastLanePrimaryOperationV1::Control { certificate },
+            postfiat_types::FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
+                certificate,
+            },
             7,
             postfiat_execution::fastlane_primary::FASTLANE_CONTROL_APPLIED,
         );
@@ -1055,11 +1281,15 @@ mod tests {
         assert_eq!(certificate.votes.len(), 5);
 
         // Mempool admission and the block execution path both accept it.
-        let transaction = postfiat_types::FastLanePrimaryTransactionV1 {
+        let mut transaction = postfiat_types::FastLanePrimaryTransactionV1 {
             operation: postfiat_types::FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
                 certificate: certificate.clone(),
             },
         };
+        let unpaid = admit_fastlane_primary_to_mempool(&fx.root, transaction.clone()).unwrap_err();
+        assert!(unpaid.to_string().contains("fee_too_low"));
+        sponsor(&fx, &mut transaction);
         admit_fastlane_primary_to_mempool(&fx.root, transaction.clone())
             .expect("mempool admission");
         let store = NodeStore::new(&fx.root);

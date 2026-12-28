@@ -1,9 +1,9 @@
 use crate::fastswap_bridge::{verify_fastlane_solvency, FastLaneBridgeError};
-use postfiat_crypto_provider::{hash_bytes, ml_dsa_65_verify_with_context};
+use postfiat_crypto_provider::hash_bytes;
 use postfiat_types::{
     FastAssetIdV1, FastLaneCheckpointCertificateV1, FastLaneCheckpointIdV1, FastLaneCheckpointV1,
-    FastLaneReserveBalanceV1, FastLaneStateV1, FastSwapCommitteeV1, FastSwapLocalStatusV1,
-    FastSwapOpaqueHashV1, LedgerState, FASTLANE_CHECKPOINT_CONTEXT_V1,
+    FastLaneHandoffV1, FastLaneReserveBalanceV1, FastLaneStateV1, FastSwapCommitteeV1,
+    FastSwapLocalStatusV1, FastSwapOpaqueHashV1, LedgerState, FASTLANE_CHECKPOINT_CONTEXT_V1,
 };
 use std::collections::BTreeMap;
 
@@ -22,6 +22,7 @@ pub enum FastLaneCheckpointError {
     CheckpointReserveMismatch,
     CheckpointPrimaryRootMismatch,
     CheckpointConflict,
+    InvalidHandoff,
 }
 
 impl From<FastLaneBridgeError> for FastLaneCheckpointError {
@@ -37,59 +38,65 @@ pub fn build_fastlane_checkpoint(
     highest_wal_sequence: u64,
 ) -> Result<FastLaneCheckpointV1, FastLaneCheckpointError> {
     verify_fastlane_solvency(ledger, state)?;
-    let mut live_totals = BTreeMap::<FastAssetIdV1, u128>::new();
-    let mut object_preimage = Vec::new();
-    for object in state.objects.values() {
-        add_total(
-            &mut live_totals,
-            object.asset_id,
-            u128::from(object.amount_atoms),
-        )?;
-        append_record(
-            &mut object_preimage,
-            &object
-                .canonical_bytes()
-                .map_err(|_| FastLaneCheckpointError::Codec)?,
-        )?;
-    }
-    let mut exit_totals = BTreeMap::<FastAssetIdV1, u128>::new();
-    let mut exit_preimage = Vec::new();
     let redeemed_claims = ledger
         .redeemed_fast_lane_exit_claims
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
-    for claim in state.exit_claims.values() {
-        if redeemed_claims.contains(&claim.exit_claim_id) {
-            continue;
-        }
-        add_total(
-            &mut exit_totals,
-            claim.asset_id,
-            u128::from(claim.amount_atoms),
-        )?;
-        append_record(
-            &mut exit_preimage,
-            &claim
-                .canonical_bytes()
-                .map_err(|_| FastLaneCheckpointError::Codec)?,
-        )?;
+    let max = postfiat_types::fastlane_pages::MAX_ROWS;
+    if [
+        state.objects.len(),
+        state.terminal_tombstones.len(),
+        state.imported_deposits.len(),
+        state.reservations.len(),
+        state
+            .exit_claims
+            .values()
+            .filter(|c| !redeemed_claims.contains(&c.exit_claim_id))
+            .count(),
+    ]
+    .into_iter()
+    .any(|n| n > max)
+    {
+        return Err(FastLaneCheckpointError::InvalidHandoff);
     }
-    let mut terminal_preimage = Vec::new();
-    for (swap_id, tombstone) in &state.terminal_tombstones {
-        terminal_preimage.extend_from_slice(&swap_id.0);
-        terminal_preimage.push(match tombstone.decision {
-            postfiat_types::FastSwapDecisionV1::Confirm => 1,
-            postfiat_types::FastSwapDecisionV1::Cancel => 2,
-        });
-        terminal_preimage.extend_from_slice(&tombstone.decision_certificate_digest.0);
-    }
-    let mut deposit_preimage = Vec::new();
-    for deposit_id in &state.imported_deposits {
-        deposit_preimage.extend_from_slice(&deposit_id.0);
-    }
+    let snapshot = FastLaneHandoffV1 {
+        reservations: state
+            .reservations
+            .iter()
+            .map(|(k, r)| (*k, r.clone()))
+            .collect(),
+        pending: state
+            .swaps
+            .values()
+            .filter(|s| {
+                matches!(
+                    s.status,
+                    FastSwapLocalStatusV1::Prepared
+                        | FastSwapLocalStatusV1::DecisionLocked
+                        | FastSwapLocalStatusV1::DecidedConfirm
+                        | FastSwapLocalStatusV1::DecidedCancel
+                )
+            })
+            .take(max + 1)
+            .cloned()
+            .collect(),
+        objects: state.objects.values().cloned().collect(),
+        exit_claims: state
+            .exit_claims
+            .values()
+            .filter(|claim| !redeemed_claims.contains(&claim.exit_claim_id))
+            .cloned()
+            .collect(),
+        terminals: state.terminal_tombstones.values().cloned().collect(),
+        imported_deposits: state.imported_deposits.iter().copied().collect(),
+    };
+    let [live_object_root, exit_claim_root, terminal_root, imported_deposit_root] = snapshot
+        .roots()
+        .map_err(|_| FastLaneCheckpointError::Codec)?;
+    let (live_object_totals, exit_claim_totals) = snapshot_totals(&snapshot)?;
     let mut redeemed_preimage = Vec::new();
-    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.clone();
+    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.to_vec();
     redeemed.sort();
     redeemed.dedup();
     for claim_id in redeemed {
@@ -98,10 +105,10 @@ pub fn build_fastlane_checkpoint(
     let checkpoint = FastLaneCheckpointV1 {
         previous_checkpoint_id,
         committee: state.committee.clone(),
-        live_object_root: root("postfiat.fastlane.live_objects.v1", &object_preimage)?,
-        live_object_totals: totals(live_totals),
-        exit_claim_root: root("postfiat.fastlane.exit_claims.v1", &exit_preimage)?,
-        exit_claim_totals: totals(exit_totals),
+        live_object_root,
+        live_object_totals,
+        exit_claim_root,
+        exit_claim_totals,
         pending_fee_burn_totals: state
             .pending_fee_burns
             .iter()
@@ -110,13 +117,14 @@ pub fn build_fastlane_checkpoint(
                 amount_atoms: *amount_atoms,
             })
             .collect(),
-        terminal_root: root("postfiat.fastlane.terminals.v1", &terminal_preimage)?,
+        terminal_root,
         highest_wal_sequence,
         active_policy_hashes: state.policy_snapshots.keys().copied().collect(),
-        imported_deposit_root: root("postfiat.fastlane.deposits.v1", &deposit_preimage)?,
+        imported_deposit_root,
         redeemed_exit_claim_root: root("postfiat.fastlane.redeemed_exits.v1", &redeemed_preimage)?,
         drain_ready: fastlane_checkpoint_drain_ready(state),
         fenced_policy_epochs: state.prepare_fences.keys().copied().collect(),
+        handoff: fastlane_checkpoint_rotation_ready(state).then(|| Box::new(snapshot)),
     };
     checkpoint
         .canonical_bytes()
@@ -138,7 +146,7 @@ pub fn fastlane_checkpoint_drain_ready(state: &FastLaneStateV1) -> bool {
 }
 
 pub fn fastlane_checkpoint_rotation_ready(state: &FastLaneStateV1) -> bool {
-    fastlane_checkpoint_drain_ready(state)
+    (fastlane_checkpoint_drain_ready(state) || !state.reservations.is_empty())
         && state.policy_snapshots.values().all(|policy| {
             state
                 .prepare_fences
@@ -173,7 +181,7 @@ pub fn verify_fastlane_checkpoint_certificate(
             .iter()
             .find(|validator| validator.validator_id == vote.validator_id)
             .ok_or(FastLaneCheckpointError::UnknownValidator)?;
-        if !ml_dsa_65_verify_with_context(
+        if !committee.verify_member_signature(
             &validator.public_key,
             &vote
                 .signing_bytes()
@@ -187,10 +195,75 @@ pub fn verify_fastlane_checkpoint_certificate(
     Ok(first.clone())
 }
 
+pub(crate) fn latest_handoff(ledger: &LedgerState) -> Option<&FastLaneHandoffV1> {
+    ledger
+        .fast_lane_checkpoint_anchors
+        .iter()
+        .rev()
+        .find_map(|cert| cert.votes.first()?.checkpoint.handoff.as_deref())
+}
+
+/// A new handoff may add current-epoch exits and drop spent IDs only.
+/// In particular a successor cannot rewrite an inherited destination or
+/// replace an unpaid claim with a live object of the same value.
+fn validate_handoff(
+    ledger: &LedgerState,
+    checkpoint: &FastLaneCheckpointV1,
+) -> Result<(), FastLaneCheckpointError> {
+    let previous = latest_handoff(ledger);
+    if (previous.is_some() || checkpoint.handoff.is_some())
+        && ledger.fastswap_committees.last().map(|c| &c.domain) != Some(&checkpoint.committee)
+    {
+        return Err(FastLaneCheckpointError::InvalidHandoff);
+    }
+    let Some(snapshot) = checkpoint.handoff.as_deref() else {
+        return Ok(());
+    };
+    let (live, exits) = snapshot_totals(snapshot)?;
+    let spent = ledger
+        .redeemed_fast_lane_exit_claims
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    if live != checkpoint.live_object_totals
+        || exits != checkpoint.exit_claim_totals
+        || snapshot.exit_claims.iter().any(|claim| {
+            spent.contains(&claim.exit_claim_id)
+                || claim.amount_atoms == 0
+                || (claim.committee != checkpoint.committee
+                    && !previous.is_some_and(|prior| prior.contains_claim(claim)))
+        })
+        || previous.is_some_and(|prior| {
+            // A reconfiguration cannot silently unlock inherited objects.
+            prior.reservations.iter().any(|(key, reservation)| {
+                let carried = snapshot
+                    .reservations
+                    .binary_search_by_key(key, |r| r.0)
+                    .is_ok_and(|i| snapshot.reservations[i].1 == *reservation);
+                !carried
+                    && snapshot
+                        .terminals
+                        .binary_search_by_key(&reservation.swap_id, |t| t.swap_id)
+                        .is_err()
+            }) || prior.exit_claims.iter().any(|claim| {
+                !spent.contains(&claim.exit_claim_id) && !snapshot.contains_claim(claim)
+            })
+        })
+    {
+        return Err(FastLaneCheckpointError::InvalidHandoff);
+    }
+    Ok(())
+}
+
 pub fn anchor_fastlane_checkpoint(
     ledger: &mut LedgerState,
     certificate: &FastLaneCheckpointCertificateV1,
 ) -> Result<FastLaneCheckpointV1, FastLaneCheckpointError> {
+    audit_ledger_fixture!(
+        ledger,
+        "anchor_fastlane_checkpoint",
+        anchor_fastlane_checkpoint(ledger, certificate)
+    );
     let certificate_domain = &certificate
         .votes
         .first()
@@ -230,6 +303,8 @@ pub fn anchor_fastlane_checkpoint(
         return Err(FastLaneCheckpointError::CheckpointChainMismatch);
     }
 
+    validate_handoff(ledger, &checkpoint)?;
+
     let mut liabilities = BTreeMap::<FastAssetIdV1, u128>::new();
     for row in checkpoint
         .live_object_totals
@@ -242,6 +317,7 @@ pub fn anchor_fastlane_checkpoint(
     let reserves = ledger
         .fast_lane_reserves
         .iter()
+        .filter(|row| row.amount_atoms != 0 || checkpoint.handoff.is_none())
         .map(|row| (row.asset_id, row.amount_atoms))
         .collect::<BTreeMap<_, _>>();
     if liabilities != reserves {
@@ -259,7 +335,7 @@ pub fn anchor_fastlane_checkpoint(
     for deposit_id in deposits {
         deposit_preimage.extend_from_slice(&deposit_id.0);
     }
-    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.clone();
+    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.to_vec();
     redeemed.sort();
     redeemed.dedup();
     let mut redeemed_preimage = Vec::new();
@@ -313,14 +389,19 @@ fn root(domain: &str, bytes: &[u8]) -> Result<FastSwapOpaqueHashV1, FastLaneChec
     ))
 }
 
-fn append_record(output: &mut Vec<u8>, record: &[u8]) -> Result<(), FastLaneCheckpointError> {
-    let length: u32 = record
-        .len()
-        .try_into()
-        .map_err(|_| FastLaneCheckpointError::Codec)?;
-    output.extend_from_slice(&length.to_be_bytes());
-    output.extend_from_slice(record);
-    Ok(())
+fn snapshot_totals(
+    snapshot: &FastLaneHandoffV1,
+) -> Result<(Vec<FastLaneReserveBalanceV1>, Vec<FastLaneReserveBalanceV1>), FastLaneCheckpointError>
+{
+    let mut live = BTreeMap::new();
+    let mut exits = BTreeMap::new();
+    for object in &snapshot.objects {
+        add_total(&mut live, object.asset_id, u128::from(object.amount_atoms))?;
+    }
+    for claim in &snapshot.exit_claims {
+        add_total(&mut exits, claim.asset_id, u128::from(claim.amount_atoms))?;
+    }
+    Ok((totals(live), totals(exits)))
 }
 
 fn add_total(
@@ -407,6 +488,7 @@ mod tests {
         state.exit_claims.insert(
             claim_id,
             postfiat_types::FastLaneExitClaimV1 {
+                owner_address: None,
                 exit_claim_id: claim_id,
                 committee: committee.domain.clone(),
                 owner_pubkey: vec![94; 32],
@@ -434,29 +516,103 @@ mod tests {
                 .checkpoint_id()
                 .expect("repeat id")
         );
-        let votes = committee
-            .validators
-            .iter()
-            .zip(keys.iter())
-            .take(5)
-            .map(|(validator, key)| {
-                let mut vote = postfiat_types::FastLaneCheckpointVoteV1 {
-                    checkpoint: checkpoint.clone(),
-                    validator_id: validator.validator_id.clone(),
-                    signature: Vec::new(),
-                };
-                vote.signature = ml_dsa_65_sign_with_context(
-                    &key.private_key,
-                    &vote.signing_bytes().expect("bytes"),
-                    FASTLANE_CHECKPOINT_CONTEXT_V1,
-                )
-                .expect("sign");
-                vote
-            })
+        let sign = |checkpoint: &FastLaneCheckpointV1| {
+            let votes = committee
+                .validators
+                .iter()
+                .zip(keys.iter())
+                .take(5)
+                .map(|(validator, key)| {
+                    let mut vote = postfiat_types::FastLaneCheckpointVoteV1 {
+                        checkpoint: checkpoint.clone(),
+                        validator_id: validator.validator_id.clone(),
+                        signature: Vec::new(),
+                    };
+                    vote.signature = ml_dsa_65_sign_with_context(
+                        &key.private_key,
+                        &vote.signing_bytes().expect("bytes"),
+                        FASTLANE_CHECKPOINT_CONTEXT_V1,
+                    )
+                    .expect("sign");
+                    vote
+                })
+                .collect();
+            FastLaneCheckpointCertificateV1 { votes }
+        };
+        let certificate = sign(&checkpoint);
+        let wire = serde_json::to_vec(&certificate).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<FastLaneCheckpointCertificateV1>(&wire).unwrap(),
+            certificate
+        );
+        let mut maximum = checkpoint.clone();
+        maximum.committee.validator_count = 25;
+        maximum.committee.quorum = 17;
+        maximum.committee.chain.chain_id = "x".repeat(4096);
+        for width in [
+            postfiat_crypto_provider::ML_DSA_65_SIGNATURE_BYTES,
+            postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES,
+        ] {
+            let mut qc = FastLaneCheckpointCertificateV1 {
+                votes: (0..25)
+                    .map(|i| postfiat_types::FastLaneCheckpointVoteV1 {
+                        checkpoint: maximum.clone(),
+                        validator_id: format!("{i:0255}"),
+                        signature: vec![1; width],
+                    })
+                    .collect(),
+            };
+            let bytes = qc.state_commitment_bytes().unwrap();
+            assert!(bytes.len() > 128 * 1024 && bytes.len() <= postfiat_types::FASTLANE_QC_BYTES);
+            let tx = postfiat_types::FastLanePrimaryTransactionV1 {
+                operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                    submission_fee: None,
+                    certificate: qc.clone(),
+                },
+            };
+            assert!(tx.canonical_bytes().unwrap().len() <= postfiat_types::FASTLANE_QC_BYTES);
+            qc.votes[0]
+                .signature
+                .resize(postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES + 1, 1);
+            assert!(qc.state_commitment_bytes().is_err());
+        }
+        let mut pages = checkpoint.handoff.clone().unwrap();
+        pages.imported_deposits = (0..17)
+            .map(|n| postfiat_types::FastSwapDepositIdV1([n; 48]))
             .collect();
-        let certificate = FastLaneCheckpointCertificateV1 { votes };
+        let root = pages.page_root().unwrap();
+        let wire = serde_json::to_value(&pages).unwrap();
+        assert_eq!(wire["imported_deposits"].as_array().unwrap().len(), 3);
+        pages.imported_deposits.pop();
+        assert_ne!(pages.page_root().unwrap(), root);
+        pages.imported_deposits.resize(
+            postfiat_types::fastlane_pages::MAX_ROWS + 1,
+            postfiat_types::FastSwapDepositIdV1::ZERO,
+        );
+        assert!(pages.page_root().is_err());
+        let mut legacy = checkpoint.clone();
+        legacy.handoff = None;
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("handoff"));
+        assert_ne!(legacy.checkpoint_id(), checkpoint.checkpoint_id());
+        let mut legacy_ledger = ledger.clone();
+        let legacy_certificate = sign(&legacy);
+        anchor_fastlane_checkpoint(&mut legacy_ledger, &legacy_certificate).unwrap();
+        let mut altered = checkpoint.clone();
+        altered.handoff.as_mut().unwrap().exit_claims[0]
+            .destination_address
+            .push('x');
+        assert!(altered.checkpoint_id().is_err());
+        let mut mismatched = checkpoint.clone();
+        mismatched.exit_claim_totals[0].amount_atoms += 1;
+        let before = ledger.clone();
+        assert_eq!(
+            anchor_fastlane_checkpoint(&mut ledger, &sign(&mismatched)),
+            Err(FastLaneCheckpointError::InvalidHandoff)
+        );
+        assert_eq!(ledger, before);
         let primary = postfiat_types::FastLanePrimaryTransactionV1 {
             operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
                 certificate: certificate.clone(),
             },
         };
@@ -511,13 +667,20 @@ mod tests {
         next_committee.domain.committee_root = next_committee.computed_root().expect("next root");
         assert_eq!(
             crate::fastswap_control::register_fastswap_committee(
-                &mut ledger,
-                next_committee,
-                Some(&certificate),
+                &mut legacy_ledger,
+                next_committee.clone(),
+                Some(&legacy_certificate),
             ),
             Err(crate::fastswap_control::FastSwapControlError::NotDrained),
             "v1 cannot rotate an exit claim without a checkpoint membership proof"
         );
+        crate::fastswap_control::register_fastswap_committee(
+            &mut ledger,
+            next_committee,
+            Some(&certificate),
+        )
+        .expect("anchored records carry the claim without repeating the fee burn");
+        assert_eq!(ledger.fast_lane_reserves[0].amount_atoms, 5);
         let mut tampered = certificate;
         tampered.votes[0].checkpoint.highest_wal_sequence = 1;
         assert_eq!(

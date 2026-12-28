@@ -4,6 +4,9 @@ pragma solidity ^0.8.24;
 import {IMintableEscrowToken, IMintSettlementVerifier, MintController} from "../src/MintController.sol";
 import {ThresholdMintSettlementVerifier} from "../src/ThresholdMintSettlementVerifier.sol";
 
+import {PFTLUniswapPrimaryMarketV2Test} from "./PFTLUniswapPrimaryMarketV2.t.sol";
+import {PFTLUniswapHandoffControllerTest} from "./PFTLUniswapHandoffController.t.sol";
+
 interface OfficialForkVm {
     function createSelectFork(string calldata url, uint256 blockNumber) external returns (uint256);
     function envString(string calldata key) external returns (string memory);
@@ -31,6 +34,22 @@ contract PFTLUniswapOfficialForkTest {
         _assertCode(UNIVERSAL_ROUTER, "UniversalRouter");
         _assertCode(PERMIT2, "Permit2");
         _assertCode(STATE_VIEW, "StateView");
+    }
+
+    // Isolated fixtures only. Neither receipt mock qualifies as a live proof.
+    function testCancellationControllersOnPinnedFork() public {
+        _selectOfficialFork();
+        _assertCode(POOL_MANAGER, "PoolManager");
+        PFTLUniswapPrimaryMarketV2Test primary = new PFTLUniswapPrimaryMarketV2Test();
+        PFTLUniswapHandoffControllerTest handoff = new PFTLUniswapHandoffControllerTest();
+        primary.setUp();
+        handoff.setUp();
+        (address market, bytes32 marketPin) = primary.runtimePin();
+        (address bridge, bytes32 bridgePin) = handoff.runtimePin();
+        require(market.code.length > 0 && bridge.code.length > 0 && marketPin != bridgePin);
+        primary.testExpiredPacketCancellationSharesTheMintReplayFence();
+        handoff.testExpiredCancellationAndConsumeAreMutuallyExclusive();
+        require(market.codehash == marketPin && bridge.codehash == bridgePin, "controller code changed");
     }
 
     function testThresholdMintSettlementCertificateOnPinnedMainnetFork() public {
@@ -94,6 +113,7 @@ contract PFTLUniswapOfficialForkTest {
             vm.createSelectFork(rpc_url, FORK_BLOCK);
         }
 
+        require(block.number == FORK_BLOCK, "official fork must use pinned block");
         require(block.chainid == MAINNET_CHAIN_ID, "official fork must use Ethereum mainnet chain id");
     }
 

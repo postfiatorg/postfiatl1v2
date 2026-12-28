@@ -481,12 +481,34 @@ fn external_lane_export_witness_cost_inputs() {
 /// and still proves the export; a changed time no longer hashes to it.
 #[test]
 fn external_lane_export_proof_on_a_block_clock_chain() {
-    let chain = lane_chain_with_genesis("export-proof-clock", 86_400, Some(EXPORT_ROOT_HEIGHT), 4, |genesis| {
-        genesis.external_lanes.as_mut().expect("lanes")[0].policy.exports_enabled = true;
-        genesis.external_lane_export_root_activation_height = Some(EXPORT_ROOT_HEIGHT);
-        genesis.block_clock_activation_height = Some(EXPORT_ROOT_HEIGHT);
-    });
-    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 100_000, 1), "release");
+    export_proof_with_clock(None);
+}
+
+#[test]
+fn external_lane_export_proof_uses_the_genesis_compact_schedule() {
+    export_proof_with_clock(Some(EXPORT_ROOT_HEIGHT));
+}
+
+fn export_proof_with_clock(compact: Option<u64>) {
+    let chain = lane_chain_with_genesis(
+        "export-proof-clock",
+        86_400,
+        Some(EXPORT_ROOT_HEIGHT),
+        4,
+        |genesis| {
+            genesis.external_lanes.as_mut().expect("lanes")[0]
+                .policy
+                .exports_enabled = true;
+            genesis.external_lane_export_root_activation_height = Some(EXPORT_ROOT_HEIGHT);
+            genesis.block_clock_activation_height = Some(EXPORT_ROOT_HEIGHT);
+            genesis.compact_vote_activation_height = compact;
+        },
+    );
+    let receipt = admit_and_apply(
+        &chain,
+        &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 100_000, 1),
+        "release",
+    );
     assert!(receipt.accepted, "{receipt:?}");
     let prior = header_at(&chain, tip_height(&chain)).block_hash;
     let faucet = read_transfer_key_file(&chain.data_dir, None).expect("faucet key");

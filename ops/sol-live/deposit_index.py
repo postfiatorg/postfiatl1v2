@@ -10,11 +10,14 @@ sys.path.insert(0, str(ROOT / "tools/pfusdc-sol-relay"))
 from source import base58, deposit_location
 
 
+RECEIPT_TAGS = ("PFSOLRC1", "PFSOLRC2")
+
+
 def deposits_at(state, url, vault, slot, events):
     receipts = {
         bytes(Pubkey.from_string(e["address"])).hex()
         for e in events
-        if e["tag"] == "PFSOLRC1"
+        if e["tag"] in RECEIPT_TAGS
     }
     if not receipts:
         return []

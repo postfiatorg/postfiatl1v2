@@ -169,7 +169,7 @@
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
                     false,
-                    Some(listener),
+                    &mut Some(listener),
                     &stop,
                 )
             }));
@@ -343,7 +343,7 @@
                 header.block_time_ms,
                 header
                     .certificate
-                    .votes
+                    .votes.legacy().unwrap()
                     .iter()
                     .map(|vote| vote.validator.as_str())
                     .collect::<Vec<_>>(),
@@ -588,7 +588,7 @@
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
                 false,
-                Some(listener),
+                &mut Some(listener),
                 &serve_stop,
             );
         });

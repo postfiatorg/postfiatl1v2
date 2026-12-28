@@ -1,3 +1,4 @@
+import { confirmWalletQuote } from '../lib/quote-review.js';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
@@ -45,16 +46,8 @@ function assetBalance(result, assetId) {
   return String(row?.balance ?? row?.amount ?? 0);
 }
 
-function requireAccepted(result, label) {
-  if (result?.receipt?.accepted !== true) {
-    const detail = result?.receipt?.message || result?.receipt?.code || 'finality was not confirmed';
-    throw new Error(`${label} was not confirmed: ${detail}`);
-  }
-  return result;
-}
-
 function transactionId(result) {
-  return result?.txId || result?.receipt?.tx_id || 'finalized';
+  return result.txId;
 }
 
 function shortTx(value) {
@@ -230,7 +223,7 @@ export default function NavcoinPrimaryMarket({
           setPendingReturn(stored);
         }
         if (!stored.job_id) return;
-        const status = await loadNavcoinReturnJob(stored.route_id, stored.job_id);
+        const status = await loadNavcoinReturnJob(stored.route_id, stored.job_id, proxyAuthToken);
         if (stopped) return;
         const next = { ...stored, status: status.status, message: status.message || stored.message };
         setPendingReturn(next);
@@ -284,11 +277,10 @@ export default function NavcoinPrimaryMarket({
   };
 
   const runStep = async (index, operation, label) => {
-    updateStep(index, { state: 'running', detail: 'Requesting fee quote and local signature…' });
-    const result = requireAccepted(
-      await txBuilder.sendAssetTransfer(backupJson, address, { operation }),
-      label,
-    );
+    updateStep(index, { state: 'running', detail: `Review ${label} and its network fee…` });
+    const reviewedQuote = confirmWalletQuote(await txBuilder.quoteAsset(address, operation));
+    const result = await txBuilder.sendAssetTransfer(backupJson, address, { operation, reviewedQuote });
+    await txBuilder.requireAccepted('asset', result);
     updateStep(index, { state: 'done', detail: shortTx(transactionId(result)), txId: transactionId(result) });
     return result;
   };
@@ -423,6 +415,7 @@ export default function NavcoinPrimaryMarket({
           updateStep(3, { state: 'running', detail: `Packet ${truncateMiddle(issueOperations.packetHash, 8)} finalized; enqueueing durable relay…` });
           const expectedBalance = wrappedBalanceBefore + BigInt(amountAtoms);
           const relayResult = await waitForNavcoinExportJob(fresh.route.route_id, exportRelayJob.job_id, {
+            proxyAuthToken,
             onStatus: status => updateStep(3, {
               state: 'running',
               detail: status.message || `Durable relay · ${String(status.status || 'queued').replaceAll('_', ' ')}`,
@@ -502,6 +495,7 @@ export default function NavcoinPrimaryMarket({
           updateStep(1, { state: 'done', detail: `Durable job ${truncateMiddle(job.job_id, 8)}` });
           updateStep(2, { state: 'running', detail: job.message || 'Waiting for Ethereum finality…' });
           const returnResult = await waitForNavcoinReturnJob(fresh.route.route_id, job.job_id, {
+            proxyAuthToken,
             onStatus: status => {
               const stage = ['proving_ethereum_receipt', 'submitting_pftl_import'].includes(status.status) ? 3 : 2;
               updateStep(stage, { state: 'running', detail: status.message || String(status.status).replaceAll('_', ' ') });
@@ -575,7 +569,7 @@ export default function NavcoinPrimaryMarket({
     } catch (error) {
       if (issueOperations && reserved && !released && !exported) {
         try {
-          await txBuilder.sendAssetTransfer(backupJson, address, { operation: issueOperations.release });
+          await runStep(2, issueOperations.release, 'Reservation release');
           released = true;
         } catch (_) {
           // Surface the recovery requirement below. Never imply cleanup succeeded.

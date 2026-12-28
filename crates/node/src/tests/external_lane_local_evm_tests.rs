@@ -58,6 +58,7 @@ fn local_evm_lock_checkpoint_release_and_replay_refusal() {
     let operation = out.join("operation.json");
     let submitter = read_transfer_key_file(&chain.data_dir,None).unwrap().address;
     build_external_lane_lock_proof(ExternalLaneLockProofOptions {
+            finality_file: None,
         data_dir:chain.data_dir.clone(), lane_id:"base-erc20".into(), base_rpc:url.into(), transaction_hash:tx.into(),
         certificate_file:certificate, submitter, log_index:None, operation_file:operation.clone(),
     }).expect("prove real EVM receipt");

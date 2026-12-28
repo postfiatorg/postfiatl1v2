@@ -46,8 +46,23 @@ def main() -> None:
                 + (f" (sources of: {', '.join(users)})" if users else "")
             )
 
-    if len(systems) != 9:
-        raise SystemExit("proof inventory must classify exactly nine proof systems")
+    if len(systems) != 10:
+        raise SystemExit("proof inventory must classify exactly ten proof systems")
+    beacon = systems["Ethereum mainnet Beacon header updater"]
+    if (
+        beacon["proof_system_id"] != "sp1-ethereum-mainnet-beacon-v1"
+        or beacon["domain"] != "postfiat.ethereum.mainnet.beacon.v1"
+        or [(field["name"], field["bytes"]) for field in beacon["public_values"]]
+        != [
+            ("prior_slot", 8), ("prior_beacon_root", 32), ("prior_sync_committee_root", 32),
+            ("slot", 8), ("beacon_root", 32), ("sync_committee_root", 32),
+            ("block_number", 8), ("state_root", 32), ("receipts_root", 32), ("parent_hash", 32),
+        ]
+        or any(not field.get("binding") for field in beacon["public_values"])
+        or any(path not in document["source_hashes"] for path in beacon["sources"])
+    ):
+        raise SystemExit("Ethereum Beacon header journal or source inventory mismatch")
+
     expected_layouts = {
         "AssetOrchard swap": (28, "ASSET_ORCHARD_PUBLIC_INSTANCE_LEN: usize = 28"),
         "AssetOrchard private egress": (
@@ -69,6 +84,20 @@ def main() -> None:
             raise SystemExit(f"{name}: every public field needs a name and binding")
         if source_marker not in orchard_source:
             raise SystemExit(f"{name}: source length marker missing")
+
+    swap = systems["AssetOrchard swap"]
+    split = swap["split_proof_pair"]
+    extra = split["additional_instance"]
+    split_source = "crates/privacy_orchard/src/split_swap.rs"
+    if (
+        split_source not in document["source_hashes"]
+        or split["circuit_id"] != "asset_orchard.swap.split.v1"
+        or split["public_instance_length_per_proof"] != swap["public_instance_length"] + 1
+        or extra["index"] != swap["public_instance_length"]
+        or extra["name"] != "shared_swap_values"
+        or not extra["binding"]
+    ):
+        raise SystemExit("AssetOrchard split proof pair: shared binding layout mismatch")
 
     if "Groth16Verifier::verify(" not in (
         ROOT / "crates/execution/src/nav_sp1_verifier.rs"
@@ -210,11 +239,17 @@ def main() -> None:
         encoding="utf-8"
     )
     for marker in (
-        "ethereum_ingress_legacy_public_values_on_anchored_route",
+        "unsupported_vault_bridge_sp1_source_chain",
+        "ethereum_ingress_anchored_public_values_required",
+        "PfUsdcEthereumIngressPublicValuesV1::from_canonical_bytes(",
         "PfUsdcBeaconFinalityStateV1::advance_for_deposit(",
     ):
         if marker not in execution:
             raise SystemExit(f"pfUSDC ingress host marker missing: {marker}")
+
+    for forbidden in ("PfUsdcEthereumIngressPublicValuesLegacyV1", "vault_bridge_deposit_public_values_hash("):
+        if forbidden in execution:
+            raise SystemExit(f"unsafe deposit fallback in execution: {forbidden}")
 
     egress = systems["PFTL bridge finality egress"]
     if (
@@ -281,7 +316,8 @@ def main() -> None:
         ("verify_external_lane_export_witness_v1", lane_guest),
         ("verify_external_lane_checkpoint_witness_v1", lane_guest),
         ("external_lane_export_egress_public_values(lane, packet, &checkpoint)", lane_statement),
-        ("verify_pftl_finality_segment_v1(", lane_statement),
+        ("verify_pftl_finality_segment_at(", lane_statement),
+        ("witness.genesis.compact_vote_activation_height,", lane_statement),
         ("pub fn external_lane_export_egress_public_values(", lane_values),
     ):
         if marker not in source:
@@ -289,6 +325,7 @@ def main() -> None:
 
     public_fields = sum(
         len(system.get("public_instances", system.get("public_values", [])))
+        + int("split_proof_pair" in system)
         + len(system.get("withdrawal_public_values", []))
         + len(system.get("checkpoint_public_values", []))
         for system in systems.values()

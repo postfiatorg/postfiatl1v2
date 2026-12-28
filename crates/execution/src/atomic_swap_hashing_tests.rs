@@ -14,6 +14,8 @@ fn atomic_swap_hash_fixture() -> SignedAtomicSwapTransaction {
             expires_at_height: 99,
             swap_nonce: "dd".repeat(48),
             leg_0: postfiat_types::AtomicSwapLeg {
+                everyday_intent: None,
+                root_authority: None,
                 owner: owner_0.clone(),
                 recipient: owner_1.clone(),
                 issuer: format!("pf{}", "03".repeat(20)),
@@ -23,6 +25,8 @@ fn atomic_swap_hash_fixture() -> SignedAtomicSwapTransaction {
                 fee: 22,
             },
             leg_1: postfiat_types::AtomicSwapLeg {
+                everyday_intent: None,
+                root_authority: None,
                 owner: owner_1.clone(),
                 recipient: owner_0.clone(),
                 issuer: format!("pf{}", "04".repeat(20)),
@@ -33,12 +37,14 @@ fn atomic_swap_hash_fixture() -> SignedAtomicSwapTransaction {
             },
         },
         authorization_0: postfiat_types::AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: "ML-DSA-65".to_string(),
             public_key_hex: "aa".to_string(),
             signature_hex: "bb".to_string(),
         },
         authorization_1: postfiat_types::AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: "ML-DSA-65".to_string(),
             public_key_hex: "cc".to_string(),
@@ -196,11 +202,12 @@ fn atomic_swap_tx_id_covers_every_envelope_and_authorization_field() {
 
 #[test]
 fn atomic_swap_both_parties_sign_the_identical_whole_trade_preimage() {
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let key_0 = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[0x31; 32]);
     let key_1 = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[0x32; 32]);
     let mut transaction = atomic_swap_hash_fixture();
-    transaction.unsigned.leg_0.owner = address_from_public_key(&key_0.public_key);
-    transaction.unsigned.leg_0.recipient = address_from_public_key(&key_1.public_key);
+    transaction.unsigned.leg_0.owner = fixture_address(&key_0.public_key);
+    transaction.unsigned.leg_0.recipient = fixture_address(&key_1.public_key);
     transaction.unsigned.leg_1.owner = transaction.unsigned.leg_0.recipient.clone();
     transaction.unsigned.leg_1.recipient = transaction.unsigned.leg_0.owner.clone();
     transaction.authorization_0.owner = transaction.unsigned.leg_0.owner.clone();

@@ -178,9 +178,48 @@ def consumeInputs
         let (rem', restVal, _) ← consumeInputs rem rest owner (some asset)
         .ok (rem', obj.value + restVal, asset)
 
+/-- Pruning raises the global floor past each retired input. The same maximum
+    over retained inputs is local to the new object's ID. As elsewhere in this
+    model, Nat represents the non-overflowing path of Rust checked arithmetic. -/
+def aboveInputs (floor : Nat) : List OwnedObjectRef → Nat
+  | [] => floor
+  | i :: rest => max (i.version + 1) (aboveInputs floor rest)
+
+theorem aboveInputs_strict {i : OwnedObjectRef} {inputs : List OwnedObjectRef}
+    (floor : Nat) (h : i ∈ inputs) : i.version < aboveInputs floor inputs := by
+  induction inputs with
+  | nil => cases h
+  | cons j rest ih =>
+    rw [aboveInputs]
+    rcases List.mem_cons.mp h with rfl | hm
+    · exact Nat.le_max_left _ _
+    · exact Nat.lt_of_lt_of_le (ih hm) (Nat.le_max_right _ _)
+
+/-- `fastpay_object_mint_version` in owned_transfer.rs. -/
+def mintVersion (s : LedgerState) (id : ObjectId) : Nat :=
+  match s.mintFloor with
+  | none => 1
+  | some floor => aboveInputs floor ((s.fences.flatMap (·.inputs)).filter (·.id == id))
+
+theorem mintVersion_above_retained {s : LedgerState} {floor : Nat}
+    (active : s.mintFloor = some floor) {i : OwnedObjectRef}
+    (h : i ∈ s.fences.flatMap (·.inputs)) : i.version < mintVersion s i.id := by
+  rw [mintVersion, active]
+  exact aboveInputs_strict _ (List.mem_filter.mpr ⟨h, by simp⟩)
+
+theorem mintVersion_above_retired {s : LedgerState} {floor : Nat}
+    {retired : List OwnedObjectRef} (hfloor : s.mintFloor = some (aboveInputs floor retired))
+    {i : OwnedObjectRef} (h : i ∈ retired) (id : ObjectId) : i.version < mintVersion s id := by
+  have bound (n : Nat) (xs : List OwnedObjectRef) : n ≤ aboveInputs n xs := by
+    induction xs with
+    | nil => exact Nat.le_refl _
+    | cons j rest ih => exact Nat.le_trans ih (Nat.le_max_right _ _)
+  rw [mintVersion, hfloor]
+  exact Nat.lt_of_lt_of_le (aboveInputs_strict floor h) (bound _ _)
+
 /-- Build validated output objects for a transfer, rejecting zero values,
     mixed assets, and output ID collisions (`owned_transfer.rs`). -/
-def buildOutputsAux
+def buildOutputsAux (versionFor : ObjectId → Nat)
     (ctx : VerificationContext)
     (existingIds : List ObjectId)
     (owner : OwnerId)
@@ -198,8 +237,8 @@ def buildOutputsAux
       if existingIds.contains oid || seenOutIds.contains oid then
         .error .duplicateOutput
       else do
-        let tail ← buildOutputsAux ctx existingIds owner nonce asset (idx + 1) (oid :: seenOutIds) rest
-        .ok ({ id := oid, version := 1, owner := spec.owner, value := spec.value, asset := spec.asset } :: tail)
+        let tail ← buildOutputsAux versionFor ctx existingIds owner nonce asset (idx + 1) (oid :: seenOutIds) rest
+        .ok ({ id := oid, version := versionFor oid, owner := spec.owner, value := spec.value, asset := spec.asset } :: tail)
 
 /-- Advance the version of each input object in place by `+1`
     (`owned_transfer_recovery.rs`). -/
@@ -236,7 +275,7 @@ def wrapToOwned
     ensureOwnedObjectCapacity s.ownedObjects.length 0 1 ctx.maxOwnedObjects
     let accounts' ← debitAccount s.accounts fromAddr amount
     let obj : OwnedObject :=
-      { id := objectId, version := 1, owner := owner, value := amount, asset := asset }
+      { id := objectId, version := mintVersion s objectId, owner := owner, value := amount, asset := asset }
     .ok ({ s with accounts := accounts', ownedObjects := s.ownedObjects ++ [obj] }, obj)
 
 /-- `apply_owned_transfer` (`owned_transfer.rs`). -/
@@ -255,7 +294,7 @@ def applyOwnedTransfer
     ensureOwnedObjectCapacity s.ownedObjects.length inputs.length outputs.length ctx.maxOwnedObjects
     let (rem, inputValue, asset) ← consumeInputs s.ownedObjects inputs owner none
     let existingIds := s.ownedObjects.map (·.id)
-    let created ← buildOutputsAux ctx existingIds owner nonce asset 0 [] outputs
+    let created ← buildOutputsAux (mintVersion s) ctx existingIds owner nonce asset 0 [] outputs
     let outputValue := sumOutputs outputs
     if outputValue + fee != inputValue then .error .notConserved
     else
@@ -290,7 +329,7 @@ def applyOwnedUnwrap
           let spec : OwnedOutputSpec := { owner := owner, value := change, asset := asset }
           let cid := ctx.deriveOutputId owner nonce 0 spec
           if existingIds.contains cid then .error .duplicateOutput
-          else .ok (some { id := cid, version := 1, owner := owner, value := change, asset := asset })
+          else .ok (some { id := cid, version := mintVersion s cid, owner := owner, value := change, asset := asset })
         else .ok none
       let accounts' := creditAccount s.accounts toAddr amount
       let owned' := match changeObj with
@@ -570,6 +609,39 @@ def recordRecoveryRevealFixed
             revealedAtHeight  := currentHeight
             certificate       := cert }
         .ok ({ s with reveals := s.reveals ++ [reveal] }, reveal)
+
+/-- Additional admission rules for record_fastpay_recovery_reveal_v2_with_pricing.
+    Error precedence and signature work are abstracted away. -/
+def currentInputs (s : LedgerState) (cert : FastPayCertificateV3) : Bool :=
+  cert.order.inputs.all fun i =>
+    s.ownedObjects.any fun o => o.id == i.id && o.version == i.version
+
+def duplicateReveal (s : LedgerState) (cert : FastPayCertificateV3) : Bool :=
+  s.reveals.any fun r =>
+    r.lockId == cert.order.lockId && r.orderDigest == orderDigest cert.order
+
+def recordRecoveryRevealWithRules (pricing : Bool) (s : LedgerState)
+    (cert : FastPayCertificateV3) (ctx : VerificationContext) (height : Nat) :
+    Except OwnedTransferError (LedgerState × RecoveryRevealV1) :=
+  if s.mintFloor.isSome && !currentInputs s cert then .error .versionMismatch
+  else if pricing && duplicateReveal s cert then .error .invalidRecovery
+  else recordRecoveryRevealFixed s cert ctx height
+
+theorem admitted_reveal_guards {pricing : Bool} {s : LedgerState}
+    {cert : FastPayCertificateV3} {ctx : VerificationContext} {height : Nat} {result}
+    (h : recordRecoveryRevealWithRules pricing s cert ctx height = .ok result) :
+    (s.mintFloor.isSome → currentInputs s cert) ∧
+    (pricing → duplicateReveal s cert = false) ∧
+    recordRecoveryRevealFixed s cert ctx height = .ok result := by
+  unfold recordRecoveryRevealWithRules at h
+  split at h
+  · cases h
+  next input =>
+    split at h
+    · cases h
+    next fresh =>
+      simp at input fresh
+      exact ⟨input, fresh, h⟩
 
 /-- Model of `execute_fastpay_recovery_decision_v2`:
     1. Authenticates the request (recovery fields, owner signature) before any lookup.

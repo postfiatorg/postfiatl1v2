@@ -1,4 +1,4 @@
-//! User-owned PFSH02 wallet. No networking or validator-side key handling.
+//! User-owned PFSH03 wallet. No networking or validator-side key handling.
 pub mod keys;
 pub mod storage;
 pub mod tree;

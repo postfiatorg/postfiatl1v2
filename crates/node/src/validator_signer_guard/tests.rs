@@ -1,6 +1,6 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::Barrier;
 
 struct Directory(PathBuf);
 impl Directory {
@@ -111,34 +111,97 @@ fn guard_persists_before_signing_and_refuses_conflict_after_restart() {
 }
 
 #[test]
-fn guard_serializes_conflicting_concurrent_requests() {
+fn waiter_past_poison_check_refuses_after_writer_sync_failure() {
+    for lanes in [false, true] {
+        let dir = Directory::new();
+        let guard = dir.open(true);
+        std::thread::scope(|scope| {
+            let (ready, queued) = std::sync::mpsc::sync_channel(0);
+            let (release, resume) = std::sync::mpsc::sync_channel(0);
+            let shared = &guard;
+            let waiter = scope.spawn(move || {
+                faults::BEFORE_LOCK.set(Some(Box::new(move || {
+                    ready.send(()).unwrap();
+                    resume
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                })));
+                if lanes {
+                    shared.lanes().map(drop)
+                } else {
+                    shared.consensus().map(drop)
+                }
+            });
+            queued
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            faults::FAIL_SYNC.set(true);
+            let failure = if lanes {
+                let order = fastpay_rule::order("waiter", 1, "alice");
+                guard.reserve_fastpay(
+                    &public(),
+                    postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                    &postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                    Some(&serde_json::to_string(&order).unwrap()),
+                )
+            } else {
+                guard.reserve(
+                    &public(),
+                    CONSENSUS_V2_VOTE_CONTEXT,
+                    &bytes(&vote(1, 0, ConsensusV2Phase::Prepare)),
+                )
+            };
+            faults::FAIL_SYNC.set(false);
+            assert!(failure
+                .unwrap_err()
+                .to_string()
+                .contains("injected sync failure"));
+            release.send(()).unwrap();
+            assert_eq!(
+                waiter.join().unwrap().unwrap_err().to_string(),
+                unavailable().to_string()
+            );
+            assert_eq!(guard.consensus().is_ok(), lanes);
+            assert_eq!(guard.lanes().is_ok(), !lanes);
+        });
+    }
+}
+
+#[test]
+fn guard_resolves_concurrent_conflicts_and_reopens_with_only_the_winner() {
     let d = Directory::new();
-    let shared = Arc::new(Mutex::new(d.open(true)));
-    let barrier = Arc::new(Barrier::new(2));
-    let handles: Vec<_> = (0..2)
-        .map(|i| {
-            let shared = shared.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                let mut v = vote(1, 0, ConsensusV2Phase::Prepare);
-                v.domain.committee_root = if i == 0 { "b" } else { "c" }.repeat(96);
+    let guard = d.open(true);
+    let votes = ["b", "c"].map(|root| {
+        let mut v = vote(1, 0, ConsensusV2Phase::Prepare);
+        v.domain.committee_root = root.repeat(96);
+        bytes(&v)
+    });
+    let barrier = Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let guard = &guard;
+        let barrier = &barrier;
+        let threads = votes.each_ref().map(|message| {
+            scope.spawn(move || {
+                // Only the guard itself may serialize these reservations.
                 barrier.wait();
-                shared
-                    .lock()
-                    .unwrap()
-                    .reserve(&public(), CONSENSUS_V2_VOTE_CONTEXT, &bytes(&v))
-                    .is_ok()
+                reserve_code(guard, CONSENSUS_V2_VOTE_CONTEXT, message)
             })
-        })
-        .collect();
-    assert_eq!(
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .filter(|v| *v)
-            .count(),
-        1
-    );
+        });
+        threads.map(|thread| thread.join().unwrap())
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    drop(guard);
+
+    let reopened = d.open(false);
+    for (message, result) in votes.iter().zip(results) {
+        if let Err(error) = &result {
+            assert!(error.contains("validator_signer_double_sign"), "{error}");
+        }
+        assert_eq!(
+            reserve_code(&reopened, CONSENSUS_V2_VOTE_CONTEXT, message),
+            result
+        );
+    }
 }
 
 #[test]
@@ -302,7 +365,7 @@ fn decoder_uses_outer_round_with_nested_qc_and_both_optional_roots() {
         valid_qc: Some(qc.clone()),
         timeout_certificate_id: Some("b".repeat(96)),
         proposer: v.validator.clone(),
-        signature: v.signature.clone(),
+        signature: v.signature.clone().into(),
     };
     let slot = decode_slot(
         &public(),
@@ -622,26 +685,33 @@ fn guard_refuses_a_vote_below_a_round_another_phase_signed() {
         let error = reserve_code(&guard, context, &message).unwrap_err();
         assert!(error.contains("validator_signer_stale_round"), "{error}");
     }
-    // The same round and later rounds still sign in every phase.
-    reserve_code(
-        &guard,
-        CONSENSUS_V2_VOTE_CONTEXT,
-        &vote_bytes(7, 4, ConsensusV2Phase::Prepare),
-    )
-    .unwrap();
-    reserve_code(
-        &guard,
-        CONSENSUS_V2_VOTE_CONTEXT,
-        &vote_bytes(7, 4, ConsensusV2Phase::Precommit),
-    )
-    .unwrap();
+    // Atomic view abort: after a durable timeout at (7, 4), fresh same-round
+    // prepare and precommit votes are refused even across a signer restart.
+    for phase in [ConsensusV2Phase::Prepare, ConsensusV2Phase::Precommit] {
+        let error =
+            reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &vote_bytes(7, 4, phase)).unwrap_err();
+        assert!(error.contains("validator_signer_stale_round"), "{error}");
+    }
+    // Later rounds still sign in forward phase order: prepare -> precommit -> timeout.
     reserve_code(
         &guard,
         CONSENSUS_V2_VOTE_CONTEXT,
         &vote_bytes(7, 5, ConsensusV2Phase::Prepare),
     )
     .unwrap();
-    // Precommit at (7,4) is now below prepare at (7,5) for a new request.
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &vote_bytes(7, 5, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(7, 5, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+    // Timeout at (7,4) is now below (7,5) for a new request.
     let error = reserve_code(
         &guard,
         CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
@@ -649,6 +719,84 @@ fn guard_refuses_a_vote_below_a_round_another_phase_signed() {
     )
     .unwrap_err();
     assert!(error.contains("validator_signer_stale_round"), "{error}");
+}
+
+/// Atomic view abort and in-view phase order (`prepare < precommit < timeout`)
+/// are enforced by the signer across restarts for both timeout phases, while
+/// preserving forward progression and idempotent retries of already-authorized
+/// same-round messages.
+#[test]
+fn guard_enforces_atomic_view_abort_and_phase_order_across_restarts() {
+    let vote_bytes = |h, v, phase| bytes(&vote(h, v, phase));
+
+    // 1. Precommit-phase timeout at (9, 0) blocks fresh prepare(9, 0) and precommit(9, 0) after restart.
+    let d1 = Directory::new();
+    let guard = d1.open(true);
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(9, 0, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+    drop(guard);
+    let guard = d1.open(false);
+    for phase in [ConsensusV2Phase::Prepare, ConsensusV2Phase::Precommit] {
+        let error =
+            reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &vote_bytes(9, 0, phase)).unwrap_err();
+        assert!(error.contains("validator_signer_stale_round"), "{error}");
+    }
+
+    // 2. Precommit at (9, 0) blocks a first prepare(9, 0) after restart, while timeout(9, 0) remains allowed.
+    let d2 = Directory::new();
+    let guard = d2.open(true);
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &vote_bytes(9, 0, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+    drop(guard);
+    let guard = d2.open(false);
+    let error = reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &vote_bytes(9, 0, ConsensusV2Phase::Prepare),
+    )
+    .unwrap_err();
+    assert!(error.contains("validator_signer_stale_round"), "{error}");
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(9, 0, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+
+    // 3. Forward progression prepare -> precommit -> timeout preserves idempotent retries
+    //    of the exact already-authorized messages while rejecting equivocation.
+    let d3 = Directory::new();
+    let guard = d3.open(true);
+    let prepare_msg = vote_bytes(9, 1, ConsensusV2Phase::Prepare);
+    let precommit_msg = vote_bytes(9, 1, ConsensusV2Phase::Precommit);
+    let timeout_msg = timeout_bytes(9, 1, ConsensusV2Phase::Precommit);
+    reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &prepare_msg).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &precommit_msg).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &timeout_msg).unwrap();
+    drop(guard);
+    let guard = d3.open(false);
+    // Exact retries of already-authorized same-round messages still succeed.
+    reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &prepare_msg).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &precommit_msg).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &timeout_msg).unwrap();
+    // A different prepare message at the same already-signed slot is refused as double-sign.
+    let mut conflicting_prepare = vote(9, 1, ConsensusV2Phase::Prepare);
+    conflicting_prepare.domain.committee_root = "c".repeat(96);
+    let error = reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&conflicting_prepare),
+    )
+    .unwrap_err();
+    assert!(error.contains("validator_signer_double_sign"), "{error}");
 }
 
 /// The node signs one timeout vote per round (`highest_timeout_round >=
@@ -1297,6 +1445,7 @@ pub(super) mod fastpay_rule {
         let mut order = types::OwnedTransferOrderV3 {
             domain: domain_v3(),
             recovery: types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 1,
                 lock_id: String::new(),
@@ -1330,6 +1479,33 @@ pub(super) mod fastpay_rule {
                 Some(&serde_json::to_string(order).unwrap()),
             )
             .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn fastpay_refuses_emergency_signing_key() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let scheme = types::validator_profile::EMERGENCY;
+        let key = ValidatorPublicKey {
+            algorithm_id: scheme.algorithm_id().into(),
+            public_key_hex: "ab".repeat(scheme.public_key_len()),
+            ..public()
+        };
+        let order = order("obj-1", 1, "alice");
+        let error = guard
+            .reserve_fastpay(
+                &key,
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                &postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                Some(&serde_json::to_string(&order).unwrap()),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("validator_signer_scheme_refused"),
+            "{error}"
+        );
     }
 
     fn ack(lock_id: &str, order_digest: &str, certificate: char) -> types::FastPayApplyAckV1 {
@@ -1957,6 +2133,84 @@ pub(super) mod fastpay_rule {
         let err = vote(&reopened, &order_d_other_committee).unwrap_err();
         assert!(err.contains("validator_signer_double_sign"), "{err}");
     }
+
+    #[test]
+    fn root_profile_signer_guard_allows_up_to_64_inputs_and_refuses_65() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let root_public = ValidatorPublicKey {
+            node_id: "validator-0".into(),
+            algorithm_id: types::validator_profile::ACTIVE.algorithm_id().into(),
+            public_key_hex: "cd".repeat(types::validator_profile::ACTIVE.public_key_len()),
+        };
+        let make_order = |tag: &str, count: usize| {
+            let mut o = order("unused", 1, "alice");
+            #[cfg(feature = "new-devnet-accounts")]
+            {
+                o.recovery.owner_key_epoch = Some(1);
+            }
+            o.inputs = (0..count)
+                .map(|index| types::OwnedObjectRef {
+                    id: format!("obj-{tag}-{index}"),
+                    version: 1,
+                })
+                .collect();
+            o.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&o);
+            o
+        };
+        let vote_root = |o: &types::OwnedTransferOrderV3| -> Result<(), String> {
+            let bytes = postfiat_execution::owned_transfer_v3_signing_bytes(o);
+            let payload = serde_json::to_string(o).unwrap();
+            guard
+                .reserve_fastpay(
+                    &root_public,
+                    postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                    &bytes,
+                    Some(&payload),
+                )
+                .map_err(|error| error.to_string())
+        };
+        let attest_root = |o: &types::OwnedTransferOrderV3| -> Result<(), String> {
+            let attestation = types::FastPayCancelAttestationV1 {
+                schema: types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
+                domain: o.domain.clone(),
+                committee_epoch: 1,
+                lock_id: o.recovery.lock_id.clone(),
+                inputs: o.inputs.clone(),
+                validator_id: root_public.node_id.clone(),
+                signature_hex: String::new(),
+            };
+            let bytes = attestation.signing_bytes().unwrap();
+            let payload = serde_json::to_string(&attestation).unwrap();
+            guard
+                .reserve_fastpay(
+                    &root_public,
+                    types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+                    &bytes,
+                    Some(&payload),
+                )
+                .map_err(|error| error.to_string())
+        };
+
+        // 16, 17, and 64 inputs succeed for both order votes and cancel attestations.
+        for count in [16usize, 17, types::FASTPAY_COMPACT_INPUT_CAP] {
+            let order_vote = make_order(&format!("ord-{count}"), count);
+            vote_root(&order_vote).unwrap_or_else(|e| panic!("order vote {count} inputs: {e}"));
+            let order_cancel = make_order(&format!("cancel-{count}"), count);
+            attest_root(&order_cancel)
+                .unwrap_or_else(|e| panic!("cancel attestation {count} inputs: {e}"));
+        }
+
+        // 65 inputs is refused for both order votes and cancel attestations without writing WAL entries.
+        let before = guard.fastpay_entries();
+        let over_order = make_order("ord-65", types::FASTPAY_COMPACT_INPUT_CAP + 1);
+        let err = vote_root(&over_order).unwrap_err();
+        assert!(err.contains("validator_signer_message_invalid"), "{err}");
+        let over_cancel = make_order("cancel-65", types::FASTPAY_COMPACT_INPUT_CAP + 1);
+        let err = attest_root(&over_cancel).unwrap_err();
+        assert!(err.contains("validator_signer_message_invalid"), "{err}");
+        assert_eq!(guard.fastpay_entries(), before);
+    }
 }
 
 /// A key that voted on FastPay before it moved: the node's lock table is
@@ -2472,6 +2726,7 @@ mod fastswap_rule {
             exit_id: FastLaneExitIdV1([6; 48]),
             consumed: vec![object(5, 1)],
             claim: FastLaneExitClaimV1 {
+                owner_address: None,
                 exit_claim_id: FastSwapExitClaimIdV1([6; 48]),
                 committee: domain(),
                 owner_pubkey: vec![1, 2, 3],
@@ -2525,6 +2780,7 @@ mod fastswap_rule {
                 redeemed_exit_claim_root: FastSwapOpaqueHashV1([0; 48]),
                 drain_ready: false,
                 fenced_policy_epochs: Vec::new(),
+                handoff: None,
             },
             validator_id: "validator-0".into(),
             signature: Vec::new(),

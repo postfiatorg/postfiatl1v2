@@ -8,7 +8,28 @@ fn setup_two_asset_ingress_fixture(
         String,
         String,
     ) {
-        setup_two_asset_ingress_fixture_with_genesis(prefix, None)
+        setup_two_asset_ingress_fixture_on_genesis(
+            prefix, Some(pre_cutover_orchard_genesis("postfiat-local", 1)),
+        )
+    }
+
+    // Recreate the pre-cutover genesis explicitly for tests of historical
+    // receipts and amendments. New chain initialization now enables both gates.
+    fn pre_cutover_orchard_genesis(chain_id: &str, validators: u32) -> Genesis {
+        let mut genesis = Genesis::for_new_chain(chain_id, validators);
+        genesis.fee_schedule_v1_activation_height = None;
+        genesis.orchard_ingress_binding_v1_activation_height = None;
+        genesis.asset_orchard_sound_circuits_v1_activation_height = None;
+        genesis.orchard_resource_limits_v1 = false;
+        genesis.inbound_proof_height = None;
+        genesis.nav_authentication_height = None;
+        genesis
+    }
+
+    fn legacy_deposit_genesis(chain_id: &str) -> Genesis {
+        let mut genesis = pre_cutover_orchard_genesis(chain_id, 1);
+        genesis.orchard_deposit_binding_v1_activation_height = None;
+        genesis
     }
 
     fn setup_two_asset_ingress_fixture_with_genesis(
@@ -22,11 +43,31 @@ fn setup_two_asset_ingress_fixture(
         String,
         String,
     ) {
+        setup_two_asset_ingress_fixture_on_genesis(
+            prefix,
+            orchard_ingress_binding_v1_activation_height.map(|height| {
+                let mut custom_genesis =
+                    Genesis::try_new_with_validator_count("postfiat-local", 1).expect("genesis");
+                custom_genesis.orchard_ingress_binding_v1_activation_height = Some(height);
+                custom_genesis
+            }),
+        )
+    }
+
+    /// `None` initializes a new chain; `Some` initializes exactly that genesis.
+    fn setup_two_asset_ingress_fixture_on_genesis(
+        prefix: &str,
+        custom_genesis: Option<Genesis>,
+    ) -> (
+        PathBuf,
+        Genesis,
+        PathBuf,
+        DevKeyFile,
+        String,
+        String,
+    ) {
         let data_dir = unique_test_dir(prefix);
-        if let Some(height) = orchard_ingress_binding_v1_activation_height {
-            let mut custom_genesis =
-                Genesis::try_new_with_validator_count("postfiat-local", 1).expect("genesis");
-            custom_genesis.orchard_ingress_binding_v1_activation_height = Some(height);
+        if let Some(custom_genesis) = custom_genesis {
             lifecycle_queries::init_with_genesis(
                 data_dir.clone(),
                 "validator-0".to_string(),
@@ -275,7 +316,10 @@ fn setup_two_asset_ingress_fixture(
     #[test]
     fn asset_orchard_ingress_v2_binding_enforced_after_activation_and_replays_before() {
         let (data_dir, genesis, holder_key_file, holder_key, asset_a, asset_b) =
-            setup_two_asset_ingress_fixture("postfiat-orchard-ingress-binding");
+            setup_two_asset_ingress_fixture_on_genesis(
+                "postfiat-orchard-ingress-binding",
+                Some(legacy_deposit_genesis("postfiat-local")),
+            );
         let store = NodeStore::new(&data_dir);
         let ledger = store.read_ledger().expect("ledger");
         let shielded = store.read_shielded().expect("shielded");
@@ -1100,12 +1144,11 @@ fn setup_two_asset_ingress_fixture(
     #[test]
     fn orchard_ingress_binding_v1_governance_ratifies_strictly_future_and_one_way() {
         let data_dir = unique_test_dir("postfiat-orchard-ingress-binding-gov");
-        init(InitOptions {
-            data_dir: data_dir.clone(),
-            chain_id: "postfiat-orchard-ingress-binding-gov".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 3,
-        })
+        lifecycle_queries::init_with_genesis(
+            data_dir.clone(),
+            "validator-0".to_string(),
+            pre_cutover_orchard_genesis("postfiat-orchard-ingress-binding-gov", 3),
+        )
         .expect("init node");
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
@@ -1814,7 +1857,10 @@ fn setup_two_asset_ingress_fixture(
         // 1,500 atoms, both AssetOrchardEgressV1 and AssetOrchardPrivateEgressV1 refuse
         // with asset_orchard_accounting_underflow without mutating ledger or shielded state.
         let (data_dir, genesis, holder_key_file, holder_key, live_asset, _) =
-            setup_two_asset_ingress_fixture("postfiat-orchard-r20-underflow-backstop");
+            setup_two_asset_ingress_fixture_on_genesis(
+                "postfiat-orchard-r20-underflow-backstop",
+                Some(legacy_deposit_genesis("postfiat-local")),
+            );
         let store = NodeStore::new(&data_dir);
         let mut ledger = store.read_ledger().expect("ledger");
         let mut shielded = store.read_shielded().expect("shielded");
@@ -1917,6 +1963,8 @@ fn setup_two_asset_ingress_fixture(
         .expect("pool domain");
         let asset_tag = AssetTag::derive(&live_asset).expect("asset tag");
         let private_egress_payload = AssetOrchardPrivateEgressActionPayload {
+            relayer: None,
+            association: None,
             version: postfiat_privacy_orchard::ASSET_ORCHARD_ACTION_VERSION_V1,
             schema: postfiat_privacy_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1
                 .to_string(),
@@ -1943,6 +1991,7 @@ fn setup_two_asset_ingress_fixture(
             spend_authorization_signature: "44".repeat(64),
         };
         let private_egress_receipt = apply_asset_orchard_private_egress_action_to_state(
+            &mut false,
             &genesis,
             &mut ledger,
             &mut shielded,
@@ -1967,7 +2016,10 @@ fn setup_two_asset_ingress_fixture(
     #[test]
     fn orchard_ingress_binding_v1_rollout_decoupling_admission_window_replay_and_seed_freshness() {
         let (data_dir, genesis, holder_key_file, holder_key, asset_a, asset_b) =
-            setup_two_asset_ingress_fixture("postfiat-orchard-rollout-decoupling");
+            setup_two_asset_ingress_fixture_on_genesis(
+                "postfiat-orchard-rollout-decoupling",
+                Some(legacy_deposit_genesis("postfiat-local")),
+            );
         let store = NodeStore::new(&data_dir);
         let validators = local_validator_ids(1).expect("validators");
         let validator_keys =
@@ -2520,6 +2572,7 @@ fn setup_two_asset_ingress_fixture(
             let (proposed_ordered_batches, ordered_history) = proposed_ordered_state(
                 &rogue_store,
                 &rogue_genesis,
+                &rogue_governance,
                 &injected_batch.batch_id,
                 rogue_height,
             )
@@ -3003,8 +3056,9 @@ fn setup_two_asset_ingress_fixture(
             .orchard_ingress_binding
             .active_at_next_height);
         let protected_store = NodeStore::new(&genesis_dir);
+        let bridge_governance = protected_store.read_governance().expect("compat");
         let protected_compat =
-            asset_execution_compatibility_from_store(&protected_store).expect("compat");
+            asset_execution_compatibility_from_store(&protected_store, &bridge_governance).expect("compat");
         assert_eq!(
             protected_compat.orchard_ingress_binding_v1_activation_height,
             Some(1)

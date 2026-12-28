@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { isValidAddress } from '../lib/utils.js';
-import { defaultRpcEndpoint, defaultSwapServerUrl, normalizeRpcEndpoint } from '../lib/vault.js';
+import { defaultRpcEndpoint, defaultSwapServerUrl, normalizeRpcEndpoint, readVaultBackup } from '../lib/vault.js';
 
 function rpcSelection(endpoint) {
   const normalized = normalizeRpcEndpoint(endpoint || '');
@@ -73,8 +73,7 @@ export default function More({
     if (!file) return;
     setError(''); setSuccess('');
     try {
-      const text = await file.text();
-      const data = JSON.parse(text);
+      const data = await readVaultBackup(file);
       if (!data.vault || !data.metadata) {
         setError('Invalid backup file — missing vault or metadata');
         return;

@@ -36,3 +36,6 @@ zeroize = { workspace = true }
 zip32 = { workspace = true }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

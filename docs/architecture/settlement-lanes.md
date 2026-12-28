@@ -13,8 +13,8 @@ semantics. They do not share one interchangeable finality rule.
 | Consensus transaction | Native PFT, issued assets, escrows, NFTs, offers, NAV/bridge actions | Transaction-family signature(s) | Valid block certificate plus matching accepted receipt | Implemented; consensus v2 is used only at/above its configured activation boundary. |
 | W6 atomic swap | Two account/issued-asset legs | Two distinct ML-DSA-65 owner authorizations over one exact intent | Consensus certificate plus accepted atomic-swap receipt | Implemented and covered by six-validator both-or-neither/conservation tests. |
 | FastPay | Prefunded single-owner PFT objects | Owner-signed order plus distinct-validator certificate | Durable certified apply under the active FastPay policy | Implemented in source with ordered consume-or-cancel recovery; production activation and custody remain deployment gates. |
-| FastSwap | Prefunded two-owner asset objects | Two owner signatures plus phase-specific distinct-validator certificates | Terminal Confirm EffectsQC, or terminal Cancel decision | Implemented in source with exact-six catch-up/restart evidence; shared-network activation is separate from source availability. |
-| Asset-Orchard | Shielded PFT/issued-asset notes | RedPallas action authorization plus Halo2 proof; block inclusion is validator-certified | Accepted shielded receipt, new commitments/nullifiers, and public turnstile accounting | Implemented private ingress, transfer/swap, recovery, and egress; boundary metadata remains public. On the live devnet, public submission of shielded actions is off on every validator, as recorded in the [handoff of 23 November 2026](../status/handoff-2026-11-23.md). |
+| FastSwap | Prefunded two-owner asset objects | Two owner signatures plus phase-specific distinct-validator certificates | Terminal Confirm EffectsQC, or terminal Cancel decision | Implemented in source with exact-six catch-up/restart evidence; restored on testnet-1 at block 2,501. |
+| Asset-Orchard | Shielded PFT/issued-asset notes | RedPallas action authorization plus Halo2 proof; block inclusion is validator-certified | Accepted shielded receipt, new commitments/nullifiers, and public turnstile accounting | Implemented private ingress, transfer/swap, recovery, and egress; boundary metadata remains public. [Private swaps](../privacy/overview.md) remain unverified on testnet-1 after the restart. |
 
 ## W6 consensus atomic swap
 
@@ -100,10 +100,10 @@ replay predicates.
 
 ## Solana USDC route
 
-Checked against `main` and the live devnet on 25 November 2026. Both
-directions are consensus transactions; the Solana side is a vault program and
-an exit verifier on Solana mainnet. It runs on a controlled devnet with small
-caps.
+Both deposits and withdrawals were exercised on 20 December 2026 between
+`postfiat-testnet-1` and Solana mainnet. The route uses a new vault and
+exit verifier and needs renewal **every Solana epoch** (about 26 hours).
+See [Network Status](../status/network-status.md#usdc-bridges).
 
 - **Deposit.** A holder deposits USDC into the vault program on Solana
   (`solana/pfusdc-vault`). A proof of the finalized deposit is submitted to
@@ -125,26 +125,12 @@ caps.
   that exists (`release_burn` and `cancel_burn` in
   `solana/pfusdc-egress-verifier/src/lib.rs`). A validator decision then
   credits the burner back
-  ([design note](../specs/solana-exit-refund-design-20261124.md)). A cancel
-  and refund has not been run on the live chain.
-- **Releases.** The first withdrawal rules are active from block 1841 and the
-  second from block 1890 (every bucket of the shared custody can exit, refund path). The
-  second release's height is the `SECOND_RELEASES` entry in
-  `crates/types/src/solana_exit.rs`; it was set by the release branch
-  `release/sol-exit-r2` (build `04600868`, live from 24 November) and is on
-  `main` since #234. From 25 November the validators ran `sol-exit-r3`
-  (`2356caf1`), in which a Solana exit payout or refund settles with five of
-  six validators. The 30 November 2026 read found `v0.5.0-devnet2`
-  (`9f04bf2a`) on all six, superseding the 27 November `pq-r3` observation
-  ([Network Status](../status/network-status.md)).
-- **When the route is open.** Since 26 November proofs are made only during a
-  daily proving session, planned for 17:00 to 19:00 UTC; outside it Solana
-  deposits and withdrawals are closed on purpose
-  ([Network Status](../status/network-status.md#usdc-bridges)).
-- **Limits on 24 November** ([handoff of 25 November](../status/handoff-2026-11-25.md)):
-  one withdrawal burns from one bucket and its series; withdrawals below 0.30 USDC are
-  refused; the vault accepted 25 USDC more; a withdrawal takes about four
-  minutes; cancel is refused while the route is paused.
+  ([design note](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/specs/solana-exit-refund-design-20261124.md)). The December round trip did
+  not exercise cancellation or refund.
+- **Devnet-2 history.** The withdrawal rules at blocks 1,841 and 1,890 and
+  November proving sessions applied to the previous network.
+  See the [25 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/handoff-2026-11-25.md) for
+  the limits in effect on that network.
 
 ## Source anchors
 

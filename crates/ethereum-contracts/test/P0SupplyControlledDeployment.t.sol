@@ -239,3 +239,32 @@ contract P0SupplyControlledDeployment {
         });
     }
 }
+
+interface P0LogVm {
+    struct Log { bytes32[] topics; bytes data; address emitter; }
+    function recordLogs() external;
+    function getRecordedLogs() external returns (Log[] memory);
+}
+
+/// Shared byte-level checks for isolated deployments and the pinned fork.
+library CancellationLogs {
+    P0LogVm constant vm = P0LogVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function start() internal {
+        vm.recordLogs();
+    }
+
+    function check(address controller, bytes32 digest, bytes32 route, bytes32 receipt) internal {
+        P0LogVm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 count;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter != controller) continue;
+            ++count;
+            bytes32[] memory topics = logs[i].topics;
+            require(topics.length == 4 && logs[i].data.length == 320, "cancellation ABI");
+            require(topics[0] == 0xcf3501c0ffc9144006f8abedd3f1c871161be568932382840309d957ff8075ef, "V2 only");
+            require(topics[1] == digest && topics[3] == route && bytes32(logs[i].data) == receipt, "binding");
+        }
+        require(count == 1, "expected exactly one controller log");
+    }
+}

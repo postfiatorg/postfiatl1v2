@@ -1510,6 +1510,7 @@ pub fn certify_validator_registry_update(
         validator_registry_update_id(domain, &instance_id, &certificate_id, &request, &support)?;
 
     Ok(ValidatorRegistryUpdateRecord {
+        cobalt_safety_witness: None,
         schema: VALIDATOR_REGISTRY_UPDATE_SCHEMA.to_string(),
         update_id,
         chain_id: domain.chain_id.clone(),

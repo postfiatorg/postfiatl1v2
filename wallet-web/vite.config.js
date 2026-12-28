@@ -2,6 +2,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { existsSync, readFileSync } from 'fs';
 import { createRequire } from 'module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const pkg = require('./package.json');
@@ -41,6 +42,10 @@ export default defineConfig({
     'import.meta.env.VITE_APP_VERSION': JSON.stringify(pkg.version),
   },
   server: {
+    // Module workers are fetched directly, outside Vite's static import graph.
+    fs: {
+      allow: ['.', fileURLToPath(new URL('../wallet-extension/lib/vault-worker.js', import.meta.url))],
+    },
     port: 5173,
     host: '127.0.0.1',
     strictPort: true,

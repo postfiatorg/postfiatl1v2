@@ -923,7 +923,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                         .map_err(|_| "--epoch must be a u64".to_string())
                 })
                 .transpose()?;
-            let report = vault_bridge_burn_to_redeem_bundle(VaultBridgeBurnToRedeemBundleOptions {
+            let report = postfiat_node::vault_bridge_burn_to_redeem_bundle_with_venue(VaultBridgeBurnToRedeemBundleOptions {
                 data_dir: PathBuf::from(data_dir),
                 owner: owner.to_string(),
                 issuer: flag_value(flags, "--issuer").map(str::to_string),
@@ -935,7 +935,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 destination_ref: destination_ref.to_string(),
                 bundle_dir: PathBuf::from(bundle_dir),
                 overwrite: flag_present(flags, "--overwrite"),
-            })
+            }, flag_value(flags, "--venue-file").map(PathBuf::from))
             .map_err(|error| format!("vault-bridge-burn-to-redeem-bundle failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {
                 format!("vault bridge burn-to-redeem bundle serialization failed: {error}")
@@ -1488,7 +1488,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 .map(|value| value.split(',').map(str::to_string).collect())
                 .unwrap_or_default();
             let report =
-                create_asset_orchard_private_egress(AssetOrchardPrivateEgressCreateOptions {
+                postfiat_node::create_asset_orchard_private_egress_with_association(AssetOrchardPrivateEgressCreateOptions {
                     data_dir: PathBuf::from(data_dir),
                     note_file: PathBuf::from(note_file),
                     to,
@@ -1500,7 +1500,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     pending_output_commitments,
                     egress_file: PathBuf::from(egress_file),
                     overwrite: flag_present(flags, "--overwrite"),
-                })
+                }, flag_value(flags, "--association-file").map(PathBuf::from))
                 .map_err(|error| format!("asset-orchard-private-egress-create failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {
                 format!("AssetOrchard private egress report serialization failed: {error}")
@@ -1861,10 +1861,11 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let swap_create_ms = monotonic_elapsed_ms(swap_create_start);
 
             let batch_wrap_start = Instant::now();
-            let batch = create_verified_asset_orchard_swap_action_batch(
+            let batch = postfiat_node::create_verified_asset_orchard_swap_action_batch_with_relayer(
                 data_dir.clone(),
                 &verified_action,
                 batch_file.clone(),
+                flag_value(flags, "--relayer-key-file").map(PathBuf::from),
             )
             .map_err(|error| {
                 format!("asset-orchard-swap-live-round batch create failed: {error}")
@@ -2413,11 +2414,15 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let swap_file = flag_value(flags, "--swap-file").ok_or("missing --swap-file")?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let batch = create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
+            let options = ShieldedSwapActionBatchOptions {
                 data_dir: PathBuf::from(data_dir),
                 swap_file: PathBuf::from(swap_file),
                 batch_file: PathBuf::from(batch_file),
-            })
+            };
+            let batch = match flag_value(flags, "--relayer-key-file") {
+                Some(path) => postfiat_node::create_sponsored_swap_batch(options, PathBuf::from(path)),
+                None => create_shielded_swap_action_batch(options),
+            }
             .map_err(|error| format!("shield-batch-swap failed: {error}"))?;
             let json = serde_json::to_string_pretty(&batch)
                 .map_err(|error| format!("ShieldedSwap batch serialization failed: {error}"))?;
@@ -3284,6 +3289,22 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             print!("{json}");
             Ok(())
         }
+        #[cfg(feature = "keyed-ledger")]
+        "engine-checkpoint-export" | "engine-checkpoint-import" => {
+            let path = |flag| flag_value(flags, flag).map(Path::new).ok_or_else(|| format!("missing {flag}"));
+            let data = path("--data-dir")?;
+            let snapshot = path("--snapshot-dir")?;
+            let cut = if command == "engine-checkpoint-export" {
+                postfiat_node::keyed_ledger::export_checkpoint(data, snapshot)
+            } else {
+                postfiat_node::keyed_ledger::import_checkpoint(data, snapshot,
+                    flag_value(flags, "--node-id").ok_or("missing --node-id")?, path("--genesis-file")?,
+                    path("--faucet-account-file")?, path("--genesis-registry-file")?,
+                    flag_value(flags, "--expected-state-root").ok_or("missing --expected-state-root")?)
+            }.map_err(|error| format!("{command} failed: {error}"))?;
+            println!("{}", serde_json::to_string(&cut).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         "snapshot-export" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let snapshot_dir =
@@ -3334,11 +3355,16 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let snapshot_dir =
                 flag_value(flags, "--snapshot-dir").ok_or("missing --snapshot-dir")?;
             let node_id = flag_value(flags, "--node-id").map(str::to_string);
-            let report = import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-                data_dir: PathBuf::from(data_dir),
-                snapshot_dir: PathBuf::from(snapshot_dir),
-                node_id,
-            })
+            let pin = flag_value(flags, "--trusted-manifest-sha256")
+                .ok_or("missing --trusted-manifest-sha256 (use an independently trusted SHA-256 of snapshot_manifest.json)")?;
+            let report = import_snapshot_from_finalized_checkpoint(
+                SnapshotImportOptions {
+                    data_dir: PathBuf::from(data_dir),
+                    snapshot_dir: PathBuf::from(snapshot_dir),
+                    node_id,
+                },
+                pin,
+            )
             .map_err(|error| {
                 format!("snapshot-import-finalized-checkpoint failed: {error}")
             })?;
@@ -3450,6 +3476,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     "architecture": postfiat_node::release_upgrade::host_release_architecture()?,
                     "build_git_revision": env!("POSTFIAT_BUILD_GIT_REV"),
                     "build_profile": env!("POSTFIAT_BUILD_PROFILE"),
+                    "new_devnet_accounts": cfg!(feature = "new-devnet-accounts"),
                     "binary_sha256": sha256,
                     "binary_size_bytes": size_bytes,
                 })
@@ -3684,7 +3711,18 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     None => Ok(default),
                 }
             };
+            let validator_profile = match flag_value(flags, "--genesis-file") {
+                Some(path) => {
+                    let genesis: postfiat_types::Genesis = serde_json::from_reader(
+                        std::fs::File::open(path).map_err(|e| e.to_string())?
+                    ).map_err(|e| e.to_string())?;
+                    genesis.validate()?;
+                    genesis.validator_profile.is_some()
+                }
+                None => false,
+            };
             let options = RpcHttpEdgeOptions {
+                validator_profile,
                 listen_host: flag_value(flags, "--listen-host").unwrap_or("127.0.0.1").to_string(),
                 listen_port: parse_port("--listen-port", 8650)?,
                 upstream_host: flag_value(flags, "--upstream-host").unwrap_or("127.0.0.1").to_string(),
@@ -3711,6 +3749,11 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             run_rpc_http_edge(options)
         }
         "top" => {
+            // Help first: before any connection is made.
+            if help_requested(flags, TOP_VALUE_FLAGS) {
+                print!("{TOP_USAGE}");
+                return Ok(());
+            }
             use postfiat_node::validator_top::{
                 run_validator_top, ValidatorTopOptions, DEFAULT_OBSERVER_KEYSET_FILE,
                 DEFAULT_TOP_REFRESH_MS, DEFAULT_TOP_RELEASE_KEYSET_FILE, DEFAULT_TOP_RPC_HOST,

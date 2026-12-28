@@ -12,7 +12,9 @@ Unreachable or disagreeing validators raise the alarm after two bad checks in a
 row (`--bad-checks`). A stalled chain has already missed two full heartbeats, so
 it raises the alarm right away. The alarm goes out through the unit's
 `OnFailure` handler when the script exits 1, once per problem and then at most
-once an hour (`--repeat-alert-seconds`) while the problem lasts.
+once an hour (`--repeat-alert-seconds`) while the problem lasts. A new kind of
+problem (for example a stall while a validator is already down) raises its own
+alarm without waiting for that hour.
 
 ## Pre-heartbeat chains
 

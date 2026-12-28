@@ -13,8 +13,10 @@
 /crates/node/src/rpc_cli.rs @goodalexander
 /wallet-proxy/ @goodalexander
 /.github/workflows/ @goodalexander
+/.github/workflows/lean-formal-verification.yml @goodalexander
 /SECURITY.md @goodalexander
 /scripts/check-lean-formal-proofs @goodalexander
+/formal/lean/ @goodalexander
 /formal/lean/**/lean-check.toml @goodalexander
 /formal/lean/lean-release.sha256 @goodalexander
 /formal/lean/lean4checker.sha256 @goodalexander

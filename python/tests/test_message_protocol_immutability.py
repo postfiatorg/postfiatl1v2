@@ -107,7 +107,7 @@ def test_key_binding_snapshots_keys_before_signing_callback(changed):
     assert binding.xwing_public_key == original_xwing
     assert binding.account_pubkey == original_account
     assert binding.signing_preimage() == signed[0]
-    assert mp.verify_message_key_binding(binding, verify_signature_fn=lambda data, sig, pub:
+    assert mp.verify_message_key_binding(binding, now_ms=1, verify_signature_fn=lambda data, sig, pub:
         pub == original_account and sig == hmac.digest(b"test signer", data, "sha256")) == binding
 
 
@@ -215,3 +215,35 @@ def test_manifest_chunker_snapshots_inputs_before_nonce_callback():
     owner[0] ^= 1
     assert all(type(b) is bytes for b in blocks)
     assert mp.reassemble_manifest_chunks(manifest, blocks, chain_id="test", header_bytes=header) == payload
+
+
+def test_fips203_both_coefficients_lengths_and_hash():
+    public = bytes(1184)
+    valid = bytes(1152) + public + hashlib.sha3_256(public).digest() + bytes(32)
+    mp.validate_mlkem768_private(valid)
+    for bad in (valid[1:], valid + b"x", valid[:2336] + bytes(64)):
+        with pytest.raises(mp.MessageProtocolError):
+            mp.validate_mlkem768_private(bad)
+    for bad in (public[:-1], b"\x01\x0d\0" + public[3:], b"\0\x10\xd0" + public[3:]):
+        with pytest.raises(mp.MessageProtocolError):
+            mp.validate_mlkem768_public(bad)
+
+
+def test_binding_lifetime_before_pin_and_private_recipient_domain():
+    owner = bytes(mp.ML_DSA_65_PUBKEY_BYTES)
+    b = mp.create_message_key_binding(chain_id="clock", account=mp.derive_account_address(owner),
+        xwing_public_key=bytes(1216), created_at_unix_ms=10, key_epoch=1,
+        account_pubkey=owner, sign_fn=lambda data: hashlib.sha256(data).digest())
+    pins = {}
+    def verify(now):
+        return mp.verify_message_key_binding(b, now_ms=now, binding_pins=pins,
+            verify_signature_fn=lambda data, sig, pub: hashlib.sha256(data).digest() == sig)
+    for now in (9, 10 + mp.MAX_MESSAGE_KEY_LIFETIME_MS):
+        with pytest.raises(mp.MessageProtocolError, match="expired"):
+            verify(now)
+        assert not pins
+    assert verify(9 + mp.MAX_MESSAGE_KEY_LIFETIME_MS) == b
+    def kek(name):
+        return mp.derive_xwing_wrap_kek(bytes(32), bytes(32), b.key_id,
+            kdf_info=mp._wrap_info(mp.PRIVATE_WRAP_V2, name))
+    assert kek("alice") != kek("bob")

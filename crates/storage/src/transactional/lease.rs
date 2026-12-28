@@ -70,19 +70,40 @@ fn with_path_counts<T>(
 
 /// Last field of [`TransactionalStore`]: dropped after the database, so its
 /// drop records a completed close.
-pub(super) struct OpenRecord(PathBuf);
+pub(super) struct OpenRecord {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    commit_notice: OnceLock<std::fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+impl TransactionalStore {
+    /// Arrange one IN_CLOSE_NOWRITE on the node directory after the last
+    /// handle to this store releases redb. The idle read cache can pin the
+    /// database inode after unlock, so watching the database file itself
+    /// misses releases. No file is created or written. Notification is optional.
+    pub fn notify_after_commit_close(&self, data_dir: &Path) {
+        if let Ok(directory) = std::fs::File::open(data_dir) {
+            let _ = self._open_record.commit_notice.set(directory);
+        }
+    }
+}
 
 pub(super) fn record_open(database_path: &Path) -> OpenRecord {
     let key = open_key(database_path);
     PROCESS_OPENS.fetch_add(1, Ordering::Relaxed);
     with_path_counts(&key, |counts| counts.database_opens += 1);
-    OpenRecord(key)
+    OpenRecord {
+        path: key,
+        #[cfg(target_os = "linux")]
+        commit_notice: OnceLock::new(),
+    }
 }
 
 impl Drop for OpenRecord {
     fn drop(&mut self) {
         PROCESS_CLOSES.fetch_add(1, Ordering::Relaxed);
-        with_path_counts(&self.0, |counts| counts.database_closes += 1);
+        with_path_counts(&self.path, |counts| counts.database_closes += 1);
     }
 }
 
@@ -94,6 +115,24 @@ fn same_process_close_pending(database_path: &Path) -> bool {
         counts.database_opens > counts.database_closes
     })
     .unwrap_or(false)
+}
+
+/// Whether this process already holds a live writable handle on the
+/// database in `data_dir`, so a lookup reuses it instead of opening one.
+#[cfg(debug_assertions)]
+pub(super) fn shared_store_is_open(data_dir: &Path) -> bool {
+    let Ok(canonical_dir) = fs::canonicalize(data_dir) else {
+        return false;
+    };
+    let path = canonical_dir.join(TRANSACTIONAL_DATABASE_FILE);
+    SHARED_STORES
+        .get()
+        .and_then(|stores| stores.lock().ok())
+        .is_some_and(|stores| {
+            stores
+                .get(&path)
+                .is_some_and(|store| store.strong_count() > 0)
+        })
 }
 
 /// Acquire the process-shared transactional store under the bounded writer
@@ -219,7 +258,7 @@ pub fn with_writer_lease_deadline<T>(
     operation()
 }
 
-fn writer_lease_deadline() -> std::time::Duration {
+pub(super) fn writer_lease_deadline() -> std::time::Duration {
     let configured = configured_writer_lease_deadline();
     match WRITER_LEASE_DEADLINE_OVERRIDE.with(std::cell::Cell::get) {
         Some(shorter) => shorter.min(configured),
@@ -386,5 +425,45 @@ mod tests {
             drop(lease);
             reader(true);
         }
+    }
+
+    /// Opening a data directory's redb writer while holding its
+    /// `.ordered-commit.lock` is the inversion that failed zero-wait cold
+    /// starts with `storage_writer_busy`; debug builds refuse it.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock order violation")]
+    fn writer_lease_opened_under_the_commit_lock_panics_in_debug_builds() {
+        let node_dir = TestDir::new("order-violation-node");
+        let generation_dir = TestDir::new("order-violation-generation");
+        published_generation(&node_dir, &generation_dir);
+        let store = NodeStore::new(&node_dir.0);
+        let _commit_lock = store.lock_ordered_commit().expect("commit lock");
+        let _ = store.transactional_store_lease();
+    }
+
+    /// The canonical order: lease, then commit lock. Lookups under the lock
+    /// reuse the held lease, and once the lock is released a new lease may
+    /// be opened again.
+    #[test]
+    fn commit_lock_taken_under_a_held_lease_reuses_it() {
+        let node_dir = TestDir::new("order-canonical-node");
+        let generation_dir = TestDir::new("order-canonical-generation");
+        published_generation(&node_dir, &generation_dir);
+        let store = NodeStore::new(&node_dir.0);
+        let lease = store
+            .transactional_store_lease()
+            .expect("lease")
+            .expect("generation exists");
+        let commit_lock = store.lock_ordered_commit().expect("commit lock");
+        let again = store.transactional_store().expect("reuse under the lock");
+        assert!(Arc::ptr_eq(&lease, &again));
+        drop(again);
+        drop(commit_lock);
+        drop(lease);
+        store
+            .transactional_store_lease()
+            .expect("lease after the lock")
+            .expect("generation exists");
     }
 }

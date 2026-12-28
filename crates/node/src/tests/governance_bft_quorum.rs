@@ -162,64 +162,227 @@ fn verify(c: &C, batch: &GovernanceActionBatch, slot: u64, gate: bool) -> io::Re
     )
 }
 
-/// Every plain amendment kind the Cobalt validation accepts, in its order.
-fn plain_kinds() -> Vec<&'static str> {
-    vec![
-        postfiat_types::GOVERNANCE_KIND_VALIDATOR_SET,
-        postfiat_types::GOVERNANCE_KIND_CRYPTO_POLICY,
-        postfiat_types::GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH,
-        postfiat_types::GOVERNANCE_KIND_AUTHORITY_MODE,
-        postfiat_types::GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT,
-        postfiat_types::SOLANA_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
-        postfiat_types::PQ_REHEARSAL_V1,
-        postfiat_types::GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS,
-        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ORCHARD_POOL_PAUSE,
-        postfiat_types::GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE,
-    ]
+#[test]
+fn escrow_security_v2_signed_schedule_on_legacy_genesis() {
+    let root = unique_test_dir("escrow-security-v2-governance");
+    let dir = root.join("validator-0");
+    let genesis = Genesis::new("escrow-security-legacy");
+    assert_eq!(genesis.escrow_security_v2_activation_height, None);
+    init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone()).unwrap();
+    let chain = initialized_chain(root, dir, 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT;
+    let (batch_file, slot) = signed_amendment_batch(&chain, kind, 10, 1, &[0], "schedule").unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    for height in [10, 11] {
+        assert_eq!(
+            governance_amendment_lifecycle_rejection(&batch.amendments[0], height)
+                .unwrap()
+                .0,
+            "invalid_escrow_security_v2_activation_height"
+        );
+    }
+    assert!(slot < 10);
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: chain.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(
+        genesis_hash(&chain.store.read_genesis().unwrap()),
+        genesis_hash(&genesis)
+    );
+    let governance = chain.store.read_governance().unwrap();
+    for rules in [
+        asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
+        asset_execution_compatibility_with_chain_activation(
+            AssetExecutionCompatibility::strict(),
+            &genesis,
+            &governance,
+        ),
+    ] {
+        assert_eq!(rules.escrow_security_v2_activation_height, Some(10));
+    }
+    let mut explicit = genesis;
+    explicit.escrow_security_v2_activation_height = Some(20);
+    assert_eq!(
+        postfiat_types::escrow_security_v2_activation_height(&explicit, &governance),
+        Some(20)
+    );
 }
 
+#[test]
+fn dex_limit_price_signed_schedule_keeps_genesis_and_reaches_both_execution_paths() {
+    let c = chain("dex-limit-price", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT;
+    let (batch_file, slot) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule").unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    assert!(slot < 10);
+    assert_eq!(
+        governance_amendment_lifecycle_rejection(&batch.amendments[0], 10).unwrap().0,
+        "invalid_dex_limit_price_v1_activation_height"
+    );
+    let before = c.store.read_governance().unwrap();
+    assert_eq!(before.dex_limit_price_v1_activation_height(), None);
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(c.store.read_genesis().unwrap(), c.genesis);
+    let governance = c.store.read_governance().unwrap();
+    for rules in [
+        asset_execution_compatibility_for_genesis_and_governance(&c.genesis, &governance),
+        asset_execution_compatibility_with_chain_activation(
+            AssetExecutionCompatibility::strict(),
+            &c.genesis,
+            &governance,
+        ),
+    ] {
+        assert_eq!(rules.dex_limit_price_v1_activation_height, Some(10));
+    }
+}
+
+#[test]
+fn fee_schedule_v2_signed_cutover_requires_v1_and_a_future_height() {
+    let c = chain("fee-schedule", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT;
+    let (batch_file, slot) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule").unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    assert!(slot < 10);
+    assert_eq!(
+        governance_amendment_lifecycle_rejection(&batch.amendments[0], 10).unwrap().0,
+        "invalid_fee_schedule_v2_activation_height"
+    );
+    let before = c.store.read_governance().unwrap();
+    assert_eq!(before.fee_schedule_v2_activation_height(), None);
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(c.store.read_genesis().unwrap(), c.genesis);
+    let governance = c.store.read_governance().unwrap();
+    for rules in [
+        asset_execution_compatibility_for_genesis_and_governance(&c.genesis, &governance),
+        asset_execution_compatibility_with_chain_activation(
+            AssetExecutionCompatibility::strict(),
+            &c.genesis,
+            &governance,
+        ),
+    ] {
+        assert!(!rules
+            .with_fee_schedule_v1_activation_height(None)
+            .fee_schedule_v2_active(10));
+        let active = rules.with_fee_schedule_v1_activation_height(Some(1));
+        assert!(!active.fee_schedule_v2_active(9));
+        assert!(active.fee_schedule_v2_active(10));
+    }
+}
+
+/// Every plain amendment kind the Cobalt validation accepts, in its order, by
+/// constant name (for the source comparison) and by value.
+macro_rules! plain_kind_table {
+    ($($kind:ident),* $(,)?) => {
+        fn plain_kinds() -> Vec<&'static str> {
+            vec![$(postfiat_types::$kind),*]
+        }
+
+        fn plain_kind_names() -> Vec<&'static str> {
+            vec![$(stringify!($kind)),*]
+        }
+    };
+}
+
+plain_kind_table!(
+    GOVERNANCE_KIND_VALIDATOR_SET,
+    GOVERNANCE_KIND_CRYPTO_POLICY,
+    GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH,
+    GOVERNANCE_KIND_AUTHORITY_MODE,
+    GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT,
+    SOLANA_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
+    PQ_REHEARSAL_V1,
+    GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS,
+    GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ORCHARD_POOL_PAUSE,
+    GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE,
+    GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT,
+);
+
 /// The list above is the whole plain-kind match in the Cobalt validation:
-/// adding a kind there without adding it here fails this test.
+/// adding, removing or renaming a kind there without doing the same here fails
+/// this test.
 #[test]
 fn governance_bft_kind_list_matches_the_cobalt_whitelist() {
     let source = include_str!("../../../consensus_cobalt/src/internal_validation.rs");
     let start = source
         .rfind("    match kind {\n        GOVERNANCE_KIND_VALIDATOR_SET")
         .unwrap();
-    let end = start + source[start..].find("=> Ok(()),").unwrap();
-    let arms = source[start..end].matches("GOVERNANCE_KIND_").count()
-        + source[start..end]
-            .matches("SOLANA_ACTIVATION_HEIGHT")
-            .count()
-        + source[start..end].matches("PQ_REHEARSAL_V1").count();
-    assert_eq!(arms, plain_kinds().len());
+    let end = start + source[start..].find("other => Err(").unwrap();
+    let arms: Vec<&str> = source[start..end]
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| {
+            token.starts_with("GOVERNANCE_KIND_")
+                || *token == "SOLANA_ACTIVATION_HEIGHT"
+                || *token == "PQ_REHEARSAL_V1"
+        })
+        .collect();
+    let names = plain_kind_names();
+    let arm_set: std::collections::BTreeSet<&str> = arms.iter().copied().collect();
+    let name_set: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+    assert_eq!(arm_set.len(), arms.len(), "duplicate arm in the Cobalt match");
+    assert_eq!(name_set.len(), names.len(), "duplicate kind in plain_kinds");
+    assert_eq!(arm_set, name_set);
+    let values: std::collections::BTreeSet<&str> = plain_kinds().into_iter().collect();
+    assert_eq!(values.len(), names.len(), "two kind constants share a value");
 }
 
 /// For every plain kind: without the rule a quorum of 4 of 6 passes the
@@ -1283,6 +1446,7 @@ fn fastpay_signing_and_committee_prepare_follow_governed_membership() {
     // governed active set (validator-0..4 + validator-6).
     let mut ledger = c.store.read_ledger().unwrap();
     ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
         activation_height: 11,
         max_validity_blocks: 100,
@@ -1817,4 +1981,492 @@ fn execute_with_registry(
         &[],
         Some(&registry),
     )
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn profile_activation_never_reads_the_legacy_registry() {
+    let store = NodeStore::new(unique_test_dir(
+        "profile-activation-without-legacy-registry",
+    ));
+    let mut genesis = Genesis::new_with_validator_count("profile-activation", 6);
+    let state = GovernanceState::new(6);
+    assert!(live_validator_registry_after_due_updates(&store, &genesis, &state, 3).is_err());
+    genesis.validator_profile = Some(postfiat_types::validator_profile::ValidatorGenesis {
+        nonce_hex: String::new(),
+        validators: Vec::new(),
+        governance: Vec::new(),
+        governance_threshold: 1,
+    });
+    for height in 2..=5 {
+        assert!(
+            live_validator_registry_after_due_updates(&store, &genesis, &state, height)
+                .expect("profile activation uses the validator change journal")
+                .is_none()
+        );
+    }
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn retired_lane_keeps_only_members_with_an_ml_lane_key() {
+    use postfiat_types::validator_profile::*;
+    let mut genesis = Genesis::new_with_validator_count("profile-lane", 6);
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    let (_, keys) = super::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
+    let action = |nonce, first_effective, change| ValidatorChange {
+        nonce,
+        first_effective,
+        change,
+        previous_roster: String::new(),
+        replacement_proof: None,
+        fallback_approval: None,
+        governance: vec![],
+    };
+    let mut governance = GovernanceState::new(7);
+    governance.active_validators = (0..7).map(|i| format!("validator-{i}")).collect();
+    governance.validator_changes = vec![
+        action(
+            1,
+            2,
+            Change::Retire {
+                readiness_digest: String::new(),
+                cancel_rotation_nonce: None,
+            },
+        ),
+        action(
+            2,
+            3,
+            Change::Admit {
+                binding: Box::new(ValidatorBinding {
+                    validator_id: "validator-6".into(),
+                    vote_key: String::new(),
+                    emergency_key: "11".repeat(EMERGENCY.public_key_len()),
+                    link_key: "22".repeat(EMERGENCY.public_key_len()),
+                }),
+                vote_proof: None,
+                emergency_proof: String::new(),
+                link_proof: String::new(),
+            },
+        ),
+    ];
+    let registry = ValidatorRegistry { validators: vec![] };
+    for height in [2, 3, 4] {
+        let lane =
+            crate::consensus_artifacts::lane_registry_at(&genesis, &governance, &registry, height)
+                .unwrap();
+        assert_eq!(lane.validators.len(), 6, "lane roster at height {height}");
+        validate_validator_registry(&lane).unwrap();
+        assert!(lane
+            .validators
+            .iter()
+            .all(|v| v.algorithm_id == ACTIVE.algorithm_id()));
+    }
+    let root = unique_test_dir("retired-lane-holder");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = NodeStore::new(&root);
+    store.write_genesis(&genesis).unwrap();
+    store.write_governance(&governance).unwrap();
+    write_validator_registry_file(&root.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
+    let committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
+        genesis.chain_id.clone(),
+        genesis_hash(&genesis),
+        genesis.protocol_version,
+        1,
+        1,
+        10_000,
+        keys.iter()
+            .enumerate()
+            .map(|(i, (key, _, _))| (format!("validator-{i}"), bytes_to_hex(&key.public_key)))
+            .collect(),
+        ACTIVE,
+    )
+    .unwrap();
+    let active = governance.active_validators.clone();
+    let batch = unsigned_fastpay_recovery_governance_batch(
+        &genesis,
+        postfiat_types::FastPayRecoveryGovernancePayloadV1 {
+            policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
+                retired_schemes: Default::default(),
+                activation_height: 1,
+                max_validity_blocks: 5,
+                max_recovery_blocks: 5,
+            },
+            committee: committee.clone(),
+        },
+        active.clone(),
+        active.clone(),
+        0,
+    )
+    .expect("full governance roster can install the eligible lane roster");
+    let bootstrap = &batch.fastpay_recovery_bootstraps[0];
+    assert_eq!(bootstrap.amendment.validators, active);
+    assert!(bootstrap.validate_payload_binding().is_err());
+    for height in [2, 3] {
+        store
+            .write_chain_tip(&ChainTipState {
+                schema: CHAIN_TIP_SCHEMA.into(),
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                height,
+                block_hash: String::new(),
+                state_root: String::new(),
+                ordered_batch_count: 0,
+                receipt_count: 0,
+                history_base_height: 0,
+            })
+            .unwrap();
+        let eligible =
+            |id| crate::fastpay_recovery_node::fastpay_local_signer_eligible(&root, &committee, id);
+        assert!(eligible("validator-0").unwrap());
+        assert!(!eligible("validator-6").expect("admitted validator must be an unsigned holder"));
+        assert!(eligible("unknown").is_err());
+        let lane = crate::consensus_artifacts::lane_registry_at(
+            &genesis,
+            &governance,
+            &registry,
+            height + 1,
+        )
+        .unwrap();
+        let lane_members = crate::consensus_artifacts::lane_validator_ids(&genesis, &lane, &active);
+        verify_fastpay_committee_rules_v1(true, &active, &lane, &lane_members, bootstrap).unwrap();
+        let key = crate::fastpay_recovery_node::local_fastpay_signer_public_key(
+            &root,
+            &committee,
+            "validator-0",
+        )
+        .unwrap();
+        assert_eq!(key, keys[0].0.public_key);
+        assert!(
+            crate::fastpay_recovery_node::local_fastpay_signer_public_key(
+                &root,
+                &committee,
+                "validator-6"
+            )
+            .is_err()
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn signed_profile_council_cannot_apply_legacy_roster_actions() {
+    use postfiat_crypto_provider::signature::{sign, verify};
+    use postfiat_types::validator_profile::{
+        Approval, GovernanceBatchApproval, GOVERNANCE_CONTEXT,
+    };
+    use serde_json::json;
+
+    let mut genesis = Genesis::new_with_validator_count("council-scope", 6);
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    let (council, _) = super::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
+    let domain = genesis_hash(&genesis);
+    let mut state = GovernanceState::new(6);
+    state.active_validators = local_validator_ids(6).unwrap();
+    let before = state.clone();
+    let mut common = json!({
+        "chain_id": "", "genesis_hash": "", "protocol_version": 1, "instance_id": "",
+        "proposal_id": "", "certificate_id": "", "proposer": "", "validators": [],
+        "quorum": 0, "support": [], "votes": []
+    });
+    let mut amendment = common.clone();
+    amendment["amendment_id"] = "".into();
+    amendment["kind"] = crate::GOVERNANCE_KIND_VALIDATOR_SET.into();
+    amendment["value"] = 4.into();
+    for (field, value) in [
+        ("schema", json!("")),
+        ("update_id", json!("")),
+        ("activation_height", json!(2)),
+        ("previous_registry_root", json!("")),
+        ("new_registry_root", json!("")),
+        ("operation", json!("")),
+        ("subject_node_id", json!("")),
+    ] {
+        common[field] = value;
+    }
+    let transition = json!({
+        "schema":"","transition_id":"","chain_id":"","genesis_hash":"",
+        "from_authority_mode":0,"to_authority_mode":0,"transition_kind":"",
+        "old_registry_root":"","cobalt_lock_hash":"","trust_graph_root":"",
+        "cobalt_registry_root":"","amendment_sequence":0,"activation_height":2,
+        "cobalt_protocol_version":0,"authority_scope":"","validators":[],
+        "approval_quorum":0,"approvals":[]
+    });
+    for (field, item) in [
+        ("amendments", amendment),
+        ("validator_registry_updates", common),
+        ("cobalt_authority_transitions", transition),
+    ] {
+        let mut wire = json!({"batch_id": "test"});
+        wire[field] = json!([item]);
+        let mut batch: GovernanceActionBatch = serde_json::from_value(wire).unwrap();
+        let mut approval = GovernanceBatchApproval {
+            nonce: 1,
+            inclusion_height: 1,
+            signatures: vec![],
+        };
+        let message = approval
+            .signing_message(&genesis, &domain, &batch, "council-0")
+            .unwrap();
+        let signature = sign(
+            council.scheme,
+            &council.private_key,
+            GOVERNANCE_CONTEXT,
+            &message,
+        )
+        .unwrap();
+        verify(
+            council.scheme,
+            &council.public_key,
+            GOVERNANCE_CONTEXT,
+            &message,
+            &signature,
+        )
+        .unwrap();
+        approval.signatures.push(Approval {
+            position: 0,
+            signature: bytes_to_hex(&signature),
+        });
+        batch.profile_approval = Some(approval);
+        let receipts = crate::execution_actions::execute_governance_batch_with_replay(
+            &mut state,
+            None,
+            Some(&genesis),
+            &batch,
+            1,
+            false,
+            &[],
+            None,
+        );
+        assert_eq!(receipts.len(), 1);
+        assert!(!receipts[0].accepted, "{field}");
+        assert_eq!(receipts[0].code, "governance_approval_refused");
+        assert_eq!(state, before);
+        assert_eq!(
+            verify_governance_action_batch_id(&genesis, &batch)
+                .unwrap_err()
+                .to_string(),
+            "profile validator roster requires a validator change",
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn dex_grid_signed_schedule_is_pair_specific_and_binds_both_execution_paths() {
+    let c = chain("dex-grid", 1);
+    let quote = "a".repeat(96);
+    let kind = format!("dex_tick_lot_v1:PFT:{quote}:10:2");
+    let (batch_file, _) = signed_amendment_batch(&c, &kind, 10, 1, &[0], "grid").unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    assert_eq!(
+        governance_amendment_lifecycle_rejection(&batch.amendments[0], 10)
+            .unwrap()
+            .0,
+        "invalid_dex_grid_height"
+    );
+    let before = c.store.read_governance().unwrap();
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(c.store.read_genesis().unwrap(), c.genesis);
+    let mut governance = c.store.read_governance().unwrap();
+    let op = OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+        owner: "owner".into(),
+        taker_gets_asset_id: quote.clone(),
+        taker_gets_amount: 1,
+        taker_pays_asset_id: "PFT".into(),
+        taker_pays_amount: 10,
+        expiration_height: 0,
+    });
+    let old = asset_execution_compatibility_for_genesis_and_governance(&c.genesis, &before);
+    for rules in [
+        asset_execution_compatibility_for_genesis_and_governance(&c.genesis, &governance),
+        asset_execution_compatibility_with_chain_activation(
+            AssetExecutionCompatibility::strict(),
+            &c.genesis,
+            &governance,
+        ),
+    ] {
+        assert_ne!(old.cache_key(), rules.cache_key());
+        assert!(rules.validate_offer_grid(&op, 9).is_ok());
+        assert_eq!(
+            rules.validate_offer_grid(&op, 10).unwrap_err().0,
+            "offer_invalid_tick"
+        );
+    }
+    assert_eq!(
+        governance.dex_grid("PFT", &quote, 10),
+        governance.dex_grid(&quote, "PFT", 10)
+    );
+    assert!(governance.dex_grid("PFT", &"b".repeat(96), 10).is_none());
+    // Scheduling a later grid never changes a replay below its height.
+    let first = governance.dex_grid("PFT", &quote, 10).unwrap();
+    let mut next = batch.amendments[0].clone();
+    next.kind = format!("dex_tick_lot_v1:PFT:{quote}:20:4");
+    next.value = 20;
+    governance.amendments.push(next.clone());
+    assert_eq!(governance.dex_grid("PFT", &quote, 19), Some(first));
+    assert_ne!(governance.dex_grid("PFT", &quote, 20), Some(first));
+    next.kind = kind;
+    governance.amendments.push(next);
+    assert_eq!(governance.dex_grid("PFT", &quote, 20), Some(first));
+}
+
+#[test]
+fn switch_regression_signed_legacy_extension_replays() {
+    let c = chain("signed-extension", 1);
+    let (batch_file, slot) = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+        10,
+        1,
+        &[0],
+        "memo",
+    )
+    .unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    let mut wire = serde_json::to_value(&batch).unwrap();
+    wire["operator_note"] = serde_json::json!("archive");
+    atomic_write(&batch_file, serde_json::to_vec(&wire).unwrap()).unwrap();
+    let parsed = read_governance_action_batch_file(&batch_file).unwrap();
+    assert_eq!(batch, parsed);
+    verify(&c, &parsed, slot, false).unwrap();
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    let tip = c.store.read_chain_tip().unwrap();
+    crate::cobalt_authority::TEST_RELEASE.set(Some(slot + 1));
+    let replay = verify_blocks(NodeOptions { data_dir: c.dir.clone() }).unwrap();
+    crate::cobalt_authority::TEST_RELEASE.set(None);
+    assert_eq!(replay.tip_hash, tip.block_hash);
+    assert_eq!(replay.state_root, tip.state_root);
+}
+
+fn signed_upgrade_batch(extra_field: bool) -> io::Result<()> {
+    let c = chain("wire-upgrade", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT;
+    let (path, slot) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule")?;
+    let original = read_governance_action_batch_file(&path)?;
+    verify(&c, &original, slot, false)?;
+    let canonical = serde_json::to_string(&original)?;
+    assert!(!canonical.contains("validator_decision_"));
+    if extra_field {
+        let mut input = serde_json::to_value(&original)?;
+        input["operator_note"] = "scheduled".into();
+        atomic_write(&path, serde_json::to_vec_pretty(&input)?)?;
+    }
+    let decoded = read_governance_action_batch_file(&path)?;
+    verify_governance_action_batch_id(&c.genesis, &decoded)?;
+    verify(&c, &decoded, slot, false)?;
+    assert_eq!(decoded.batch_id, original.batch_id);
+    assert!(
+        canonical_governance_replay_batch_payload_json(BATCH_KIND_GOVERNANCE, &path)? == canonical
+    );
+    let rows = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file: path,
+        certificate_file: None,
+    })?;
+    assert!(rows.len() == 1 && rows[0].accepted);
+    let archive = c.store.read_batch_archive()?;
+    let entry = archive
+        .find(BATCH_KIND_GOVERNANCE, &original.batch_id)
+        .unwrap();
+    assert!(entry.payload_json == canonical);
+    assert_eq!(
+        entry.payload_hash,
+        batch_archive_payload_hash(
+            &c.genesis,
+            BATCH_KIND_GOVERNANCE,
+            &original.batch_id,
+            &canonical
+        )?
+    );
+    assert!(
+        verify_blocks(NodeOptions {
+            data_dir: c.dir.clone()
+        })?
+        .verified
+    );
+    Ok(())
+}
+
+#[test]
+fn policy_upgrade_legacy_writer() -> io::Result<()> {
+    signed_upgrade_batch(false)
+}
+
+#[test]
+fn policy_upgrade_legacy_reader_with_metadata() -> io::Result<()> {
+    signed_upgrade_batch(true)
+}
+
+#[test]
+#[ignore = "requires two node builds with identical features"]
+fn policy_upgrade_cross_version_governance() -> io::Result<()> {
+    use std::process::Command;
+
+    let old = std::env::var_os("POSTFIAT_TEST_MAIN_NODE").expect("main node");
+    let new = std::env::var_os("POSTFIAT_TEST_HEAD_NODE").expect("upgrade node");
+    let c = chain("wire-cross-version", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT;
+    let (path, _) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule")?;
+    let original = read_governance_action_batch_file(&path)?;
+    let mut extended = serde_json::to_value(&original)?;
+    extended["operator_note"] = "scheduled".into();
+    let annotated = c.root.join("annotated.json");
+    atomic_write(&annotated, serde_json::to_vec_pretty(&extended)?)?;
+
+    // Each reader receives the same initial state and input file.
+    let mut expected = None;
+    for (input, name) in [(&path, "plain"), (&annotated, "annotated")] {
+        for (writer, label, reader) in [(&old, "main", &new), (&new, "upgrade", &old)] {
+            let dir = c.root.join(format!("{name}-{label}"));
+            super::fastpay_payment_safety::copy_fastpay_node_dir(&c.dir, &dir);
+            let result = Command::new(writer)
+                .args(["apply-governance-batch", "--data-dir"])
+                .arg(&dir)
+                .arg("--batch-file")
+                .arg(input)
+                .output()?;
+            assert!(result.status.success(), "{label} refused {name}");
+            let rows: Vec<Receipt> = serde_json::from_slice(&result.stdout)?;
+            assert!(rows.len() == 1 && rows[0].accepted);
+            let store = NodeStore::new(&dir);
+            let archive = store.read_batch_archive()?;
+            let entry = archive
+                .find(BATCH_KIND_GOVERNANCE, &original.batch_id)
+                .unwrap();
+            assert!(entry.payload_json == serde_json::to_string(&original)?);
+            let identity = (
+                entry.payload_hash.clone(),
+                store.read_chain_tip()?.state_root,
+            );
+            assert_eq!(expected.get_or_insert_with(|| identity.clone()), &identity);
+            let replay = Command::new(reader)
+                .args(["verify-state", "--data-dir"])
+                .arg(&dir)
+                .output()?;
+            assert!(
+                replay.status.success(),
+                "peer could not replay {name} from {label}"
+            );
+            let report: serde_json::Value = serde_json::from_slice(&replay.stdout)?;
+            assert_eq!(report["verified"], true);
+            println!("{label} committed {name}, archive and state matched, peer replayed");
+        }
+    }
+    Ok(())
 }

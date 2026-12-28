@@ -14,6 +14,7 @@ inductive TxFamily where
   | fastPayCert
   | fastPayUnwrap
   | fastPayDeposit
+  | fastLaneCertificate
   | fastSwapSettlement
   | sp1Groth16Asset
   | navCoinMint

@@ -77,7 +77,7 @@ pub(super) enum PendingStage {
 pub(super) struct PendingExecution<'a> {
     pub(super) genesis: &'a Genesis,
     pub(super) block_height: u64,
-    pub(super) compatibility: AssetExecutionCompatibility,
+    pub(super) compatibility: AssetExecutionCompatibility<'a>,
     /// Orchard balances for the asset family. Ignored when the mempool holds
     /// no asset transaction, as no executor reads them then.
     pub(super) orchard_balances: &'a [AssetOrchardAssetBalance],
@@ -324,7 +324,7 @@ struct ViewSlot {
     genesis: Genesis,
     base: Arc<LedgerState>,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: postfiat_execution::AssetExecutionCacheKey,
     checkpoints: Arc<PendingView>,
     store_path: Option<PathBuf>,
     last_used: u64,
@@ -333,7 +333,7 @@ struct ViewSlot {
 impl ViewSlot {
     fn matches(&self, base: &LedgerState, execution: &PendingExecution<'_>) -> bool {
         self.block_height == execution.block_height
-            && self.compatibility == execution.compatibility
+            && self.compatibility == execution.compatibility.cache_key()
             && self.genesis == *execution.genesis
             && *self.base == *base
     }
@@ -534,6 +534,22 @@ fn pending_checkpoint_inner(
     version: Option<&Arc<MempoolState>>,
     path: Option<&Path>,
 ) -> Result<Arc<LedgerState>, StalePending> {
+    if execution.genesis.root_account_hash.is_some()
+        && mempool
+            .pending_asset_transactions
+            .iter()
+            .any(|e| e.transaction.unsigned.uses_root_authority())
+    {
+        let mut pending = mempool.clone();
+        let (controls, ordinary) = pending
+            .pending_asset_transactions
+            .into_iter()
+            .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
+        pending.pending_asset_transactions = ordinary;
+        let mut overlay = base.clone();
+        run_entries(&controls, execution, &mut overlay)?;
+        return pending_checkpoint_inner(&overlay, &pending, execution, upto, None, None);
+    }
     let execution = PendingExecution {
         genesis: execution.genesis,
         block_height: execution.block_height,
@@ -580,7 +596,7 @@ fn pending_checkpoint_inner(
                     base,
                     genesis: execution.genesis.clone(),
                     block_height: execution.block_height,
-                    compatibility: execution.compatibility,
+                    compatibility: execution.compatibility.cache_key(),
                     last_used: clock,
                 });
                 views.views.len() - 1
@@ -830,12 +846,19 @@ pub(super) fn precheck_signer_account<'a>(
 ) -> Result<&'a Account, (&'static str, String)> {
     let (noun, missing) = match role {
         SignerRole::Sender => ("sender", "sender account does not exist"),
-        SignerRole::Source => ("source", "source account does not exist"),
+        SignerRole::Source | SignerRole::Root => ("source", "source account does not exist"),
     };
     let Some(account) = ledger.account(address) else {
         return Err(("missing_sender", missing.to_string()));
     };
-    if let Some(account_public_key_hex) = account.public_key_hex.as_deref() {
+    let bound = match role {
+        SignerRole::Root => account
+            .root_authority
+            .as_ref()
+            .map(|a| a.root_public_key_hex.as_str()),
+        _ => account.public_key_hex.as_deref(),
+    };
+    if let Some(account_public_key_hex) = bound {
         if account_public_key_hex != public_key_hex {
             return Err((
                 "sender_key_mismatch",
@@ -843,7 +866,15 @@ pub(super) fn precheck_signer_account<'a>(
             ));
         }
     }
-    let Some(expected_sequence) = account.sequence.checked_add(1) else {
+    let counter = if role == SignerRole::Root {
+        account
+            .root_authority
+            .as_ref()
+            .map_or(0, |a| a.root_sequence())
+    } else {
+        account.sequence
+    };
+    let Some(expected_sequence) = counter.checked_add(1) else {
         return Err(("sequence_overflow", format!("{noun} sequence is exhausted")));
     };
     if sequence != expected_sequence {
@@ -858,6 +889,7 @@ pub(super) fn precheck_signer_account<'a>(
 /// The word the executors use for the signing account in their messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SignerRole {
+    Root,
     /// Plain transfers and `payment_v2`.
     Sender,
     /// Asset, escrow, NFT and offer transactions.

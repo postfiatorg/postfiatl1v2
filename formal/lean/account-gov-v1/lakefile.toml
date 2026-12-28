@@ -1,0 +1,14 @@
+name = "account_gov_v1"
+version = "0.1.0"
+defaultTargets = ["AccountGovV1", "account_gov_v1_check"]
+
+# Strict gate: any warning (unused variable, deprecated lemma, `sorry`) fails the build.
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "AccountGovV1"
+
+[[lean_exe]]
+name = "account_gov_v1_check"
+root = "Main"

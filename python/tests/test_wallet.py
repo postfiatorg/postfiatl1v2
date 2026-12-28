@@ -3283,6 +3283,18 @@ class FastPayClientMethodTests(unittest.TestCase):
 
 
 class FastPayFlowTests(unittest.TestCase):
+    def test_fastpay_commitment_matches_execution_vector(self):
+        obj = {"id": "a", "version": 1, "value": 42, "asset": "PFT"}
+        memo = wallet_module._fastpay_input_commitment([obj], "alice")
+        self.assertEqual(
+            memo["memo_data"],
+            "48995e05d106bedb52beaf11b309a8b47819506e0c9fba3905b8b05752cb8d2a"
+            "b7df5daf919ce28a9c1aa3d70b0663d9",
+        )
+        obj["owner_address"] = "changed"
+        self.assertNotEqual(wallet_module._fastpay_input_commitment([obj], "alice"), memo)
+
+
     """Tests for the full FastPay owned-transfer flow: sign → collect votes → apply."""
 
     def _make_order_json(self, input_id="obj1", input_version=1, amount=90, fee=10, nonce=1):
@@ -3900,9 +3912,9 @@ class FastPayFlowTests(unittest.TestCase):
             self.assertEqual(wallet.public_key_hex, "owner_pk")
             self.assertEqual(capabilities, recovery_caps)
             self.assertEqual(order["recovery"]["committee_epoch"], 7)
-            self.assertEqual(order["recovery"]["valid_from_height"], 20)
-            self.assertEqual(order["recovery"]["expires_at_height"], 28)
-            self.assertEqual(order["recovery"]["recovery_closes_at_height"], 40)
+            self.assertEqual(order["recovery"]["valid_from_height"], 19)
+            self.assertEqual(order["recovery"]["expires_at_height"], 27)
+            self.assertEqual(order["recovery"]["recovery_closes_at_height"], 39)
             signed_order = json.loads(json.dumps(order))
             signed_order["recovery"]["lock_id"] = lock_id
             return {
@@ -4817,9 +4829,10 @@ class FastPayFlowTests(unittest.TestCase):
             recovery_caps,
             wallet=wallet,
             validators=records,
-            committee_strict=committee_obj is not None,
+            committee=committee_obj,
         )
         self.assertEqual(window["committee_epoch"], 7)
+        self.assertEqual(window["valid_from_height"], 20)
 
         explicit_records, explicit_committee = wallet_module._fastpay_v3_committee_records(
             PostFiatRpcClient("127.0.0.1:1234"),
@@ -4829,6 +4842,61 @@ class FastPayFlowTests(unittest.TestCase):
         )
         self.assertIsNone(explicit_committee)
         self.assertEqual(len(explicit_records), 6)
+
+    def test_fastpay_v3_order_starts_one_block_back_and_never_before_the_committee(self) -> None:
+        for committee_start, start in ((10, 19), (19, 19), (20, 20)):
+            with self.subTest(committee_start=committee_start):
+                report = self._fastpay_recovery_committee_report(valid_from_height=committee_start)
+                client = PostFiatRpcClient("127.0.0.1:1234")
+                capabilities = self._fastpay_recovery_caps(valid_from_height=committee_start)
+                with mock.patch.object(client, "fastpay_recovery_committee", return_value=report):
+                    records, committee = wallet_module._fastpay_v3_committee_records(
+                        client, capabilities, wallet=self._wallet()
+                    )
+                window = wallet_module._fastpay_recovery_window(
+                    capabilities, wallet=self._wallet(), validators=records, committee=committee
+                )
+                self.assertEqual(window["valid_from_height"], start)
+                self.assertEqual(window["expires_at_height"], start + 8)
+                self.assertEqual(window["recovery_closes_at_height"], start + 20)
+
+    def test_fastpay_v3_resends_the_same_signed_order_when_a_vote_is_too_early(self) -> None:
+        validators = [{"node_id": f"validator-{index}"} for index in range(4)]
+        too_early = RpcError(
+            "owned_sign_v3", {"code": "owned_sign_v3_failed", "message": "refused: NotYetValid"}
+        )
+        other = RpcError(
+            "owned_sign_v3", {"code": "owned_sign_v3_failed", "message": "refused: UnknownInput"}
+        )
+        resends = wallet_module.FASTPAY_TOO_EARLY_RESENDS
+        cases = (("one refusal", 1, 3, 2), ("always refused", resends + 1, 2, resends + 1))
+        for method, collect in (
+            ("owned_sign_v3", wallet_module._collect_fastpay_votes_v3),
+            ("owned_unwrap_sign_v3", wallet_module._collect_fastpay_unwrap_votes_v3),
+        ):
+            for label, refusals, vote_count, sent_count in cases:
+                with self.subTest(method=method, label=label):
+                    client = PostFiatRpcClient("127.0.0.1:1234")
+                    sent: dict[str, list[str]] = {row["node_id"]: [] for row in validators}
+
+                    def vote(order_json, validator_id):
+                        sent[validator_id].append(order_json)
+                        if validator_id == "validator-0":
+                            raise other
+                        if validator_id == "validator-1" and len(sent[validator_id]) <= refusals:
+                            raise too_early
+                        return {"validator_id": validator_id, "signature_hex": "vote"}
+
+                    with (
+                        mock.patch.object(client, method, side_effect=vote),
+                        mock.patch.object(wallet_module, "FASTPAY_TOO_EARLY_WAIT_SECONDS", 0.01),
+                    ):
+                        votes = collect(client, {"order": "signed"}, validators, 3)
+                    self.assertEqual(len(votes), vote_count)
+                    self.assertEqual(
+                        [len(orders) for orders in sent.values()], [1, sent_count, 1, 1]
+                    )
+                    self.assertEqual({o for orders in sent.values() for o in orders}, {'{"order":"signed"}'})
 
     def test_fastpay_v3_rejects_non_committee_votes_and_acks_and_mismatched_finality_metadata(self) -> None:
         wallet = self._wallet()
@@ -5307,6 +5375,7 @@ class FastPayFlowTests(unittest.TestCase):
         connect.assert_called_once_with(
             "ws://127.0.0.1:8080",
             origin="https://wallet.example.test",
+            additional_headers={"Authorization": "Bearer test-session-token"},
             open_timeout=client.timeout_seconds,
             close_timeout=client.timeout_seconds,
             max_size=client.response_byte_cap,

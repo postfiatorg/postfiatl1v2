@@ -62,6 +62,14 @@ fn reserve_ports(count: usize) -> (u16, Vec<TcpListener>, Vec<TcpListener>) {
 
 impl LoopTestNet {
     fn create(label: &str) -> Self {
+        Self::with_compact_activation(label, None)
+    }
+
+    fn with_compact_activation(label: &str, compact_height: Option<u64>) -> Self {
+        Self::sized(label, compact_height, VALIDATORS)
+    }
+
+    fn sized(label: &str, compact_height: Option<u64>, count: usize) -> Self {
         let root = std::env::temp_dir().join(format!(
             "postfiat-validator-loop-{label}-{}-{}",
             std::process::id(),
@@ -70,21 +78,21 @@ impl LoopTestNet {
                 .expect("clock")
                 .as_nanos()
         ));
-        let data_dirs = (0..VALIDATORS)
+        std::fs::create_dir_all(&root).unwrap();
+        let genesis_file = root.join("test-genesis.json");
+        let mut genesis = postfiat_types::Genesis::new_with_validator_count(CHAIN_ID, count as u32);
+        genesis.consensus_v2_activation_height = Some(1);
+        genesis.heartbeat_block_activation_height = Some(1);
+        genesis.compact_vote_activation_height = compact_height;
+        std::fs::write(&genesis_file, genesis.to_json().unwrap()).unwrap();
+        let data_dirs = (0..count)
             .map(|index| {
                 let data_dir = root.join(format!("validator-{index}"));
-                postfiat_node::init_consensus_v2_with_heartbeat_activation(
-                    InitConsensusV2Options {
-                        data_dir: data_dir.clone(),
-                        chain_id: CHAIN_ID.to_string(),
-                        node_id: format!("validator-{index}"),
-                        validator_count: VALIDATORS as u32,
-                        // Consensus v2 (and so view changes) from the first block.
-                        activation_height: 1,
-                        storage_activation_height: None,
-                    },
-                    Some(1),
-                )
+                postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
+                    data_dir: data_dir.clone(),
+                    node_id: format!("validator-{index}"),
+                    genesis_file: genesis_file.clone(),
+                })
                 .expect("init validator");
                 data_dir
             })
@@ -135,19 +143,15 @@ impl LoopTestNet {
                 .expect("protect isolated key");
         }
         let topology_file = root.join("topology.json");
-        let (base_port, listeners, rpc_listeners) = reserve_ports(VALIDATORS);
-        postfiat_node::write_consensus_v2_topology_with_heartbeat_activation(
-            TopologyConsensusV2Options {
-                chain_id: CHAIN_ID.to_string(),
-                validators: VALIDATORS as u32,
+        let (base_port, listeners, rpc_listeners) = reserve_ports(count);
+        postfiat_node::write_topology_from_genesis_file(
+            postfiat_node::TopologyFromGenesisFileOptions {
+                genesis_file,
                 base_port,
                 rpc_base_port: Some(base_port.saturating_add(100)),
-                hosts: Some(vec!["127.0.0.1".to_string(); VALIDATORS]),
+                hosts: Some(vec!["127.0.0.1".to_string(); count]),
                 output_file: topology_file.clone(),
-                activation_height: 1,
-                storage_activation_height: None,
             },
-            Some(1),
         )
         .expect("write topology");
         let (_, validators) = live_consensus_v2_context(&data_dirs[0]).expect("consensus context");
@@ -158,7 +162,7 @@ impl LoopTestNet {
             rpc_base_port: base_port.saturating_add(100),
             listeners: listeners.into_iter().map(Some).collect(),
             rpc_listeners: rpc_listeners.into_iter().map(Some).collect(),
-            running: (0..VALIDATORS).map(|_| None).collect(),
+            running: (0..count).map(|_| None).collect(),
             validator_ids: validators.validator_ids(),
         }
     }
@@ -179,6 +183,11 @@ impl LoopTestNet {
         let shutdown = Arc::new(AtomicBool::new(false));
         let serve_shutdown = Arc::clone(&shutdown);
         let serve_dir = data_dir.clone();
+        // All seats start from one identical genesis snapshot. Avoid
+        // 25 simultaneous catch-up scans there. On restart do the normal
+        // catch-up scan, including when the stopped validator missed a block.
+        let catch_up_on_start =
+            !serve_dir.join("compact-loopback").is_file() || self.tip(index) > 0;
         let serve = thread::spawn(move || {
             crate::transport_runtime::transport_validator_serve_inner(
                 serve_dir.clone(),
@@ -200,8 +209,8 @@ impl LoopTestNet {
                     asset_orchard_private_egress_verifier_ms: Some(0.0),
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
-                true, // Use the catch-up worker that the validator service starts in production.
-                Some(listener),
+                catch_up_on_start,
+                &mut Some(listener),
                 &serve_shutdown,
             )
         });
@@ -240,7 +249,7 @@ impl LoopTestNet {
         for running in self.running.iter().flatten() {
             running.shutdown.store(true, Ordering::Release);
         }
-        let reports = (0..VALIDATORS)
+        let reports = (0..self.running.len())
             .filter_map(|index| self.stop(index))
             .collect();
         let _ = crate::transport_runtime::clear_transport_vote_stream_pool_for_test(
@@ -375,7 +384,7 @@ impl Drop for LoopTestNet {
         for running in self.running.iter().flatten() {
             running.shutdown.store(true, Ordering::Release);
         }
-        for index in 0..VALIDATORS {
+        for index in 0..self.running.len() {
             if let Some(running) = self.running[index].take() {
                 let _ = running.serve.join();
                 let _ = running.looper.join();
@@ -467,6 +476,7 @@ fn sign_first_transfer(
         .read_genesis()
         .expect("genesis");
     let unsigned = postfiat_types::UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -478,6 +488,7 @@ fn sign_first_transfer(
         amount,
         fee: 100,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key.private_key_hex).expect("private key hex");
     let signature =
@@ -506,6 +517,11 @@ fn submit_locally(net: &LoopTestNet, index: usize, signed: &SignedTransfer) -> S
             Err(error) if error.to_string().contains("stale pending") => {
                 postfiat_node::prune_unexecutable_mempool_entries(&net.data_dirs[index])
                     .expect("prune");
+                last_error = Some(error);
+                thread::sleep(Duration::from_millis(100));
+            }
+            // Another admission won the race and the node asks the sender to try again.
+            Err(error) if error.to_string().contains("retry submission") => {
                 last_error = Some(error);
                 thread::sleep(Duration::from_millis(100));
             }
@@ -1661,7 +1677,7 @@ fn consensus_v2_proof_id_excludes_view_proposer_and_certificate_and_heartbeat_ac
 
     // Forged alternate view-1 certificate must be rejected.
     let mut forged = cert_v1.clone();
-    forged.certificate.votes[0].signature_hex = "00".repeat(32);
+    forged.certificate.votes.legacy_mut().unwrap()[0].signature_hex = "00".repeat(32);
     let mut forged_env = env_v1.clone();
     forged_env.certificate_json = Some(serde_json::to_string(&forged).expect("forged json"));
     assert!(
@@ -1983,10 +1999,7 @@ fn dos_hardening_unverified_cert_fair_queue_vote_eviction_and_artifact_pruning()
         node_id: "validator-0".to_string(),
         loop_dir: loop_dir.clone(),
         events: Arc::new(Mutex::new(None)),
-        workers: PeerWorkers {
-            senders: BTreeMap::new(),
-            handles: Vec::new(),
-        },
+        workers: PeerWorkers::default(),
         inbox: Arc::clone(&inbox),
         heartbeat_height: Arc::new(AtomicU64::new(1)),
         heartbeat_view: Arc::new(AtomicU64::new(0)),
@@ -2306,7 +2319,7 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
                 asset_orchard_private_egress_verifier_breakdown: None,
             }),
             false,
-            Some(listener),
+            &mut Some(listener),
             &serve_shutdown,
         )
     });
@@ -2321,6 +2334,7 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
         proposal_file: hb_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -2354,6 +2368,7 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
         proposal_file: hb_proposal,
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop,
             timeout_certificate: None,
@@ -2484,7 +2499,7 @@ fn signer_registration_stays_active_across_multiple_serve_passes() {
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
                 false,
-                Some(port_holder),
+                &mut Some(port_holder),
                 &stop,
             )
         });
@@ -2891,6 +2906,7 @@ fn sign_transfer_from_data_dir(
 ) -> SignedTransfer {
     let genesis = NodeStore::new(data_dir).read_genesis().expect("genesis");
     let unsigned = postfiat_types::UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -2902,6 +2918,7 @@ fn sign_transfer_from_data_dir(
         amount,
         fee: 100,
         sequence,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key.private_key_hex).expect("private key hex");
     let signature =
@@ -3396,6 +3413,104 @@ fn stale_tip_sidecar_is_reconciled_on_startup_and_post_round_tip_read() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(feature = "new-devnet-accounts")]
+use postfiat_node as node;
+#[cfg(feature = "new-devnet-accounts")]
+include!("validator_loop_tests/engine.rs");
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn keyed_ledger_commit_updates_transactional_tip_sidecar() {
+    let root = fresh_temp_dir("keyed-sidecar-update");
+    let data_dir = root.join("validator-0");
+    let genesis_file = root.join("genesis.json");
+    let mut genesis = postfiat_types::Genesis::new_with_validator_count("keyed-sidecar-test", 1);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    genesis.replicated_state_v2_activation_height = Some(0);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    genesis.heartbeat_block_activation_height = Some(1);
+    let (_, keys) = fastpay_root_fixture::registrations::register(&mut genesis).unwrap();
+    std::fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+    postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
+        data_dir: data_dir.clone(),
+        node_id: "validator-0".to_string(),
+        genesis_file,
+    })
+    .expect("init keyed-ledger single validator");
+
+    fastpay_root_fixture::write_fixture_keys(&data_dir, &genesis, keys);
+    let prior = commit_engine_mempool_transfers(
+        &data_dir,
+        &genesis,
+        fastpay_root_fixture::batch_certificate,
+        |height| assert_eq!(read_tip_height(&data_dir).unwrap(), height),
+    );
+
+    // Simulate a crash after the second transfer commits but before its sidecar update.
+    std::fs::write(data_dir.join("chain_tip_generation.v1"), prior).unwrap();
+    assert_eq!(read_tip_height(&data_dir).expect("stale tip height"), 2);
+    let topology_file = write_single_validator_topology(&root, &data_dir, 45_270);
+    let config = ValidatorLoopConfig {
+        data_dir: data_dir.clone(),
+        topology_file,
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        vote_dir: data_dir.join("votes"),
+        heartbeat_interval_ms: 600_000,
+        view_timeout_ms: 60_000,
+        max_view_timeout_ms: 300_000,
+        poll_ms: 20,
+        max_block_transactions: 64,
+        max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
+        round_timeout_ms: 5_000,
+        send_retries: 0,
+        retry_backoff_ms: 10,
+        quorum_early_full_propagation: true,
+    };
+    let mut runtime = LoopRuntime {
+        config: &config,
+        node_id: "validator-0".to_string(),
+        loop_dir: root.join("loop"),
+        events: Arc::new(Mutex::new(None)),
+        workers: PeerWorkers::default(),
+        inbox: Arc::new(ValidatorLoopInbox::new(600_000, 1)),
+        heartbeat_height: Arc::new(AtomicU64::new(3)),
+        heartbeat_view: Arc::new(AtomicU64::new(0)),
+        report: ValidatorLoopReport::default(),
+    };
+    let now = Instant::now();
+    let mut state = LoopState {
+        height: 3,
+        view: 0,
+        consecutive_failures: 0,
+        timeout_certificate: None,
+        view_entered: now,
+        expected_since: None,
+        last_block_at: now,
+        proposed: BTreeSet::new(),
+        timeout_sent_at: BTreeMap::new(),
+        leader_reshared: BTreeSet::new(),
+        timer_extended: BTreeSet::new(),
+        verified_votes: BTreeMap::new(),
+        failed_aggregations: BTreeSet::new(),
+        shared_tx_ids: BTreeSet::new(),
+        context: None,
+    };
+    send_timeout_vote(&mut runtime, &mut state).expect("timeout vote error branch returns Ok");
+    assert_eq!(
+        runtime.report.timeout_votes_signed, 0,
+        "stale timeout vote must remain blocked"
+    );
+    assert_eq!(
+        read_tip_height(&data_dir).expect("reconciled tip height"),
+        3,
+        "timeout vote ambiguity failure must reconcile stale sidecar back to height 3"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn coordinated_loop_early_error_stops_serve_and_returns_loop_error() {
     let root = fresh_temp_dir("coord-early-err");
@@ -3548,6 +3663,187 @@ fn coordinated_loop_panic_stops_serve_and_returns_panic_error() {
 }
 
 #[test]
+fn proposal_request_staging_dirs_are_released_and_never_reach_the_cap() {
+    use crate::transport_runtime::{
+        prune_stale_transport_proposal_request_dirs, reserve_transport_proposal_request_dir,
+    };
+    let cap = crate::MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS;
+    let vote_dir = fresh_temp_dir("proposal-request-dirs").join("votes");
+    let request_root = vote_dir.join("proposal-requests");
+    let dir_count = || std::fs::read_dir(&request_root).expect("read root").count();
+
+    // Far more sequential requests than the cap: each one releases its slot.
+    for index in 0..cap * 2 + 1 {
+        let staged = reserve_transport_proposal_request_dir(&vote_dir, &format!("msg-{index}"))
+            .unwrap_or_else(|error| panic!("request {index} hit the cap: {error}"));
+        std::fs::write(staged.path().join("batch.json"), "{}").expect("write staged batch");
+        assert_eq!(dir_count(), 1);
+    }
+    assert_eq!(
+        dir_count(),
+        0,
+        "finished requests must leave nothing behind"
+    );
+
+    // An error or panic while the request is in flight releases it too.
+    let failed: Result<(), String> = (|| {
+        let _staged = reserve_transport_proposal_request_dir(&vote_dir, "failing")?;
+        Err("reconstruction failed".to_string())
+    })();
+    assert!(failed.is_err());
+    let panicked = std::panic::catch_unwind(|| {
+        let _staged = reserve_transport_proposal_request_dir(&vote_dir, "panicking").unwrap();
+        panic!("handler panic");
+    });
+    assert!(panicked.is_err());
+    assert_eq!(dir_count(), 0);
+
+    // The cap still bounds requests in flight, and a replayed message id gets
+    // its own directory rather than sharing one that is still in use.
+    let mut in_flight = (0..cap)
+        .map(|_| reserve_transport_proposal_request_dir(&vote_dir, "replayed").expect("in flight"))
+        .collect::<Vec<_>>();
+    assert_eq!(dir_count(), cap);
+    let refused = reserve_transport_proposal_request_dir(&vote_dir, "over-cap")
+        .expect_err("cap must refuse while every slot is in flight");
+    assert!(refused.contains("reached cap"), "{refused}");
+    in_flight.pop();
+    let admitted = reserve_transport_proposal_request_dir(&vote_dir, "after-release")
+        .expect("a released slot admits the next request");
+    drop(admitted);
+    drop(in_flight);
+    assert_eq!(dir_count(), 0);
+
+    // Leftovers of a killed process: young ones are kept, stale ones swept,
+    // and anything that is not a real directory is left alone.
+    for index in 0..3 {
+        std::fs::create_dir_all(request_root.join(format!("leftover-{index}"))).expect("leftover");
+        std::fs::write(
+            request_root.join(format!("leftover-{index}/batch.json")),
+            "{}",
+        )
+        .expect("leftover batch");
+    }
+    std::fs::write(request_root.join("stray-file"), "keep").expect("stray file");
+    prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::from_secs(3_600));
+    assert_eq!(dir_count(), 4);
+    prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::ZERO);
+    assert_eq!(dir_count(), 1);
+    assert!(request_root.join("stray-file").exists());
+
+    // The validator loop sweep covers proposal-requests/ as well.
+    let old_leftover = request_root.join("old-leftover");
+    std::fs::create_dir_all(&old_leftover).expect("old leftover");
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(7_200);
+    std::fs::File::open(&old_leftover)
+        .and_then(|dir| dir.set_modified(two_hours_ago))
+        .expect("age leftover");
+    let young_leftover = request_root.join("young-leftover");
+    std::fs::create_dir_all(&young_leftover).expect("young leftover");
+    prune_old_vote_request_artifacts(&vote_dir, 1, false);
+    assert!(!old_leftover.exists(), "stale staging dir must be swept");
+    assert!(
+        young_leftover.exists(),
+        "in-flight staging dir must be kept"
+    );
+}
+
+#[test]
+fn proposal_request_staging_dirs_held_by_a_live_guard_survive_stale_pruning() {
+    use crate::transport_runtime::{
+        prune_stale_transport_proposal_request_dirs, reserve_transport_proposal_request_dir,
+        STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    };
+    let vote_dir = fresh_temp_dir("proposal-request-dirs-live-guard").join("votes");
+    let request_root = vote_dir.join("proposal-requests");
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(7_200);
+    let age = |path: &Path| {
+        std::fs::File::open(path)
+            .and_then(|dir| dir.set_modified(two_hours_ago))
+            .expect("age staging dir");
+    };
+
+    // A stalled handler: its guard is alive but the directory looks ancient.
+    let stalled = reserve_transport_proposal_request_dir(&vote_dir, "stalled").expect("reserve");
+    let staged_batch = stalled.path().join("batch.json");
+    std::fs::write(&staged_batch, "{}").expect("write staged batch");
+    age(stalled.path());
+    // A leftover of a killed process: just as old, owned by nobody.
+    let unowned = request_root.join("unowned-leftover");
+    std::fs::create_dir_all(&unowned).expect("unowned leftover");
+    std::fs::write(unowned.join("batch.json"), "{}").expect("unowned batch");
+    age(&unowned);
+
+    // Both sweep paths: the direct prune and the validator loop sweep.
+    prune_stale_transport_proposal_request_dirs(
+        &vote_dir,
+        STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    );
+    assert!(
+        !unowned.exists(),
+        "unowned stale staging dir must be pruned"
+    );
+    assert!(
+        staged_batch.exists(),
+        "live guard's staged files must survive the prune"
+    );
+    prune_old_vote_request_artifacts(&vote_dir, 1, false);
+    assert!(
+        staged_batch.exists(),
+        "live guard's staged files must survive the loop sweep"
+    );
+    // Even a zero age threshold does not override live ownership.
+    prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::ZERO);
+    assert!(staged_batch.exists());
+
+    // Dropping the guard releases the directory and its ownership.
+    let stalled_path = stalled.path().to_path_buf();
+    drop(stalled);
+    assert!(!stalled_path.exists());
+    std::fs::create_dir_all(&stalled_path).expect("recreate as unowned");
+    age(&stalled_path);
+    prune_stale_transport_proposal_request_dirs(
+        &vote_dir,
+        STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    );
+    assert!(
+        !stalled_path.exists(),
+        "ownership must end when the guard drops"
+    );
+}
+
+#[test]
+fn proposal_request_staging_dirs_cap_ignores_stray_files() {
+    use crate::transport_runtime::reserve_transport_proposal_request_dir;
+    let cap = crate::MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS;
+    let vote_dir = fresh_temp_dir("proposal-request-dirs-stray-files").join("votes");
+    let request_root = vote_dir.join("proposal-requests");
+    std::fs::create_dir_all(&request_root).expect("request root");
+    for index in 0..cap + 8 {
+        std::fs::write(request_root.join(format!("stray-{index}")), "x").expect("stray file");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&vote_dir, request_root.join("stray-symlink")).expect("symlink");
+
+    // Stray non-directories consume no slot...
+    let mut in_flight = (0..cap)
+        .map(|index| {
+            reserve_transport_proposal_request_dir(&vote_dir, "msg")
+                .unwrap_or_else(|error| panic!("request {index} refused by stray files: {error}"))
+        })
+        .collect::<Vec<_>>();
+    // ...and real in-flight directories still hit the cap.
+    let refused = reserve_transport_proposal_request_dir(&vote_dir, "over-cap")
+        .expect_err("cap must still bound real directories");
+    assert!(refused.contains("reached cap"), "{refused}");
+    in_flight.clear();
+    assert!(
+        request_root.join("stray-0").exists(),
+        "stray files are left alone"
+    );
+}
+
+#[test]
 fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_files() {
     let root = fresh_temp_dir("prune-vote-requests");
     let data_dir = init_single_validator_chain(&root, 1, Some(1));
@@ -3572,7 +3868,8 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
     })
     .expect("propose hb");
     h25_proposal.block_height = 25;
-    let h25_payload_hash = h25_proposal.payload_hash.clone();
+    let h25_payload_hash = postfiat_node::proposal_payload_commitment(&data_dir, &h25_proposal)
+        .expect("h25 payload commitment");
     let h25_proposal_json = serde_json::to_string_pretty(&h25_proposal).expect("serialize h25");
     let hb_batch_raw = std::fs::read_to_string(&hb_batch).expect("read hb batch");
 
@@ -3613,13 +3910,54 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
         target
     };
 
+    if cfg!(feature = "new-devnet-accounts") {
+        let path = requests_dir.join("large-qc.proposal.json");
+        let batch_path = requests_dir.join("large-qc.batch.json");
+        let tc_path = requests_dir.join("large-qc.timeout-certificate.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "block_height": 1, "valid_qc": "x".repeat(3 * 1024 * 1024),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&batch_path, "{}").unwrap();
+        std::fs::write(&tc_path, "{}").unwrap();
+        // Non-profile sweep leaves >1 MiB proposal and its siblings untouched.
+        prune_old_vote_request_artifacts(&vote_dir, 25, false);
+        assert!(path.exists());
+        assert!(batch_path.exists());
+        assert!(tc_path.exists());
+        // Profile sweep aligns with the 64 MiB proposal cap and prunes >2 MiB proposals and siblings.
+        prune_old_vote_request_artifacts(&vote_dir, 25, true);
+        assert!(!path.exists());
+        assert!(!batch_path.exists());
+        assert!(!tc_path.exists());
+        // Recent >2 MiB profile proposals within retention window are preserved.
+        let recent_path = requests_dir.join("recent-large-qc.proposal.json");
+        std::fs::write(
+            &recent_path,
+            serde_json::to_vec(&serde_json::json!({
+                "block_height": 20, "valid_qc": "x".repeat(3 * 1024 * 1024),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        prune_old_vote_request_artifacts(&vote_dir, 25, true);
+        assert!(recent_path.exists());
+        let _ = std::fs::remove_file(&recent_path);
+        write_triplet("h1", 1);
+        write_triplet("h8", 8);
+    }
+
     // Below retention horizon (keep_from == 0): nothing pruned.
-    prune_old_vote_request_artifacts(&vote_dir, VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS);
+    prune_old_vote_request_artifacts(&vote_dir, VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS, false);
     assert!(requests_dir.join("h1.proposal.json").exists());
     assert!(requests_dir.join("h8.proposal.json").exists());
 
     // At height 25 (keep_from = 9): heights 1 and 8 pruned; 9, 25, fresh orphans, symlink, empty stem, and unrelated kept.
-    prune_old_vote_request_artifacts(&vote_dir, 25);
+    prune_old_vote_request_artifacts(&vote_dir, 25, false);
     for stem in ["h1", "h8"] {
         assert!(!requests_dir.join(format!("{stem}.proposal.json")).exists());
         assert!(!requests_dir.join(format!("{stem}.batch.json")).exists());
@@ -3676,10 +4014,7 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
         node_id: "validator-0".to_string(),
         loop_dir,
         events: Arc::new(Mutex::new(None)),
-        workers: PeerWorkers {
-            senders: BTreeMap::new(),
-            handles: Vec::new(),
-        },
+        workers: PeerWorkers::default(),
         inbox,
         heartbeat_height: Arc::new(AtomicU64::new(1)),
         heartbeat_view: Arc::new(AtomicU64::new(0)),
@@ -3726,6 +4061,9 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
             "transparent".to_string()
         ))
     );
+
+    std::fs::write(requests_dir.join("h25.batch.json"), "{}").unwrap();
+    assert!(find_reproposal_batch(&runtime, 25, &h25_payload_hash).is_none());
 
     unregister_inbox(&data_dir);
     let _ = std::fs::remove_dir_all(&root);
@@ -3842,7 +4180,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
                 asset_orchard_private_egress_verifier_breakdown: None,
             }),
             false,
-            Some(listener),
+            &mut Some(listener),
             &serve_shutdown,
         )
     });
@@ -3877,6 +4215,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -3942,6 +4281,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -3981,6 +4321,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: forged_valid_qc_v2,
             timeout_certificate: None,
@@ -4008,7 +4349,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         high_qc: Some(forged_qc_ref.clone()),
         validators: vec!["validator-0".to_string()],
         quorum: 1,
-        votes: Vec::new(),
+        votes: Vec::new().into(),
         certificate_id: "11".repeat(32),
     };
     let forged_tc_file_value = BlockTimeoutCertificateFile {
@@ -4056,6 +4397,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: forged_v1_proposal_path,
         timeout_certificate_file: Some(forged_tc_path),
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: forged_v1_v2,
             timeout_certificate: Some(forged_v2_tc),
@@ -4108,7 +4450,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         block: Some(v2_prop.block.clone()),
         validators: vec!["validator-0".to_string()],
         quorum: 1,
-        votes: Vec::new(),
+        votes: Vec::new().into(),
         certificate_id: "44".repeat(32),
     };
     let forged_precommit = transport_block_vote_request(TransportBlockVoteRequestOptions {
@@ -4120,6 +4462,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Precommit,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -4149,6 +4492,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -4184,6 +4528,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal,
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Precommit,
             proposal: v2_prop,
             timeout_certificate: None,
@@ -4274,6 +4619,13 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         verified_reproposal_req.is_ok(),
         "verified high_qc re-proposal on proposal endpoint must be exempt: {verified_reproposal_req:?}"
     );
+    let leftover_proposal_request_dirs = std::fs::read_dir(vote_dir.join("proposal-requests"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(
+        leftover_proposal_request_dirs, 0,
+        "a handled proposal request must remove its proposal-requests/ staging directory"
+    );
 
     let verified_reproposal_vote = transport_block_vote_request(TransportBlockVoteRequestOptions {
         data_dir: data_dir.clone(),
@@ -4284,6 +4636,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: real_v1_proposal_path,
         timeout_certificate_file: Some(real_tc_file),
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: real_v1_v2_prop,
             timeout_certificate: Some(real_v2_tc),
@@ -4441,10 +4794,7 @@ fn propose_retains_inflight_entries_and_prunes_after_commit() {
             node_id: leader_h1.clone(),
             loop_dir,
             events: Arc::new(Mutex::new(None)),
-            workers: PeerWorkers {
-                senders: BTreeMap::new(),
-                handles: Vec::new(),
-            },
+            workers: PeerWorkers::default(),
             inbox,
             heartbeat_height: Arc::new(AtomicU64::new(1)),
             heartbeat_view: Arc::new(AtomicU64::new(0)),
@@ -4529,7 +4879,7 @@ fn propose_retains_inflight_entries_and_prunes_after_commit() {
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
                     false,
-                    Some(listener),
+                    &mut Some(listener),
                     &stop,
                 )
             }));
@@ -4579,10 +4929,7 @@ fn propose_retains_inflight_entries_and_prunes_after_commit() {
             node_id: leader_h1,
             loop_dir,
             events: Arc::new(Mutex::new(None)),
-            workers: PeerWorkers {
-                senders: BTreeMap::new(),
-                handles: Vec::new(),
-            },
+            workers: PeerWorkers::default(),
             inbox,
             heartbeat_height: Arc::new(AtomicU64::new(1)),
             heartbeat_view: Arc::new(AtomicU64::new(0)),
@@ -4713,7 +5060,7 @@ fn enter_height_refreshes_carryover_pending_entries_to_next_height_leader() {
         events: Arc::new(Mutex::new(Some(events_file))),
         workers: PeerWorkers {
             senders,
-            handles: Vec::new(),
+            ..Default::default()
         },
         inbox,
         heartbeat_height: Arc::new(AtomicU64::new(1)),
@@ -4747,7 +5094,7 @@ fn enter_height_refreshes_carryover_pending_entries_to_next_height_leader() {
     for (peer, rx) in &receivers {
         if peer == &leader_h1 {
             match rx.try_recv() {
-                Ok(PeerJob::Share(entries)) => {
+                Ok(PeerJob::Share(entries, _)) => {
                     assert_eq!(mempool_tx_ids(&entries), vec![carryover_tx.tx_id.clone()]);
                 }
                 Ok(PeerJob::Timeout(_)) => {
@@ -4905,6 +5252,7 @@ fn rpc_serve_status_server_info_committee_and_parent_wait_open_no_redb() {
             status: None,
             registry_update_count: None,
             mempool: None,
+            status_started_at: None,
             status_checked_at: None,
             mempool_checked_at: None,
         })
@@ -5101,7 +5449,663 @@ fn empty_health_cache() -> Mutex<crate::RpcServeHealthCache> {
         status: None,
         registry_update_count: None,
         mempool: None,
+        status_started_at: None,
         status_checked_at: None,
         mempool_checked_at: None,
     })
 }
+
+#[test]
+#[ignore = "six-validator network; run with the other validator-loop tests"]
+fn compact_certificates_cross_activation_and_restore_from_snapshot() {
+    let _guard = VALIDATOR_LOOP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut net = LoopTestNet::with_compact_activation("compact-certificates", Some(2));
+    let config = loop_config(net.topology_file.clone(), 1000, 30_000);
+    net.start_all(&config);
+    let all = (0..VALIDATORS).collect::<Vec<_>>();
+    let reached = net.wait_all_at_least(&all, 3, Duration::from_secs(90));
+    net.stop_all();
+    assert!(
+        reached,
+        "all six validators must durably apply the mixed-height chain"
+    );
+    net.assert_no_fork(&all);
+    for block in net.blocks(0) {
+        let header = serde_json::to_value(&block.header).unwrap();
+        let compact = block.header.height >= 2;
+        for qc in [
+            &header["certificate"],
+            &header["consensus_v2_commit"]["prepare_qc"],
+            &header["consensus_v2_commit"]["precommit_qc"],
+        ] {
+            assert_eq!(qc.get("vote_set").is_some(), compact);
+            assert_eq!(qc.get("votes").is_none(), compact);
+        }
+        assert_eq!(
+            header["consensus_v2_commit"]["proposal"]
+                .get("signature_set")
+                .is_some(),
+            compact
+        );
+    }
+    let block = net.blocks(0).remove(1);
+    let h = &block.header;
+    let genesis = NodeStore::new(&net.data_dirs[0]).read_genesis().unwrap();
+    let mut file = BlockCertificateFile {
+        schema: "postfiat.block_certificate.v1".into(),
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: h
+            .consensus_v2_commit
+            .as_ref()
+            .unwrap()
+            .proposal
+            .domain
+            .genesis_hash
+            .clone(),
+        protocol_version: genesis.protocol_version,
+        block_height: h.height,
+        view: h.view,
+        proposer: h.proposer.clone(),
+        block_hash: Some(h.block_hash.clone()),
+        proposal_hash: None,
+        certificate_id: h.certificate_id.clone(),
+        certificate: h.certificate.clone(),
+        fastpay_pre_state_effects: block.fastpay_pre_state_effects.clone(),
+        consensus_v2_commit: h.consensus_v2_commit.clone(),
+        block_time_ms: h.block_time_ms,
+        late_votes: h.late_votes.clone(),
+    };
+    postfiat_node::verify_consensus_v2_already_applied_certificate(
+        &net.data_dirs[0],
+        &block,
+        &file,
+    )
+    .unwrap();
+    let mut wire = serde_json::to_value(&file).unwrap();
+    postfiat_node::check_transport_certificate(&net.data_dirs[0], &wire.to_string()).unwrap();
+    let mut undersized = postfiat_types::compact_vote::CompactVoteSet::from_base64(
+        wire["certificate"]["vote_set"].as_str().unwrap(),
+    )
+    .unwrap();
+    undersized.votes.truncate(file.certificate.quorum - 1);
+    wire["certificate"]["vote_set"] = serde_json::json!(undersized.to_base64().unwrap());
+    assert!(
+        postfiat_node::check_transport_certificate(&net.data_dirs[0], &wire.to_string()).is_err()
+    );
+    let postfiat_types::CertificateVotes::Compact { vote_set } = &mut file.certificate.votes else {
+        panic!("expected compact votes")
+    };
+    // Preserve the canonical positions but attach the second signer's signature to the first slot.
+    vote_set.votes[0].signature = vote_set.votes[1].signature.clone();
+    assert!(
+        postfiat_node::verify_consensus_v2_already_applied_certificate(
+            &net.data_dirs[0],
+            &block,
+            &file
+        )
+        .is_err()
+    );
+    let snapshot_dir = net.root.join("mixed-snapshot");
+    let restored = net.root.join("mixed-restored");
+    export_snapshot(SnapshotExportOptions {
+        data_dir: net.data_dirs[0].clone(),
+        snapshot_dir: snapshot_dir.clone(),
+    })
+    .unwrap();
+    import_snapshot(SnapshotImportOptions {
+        data_dir: restored.clone(),
+        snapshot_dir,
+        node_id: None,
+    })
+    .unwrap();
+    let report = verify_blocks(NodeOptions { data_dir: restored }).unwrap();
+    assert!(report.verified);
+    assert_eq!(report.block_count as usize, net.blocks(0).len());
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[allow(dead_code)]
+#[path = "../tests/common/fastpay_root_fixture.rs"]
+mod fastpay_root_fixture;
+
+/// A text recovery reveal committed at A-1 and retried after the next block
+/// switched to compact gets its finality; an uncommitted text reveal at A is
+/// refused before admission.
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn fastpay_text_filing_retried_after_the_switch_gets_its_finality() {
+    use fastpay_root_fixture::*;
+    let root = fresh_temp_dir("fastpay-text-retry");
+    let activation = 8;
+    let (dir, genesis, _, faucet, key, _, inputs, receiver) = setup_seeded_root_chain_with(
+        &root,
+        "chain",
+        4,
+        &make_committee_members(4),
+        2,
+        Some(activation),
+    );
+    let store = NodeStore::new(&dir);
+    let members = registered_members_of(&dir);
+    let committee = build_committee(&genesis, &members, 1, 50);
+    let mut ledger = store.read_ledger().unwrap();
+    ledger.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
+    store.write_ledger(&ledger).unwrap();
+    let reveal = |input: &postfiat_types::OwnedObjectRef| {
+        build_signed_reveal(
+            &key,
+            &committee,
+            &members,
+            vec![input.clone()],
+            &[],
+            "PFT",
+            vec![],
+            4,
+            6,
+            12,
+            members.len(),
+        )
+    };
+    let (committed, uncommitted) = (reveal(&inputs[0]), reveal(&inputs[1]));
+    let commit_next = |dir: &Path| {
+        let path = dir.join("retry-batch.json");
+        postfiat_node::create_mempool_batch(postfiat_node::MempoolBatchOptions {
+            data_dir: dir.to_path_buf(),
+            batch_file: path.clone(),
+            max_transactions: 1,
+        })
+        .unwrap();
+        let receipts = postfiat_node::apply_batch(postfiat_node::ApplyBatchOptions {
+            data_dir: dir.to_path_buf(),
+            certificate_file: Some(batch_certificate(dir, &path)),
+            batch_file: path,
+        })
+        .unwrap();
+        assert!(receipts[0].accepted, "{receipts:?}");
+        receipts[0].clone()
+    };
+    submit_ordinary_transfer(&dir, &genesis, &faucet, &key, &receiver);
+    commit_next(&dir);
+    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation - 1);
+    postfiat_node::admit_fastlane_primary_to_mempool(&dir, committed.clone()).unwrap();
+    let receipt = commit_next(&dir);
+    let accepted_codes =
+        postfiat_execution::fastlane_primary::fastlane_primary_accepted_receipt_codes(
+            &committed.operation,
+        );
+    assert!(
+        accepted_codes.contains(&receipt.code.as_str()),
+        "{receipt:?}"
+    );
+    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation);
+
+    let submit = |filing: &postfiat_types::FastLanePrimaryTransactionV1| {
+        let request = RpcRequest::new(
+            "retry",
+            "mempool_submit_fastlane_primary_finality",
+            serde_json::json!({ "fastlane_primary_json": serde_json::to_string(filing).unwrap() }),
+        );
+        let submit = parse_loop_submit(&request, &dir)
+            .expect("a loop submit")
+            .expect("parsed");
+        committed_finality_or_form_refusal(&dir, &submit)
+    };
+    match submit(&committed) {
+        Ok(FinalityProbe::Confirmed(finality)) => {
+            assert!(finality.receipt.accepted, "{finality:?}");
+            assert_eq!(finality.block.header.height, activation - 1);
+        }
+        _ => panic!("the committed text reveal gets its finality"),
+    }
+    match submit(&uncommitted) {
+        Err((code, message)) => {
+            assert_eq!(code, "rpc_protocol_error");
+            assert!(message.contains("must be compact"), "{message}");
+        }
+        Ok(_) => panic!("an uncommitted text reveal at A is refused"),
+    }
+    // A store that cannot answer is not a conclusive miss: neither the lookup
+    // nor the form check turns its error into a form refusal.
+    let broken = root.join("no-store");
+    std::fs::create_dir_all(&broken).unwrap();
+    let parse = |filing: &postfiat_types::FastLanePrimaryTransactionV1, data_dir: &Path| {
+        let request = RpcRequest::new(
+            "retry",
+            "mempool_submit_fastlane_primary_finality",
+            serde_json::json!({ "fastlane_primary_json": serde_json::to_string(filing).unwrap() }),
+        );
+        parse_loop_submit(&request, data_dir).expect("a loop submit")
+    };
+    let refused = parse(&uncommitted, &dir).expect("parsed");
+    assert!(refused.form_refusal.is_some());
+    match committed_finality_or_form_refusal(&broken, &refused) {
+        Err((code, message)) => {
+            assert_eq!(code, "rpc_finality_submit_failed", "{message}");
+            assert!(message.contains("retry"), "{message}");
+        }
+        Ok(_) => panic!("a failed lookup of a form-refused filing is answered"),
+    }
+    match parse(&uncommitted, &broken) {
+        Err((code, message)) => {
+            assert_eq!(code, "rpc_finality_submit_failed", "{message}");
+            assert!(message.contains("retry"), "{message}");
+        }
+        Ok(submit) => panic!("a store error became {:?}", submit.form_refusal),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn registered_members_of(
+    dir: &Path,
+) -> Vec<(
+    String,
+    postfiat_crypto_provider::signature::SignatureKeyPair,
+)> {
+    let keys: postfiat_node::ValidatorKeyFile =
+        serde_json::from_slice(&std::fs::read(dir.join(VALIDATOR_KEYS_FILE)).unwrap()).unwrap();
+    keys.validators
+        .into_iter()
+        .map(|v| {
+            (
+                v.node_id,
+                postfiat_crypto_provider::signature::SignatureKeyPair {
+                    scheme: postfiat_types::root_accounts::EVERYDAY,
+                    public_key: postfiat_crypto_provider::hex_to_bytes(&v.public_key_hex).unwrap(),
+                    private_key: postfiat_crypto_provider::hex_to_bytes(&v.private_key_hex)
+                        .unwrap()
+                        .into(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn wc1_view_growth_and_isolated_timeout_queue() {
+    for v in [4, 17, 28, 40] {
+        assert_eq!(
+            validator_loop_view_timeout_ms(30_000, DEFAULT_MAX_VIEW_TIMEOUT_MS, v),
+            30_000 << v
+        );
+    }
+    assert_eq!(
+        validator_loop_view_timeout_ms(1, DEFAULT_MAX_VIEW_TIMEOUT_MS, 64),
+        u64::MAX
+    );
+    assert_eq!(reconnect_delay(0), Duration::ZERO);
+    assert_eq!(reconnect_delay(2), 2 * reconnect_delay(1));
+    assert_eq!(reconnect_delay(u32::MAX), Duration::from_secs(30));
+    let mut workers = PeerWorkers::default();
+    let (bulk, _rx) = mpsc::sync_channel(1);
+    let (priority, rx) = mpsc::sync_channel(1);
+    workers.senders.insert("v".into(), bulk);
+    workers.priority.insert("v".into(), priority);
+    for _ in 0..2 {
+        workers.send(
+            "v",
+            PeerJob::Share(postfiat_types::MempoolState::empty(), Instant::now()),
+        );
+    }
+    workers.broadcast_timeout(&ValidatorLoopTimeoutBody {
+        votes: vec![],
+        certificate: None,
+    });
+    assert!(matches!(rx.try_recv(), Ok(PeerJob::Timeout(_))));
+    assert_eq!(priority_lane(VALIDATOR_LOOP_TX_SHARE_SCHEMA), None);
+    assert_eq!(priority_lane(VALIDATOR_LOOP_TIMEOUT_SCHEMA), Some(0));
+    assert_eq!(priority_lane(PULL_SCHEMA), Some(1));
+}
+
+#[test]
+fn wc1_signed_pull_survives_endpoint_change_and_rejects_tampering() {
+    let _guard = VALIDATOR_LOOP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut net = LoopTestNet::create("authenticated-pull");
+    let topology = read_topology_file(&net.topology_file).unwrap();
+    let dir = &net.data_dirs[0];
+    let receiver = &net.data_dirs[1];
+    let batch = net.root.join("batch.json");
+    assert!(write_heartbeat_batch(dir, 1, &batch).unwrap());
+    let proposer = postfiat_ordering_fast::leader_for_view(&net.validator_ids, 1, 0).unwrap();
+    let leader = &net.data_dirs[net.index_of(&proposer)];
+    let proposal = propose_batch(BatchProposalOptions {
+        data_dir: leader.clone(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".into()),
+        batch_file: batch.clone(),
+        key_file: Some(leader.join(VALIDATOR_KEYS_FILE)),
+        validator_id: Some(proposer),
+        view: Some(0),
+        timeout_certificate_file: None,
+        proposal_file: net.root.join("proposal.json"),
+    })
+    .unwrap();
+    let payload = std::fs::read_to_string(batch).unwrap();
+    let hash = postfiat_node::proposal_payload_commitment(dir, &proposal).unwrap();
+    let json = serde_json::to_string(&proposal).unwrap();
+    assert!(batch_pull::retain(dir, &hash, &json, "{}").is_err());
+    batch_pull::retain(dir, &hash, &json, &payload).unwrap();
+    let req = batch_pull::signed(
+        receiver,
+        &topology,
+        "validator-1",
+        "validator-0",
+        PULL_SCHEMA,
+        topic_for_schema(PULL_SCHEMA).unwrap(),
+        serde_json::to_string(&(1, &hash)).unwrap(),
+    )
+    .unwrap();
+    let local = status(NodeOptions {
+        data_dir: dir.clone(),
+    })
+    .unwrap();
+    let mut routes = topology.clone();
+    routes.peers[1].host = "192.0.2.1".into();
+    let mut out = Vec::new();
+    let dispatch = |out: &mut Vec<u8>, r: &ValidatorLoopEnvelope| {
+        handle_validator_loop_line(
+            out,
+            dir,
+            &routes,
+            &local,
+            &serde_json::to_string(r).unwrap(),
+            None,
+        )
+    };
+    dispatch(&mut out, &req).unwrap();
+    let line = String::from_utf8(out).unwrap();
+    assert_eq!(
+        batch_pull::receive(receiver, &topology, &req, &line)
+            .unwrap()
+            .batch,
+        payload
+    );
+    let mut wire: serde_json::Value = serde_json::from_str(&line).unwrap();
+    wire[1] = "{}".into();
+    assert!(batch_pull::receive(receiver, &topology, &req, &wire.to_string()).is_err());
+    let mut forged = req;
+    forged.auth = None;
+    assert!(dispatch(&mut vec![], &forged).is_err());
+    // Exercise the production listener, framing, reply writer and client.
+    let config = loop_config(net.topology_file.clone(), 300_000, 30_000);
+    net.start(0, &config);
+    let result = batch_pull::fetch(
+        &net.data_dirs[1],
+        &topology,
+        "validator-1",
+        "validator-0",
+        serde_json::to_string(&(1, &hash)).unwrap(),
+        5000,
+    )
+    .unwrap();
+    assert_eq!(result.batch, payload);
+    net.stop(0);
+}
+
+/// One local regression sample, not a live G8 percentile run. Include
+/// receipt propagation, and subtract only the proposer's monotonic round.
+#[test]
+#[ignore = "disk latency benchmark, use POSTFIAT_VALIDATOR_FAST_FORWARD=1 CARGO_PROFILE_TEST_OPT_LEVEL=2"]
+fn forced_non_proposer_latency_long_heartbeat() {
+    let _guard = VALIDATOR_LOOP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut net = LoopTestNet::create("non-proposer-latency");
+    let proposer = postfiat_ordering_fast::leader_for_view(&net.validator_ids, 1, 0).unwrap();
+    let leader = net.index_of(&proposer);
+    let receiver = (leader + 1) % VALIDATORS;
+    let recipient = new_account().address;
+    let transfer = sign_faucet_transfers(&net, std::slice::from_ref(&recipient), 1000)
+        .pop()
+        .unwrap();
+    let tx_id = postfiat_execution::transfer_tx_id(&transfer);
+    let make_config = loop_config(net.topology_file.clone(), 60_000, 120_000);
+    net.start_all(&|dir| {
+        let mut config = make_config(dir);
+        config.poll_ms = 250;
+        config
+    });
+    let ready = Instant::now();
+    while !(0..VALIDATORS).all(|i| net.events(i).iter().any(|e| e["event"] == "height")) {
+        assert!(ready.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let listener = net.rpc_listeners[receiver].take().unwrap();
+    let options = rpc_options(&net, receiver, 1);
+    let server = thread::spawn(move || rpc_serve_inner(options, Some(listener)));
+    let request = RpcRequest::empty("non-proposer", "mempool_submit_signed_transfer_finality")
+        .with_param(
+            "signed_transfer_json",
+            serde_json::to_string(&transfer).unwrap(),
+        )
+        .unwrap();
+    let started = Instant::now();
+    let response = send_rpc(net.rpc_base_port + receiver as u16, &request);
+    let elapsed = started.elapsed().as_millis() as u64;
+    assert!(response.ok, "{:?}", response.error);
+    let result = response.result.unwrap();
+    assert_eq!(result["tx_id"], tx_id);
+    assert_eq!(result["finality"]["confirmed"], true);
+    assert_eq!(result["finality"]["receipt"]["accepted"], true);
+    assert_eq!(result["finality"]["block"]["header"]["height"], 1);
+    server.join().unwrap().unwrap();
+    let all = (0..VALIDATORS).collect::<Vec<_>>();
+    assert!(net.wait_all_at_least(&all, 1, Duration::from_secs(60)));
+    net.stop_all();
+    net.assert_no_fork(&all);
+    let ledger = NodeStore::new(&net.data_dirs[receiver])
+        .read_ledger()
+        .unwrap();
+    assert_eq!(
+        ledger
+            .accounts
+            .iter()
+            .find(|a| a.address == recipient)
+            .unwrap()
+            .balance,
+        1000
+    );
+    let events = net.events(leader);
+    let block = events
+        .iter()
+        .find(|e| e["event"] == "block" && e["height"] == 1)
+        .unwrap();
+    let round = block["round_ms"].as_u64().unwrap();
+    let outside = elapsed
+        .checked_sub(round)
+        .expect("the matching round must fit inside L1");
+    println!("forced non-proposer validator-{receiver} -> {proposer}: L1={elapsed} round={round} outside={outside} ms");
+    let origin = net.events(receiver);
+    assert!(origin
+        .iter()
+        .any(|e| e["receipt_confirmed_ms"].is_number() && e["tx_id"] == tx_id));
+    assert!(events
+        .iter()
+        .any(|e| e["forward_admitted_ms"].is_number() && e["tx_id"] == tx_id));
+    assert!(origin
+        .iter()
+        .any(|e| e["admission_ms"].is_number() && e["tx_id"] == tx_id));
+    let sent = origin
+        .iter()
+        .find(|e| e["forward_sent_ms"].is_number() && e["to"] == proposer)
+        .unwrap();
+    assert!(events.iter().any(|e| e["forward_received_ms"].is_number()
+        && e["message_id"] == sent["message_id"]
+        && e["tx_ids"][0] == tx_id));
+    for field in ["round_start_ms", "proposal_built_ms", "certified_ms"] {
+        assert!(events
+            .iter()
+            .any(|e| e[field].is_number() && e["height"] == 1));
+    }
+    if fast_forward_enabled() {
+        assert!(outside <= 400, "{outside} ms outside the round");
+    } else {
+        assert!(outside < 15_000, "{outside} ms outside the round");
+    }
+}
+
+#[test]
+fn forwarded_transfer_admission_redb_opens() {
+    if !fast_forward_enabled() {
+        // Avoid racing other tests through process-wide environment changes.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("forwarded_transfer_admission_redb_opens")
+            .env("POSTFIAT_VALIDATOR_FAST_FORWARD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = fresh_temp_dir("forwarded-admission");
+    let data_dir = init_single_validator_redb_chain(&root);
+    commit_transfer_block(&data_dir, &root.join("blocks"), 1);
+    let tx = submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(data_dir.join("faucet_key.json")),
+        to: dummy_recipient(2),
+        amount: 100,
+    })
+    .unwrap();
+    let mut shared = postfiat_types::MempoolState::empty();
+    shared.pending.push(tx);
+    NodeStore::new(&data_dir)
+        .write_mempool(&postfiat_types::MempoolState::empty())
+        .unwrap();
+    let db = redb_directory(&data_dir);
+    let opens =
+        || postfiat_storage::transactional::transactional_open_counts_for(&db).database_opens;
+    let mut ack = ValidatorLoopAck::default();
+    let before = opens();
+    let started = Instant::now();
+    admit_shared_entries(&data_dir, &shared, &mut ack);
+    let elapsed = started.elapsed();
+    let n = opens() - before;
+    println!("forwarded admission opens={n} elapsed={elapsed:?}");
+    assert_eq!(ack.admitted, 1, "{:?}", ack.detail);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(n, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mempool_wake_observes_atomic_replacement_before_poll() {
+    let root = fresh_temp_dir("mempool-wake");
+    let mut wake = FileWake::replacement(&root, postfiat_storage::MEMPOOL_FILE).unwrap();
+    // Both events may precede wait, as when admission races the loop tick.
+    for target in ["unrelated.json", postfiat_storage::MEMPOOL_FILE] {
+        let tmp = root.join("stage");
+        std::fs::write(&tmp, b"{}").unwrap();
+        std::fs::rename(tmp, root.join(target)).unwrap();
+    }
+    let start = Instant::now();
+    wake.wait(Duration::from_secs(5)).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[path = "validator_loop_receipt_path_tests.rs"]
+mod receipt_path;
+
+#[cfg(all(unix, feature = "new-devnet-accounts"))]
+#[path = "validator_loop_session_share_tests.rs"]
+mod session_share;
+
+/// `mempool_submit_signed_nft_transaction_finality` is a loop submit: the
+/// loop admits the NFT transaction and answers with its finality, as it does
+/// for the other signed families. With no transaction in the request the
+/// answer names the missing field, so a client can learn that the method is
+/// served without submitting anything.
+#[test]
+fn nft_transaction_finality_is_a_validator_loop_submit() {
+    const METHOD: &str = "mempool_submit_signed_nft_transaction_finality";
+    let issuer = format!("pf{}", "1".repeat(40));
+    let signed = postfiat_types::SignedNftTransaction {
+        unsigned: postfiat_types::UnsignedNftTransaction {
+            everyday_intent: None,
+            root_business: None,
+            chain_id: "postfiat-loop-nft".to_string(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+            address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
+            transaction_kind: postfiat_types::NFT_MINT_TRANSACTION_KIND.to_string(),
+            signature_algorithm_id: "ML-DSA-65".to_string(),
+            source: issuer.clone(),
+            fee: 94,
+            sequence: 1,
+            operation: postfiat_types::NftTransactionOperation::NftMint(
+                postfiat_types::NftMintOperation {
+                    issuer,
+                    collection_id: "LOOP-SUBMIT".to_string(),
+                    // Bit 63 set, as on a migrated NFT: it must survive the JSON round trip.
+                    serial: (1u64 << 63) | 7,
+                    owner: format!("pf{}", "2".repeat(40)),
+                    metadata_hash: "cd".repeat(48),
+                    metadata_uri: "ipfs://bafkreitest".to_string(),
+                    flags: 1,
+                    collection_flags: 0,
+                    issuer_transfer_fee: 0,
+                },
+            ),
+        },
+        algorithm_id: "ML-DSA-65".to_string(),
+        public_key_hex: "ab".repeat(8),
+        signature_hex: "cd".repeat(8),
+    };
+    let dir = std::env::temp_dir();
+    let request = RpcRequest::new(
+        "nft",
+        METHOD,
+        serde_json::json!({ "signed_nft_transaction_json": serde_json::to_string(&signed).unwrap() }),
+    );
+    let submit = parse_loop_submit(&request, &dir)
+        .expect("a loop submit")
+        .expect("parsed");
+    assert_eq!(
+        submit.tx_id,
+        postfiat_execution::nft_transaction_tx_id(&signed)
+    );
+    assert_eq!(
+        submit.schema,
+        "postfiat-rpc-mempool-submit-signed-nft-transaction-finality-v1"
+    );
+    assert_eq!(submit.event, METHOD);
+    assert!(submit.form_refusal.is_none());
+
+    for params in [
+        serde_json::json!({}),
+        serde_json::json!({ "signed_nft_transaction_json": "   " }),
+        serde_json::json!({ "signed_nft_transaction_json": 7 }),
+    ] {
+        let request = RpcRequest::new("nft-empty", METHOD, params.clone());
+        match parse_loop_submit(&request, &dir) {
+            Some(Err((code, message))) => {
+                assert_eq!(code, "rpc_protocol_error", "{params}");
+                assert_eq!(
+                    message, "missing or empty signed_nft_transaction_json",
+                    "{params}"
+                );
+            }
+            _ => panic!("{params}: a request without a transaction is refused by name"),
+        }
+    }
+    let request = RpcRequest::new(
+        "nft-bad",
+        METHOD,
+        serde_json::json!({ "signed_nft_transaction_json": "{\"not\":\"an nft transaction\"}" }),
+    );
+    assert!(matches!(parse_loop_submit(&request, &dir), Some(Err(_))));
+    // The plain method is not a loop submit: it stays an ordinary admission.
+    let plain = RpcRequest::new(
+        "nft-plain",
+        "mempool_submit_signed_nft_transaction",
+        serde_json::json!({ "signed_nft_transaction_json": serde_json::to_string(&signed).unwrap() }),
+    );
+    assert!(parse_loop_submit(&plain, &dir).is_none());
+}
+
+#[path = "validator_loop_tests/race.rs"]
+pub(crate) mod race;

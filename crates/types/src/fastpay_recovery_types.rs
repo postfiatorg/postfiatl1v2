@@ -51,11 +51,142 @@ pub const MAX_FASTPAY_RECOVERY_REVEALS: usize = 4_096;
 pub const MAX_FASTPAY_VERSION_FENCES: usize = 65_536;
 pub const MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_COMMITTEES: usize = 64;
-pub const MAX_FASTPAY_RECOVERY_VALIDATORS: usize = 128;
+pub const MAX_FASTPAY_RECOVERY_VALIDATORS: usize =
+    crate::validator_profile::LEGACY_FASTPAY_COMMITTEE_CAP;
+/// The active validator set is the FastPay committee under the launch rules:
+/// the root-key profile cap before the compact recovery activation height.
+pub const FASTPAY_LAUNCH_COMMITTEE_CAP: usize =
+    crate::validator_profile::PROFILE_ACTIVE_VALIDATOR_CAP_LAUNCH;
+pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = FASTPAY_LAUNCH_COMMITTEE_CAP;
+/// Inputs of one root-profile FastPay order before the activation height.
+pub const FASTPAY_PROFILE_INPUT_CAP: usize = 16;
+/// Root-profile validator cap from `fastpay_compact_recovery_activation_height`.
+pub const FASTPAY_COMPACT_COMMITTEE_CAP: usize =
+    crate::validator_profile::PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT;
+pub const FASTPAY_COMPACT_QUORUM_CAP: usize = 17;
+const _: () = assert!(
+    FASTPAY_COMPACT_QUORUM_CAP
+        == FASTPAY_COMPACT_COMMITTEE_CAP - (FASTPAY_COMPACT_COMMITTEE_CAP - 1) / 3
+);
+pub const FASTPAY_TRIM_CANDIDATE_MULTIPLIER: usize = 2;
+pub const fn fastpay_max_trim_candidates(committee_len: usize) -> Option<usize> {
+    committee_len.checked_mul(FASTPAY_TRIM_CANDIDATE_MULTIPLIER)
+}
+pub const fn fastpay_bft_quorum(validator_count: usize) -> Option<usize> {
+    if validator_count == 0 {
+        None
+    } else {
+        Some(validator_count - (validator_count - 1) / 3)
+    }
+}
+
+/// Root-profile inputs of one order from the activation height. A quorum
+/// filing (17 of 25 votes) at 64 inputs fits the 131,072-byte filing limit;
+/// a reveal carrying all 25 votes at 64 inputs does not, and the text form
+/// refuses it too.
+pub const FASTPAY_COMPACT_INPUT_CAP: usize = 64;
+
+/// The FastPay caps and filing forms of the root-key profile at one height,
+/// from `Genesis::fastpay_profile_rules_at` (or [`FastPayProfileRules::at`]
+/// with the genesis activation height). Every cap check and every filing
+/// check takes its rule from here, so all validators agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastPayProfileRules {
+    require_input_commitment: bool,
+    compact: bool,
+}
+
+impl FastPayProfileRules {
+    /// The rules of every chain without the activation height: 7 validators,
+    /// 16 inputs, filings in tags 6 and 7 only.
+    pub const LEGACY: Self = Self {
+        compact: false,
+        require_input_commitment: false,
+    };
+    /// From the activation height (root-key profile): 25 validators, 64
+    /// inputs, filings in tags 9 and 10 only.
+    pub const COMPACT: Self = Self {
+        compact: true,
+        require_input_commitment: false,
+    };
+
+    pub fn with_input_commitment(mut self, required: bool) -> Self {
+        self.require_input_commitment = required;
+        self
+    }
+
+    pub fn requires_input_commitment(self) -> bool {
+        self.require_input_commitment
+    }
+
+    pub fn at(activation_height: Option<u64>, height: u64) -> Self {
+        Self {
+            require_input_commitment: false,
+            compact: activation_height.is_some_and(|a| a > 0 && height >= a),
+        }
+    }
+
+    /// Compact filings (tags 9 and 10) are accepted, and tags 6 and 7 are
+    /// refused, on the root-key profile.
+    pub fn compact_filings(self) -> bool {
+        self.compact
+    }
+
+    /// Root-profile cap on active validators, FastPay committee members,
+    /// voters per certificate and attestations per decision.
+    pub fn committee_cap(self) -> usize {
+        if self.compact {
+            FASTPAY_COMPACT_COMMITTEE_CAP
+        } else {
+            FASTPAY_LAUNCH_COMMITTEE_CAP
+        }
+    }
+
+    pub fn input_cap(self) -> usize {
+        if self.compact {
+            FASTPAY_COMPACT_INPUT_CAP
+        } else {
+            FASTPAY_PROFILE_INPUT_CAP
+        }
+    }
+
+    pub fn input_limit(self, root_profile: bool) -> usize {
+        if root_profile {
+            self.input_cap()
+        } else {
+            MAX_OWNED_INPUTS_PER_TRANSFER
+        }
+    }
+
+    pub fn voter_limit(self, root_profile: bool) -> usize {
+        if root_profile {
+            self.committee_cap()
+        } else {
+            MAX_FASTPAY_RECOVERY_VALIDATORS
+        }
+    }
+}
+
+/// Input cap of the rules before the activation height.
+pub fn fastpay_input_limit(root_profile: bool) -> usize {
+    FastPayProfileRules::LEGACY.input_limit(root_profile)
+}
+
+/// Shape bound of stored and committed FastPay data: the largest any height
+/// allows. Nothing above the bound of its height is ever stored, because
+/// every entry point checks that bound first (with the same error), so on a
+/// chain without the activation height this accepts exactly what 7 did.
+fn fastpay_voter_limit(root_profile: bool) -> usize {
+    FastPayProfileRules::COMPACT.voter_limit(root_profile)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FastPayRecoveryPolicyV1 {
+    /// Signed, permanent suite retirement heights for the root-account lane.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub retired_schemes: std::collections::BTreeMap<String, u64>,
     pub schema: String,
     pub activation_height: u64,
     pub max_validity_blocks: u64,
@@ -65,6 +196,8 @@ pub struct FastPayRecoveryPolicyV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FastPayRecoveryCapabilitiesV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mint_version: Option<u64>,
     pub schema: String,
     pub domain: OwnedCertificateDomain,
     pub committee_epoch: u64,
@@ -99,6 +232,17 @@ impl FastPayRecoveryPolicyV1 {
         if self.schema != FASTPAY_RECOVERY_POLICY_SCHEMA_V1 {
             return Err("FastPay recovery policy schema mismatch".to_string());
         }
+        if self.retired_schemes.iter().any(|(scheme, height)| {
+            *height == 0
+                || ![
+                    crate::root_accounts::EVERYDAY.algorithm_id(),
+                    postfiat_crypto_provider::signature::SignatureScheme::MlDsa65.algorithm_id(),
+                    crate::root_accounts::ROOT.algorithm_id(),
+                ]
+                .contains(&scheme.as_str())
+        }) {
+            return Err("invalid FastPay scheme retirement".into());
+        }
         if self.activation_height == 0
             || self.max_validity_blocks == 0
             || self.max_validity_blocks > MAX_FASTPAY_VALIDITY_BLOCKS
@@ -117,6 +261,10 @@ impl FastPayRecoveryPolicyV1 {
         bytes.extend_from_slice(&self.activation_height.to_be_bytes());
         bytes.extend_from_slice(&self.max_validity_blocks.to_be_bytes());
         bytes.extend_from_slice(&self.max_recovery_blocks.to_be_bytes());
+        for (scheme, height) in &self.retired_schemes {
+            fastpay_commit_text(&mut bytes, scheme);
+            bytes.extend_from_slice(&height.to_be_bytes());
+        }
         Ok(bytes)
     }
 }
@@ -145,6 +293,22 @@ pub struct FastPayRecoveryCommitteeV1 {
 }
 
 impl FastPayRecoveryCommitteeV1 {
+    pub fn scheme(&self) -> Result<postfiat_crypto_provider::SignatureScheme, String> {
+        let first = self.validators.first().ok_or("empty FastPay roster")?;
+        let scheme = crate::validator_profile::signer_scheme(&first.algorithm_id)?;
+        if !matches!(
+            scheme,
+            postfiat_crypto_provider::SignatureScheme::MlDsa65 | crate::validator_profile::ACTIVE
+        ) || self
+            .validators
+            .iter()
+            .any(|v| v.algorithm_id != first.algorithm_id)
+        {
+            return Err("FastPay committee must use one active ML suite".into());
+        }
+        Ok(scheme)
+    }
+
     pub fn from_public_keys(
         chain_id: String,
         genesis_hash: String,
@@ -152,7 +316,30 @@ impl FastPayRecoveryCommitteeV1 {
         committee_epoch: u64,
         valid_from_height: u64,
         new_orders_through_height: u64,
+        validator_public_keys: Vec<(String, String)>,
+    ) -> Result<Self, String> {
+        Self::from_public_keys_for_scheme(
+            chain_id,
+            genesis_hash,
+            protocol_version,
+            committee_epoch,
+            valid_from_height,
+            new_orders_through_height,
+            validator_public_keys,
+            postfiat_crypto_provider::SignatureScheme::MlDsa65,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_public_keys_for_scheme(
+        chain_id: String,
+        genesis_hash: String,
+        protocol_version: u32,
+        committee_epoch: u64,
+        valid_from_height: u64,
+        new_orders_through_height: u64,
         mut validator_public_keys: Vec<(String, String)>,
+        scheme: postfiat_crypto_provider::SignatureScheme,
     ) -> Result<Self, String> {
         validator_public_keys.sort_by(|left, right| left.0.cmp(&right.0));
         if validator_public_keys
@@ -166,7 +353,7 @@ impl FastPayRecoveryCommitteeV1 {
             .map(
                 |(validator_id, public_key_hex)| FastPayRecoveryValidatorV1 {
                     validator_id,
-                    algorithm_id: FASTSWAP_ML_DSA_65.to_string(),
+                    algorithm_id: scheme.algorithm_id().into(),
                     public_key_hex,
                 },
             )
@@ -189,7 +376,7 @@ impl FastPayRecoveryCommitteeV1 {
     }
 
     pub fn expected_quorum(validator_count: usize) -> Option<usize> {
-        (validator_count > 0).then(|| validator_count - (validator_count - 1) / 3)
+        fastpay_bft_quorum(validator_count)
     }
 
     pub fn commitment_version(&self) -> Result<FastPayRecoveryCommitmentVersion, String> {
@@ -210,7 +397,10 @@ impl FastPayRecoveryCommitteeV1 {
     pub fn root_preimage(&self) -> Result<Vec<u8>, String> {
         let version = self.commitment_version()?;
         if self.validators.is_empty()
-            || self.validators.len() > MAX_FASTPAY_RECOVERY_VALIDATORS
+            || self.validators.len()
+                > fastpay_voter_limit(self.validators.first().is_some_and(|v| {
+                    v.algorithm_id == crate::validator_profile::ACTIVE.algorithm_id()
+                }))
             || self.chain_id.is_empty()
             || validate_lower_hex_len("fastpay_committee.genesis_hash", &self.genesis_hash, 96)
                 .is_err()
@@ -231,10 +421,19 @@ impl FastPayRecoveryCommitteeV1 {
             bytes.extend_from_slice(&self.new_orders_through_height.to_be_bytes());
         }
         bytes.extend_from_slice(&(self.validators.len() as u64).to_be_bytes());
+        let scheme = self.scheme()?;
+        if scheme == postfiat_crypto_provider::SignatureScheme::MlDsa65
+            && self.validators.len() > FASTPAY_LAUNCH_COMMITTEE_CAP
+        {
+            return Err("FastPay text quorum exceeds launch cap".into());
+        }
         let mut previous = None;
         for validator in &self.validators {
             if validator.validator_id.is_empty()
-                || validator.algorithm_id != FASTSWAP_ML_DSA_65
+                || validator.validator_id.len() > crate::validator_profile::MAX_VALIDATOR_ID_BYTES
+                || (scheme == crate::validator_profile::ACTIVE
+                    && (version != FastPayRecoveryCommitmentVersion::V2
+                        || validator.public_key_hex.len() != scheme.public_key_len() * 2))
                 || previous.is_some_and(|value| value >= validator.validator_id.as_str())
             {
                 return Err("FastPay recovery validators are not canonical".to_string());
@@ -242,7 +441,11 @@ impl FastPayRecoveryCommitteeV1 {
             validate_lower_hex_max(
                 "fastpay_committee.public_key_hex",
                 &validator.public_key_hex,
-                MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+                if scheme == crate::validator_profile::ACTIVE {
+                    scheme.public_key_len() * 2
+                } else {
+                    MAX_TRANSFER_PUBLIC_KEY_HEX_LEN
+                },
             )?;
             fastpay_commit_text(&mut bytes, &validator.validator_id);
             fastpay_commit_text(&mut bytes, &validator.algorithm_id);
@@ -355,7 +558,8 @@ impl Default for FastPayCommitteeHealthSettingsV1 {
         Self {
             expiry_warn_blocks: FASTPAY_COMMITTEE_EXPIRY_WARN_BLOCKS,
             expiry_critical_blocks: FASTPAY_COMMITTEE_EXPIRY_CRITICAL_BLOCKS,
-            expiry_warn_blocks_without_rules_v1: FASTPAY_COMMITTEE_EXPIRY_WARN_BLOCKS_WITHOUT_RULES_V1,
+            expiry_warn_blocks_without_rules_v1:
+                FASTPAY_COMMITTEE_EXPIRY_WARN_BLOCKS_WITHOUT_RULES_V1,
             expiry_critical_blocks_without_rules_v1:
                 FASTPAY_COMMITTEE_EXPIRY_CRITICAL_BLOCKS_WITHOUT_RULES_V1,
             committee_rules_v1_active: false,
@@ -756,14 +960,15 @@ pub fn fastpay_committee_health_v1(
             .iter()
             .filter(|next| next.valid_from_height > through.saturating_add(1))
             .min_by_key(|next| next.valid_from_height);
-        let (warn_blocks, critical_blocks) = if settings.committee_rules_v1_active || after_gap.is_some() {
-            (settings.expiry_warn_blocks, settings.expiry_critical_blocks)
-        } else {
-            (
-                settings.expiry_warn_blocks_without_rules_v1,
-                settings.expiry_critical_blocks_without_rules_v1,
-            )
-        };
+        let (warn_blocks, critical_blocks) =
+            if settings.committee_rules_v1_active || after_gap.is_some() {
+                (settings.expiry_warn_blocks, settings.expiry_critical_blocks)
+            } else {
+                (
+                    settings.expiry_warn_blocks_without_rules_v1,
+                    settings.expiry_critical_blocks_without_rules_v1,
+                )
+            };
         let severity = if left <= critical_blocks {
             Some(CRITICAL)
         } else if left <= warn_blocks {
@@ -881,13 +1086,27 @@ pub struct FastPayRecoveryGovernanceBootstrapV1 {
 
 impl FastPayRecoveryGovernanceBootstrapV1 {
     pub fn validate_payload_binding(&self) -> Result<(), String> {
-        let validator_ids = self
-            .payload
-            .committee
-            .validators
-            .iter()
-            .map(|validator| validator.validator_id.as_str())
-            .collect::<Vec<_>>();
+        self.validate_payload_binding_with_profile(false)
+    }
+
+    pub fn validate_payload_binding_with_profile(
+        &self,
+        validator_profile: bool,
+    ) -> Result<(), String> {
+        let voters = &self.amendment.validators;
+        let members = &self.payload.committee.validators;
+        // The signed payload hash commits every lane member and key. The
+        // block verifier resolves the exact eligible subset at this height.
+        let roster_matches = if validator_profile
+            && self.payload.committee.scheme()? == crate::validator_profile::ACTIVE
+        {
+            voters.windows(2).all(|pair| pair[0] < pair[1])
+                && members
+                    .iter()
+                    .all(|member| voters.binary_search(&member.validator_id).is_ok())
+        } else {
+            members.iter().map(|member| &member.validator_id).eq(voters)
+        };
         if self.amendment.kind
             != format!(
                 "{}{}",
@@ -903,8 +1122,7 @@ impl FastPayRecoveryGovernanceBootstrapV1 {
             // recovery lane; making the amendment itself wait for that height
             // would make a future activation impossible to stage on chain.
             || self.amendment.activation_height != 0
-            || self.amendment.validators.iter().map(String::as_str).collect::<Vec<_>>()
-                != validator_ids
+            || !roster_matches
             || self.amendment.paused
         {
             return Err("FastPay recovery governance payload binding is invalid".to_string());
@@ -916,6 +1134,9 @@ impl FastPayRecoveryGovernanceBootstrapV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FastPayOrderRecoveryV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owner_key_epoch: Option<u64>,
     pub schema: String,
     pub committee_epoch: u64,
     /// Domain-separated SHA3-384 digest, lowercase hex without a prefix.
@@ -1005,8 +1226,22 @@ pub struct OwnedTransferCertificateV3 {
 }
 
 impl OwnedTransferCertificateV3 {
+    /// Orders votes by validator, the order the certificate digest uses.
+    pub fn canonicalize_votes(&mut self) {
+        self.votes
+            .sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
+    }
+
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
-        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()))
+        self.validate_commitment_shape_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The shape under the voter bound of `rules`.
+    pub fn validate_commitment_shape_for(&self, rules: FastPayProfileRules) -> Result<(), String> {
+        validate_fastpay_certificate_voters(
+            self.votes.iter().map(|vote| vote.validator_id.as_str()),
+            rules.voter_limit(self.order.recovery.owner_key_epoch.is_some()),
+        )
     }
 }
 
@@ -1043,16 +1278,41 @@ pub struct OwnedUnwrapCertificateV3 {
 }
 
 impl OwnedUnwrapCertificateV3 {
-    pub fn validate_commitment_shape(&self) -> Result<(), String> {
-        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()))
+    /// Orders votes by validator, the order the certificate digest uses.
+    pub fn canonicalize_votes(&mut self) {
+        self.votes
+            .sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
     }
+
+    pub fn validate_commitment_shape(&self) -> Result<(), String> {
+        self.validate_commitment_shape_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The shape under the voter bound of `rules`.
+    pub fn validate_commitment_shape_for(&self, rules: FastPayProfileRules) -> Result<(), String> {
+        validate_fastpay_certificate_voters(
+            self.votes.iter().map(|vote| vote.validator_id.as_str()),
+            rules.voter_limit(self.order.recovery.owner_key_epoch.is_some()),
+        )
+    }
+}
+
+/// Same stable sort by validator as `canonicalize_votes`, over references.
+fn votes_eq_ignoring_order<T: PartialEq>(left: &[T], right: &[T], key: fn(&T) -> &String) -> bool {
+    fn sorted<T>(votes: &[T], key: fn(&T) -> &String) -> Vec<&T> {
+        let mut refs: Vec<&T> = votes.iter().collect();
+        refs.sort_by(|a, b| key(a).cmp(key(b)));
+        refs
+    }
+    left.len() == right.len() && sorted(left, key) == sorted(right, key)
 }
 
 /// Shared by admission and V2 commitments; arrival order is not a shape constraint.
 fn validate_fastpay_certificate_voters<'a>(
     voters: impl ExactSizeIterator<Item = &'a str>,
+    voter_limit: usize,
 ) -> Result<(), String> {
-    if voters.len() > MAX_FASTPAY_RECOVERY_VALIDATORS {
+    if voters.len() > voter_limit {
         return Err("FastPay retained certificate exceeds the validator bound".to_string());
     }
     if voters.len() == 0 {
@@ -1151,15 +1411,32 @@ pub struct FastPayRecoveryDecisionRequestV1 {
 
 impl FastPayRecoveryDecisionRequestV1 {
     pub fn validate_shape(&self) -> Result<(), String> {
+        self.validate_shape_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The shape under the attestation bound of `rules`.
+    pub fn validate_shape_for(&self, rules: FastPayProfileRules) -> Result<(), String> {
+        self.shape_check(rules, cfg!(feature = "new-devnet-accounts"))
+    }
+
+    /// `profile_signatures`: an attestation may carry the exact ML-DSA-87
+    /// signature width. The compact form (root-key profile only) always
+    /// passes `true`, so what it accepts does not depend on the build.
+    fn shape_check(
+        &self,
+        rules: FastPayProfileRules,
+        profile_signatures: bool,
+    ) -> Result<(), String> {
         if self.schema != FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1
             || self.submitted_at_height == 0
             || self.signed_order.inputs().is_empty()
-            || self.cancel_attestations.len() > MAX_FASTPAY_RECOVERY_VALIDATORS
+            || self.cancel_attestations.len()
+                > rules.voter_limit(self.signed_order.recovery().owner_key_epoch.is_some())
         {
             return Err("FastPay recovery decision request shape is invalid".to_string());
         }
         for attestation in &self.cancel_attestations {
-            attestation.validate_shape()?;
+            attestation.shape_check(profile_signatures)?;
         }
         validate_lower_hex_len(
             "fastpay_recovery_decision.lock_id",
@@ -1169,7 +1446,25 @@ impl FastPayRecoveryDecisionRequestV1 {
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, String> {
-        self.validate_shape()?;
+        self.canonical_bytes_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The canonical bytes under the attestation bound of `rules`: a tag 7
+    /// filing uses [`FastPayProfileRules::LEGACY`], so its bytes and id are
+    /// main's.
+    pub fn canonical_bytes_for(&self, rules: FastPayProfileRules) -> Result<Vec<u8>, String> {
+        self.validate_shape_for(rules)?;
+        self.encode_canonical()
+    }
+
+    /// The canonical bytes as the compact form checks them: root-key profile
+    /// bounds and signature widths, independent of the build feature.
+    pub(crate) fn canonical_bytes_compact(&self) -> Result<Vec<u8>, String> {
+        self.shape_check(FastPayProfileRules::COMPACT, true)?;
+        self.encode_canonical()
+    }
+
+    fn encode_canonical(&self) -> Result<Vec<u8>, String> {
         let mut bytes = b"postfiat.fastpay.recovery-decision-request.v1\0".to_vec();
         fastpay_commit_text(&mut bytes, &self.schema);
         bytes.extend_from_slice(&self.submitted_at_height.to_be_bytes());
@@ -1232,6 +1527,17 @@ pub struct FastPayCancelAttestationV1 {
     pub signature_hex: String,
 }
 
+// The registered committee selects the suite at verification. Only the
+// exact ML-DSA-87 signature width extends the legacy decoder bound.
+fn fastpay_signature_hex_bound(signature: &str, profile_signatures: bool) -> usize {
+    let profile_width = crate::validator_profile::ACTIVE.signature_len() * 2;
+    if profile_signatures && signature.len() == profile_width {
+        profile_width
+    } else {
+        MAX_TRANSFER_SIGNATURE_HEX_LEN
+    }
+}
+
 impl FastPayCancelAttestationV1 {
     pub fn validate_signing_shape(&self) -> Result<(), String> {
         if self.schema != FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1
@@ -1248,6 +1554,10 @@ impl FastPayCancelAttestationV1 {
     }
 
     pub fn validate_shape(&self) -> Result<(), String> {
+        self.shape_check(cfg!(feature = "new-devnet-accounts"))
+    }
+
+    fn shape_check(&self, profile_signatures: bool) -> Result<(), String> {
         self.validate_signing_shape()?;
         if self.signature_hex.is_empty() {
             return Err("FastPay cancel attestation signature is empty".to_string());
@@ -1255,7 +1565,7 @@ impl FastPayCancelAttestationV1 {
         validate_lower_hex_max(
             "cancel_attestation.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            fastpay_signature_hex_bound(&self.signature_hex, profile_signatures),
         )
     }
 
@@ -1284,10 +1594,59 @@ impl FastPayCancelAttestationV1 {
 }
 
 impl FastPayCertificateV1 {
-    pub fn validate_commitment_shape(&self) -> Result<(), String> {
+    pub fn canonicalize_votes(&mut self) {
         match self {
-            Self::Transfer(value) => value.validate_commitment_shape(),
-            Self::Unwrap(value) => value.validate_commitment_shape(),
+            Self::Transfer(value) => value.canonicalize_votes(),
+            Self::Unwrap(value) => value.canonicalize_votes(),
+        }
+    }
+
+    /// Equal after `canonicalize_votes` on both sides, without cloning.
+    pub fn eq_ignoring_vote_order(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Transfer(left), Self::Transfer(right)) => {
+                let OwnedTransferCertificateV3 {
+                    order,
+                    owner_pubkey_hex,
+                    owner_signature_hex,
+                    votes,
+                } = left;
+                order == &right.order
+                    && owner_pubkey_hex == &right.owner_pubkey_hex
+                    && owner_signature_hex == &right.owner_signature_hex
+                    && votes_eq_ignoring_order(votes, &right.votes, |v| &v.validator_id)
+            }
+            (Self::Unwrap(left), Self::Unwrap(right)) => {
+                let OwnedUnwrapCertificateV3 {
+                    order,
+                    owner_pubkey_hex,
+                    owner_signature_hex,
+                    votes,
+                } = left;
+                order == &right.order
+                    && owner_pubkey_hex == &right.owner_pubkey_hex
+                    && owner_signature_hex == &right.owner_signature_hex
+                    && votes_eq_ignoring_order(votes, &right.votes, |v| &v.validator_id)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn validate_commitment_shape(&self) -> Result<(), String> {
+        self.validate_commitment_shape_for(FastPayProfileRules::COMPACT)
+    }
+
+    pub fn validate_commitment_shape_for(&self, rules: FastPayProfileRules) -> Result<(), String> {
+        match self {
+            Self::Transfer(value) => value.validate_commitment_shape_for(rules),
+            Self::Unwrap(value) => value.validate_commitment_shape_for(rules),
+        }
+    }
+
+    pub fn vote_count(&self) -> usize {
+        match self {
+            Self::Transfer(value) => value.votes.len(),
+            Self::Unwrap(value) => value.votes.len(),
         }
     }
 
@@ -1320,7 +1679,13 @@ impl FastPayCertificateV1 {
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, String> {
-        self.validate_commitment_shape()?;
+        self.canonical_bytes_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The canonical bytes under the voter bound of `rules`: a tag 6 filing
+    /// uses [`FastPayProfileRules::LEGACY`], so its bytes and id are main's.
+    pub fn canonical_bytes_for(&self, rules: FastPayProfileRules) -> Result<Vec<u8>, String> {
+        self.validate_commitment_shape_for(rules)?;
         let mut bytes = b"postfiat.fastpay.certificate-envelope.v1\0".to_vec();
         let (signed_order, votes) = match self {
             Self::Transfer(certificate) => (
@@ -1411,7 +1776,7 @@ impl FastPayApplyAckV1 {
         validate_lower_hex_max(
             "fastpay_ack.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            fastpay_signature_hex_bound(&self.signature_hex, cfg!(feature = "new-devnet-accounts")),
         )
     }
 }
@@ -1514,6 +1879,47 @@ pub struct FastPayVersionFenceV1 {
 }
 
 impl FastPayVersionFenceV1 {
+    pub fn canonicalize_votes(&mut self) {
+        if let Some(certificate) = self.certificate.as_mut() {
+            certificate.canonicalize_votes();
+        }
+    }
+
+    /// Equality that forgives only the order of certificate votes.
+    /// Equal after `canonicalize_votes` on both sides: cheap fields first,
+    /// votes compared as sorted references without cloning.
+    pub fn eq_ignoring_vote_order(&self, other: &Self) -> bool {
+        // Exhaustive so a new field cannot be skipped silently.
+        let Self {
+            schema,
+            operation,
+            origin,
+            committee_epoch,
+            registry_root,
+            lock_id,
+            inputs,
+            decision,
+            certificate,
+            decided_at_height,
+            next_versions,
+        } = self;
+        lock_id == &other.lock_id
+            && decided_at_height == &other.decided_at_height
+            && committee_epoch == &other.committee_epoch
+            && operation == &other.operation
+            && origin == &other.origin
+            && schema == &other.schema
+            && registry_root == &other.registry_root
+            && inputs == &other.inputs
+            && next_versions == &other.next_versions
+            && decision == &other.decision
+            && match (certificate, &other.certificate) {
+                (None, None) => true,
+                (Some(left), Some(right)) => left.eq_ignoring_vote_order(right),
+                _ => false,
+            }
+    }
+
     pub fn validate_shape(&self) -> Result<(), String> {
         if self.schema != FASTPAY_VERSION_FENCE_SCHEMA_V1
             || self.committee_epoch == 0
@@ -1639,18 +2045,7 @@ fn fastpay_commit_certificate(
     // orders votes by validator. Normalize the commitment without rewriting state.
     certificate.validate_commitment_shape()?;
     let mut canonical = certificate.clone();
-    match &mut canonical {
-        FastPayCertificateV1::Transfer(value) => {
-            value
-                .votes
-                .sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
-        }
-        FastPayCertificateV1::Unwrap(value) => {
-            value
-                .votes
-                .sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
-        }
-    }
+    canonical.canonicalize_votes();
     // The strict encoder still rejects duplicate validators after sorting.
     let encoded = canonical.canonical_bytes()?;
     let length = u64::try_from(encoded.len())
@@ -1695,6 +2090,10 @@ pub fn fastpay_transfer_lock_preimage_v1(order: &OwnedTransferOrderV3) -> Vec<u8
         fastpay_append_text(&mut bytes, &memo.memo_format);
         fastpay_append_text(&mut bytes, &memo.memo_data);
     }
+    if let Some(epoch) = order.recovery.owner_key_epoch {
+        bytes.extend_from_slice(b"postfiat.fastpay.owner-epoch.v1\0");
+        bytes.extend_from_slice(&epoch.to_le_bytes());
+    }
     bytes
 }
 
@@ -1724,6 +2123,10 @@ pub fn fastpay_unwrap_lock_preimage_v1(order: &OwnedUnwrapOrderV3) -> Vec<u8> {
         fastpay_append_text(&mut bytes, &memo.memo_type);
         fastpay_append_text(&mut bytes, &memo.memo_format);
         fastpay_append_text(&mut bytes, &memo.memo_data);
+    }
+    if let Some(epoch) = order.recovery.owner_key_epoch {
+        bytes.extend_from_slice(b"postfiat.fastpay.owner-epoch.v1\0");
+        bytes.extend_from_slice(&epoch.to_le_bytes());
     }
     bytes
 }
@@ -1845,7 +2248,7 @@ impl FastPayFenceStatusV2 {
         validate_lower_hex_max(
             "fence_status.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            fastpay_signature_hex_bound(&self.signature_hex, cfg!(feature = "new-devnet-accounts")),
         )
     }
 
@@ -2191,17 +2594,21 @@ fn verify_fence_status_entries(
     let seen = observed[fault_bound.min(observed.len() - 1)];
     let contradicting = valid
         .into_iter()
-        .filter(|status| match (supported, status.anchored_at_or_before_height) {
-            (Some(_), Some(_)) => status.terminal_answer() != first.terminal_answer(),
-            (Some(bound), None) => status.observed_height >= bound,
-            (None, Some(bound)) => bound <= seen,
-            (None, None) => false,
-        })
+        .filter(
+            |status| match (supported, status.anchored_at_or_before_height) {
+                (Some(_), Some(_)) => status.terminal_answer() != first.terminal_answer(),
+                (Some(bound), None) => status.observed_height >= bound,
+                (None, Some(bound)) => bound <= seen,
+                (None, None) => false,
+            },
+        )
         .collect::<Vec<_>>();
     let inconsistent_bounds = group
         .iter()
         .filter(|status| match supported {
-            Some(bound) => status.anchored_at_or_before_height.is_some_and(|own| own < bound),
+            Some(bound) => status
+                .anchored_at_or_before_height
+                .is_some_and(|own| own < bound),
             None => status.observed_height > seen,
         })
         .map(|status| (*status).clone())
@@ -2258,6 +2665,7 @@ mod fastpay_recovery_type_tests {
 
     fn policy() -> FastPayRecoveryPolicyV1 {
         FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 90,
             max_validity_blocks: 20,
@@ -2269,6 +2677,7 @@ mod fastpay_recovery_type_tests {
         let mut order = OwnedTransferOrderV3 {
             domain: domain(),
             recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 7,
                 lock_id: "00".repeat(48),
@@ -2307,6 +2716,7 @@ mod fastpay_recovery_type_tests {
 
     fn capabilities(validator_count: usize, quorum: usize) -> FastPayRecoveryCapabilitiesV1 {
         FastPayRecoveryCapabilitiesV1 {
+            mint_version: None,
             schema: FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
             domain: domain(),
             committee_epoch: 7,
@@ -2514,6 +2924,102 @@ mod fastpay_recovery_type_tests {
         );
     }
 
+    fn two_vote_fence() -> FastPayVersionFenceV1 {
+        let mut certificate = retained_certificate();
+        let FastPayCertificateV1::Transfer(transfer) = &mut certificate else {
+            unreachable!()
+        };
+        transfer.votes.insert(
+            0,
+            OwnedTransferVote {
+                validator_id: "validator-1".to_string(),
+                signature_hex: "dd".repeat(32),
+            },
+        );
+        let input = certificate.inputs()[0].clone();
+        FastPayVersionFenceV1 {
+            schema: FASTPAY_VERSION_FENCE_SCHEMA_V1.to_string(),
+            operation: FastPayOperationKindV1::Transfer,
+            origin: FastPayFenceOriginV1::OrderedRecovery,
+            committee_epoch: 7,
+            registry_root: "22".repeat(48),
+            lock_id: certificate.recovery().lock_id.clone(),
+            inputs: vec![input.clone()],
+            decision: FastPayRecoveryDecisionV1::Confirmed {
+                order_digest: "44".repeat(48),
+                certificate_digest: "55".repeat(48),
+            },
+            certificate: Some(certificate),
+            decided_at_height: 120,
+            next_versions: vec![OwnedObjectRef {
+                id: input.id,
+                version: input.version + 1,
+            }],
+        }
+    }
+
+    fn votes_of(fence: &mut FastPayVersionFenceV1) -> &mut Vec<OwnedTransferVote> {
+        match fence.certificate.as_mut() {
+            Some(FastPayCertificateV1::Transfer(value)) => &mut value.votes,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn fence_equality_forgives_only_vote_order() {
+        let fence = two_vote_fence();
+        let reference = |other: &FastPayVersionFenceV1| {
+            let (mut left, mut right) = (fence.clone(), other.clone());
+            left.canonicalize_votes();
+            right.canonicalize_votes();
+            left == right
+        };
+        let check = |other: &FastPayVersionFenceV1, expected: bool| {
+            assert_eq!(fence.eq_ignoring_vote_order(other), expected, "{other:?}");
+            assert_eq!(other.eq_ignoring_vote_order(&fence), expected, "{other:?}");
+            assert_eq!(reference(other), expected, "{other:?}");
+        };
+        check(&fence, true);
+        let mut reordered = fence.clone();
+        votes_of(&mut reordered).reverse();
+        check(&reordered, true);
+        let mut lock = fence.clone();
+        lock.lock_id = "66".repeat(48);
+        check(&lock, false);
+        let mut signers = fence.clone();
+        votes_of(&mut signers)[0].validator_id = "validator-2".to_string();
+        check(&signers, false);
+        let mut fewer = fence.clone();
+        votes_of(&mut fewer).pop();
+        check(&fewer, false);
+        // Duplicate validator: same multiset size, different signer set.
+        let mut duplicate = fence.clone();
+        let first = votes_of(&mut duplicate)[1].clone();
+        votes_of(&mut duplicate)[0] = first;
+        check(&duplicate, false);
+        let mut signature = fence.clone();
+        votes_of(&mut signature)[1].signature_hex = "ee".repeat(32);
+        check(&signature, false);
+        let mut height = fence.clone();
+        height.decided_at_height += 1;
+        check(&height, false);
+        let mut registry = fence.clone();
+        registry.registry_root = "77".repeat(48);
+        check(&registry, false);
+        let mut origin = fence.clone();
+        origin.origin = FastPayFenceOriginV1::Consensusless;
+        check(&origin, false);
+        let mut owner = fence.clone();
+        let Some(FastPayCertificateV1::Transfer(value)) = owner.certificate.as_mut() else {
+            unreachable!()
+        };
+        value.owner_signature_hex = "ff".repeat(32);
+        check(&owner, false);
+        let mut bare = fence.clone();
+        bare.certificate = None;
+        check(&bare, false);
+    }
+
     #[test]
     fn recovery_committee_admission_window_property_changes_root_and_rejects_stale_root() {
         let committee = FastPayRecoveryCommitteeV1::from_public_keys(
@@ -2652,7 +3158,12 @@ mod fastpay_recovery_type_tests {
             2,
             100,
             (0..6)
-                .map(|index| (format!("validator-{index}"), format!("{index:02x}").repeat(8)))
+                .map(|index| {
+                    (
+                        format!("validator-{index}"),
+                        format!("{index:02x}").repeat(8),
+                    )
+                })
                 .collect(),
         )
         .expect("committee")
@@ -2735,12 +3246,36 @@ mod fastpay_recovery_type_tests {
             .collect::<Vec<_>>();
         type Mutation = fn(&mut FastPayFenceStatusV2);
         let faults: [(usize, Mutation, FastPayFenceStatusFaultV2); 6] = [
-            (0, |s| s.validator_id = "validator-9".into(), FastPayFenceStatusFaultV2::NonMember),
-            (1, |s| s.committee_epoch = 4, FastPayFenceStatusFaultV2::WrongEpoch),
-            (2, |s| s.chain_id = "other".into(), FastPayFenceStatusFaultV2::WrongDomain),
-            (3, |s| s.signature_hex = "00".into(), FastPayFenceStatusFaultV2::BadSignature),
-            (4, |s| s.fence_digest = None, FastPayFenceStatusFaultV2::Malformed),
-            (5, |s| s.lock_id = "77".repeat(48), FastPayFenceStatusFaultV2::WrongLock),
+            (
+                0,
+                |s| s.validator_id = "validator-9".into(),
+                FastPayFenceStatusFaultV2::NonMember,
+            ),
+            (
+                1,
+                |s| s.committee_epoch = 4,
+                FastPayFenceStatusFaultV2::WrongEpoch,
+            ),
+            (
+                2,
+                |s| s.chain_id = "other".into(),
+                FastPayFenceStatusFaultV2::WrongDomain,
+            ),
+            (
+                3,
+                |s| s.signature_hex = "00".into(),
+                FastPayFenceStatusFaultV2::BadSignature,
+            ),
+            (
+                4,
+                |s| s.fence_digest = None,
+                FastPayFenceStatusFaultV2::Malformed,
+            ),
+            (
+                5,
+                |s| s.lock_id = "77".repeat(48),
+                FastPayFenceStatusFaultV2::WrongLock,
+            ),
         ];
         for (index, mutate, reason) in faults {
             let mut statuses = honest.clone();
@@ -2759,7 +3294,10 @@ mod fastpay_recovery_type_tests {
         duplicate.push(honest[0].clone());
         let accepted = check(&duplicate, &committee).expect("counted once");
         assert_eq!(accepted.signers.len(), 5);
-        assert_eq!(accepted.invalid[0].reason, FastPayFenceStatusFaultV2::DuplicateValidator);
+        assert_eq!(
+            accepted.invalid[0].reason,
+            FastPayFenceStatusFaultV2::DuplicateValidator
+        );
         let mut forged = honest[..4].to_vec();
         forged.push(honest[4].clone());
         forged[4].signature_hex = "00".into();
@@ -2793,7 +3331,10 @@ mod fastpay_recovery_type_tests {
         // A lagging "not yet" below the anchored height is no contradiction.
         let mut lagging = five.clone();
         lagging.push(fence_status(&committee, 5, None, 6));
-        assert!(check(&lagging, &committee).unwrap().contradicting.is_empty());
+        assert!(check(&lagging, &committee)
+            .unwrap()
+            .contradicting
+            .is_empty());
         // Four members equivocate: two answers each reach the quorum.
         let mut two = five;
         two.extend((1..6).map(|index| {
@@ -2830,7 +3371,12 @@ mod fastpay_recovery_type_tests {
                 2,
                 100,
                 (0..count)
-                    .map(|index| (format!("validator-{index}"), format!("{index:02x}").repeat(8)))
+                    .map(|index| {
+                        (
+                            format!("validator-{index}"),
+                            format!("{index:02x}").repeat(8),
+                        )
+                    })
                     .collect(),
             )
             .expect("committee");
@@ -2840,7 +3386,12 @@ mod fastpay_recovery_type_tests {
                 let mut statuses = Vec::new();
                 for index in 0..honest {
                     if terminal_world {
-                        statuses.push(fence_status(&committee, index, Some([7, 7, 12][next(3) as usize]), 20));
+                        statuses.push(fence_status(
+                            &committee,
+                            index,
+                            Some([7, 7, 12][next(3) as usize]),
+                            20,
+                        ));
                     }
                     if !terminal_world || next(10) < 7 {
                         statuses.push(fence_status(&committee, index, None, 5 + next(2)));
@@ -2848,8 +3399,13 @@ mod fastpay_recovery_type_tests {
                 }
                 for index in honest..count {
                     for _ in 0..=next(3) {
-                        let bound = [None, Some(1), Some(3), Some(6), Some(7), Some(12), Some(20)][next(7) as usize];
-                        let observed = if bound.is_some() { 20 } else { [6, 7, 19, 20][next(4) as usize] };
+                        let bound = [None, Some(1), Some(3), Some(6), Some(7), Some(12), Some(20)]
+                            [next(7) as usize];
+                        let observed = if bound.is_some() {
+                            20
+                        } else {
+                            [6, 7, 19, 20][next(4) as usize]
+                        };
                         statuses.push(fence_status(&committee, index, bound, observed));
                     }
                 }
@@ -2892,7 +3448,12 @@ mod fastpay_recovery_type_tests {
                 2,
                 100,
                 (0..count)
-                    .map(|index| (format!("validator-{index}"), format!("{index:02x}").repeat(8)))
+                    .map(|index| {
+                        (
+                            format!("validator-{index}"),
+                            format!("{index:02x}").repeat(8),
+                        )
+                    })
                     .collect(),
             )
             .expect("committee");
@@ -2906,12 +3467,22 @@ mod fastpay_recovery_type_tests {
                 let first = next(honest as u64) as usize;
                 for offset in 0..terminal {
                     let bound = [10, 12][next(2) as usize];
-                    statuses.push(fence_status(&committee, (first + offset) % honest, Some(bound), 20));
+                    statuses.push(fence_status(
+                        &committee,
+                        (first + offset) % honest,
+                        Some(bound),
+                        20,
+                    ));
                 }
                 for index in honest..count {
                     for _ in 0..=next(3) {
-                        let bound = [None, None, Some(1), Some(6), Some(10), Some(20)][next(6) as usize];
-                        let observed = if bound.is_some() { 20 } else { [9, 10, 19, 20, 50][next(5) as usize] };
+                        let bound =
+                            [None, None, Some(1), Some(6), Some(10), Some(20)][next(6) as usize];
+                        let observed = if bound.is_some() {
+                            20
+                        } else {
+                            [9, 10, 19, 20, 50][next(5) as usize]
+                        };
                         statuses.push(fence_status(&committee, index, bound, observed));
                     }
                 }
@@ -2942,19 +3513,18 @@ mod fastpay_recovery_type_tests {
         assert!(cases.len() >= 50);
         let mut failed = Vec::new();
         for case in cases {
-            let outcome = serde_json::from_value::<FastPayRecoveryCommitteeV1>(
-                case["committee"].clone(),
-            )
-            .map_err(|_| FastPayFenceStatusRefusalV2::InvalidCommittee)
-            .and_then(|committee| {
-                verify_fastpay_fence_status_quorum_v2_json(
-                    case["statuses"].as_array().unwrap(),
-                    &committee,
-                    case["pinned_registry_root"].as_str().unwrap(),
-                    case["lock_id"].as_str().unwrap(),
-                    |key, _, signature| key == signature,
-                )
-            });
+            let outcome =
+                serde_json::from_value::<FastPayRecoveryCommitteeV1>(case["committee"].clone())
+                    .map_err(|_| FastPayFenceStatusRefusalV2::InvalidCommittee)
+                    .and_then(|committee| {
+                        verify_fastpay_fence_status_quorum_v2_json(
+                            case["statuses"].as_array().unwrap(),
+                            &committee,
+                            case["pinned_registry_root"].as_str().unwrap(),
+                            case["lock_id"].as_str().unwrap(),
+                            |key, _, signature| key == signature,
+                        )
+                    });
             let got = match outcome {
                 Ok(accepted) => serde_json::json!({ "accepted": accepted }),
                 Err(refused) => serde_json::json!({ "refused": refused }),
@@ -2979,7 +3549,12 @@ mod fastpay_recovery_type_tests {
             2,
             100,
             (0..3)
-                .map(|index| (format!("validator-{index}"), format!("{index:02x}").repeat(8)))
+                .map(|index| {
+                    (
+                        format!("validator-{index}"),
+                        format!("{index:02x}").repeat(8),
+                    )
+                })
                 .collect(),
         )
         .expect("committee");
@@ -2997,9 +3572,18 @@ mod fastpay_recovery_type_tests {
         // leaves the quorum short, beside a quorum it is reported.
         let mut late = statuses[..2].to_vec();
         late.push(fence_status(&committee, 2, None, 7));
-        assert_eq!(check(&late, &committee).unwrap_err(), FastPayFenceStatusRefusalV2::BelowQuorum { agreeing: 2, quorum: 3 });
+        assert_eq!(
+            check(&late, &committee).unwrap_err(),
+            FastPayFenceStatusRefusalV2::BelowQuorum {
+                agreeing: 2,
+                quorum: 3
+            }
+        );
         late.push(statuses[2].clone());
-        assert_eq!(check(&late, &committee).unwrap().contradicting, vec![late[2].clone()]);
+        assert_eq!(
+            check(&late, &committee).unwrap().contradicting,
+            vec![late[2].clone()]
+        );
     }
 
     #[test]
@@ -3122,22 +3706,35 @@ mod fastpay_committee_health_review_365_tests {
         // 5000 and 2000 blocks ahead.
         assert_eq!(health(&c, 4_999, &reg).state, "ok");
         let warn = health(&c, 5_000, &reg);
-        assert_eq!((warn.state.as_str(), warn.severity.as_str()), ("expiring", "warn"));
+        assert_eq!(
+            (warn.state.as_str(), warn.severity.as_str()),
+            ("expiring", "warn")
+        );
         assert_eq!(health(&c, 8_000, &reg).severity, "critical");
         let last = health(&c, 10_000, &reg);
-        assert_eq!((last.state.as_str(), last.severity.as_str()), ("expiring", "critical"));
-        assert!(last.warning.unwrap().contains("Install the next epoch by block 10000"));
+        assert_eq!(
+            (last.state.as_str(), last.severity.as_str()),
+            ("expiring", "critical")
+        );
+        assert!(last
+            .warning
+            .unwrap()
+            .contains("Install the next epoch by block 10000"));
         let after = health(&c, 10_001, &reg);
-        assert_eq!((after.state.as_str(), after.severity.as_str()), ("inactive", "critical"));
-        assert!(after.warning.unwrap().contains("Without the FastPay committee rules v1"));
+        assert_eq!(
+            (after.state.as_str(), after.severity.as_str()),
+            ("inactive", "critical")
+        );
+        assert!(after
+            .warning
+            .unwrap()
+            .contains("Without the FastPay committee rules v1"));
         // With the rules v1: 2000 and 500 blocks ahead.
         let rules = FastPayCommitteeHealthSettingsV1 {
             committee_rules_v1_active: true,
             ..Default::default()
         };
-        let at = |height| {
-            fastpay_committee_health_v1(&c, height, &ids(&reg), &reg, rules).unwrap()
-        };
+        let at = |height| fastpay_committee_health_v1(&c, height, &ids(&reg), &reg, rules).unwrap();
         assert_eq!(at(7_999).state, "ok");
         assert_eq!(at(8_000).severity, "warn");
         assert_eq!(at(9_500).severity, "critical");
@@ -3165,11 +3762,20 @@ mod fastpay_committee_health_review_365_tests {
             committee(2, 10_101, 30_000, reg.clone()),
         ];
         let h = health(&c, 9_000, &reg);
-        assert_eq!((h.state.as_str(), h.severity.as_str()), ("expiring", "warn"));
+        assert_eq!(
+            (h.state.as_str(), h.severity.as_str()),
+            ("expiring", "warn")
+        );
         let warning = h.warning.unwrap();
-        assert!(warning.contains("resumes only at height 10101"), "{warning}");
+        assert!(
+            warning.contains("resumes only at height 10101"),
+            "{warning}"
+        );
         assert!(warning.contains("no orders for 100 block(s)"), "{warning}");
-        assert!(!warning.contains("no later epoch is installed"), "{warning}");
+        assert!(
+            !warning.contains("no later epoch is installed"),
+            "{warning}"
+        );
     }
 
     /// Reviewer's probes (c), (d), (e) with assertions.
@@ -3189,11 +3795,21 @@ mod fastpay_committee_health_review_365_tests {
             settings,
         )
         .unwrap();
-        assert_eq!((h.state.as_str(), h.active.unwrap().eligible_signers), ("ok", 7));
+        assert_eq!(
+            (h.state.as_str(), h.active.unwrap().eligible_signers),
+            ("ok", 7)
+        );
         // (d) validator-4 removed: no registry record, still a member: critical.
-        let five: Vec<String> = ids6.iter().filter(|i| *i != "validator-4").cloned().collect();
-        let reg5: Vec<(String, String)> =
-            reg.iter().filter(|(i, _)| i != "validator-4").cloned().collect();
+        let five: Vec<String> = ids6
+            .iter()
+            .filter(|i| *i != "validator-4")
+            .cloned()
+            .collect();
+        let reg5: Vec<(String, String)> = reg
+            .iter()
+            .filter(|(i, _)| i != "validator-4")
+            .cloned()
+            .collect();
         let h = fastpay_committee_health_v1(
             &[committee(1, 11, 100_000, reg.clone())],
             50,
@@ -3232,8 +3848,14 @@ mod fastpay_committee_health_review_365_tests {
             committee(3, 10_101, 20_000, reg.clone()),
         ];
         let h = health(&c, 5_000, &reg);
-        assert_eq!((h.state.as_str(), h.severity.as_str()), ("stalled", "critical"));
-        assert!(h.warning.unwrap().contains("epoch 2, from height 10001, would stop FastPay"));
+        assert_eq!(
+            (h.state.as_str(), h.severity.as_str()),
+            ("stalled", "critical")
+        );
+        assert!(h
+            .warning
+            .unwrap()
+            .contains("epoch 2, from height 10001, would stop FastPay"));
         assert_eq!(h.upcoming.len(), 2);
         assert_eq!(health(&c, 10_001, &reg).state, "stalled");
     }
@@ -3263,12 +3885,36 @@ mod fastpay_committee_health_review_365_tests {
             committee(2, 10_001, 20_000, bad),
         ];
         let h = health(&c, 5_000, &reg);
-        assert_eq!((h.state.as_str(), h.severity.as_str()), ("stalled", "critical"));
+        assert_eq!(
+            (h.state.as_str(), h.severity.as_str()),
+            ("stalled", "critical")
+        );
     }
 
     #[test]
     fn health_error_report_is_critical() {
         let h = FastPayCommitteeHealthV1::error(7, "registry unreadable");
-        assert_eq!((h.state.as_str(), h.severity.as_str()), ("error", "critical"));
+        assert_eq!(
+            (h.state.as_str(), h.severity.as_str()),
+            ("error", "critical")
+        );
+    }
+}
+
+#[cfg(test)]
+mod trim_limit_tests {
+    use super::*;
+    #[test]
+    fn quorum_for_every_committee() {
+        assert_eq!(fastpay_bft_quorum(0), None);
+        assert_eq!(fastpay_max_trim_candidates(usize::MAX), None);
+        for n in 1..=128 {
+            assert_eq!(fastpay_max_trim_candidates(n), Some(2 * n));
+            assert_eq!(fastpay_bft_quorum(n), Some(2 * n / 3 + 1));
+            assert_eq!(
+                FastPayRecoveryCommitteeV1::expected_quorum(n),
+                Some(n - (n - 1) / 3)
+            );
+        }
     }
 }

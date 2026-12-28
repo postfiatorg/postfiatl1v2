@@ -1011,3 +1011,71 @@ theorem solana_epoch_authenticated_validator_binding
 
 end BridgeFinality.SolanaBridge
 
+
+namespace BridgeFinality.SolanaBridge
+
+/-- MAX_EPOCH_LAG, with Nat subtraction matching saturating_sub. -/
+def maxEpochLag : Nat := 16
+
+def pruneHistory (r : SolanaRouteState) : SolanaRouteState :=
+  { r with epochHistory := fun e =>
+      if e ≥ r.client.epoch - maxEpochLag ∨ e = r.pins.anchor.epoch
+      then r.epochHistory e else none }
+
+def boundedHandoff (active : Bool) (proof : SolanaHandoffJournal → Bool)
+    (r : SolanaRouteState) (j : SolanaHandoffJournal) : Except SolanaErr SolanaRouteState :=
+  if active && j.epoch < r.client.epoch - maxEpochLag then .error .invalidHandoff
+  else (applyVerifiedHandoff proof r j).map fun next =>
+    if active then pruneHistory next else next
+
+def boundedCredit (active : Bool) (proof : SolanaDepositPublicValues → Bool)
+    (s : SolanaLedgerState) (pv : SolanaDepositPublicValues) : Except SolanaErr SolanaLedgerState :=
+  if active && (s.route.pins.slotEpoch pv.certificateSlot).any
+      (fun e => decide (e < s.route.client.epoch - maxEpochLag))
+    then .error .invalidCertificateEpoch
+  else creditVerified proof s pv
+
+theorem stale_certificate_rejected {s : SolanaLedgerState} {pv : SolanaDepositPublicValues}
+    {e : Nat} (epoch : s.route.pins.slotEpoch pv.certificateSlot = some e)
+    (stale : e < s.route.client.epoch - maxEpochLag) (proof : SolanaDepositPublicValues → Bool) :
+    boundedCredit true proof s pv = .error .invalidCertificateEpoch := by
+  simp [boundedCredit, epoch, stale]
+
+theorem lag_boundary_preserves_credit {s : SolanaLedgerState} {pv : SolanaDepositPublicValues}
+    (epoch : s.route.pins.slotEpoch pv.certificateSlot = some (s.route.client.epoch - 16))
+    (proof : SolanaDepositPublicValues → Bool) :
+    boundedCredit true proof s pv = creditVerified proof s pv := by
+  simp [boundedCredit, epoch, maxEpochLag]
+
+theorem prune_preserves_invariant {pins : SolanaRoutePins}
+    {valid : SolanaLightClient → SolanaLightClient → Prop} {s : SolanaLedgerState}
+    (inv : SolanaInvariant pins valid s) :
+    SolanaInvariant pins valid { s with route := pruneHistory s.route } := by
+  refine ⟨inv.pins_immutable, inv.live_client_auth, ?_, inv.credited_ids_nodup, inv.credited_records_auth⟩
+  intro e c h
+  simp only [pruneHistory] at h
+  split at h
+  · exact inv.history_auth e c h
+  · cases h
+
+theorem bounded_handoff_invariant {pins : SolanaRoutePins}
+    {proof : SolanaHandoffJournal → Bool} {valid : SolanaLightClient → SolanaLightClient → Prop}
+    (sound : HandoffProofSound proof valid) {s : SolanaLedgerState}
+    (inv : SolanaInvariant pins valid s) {j : SolanaHandoffJournal} {next : SolanaRouteState}
+    (h : boundedHandoff true proof s.route j = .ok next) :
+    j.epoch ≥ s.route.client.epoch - 16 ∧
+    SolanaInvariant pins valid { s with route := next } := by
+  unfold boundedHandoff at h
+  split at h
+  · cases h
+  next allowed =>
+    simp [maxEpochLag] at allowed
+    cases step : applyVerifiedHandoff proof s.route j with
+    | error e => simp [step, Except.map] at h
+    | ok r =>
+      simp [step, Except.map] at h
+      subst next
+      exact ⟨by omega, prune_preserves_invariant
+        (solana_invariant_step (depositProofOk := fun _ => false) sound inv (.handoff j step))⟩
+
+end BridgeFinality.SolanaBridge

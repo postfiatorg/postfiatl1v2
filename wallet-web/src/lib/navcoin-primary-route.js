@@ -1,3 +1,5 @@
+import { parseDecimalAtoms } from '../../../wallet-extension/lib/units.js';
+
 export const NAVCOIN_ROUTE_SCHEMA = 'postfiat-pftl-uniswap-supply-status-v2';
 export const NAVCOIN_NAV_SCALE = 100_000_000n;
 export const NAVCOIN_BPS_SCALE = 10_000n;
@@ -8,15 +10,9 @@ const EVM_RE = /^0x[0-9a-f]{40}$/;
 export function parseNavcoinUnits(value, decimals = 6) {
   if (!Number.isSafeInteger(decimals) || decimals < 0 || decimals > 18) return null;
   const text = String(value ?? '').trim();
-  const pattern = decimals === 0
-    ? /^(?:0|[1-9][0-9]*)$/
-    : new RegExp(`^(?:0|[1-9][0-9]*)(?:\\.[0-9]{0,${decimals}})?$`);
-  if (!pattern.test(text)) return null;
-  const [whole, fraction = ''] = text.split('.');
-  const scale = 10n ** BigInt(decimals);
-  const atoms = (BigInt(whole) * scale)
-    + BigInt(fraction.padEnd(decimals, '0') || '0');
-  return atoms > 0n ? atoms : null;
+  if (text.startsWith('.') || /^0\d/.test(text)) return null;
+  const atoms = parseDecimalAtoms(text, decimals);
+  return atoms !== null && atoms > 0n ? atoms : null;
 }
 
 export function formatNavcoinUnits(value, decimals = 6, maximumFractionDigits = decimals) {

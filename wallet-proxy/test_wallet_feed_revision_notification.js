@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // The wallet feed sends an update when the agreed snapshot changes. A newer
 // inventory revision with identical objects is a change: a wallet must be

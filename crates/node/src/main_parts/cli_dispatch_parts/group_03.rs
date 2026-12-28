@@ -12,6 +12,18 @@ fn rpc_owned_lane_enabled(flags: &[String]) -> Result<bool, String> {
     }
 }
 
+fn signing_appointment(flags: &[String]) -> Result<Option<(postfiat_types::root_accounts::RootAddress, u64)>, String> {
+    match (flag_value(flags, "--account"), flag_value(flags, "--key-epoch")) {
+        (None, None) => Ok(None),
+        #[cfg(feature = "new-devnet-accounts")]
+        (Some(account), Some(epoch)) => Ok(Some((
+            account.parse().map_err(|_| "invalid root account address")?,
+            epoch.parse().map_err(|_| "invalid everyday key epoch")?,
+        ))),
+        _ => Err("appointed signing requires the root-profile build, --account and --key-epoch".into()),
+    }
+}
+
 fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
     match command {
         "transport-certified-send-outbox-resume" => {
@@ -628,7 +640,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .transpose()
                 .map_err(|_| "--deadline-ms must be a u64".to_string())?
                 .unwrap_or(postfiat_node::VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS);
-            postfiat_node::validator_signer_serve(
+            postfiat_node::validator_signer_serve_with_roles(
                 postfiat_node::ValidatorSignerServeOptions {
                     state_dir: flag_value(flags, "--state-dir").map(PathBuf::from)
                         .ok_or_else(|| "validator-signer-serve requires --state-dir".to_string())?,
@@ -650,6 +662,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     deadline_ms,
                     max_connections: None,
                 },
+                flag_value(flags, "--link-key-file").map(std::path::Path::new),
+                flag_value(flags, "--committee-key-file").map(std::path::Path::new),
                 |description| {
                     let ready = serde_json::json!({
                         "schema": "postfiat.validator_signer.ready.v1",
@@ -701,9 +715,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .transpose()?;
             let key_binding = match (&consensus_export, key_file) {
                 (Some(_), Some(key_file)) => Some(
-                    postfiat_node::load_validator_signer_key_binding(
+                    postfiat_node::load_validator_signer_role_binding(
                         Path::new(key_file),
                         proposal_key_file.map(Path::new),
+                        flag_value(flags, "--committee-key-file").map(Path::new),
                     )
                     .map_err(|error| format!("validator-signer-lower-marks failed: {error}"))?,
                 ),
@@ -1256,6 +1271,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     }
                 }
                 let quote = read_wallet_sign_transfer_quote_file(Path::new(quote_file))?;
+                if let Some((owner, _)) = signing_appointment(flags)? {
+                    if owner.to_string() != quote.from {
+                        return Err("transfer quote sender does not match the signing account".into());
+                    }
+                }
                 WalletSignTransferOptions {
                     key_file: PathBuf::from(key_file),
                     chain_id: quote.chain_id,
@@ -1298,7 +1318,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     sequence,
                 }
             };
-            let signed = wallet_sign_transfer(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_transfer_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_transfer(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-transfer failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed)
                 .map_err(|error| format!("wallet-sign-transfer serialization failed: {error}"))?;
@@ -1366,7 +1390,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     operation,
                 }
             };
-            let signed = wallet_sign_asset_transaction(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_asset_transaction_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_asset_transaction(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-asset-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-asset-transaction serialization failed: {error}")
@@ -1435,7 +1463,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     operation,
                 }
             };
-            let signed = wallet_sign_escrow_transaction(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_escrow_transaction_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_escrow_transaction(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-escrow-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-escrow-transaction serialization failed: {error}")
@@ -1504,7 +1536,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     operation,
                 }
             };
-            let signed = wallet_sign_offer_transaction(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_offer_transaction_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_offer_transaction(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-offer-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-offer-transaction serialization failed: {error}")
@@ -2254,12 +2290,26 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-fastpay-fee-v1-activation-height"
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
+        | "ratify-dex-fill-budget-v1-activation-height"
+        | "ratify-dex-limit-price-v1-activation-height"
+        | "ratify-dex-tick-lot-v1"
+        | "ratify-orchard-deposit-binding-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-vault-bridge-proof-lock-v1-activation-height"
+        | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
+        | "ratify-arbitrum-bridge-retirement-v1-activation-height"
+        | "ratify-pfusdc-arc-recovery-v1-activation-height"
         | "ratify-orchard-ingress-binding-v1-activation-height"
         | "ratify-asset-orchard-sound-circuits-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
         | "ratify-fastpay-recovery-v2-activation-height"
+        | "ratify-fastpay-pruning-v1-activation-height"
+        | "ratify-fastpay-redemption-v1-activation-height"
+        | "ratify-fastpay-strict-votes-v1-activation-height"
+        | "ratify-escrow-security-v2-activation-height"
+        | "ratify-solana-epoch-history-bounds-v1-activation-height"
+        | "ratify-navcoin-valuation-scale-v1-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-bridge-activation-height"
@@ -2282,7 +2332,19 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             } else {
                 support
             };
+            let grid_kind;
             let (kind, command_specific_height_flag) = match command {
+                "ratify-dex-tick-lot-v1" => {
+                    grid_kind = format!("{}{}:{}:{}:{}",
+                        postfiat_types::DEX_GRID_PREFIX,
+                        flag_value(flags, "--base").ok_or("missing --base")?,
+                        flag_value(flags, "--quote").ok_or("missing --quote")?,
+                        flag_value(flags, "--lot").ok_or("missing --lot")?,
+                        flag_value(flags, "--tick").ok_or("missing --tick")?,
+                    );
+                    postfiat_types::DexGrid::parse(&grid_kind)?;
+                    (grid_kind.as_str(), "--height")
+                }
                 "ratify-atomic-swap-activation-height" => (
                     GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
                     "--atomic-swap-activation-height",
@@ -2319,9 +2381,37 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
                     "--asset-gate-v1-activation-height",
                 ),
+                "ratify-dex-fill-budget-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+                    "--dex-fill-budget-v1-activation-height",
+                ),
+                "ratify-dex-limit-price-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
+                    "--dex-limit-price-v1-activation-height",
+                ),
+                "ratify-orchard-deposit-binding-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+                    "--orchard-deposit-binding-v1-activation-height",
+                ),
                 "ratify-navcoin-vault-safety-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
                     "--navcoin-vault-safety-v1-activation-height",
+                ),
+                "ratify-vault-bridge-proof-lock-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
+                    "--vault-bridge-proof-lock-v1-activation-height",
+                ),
+                "ratify-vault-bridge-deposit-liveness-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+                    "--vault-bridge-deposit-liveness-v1-activation-height",
+                ),
+                "ratify-arbitrum-bridge-retirement-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
+                    "--arbitrum-bridge-retirement-v1-activation-height",
+                ),
+                "ratify-pfusdc-arc-recovery-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+                    "--pfusdc-arc-recovery-v1-activation-height",
                 ),
                 "ratify-orchard-ingress-binding-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
@@ -2342,6 +2432,30 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-fastpay-recovery-v2-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
                     "--fastpay-recovery-v2-activation-height",
+                ),
+                "ratify-fastpay-pruning-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+                    "--fastpay-pruning-v1-activation-height",
+                ),
+                "ratify-fastpay-redemption-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+                    "--fastpay-redemption-v1-activation-height",
+                ),
+                "ratify-fastpay-strict-votes-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
+                    "--fastpay-strict-votes-v1-activation-height",
+                ),
+                "ratify-escrow-security-v2-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+                    "--escrow-security-v2-activation-height",
+                ),
+                "ratify-solana-epoch-history-bounds-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+                    "--solana-epoch-history-bounds-v1-activation-height",
+                ),
+                "ratify-navcoin-valuation-scale-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
+                    "--navcoin-valuation-scale-v1-activation-height",
                 ),
                 "ratify-orchard-aware-bridge-claim-activation-height" => (
                     GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
@@ -2814,6 +2928,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .map(|value| value.parse::<u32>().map_err(|_| "invalid --log-index"))
                 .transpose()?;
             let operation = build_external_lane_lock_proof(ExternalLaneLockProofOptions {
+                finality_file: flag_value(flags, "--finality-file").map(PathBuf::from),
                 data_dir: PathBuf::from(data_dir),
                 lane_id: flag_value(flags, "--lane-id").ok_or("missing --lane-id")?.to_string(),
                 base_rpc: flag_value(flags, "--base-rpc").ok_or("missing --base-rpc")?.to_string(),
@@ -2956,6 +3071,26 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     "vote_file": vote_file,
                 })
             );
+            Ok(())
+        }
+        "fastlane-submission-fee-sign" => {
+            let input = flag_value(flags, "--fastlane-primary-file")
+                .ok_or("missing --fastlane-primary-file")?;
+            let key = flag_value(flags, "--sponsor-key-file").ok_or("missing --sponsor-key-file")?;
+            let output = flag_value(flags, "--output-file").ok_or("missing --output-file")?;
+            let fee = postfiat_node::fastlane_submission_fee_sign(
+                Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR)),
+                Path::new(input),
+                Path::new(key),
+                Path::new(output),
+            )
+            .map_err(|error| format!("fastlane-submission-fee-sign failed: {error}"))?;
+            println!("{}", serde_json::json!({
+                "fee_payer": fee.fee_payer,
+                "sequence": fee.sequence,
+                "fee_pft": fee.fee_pft,
+                "output_file": output,
+            }));
             Ok(())
         }
         "fastswap-control-assemble" => {

@@ -131,28 +131,422 @@ export function pq_review_payment(action_json) {
 }
 
 /**
- * Generate a random 32-byte master seed (64 hex chars).
+ * Generate a checksummed recovery code for a random 32-byte master seed.
  *
  * Uses getrandom with the `js` feature for browser-compatible randomness.
  * @returns {string}
  */
 export function random_master_seed() {
-    let deferred2_0;
-    let deferred2_1;
+    const ret = wasm.random_master_seed();
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Validate a 32-byte Option D `pf<64-hex>` address (lowercase or checksummed).
+ * @param {string} address
+ * @returns {boolean}
+ */
+export function root_address_is_valid(address) {
+    const ptr0 = passStringToWasm0(address, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.root_address_is_valid(ptr0, len0);
+    return ret !== 0;
+}
+
+/**
+ * Sign an initial `AppointEverydayKey` control transaction (sequence 1, epoch 0 -> 1)
+ * using the SLH-DSA-SHA2-256s root key and ML-DSA-87 everyday consent.
+ * @param {string} chain_id
+ * @param {string} genesis_hash_hex
+ * @param {number} protocol_version
+ * @param {string} root_backup_json
+ * @param {string} everyday_backup_json
+ * @param {bigint} fee
+ * @returns {any}
+ */
+export function root_wallet_appoint_everyday(chain_id, genesis_hash_hex, protocol_version, root_backup_json, everyday_backup_json, fee) {
+    const ptr0 = passStringToWasm0(chain_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(genesis_hash_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(root_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_appoint_everyday(ptr0, len0, ptr1, len1, protocol_version, ptr2, len2, ptr3, len3, fee);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Add offline SLH-DSA-SHA2-256s root co-signature to an everyday-signed FastPay owned deposit
+ * for guarded Option D accounts. Accepts either `FastLanePrimaryTransactionV1` or `SignedOwnedDepositV1` JSON.
+ * @param {string} chain_id
+ * @param {string} genesis_hash_hex
+ * @param {number} protocol_version
+ * @param {string} root_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} signed_deposit_json
+ * @returns {any}
+ */
+export function root_wallet_cosign_owned_deposit(chain_id, genesis_hash_hex, protocol_version, root_backup_json, key_epoch, signed_deposit_json) {
+    const ptr0 = passStringToWasm0(chain_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(genesis_hash_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(root_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passStringToWasm0(signed_deposit_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_cosign_owned_deposit(ptr0, len0, ptr1, len1, protocol_version, ptr2, len2, key_epoch, ptr3, len3);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Deterministically derive the 32-byte X-Wing message-key seed (64 lowercase hex) from an
+ * Option D `RootBackup` using canonical Contract C1 §4.3 HKDF-SHA256
+ * (`salt = chain_id`, `info = "postfiat-l1-v2/message-key/v1"`).
+ * Feed the returned 32-byte seed into `@noble/post-quantum` `ml_kem768_x25519.keygen(seed)`.
+ * @param {string} root_backup_json
+ * @param {string} chain_id
+ * @returns {string}
+ */
+export function root_wallet_derive_message_key_seed(root_backup_json, chain_id) {
+    let deferred4_0;
+    let deferred4_1;
     try {
-        const ret = wasm.random_master_seed();
-        var ptr1 = ret[0];
-        var len1 = ret[1];
+        const ptr0 = passStringToWasm0(root_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(chain_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.root_wallet_derive_message_key_seed(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
         if (ret[3]) {
-            ptr1 = 0; len1 = 0;
+            ptr3 = 0; len3 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred2_0 = ptr1;
-        deferred2_1 = len1;
-        return getStringFromWasm0(ptr1, len1);
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
     } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
     }
+}
+
+/**
+ * Deterministically derive an Option D SLH-DSA-SHA2-256s root account + ML-DSA-87 everyday key
+ * from 32-byte root entropy hex and 32-byte everyday seed hex.
+ * @param {string} chain_id
+ * @param {string} genesis_hash_hex
+ * @param {number} protocol_version
+ * @param {string} root_entropy_hex
+ * @param {string} everyday_seed_hex
+ * @returns {any}
+ */
+export function root_wallet_keygen(chain_id, genesis_hash_hex, protocol_version, root_entropy_hex, everyday_seed_hex) {
+    const ptr0 = passStringToWasm0(chain_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(genesis_hash_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(root_entropy_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passStringToWasm0(everyday_seed_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_keygen(ptr0, len0, ptr1, len1, protocol_version, ptr2, len2, ptr3, len3);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Option D recovery from a checksummed 256-bit English phrase.
+ * @param {string} chain_id
+ * @param {string} genesis_hash_hex
+ * @param {number} protocol_version
+ * @param {string} mnemonic
+ * @param {string} passphrase
+ * @param {number} account_index
+ * @returns {any}
+ */
+export function root_wallet_keygen_from_mnemonic(chain_id, genesis_hash_hex, protocol_version, mnemonic, passphrase, account_index) {
+    const ptr0 = passStringToWasm0(chain_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(genesis_hash_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(mnemonic, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passStringToWasm0(passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_keygen_from_mnemonic(ptr0, len0, ptr1, len1, protocol_version, ptr2, len2, ptr3, len3, account_index);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D asset transaction (e.g. TrustSet, AssetTransfer, bridge exit) using the ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} fields_json
+ * @returns {any}
+ */
+export function root_wallet_sign_asset_fields(everyday_backup_json, key_epoch, fields_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(fields_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_asset_fields(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign a raw `postfiat.message.v1.Envelope` (zero re-serialization) using an Option D
+ * ML-DSA-87 everyday key (`SIGNATURE_ALGORITHM_ML_DSA_87 = 2`).
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} envelope_input_json
+ * @returns {any}
+ */
+export function root_wallet_sign_envelope_mldsa87(everyday_backup_json, key_epoch, envelope_input_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(envelope_input_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_envelope_mldsa87(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Generic escape hatch: sign any Option D everyday transaction family from unsigned JSON.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} family
+ * @param {string} unsigned_json
+ * @returns {any}
+ */
+export function root_wallet_sign_everyday_tx(everyday_backup_json, key_epoch, family, unsigned_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(family, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(unsigned_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_everyday_tx(ptr0, len0, key_epoch, ptr1, len1, ptr2, len2);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D FastPay v3 transfer cancellation order with the appointed ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} order_json
+ * @returns {any}
+ */
+export function root_wallet_sign_fastpay_cancel_transfer(everyday_backup_json, key_epoch, order_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(order_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_fastpay_cancel_transfer(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D FastPay v3 unwrap cancellation order with the appointed ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} order_json
+ * @returns {any}
+ */
+export function root_wallet_sign_fastpay_cancel_unwrap(everyday_backup_json, key_epoch, order_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(order_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_fastpay_cancel_unwrap(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D FastPay v3 owned transfer order with the appointed ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} order_json
+ * @returns {any}
+ */
+export function root_wallet_sign_fastpay_transfer(everyday_backup_json, key_epoch, order_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(order_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_fastpay_transfer(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D FastPay v3 owned unwrap order with the appointed ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} order_json
+ * @returns {any}
+ */
+export function root_wallet_sign_fastpay_unwrap(everyday_backup_json, key_epoch, order_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(order_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_fastpay_unwrap(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign a `postfiat.message.v1.MessageKeyBinding` for an Option D `pf<64-hex>` account using
+ * the appointed ML-DSA-87 everyday key (`SIGNATURE_ALGORITHM_ML_DSA_87 = 2`, `sender_key_epoch >= 1`).
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} binding_input_json
+ * @returns {any}
+ */
+export function root_wallet_sign_message_key_binding(everyday_backup_json, key_epoch, binding_input_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(binding_input_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_message_key_binding(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D offer transaction using the ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} fields_json
+ * @returns {any}
+ */
+export function root_wallet_sign_offer_fields(everyday_backup_json, key_epoch, fields_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(fields_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_offer_fields(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D FastPay owned deposit with the appointed ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} deposit_json
+ * @returns {any}
+ */
+export function root_wallet_sign_owned_deposit(everyday_backup_json, key_epoch, deposit_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(deposit_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_owned_deposit(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D PaymentV2 (with memos) from explicit fields using the ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} fields_json
+ * @returns {any}
+ */
+export function root_wallet_sign_payment_v2(everyday_backup_json, key_epoch, fields_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(fields_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_payment_v2(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D native PFT transfer from a fee quote and reviewed intent using the ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} quote_json
+ * @param {string} intent_json
+ * @returns {any}
+ */
+export function root_wallet_sign_transfer(everyday_backup_json, key_epoch, quote_json, intent_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(quote_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(intent_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_transfer(ptr0, len0, key_epoch, ptr1, len1, ptr2, len2);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Sign an Option D transfer from explicit fields using the ML-DSA-87 everyday key.
+ * @param {string} everyday_backup_json
+ * @param {bigint} key_epoch
+ * @param {string} fields_json
+ * @returns {any}
+ */
+export function root_wallet_sign_transfer_fields(everyday_backup_json, key_epoch, fields_json) {
+    const ptr0 = passStringToWasm0(everyday_backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(fields_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_sign_transfer_fields(ptr0, len0, key_epoch, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**
@@ -186,7 +580,7 @@ export function wallet_address_from_seed(chain_id, master_seed_hex, account_inde
 }
 
 /**
- * Derive a public-only unified KDF preview from NFKD-normalized BIP-39 inputs.
+ * Derive a public-only unified KDF preview from BIP-39 inputs normalized internally to NFKD.
  * Zero secret material crosses the WASM boundary.
  * @param {string} mnemonic_nfkd
  * @param {string} passphrase_nfkd
@@ -214,7 +608,7 @@ export function wallet_bip39_derive_public_preview(mnemonic_nfkd, passphrase_nfk
 
 /**
  * Derive a local browser wallet initialization payload (ML-DSA backup + v2 Nostr identity)
- * from NFKD-normalized BIP-39 inputs.
+ * from BIP-39 inputs normalized internally to NFKD.
  * @param {string} mnemonic_nfkd
  * @param {string} passphrase_nfkd
  * @param {string} chain_id
@@ -348,6 +742,69 @@ export function wallet_build_credential_delete(caller, credential_id) {
         throw takeFromExternrefTable0(ret[1]);
     }
     return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Serialize a witness-free FastPay recovery confirmation decision in compact
+ * (tag 10, `compact = true`) or legacy (tag 7, `compact = false`) form.
+ * @param {string} transaction_json
+ * @param {boolean | null} [compact]
+ * @returns {string}
+ */
+export function wallet_build_fastpay_recovery_confirmation(transaction_json, compact) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(transaction_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wallet_build_fastpay_recovery_confirmation(ptr0, len0, isLikeNone(compact) ? 0xFFFFFF : compact ? 1 : 0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * Verify collected witnesses and serialize the quorum filing before submission.
+ * `compact` selects compact tags 9/10 (`true`, from
+ * `fastpay_compact_recovery_activation_height`) or legacy tags 6/7 (`false`,
+ * before activation or when unset). Defaults to `false` when omitted so
+ * callers that do not supply activation status never emit compact tags on
+ * pre-activation chains.
+ * @param {string} committee_json
+ * @param {string} transaction_json
+ * @param {boolean | null} [compact]
+ * @returns {string}
+ */
+export function wallet_build_fastpay_recovery_filing(committee_json, transaction_json, compact) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(committee_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(transaction_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wallet_build_fastpay_recovery_filing(ptr0, len0, ptr1, len1, isLikeNone(compact) ? 0xFFFFFF : compact ? 1 : 0);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
 }
 
 /**
@@ -729,6 +1186,36 @@ export function wallet_decode_npub(npub) {
 }
 
 /**
+ * Derive the canonical Contract C1 §4.3 32-byte X-Wing message-key seed (64 lowercase hex)
+ * from 32-byte master entropy hex using `HKDF-SHA256(salt = chain_id, info = "postfiat-l1-v2/message-key/v1")`.
+ * @param {string} master_entropy_hex
+ * @param {string} chain_id
+ * @returns {string}
+ */
+export function wallet_derive_c1_message_key_seed(master_entropy_hex, chain_id) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(master_entropy_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(chain_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wallet_derive_c1_message_key_seed(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * Derive the public Pillar 6 v2 Nostr identity (`nostr_pubkey_hex` + `npub`) from a 64-byte BIP-39 seed.
  * @param {string} bip39_seed64_hex
  * @param {number} account_index
@@ -916,21 +1403,26 @@ export function wallet_prepare_pftl_uniswap_mint_packet(policy_hash, packet_json
 }
 
 /**
- * Sign an asset transaction using a fee quote from the RPC server.
+ * Sign an asset transaction using a fee quote from the RPC server, only when
+ * the quote matches the `asset_fee_quote` request the caller sent.
  *
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing AssetFeeQuoteSummary
+ * request_json: the asset_fee_quote RPC request the caller sent, as a JSON string
  * Returns: SignedAssetTransaction as JS object
  * @param {string} backup_json
  * @param {string} quote_json
+ * @param {string} request_json
  * @returns {any}
  */
-export function wallet_sign_asset_transaction(backup_json, quote_json) {
+export function wallet_sign_asset_transaction(backup_json, quote_json, request_json) {
     const ptr0 = passStringToWasm0(backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passStringToWasm0(quote_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.wallet_sign_asset_transaction(ptr0, len0, ptr1, len1);
+    const ptr2 = passStringToWasm0(request_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.wallet_sign_asset_transaction(ptr0, len0, ptr1, len1, ptr2, len2);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -978,21 +1470,26 @@ export function wallet_sign_delegated_credential_accept(subject_backup_json, inp
 }
 
 /**
- * Sign an escrow transaction using a fee quote from the RPC server.
+ * Sign an escrow transaction using a fee quote from the RPC server, only when
+ * the quote matches the `escrow_fee_quote` request the caller sent.
  *
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing EscrowFeeQuoteSummary
+ * request_json: the escrow_fee_quote RPC request the caller sent, as a JSON string
  * Returns: SignedEscrowTransaction as JS object
  * @param {string} backup_json
  * @param {string} quote_json
+ * @param {string} request_json
  * @returns {any}
  */
-export function wallet_sign_escrow_transaction(backup_json, quote_json) {
+export function wallet_sign_escrow_transaction(backup_json, quote_json, request_json) {
     const ptr0 = passStringToWasm0(backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passStringToWasm0(quote_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.wallet_sign_escrow_transaction(ptr0, len0, ptr1, len1);
+    const ptr2 = passStringToWasm0(request_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.wallet_sign_escrow_transaction(ptr0, len0, ptr1, len1, ptr2, len2);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -1467,6 +1964,35 @@ export function wallet_sign_transfer_fields(backup_json, fields_json) {
 }
 
 /**
+ * Identify the locally signed envelope using the node's canonical transaction ID.
+ * @param {string} kind
+ * @param {string} signed_json
+ * @returns {string}
+ */
+export function wallet_transaction_id(kind, signed_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(signed_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wallet_transaction_id(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * Validate a serialized `IdentitySetOperationPayload` locally before submission.
  * @param {string} operation_json
  * @returns {boolean}
@@ -1656,6 +2182,10 @@ function __wbg_get_imports() {
         },
         __wbg_msCrypto_bd5a034af96bcba6: function(arg0) {
             const ret = arg0.msCrypto;
+            return ret;
+        },
+        __wbg_new_b667d279fd5aa943: function(arg0, arg1) {
+            const ret = new Error(getStringFromWasm0(arg0, arg1));
             return ret;
         },
         __wbg_new_da52cf8fe3429cb2: function() {

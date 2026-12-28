@@ -263,7 +263,7 @@ pub fn run(dir: &Path, keys: &Path, vault: Pubkey, recorder: Pubkey) -> Result<(
                     seen.insert((slot, id));
                     let writes = bank.get_all_accounts_modified_since_parent();
                     let events: Vec<_> = writes.iter().filter(|(_,a)|
-                    (a.owner()==&vault && a.data().starts_with(b"PFSOLRC1")) ||
+                    (a.owner()==&vault && (a.data().starts_with(b"PFSOLRC2") || a.data().starts_with(b"PFSOLRC1"))) ||
                     (a.owner()==&recorder && (a.data().starts_with(b"PFSOLST1") || a.data().starts_with(b"PFSOLKY1")))
                 ).map(|(addr, a)| json!({"address":addr.to_string(),"tag":std::str::from_utf8(&a.data()[..8]).unwrap()})).collect();
                     if events.is_empty() {

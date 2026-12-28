@@ -331,9 +331,18 @@ Typed codes:
 ### Resolving a stuck private action record
 
 A crash between dispatch and the certified send leaves an admission record
-`unknown`. The round service settles it when its batch lands on chain and
-never dispatches it again. If it does not land, resolve it on the validator
-that holds it:
+`unknown`. The round service never dispatches it again. After 64 committed
+blocks from `received_height`, the service releases unincluded `queued` and
+`unknown` records as `abandoned` (`private_action_queue_expired`, or
+`pq_queue_expired` for PQ). An `unknown` non-PQ record can be released sooner
+if the committed ledger shows the payer sequence was consumed
+(`private_action_sequence_consumed`).
+
+The service checks inclusion again under the commit lock. An included batch
+settles from its receipts. A changed tip defers release. If the history base
+is newer than `received_height`, the service cannot rule out earlier inclusion
+and leaves the expired record pending. Check archived history before manually
+abandoning such a record. Run these commands on the validator that holds it.
 
 ```bash
 postfiat-node private-action-resolve --data-dir <data-dir> --intent-id <96-hex>

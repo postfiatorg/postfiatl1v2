@@ -9,6 +9,10 @@ mod recovery_v2 {
     use crate::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility;
     use postfiat_crypto_provider::{bytes_to_hex, ml_dsa_65_keygen_from_seed, MlDsa65KeyPair};
 
+    include!("fastpay_pruning_tests.rs");
+    include!("empirical_fastpay_tests.rs");
+    include!("fastpay_recovery_receipt_pin_tests.rs");
+
     const OBJECT: &str = "recovery-v2-object";
 
     fn pre() -> crate::AssetExecutionCompatibility {
@@ -76,6 +80,7 @@ mod recovery_v2 {
         .expect("bootstrap recovery");
         let alice = party(11);
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: OBJECT.to_string(),
             version: 1,
             owner_pubkey_hex: alice.1.clone(),
@@ -104,6 +109,7 @@ mod recovery_v2 {
             let mut order = postfiat_types::OwnedTransferOrderV3 {
                 domain: self.committee.certificate_domain(),
                 recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                    owner_key_epoch: None,
                     schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                     committee_epoch: self.committee.committee_epoch,
                     lock_id: "00".repeat(48),

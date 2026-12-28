@@ -18,7 +18,7 @@ const GOLDEN_DIGEST: &str =
 
 const GENESIS_JSON: &str = r#"{"chain_id":"postfiat-golden-test","protocol_version":1,"validator_count":4,"native_supply_atoms":1000000000,"replicated_state_v2_activation_height":0,"consensus_v2_activation_height":2}"#;
 
-fn golden_keys(validators: &[String]) -> ValidatorKeyFile {
+pub(crate) fn golden_keys(validators: &[String]) -> ValidatorKeyFile {
     ValidatorKeyFile {
         validators: validators
             .iter()
@@ -327,7 +327,8 @@ fn golden_digest() -> (String, Vec<String>) {
                 signer: validators[0].clone(),
                 public_key_hex: registry.validators[0].public_key_hex.clone(),
                 signature_hex: "00".to_string(),
-            },
+            }
+            .into(),
         };
         parts.push(postfiat_crypto_provider::bytes_to_hex(
             &postfiat_ordering_fast::consensus_v2_proposal_signing_bytes(&consensus_proposal)

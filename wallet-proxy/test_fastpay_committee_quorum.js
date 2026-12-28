@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('assert');
 const fs = require('fs');
@@ -22,6 +23,7 @@ function loadFreshProxy(envOverrides) {
     proxy,
     restore() {
       proxy.closeUpstreamRpcConnections();
+      proxy.closeFastpayCertificateOutbox();
       for (const [key, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;

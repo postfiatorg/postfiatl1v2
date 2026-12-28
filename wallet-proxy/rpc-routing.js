@@ -1,11 +1,80 @@
 'use strict';
 
+const { boundedRead, takeUpstreamPermit } = require('./admission');
+const { observe } = require('./fastpay-traffic');
+const { verifyTransfer, verifyUnwrap } = require('./fastpay-verification');
+const { createRecovery, validateWindow, redemptionActive } = require('./fastpay-recovery');
+const { blockHeight } = require('./fastpay-certificate-outbox');
+const { isIP } = require('net');
 const { rpcTransportError } = require('./rpc-transport-errors');
 const {
     parseJsonPreservingUnsafeIntegers,
     parseJsonWithBigInts,
     stringifyJsonWithBigInts,
 } = require('./json-exact');
+
+const REPLICA_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const REPLICA_HOSTNAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+
+function parseReadReplicas(value) {
+    if (value === undefined || value === null) return [];
+    if (typeof value !== 'string') {
+        throw new Error('invalid RPC_READ_REPLICAS: expected a string');
+    }
+    return value.split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part) => {
+            const eq = part.indexOf('=');
+            if (eq <= 0) {
+                throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+            }
+            const validatorId = part.slice(0, eq);
+            const endpoint = part.slice(eq + 1);
+            if (!REPLICA_ID_PATTERN.test(validatorId) || !endpoint || /\s/.test(endpoint)) {
+                throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+            }
+            let host;
+            let portStr;
+            if (endpoint.startsWith('[')) {
+                const closeBracket = endpoint.indexOf(']');
+                if (closeBracket <= 1 || endpoint[closeBracket + 1] !== ':') {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                host = endpoint.slice(1, closeBracket);
+                if (isIP(host) !== 6) {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                portStr = endpoint.slice(closeBracket + 2);
+            } else {
+                if (endpoint.includes('[') || endpoint.includes(']')) {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                const colon = endpoint.lastIndexOf(':');
+                if (colon <= 0) {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                host = endpoint.slice(0, colon);
+                if (
+                    !host
+                    || host.length > 253
+                    || host.includes(':')
+                    || (isIP(host) !== 4 && !REPLICA_HOSTNAME_PATTERN.test(host))
+                ) {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                portStr = endpoint.slice(colon + 1);
+            }
+            if (!/^[0-9]+$/.test(portStr)) {
+                throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+            }
+            const port = Number.parseInt(portStr, 10);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) {
+                throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+            }
+            return { validatorId, host, port };
+        });
+}
 
 function create(runtime) {
     const { A651_ASSET_ID,
@@ -111,7 +180,7 @@ os,
 path,
 server,
 wss } = runtime;
-    let { fastpayFleetStatusCache,fastpayFleetStatusInFlight,shieldedCertifierLoopState } = runtime;
+    let { shieldedCertifierLoopState } = runtime;
     const annotateNavswapIdempotency = (...args) => runtime.annotateNavswapIdempotency(...args);
     const assertNoShieldedPrivateMaterial = (...args) => runtime.assertNoShieldedPrivateMaterial(...args);
     const assertVaultBridgeEvidenceMatches = (...args) => runtime.assertVaultBridgeEvidenceMatches(...args);
@@ -409,6 +478,7 @@ wss } = runtime;
             let settled = false;
             let tcpClosed = false;
             let wrote = false;
+            let traffic;
             const timer = setTimeout(() => {
                 if (!settled && !tcpClosed) {
                     settled = true;
@@ -420,9 +490,12 @@ wss } = runtime;
 
             tcp.on('connect', () => {
                 wrote = true;
-                tcp.write(stringifyJsonWithBigInts(request) + '\n');
+                const frame = stringifyJsonWithBigInts(request) + '\n';
+                tcp.write(frame);
+                traffic = observe(request, frame);
             });
             tcp.on('data', (chunk) => {
+                traffic?.read(chunk);
                 buffer += chunk.toString('utf8');
                 const idx = buffer.indexOf('\n');
                 if (idx < 0) return;
@@ -435,6 +508,8 @@ wss } = runtime;
                     reject(rpcTransportError('rpc_response_id_mismatch', `RPC response id mismatch from ${host}:${port}`));
                     return;
                 }
+                traffic?.finish(true);
+                traffic = null;
                 resolve(underRequestId(request, line));
             });
             tcp.on('error', (e) => {
@@ -445,6 +520,7 @@ wss } = runtime;
                 }
             });
             tcp.on('close', () => {
+                traffic?.finish(false);
                 tcpClosed = true;
                 if (!settled) {
                     settled = true;
@@ -474,10 +550,10 @@ wss } = runtime;
     // A wallet's finality submit holds its connection until the block is final.
     // These run side by side on up to this many connections per validator: the
     // validator loop takes them in turn under its mempool lock and serves each
-    // in its own thread, without a worker process. Every other request keeps one
+    // in its own thread, without a worker process. Worker-served reads keep one
     // connection per channel, because rpc-serve refuses, rather than queues, a
     // caller's fifth worker-served read at once (DEFAULT_RPC_CHILD_DISPATCH_PER_PEER,
-    // crates/node/src/rpc_cli.rs). One proxy holds at most this many plus one per
+    // crates/node/src/rpc_cli.rs). Allow one extra apply lane and one per
     // channel of rpc-serve's 64 connections for all its clients
     // (MAX_RPC_SERVE_ACTIVE_CONNECTIONS, crates/node/src/main_parts/cli_dispatch.rs).
     const FINALITY_UPSTREAM_CHANNEL = 'finality';
@@ -510,6 +586,7 @@ wss } = runtime;
         'mempool_submit_fastlane_primary_finality',
         'mempool_submit_signed_escrow_transaction_finality',
         'mempool_submit_signed_offer_transaction_finality',
+        'mempool_submit_signed_nft_transaction_finality',
     ]);
     const PLAIN_MEMPOOL_SUBMIT_METHODS = new Set([
         'consensus_v2_timeout_vote',
@@ -582,6 +659,14 @@ wss } = runtime;
             });
         }
 
+        // Connect without sending a probe on a mutation channel. Never
+        // retire a socket carrying a request, or replay a written mutation.
+        preconnect() {
+            if (!this.isIdle()) return;
+            if (this._socketReady() && upstreamClockMs() - this.lastActivityMs < UPSTREAM_IDLE_RETIRE_MS) return;
+            this._connect();
+        }
+
         close() {
             this._rejectCurrentAndQueue(rpcTransportError('rpc_connection_closed', `RPC connection closed for ${this.host}:${this.port}`), false);
             this._clearConnectTimer();
@@ -631,13 +716,16 @@ wss } = runtime;
             this.current = item;
             item.timer = setTimeout(() => {
                 if (this.current === item) {
+                    item.traffic?.finish(false);
                     item.reject(rpcTransportError('rpc_timeout', `RPC timeout from ${this.host}:${this.port}`));
                     this.current = null;
                     this.close();
                 }
             }, item.timeoutMs);
             try {
-                this.socket.write(stringifyJsonWithBigInts(item.request) + '\n');
+                const frame = stringifyJsonWithBigInts(item.request) + '\n';
+                this.socket.write(frame);
+                item.traffic = observe(item.request, frame);
             } catch (error) {
                 clearTimeout(item.timer);
                 this.current = null;
@@ -674,6 +762,7 @@ wss } = runtime;
             });
             socket.on('data', (chunk) => {
                 if (this.socket !== socket) return;
+                this.current?.traffic?.read(chunk);
                 this.buffer += chunk.toString('utf8');
                 let idx;
                 while (this.socket === socket && (idx = this.buffer.indexOf('\n')) >= 0) {
@@ -688,7 +777,9 @@ wss } = runtime;
                     clearTimeout(item.timer);
                     this.current = null;
                     this.lastActivityMs = upstreamClockMs();
-                    if (responseIdMismatch(item.request, line)) {
+                    const mismatch = responseIdMismatch(item.request, line);
+                    item.traffic?.finish(!mismatch);
+                    if (mismatch) {
                         // The stream no longer pairs requests with responses:
                         // refuse this one and continue the queue on a new socket.
                         item.reject(rpcTransportError('rpc_response_id_mismatch', `RPC response id mismatch from ${this.host}:${this.port}`));
@@ -740,6 +831,7 @@ wss } = runtime;
         _rejectCurrentAndQueue(error, markQueuedBeforeWrite = false) {
             if (this.current) {
                 clearTimeout(this.current.timer);
+                this.current.traffic?.finish(false);
                 this.current.reject(error);
                 this.current = null;
             }
@@ -790,6 +882,10 @@ wss } = runtime;
                 }, Math.min(timeoutMs, UPSTREAM_WAIT_MS));
                 this.waiting.push(waiter);
             });
+        }
+
+        preconnect() {
+            if (this.lanes.every(lane => lane.isIdle())) this._freeLane().preconnect();
         }
 
         // Like a single connection's close: nothing waiting moves to another
@@ -948,9 +1044,15 @@ wss } = runtime;
         const key = upstreamEndpointKey(host, port, channel);
         let connection = upstreamRpcConnections.get(key);
         if (!connection) {
-            connection = channel === FINALITY_UPSTREAM_CHANNEL
-                ? new UpstreamRpcLanePool(host, port)
-                : new UpstreamRpcConnection(host, port);
+            if (channel === FINALITY_UPSTREAM_CHANNEL) {
+                connection = new UpstreamRpcLanePool(host, port);
+            } else if (channel === 'fastpay-apply') {
+                // A previous certificate can still be replicating to the
+                // validator needed for the next quorum. Keep one bounded spare.
+                connection = new UpstreamRpcLanePool(host, port, 2);
+            } else {
+                connection = new UpstreamRpcConnection(host, port);
+            }
             upstreamRpcConnections.set(key, connection);
         }
         return connection;
@@ -967,6 +1069,7 @@ wss } = runtime;
     }
 
     function closeUpstreamRpcConnections() {
+        runtime.fastpayV2?.close();
         for (const gate of mempoolSubmitGates.values()) gate.close();
         mempoolSubmitGates.clear();
         for (const connection of upstreamRpcConnections.values()) {
@@ -981,23 +1084,65 @@ wss } = runtime;
 
     function stopUpstreamRpc() {
         upstreamStopped = true;
+        transferVerifier?.close();
+        clearInterval(proposerTimer);
+        clearInterval(fastpayCertificateRecoveryTimer);
+        clearInterval(fastpayRouteWarmupTimer);
         closeUpstreamRpcConnections();
     }
 
-    function rpcTcpRequestLine(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default') {
+    async function rpcTcpRequestLine(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default', isConnected) {
+        if (!takeUpstreamPermit()) {
+            throw rpcTransportError('rpc_upstream_busy', 'read fan-out budget exceeded');
+        }
         if (upstreamStopped) {
-            return Promise.reject(rpcTransportError('rpc_connection_closed', 'the proxy is shutting down'));
+            throw rpcTransportError('rpc_connection_closed', 'the proxy is shutting down');
         }
+        if (((request.method === 'owned_sign_v3' && request.params?.order_json)
+                || request.method === 'owned_apply_v3')
+            && runtime.fastpayV2?.has(request.params?.validator_id)) {
+            const deadline = performance.now() + timeoutMs;
+            try {
+                return JSON.stringify(await runtime.fastpayV2.request(request, timeoutMs, {
+                    isConnected: () => !upstreamStopped && isConnected?.() === true,
+                    async currentHeight(committeeEpoch) {
+                        const { majority } = await waitForFastpayConvergedGroup(RPC_FLEET, {
+                            // A queued vote must be checked after its lane opens.
+                            committeeEpoch, freshHeight: true, forceHeightRefresh: true,
+                        });
+                        return blockHeight(majority[0].status.block_height);
+                    },
+                }));
+            } catch (error) {
+                if (error.code !== 'FASTPAY_V2_BUSY' && error.message !== 'FastPay v2 busy') throw error;
+                // Queue admission failed before any write. Reuse this attempt's permit and budget.
+                timeoutMs = Math.floor(deadline - performance.now());
+                if (timeoutMs <= 0) throw rpcTransportError('rpc_timeout', 'FastPay deadline');
+                if (upstreamStopped) throw rpcTransportError('rpc_connection_closed', 'the proxy is shutting down');
+            }
+        }
+        let pending;
         if (!ENABLE_UPSTREAM_KEEPALIVE) {
-            return rpcTcpRequestOneShotLine(host, port, request, timeoutMs);
+            pending = rpcTcpRequestOneShotLine(host, port, request, timeoutMs);
+        } else {
+            const kind = mempoolSubmitKind(request?.method);
+            if (!kind) {
+                pending = upstreamRpcConnection(host, port, channel).requestLine(request, timeoutMs);
+            } else {
+                pending = mempoolSubmitGate(host, port).run(
+                    kind,
+                    timeoutMs,
+                    (remainingMs) => upstreamRpcConnection(host, port, channel).requestLine(request, remainingMs),
+                );
+            }
         }
-        const kind = mempoolSubmitKind(request?.method);
-        if (!kind) return upstreamRpcConnection(host, port, channel).requestLine(request, timeoutMs);
-        return mempoolSubmitGate(host, port).run(
-            kind,
-            timeoutMs,
-            (remainingMs) => upstreamRpcConnection(host, port, channel).requestLine(request, remainingMs),
-        );
+        if (!isTipHeightSourceMethod(request?.method)) {
+            return pending;
+        }
+        return pending.then((line) => {
+            observeTipHeightFromResponseLine(request, line, host, port);
+            return line;
+        });
     }
 
     async function rpcTcpRequest(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default') {
@@ -1007,6 +1152,32 @@ wss } = runtime;
         } catch (e) {
             throw rpcTransportError('rpc_invalid_json', `invalid JSON from ${host}:${port}`);
         }
+    }
+
+    // Include the other responses already ready on this I/O turn, but never
+    // wait for a silent tail. Every outstanding RPC retains its own deadline.
+    function throughAgreement(requests, required, agreementKey) {
+        return new Promise(resolve => {
+            const groups = new Map(), replies = [];
+            let winner;
+            const finish = () => resolve({ winner, replies: replies.filter(Boolean) });
+            Promise.allSettled(requests.map(async (request, index) => {
+                const value = await request;
+                const key = agreementKey(value);
+                replies[index] = value;
+                if (key === null || winner) return;
+                const count = (groups.get(key) || 0) + 1;
+                groups.set(key, count);
+                if (count === required) {
+                    winner = value;
+                    setImmediate(finish);
+                }
+            })).then(finish);
+        });
+    }
+
+    function tipKey(status) {
+        return JSON.stringify([status.block_height, status.block_tip_hash, status.state_root]);
     }
 
     async function collectFleetStatuses(fleet, options = {}) {
@@ -1025,6 +1196,24 @@ wss } = runtime;
             }
             return { endpoint, status: response.result };
         });
+        if (options.heightQuorum) {
+            const seen = new Set();
+            const valid = requests.map(async request => {
+                const { endpoint, status } = await request;
+                const id = endpoint.validatorId;
+                if (seen.has(id) || (status.validator_id !== undefined && status.validator_id !== id)
+                    || blockHeight(status.block_height) === null) return null;
+                seen.add(id);
+                return { ok: true, endpoint, status };
+            });
+            // Non-signers can still receive a replica once the committee agrees.
+            const { replies } = await throughAgreement(valid, options.heightQuorum, entry =>
+                entry && isFastpayCommitteeMember(options.committee, entry.endpoint.validatorId)
+                    ? tipKey(entry.status) : null);
+            // Keep the outstanding reads for delivery. A slow validator may
+            // still match this tip and supply a needed apply acknowledgement.
+            return { statuses: replies, candidates: valid };
+        }
         const settled = await Promise.allSettled(requests);
         return settled.map((result, index) => (
             result.status === 'fulfilled'
@@ -1033,53 +1222,77 @@ wss } = runtime;
         ));
     }
 
-    async function collectFastpayFleetStatuses(fleet, options = {}) {
-        const now = Date.now();
-        if (
-            options.forceRefresh !== true
-            && fastpayFleetStatusCache
-            && Number.isFinite(FASTPAY_FLEET_STATUS_CACHE_MS)
-            && FASTPAY_FLEET_STATUS_CACHE_MS > 0
-            && now - fastpayFleetStatusCache.cached_at_ms <= FASTPAY_FLEET_STATUS_CACHE_MS
-        ) {
-            return fastpayFleetStatusCache.statuses;
-        }
-        if (fastpayFleetStatusInFlight) {
-            return fastpayFleetStatusInFlight;
-        }
+    // Each cache belongs to one fleet. Replacing the maps on invalidation
+    // detaches pending reads too: a late reply cannot refill a cleared cache
+    // or delete the next generation's in-flight query.
+    let fleetStatuses = new WeakMap();
+    let freshHeights = new WeakMap();
+    const heightCacheMs = Math.min(1000, Math.max(0, runtime.FASTPAY_FRESH_HEIGHT_CACHE_MS ?? 1000));
 
-        fastpayFleetStatusInFlight = collectFleetStatuses(fleet, {
-            channel: options.channel || 'status',
-        })
-            .then((statuses) => {
-                fastpayFleetStatusCache = {
-                    cached_at_ms: Date.now(),
-                    statuses,
-                };
-                return statuses;
+    function collectFreshHeight(fleet, committee, required, options) {
+        const key = JSON.stringify([committee.committee_epoch, committee.members && [...committee.members].sort(), required]);
+        const now = performance.now();
+        let state = freshHeights.get(fleet);
+        if (state?.key === key) {
+            if (state.pending) return state.pending;
+            if (!options.forceRefresh && state.result && now - state.started < heightCacheMs) return state.result;
+        }
+        state = { key, started: now };
+        freshHeights.set(fleet, state);
+        state.pending = collectFleetStatuses(fleet, { ...options, committee, heightQuorum: required })
+            .then(result => {
+                const { statuses } = result;
+                const group = statuses.length ? convergedFleetGroup(statuses, committee.members) : [];
+                if (group.filter(s => isFastpayCommitteeMember(committee, s.endpoint.validatorId)).length >= required) {
+                    state.result = result;
+                }
+                return result;
+            }).finally(() => { state.pending = null; });
+        return state.pending;
+    }
+
+    let fleetCommittees = new WeakMap();
+    let convergingRoutes = new WeakMap();
+
+    async function collectFastpayFleetStatuses(fleet, options = {}) {
+        let state = fleetStatuses.get(fleet);
+        if (!state) {
+            state = {};
+            fleetStatuses.set(fleet, state);
+        }
+        if (!options.forceRefresh && state.statuses && FASTPAY_FLEET_STATUS_CACHE_MS > 0
+            && Date.now() - state.cachedAt <= FASTPAY_FLEET_STATUS_CACHE_MS) {
+            return state.statuses;
+        }
+        if (!state.pending) {
+            state.pending = collectFleetStatuses(fleet, {
+                channel: options.channel || 'status',
+                timeoutMs: options.timeoutMs,
             })
-            .finally(() => {
-                fastpayFleetStatusInFlight = null;
-            });
-        return fastpayFleetStatusInFlight;
+                .then(statuses => {
+                    state.cachedAt = Date.now();
+                    state.statuses = statuses;
+                    return statuses;
+                })
+                .finally(() => { state.pending = null; });
+        }
+        return state.pending;
     }
 
     function clearFastpayFleetStatusCache() {
-        fastpayFleetStatusCache = null;
-        fastpayFleetStatusInFlight = null;
+        fleetStatuses = new WeakMap();
+        freshHeights = new WeakMap();
+        convergingRoutes = new WeakMap();
     }
 
     const FASTPAY_COMMITTEE_CACHE_MS = Number.isFinite(runtime.FASTPAY_COMMITTEE_CACHE_MS)
         ? runtime.FASTPAY_COMMITTEE_CACHE_MS
         : FASTPAY_FLEET_STATUS_CACHE_MS;
-    const fastpayCommitteeCache = new Map();
-    const fastpayCommitteeInFlight = new Map();
-    let fastpayCommitteeCacheGeneration = 0;
 
     function clearFastpayCommitteeCache() {
-        fastpayCommitteeCacheGeneration += 1;
-        fastpayCommitteeCache.clear();
-        fastpayCommitteeInFlight.clear();
+        fleetCommittees = new WeakMap();
+        freshHeights = new WeakMap();
+        convergingRoutes = new WeakMap();
     }
 
     function parseFastpayCommitteeReport(result, expectedEpoch = null) {
@@ -1116,9 +1329,18 @@ wss } = runtime;
         }
         const registryRoot = typeof committee.registry_root === 'string' ? committee.registry_root : '';
         const sortedMembers = [...members].sort();
-        const fingerprint = `${epoch}|${registryRoot}|${quorum}|${sortedMembers.join(',')}`;
+        // Agreement must cover the public keys used for local verification.
+        const byId = new Map(committee.validators.map(v => [v.validator_id, v]));
+        const fingerprint = JSON.stringify([epoch, registryRoot, quorum,
+            result.policy?.max_validity_blocks, result.policy?.max_recovery_blocks, committee.chain_id,
+            committee.genesis_hash, committee.protocol_version, committee.valid_from_height,
+            committee.new_orders_through_height, sortedMembers.map(id =>
+                [id, byId.get(id).public_key_hex, byId.get(id).algorithm_id])]);
         return {
             source: 'fastpay_recovery_committee',
+            active: result.active,
+            roster: committee,
+            policy: result.policy,
             committee_epoch: epoch,
             validator_count: committee.validators.length,
             quorum,
@@ -1141,9 +1363,11 @@ wss } = runtime;
             return null;
         }
         if (expectedEpoch != null && epoch !== expectedEpoch) return null;
-        const fingerprint = `${epoch}|${validatorCount}|${quorum}`;
+        const fingerprint = JSON.stringify([epoch, validatorCount, quorum,
+            result.policy?.max_validity_blocks, result.policy?.max_recovery_blocks]);
         return {
             source: 'owned_recovery_capabilities',
+            policy: result.policy,
             committee_epoch: epoch,
             validator_count: validatorCount,
             quorum,
@@ -1228,9 +1452,14 @@ wss } = runtime;
         if (epoch !== null && (!Number.isSafeInteger(epoch) || epoch <= 0)) {
             throw new Error(`FastPay committee epoch ${epoch} is invalid`);
         }
+        let state = fleetCommittees.get(fleet);
+        if (!state) {
+            state = { cached: new Map(), pending: new Map() };
+            fleetCommittees.set(fleet, state);
+        }
         const cacheKey = epoch ?? 'active';
         const now = Date.now();
-        const cached = fastpayCommitteeCache.get(cacheKey);
+        const cached = state.cached.get(cacheKey);
         if (
             options.forceRefresh !== true
             && cached
@@ -1240,24 +1469,22 @@ wss } = runtime;
         ) {
             return cached.committee;
         }
-        const existingInFlight = fastpayCommitteeInFlight.get(cacheKey);
+        const existingInFlight = state.pending.get(cacheKey);
         if (existingInFlight) {
             return existingInFlight;
         }
 
-        const generation = fastpayCommitteeCacheGeneration;
         const committeeAgreementThreshold = Math.floor(fleet.length / 2) + 1;
         const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
             ? options.timeoutMs
             : 8000;
-        const channel = options.channel || 'status';
-        const cacheIfCurrent = (committee) => {
+        const channel = options.channel || 'fastpay-committee';
+        const cacheCommittee = (committee) => {
             if (
-                generation === fastpayCommitteeCacheGeneration
-                && Number.isFinite(FASTPAY_COMMITTEE_CACHE_MS)
+                Number.isFinite(FASTPAY_COMMITTEE_CACHE_MS)
                 && FASTPAY_COMMITTEE_CACHE_MS > 0
             ) {
-                fastpayCommitteeCache.set(cacheKey, {
+                state.cached.set(cacheKey, {
                     cached_at_ms: Date.now(),
                     committee,
                 });
@@ -1266,45 +1493,31 @@ wss } = runtime;
         };
 
         const query = (async () => {
-            const committeeSettled = await Promise.allSettled(
-                fleet.map((endpoint) => rpcTcpRequest(endpoint.host, endpoint.port, {
+            const { winner } = await throughAgreement(fleet.map(async endpoint => {
+                const response = await rpcTcpRequest(endpoint.host, endpoint.port, {
                     version: 'postfiat-local-rpc-v1',
                     id: `proxy-fastpay-committee-${endpoint.validatorId}`,
                     method: 'fastpay_recovery_committee',
                     params: epoch !== null ? { epoch } : {},
-                }, timeoutMs, channel)),
-            );
-            const committeeGroups = new Map();
-            let unknownEpochCount = 0;
-            let unsupportedCommitteeCount = 0;
-            for (const settled of committeeSettled) {
-                if (settled.status !== 'fulfilled') continue;
-                const response = settled.value;
+                }, timeoutMs, channel);
                 if (response?.ok === true) {
-                    const parsed = parseFastpayCommitteeReport(response.result, epoch);
-                    if (parsed) {
-                        const group = committeeGroups.get(parsed.fingerprint) || { count: 0, committee: parsed };
-                        group.count += 1;
-                        committeeGroups.set(parsed.fingerprint, group);
-                    }
-                } else if (epoch !== null && response?.error?.code === 'fastpay_recovery_committee_unknown_epoch') {
-                    unknownEpochCount += 1;
-                } else if (response?.ok === false && isUnsupportedFastpayRpcError(response.error)) {
-                    unsupportedCommitteeCount += 1;
+                    const committee = parseFastpayCommitteeReport(response.result, epoch);
+                    return committee && { key: committee.fingerprint, committee };
                 }
-            }
-            const committeeWinner = [...committeeGroups.values()].find(
-                (group) => group.count >= committeeAgreementThreshold,
-            );
-            if (committeeWinner) {
-                return cacheIfCurrent(committeeWinner.committee);
-            }
-            if (epoch !== null && unknownEpochCount >= committeeAgreementThreshold) {
+                if (epoch !== null && response?.error?.code === 'fastpay_recovery_committee_unknown_epoch') {
+                    return { key: 'unknown' };
+                }
+                if (response?.ok === false && isUnsupportedFastpayRpcError(response.error)) return { key: 'unsupported' };
+                return null;
+            }), committeeAgreementThreshold, report => report?.key ?? null);
+            if (winner?.committee) return cacheCommittee(winner.committee);
+            if (winner?.key === 'unknown') {
+                state.cached.delete(cacheKey);
                 const error = new Error(`FastPay committee epoch ${epoch} is unknown`);
                 error.code = 'fastpay_recovery_committee_unknown_epoch';
                 throw error;
             }
-            if (unsupportedCommitteeCount < committeeAgreementThreshold) {
+            if (winner?.key !== 'unsupported') {
                 throw new Error('FastPay committee resolution failed without majority agreement');
             }
 
@@ -1341,14 +1554,13 @@ wss } = runtime;
                 (group) => group.count >= committeeAgreementThreshold,
             );
             if (capabilityWinner) {
-                return cacheIfCurrent(capabilityWinner.committee);
+                return cacheCommittee(capabilityWinner.committee);
             }
             if (epoch !== null && capabilityEpochMismatchCount > 0) {
                 throw new Error(`FastPay committee epoch ${epoch} does not match active capabilities`);
             }
             if (
                 epoch === null
-                && unsupportedCommitteeCount >= committeeAgreementThreshold
                 && unsupportedCapabilitiesCount >= committeeAgreementThreshold
             ) {
                 return fleetFallbackCommittee(fleet);
@@ -1356,19 +1568,232 @@ wss } = runtime;
 
             throw new Error('FastPay committee resolution failed without majority agreement');
         })().finally(() => {
-            if (fastpayCommitteeInFlight.get(cacheKey) === query) {
-                fastpayCommitteeInFlight.delete(cacheKey);
+            if (state.pending.get(cacheKey) === query) {
+                state.pending.delete(cacheKey);
             }
         });
-        fastpayCommitteeInFlight.set(cacheKey, query);
+        state.pending.set(cacheKey, query);
         return query;
     }
 
     const ENDPOINT_UNHEALTHY_COOLDOWN_MS = Number.isFinite(runtime.ENDPOINT_UNHEALTHY_COOLDOWN_MS)
         ? runtime.ENDPOINT_UNHEALTHY_COOLDOWN_MS
         : 5_000;
+    const PROPOSER_TIP_TTL_MS = Number.isFinite(runtime.PROPOSER_TIP_TTL_MS) && runtime.PROPOSER_TIP_TTL_MS > 0
+        ? runtime.PROPOSER_TIP_TTL_MS
+        : 15_000;
+    const PROPOSER_TIP_MAX_LEAD_BLOCKS = 1n;
+    const tipClockMs = typeof runtime.upstreamClockMs === 'function'
+        ? runtime.upstreamClockMs
+        : () => Number(process.hrtime.bigint() / 1_000_000n);
     const unhealthyEndpoints = new Map();
     let forwardRoundRobinIndex = 0;
+    let lastRoundRobinEndpointKey = null;
+    // Last tip height each fleet validator reported, keyed by host:port.
+    const validatorTipHeights = new Map();
+
+    function isProposerPreferredSubmitMethod(method) {
+        if (typeof method !== 'string' || method.length === 0) return false;
+        if (method === 'consensus_v2_timeout_vote') return false;
+        return FINALITY_MEMPOOL_SUBMIT_METHODS.has(method)
+            || PLAIN_MEMPOOL_SUBMIT_METHODS.has(method)
+            || method.startsWith('mempool_submit_');
+    }
+
+    function isTipHeightSourceMethod(method) {
+        return method === 'status'
+            || method === 'server_info'
+            || method === 'ledger'
+            || method === 'blocks'
+            || method === 'account'
+            || isProposerPreferredSubmitMethod(method);
+    }
+
+    function parseTipHeight(value) {
+        if (typeof value === 'bigint') return value >= 0n ? value : null;
+        if (typeof value === 'number') {
+            return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+        }
+        if (typeof value === 'string' && /^(?:0|[1-9][0-9]*)$/.test(value)) {
+            return BigInt(value);
+        }
+        return null;
+    }
+
+    function extractBlocksTipHeight(blocks) {
+        if (!Array.isArray(blocks) || blocks.length === 0) return null;
+        let maxHeight = null;
+        for (const block of blocks) {
+            const height = parseTipHeight(
+                block?.header?.height ?? block?.block_height ?? block?.height,
+            );
+            if (height !== null && (maxHeight === null || height > maxHeight)) {
+                maxHeight = height;
+            }
+        }
+        return maxHeight;
+    }
+
+    function extractTipHeightFromResponse(request, response) {
+        const method = request?.method;
+        if (!isTipHeightSourceMethod(method)) return null;
+        if (!response || typeof response !== 'object' || Array.isArray(response)) return null;
+        if (response.ok !== true) return null;
+        const expectedVersion = typeof request?.version === 'string' && request.version.length > 0
+            ? request.version
+            : null;
+        if (expectedVersion !== null && response.version !== undefined && response.version !== expectedVersion) {
+            return null;
+        }
+        const result = response.result;
+        if (!result || typeof result !== 'object') return null;
+
+        if (method === 'status') {
+            return parseTipHeight(result.block_height ?? result.height);
+        }
+        if (method === 'server_info') {
+            return parseTipHeight(result.ledger?.height ?? result.block_height ?? result.ledger_index);
+        }
+        if (method === 'ledger') {
+            return parseTipHeight(result.ledger_index ?? result.block_height ?? result.height);
+        }
+        if (method === 'blocks') {
+            if (request?.params?.from_height !== undefined && request?.params?.from_height !== null) {
+                return null;
+            }
+            if (Array.isArray(result)) {
+                return extractBlocksTipHeight(result);
+            }
+            return parseTipHeight(result.block_height ?? result.height)
+                ?? extractBlocksTipHeight(result.blocks);
+        }
+        if (method === 'account') {
+            return parseTipHeight(result.block_height ?? result.ledger_index);
+        }
+        if (isProposerPreferredSubmitMethod(method)) {
+            return parseTipHeight(
+                result.finality?.block?.header?.height
+                ?? result.block?.header?.height
+                ?? result.certificate?.block_height
+                ?? result.certificate?.height
+                ?? result.round?.certification?.height
+                ?? result.block_height
+                ?? result.height,
+            );
+        }
+        return null;
+    }
+
+    function isTipObservationFresh(observation, now) {
+        const ageMs = now - observation.observedAtMs;
+        return ageMs >= 0 && ageMs <= PROPOSER_TIP_TTL_MS;
+    }
+
+    // A stale report is dropped for good, so a backward clock step cannot revive it.
+    function pruneStaleValidatorTips(now) {
+        for (const [key, observation] of validatorTipHeights) {
+            if (!isTipObservationFresh(observation, now)) validatorTipHeights.delete(key);
+        }
+    }
+
+    function validatorAddressKey(endpoint) {
+        // DNS names are case-insensitive.
+        return endpointAddressKey(endpoint).toLowerCase();
+    }
+
+    function isFleetValidatorEndpoint(endpoint) {
+        if (!RPC_FLEET_CONFIGURED || !Array.isArray(RPC_FLEET)) return false;
+        return RPC_FLEET.some((entry) => entry && entry.host === endpoint.host && entry.port === endpoint.port);
+    }
+
+    // Only fleet validators count: read replicas and single-upstream answers
+    // never move the proposer choice.
+    function recordObservedTipHeight(height, endpoint, now = tipClockMs()) {
+        pruneStaleValidatorTips(now);
+        if (typeof height !== 'bigint' || height < 0n) return;
+        if (!isFleetValidatorEndpoint(endpoint)) return;
+        const key = validatorAddressKey(endpoint);
+        const previous = validatorTipHeights.get(key);
+        if (!previous || height >= previous.height) {
+            validatorTipHeights.set(key, { height, observedAtMs: now });
+        }
+    }
+
+    // The tip height used for the proposer choice, from fresh reports only: the
+    // highest height a BFT quorum of the fleet has reached, or a single report up
+    // to PROPOSER_TIP_MAX_LEAD_BLOCKS above it, so a finality reply that names
+    // the new block moves the choice at once. Reports further ahead are ignored
+    // until a quorum reaches them. Null when fewer than a quorum have reported
+    // within the TTL.
+    function quorumObservedTipHeight(fleet, now) {
+        pruneStaleValidatorTips(now);
+        const heights = [];
+        for (const key of new Set(fleet.map(validatorAddressKey))) {
+            const observation = validatorTipHeights.get(key);
+            if (observation) heights.push(observation.height);
+        }
+        const quorum = bftQuorumThreshold(fleet.length);
+        if (heights.length < quorum) return null;
+        heights.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+        const leadLimit = heights[quorum - 1] + PROPOSER_TIP_MAX_LEAD_BLOCKS;
+        return heights.find((height) => height <= leadLimit);
+    }
+
+    function observeTipHeightFromResponseLine(request, line, host, port) {
+        if (!isTipHeightSourceMethod(request?.method)) return;
+        if (typeof line !== 'string' || line.length === 0) return;
+        try {
+            const parsed = JSON.parse(line);
+            const height = extractTipHeightFromResponse(request, parsed);
+            if (height === null) return;
+            recordObservedTipHeight(height, { host, port }, tipClockMs());
+        } catch (_) {
+            // Opportunistic height observation must never interfere with RPC forwarding.
+        }
+    }
+
+    let proposerTimer;
+    function startProposerRefresh() {
+        if (!runtime.PROPOSER_REFRESH_ENABLED || !RPC_FLEET_CONFIGURED || proposerTimer) return null;
+        const interval = Math.max(1, Math.floor(PROPOSER_TIP_TTL_MS / 3));
+        let busy = false;
+        const tick = async () => {
+            if (busy || upstreamStopped) return;
+            busy = true;
+            try {
+                // Normal status reads already feed observeTipHeightFromResponseLine.
+                // Share the warmup wave if present, never refresh age from a cached reply.
+                await collectFastpayFleetStatuses(RPC_FLEET, { forceRefresh: true, timeoutMs: interval });
+            } finally { busy = false; }
+        };
+        const initial = tick();
+        proposerTimer = setInterval(tick, interval);
+        proposerTimer.unref?.();
+        return { timer: proposerTimer, initial, tick };
+    }
+
+    function preferredNextProposerEndpoint(fleet = RPC_FLEET, now = upstreamClockMs(), tipNow = tipClockMs()) {
+        if (!RPC_FLEET_CONFIGURED || !Array.isArray(fleet) || fleet.length === 0) return null;
+        const seen = new Set();
+        for (const entry of fleet) {
+            if (!entry || typeof entry.validatorId !== 'string' || entry.validatorId.length === 0) {
+                return null;
+            }
+            if (seen.has(entry.validatorId)) return null;
+            seen.add(entry.validatorId);
+        }
+        const tipHeight = quorumObservedTipHeight(fleet, tipNow);
+        if (tipHeight === null) return null;
+        // Sort validator IDs by UTF-8 bytes to match Rust leader_for_view (BTreeSet<String>).
+        const sorted = [...fleet].sort((a, b) => Buffer.compare(
+            Buffer.from(a.validatorId, 'utf8'),
+            Buffer.from(b.validatorId, 'utf8'),
+        ));
+        const nextHeight = tipHeight + 1n;
+        const candidate = sorted[Number(nextHeight % BigInt(sorted.length))];
+        if (!candidate || !isEndpointHealthy(candidate, now)) return null;
+        return candidate;
+    }
 
     function endpointAddressKey(endpoint) {
         return `${endpoint.host}:${endpoint.port}`;
@@ -1396,6 +1821,106 @@ wss } = runtime;
     function clearUnhealthyEndpoints() {
         unhealthyEndpoints.clear();
         forwardRoundRobinIndex = 0;
+        lastRoundRobinEndpointKey = null;
+        replicaRoundRobinIndex = 0;
+        validatorTipHeights.clear();
+    }
+
+    if (RPC_FLEET_CONFIGURED && Array.isArray(RPC_FLEET)) {
+        const addresses = new Set();
+        for (const entry of RPC_FLEET) {
+            const key = validatorAddressKey(entry);
+            if (addresses.has(key)) {
+                throw new Error(`invalid RPC_FLEET entry: ${entry.validatorId} duplicates validator endpoint ${key}`);
+            }
+            addresses.add(key);
+        }
+    }
+
+    // Read replicas (RPC_READ_REPLICAS, same form as RPC_FLEET): non-voting
+    // followers that answer committed-state reads from their own store. A
+    // validator's rpc-serve shares one database file with consensus, so wallet
+    // reads sent there take turns with block production. With replicas set,
+    // the reads below go to a replica first and reach a validator only when
+    // the replica declines (it is behind, wedged/overloaded, or does not serve
+    // the method) or cannot be reached. Unset: every read goes to the
+    // validators, as before.
+    const READ_REPLICAS = parseReadReplicas(
+        runtime.RPC_READ_REPLICAS !== undefined
+            ? runtime.RPC_READ_REPLICAS
+            : process.env.RPC_READ_REPLICAS,
+    );
+    if (READ_REPLICAS.length > 0) {
+        const activeValidators = RPC_FLEET_CONFIGURED && Array.isArray(RPC_FLEET)
+            ? RPC_FLEET
+            : (typeof RPC_HOST === 'string' && RPC_HOST.length > 0 && Number.isInteger(RPC_PORT)
+                ? [{ host: RPC_HOST, port: RPC_PORT }]
+                : []);
+        for (const replica of READ_REPLICAS) {
+            if (activeValidators.some((v) => v && v.host === replica.host && v.port === replica.port)) {
+                throw new Error(
+                    `invalid RPC_READ_REPLICAS entry: ${replica.validatorId} overlaps validator endpoint ${replica.host}:${replica.port}`,
+                );
+            }
+        }
+    }
+    const REPLICA_READ_METHODS = new Set([
+        // FastPay unwrap credits can change the native balance without advancing
+        // block height. Keep account and owned_objects on the validator fleet
+        // for both direct reads and wallet subscriptions.
+        'account_assets', 'account_bridge_holds', 'account_escrows',
+        'account_lines', 'account_nfts', 'account_offers', 'account_tx',
+        'asset_info', 'blocks', 'book_offers', 'bridge_status', 'fee', 'ledger',
+        'nav_reserve_proof_status', 'navcoin_bridge_routes',
+        'navcoin_bridge_supply_status', 'offer_info', 'receipts', 'tx', 'validators',
+        'vault_bridge_route', 'vault_bridge_status',
+    ]);
+    const REPLICA_DECLINE_CODES = new Set([
+        'replica_lagging',
+        'method_not_served_by_profile',
+        'rpc_rate_limited',
+        'storage_unavailable',
+        'rpc_child_timeout',
+        'rpc_server_error',
+    ]);
+    let replicaRoundRobinIndex = 0;
+
+    function isReadReplicaEndpoint(endpoint) {
+        if (!endpoint || READ_REPLICAS.length === 0) return false;
+        return READ_REPLICAS.some(
+            (replica) => replica.host === endpoint.host && replica.port === endpoint.port,
+        );
+    }
+
+    function replicaForRead(method) {
+        if (READ_REPLICAS.length === 0 || !REPLICA_READ_METHODS.has(method)) return null;
+        const replica = READ_REPLICAS[replicaRoundRobinIndex % READ_REPLICAS.length];
+        replicaRoundRobinIndex = (replicaRoundRobinIndex + 1) % READ_REPLICAS.length;
+        return replica;
+    }
+
+    // The replica's reply line, or null when a validator must answer instead.
+    async function replicaReadLine(replica, request, timeoutMs, channel) {
+        try {
+            const line = await rpcTcpRequestLine(replica.host, replica.port, request, timeoutMs, channel);
+            const parsed = JSON.parse(line);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+            const expectedVersion = typeof request?.version === 'string' && request.version.length > 0
+                ? request.version
+                : 'postfiat-local-rpc-v1';
+            if (parsed.version !== expectedVersion) return null;
+            if (typeof parsed.ok !== 'boolean') return null;
+            if (parsed.ok === true) {
+                if (!Object.prototype.hasOwnProperty.call(parsed, 'result')) return null;
+                return line;
+            }
+            const err = parsed.error;
+            if (!err || typeof err !== 'object' || Array.isArray(err)) return null;
+            if (typeof err.code !== 'string' || err.code.length === 0) return null;
+            return REPLICA_DECLINE_CODES.has(err.code) ? null : line;
+        } catch (_) {
+            return null;
+        }
     }
 
     function orderedForwardCandidates(fleet = RPC_FLEET, now = upstreamClockMs()) {
@@ -1426,12 +1951,35 @@ wss } = runtime;
             : [preferredEndpoint, ...fleet];
         const rest = rotated.slice(1);
         const restHealthy = rest.filter((entry) => isEndpointHealthy(entry, now));
+        if (!isEndpointHealthy(rotated[0], now)) {
+            if (restHealthy.length > 0) {
+                lastRoundRobinEndpointKey = null;
+                return restHealthy;
+            }
+            if (lastRoundRobinEndpointKey === preferredKey) {
+                lastRoundRobinEndpointKey = null;
+                return rotated;
+            }
+            lastRoundRobinEndpointKey = null;
+            return orderedForwardCandidates(fleet, now);
+        }
+        lastRoundRobinEndpointKey = null;
         return restHealthy.length > 0
             ? [rotated[0], ...restHealthy]
-            : (isEndpointHealthy(rotated[0], now) ? [rotated[0]] : rotated);
+            : [rotated[0]];
     }
 
     async function rpcForwardLine(request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default', preferredEndpoint = null) {
+        if (isReadReplicaEndpoint(preferredEndpoint)) {
+            if (REPLICA_READ_METHODS.has(request?.method)) {
+                const line = await replicaReadLine(preferredEndpoint, request, timeoutMs, channel);
+                if (line !== null) return { line, endpoint: preferredEndpoint };
+            }
+            preferredEndpoint = null;
+        }
+        if (!preferredEndpoint && isProposerPreferredSubmitMethod(request?.method)) {
+            preferredEndpoint = preferredNextProposerEndpoint(RPC_FLEET);
+        }
         const candidates = failoverCandidatesForEndpoint(preferredEndpoint, RPC_FLEET);
         let lastError = null;
         for (const endpoint of candidates) {
@@ -1461,11 +2009,7 @@ wss } = runtime;
         }
         const groups = new Map();
         for (const entry of okStatuses) {
-            const key = [
-                entry.status.block_height,
-                entry.status.block_tip_hash,
-                entry.status.state_root,
-            ].join('|');
+            const key = tipKey(entry.status);
             if (!groups.has(key)) groups.set(key, []);
             groups.get(key).push(entry);
         }
@@ -1480,7 +2024,30 @@ wss } = runtime;
         })[0];
     }
 
-    async function waitForFastpayConvergedGroup(fleet, options = {}) {
+    function waitForFastpayConvergedGroup(fleet, options = {}) {
+        if (options.committeeEpoch != null
+            && (!Number.isSafeInteger(options.committeeEpoch) || options.committeeEpoch <= 0)) {
+            return Promise.reject(new Error('FastPay committee epoch must be a positive integer'));
+        }
+        // Custom readers/committees are independent trust inputs. Only share
+        // production lookups with identical epoch, quorum and retry policy.
+        if (options.collectStatuses || options.resolveCommittee || options.committee) {
+            return pollFastpayConvergence(fleet, options);
+        }
+        let pending = convergingRoutes.get(fleet);
+        if (!pending) {
+            pending = new Map();
+            convergingRoutes.set(fleet, pending);
+        }
+        const key = JSON.stringify([options.committeeEpoch, options.requiredCount,
+            options.timeoutMs, options.retryMs, options.channel, options.freshHeight, options.forceHeightRefresh]);
+        if (!pending.has(key)) {
+            pending.set(key, pollFastpayConvergence(fleet, options).finally(() => pending.delete(key)));
+        }
+        return pending.get(key);
+    }
+
+    async function pollFastpayConvergence(fleet, options) {
         const timeoutMs = options.timeoutMs ?? FASTPAY_ROUTE_TIMEOUT_MS;
         const retryMs = options.retryMs ?? FASTPAY_ROUTE_RETRY_MS;
         const collectStatuses = options.collectStatuses || collectFastpayFleetStatuses;
@@ -1495,27 +2062,26 @@ wss } = runtime;
         while (true) {
             attempts += 1;
             try {
-                const committee = options.committee
-                    ? options.committee
-                    : (typeof options.resolveCommittee === 'function'
-                        ? await options.resolveCommittee(fleet, {
-                            epoch: committeeEpoch,
-                            forceRefresh: attempts > 1,
-                            channel: options.channel || 'status',
-                        })
-                        : (options.collectStatuses
-                            ? fleetFallbackCommittee(fleet)
-                            : await resolveFastpayCommittee(fleet, {
-                                epoch: committeeEpoch,
-                                forceRefresh: attempts > 1,
-                                channel: options.channel || 'status',
-                            })));
+                const refresh = { forceRefresh: attempts > 1, channel: options.channel };
+                const resolveCommittee = options.resolveCommittee || resolveFastpayCommittee;
+                const lookup = options.committee || (options.collectStatuses && !options.resolveCommittee
+                    ? fleetFallbackCommittee(fleet)
+                    : resolveCommittee(fleet, { ...refresh, epoch: committeeEpoch }));
+                let committee, statuses, candidates;
+                if (options.freshHeight && !options.collectStatuses) {
+                    committee = await lookup;
+                    ({ statuses, candidates } = await collectFreshHeight(fleet,
+                        explicitRequiredCount ? fleetFallbackCommittee(fleet) : committee,
+                        explicitRequiredCount ?? committee.quorum,
+                        { ...refresh, forceRefresh: refresh.forceRefresh || options.forceHeightRefresh }));
+                } else {
+                    [committee, statuses] = await Promise.all([
+                        lookup,
+                        collectStatuses(fleet, options.freshHeight ? { ...refresh, forceRefresh: true } : refresh),
+                    ]);
+                }
                 const quorum = committee.quorum;
                 const requiredCount = explicitRequiredCount ?? quorum;
-                const statuses = await collectStatuses(fleet, {
-                    forceRefresh: attempts > 1,
-                    ...(options.channel ? { channel: options.channel } : {}),
-                });
                 const majority = convergedFleetGroup(statuses, committee.members);
                 const committeeConvergedCount = majority.filter(
                     (entry) => isFastpayCommitteeMember(committee, entry.endpoint.validatorId),
@@ -1524,8 +2090,14 @@ wss } = runtime;
                     ? majority.length
                     : committeeConvergedCount;
                 if (convergedForQuorum >= requiredCount) {
+                    const tip = tipKey(majority[0].status);
+                    const delivery = candidates ? candidates.map(read => read.then(
+                        entry => entry && tipKey(entry.status) === tip ? entry : null,
+                        () => null,
+                    )) : majority;
                     return {
                         majority,
+                        delivery,
                         committee,
                         committee_converged_count: committeeConvergedCount,
                         quorum,
@@ -1558,7 +2130,13 @@ wss } = runtime;
         if (!validatorId || typeof validatorId !== 'string') {
             throw new Error(`${method} requires validator_id`);
         }
-        const committeeEpoch = fastpayRequestCommitteeEpoch(request);
+        // A cancellation may be witnessed by a later epoch than the signed order.
+        const committeeEpoch = method === 'owned_cancel_attest_v3'
+            ? request.params.attesting_epoch ?? null
+            : fastpayRequestCommitteeEpoch(request);
+        if (committeeEpoch !== null && (!Number.isSafeInteger(committeeEpoch) || committeeEpoch <= 0)) {
+            throw new Error('FastPay committee epoch must be a positive integer');
+        }
         const { majority, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
             RPC_FLEET,
             { committeeEpoch },
@@ -1586,16 +2164,29 @@ wss } = runtime;
     }
 
     async function resolveRpcTarget(method) {
-        if (['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(method)) {
+        if (['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3', 'owned_cancel_attest_v3'].includes(method)) {
             throw new Error(`${method} requires request-aware routing`);
         }
+        const replica = replicaForRead(method);
+        if (replica) return { endpoint: replica, route: null };
         if (!RPC_FLEET_CONFIGURED) {
             return {
                 endpoint: { validatorId: 'primary', host: RPC_HOST, port: RPC_PORT },
                 route: null,
             };
         }
+        if (isProposerPreferredSubmitMethod(method)) {
+            const preferredProposer = preferredNextProposerEndpoint(RPC_FLEET);
+            if (preferredProposer) {
+                lastRoundRobinEndpointKey = null;
+                return {
+                    endpoint: preferredProposer,
+                    route: null,
+                };
+            }
+        }
         const candidates = orderedForwardCandidates(RPC_FLEET);
+        lastRoundRobinEndpointKey = endpointAddressKey(candidates[0]);
         return {
             endpoint: candidates[0],
             route: null,
@@ -1736,6 +2327,37 @@ wss } = runtime;
     }
 
     async function readFleetRpcMajority(method, params, timeoutMs = WALLET_SUBSCRIPTION_READ_TIMEOUT_MS) {
+        const replica = replicaForRead(method);
+        if (replica) {
+            const line = await replicaReadLine(replica, {
+                version: 'postfiat-local-rpc-v1',
+                id: `proxy-live-${method}-${replica.validatorId}-${Date.now()}`,
+                method,
+                params,
+            }, timeoutMs, 'default');
+            let response = null;
+            try { response = line === null ? null : parseJsonPreservingUnsafeIntegers(line); } catch (_) { response = null; }
+            if (response && typeof response === 'object' && !Array.isArray(response)) {
+                const source = {
+                    method,
+                    consensus_count: response.ok === true ? 1 : 0,
+                    fleet_count: 1,
+                    validators: [replica.validatorId],
+                    read_replica: true,
+                };
+                return response.ok === true
+                    ? { ok: true, result: JSON.parse(readGroupKey(method, response.result || null)), source, error: null }
+                    : {
+                        ok: false,
+                        result: null,
+                        source,
+                        error: {
+                            code: 'proxy_wallet_feed_read_failed',
+                            message: conciseRpcError(response.error, `${method} unavailable from read replica`),
+                        },
+                    };
+            }
+        }
         const reads = RPC_FLEET.map(async (endpoint) => {
             const request = {
                 version: 'postfiat-local-rpc-v1',
@@ -1960,6 +2582,7 @@ wss } = runtime;
             : FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT;
 
         const includeAssets = params.include_assets === true;
+        const omitOwnerKeys = params.omit_owner_keys !== false;
 
         const [accountRead, ownedRead, assetsRead] = await Promise.all([
             address
@@ -1973,6 +2596,7 @@ wss } = runtime;
                     // Nodes send node_id and inventory_revision only when
                     // asked; older nodes ignore the parameter.
                     include_inventory_revision: true,
+                    ...(omitOwnerKeys ? { omit_owner_keys: true } : {}),
                 })
                 : Promise.resolve({ ok: false, result: null, error: null, source: null }),
             includeAssets && address
@@ -2033,6 +2657,7 @@ wss } = runtime;
             owner_public_key_hex: ownerPublicKeyHex,
             asset: typeof params.asset === 'string' && params.asset.trim() ? params.asset.trim() : 'PFT',
             include_assets: params.include_assets === true,
+            omit_owner_keys: params.omit_owner_keys !== false,
             owned_limit: Number.isInteger(params.owned_limit)
                 ? Math.max(1, Math.min(params.owned_limit, FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT))
                 : FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
@@ -2043,88 +2668,484 @@ wss } = runtime;
         };
     }
 
+    const activeWalletSubscriptions = new Set();
+    const activeWalletSubscriptionsByOwner = new Map();
+    const activeWalletSubscriptionsByAddress = new Map();
+    const walletSnapshotInFlight = new Map();
+    let fastpayApplyNotificationEpoch = 0;
+    const SERVER_MAX_WS_OUTBOUND_BUFFERED_BYTES = Number.isInteger(runtime.MAX_WS_OUTBOUND_BUFFERED_BYTES)
+        && runtime.MAX_WS_OUTBOUND_BUFFERED_BYTES > 0
+        ? runtime.MAX_WS_OUTBOUND_BUFFERED_BYTES
+        : Infinity;
+    const RAW_WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES = Number.isInteger(runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES)
+        && runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES > 0
+        ? runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES
+        : 1024 * 1024;
+    const WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES = Math.min(
+        RAW_WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES,
+        SERVER_MAX_WS_OUTBOUND_BUFFERED_BYTES,
+    );
+    const WALLET_SUBSCRIPTION_MAX_FRAME_BYTES = Number.isInteger(runtime.WALLET_SUBSCRIPTION_MAX_FRAME_BYTES)
+        && runtime.WALLET_SUBSCRIPTION_MAX_FRAME_BYTES > 0
+        ? runtime.WALLET_SUBSCRIPTION_MAX_FRAME_BYTES
+        : 1024 * 1024;
+
+    function normalizeWalletIndexKey(value) {
+        if (typeof value !== 'string') return '';
+        return value.trim().toLowerCase();
+    }
+
+    function normalizeWalletPubkeyHex(value) {
+        if (typeof value === 'string') {
+            return value.trim().toLowerCase();
+        }
+        if (
+            Array.isArray(value)
+            && value.length > 0
+            && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)
+        ) {
+            return Buffer.from(value).toString('hex');
+        }
+        return '';
+    }
+
+    function walletSnapshotFlightKey(params, epoch) {
+        const addressKey = normalizeWalletIndexKey(params.address);
+        const ownerKey = normalizeWalletIndexKey(params.owner_public_key_hex);
+        const asset = typeof params.asset === 'string' && params.asset.trim()
+            ? params.asset.trim()
+            : 'PFT';
+        const includeAssets = params.include_assets === true;
+        const omitOwnerKeys = params.omit_owner_keys !== false;
+        const ownedLimit = Number.isInteger(params.owned_limit)
+            ? Math.max(1, Math.min(params.owned_limit, FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT))
+            : FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT;
+        return JSON.stringify([epoch, addressKey, ownerKey, asset, includeAssets, omitOwnerKeys, ownedLimit]);
+    }
+
+    function fetchWalletSnapshotCoalesced(params) {
+        const key = walletSnapshotFlightKey(params, fastpayApplyNotificationEpoch);
+        const existing = walletSnapshotInFlight.get(key);
+        if (existing) return existing;
+        const promise = fetchWalletSnapshot(params);
+        const cleanup = () => {
+            if (walletSnapshotInFlight.get(key) === promise) {
+                walletSnapshotInFlight.delete(key);
+            }
+        };
+        promise.then(cleanup, cleanup);
+        walletSnapshotInFlight.set(key, promise);
+        return promise;
+    }
+
+    function isWalletSocketBackpressured(ws, additionalBytes = 0) {
+        if (typeof ws?.bufferedAmount !== 'number' || !Number.isFinite(ws.bufferedAmount)) {
+            return false;
+        }
+        return ws.bufferedAmount >= WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES
+            || ws.bufferedAmount + additionalBytes > WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES;
+    }
+
+    function addWalletSubscriptionIndex(indexMap, key, subscription) {
+        if (!key) return;
+        let bucket = indexMap.get(key);
+        if (!bucket) {
+            bucket = new Set();
+            indexMap.set(key, bucket);
+        }
+        bucket.add(subscription);
+    }
+
+    function removeWalletSubscriptionIndex(indexMap, key, subscription) {
+        if (!key) return;
+        const bucket = indexMap.get(key);
+        if (!bucket) return;
+        bucket.delete(subscription);
+        if (bucket.size === 0) {
+            indexMap.delete(key);
+        }
+    }
+
+    function registerWalletSubscription(subscription) {
+        if (!subscription || subscription.stopped) return;
+        activeWalletSubscriptions.add(subscription);
+        addWalletSubscriptionIndex(
+            activeWalletSubscriptionsByOwner,
+            subscription._ownerIndexKey,
+            subscription,
+        );
+        addWalletSubscriptionIndex(
+            activeWalletSubscriptionsByAddress,
+            subscription._addressIndexKey,
+            subscription,
+        );
+    }
+
+    function unregisterWalletSubscription(subscription) {
+        if (!subscription) return;
+        activeWalletSubscriptions.delete(subscription);
+        removeWalletSubscriptionIndex(
+            activeWalletSubscriptionsByOwner,
+            subscription._ownerIndexKey,
+            subscription,
+        );
+        removeWalletSubscriptionIndex(
+            activeWalletSubscriptionsByAddress,
+            subscription._addressIndexKey,
+            subscription,
+        );
+    }
+
+    function getActiveWalletSubscriptionRegistryStats() {
+        return {
+            total: activeWalletSubscriptions.size,
+            ownerKeyCount: activeWalletSubscriptionsByOwner.size,
+            addressKeyCount: activeWalletSubscriptionsByAddress.size,
+        };
+    }
+
+    function parseJsonObjectSafe(value) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+            return value;
+        }
+        if (typeof value !== 'string' || !value.trim()) {
+            return null;
+        }
+        try {
+            const parsed = JSON.parse(value);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function collectFastpayCertificateTargets(certObj, ownerKeys, addressKeys) {
+        if (!certObj || typeof certObj !== 'object') return;
+        const addOwner = (value) => {
+            const key = normalizeWalletPubkeyHex(value);
+            if (key) ownerKeys.add(key);
+        };
+        const addAddress = (value) => {
+            const key = normalizeWalletIndexKey(value);
+            if (key) addressKeys.add(key);
+        };
+
+        addOwner(certObj.owner_pubkey_hex);
+        addOwner(certObj.owner_public_key_hex);
+        addAddress(certObj.to_address);
+
+        const order = certObj.order && typeof certObj.order === 'object'
+            ? certObj.order
+            : certObj;
+        addOwner(order.owner_pubkey_hex);
+        addOwner(order.owner_public_key_hex);
+        addAddress(order.to_address);
+
+        if (Array.isArray(order.outputs)) {
+            for (const output of order.outputs) {
+                if (!output || typeof output !== 'object') continue;
+                addOwner(output.owner_pubkey_hex);
+                addOwner(output.owner_public_key_hex);
+            }
+        }
+    }
+
+    function extractWalletTargetsForOwnedApply({ method, request, result, certificate } = {}) {
+        const ownerKeys = new Set();
+        const addressKeys = new Set();
+        const addOwner = (value) => {
+            const key = normalizeWalletPubkeyHex(value);
+            if (key) ownerKeys.add(key);
+        };
+        const addAddress = (value) => {
+            const key = normalizeWalletIndexKey(value);
+            if (key) addressKeys.add(key);
+        };
+
+        const params = request?.params && typeof request.params === 'object' ? request.params : null;
+        const resolvedMethod = typeof method === 'string' && method
+            ? method
+            : (typeof request?.method === 'string' ? request.method : '');
+
+        if (resolvedMethod === 'mempool_submit_fastlane_primary_finality') {
+            // Only extract targets from the authoritative fastlane_primary_json payload
+            // that validators actually verify and execute.
+            const tx = params ? parseJsonObjectSafe(params.fastlane_primary_json) : null;
+            const op = tx?.operation && typeof tx.operation === 'object' ? tx.operation : null;
+            const deposit = op?.signed?.deposit || null;
+            if (deposit && typeof deposit === 'object') {
+                addAddress(deposit.source_address);
+                addOwner(deposit.destination_owner_pubkey);
+            }
+            const claim = op?.signed?.claim || null;
+            if (claim && typeof claim === 'object') {
+                addAddress(claim.to_address);
+                addAddress(claim.destination_address);
+                addOwner(claim.owner_pubkey);
+                addOwner(claim.owner_pubkey_hex);
+            }
+            if (op?.certificate && typeof op.certificate === 'object') {
+                collectFastpayCertificateTargets(op.certificate, ownerKeys, addressKeys);
+            }
+        } else if (certificate && typeof certificate === 'object') {
+            collectFastpayCertificateTargets(certificate, ownerKeys, addressKeys);
+        } else if (params) {
+            // Only inspect the single authoritative certificate payload for owned_apply* / owned_unwrap_apply*.
+            const rawCert = params.cert_json !== undefined
+                ? params.cert_json
+                : (params.certificate_json !== undefined
+                    ? params.certificate_json
+                    : (params.certificate !== undefined ? params.certificate : params.cert));
+            const certFromParams = parseJsonObjectSafe(rawCert);
+            if (certFromParams) {
+                collectFastpayCertificateTargets(certFromParams, ownerKeys, addressKeys);
+            }
+        }
+
+        if (result && typeof result === 'object' && Array.isArray(result.created_objects)) {
+            for (const obj of result.created_objects) {
+                if (!obj || typeof obj !== 'object') continue;
+                addOwner(obj.owner_pubkey_hex);
+                addOwner(obj.owner_public_key_hex);
+            }
+        }
+
+        return { ownerKeys, addressKeys };
+    }
+
+    function notifyWalletSubscribersForOwnedApply({ method, request, result, certificate } = {}) {
+        try {
+            if (activeWalletSubscriptions.size === 0) return 0;
+            const { ownerKeys, addressKeys } = extractWalletTargetsForOwnedApply({
+                method,
+                request,
+                result,
+                certificate,
+            });
+            if (ownerKeys.size === 0 && addressKeys.size === 0) return 0;
+
+            const matched = new Set();
+            for (const ownerKey of ownerKeys) {
+                const bucket = activeWalletSubscriptionsByOwner.get(ownerKey);
+                if (!bucket) continue;
+                for (const subscription of bucket) {
+                    matched.add(subscription);
+                }
+            }
+            for (const addressKey of addressKeys) {
+                const bucket = activeWalletSubscriptionsByAddress.get(addressKey);
+                if (!bucket) continue;
+                for (const subscription of bucket) {
+                    matched.add(subscription);
+                }
+            }
+
+            if (matched.size === 0) return 0;
+            // Advance the single-flight epoch so post-apply immediate polls share one
+            // fresh snapshot fetch with each other and never join a stale pre-apply flight.
+            fastpayApplyNotificationEpoch += 1;
+
+            let triggered = 0;
+            for (const subscription of matched) {
+                if (typeof subscription.triggerImmediatePoll === 'function') {
+                    if (subscription.triggerImmediatePoll('fastpay_apply')) {
+                        triggered += 1;
+                    }
+                }
+            }
+            return triggered;
+        } catch (_) {
+            return 0;
+        }
+    }
+
     function stopWalletSubscription(subscription) {
+        if (!subscription) return;
         subscription.stopped = true;
+        subscription.pendingImmediateReason = null;
         if (subscription.timer) {
             clearInterval(subscription.timer);
             subscription.timer = null;
         }
+        if (subscription.initialHandle) {
+            clearImmediate(subscription.initialHandle);
+            subscription.initialHandle = null;
+        }
+        if (subscription.immediateHandle) {
+            clearImmediate(subscription.immediateHandle);
+            subscription.immediateHandle = null;
+        }
+        unregisterWalletSubscription(subscription);
     }
 
-    function sendWalletNotification(ws, subscription, snapshot, reason) {
-        if (ws.readyState !== 1 || subscription.stopped) return;
-        ws.send(JSON.stringify({
+    function encodeWalletNotificationFrame(subscription, snapshot, reason) {
+        const buildFrame = (payloadSnapshot) => JSON.stringify({
             version: 'postfiat-local-rpc-v1',
             method: 'wallet_update',
             params: {
                 subscription_id: subscription.id,
                 reason,
                 interval_ms: subscription.params.interval_ms,
-                snapshot,
+                snapshot: payloadSnapshot,
             },
             events: [{
                 event_type: 'proxy_wallet_feed',
                 subject: subscription.id,
                 message: 'wallet snapshot changed',
             }],
-        }));
+        });
+        let frame = buildFrame(snapshot);
+        if (Buffer.byteLength(frame, 'utf8') <= WALLET_SUBSCRIPTION_MAX_FRAME_BYTES) {
+            return frame;
+        }
+        // Keep push notifications under the WS frame ceiling so large wallets
+        // never trigger >1 MiB gateway disconnect/reconnect storms.
+        const compactSnapshot = {
+            ...snapshot,
+            owned: snapshot.owned && typeof snapshot.owned === 'object'
+                ? { ...snapshot.owned, objects: [], truncated: true }
+                : snapshot.owned,
+            owned_complete: snapshot.owned ? false : snapshot.owned_complete,
+            frame_truncated: true,
+        };
+        frame = buildFrame(compactSnapshot);
+        if (Buffer.byteLength(frame, 'utf8') <= WALLET_SUBSCRIPTION_MAX_FRAME_BYTES) {
+            return frame;
+        }
+        const minimalSnapshot = {
+            schema: snapshot.schema || 'postfiat-wallet-snapshot-v1',
+            address: snapshot.address ?? null,
+            owner_public_key_hex: snapshot.owner_public_key_hex ?? null,
+            asset: snapshot.asset || 'PFT',
+            observed_at_ms: snapshot.observed_at_ms || Date.now(),
+            owned_complete: false,
+            frame_truncated: true,
+        };
+        frame = buildFrame(minimalSnapshot);
+        if (Buffer.byteLength(frame, 'utf8') <= WALLET_SUBSCRIPTION_MAX_FRAME_BYTES) {
+            return frame;
+        }
+        return null;
     }
 
-    function startWalletSubscription(ws, request, subscriptions) {
+    function sendWalletNotification(ws, subscription, snapshot, reason) {
+        if (ws.readyState !== 1 || subscription.stopped) return false;
+        if (isWalletSocketBackpressured(ws)) return false;
+        try {
+            const frame = encodeWalletNotificationFrame(subscription, snapshot, reason);
+            if (frame === null) return false;
+            const frameBytes = Buffer.byteLength(frame, 'utf8');
+            if (isWalletSocketBackpressured(ws, frameBytes)) return false;
+            ws.send(frame);
+            return true;
+        } catch (_) {
+            // Socket closed concurrently while pushing a notification.
+            return false;
+        }
+    }
+
+    function startWalletSubscription(ws, request, subscriptions, maxFanout = 64) {
         const params = normalizeWalletSubscriptionParams(request.params || {});
         const id = `wallet-sub-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
         const subscription = {
             id,
             params,
             timer: null,
+            initialHandle: null,
+            immediateHandle: null,
             stopped: false,
             polling: false,
             lastDigest: null,
+            pendingImmediateReason: null,
+            triggerImmediatePoll: null,
+            _ownerIndexKey: normalizeWalletIndexKey(params.owner_public_key_hex),
+            _addressIndexKey: normalizeWalletIndexKey(params.address),
         };
         subscriptions.set(id, subscription);
+        registerWalletSubscription(subscription);
 
-        const poll = async (reason) => {
-            if (subscription.stopped || subscription.polling) return;
+        const poll = async (initialReason) => {
+            if (subscription.stopped || ws.readyState !== 1 || isWalletSocketBackpressured(ws)) return;
+            if (subscription.polling) return;
             subscription.polling = true;
+            let currentReason = initialReason;
             try {
-                const snapshot = await fetchWalletSnapshot(subscription.params);
-                const digest = walletSnapshotDigest(snapshot);
-                if (reason === 'initial' || digest !== subscription.lastDigest) {
-                    subscription.lastDigest = digest;
-                    sendWalletNotification(ws, subscription, snapshot, reason);
+                while (!subscription.stopped && ws.readyState === 1 && !isWalletSocketBackpressured(ws)) {
+                    try {
+                        const snapshot = await boundedRead(maxFanout, () => fetchWalletSnapshotCoalesced(subscription.params));
+                        if (subscription.stopped || ws.readyState !== 1) break;
+                        const digest = walletSnapshotDigest(snapshot);
+                        if (currentReason === 'initial' || digest !== subscription.lastDigest) {
+                            if (sendWalletNotification(ws, subscription, snapshot, currentReason)) {
+                                subscription.lastDigest = digest;
+                            }
+                        }
+                    } catch (error) {
+                        if (subscription.stopped || ws.readyState !== 1) break;
+                        const snapshot = {
+                            schema: 'postfiat-wallet-snapshot-v1',
+                            address: subscription.params.address || null,
+                            owner_public_key_hex: subscription.params.owner_public_key_hex || null,
+                            asset: subscription.params.asset,
+                            observed_at_ms: Date.now(),
+                            account: null,
+                            account_error: {
+                                code: 'proxy_wallet_feed_error',
+                                message: error?.message || String(error),
+                            },
+                            owned: null,
+                            owned_error: {
+                                code: 'proxy_wallet_feed_error',
+                                message: error?.message || String(error),
+                            },
+                            assets: null,
+                            assets_error: subscription.params.include_assets ? {
+                                code: 'proxy_wallet_feed_error',
+                                message: error?.message || String(error),
+                            } : null,
+                            sources: { account: null, owned: null, assets: null },
+                        };
+                        sendWalletNotification(ws, subscription, snapshot, 'error');
+                    }
+                    if (!subscription.pendingImmediateReason) {
+                        break;
+                    }
+                    currentReason = subscription.pendingImmediateReason;
+                    subscription.pendingImmediateReason = null;
                 }
-            } catch (error) {
-                const snapshot = {
-                    schema: 'postfiat-wallet-snapshot-v1',
-                    address: subscription.params.address || null,
-                    owner_public_key_hex: subscription.params.owner_public_key_hex || null,
-                    asset: subscription.params.asset,
-                    observed_at_ms: Date.now(),
-                    account: null,
-                    account_error: {
-                        code: 'proxy_wallet_feed_error',
-                        message: error?.message || String(error),
-                    },
-                    owned: null,
-                    owned_error: {
-                        code: 'proxy_wallet_feed_error',
-                        message: error?.message || String(error),
-                    },
-                    assets: null,
-                    assets_error: subscription.params.include_assets ? {
-                        code: 'proxy_wallet_feed_error',
-                        message: error?.message || String(error),
-                    } : null,
-                    sources: { account: null, owned: null, assets: null },
-                };
-                sendWalletNotification(ws, subscription, snapshot, 'error');
             } finally {
                 subscription.polling = false;
             }
         };
 
+        subscription.triggerImmediatePoll = (reason = 'fastpay_apply') => {
+            if (subscription.stopped || ws.readyState !== 1 || isWalletSocketBackpressured(ws)) return false;
+            subscription.pendingImmediateReason = reason;
+            if (subscription.polling || subscription.immediateHandle) {
+                return true;
+            }
+            subscription.immediateHandle = setImmediate(() => {
+                subscription.immediateHandle = null;
+                if (subscription.stopped || ws.readyState !== 1 || isWalletSocketBackpressured(ws)) {
+                    subscription.pendingImmediateReason = null;
+                    return;
+                }
+                if (subscription.polling) {
+                    return;
+                }
+                const nextReason = subscription.pendingImmediateReason;
+                if (!nextReason) return;
+                subscription.pendingImmediateReason = null;
+                poll(nextReason);
+            });
+            return true;
+        };
+
         subscription.timer = setInterval(() => poll('interval'), params.interval_ms);
-        setImmediate(() => poll('initial'));
+        subscription.initialHandle = setImmediate(() => {
+            subscription.initialHandle = null;
+            poll('initial');
+        });
         return subscription;
     }
 
@@ -2162,7 +3183,7 @@ wss } = runtime;
         }
         let certificate;
         try {
-            certificate = JSON.parse(certJson);
+            certificate = parseJsonWithBigInts(certJson);
         } catch (_) {
             throw new Error('FastPay certificate is not valid JSON');
         }
@@ -2213,26 +3234,23 @@ wss } = runtime;
         }
     }
 
-    function launchFastpayCertificateReplication(record, majority, quorum, committee = null) {
+    function launchFastpayCertificateReplication(record, delivery, quorum, committee = null, proof = null) {
         const existing = fastpayCertificateReplicationInFlight.get(record.certificate_id);
         if (existing) return existing;
 
         const requiresSignedQuorum = record.method === 'owned_apply_v3'
             || record.method === 'owned_unwrap_apply_v3';
-        const expectedEpoch = committee?.committee_epoch ?? fastpayRequestCommitteeEpoch(record.request);
+        const requestedEpoch = fastpayRequestCommitteeEpoch(record.request);
+        const expectedEpoch = committee?.committee_epoch ?? requestedEpoch;
         const isCommitteeAck = (acknowledgement, validatorId) => {
             if (!acknowledgement || acknowledgement.schema !== 'postfiat-fastpay-apply-ack-v1') return false;
             if (acknowledgement.validator_id !== validatorId) return false;
+            if (proof && !proof.validAck(acknowledgement)) return false;
             if (!isFastpayCommitteeMember(committee, validatorId)) return false;
-            if (
-                expectedEpoch !== null
-                && acknowledgement.committee_epoch !== undefined
-                && acknowledgement.committee_epoch !== null
-                && acknowledgement.committee_epoch !== expectedEpoch
-            ) {
-                return false;
-            }
-            return true;
+            // Older orders can omit epoch metadata. An epoch-bound order
+            // requires the matching epoch on every counted acknowledgement.
+            if (acknowledgement.committee_epoch == null) return requestedEpoch === null;
+            return expectedEpoch === null || acknowledgement.committee_epoch === expectedEpoch;
         };
         let resolveFirst;
         let rejectFirst;
@@ -2241,8 +3259,7 @@ wss } = runtime;
             resolveFirst = resolve;
             rejectFirst = reject;
         });
-        const current = fastpayCertificateOutbox.pending()
-            .find(item => item.certificate_id === record.certificate_id) || record;
+        const current = fastpayCertificateOutbox.pendingRecord(record.certificate_id) || record;
         const alreadyApplied = new Set(current.applied_validators || []);
         const signedAcknowledgements = new Map(
             (current.apply_acknowledgements || [])
@@ -2258,9 +3275,20 @@ wss } = runtime;
         });
         const maybeResolveQuorum = (updated) => {
             if (quorumSettled || signedAcknowledgements.size < quorum) return;
+            let matching = [...signedAcknowledgements.values()];
+            if (proof) {
+                const groups = new Map();
+                for (const ack of matching) {
+                    const bucket = groups.get(ack.terminal_state_digest) || [];
+                    bucket.push(ack);
+                    groups.set(ack.terminal_state_digest, bucket);
+                }
+                matching = [...groups.values()].find(bucket => bucket.length >= quorum);
+                if (!matching) return;
+            }
             quorumSettled = true;
             resolveQuorum({
-                acknowledgements: [...signedAcknowledgements.values()]
+                acknowledgements: matching
                     .sort((left, right) => left.validator_id.localeCompare(right.validator_id)),
                 record: updated,
             });
@@ -2276,8 +3304,24 @@ wss } = runtime;
         }
         maybeResolveQuorum(current);
 
-        const targets = majority.filter(entry => !alreadyApplied.has(entry.endpoint.validatorId));
-        const tasks = targets.map(async (entry) => {
+        // An older outbox can contain an unsigned UnknownInput delivery. It
+        // cannot strand a verified transfer below quorum after an upgrade.
+        if (proof && signedAcknowledgements.size < quorum) {
+            for (const id of alreadyApplied) {
+                if (committee.members.has(id) && !signedAcknowledgements.has(id)) alreadyApplied.delete(id);
+            }
+        }
+        // Unwrap delivery is admitted only after an authenticated acceptance.
+        const admitAccepted = () => {
+            if (current.operation_digest || fastpayCertificateOutbox.hasPending(record.certificate_id)) return;
+            if (proof && fastpayCertificateOutbox.forLock(fastpayCertificateLockId(record))) {
+                throw Error('FastPay lock already admitted');
+            }
+            fastpayCertificateOutbox.enqueue(record);
+        };
+        const tasks = delivery.map(async candidate => {
+            const entry = await candidate;
+            if (!entry || alreadyApplied.has(entry.endpoint.validatorId)) return;
             const started = Date.now();
             const validatorId = entry.endpoint.validatorId;
             try {
@@ -2299,7 +3343,7 @@ wss } = runtime;
                     'fastpay-apply',
                 );
                 const ack = fastpayApplyAck(response);
-                if (!ack.accepted) {
+                if (!ack.accepted || (requiresSignedQuorum && ack.idempotent)) {
                     return {
                         validator_id: validatorId,
                         ok: false,
@@ -2324,8 +3368,10 @@ wss } = runtime;
                     && structured.signed === false
                     && structured.validator_id === validatorId
                     && typeof structured.lock_id === 'string'
-                    && structured.lock_id === fastpayCertificateLockId(record);
+                    && structured.lock_id === fastpayCertificateLockId(record)
+                    && (!proof || structured.certificate_digest === proof.certificateDigest);
                 if (requiresSignedQuorum && response?.ok === true && heldEffect) {
+                    admitAccepted();
                     fastpayCertificateOutbox.markApplied(
                         record.certificate_id,
                         validatorId,
@@ -2356,16 +3402,21 @@ wss } = runtime;
                         error: { code: 'proxy_fastpay_signed_ack_missing' },
                     };
                 }
-                const updated = fastpayCertificateOutbox.markApplied(
-                    record.certificate_id,
-                    validatorId,
-                    signedAcknowledgement,
-                );
+                if (record.method === 'owned_unwrap_apply' && ack.idempotent && !current.operation_digest) {
+                    return { validator_id: validatorId, ok: false };
+                }
+                admitAccepted();
+                const ackStarted = performance.now();
+                const updated = requiresSignedQuorum
+                    ? await fastpayCertificateOutbox.markAppliedTogether(record.certificate_id, validatorId, signedAcknowledgement)
+                    : fastpayCertificateOutbox.markApplied(record.certificate_id, validatorId, signedAcknowledgement);
+                if (!updated) throw new Error('FastPay certificate missing from durable outbox');
                 if (signedAcknowledgement) {
                     signedAcknowledgements.set(
                         validatorId,
                         structuredClone(signedAcknowledgement),
                     );
+                    updated.proxy_ack_ms = performance.now() - ackStarted;
                     maybeResolveQuorum(updated);
                 }
                 const result = {
@@ -2396,8 +3447,7 @@ wss } = runtime;
         });
 
         const done = Promise.all(tasks).then((results) => {
-            const updated = fastpayCertificateOutbox.pending()
-                .find(item => item.certificate_id === record.certificate_id);
+            const updated = fastpayCertificateOutbox.pendingRecord(record.certificate_id);
             if (updated && RPC_FLEET.every(entry => updated.applied_validators.includes(entry.validatorId))) {
                 fastpayCertificateOutbox.complete(record.certificate_id);
             }
@@ -2415,25 +3465,156 @@ wss } = runtime;
         }).finally(() => {
             fastpayCertificateReplicationInFlight.delete(record.certificate_id);
         });
+        // Recovery observes only done. A failed write or an unreachable
+        // committee must still reject foreground waiters without producing
+        // an unhandled rejection on the unused receipt promise.
+        done.catch(() => console.error(`FastPay replication deferred id=${record.certificate_id}`));
+        firstAck.catch(() => {});
+        quorumAck.catch(() => {});
         const launched = { firstAck, quorumAck, done };
         fastpayCertificateReplicationInFlight.set(record.certificate_id, launched);
         return launched;
     }
 
-    async function broadcastFastpayCertificate(request) {
-        const { record, certificate, committeeEpoch } = parseFastpayCertificateRecord(request);
-        const replayedTerminal = fastpayCertificateOutbox.terminal(record);
-        if (replayedTerminal) {
-            return responseEnvelope(request.id, true, replayedTerminal, null, [{
-                event_type: 'proxy_fastpay_certificate_finality',
-                subject: request.method,
-                message: `FastPay certificate finality replayed from its durable completed record`,
-            }]);
+    const finishingCertificates = new Map();
+    const earlyMargin = blockHeight(process.env.FASTPAY_EARLY_DURABLE_MIN_BLOCKS_REMAINING) ?? 2n;
+    const transferVerifier = runtime.FASTPAY_VERIFY_ONCE_ENABLED
+        ? require('./fastpay-verify-once').createTransferVerifier() : null;
+
+    const recoverCertificate = createRecovery({
+        fleet: RPC_FLEET,
+        box: fastpayCertificateOutbox,
+        request: async (endpoint, request) => parseJsonWithBigInts(await rpcTcpRequestLine(
+            endpoint.host, endpoint.port, request, TCP_TIMEOUT_MS, 'fastpay-apply',
+        )),
+        refreshHeight: committee => waitForFastpayConvergedGroup(RPC_FLEET, {
+            committee, freshHeight: true, forceHeightRefresh: true,
+        }),
+        async submit(id, fastlane_primary_json, majority, validateReceipt) {
+            // The expected proposer may itself be silent. Use a responder from the fresh tip.
+            const proposer = preferredNextProposerEndpoint(RPC_FLEET);
+            // A finality connection stays occupied until a block commits. Fill
+            // spare lanes on this same tip before queuing behind that block.
+            const available = majority.filter(({ endpoint }) => {
+                const gate = mempoolSubmitGates.get(endpointAddressKey(endpoint));
+                return !gate || (!gate.plainRunning && !gate.waiting.length
+                    && gate.finalityRunning < FINALITY_CONNECTIONS_PER_VALIDATOR);
+            });
+            if (!available.length) throw upstreamBusyError('FastPay recovery finality lanes occupied');
+            const first = available.find(({ endpoint }) => endpoint === proposer) || available[0];
+            const second = available.find(({ endpoint }) => endpoint.validatorId !== first.endpoint.validatorId
+                && validatorAddressKey(endpoint) !== validatorAddressKey(first.endpoint));
+            // A height-specific filing can be stale long before the ordinary
+            // finality timeout. Release the socket, then reconcile on a fresh tip.
+            const timeout = Math.min(runtime.FINALITY_TCP_TIMEOUT_MS ?? TCP_TIMEOUT_MS, 8 * recoveryItemMs);
+            const request = {
+                version: 'postfiat-local-rpc-v1', id: `proxy-recovery-${id}`,
+                method: 'mempool_submit_fastlane_primary_finality', params: { fastlane_primary_json },
+            };
+            // Pin each copy to its own validator. Ordinary forwarding could fail
+            // over to the other copy's endpoint or a different tip. Each RPC
+            // keeps its gate until it settles, even after the first valid receipt.
+            const targets = second ? [first, second] : [first];
+            return Promise.any(targets.map(({ endpoint }) =>
+                rpcTcpRequest(endpoint.host, endpoint.port, request, timeout, FINALITY_UPSTREAM_CHANNEL)
+                    .then(validateReceipt)));
+        },
+    });
+
+    function recoveryResponse(request, id, outcome) {
+        const status = outcome.status;
+        const fields = { certificate_id: id, status, reveal_status: status, certificate_final: false,
+            applied_final: status === 'confirmed', tx_id: outcome.tx_id };
+        if (status === 'confirmed') {
+            return responseEnvelope(request.id, true, {
+                ...fields, settled: true, finality_status: 'confirmed',
+                apply_acknowledgements: outcome.apply_acknowledgements || [],
+            }, null, []);
         }
-        const { majority, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
-            RPC_FLEET,
-            { committeeEpoch },
-        );
+        return responseEnvelope(request.id, false, null, {
+            ...fields, code: 'fastpay_recovery_' + status, message: `FastPay recovery: ${status}`,
+        }, []);
+    }
+
+    function timedRecovery(method, certificate) {
+        if (!['owned_apply_v3', 'owned_unwrap_apply_v3'].includes(method)) return null;
+        const recovery = certificate?.order?.recovery;
+        if (certificate?.order?.domain?.schema === 'postfiat-owned-certificate-domain-v3') {
+            if (!recovery) throw Error('Missing FastPay recovery window');
+            return recovery;
+        }
+        // Older, untimed RPCs lack the signed v3 window.
+        return recovery && ['expires_at_height', 'valid_from_height', 'recovery_closes_at_height']
+            .some(field => Object.hasOwn(recovery, field)) ? recovery : null;
+    }
+
+    async function broadcastFastpayCertificate(request, recovering = false) {
+        const requestedEarly = request.params?.return_on_durable_enqueue === true;
+        if (Object.hasOwn(request.params || {}, 'return_on_durable_enqueue')) {
+            request = { ...request, params: { ...request.params } };
+            delete request.params.return_on_durable_enqueue;
+        }
+        const { record, certificate, committeeEpoch } = parseFastpayCertificateRecord(request);
+        const id = record.certificate_id;
+        // Keep a reference through verification and the fresh height read.
+        const joined = finishingCertificates.get(id);
+        const recovery = timedRecovery(request.method, certificate);
+        const unwrap = ['owned_unwrap_apply_v3', 'owned_unwrap_apply'].includes(request.method);
+        const pending = fastpayCertificateOutbox.pendingRecord(id);
+        let replayedTerminal = fastpayCertificateOutbox.terminal(record);
+        const strict = request.method === 'owned_apply_v3'
+            && (recovery || runtime.FASTPAY_CERTIFY_ENABLED || runtime.fastpayV2 || pending?.verified_transfer);
+        if (replayedTerminal && !recovery && !requestedEarly && !recovering && !strict) {
+            return responseEnvelope(request.id, true, replayedTerminal, null, []);
+        }
+        const roster = recovery ? await resolveFastpayCommittee(RPC_FLEET, { epoch: committeeEpoch }) : null;
+        const window = recovery ? validateWindow(recovery, roster.policy) : null;
+        const verifyStarted = performance.now();
+        let proof = null;
+        if (strict || (unwrap && recovery)) {
+            const group = roster || await resolveFastpayCommittee(RPC_FLEET, { epoch: committeeEpoch });
+            if (unwrap) proof = await verifyUnwrap(certificate, group);
+            else {
+                proof = transferVerifier && !recovering
+                    ? await transferVerifier.verify(record.request.params.cert_json, group)
+                    : await verifyTransfer(certificate, group);
+                record.verified_transfer = true;
+            }
+        }
+        const checkEarly = window && requestedEarly && !pending && !replayedTerminal;
+        // A historical roster can have too few seats left in today's fleet
+        // even to read a height. Its keys and quorum still bind the certificate.
+        const useActive = roster && (recovering || pending?.reveal || roster.active === false
+            || RPC_FLEET.filter(e => roster.members.has(e.validatorId)).length < roster.quorum);
+        let active = useActive || checkEarly
+            ? await resolveFastpayCommittee(RPC_FLEET, { forceRefresh: Boolean(useActive) }) : null;
+        const route = await waitForFastpayConvergedGroup(RPC_FLEET, {
+            committeeEpoch, committee: useActive ? active : roster, freshHeight: Boolean(window || requestedEarly),
+            forceHeightRefresh: Boolean(window && (recovering || replayedTerminal)),
+        });
+        const { delivery, attempts, wait_ms } = route;
+        const committee = roster || route.committee;
+        const { quorum } = committee;
+        let { majority } = route;
+        let tip = blockHeight(majority[0].status.block_height);
+        if (window && tip === null) throw Error('Missing FastPay fleet height');
+        if (checkEarly && tip + 1n < window.expiry && (!active.roster || active.fingerprint !== roster.fingerprint)) {
+            throw Error('Inactive FastPay committee');
+        }
+        // A warm epoch lookup may predate a rotation. Get active agreement
+        // before reading the retained lock so concurrent retries see one owner.
+        if (window && tip > window.expiry && !useActive) {
+            active = await resolveFastpayCommittee(RPC_FLEET, { forceRefresh: true });
+            if (active.fingerprint !== committee.fingerprint) {
+                const current = await waitForFastpayConvergedGroup(RPC_FLEET, { committee: active, freshHeight: true });
+                majority = current.majority;
+                const currentTip = blockHeight(majority[0].status.block_height);
+                if (currentTip < tip) return recoveryResponse(request, id, { status: 'pending' });
+                tip = currentTip;
+            }
+        }
+        const early = requestedEarly && window && window.expiry - tip > earlyMargin && window.expiry - tip >= 2n;
+        replayedTerminal = fastpayCertificateOutbox.terminal(record);
         const distinctVotes = new Set(
             (Array.isArray(certificate?.votes) ? certificate.votes : [])
                 .map(vote => vote?.validator_id)
@@ -2442,8 +3623,104 @@ wss } = runtime;
         if (distinctVotes.size < quorum) {
             throw new Error(`FastPay certificate has ${distinctVotes.size} distinct committee votes, need ${quorum}`);
         }
-        const durable = fastpayCertificateOutbox.enqueue(record);
-        const launched = launchFastpayCertificateReplication(durable, majority, quorum, committee);
+        const enqueueStarted = performance.now();
+        if (window) {
+            let existing = fastpayCertificateOutbox.forLock(recovery.lock_id);
+            if (existing && existing.certificate_id !== id) {
+                // Recovery uses the original witness and its receipt set. Never
+                // answer a direct request with receipts for a different witness.
+                const original = parseFastpayCertificateRecord(existing.request);
+                if (original.record.certificate_id !== existing.certificate_id
+                    || (tip + 1n < window.expiry && !existing.reveal)) {
+                    throw Error('FastPay lock already retained with different certificate bytes');
+                }
+                const response = await broadcastFastpayCertificate(existing.request, recovering);
+                return response && { ...response, id: request.id };
+            }
+            // Redemption may activate after a historical order was archived.
+            if (['expired', 'retired'].includes(existing?.status) && existing.reason !== 'reveal_pruned'
+                && tip > window.expiry && redemptionActive(majority, active, tip)) {
+                existing = fastpayCertificateOutbox.enqueue(record, true);
+            }
+            if (['confirmed', 'cancelled', 'expired', 'retired'].includes(existing?.status)) {
+                return recoveryResponse(request, id, { ...existing.reveal, status: existing.status });
+            }
+            if (tip + 1n >= window.expiry || existing?.reveal) {
+                const retained = existing || (unwrap ? record : fastpayCertificateOutbox.enqueue(record));
+                if (tip <= window.expiry) return recoveryResponse(request, id, { status: 'pending' });
+                const outcome = await recoverCertificate({
+                    record: retained, certificate, committee, active, majority, proof, tip, close: window.close,
+                });
+                return recoveryResponse(request, id, outcome);
+            }
+        }
+        if (replayedTerminal && !recovering) {
+            if (proof && (replayedTerminal.certificate_quorum !== quorum
+                || !replayedTerminal.apply_acknowledgements.every(proof.validAck)
+                || new Set(replayedTerminal.apply_acknowledgements.map(a => a.terminal_state_digest)).size !== 1)) {
+                throw new Error('Invalid stored FastPay quorum');
+            }
+            if (!early) return responseEnvelope(request.id, true, replayedTerminal, null, []);
+        }
+        const durable = unwrap && !pending && !replayedTerminal ? record : fastpayCertificateOutbox.enqueue(record);
+        const fanoutStarted = performance.now();
+        const timing = { convergence_wait_ms: wait_ms, proxy_verify_ms: enqueueStarted - verifyStarted,
+            proxy_enqueue_ms: fanoutStarted - enqueueStarted };
+        if (!replayedTerminal && !joined && !finishingCertificates.has(id)) {
+            // One owner constructs the terminal result, including on crash recovery.
+            const finish = async () => {
+                const launched = launchFastpayCertificateReplication(durable, delivery, quorum, committee, proof);
+                return finishFastpayCertificate({ launched, request, certificate, record, quorum, committee,
+                    attempts, wait_ms, distinctVotes, timing, fanoutStarted });
+            };
+            const work = early ? new Promise(resolve => setImmediate(resolve)).then(finish) : finish();
+            finishingCertificates.set(id, work);
+            work.then(() => {
+                // Keep the shared result available until a deferred terminal write has run.
+                if (fastpayCertificateOutbox.wal) setImmediate(() => finishingCertificates.delete(id));
+                else finishingCertificates.delete(id);
+            }, () => {
+                finishingCertificates.delete(id);
+                console.error(`FastPay apply deferred id=${id}`);
+            });
+        }
+        if (early) {
+            return responseEnvelope(request.id, true, {
+                schema: 'postfiat-fastpay-durable-certificate-v1', durable: true, durable_enqueued: true,
+                certificate_id: id, certificate_digest: proof.certificateDigest,
+                lock_id: certificate.order.recovery.lock_id,
+                committee_epoch: committeeEpoch, certificate_quorum: quorum,
+                apply_pending: !replayedTerminal, applied_final: Boolean(replayedTerminal),
+                finality_status: replayedTerminal ? 'applied' : 'being_applied', ...timing,
+            }, null, []);
+        }
+        if (replayedTerminal) {
+            const launched = launchFastpayCertificateReplication(durable, delivery, quorum, committee, proof);
+            if (!window) await launched.done;
+            return;
+        }
+        // Replication and the terminal writer already own pre-expiry delivery.
+        // A timer retry must release its slot even if quorum never arrives.
+        if (recovering && window) return;
+        const result = await (joined || finishingCertificates.get(id));
+        if (window) {
+            // A slow quorum can cross the cut-off during fan-out.
+            const fresh = await waitForFastpayConvergedGroup(RPC_FLEET, {
+                committee: route.committee, freshHeight: true, forceHeightRefresh: window.expiry - tip <= 4n,
+            });
+            const height = blockHeight(fresh.majority[0].status.block_height);
+            if (height === null || height + 1n >= window.expiry) {
+                return recoveryResponse(request, id, { status: 'pending' });
+            }
+        }
+        return responseEnvelope(request.id, true, result, null, [{
+            event_type: 'proxy_fastpay_certificate_finality', subject: request.method,
+            message: `FastPay certificate finalized with ${result.apply_acknowledgements.length}/${quorum} signed durable apply acknowledgements. Background fleet replication continues.`,
+        }]);
+    }
+
+    async function finishFastpayCertificate({ launched, request, certificate, record, quorum, committee,
+        attempts, wait_ms, distinctVotes, timing, fanoutStarted }) {
         const requiresSignedQuorum = request.method === 'owned_apply_v3'
             || request.method === 'owned_unwrap_apply_v3';
         const finality = requiresSignedQuorum
@@ -2453,9 +3730,9 @@ wss } = runtime;
                 record: acknowledgement.record,
                 legacy_ack: acknowledgement,
             }));
+        const quorumAt = performance.now();
         // Do not await launched.done: fleet replication continues from the
         // durable outbox and is replayed after proxy restart.
-        launched.done.catch(error => console.error(`FastPay certificate replication failed: ${error.message || error}`));
         const applied = finality.record?.applied_validators || [];
         const appliedFleetCount = RPC_FLEET.filter(entry => applied.includes(entry.validatorId)).length;
         const acknowledgements = finality.acknowledgements || [];
@@ -2465,6 +3742,9 @@ wss } = runtime;
                 ? finality.legacy_ack.response.result : null);
         const terminalResult = {
             schema: 'postfiat-fastpay-certificate-finality-v1',
+            ...timing,
+            proxy_durable_quorum_ms: quorumAt - fanoutStarted,
+            proxy_ack_ms: finality.record.proxy_ack_ms ?? 0,
             method: request.method,
             certificate_id: record.certificate_id,
             certificate_final: true,
@@ -2483,18 +3763,41 @@ wss } = runtime;
             created_objects: Array.isArray(structured?.created_objects) ? structured.created_objects : [],
             summary: structured?.summary || 'quorum certificate finalized; fleet replication continues asynchronously',
         };
-        const terminalRecord = fastpayCertificateOutbox.markTerminal(
-            record.certificate_id,
-            terminalResult,
-        );
-        if (terminalRecord && RPC_FLEET.every(entry => terminalRecord.applied_validators.includes(entry.validatorId))) {
-            fastpayCertificateOutbox.complete(record.certificate_id);
+        const persistTerminal = () => {
+            const started = performance.now();
+            const terminalRecord = fastpayCertificateOutbox.markTerminal(record.certificate_id, terminalResult);
+            if (terminalRecord && RPC_FLEET.every(entry => terminalRecord.applied_validators.includes(entry.validatorId))) {
+                fastpayCertificateOutbox.complete(record.certificate_id);
+            }
+            if (requiresSignedQuorum) {
+                console.log(`[fastpay-${request.method}] id=${record.certificate_id} convergence_ms=${wait_ms}`
+                    + ` enqueue_ms=${timing.proxy_enqueue_ms} durable_quorum_ms=${quorumAt - fanoutStarted}`
+                    + ` terminal_ms=${performance.now() - started}`);
+            }
+        };
+        if (requiresSignedQuorum && fastpayCertificateOutbox.wal) {
+            setImmediate(() => {
+                try { persistTerminal(); }
+                catch { console.error(`FastPay terminal write deferred id=${record.certificate_id}`); }
+            });
+        } else persistTerminal();
+        notifyWalletSubscribersForOwnedApply({
+            method: request.method,
+            request,
+            result: terminalResult,
+            certificate,
+        });
+        if (terminalResult.replication_pending_count > 0) {
+            launched.done.then(() => {
+                notifyWalletSubscribersForOwnedApply({
+                    method: request.method,
+                    request,
+                    result: terminalResult,
+                    certificate,
+                });
+            }).catch(() => {});
         }
-        return responseEnvelope(request.id, true, terminalResult, null, [{
-            event_type: 'proxy_fastpay_certificate_finality',
-            subject: request.method,
-            message: `FastPay certificate finalized with ${acknowledgements.length}/${quorum} signed durable apply acknowledgements; fleet replication continues`,
-        }]);
+        return terminalResult;
     }
 
     let fastpayRouteWarmupTimer = null;
@@ -2508,16 +3811,35 @@ wss } = runtime;
             };
         }
 
-        const refresh = async (channel) => {
+        const refreshMs = Number.isInteger(runtime.FASTPAY_ROUTE_REFRESH_MS)
+            && runtime.FASTPAY_ROUTE_REFRESH_MS >= 250
+            ? runtime.FASTPAY_ROUTE_REFRESH_MS
+            : Math.max(250, Math.floor(FASTPAY_FLEET_STATUS_CACHE_MS / 2));
+        // Budget for two committee waves within a normal refresh interval.
+        // A single unreachable validator must not consume both cache TTLs.
+        const probe = {
+            forceRefresh: true,
+            timeoutMs: Math.min(8000, Math.max(1000, Math.floor(refreshMs / 2))),
+        };
+        const refreshCommittee = async () => {
+            const active = await resolveFastpayCommittee(RPC_FLEET, probe);
+            // V3 orders name an epoch. Warm that exact lookup independently:
+            // never alias an active/fallback answer to a historical request.
+            if (active.committee_epoch === null || !FASTPAY_COMMITTEE_CACHE_MS) return active;
+            return resolveFastpayCommittee(RPC_FLEET, { ...probe, epoch: active.committee_epoch });
+        };
+        const refresh = async () => {
+            if (upstreamStopped) return null;
+            if (ENABLE_UPSTREAM_KEEPALIVE) {
+                runtime.fastpayV2?.preconnect();
+                for (const { host, port } of RPC_FLEET) {
+                    upstreamRpcConnection(host, port, 'fastpay-vote').preconnect();
+                    upstreamRpcConnection(host, port, 'fastpay-apply').preconnect();
+                }
+            }
             const [statuses, committee] = await Promise.all([
-                collectFastpayFleetStatuses(RPC_FLEET, {
-                    forceRefresh: true,
-                    channel,
-                }),
-                resolveFastpayCommittee(RPC_FLEET, {
-                    forceRefresh: true,
-                    channel,
-                }),
+                collectFastpayFleetStatuses(RPC_FLEET, probe),
+                refreshCommittee(),
             ]);
             const majority = convergedFleetGroup(statuses, committee.members);
             const committeeConvergedCount = majority.filter(
@@ -2538,52 +3860,115 @@ wss } = runtime;
             };
         };
 
-        // The first status wave intentionally uses the dedicated vote channel.
-        // That establishes every validator TCP session before a payment arrives.
-        // Certificate application has its own channel because mutation handlers
-        // may close their upstream connection; an apply must never evict the hot
-        // owned_sign lane needed by the next payment.
-        // Periodic health refreshes use an isolated channel so they can never
-        // queue in front of an owned_sign or owned_apply request.
-        fastpayRouteWarmupInitial = refresh('fastpay-vote').catch((error) => {
-            console.error(`FastPay route warmup deferred: ${error.message || error}`);
-            return null;
-        });
-        const refreshMs = Number.isInteger(runtime.FASTPAY_ROUTE_REFRESH_MS)
-            && runtime.FASTPAY_ROUTE_REFRESH_MS >= 250
-            ? runtime.FASTPAY_ROUTE_REFRESH_MS
-            : Math.max(250, Math.floor(FASTPAY_FLEET_STATUS_CACHE_MS / 2));
-        fastpayRouteWarmupTimer = setInterval(
-            () => refresh('status').catch((error) => {
-                console.error(`FastPay route refresh deferred: ${error.message || error}`);
-            }),
-            refreshMs,
-        );
+        let refreshing = false;
+        const tick = async () => {
+            if (refreshing) return null;
+            refreshing = true;
+            try {
+                return await refresh();
+            } catch (error) {
+                console.error(`FastPay route warmup deferred: ${error.message || error}`);
+                return null;
+            } finally {
+                refreshing = false;
+            }
+        };
+        fastpayRouteWarmupInitial = tick();
+        fastpayRouteWarmupTimer = setInterval(tick, refreshMs);
         fastpayRouteWarmupTimer.unref?.();
         return { timer: fastpayRouteWarmupTimer, initial: fastpayRouteWarmupInitial };
     }
 
     let fastpayCertificateRecoveryTimer = null;
+    const recoveryItems = new Set();
+    const recoveryItemMs = runtime.FASTPAY_RECOVERY_ITEM_TIMEOUT_MS ?? 1000;
+    const recoveryWorkers = 12;
+
+    async function retryCertificate({ id, delivered, tip }) {
+        try {
+            const record = fastpayCertificateOutbox.pendingRecord(id)
+                || (tip !== undefined && fastpayCertificateOutbox.deliveredRecord(id));
+            if (record) await broadcastFastpayCertificate(record.request, true);
+        } catch (error) {
+            if (delivered && error.code === 'fastpay_recovery_committee_unknown_epoch'
+                && fastpayCertificateOutbox.retireLegacyDelivery(id, tip)) {
+                console.warn(JSON.stringify({ event: 'fastpay_legacy_delivery_retired', certificate_id: id,
+                    code: error.code, tip_height: String(tip), archived: true }));
+                return;
+            }
+            throw error;
+        }
+    }
+
     function startFastpayCertificateRecovery() {
         if (!FASTPAY_CERTIFICATE_FINALITY_ENABLED || fastpayCertificateRecoveryTimer) return null;
+        let running = false;
+        let confirming = 0, nextConfirmation = 0;
         const recover = async () => {
-            for (const record of fastpayCertificateOutbox.pending()) {
-                if (fastpayCertificateReplicationInFlight.has(record.certificate_id)) continue;
-                try {
-                    const committeeEpoch = fastpayRequestCommitteeEpoch(record.request);
-                    const { majority, committee, quorum } = await waitForFastpayConvergedGroup(
-                        RPC_FLEET,
-                        { committeeEpoch },
-                    );
-                    launchFastpayCertificateReplication(record, majority, quorum, committee).done.catch(() => {});
-                } catch (error) {
-                    console.error(`FastPay certificate recovery deferred: ${error.message || error}`);
+            const pending = [], deferred = fastpayCertificateOutbox.deliveredWindows();
+            for (const item of fastpayCertificateOutbox.pendingWindows()) {
+                if (item.awaitingClose || fastpayCertificateReplicationInFlight.has(item.id) || finishingCertificates.has(item.id)) {
+                    if (item.expiry !== null) deferred.push(item);
+                } else pending.push(item);
+            }
+            // Delivery to every validator can finish before any block carries
+            // the effect. Revisit these cached answers once the order expires.
+            if (deferred.length) {
+                const { statuses } = await collectFreshHeight(RPC_FLEET, fleetFallbackCommittee(RPC_FLEET),
+                    Math.floor(RPC_FLEET.length / 2) + 1, { forceRefresh: true });
+                const heights = statuses.map(s => blockHeight(s.status.block_height)).sort((a, b) => Number(b - a));
+                const tip = heights[Math.floor(RPC_FLEET.length / 2)];
+                const confirmations = [];
+                for (const item of deferred) {
+                    // A committed reveal needs no additional work before its
+                    // first possible decision block. Leave those slots to unfiled locks.
+                    if (item.expiry === null || !(tip > item.expiry) || recoveryItems.has(item.id)) continue;
+                    if (!item.awaitingClose) pending.push({ ...item, tip });
+                    else if (tip + 1n >= item.close) confirmations.push(item);
+                }
+                // Decisions target one block. Bound even calls that outlive their
+                // worker, and rotate the batch so a stale height cannot pin the head.
+                const slots = Math.min(3, FINALITY_CONNECTIONS_PER_VALIDATOR) - confirming;
+                for (let i = 0; i < Math.min(slots, confirmations.length); i++) {
+                    pending.push(confirmations[nextConfirmation++ % confirmations.length]);
                 }
             }
+            pending.sort(({ close: left }, { close: right }) => {
+                if (left === right) return 0;
+                return left !== null && (right === null || left < right) ? -1 : 1;
+            });
+            // Keep several filings in the same block. A slow RPC yields its
+            // worker but keeps its certificate until the actual call finishes.
+            const queue = pending.values();
+            async function worker() {
+                for (const item of queue) {
+                    if (upstreamStopped) return;
+                    const { id } = item;
+                    if (recoveryItems.has(id)) continue;
+                    recoveryItems.add(id);
+                    if (item.awaitingClose) confirming++;
+                    const work = retryCertificate(item)
+                        .catch(error => console.error(`FastPay certificate recovery deferred: ${error.message || error}`))
+                        .finally(() => {
+                            recoveryItems.delete(id);
+                            if (item.awaitingClose) confirming--;
+                        });
+                    let timer;
+                    await Promise.race([work, new Promise(resolve => { timer = setTimeout(resolve, recoveryItemMs); })]);
+                    clearTimeout(timer);
+                }
+            }
+            await Promise.all(Array.from({ length: Math.min(recoveryWorkers, pending.length) }, worker));
         };
-        recover().catch(() => {});
+        const tick = () => {
+            if (running) return;
+            running = true;
+            recover().catch(error => console.error('FastPay recovery deferred:', error.message))
+                .finally(() => { running = false; });
+        };
+        tick();
         fastpayCertificateRecoveryTimer = setInterval(
-            () => recover().catch(() => {}),
+            tick,
             Number.isInteger(FASTPAY_CERTIFICATE_RETRY_MS) && FASTPAY_CERTIFICATE_RETRY_MS >= 250
                 ? FASTPAY_CERTIFICATE_RETRY_MS
                 : 2000,
@@ -2593,6 +3978,12 @@ wss } = runtime;
     }
 
     async function broadcastFastpayMutation(request) {
+        if (request.params?.return_on_durable_enqueue !== undefined
+            && (request.method !== 'owned_apply_v3' || !runtime.FASTPAY_CERTIFY_ENABLED
+                || !FASTPAY_CERTIFICATE_FINALITY_ENABLED || !fastpayCertificateOutbox
+                || typeof request.params.return_on_durable_enqueue !== 'boolean')) {
+            throw new Error('FastPay durable certification unavailable');
+        }
         if (FASTPAY_CERTIFICATE_FINALITY_ENABLED
             && fastpayCertificateOutbox
             && isFastpayCertificateApplyMethod(request.method)) {
@@ -2614,8 +4005,11 @@ wss } = runtime;
             ? explicitRequiredCountRaw
             : null;
         const committeeEpoch = fastpayRequestCommitteeEpoch(request);
+        const recovery = ['owned_apply_v3', 'owned_unwrap_apply_v3'].includes(request.method)
+            ? timedRecovery(request.method, parseJsonWithBigInts(request.params.cert_json)) : null;
         const {
             majority,
+            delivery,
             committee,
             quorum,
             required_count,
@@ -2623,8 +4017,14 @@ wss } = runtime;
             wait_ms,
         } = await waitForFastpayConvergedGroup(RPC_FLEET, {
             committeeEpoch,
+            freshHeight: Boolean(recovery),
             ...(explicitRequiredCount !== null ? { requiredCount: explicitRequiredCount } : {}),
         });
+        if (recovery) {
+            const { expiry } = validateWindow(recovery, committee.policy);
+            const height = blockHeight(majority[0].status.block_height);
+            if (height === null || height + 1n >= expiry) return recoveryResponse(request, null, { status: 'pending' });
+        }
         const requiredDenominator = explicitRequiredCount !== null
             ? RPC_FLEET.length
             : committee.validator_count;
@@ -2634,6 +4034,7 @@ wss } = runtime;
 
         return new Promise((resolve) => {
             const results = [];
+            let converged = majority.length;
             let settled = 0;
             let resolved = false;
 
@@ -2676,7 +4077,7 @@ wss } = runtime;
                         schema: 'postfiat-fastpay-broadcast-result-v1',
                         method: request.method,
                         applied_count: applied.length,
-                        converged_count: majority.length,
+                        converged_count: converged,
                         fleet_count: RPC_FLEET.length,
                         quorum,
                         committee_epoch: committee.committee_epoch,
@@ -2688,7 +4089,7 @@ wss } = runtime;
                         primary_validator: primary.validatorId,
                         primary_required: FASTPAY_REQUIRE_PRIMARY_SUCCESS,
                         primary_succeeded: primarySucceeded(),
-                        pending_count: majority.length - settled,
+                        pending_count: delivery.length - settled,
                         object_id: normalized.params.object_id || null,
                         created_objects: Array.isArray(structured?.created_objects)
                             ? structured.created_objects
@@ -2724,17 +4125,46 @@ wss } = runtime;
                 );
             };
 
+            let resolvedSuccess = false;
+            let resolvedPendingCount = 0;
+            let resolvedResult = null;
+            const resolveSuccess = () => {
+                const response = successResponse();
+                resolvedSuccess = true;
+                resolvedPendingCount = response.result?.pending_count || 0;
+                resolvedResult = response.result;
+                notifyWalletSubscribersForOwnedApply({
+                    method: request.method,
+                    request,
+                    result: response.result,
+                });
+                resolve(response);
+            };
+
             const maybeResolve = () => {
-                if (resolved) return;
+                if (resolved) {
+                    // If we resolved early at quorum while remaining validators were still
+                    // replicating, notify once all remaining validators settle so lagging
+                    // replicas/reads cannot leave subscribers stale until their next interval.
+                    if (resolvedSuccess && resolvedPendingCount > 0 && settled === delivery.length) {
+                        resolvedPendingCount = 0;
+                        notifyWalletSubscribersForOwnedApply({
+                            method: request.method,
+                            request,
+                            result: resolvedResult,
+                        });
+                    }
+                    return;
+                }
                 if (
                     quorumSuccesses().length >= required_count
                     && (!FASTPAY_REQUIRE_PRIMARY_SUCCESS || primarySucceeded())
                 ) {
                     resolved = true;
-                    resolve(successResponse());
+                    resolveSuccess();
                     return;
                 }
-                if (settled === majority.length) {
+                if (settled === delivery.length) {
                     resolved = true;
                     const ok = quorumSuccesses().length >= required_count
                         && (!FASTPAY_REQUIRE_PRIMARY_SUCCESS || primarySucceeded());
@@ -2746,11 +4176,22 @@ wss } = runtime;
                         err: r.error ? (r.error.message || r.error.code || JSON.stringify(r.error)).slice(0, 200) : null,
                     }));
                     console.log(`[fastpay-broadcast] method=${request.method} ok=${ok} applied=${quorumSuccesses().length}/${requiredDenominator} required=${required_count} tally=${JSON.stringify(tally)}`);
-                    resolve(ok ? successResponse() : failureResponse());
+                    if (ok) {
+                        resolveSuccess();
+                    } else {
+                        resolve(failureResponse());
+                    }
                 }
             };
 
-            for (const entry of majority) {
+            delivery.forEach(async candidate => {
+                const entry = await candidate;
+                if (!entry) {
+                    settled += 1;
+                    maybeResolve();
+                    return;
+                }
+                if (!majority.includes(entry)) converged++;
                 const started = Date.now();
                 const outbound = (request.method === 'owned_apply_v3'
                     || request.method === 'owned_unwrap_apply_v3')
@@ -2794,7 +4235,7 @@ wss } = runtime;
                         settled += 1;
                         maybeResolve();
                     });
-            }
+            });
         });
     }
 
@@ -2804,7 +4245,11 @@ FINALITY_MEMPOOL_SUBMIT_METHODS,
 FINALITY_UPSTREAM_CHANNEL,
 MempoolSubmitGate,
 PLAIN_MEMPOOL_SUBMIT_METHODS,
+READ_REPLICAS,
+REPLICA_DECLINE_CODES,
+REPLICA_READ_METHODS,
 mempoolSubmitKind,
+parseReadReplicas,
 stopUpstreamRpc,
 UpstreamRpcLanePool,
 addProxyRouteEvent,
@@ -2824,6 +4269,7 @@ fastpayRequestCommitteeEpoch,
 fetchWalletSnapshot,
 firstStructuredFastpayResult,
 fleetFallbackCommittee,
+getActiveWalletSubscriptionRegistryStats,
 isFastpayBroadcastMethod,
 isFastpayCertificateApplyMethod,
 isFastpayCommitteeMember,
@@ -2832,6 +4278,7 @@ markEndpointHealthy,
 markEndpointUnhealthy,
 normalizeFastpayBroadcastRequest,
 normalizeWalletSubscriptionParams,
+notifyWalletSubscribersForOwnedApply,
 parseFastpayCapabilitiesReport,
 parseFastpayCommitteeReport,
 readFleetRpcMajority,
@@ -2847,6 +4294,7 @@ sendWalletNotification,
 sleep,
 startFastpayCertificateRecovery,
 startFastpayRouteWarmup,
+startProposerRefresh,
 startWalletSubscription,
 stopWalletSubscription,
 upstreamEndpointKey,
@@ -2856,4 +4304,4 @@ waitForFastpayConvergedGroup,
 walletSnapshotDigest };
 }
 
-module.exports = { create };
+module.exports = { create, parseReadReplicas };

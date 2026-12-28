@@ -28,6 +28,7 @@ members = [
     "crates/pftl_uniswap_proofs",
     "crates/proofs",
     "crates/rpc_sdk",
+    "crates/state_engine",
     "crates/storage",
     "crates/types",
     "crates/wallet_wasm",
@@ -36,9 +37,9 @@ members = [
 exclude = [
     "tools/pft-binius-shielded-pq/rust-prover",
     "programs/pfusdc-egress",
-    "programs/pfusdc-ingress",
     "programs/pfusdc-sol-ingress",
     "programs/pftl-uniswap-receipt",
+    "third_party/imbl-sized-chunks",
     "third_party/fips204",
     "third_party/fips205",
     "tools/pfusdc-tier4-prover",
@@ -51,6 +52,21 @@ resolver = "2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/postfiatorg/postfiatl1v2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+lossy_float_literal = "warn"
+float_cmp_const = "warn"
+fn_to_numeric_cast_any = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+exit = "allow"
 
 [workspace.dependencies]
 base64 = "0.22"
@@ -71,5 +87,28 @@ zeroize = "1"
 zip32 = "0.2.1"
 
 [patch.crates-io]
+imbl-sized-chunks = { path = "third_party/imbl-sized-chunks" }
 fips205 = { path = "third_party/fips205" }
 halo2_proofs = { path = "third_party/halo2_proofs" }
+
+# The Binius fail-fast tests have wall-clock bounds even under cargo test.
+# Optimize only their arithmetic and signature primitives in the test profile.
+[profile.test.package.pft-binius-shielded]
+opt-level = 3
+
+[profile.test.package.fips204]
+opt-level = 3
+
+# Registered engine fixtures sign the root and validator registrations before
+# exercising timed checkpoint and vote paths.
+[profile.test.package.fips205]
+opt-level = 3
+
+[profile.test.package.keccak]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
+
+[profile.test.package.sha3]
+opt-level = 3

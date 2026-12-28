@@ -3,12 +3,12 @@ import { initWasm, getWasm } from './lib/wasm-loader.js';
 import { FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT, RpcClient } from './lib/rpc-client.js';
 import { TxBuilder } from './lib/tx-builder.js';
 import {
-  loadVault, saveVault, removeVault, encryptVault, decryptVault,
+  loadVault, saveVault, removeVault, encryptVault, reopenVault, upgradeVault,
   saveSettings, loadSettings, normalizeRpcEndpoint,
   clearSensitiveMemory, getDecryptedSeed, getDecryptedBackup, setDecryptedState,
   setAutoLockMinutes, resetAutoLock, clearAutoLock, setupUnloadCleanup,
 } from './lib/vault.js';
-import { CHAIN_ID, LEGACY_CHAIN_IDS, ACCOUNT_INDEX, isValidAddress, truncateMiddle } from './lib/utils.js';
+import { CHAIN_ID, ACCOUNT_INDEX, isValidAddress, truncateMiddle } from './lib/utils.js';
 import { SwapServer } from './lib/swap-server.js';
 
 import PqPayments from './components/PqPayments.jsx';
@@ -86,6 +86,7 @@ function AccountWallet() {
   const [proxyAuthToken, setProxyAuthToken] = useState('');
   const [controlledLocalSession, setControlledLocalSession] = useState(false);
   const creatingRef = useRef(false);
+  const [pendingRestore, setPendingRestore] = useState(null);
 
   // --- Init ---
   useEffect(() => {
@@ -325,8 +326,8 @@ function AccountWallet() {
       const result = wasm.wallet_keygen(CHAIN_ID, seed, ACCOUNT_INDEX);
       const { address, backup_json } = result;
 
-      const blob = await encryptVault(seed, passphrase);
       const metadata = { address, public_key_hex: result.public_key_hex, chain_id: CHAIN_ID, created_at: new Date().toISOString() };
+      const blob = await encryptVault(seed, passphrase, metadata);
       await saveVault('default', blob, metadata);
 
       setDecryptedState(seed, backup_json);
@@ -355,8 +356,8 @@ function AccountWallet() {
       const result = wasm.wallet_keygen(CHAIN_ID, seedHex, ACCOUNT_INDEX);
       const { address, backup_json } = result;
 
-      const blob = await encryptVault(seedHex, passphrase);
       const metadata = { address, public_key_hex: result.public_key_hex, chain_id: CHAIN_ID, created_at: new Date().toISOString() };
+      const blob = await encryptVault(seedHex, passphrase, metadata);
       await saveVault('default', blob, metadata);
 
       setDecryptedState(seedHex, backup_json);
@@ -375,44 +376,21 @@ function AccountWallet() {
   // --- Unlock ---
   const handleUnlock = async (passphrase) => {
     if (!passphrase) throw new Error('Passphrase required');
-    const vault = await loadVault();
+    const vault = pendingRestore || await loadVault();
     if (!vault) throw new Error('No wallet found');
-
-    try {
-      const seed = await decryptVault(vault.blob, passphrase);
-      const wasm = getWasm();
-      const result = wasm.wallet_keygen(CHAIN_ID, seed, ACCOUNT_INDEX);
-      if (result.address !== vault.metadata?.address) {
-        const legacy = LEGACY_CHAIN_IDS
-          .map(chainId => ({ chainId, result: wasm.wallet_keygen(chainId, seed, ACCOUNT_INDEX) }))
-          .find(candidate => candidate.result.address === vault.metadata?.address);
-        if (!legacy) throw new Error('Address mismatch — corrupt vault');
-
-        const previousAddress = vault.metadata.address;
-        const metadata = {
-          ...vault.metadata,
-          address: result.address,
-          public_key_hex: result.public_key_hex,
-          chain_id: CHAIN_ID,
-          migrated_from_chain_id: legacy.chainId,
-          migrated_from_address: previousAddress,
-          migrated_at: new Date().toISOString(),
-        };
-        await saveVault('default', vault.blob, metadata);
-        setWalletNotice(
-          `This devnet wallet was upgraded from the retired ${legacy.chainId} signing domain. `
-          + `Its current address is ${result.address}; request devnet PFT for this address. `
-          + `The prior test-only address ${previousAddress} was derived with the stale domain and cannot sign for the current network; do not fund it again.`,
-        );
-      }
-      setDecryptedState(seed, result.backup_json);
-      setWalletAddress(result.address);
-      setWalletPublicKeyHex(result.public_key_hex);
-      resetAutoLock(handleLock);
-      setTab('wallet');
-    } catch (e) {
-      throw e;
+    const { seed, domain, result } = await reopenVault(vault, passphrase, getWasm());
+    if (pendingRestore || vault.blob.version !== 2) {
+      const metadata = { ...vault.metadata, chain_id: domain, public_key_hex: result.public_key_hex };
+      const blob = await upgradeVault(vault.blob, seed, passphrase, metadata);
+      await saveVault('default', blob, metadata, pendingRestore ? undefined : vault.blob);
+      setPendingRestore(null);
     }
+    setWalletNotice(domain === CHAIN_ID ? '' : `This wallet retains its original address and signing domain ${domain}.`);
+    setDecryptedState(seed, result.backup_json);
+    setWalletAddress(result.address);
+    setWalletPublicKeyHex(result.public_key_hex);
+    resetAutoLock(handleLock);
+    setTab('wallet');
   };
 
   // --- Remove wallet ---
@@ -432,11 +410,15 @@ function AccountWallet() {
     if (String(newPassphrase || '').length < 10) throw new Error('New passphrase must be at least 10 characters');
     const vault = await loadVault();
     if (!vault) throw new Error('The browser wallet is missing');
-    const blob = await encryptVault(seed, newPassphrase);
+    const { chain_id, account_index = ACCOUNT_INDEX, address } = vault.metadata;
+    if (address !== walletAddress || getWasm().wallet_keygen(chain_id, seed, account_index).address !== address) {
+      throw new Error('Stored wallet changed. Unlock it again before changing the passphrase.');
+    }
+    const blob = await encryptVault(seed, newPassphrase, vault.metadata);
     await saveVault('default', blob, {
       ...vault.metadata,
       passphrase_changed_at: new Date().toISOString(),
-    });
+    }, vault.blob);
     resetAutoLock(handleLock);
   };
 
@@ -485,16 +467,15 @@ function AccountWallet() {
   };
 
   // --- Import backup ---
-  const handleImportBackup = async (backupData, passphrase) => {
+  const handleImportBackup = async (backupData) => {
     if (!backupData.vault || !backupData.metadata) {
       throw new Error('Invalid backup file structure');
     }
     if (!isValidAddress(backupData.metadata.address)) {
       throw new Error('Invalid address in backup file');
     }
-    await saveVault('default', backupData.vault, backupData.metadata);
-    setWalletAddress(backupData.metadata.address);
-    setWalletPublicKeyHex(backupData.metadata.public_key_hex || null);
+    setPendingRestore({ blob: backupData.vault, metadata: backupData.metadata });
+    clearAutoLock();
     clearSensitiveMemory();
     setTab('locked');
   };
@@ -540,7 +521,11 @@ function AccountWallet() {
       <div className="pf-root">
         {error && <div className="pf-error" style={{ position: 'fixed', top: 0, left: 0, right: 0, zIndex: 200, borderRadius: 0 }}>{error}</div>}
         <LockScreen
-          address={walletAddress}
+          restoring={Boolean(pendingRestore)}
+          onCancelRestore={() => {
+            setPendingRestore(null);
+            setTab(walletAddress ? 'locked' : 'onboard');
+          }}
           onUnlock={handleUnlock}
           onRemove={handleRemoveWallet}
           wasmReady={wasmReady}

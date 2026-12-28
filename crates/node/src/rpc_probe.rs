@@ -39,7 +39,7 @@ fn rpc_probe(host: &str, port: u16, timeout_ms: u64) -> Result<RpcProbeResult, S
     stream
         .set_write_timeout(Some(remaining))
         .map_err(|error| format!("send failed: {error}"))?;
-    stream
+    standalone_transport_writer(&stream)?
         .write_all(&wire)
         .map_err(|error| format!("send failed: {error}"))?;
     stream
@@ -96,7 +96,10 @@ fn rpc_probe(host: &str, port: u16, timeout_ms: u64) -> Result<RpcProbeResult, S
             .error
             .as_ref()
             .map_or("rpc_error", |error| error.code.as_str());
-        return Err(format!("ok:false: {code}"));
+        return Err(format!(
+            "ok:false: {}",
+            transport_text(code, TRANSPORT_KIND_BYTES)
+        ));
     }
     let result = response
         .result

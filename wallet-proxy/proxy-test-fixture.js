@@ -64,7 +64,7 @@ function defaultRpcResult(request) {
 async function startProxyFixture(options = {}) {
   const rpcHandler = typeof options.rpcHandler === 'function'
     ? options.rpcHandler : defaultRpcResult;
-  const rpc = net.createServer(socket => {
+  function handleRpc(socket) {
     let buffer = '';
     socket.on('data', chunk => {
       buffer += chunk.toString('utf8');
@@ -90,8 +90,10 @@ async function startProxyFixture(options = {}) {
         })}\n`));
       }
     });
-  });
-  const rpcPort = await listen(rpc);
+  }
+  const servers = Array.from({ length: options.fleetSize || 1 }, () => net.createServer(handleRpc));
+  const ports = await Promise.all(servers.map(listen));
+  const closeServers = () => Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
   const proxyPort = await reservePort();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'postfiat-proxy-fixture-'));
   let stdout = '';
@@ -104,11 +106,9 @@ async function startProxyFixture(options = {}) {
       FASTPAY_CERTIFICATE_OUTBOX_PATH: path.join(tempDir, 'fastpay-outbox.json'),
       LISTEN_HOST: '127.0.0.1',
       LISTEN_PORT: String(proxyPort),
-      // `fleetSize` validators, all served by the one fixture RPC server.
-      RPC_FLEET: Array.from({ length: options.fleetSize || 1 }, (_, index) => (
-        `validator-${index}=127.0.0.1:${rpcPort}`)).join(','),
+      RPC_FLEET: ports.map((port, index) => `validator-${index}=127.0.0.1:${port}`).join(','),
       RPC_HOST: '127.0.0.1',
-      RPC_PORT: String(rpcPort),
+      RPC_PORT: String(ports[0]),
       ...(options.env || {}),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -133,7 +133,7 @@ async function startProxyFixture(options = {}) {
           closed = true;
           proxy.kill('SIGTERM');
           if (proxy.exitCode === null) await new Promise(resolve => proxy.once('exit', resolve));
-          await new Promise(resolve => rpc.close(resolve));
+          await closeServers();
           fs.rmSync(tempDir, { recursive: true, force: true });
         },
       };
@@ -142,7 +142,7 @@ async function startProxyFixture(options = {}) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   proxy.kill('SIGTERM');
-  await new Promise(resolve => rpc.close(resolve));
+  await closeServers();
   fs.rmSync(tempDir, { recursive: true, force: true });
   throw new Error(`proxy fixture failed to start: ${stderr || stdout || `exit ${proxy.exitCode}`}`);
 }

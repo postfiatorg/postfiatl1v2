@@ -17,6 +17,7 @@ default = []
 cobalt-unsafe-simulation = []
 
 [dependencies]
+chrono = { version = "0.4", default-features = false }
 postfiat-crypto-provider = { path = "../crypto_provider" }
 postfiat-types = { path = "../types" }
 serde = { workspace = true }
@@ -81,3 +82,6 @@ required-features = ["cobalt-unsafe-simulation"]
 [[example]]
 name = "rbc_nonuniform_tcp_drill"
 required-features = ["cobalt-unsafe-simulation"]
+
+[lints]
+workspace = true

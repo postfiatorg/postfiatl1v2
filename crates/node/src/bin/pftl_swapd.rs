@@ -3,9 +3,9 @@ use postfiat_node::{
     authorize_and_journal_pftl_swap_intent, batch_archive_payload_hash, build_pftl_swap_quote,
     capture_pftl_swap_state_identity, create_asset_orchard_ingress,
     create_asset_orchard_ingress_batch, create_asset_orchard_private_egress_batch,
-    create_shielded_atomic_batch, find_pftl_swap_intent_replay, find_pftl_swap_quote,
-    live_consensus_v2_context, live_consensus_v2_timeout_qc_merge_activation_height,
-    load_pftl_swap_journal, load_pftl_swap_quote_store, read_consensus_v2_qc_graph_for_proposal,
+    create_shielded_atomic_batch, find_pftl_swap_intent_replay_at, find_pftl_swap_quote,
+    live_consensus_v2_timeout_qc_merge_activation_height, load_pftl_swap_journal,
+    load_pftl_swap_quote_store, read_consensus_v2_qc_graph_for_proposal,
     record_pftl_swap_stage_timings, recover_pftl_swap_journal,
     revalidate_pftl_swap_quote_for_execution, simulate_shielded_batch, store_pftl_swap_quote,
     transition_pftl_swap_journal_entry, AssetOrchardIngressBatchOptions,
@@ -322,6 +322,13 @@ extern "C" fn pftl_swapd_signal_handler(_: libc::c_int) {
     DAEMON_SHUTDOWN.store(true, Ordering::Release);
 }
 
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::fn_to_numeric_cast_any,
+        reason = "POSIX libc::signal requires casting extern C fn pointer to sighandler_t"
+    )
+)]
 fn install_signal_handlers() -> io::Result<()> {
     #[cfg(unix)]
     unsafe {
@@ -457,13 +464,16 @@ fn handle_request(
                     io::Error::new(io::ErrorKind::InvalidInput, "signed_intent is required")
                 })?)
                 .map_err(invalid_data)?;
-            signed_intent.verify()?;
             let existing = {
                 let _private_state = state
                     .private_state_lock
                     .lock()
                     .map_err(|_| invalid_data("private state lock poisoned"))?;
-                find_pftl_swap_intent_replay(&config.journal_file, &signed_intent)?
+                find_pftl_swap_intent_replay_at(
+                    &config.journal_file,
+                    &config.data_dir,
+                    &signed_intent,
+                )?
             };
             if let Some(existing) = existing.as_ref() {
                 let entry = resolve_published_swap(state, &existing.idempotency_key)?;
@@ -961,6 +971,28 @@ fn resolve_published_swap(
     )
 }
 
+fn read_processed_swap_certificate(
+    path: &Path,
+    data_dir: &Path,
+) -> io::Result<BlockCertificateFile> {
+    let limit = if cfg!(feature = "new-devnet-accounts")
+        && fs::metadata(path)?.len() > MAX_PRIVATE_STATE_FILE_BYTES as u64
+        && NodeStore::try_new_read_only(data_dir)
+            .and_then(|store| store.read_genesis())
+            .is_ok_and(|genesis| genesis.validator_profile.is_some())
+    {
+        postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES
+    } else {
+        MAX_PRIVATE_STATE_FILE_BYTES
+    };
+    let bytes = read_file_with_bound(
+        path,
+        limit,
+        "processed swap certificate exceeds private file bound",
+    )?;
+    serde_json::from_slice(&bytes).map_err(invalid_data)
+}
+
 fn verify_processed_swap_finality(
     config: &Config,
     batch_hash: &str,
@@ -970,19 +1002,13 @@ fn verify_processed_swap_finality(
     let certificate_path = config
         .processed_batch_dir
         .join(certified_round_certificate_file_name(batch_hash));
-    let certificate_bytes = fs::read(&certificate_path)?;
-    if certificate_bytes.len() > MAX_PRIVATE_STATE_FILE_BYTES {
-        return Err(invalid_data(
-            "processed swap certificate exceeds private file bound",
-        ));
-    }
-    let certificate: BlockCertificateFile =
-        serde_json::from_slice(&certificate_bytes).map_err(invalid_data)?;
+    let certificate = read_processed_swap_certificate(&certificate_path, &config.data_dir)?;
     let commit = certificate
         .consensus_v2_commit
         .as_ref()
         .ok_or_else(|| invalid_data("processed swap certificate omitted consensus-v2 finality"))?;
-    let (domain, validators) = live_consensus_v2_context(&config.data_dir)?;
+    let (domain, validators) =
+        postfiat_node::consensus_v2_context_for_height(&config.data_dir, certificate.block_height)?;
     if certificate.schema != BLOCK_CERTIFICATE_SCHEMA_V1
         || certificate.chain_id != domain.chain_id
         || certificate.genesis_hash != domain.genesis_hash
@@ -1013,9 +1039,31 @@ fn verify_processed_swap_finality(
             "processed swap finality does not commit its signed proposal",
         ));
     }
-    let genesis = NodeStore::new(&config.data_dir).read_genesis()?;
-    let expected_payload_hash =
+    let store = NodeStore::try_new_read_only(&config.data_dir)?;
+    let genesis = store.read_genesis()?;
+    let archive_hash =
         batch_archive_payload_hash(&genesis, "shielded", batch_hash, processed_payload)?;
+    let expected_payload_hash = if genesis.validator_profile.is_some() {
+        let block = store
+            .read_blocks_window(Some(committed_block.height), 1)?
+            .into_iter()
+            .next()
+            .filter(|block| {
+                block.header.height == committed_block.height
+                    && block.header.block_hash == committed_block.block_id
+                    && block.header.batch_kind == "shielded"
+                    && block.header.batch_id == batch_hash
+            })
+            .ok_or_else(|| invalid_data("processed swap has no matching committed block"))?;
+        postfiat_node::finality_payload_commitment(
+            &genesis,
+            &archive_hash,
+            &block.receipt_ids,
+            &block.fastpay_pre_state_effects,
+        )?
+    } else {
+        archive_hash
+    };
     if committed_block.payload_hash != expected_payload_hash
         || certificate.block_height != commit.proposal.round.height
         || certificate.view != commit.proposal.round.view
@@ -1174,6 +1222,7 @@ fn execute_prepublication(
         .count();
     let request_id = pftl_swap_proving_request_id(swap_id);
     let preflight_start = Instant::now();
+    signed_intent.verify_at(&config.data_dir)?;
     revalidate_pftl_swap_quote_for_execution(&config.data_dir, quote)?;
     let build_identity = capture_pftl_swap_state_identity(&config.data_dir)?;
     let preflight_ns = elapsed_ns(preflight_start);
@@ -1231,6 +1280,7 @@ fn execute_prepublication(
     )?;
 
     let final_revalidation_start = Instant::now();
+    signed_intent.verify_at(&config.data_dir)?;
     revalidate_pftl_swap_quote_for_execution(&config.data_dir, quote)?;
     let final_revalidation_ns = elapsed_ns(final_revalidation_start);
     if DAEMON_SHUTDOWN.load(Ordering::Acquire) {
@@ -2412,11 +2462,23 @@ fn validate_private_file(path: &Path, label: &str) -> io::Result<()> {
 }
 
 fn read_bounded_file(path: &Path, maximum_bytes: usize, label: &str) -> io::Result<Vec<u8>> {
+    read_file_with_bound(
+        path,
+        maximum_bytes,
+        &format!("{label} exceeds its configured size bound"),
+    )
+}
+
+fn read_file_with_bound(
+    path: &Path,
+    maximum_bytes: usize,
+    size_error: &str,
+) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     if file.metadata()?.len() > maximum_bytes as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{label} exceeds its configured size bound"),
+            size_error.to_owned(),
         ));
     }
     let mut bytes = Vec::new();
@@ -2426,7 +2488,7 @@ fn read_bounded_file(path: &Path, maximum_bytes: usize, label: &str) -> io::Resu
     if bytes.len() > maximum_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{label} exceeds its configured size bound"),
+            size_error.to_owned(),
         ));
     }
     Ok(bytes)
@@ -2886,6 +2948,29 @@ mod tests {
         root: PathBuf,
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    #[ignore = "requires a local profile store and its processed shielded batch"]
+    fn processed_profile_block_binds_its_archived_payload() {
+        let mut config = test_config("profile-block");
+        let temp_root = config.data_dir.parent().unwrap().to_path_buf();
+        config.data_dir = PathBuf::from(env::var_os("POSTFIAT_TEST_PROFILE_DATA_DIR").unwrap());
+        let path = PathBuf::from(env::var_os("POSTFIAT_TEST_PROCESSED_BATCH").unwrap());
+        config.processed_batch_dir = path.parent().unwrap().to_path_buf();
+        let batch: ShieldedActionBatch = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let payload = serde_json::to_string(&batch).unwrap();
+        verify_processed_swap_finality(&config, &batch.batch_id, &payload).unwrap();
+        let mut other = batch.clone();
+        other.atomic = !other.atomic;
+        assert!(verify_processed_swap_finality(
+            &config,
+            &batch.batch_id,
+            &serde_json::to_string(&other).unwrap()
+        )
+        .is_err());
+        fs::remove_dir_all(temp_root).unwrap();
+    }
+
     fn test_root(label: &str) -> PathBuf {
         let suffix = hash_hex(
             "postfiat.pftl_swapd.test_root.v1",
@@ -3016,8 +3101,8 @@ mod tests {
         let payload = serde_json::to_string(&batch).unwrap();
         let payload_hash = batch_archive_payload_hash(&genesis, "shielded", &batch_hash, &payload)
             .expect("hash finality test batch");
-        let (domain, validators) =
-            live_consensus_v2_context(&config.data_dir).expect("load finality test context");
+        let (domain, validators) = postfiat_node::live_consensus_v2_context(&config.data_dir)
+            .expect("load finality test context");
         let proposer = leader_for_view(&validators.validator_ids(), 1, 0)
             .expect("select finality test proposer");
         let proposer_index = validators
@@ -3122,7 +3207,7 @@ mod tests {
                 validators: commit.precommit_qc.validators.clone(),
                 quorum: commit.precommit_qc.quorum,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             fastpay_pre_state_effects: Vec::new(),
             consensus_v2_commit: Some(commit),
@@ -3175,6 +3260,50 @@ mod tests {
         if *signature_hex == original {
             signature_hex.replace_range(0..2, "ff");
         }
+    }
+
+    #[test]
+    fn processed_certificate_file_uses_the_profile_block_bound() {
+        let fixture = processed_finality_fixture("certificate-size");
+        let path = fixture.root.join("padded-certificate.json");
+        let mut bytes = serde_json::to_vec(&fixture.certificate).unwrap();
+        bytes.resize(MAX_PRIVATE_STATE_FILE_BYTES + 1, b' ');
+        fs::write(&path, bytes).unwrap();
+        let error = read_processed_swap_certificate(&path, &fixture.config.data_dir).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "processed swap certificate exceeds private file bound"
+        );
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            mod registrations {
+                include!("../../../types/test_support/validator_registrations.rs");
+            }
+            let profile_dir = fixture.root.join("profile");
+            let mut genesis = postfiat_types::Genesis::new("certificate-size");
+            genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+            registrations::register(&mut genesis).unwrap();
+            NodeStore::new(&profile_dir)
+                .write_genesis(&genesis)
+                .unwrap();
+            assert_eq!(
+                read_processed_swap_certificate(&path, &profile_dir).unwrap(),
+                fixture.certificate
+            );
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES as u64 + 1)
+                .unwrap();
+            assert_eq!(
+                read_processed_swap_certificate(&path, &profile_dir)
+                    .unwrap_err()
+                    .to_string(),
+                error.to_string()
+            );
+        }
+        fs::remove_dir_all(fixture.root).unwrap();
     }
 
     #[test]
@@ -3334,6 +3463,8 @@ mod tests {
                 .expect("fixture commit")
                 .proposal
                 .signature
+                .legacy_mut()
+                .unwrap()
                 .signature_hex,
         );
         assert_processed_finality_rejected(
@@ -3349,7 +3480,9 @@ mod tests {
                 .as_mut()
                 .expect("fixture commit")
                 .prepare_qc
-                .votes[0]
+                .votes
+                .legacy_mut()
+                .unwrap()[0]
                 .signature
                 .signature_hex,
         );
@@ -3366,6 +3499,8 @@ mod tests {
             .expect("fixture commit")
             .precommit_qc
             .votes
+            .legacy_mut()
+            .unwrap()
             .pop();
         assert_processed_finality_rejected(
             &fixture,
@@ -3380,7 +3515,9 @@ mod tests {
                 .as_mut()
                 .expect("fixture commit")
                 .precommit_qc
-                .votes[0]
+                .votes
+                .legacy_mut()
+                .unwrap()[0]
                 .signature
                 .signature_hex,
         );
@@ -3456,6 +3593,7 @@ mod tests {
         let old = "11".repeat(32);
         let new = "22".repeat(32);
         let primary = postfiat_types::AssetOrchardPrivatePrimaryIssueActionPayload {
+            relayer: None,
             version: 1,
             schema: String::new(),
             pool_id: String::new(),
@@ -3887,11 +4025,15 @@ mod tests {
     #[test]
     fn stale_private_primary_response_is_a_cache_miss() {
         let config = test_config("stale-private-primary");
-        postfiat_node::init(postfiat_node::InitOptions {
+        // Exercise both cache generations across a governance cutover on a legacy chain.
+        let mut genesis = postfiat_types::Genesis::for_new_chain("cache-test", 1);
+        genesis.asset_orchard_sound_circuits_v1_activation_height = None;
+        let genesis_file = config.private_dir.join("cache-genesis.json");
+        write_private_json(&genesis_file, &genesis).unwrap();
+        postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
             data_dir: config.data_dir.clone(),
-            chain_id: "cache-test".into(),
+            genesis_file,
             node_id: "validator-0".into(),
-            validator_count: 1,
         })
         .unwrap();
         let store = NodeStore::new(&config.data_dir);

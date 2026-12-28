@@ -97,7 +97,11 @@ def main():
             assert code == 200 and body["ledger"] == "stub"
             path = "/api/bridge/jobs"
             body = {"route_id": route, "deposit_tx_hash": sig}
-            recipient = "pf" + "33" * 20
+            source_fixture = load(Path(cfg["capture_root"]) / f"deposit-{sig}" / "source.json")
+            recipient = (
+                source_fixture.get("pftl_recipient")
+                or source_fixture["receipts"][0]["pftl_recipient"]
+            )
             query = path + "?recipient=" + recipient
             assert request(path, body)[0] == 403 and request(query)[0] == 403
             code, posted = request(path, body, True)

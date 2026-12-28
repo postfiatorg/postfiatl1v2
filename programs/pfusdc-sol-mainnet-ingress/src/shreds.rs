@@ -75,7 +75,9 @@ pub fn parent_leaf(parent_slot: u64, parent_block_id: &[u8; 32], erasure_sets: u
 }
 
 /// The erasure-set root one data shred commits to, with its data section and shred version.
-fn check_shred<'a>(payload: &'a [u8], slot: u64, index: usize, last: bool) -> Result<([u8; 32], &'a [u8], u16, bool), ShredError> {
+type CheckedShred<'a> = ([u8; 32], &'a [u8], u16, bool);
+
+fn check_shred(payload: &[u8], slot: u64, index: usize, last: bool) -> Result<CheckedShred<'_>, ShredError> {
     if payload.len() != SHRED_PAYLOAD { return Err(ShredError::WrongPayloadSize); }
     let variant = payload[SIGNATURE];
     let resigned = match variant & 0xF0 { 0x90 => false, 0xB0 => true, _ => return Err(ShredError::UnsupportedVariant) };
@@ -95,7 +97,7 @@ fn check_shred<'a>(payload: &'a [u8], slot: u64, index: usize, last: bool) -> Re
     let mut node: [u8; 32] = Sha256::new().chain_update(LEAF_PREFIX).chain_update(&payload[SIGNATURE..proof_at]).finalize().into();
     let mut position = index - set_start;
     for entry in payload[proof_at..proof_at + PROOF_ENTRIES * NODE].chunks_exact(NODE) {
-        node = if position % 2 == 0 { join(&node, entry) } else { join(entry, &node) };
+        node = if position.is_multiple_of(2) { join(&node, entry) } else { join(entry, &node) };
         position >>= 1;
     }
     Ok((node, &payload[HEADERS..size], version, payload[85] & DATA_COMPLETE != 0))
@@ -112,7 +114,7 @@ pub fn erasure_set_root(slot: u64, index: usize, payload: &[u8]) -> Result<[u8; 
 /// `shreds` are the block's data shred payloads in index order, starting at index 0.
 pub fn block_from_shreds(slot: u64, parent_slot: u64, parent_block_id: &[u8; 32], shreds: &[&[u8]]) -> Result<Block, ShredError> {
     if shreds.is_empty() { return Err(ShredError::Empty); }
-    if shreds.len() % DATA_SHREDS_PER_SET != 0 { return Err(ShredError::IncompleteErasureSet); }
+    if !shreds.len().is_multiple_of(DATA_SHREDS_PER_SET) { return Err(ShredError::IncompleteErasureSet); }
     let mut roots: Vec<[u8; 32]> = Vec::with_capacity(shreds.len() / DATA_SHREDS_PER_SET + 1);
     let mut stream = Vec::new();
     let mut component_ends: Vec<usize> = Vec::new();
@@ -120,7 +122,7 @@ pub fn block_from_shreds(slot: u64, parent_slot: u64, parent_block_id: &[u8; 32]
     for (index, payload) in shreds.iter().enumerate() {
         let (root, data, version, complete) = check_shred(payload, slot, index, index == shreds.len() - 1)?;
         if *shred_version.get_or_insert(version) != version { return Err(ShredError::MixedShredVersion); }
-        if index % DATA_SHREDS_PER_SET == 0 { roots.push(root); }
+        if index.is_multiple_of(DATA_SHREDS_PER_SET) { roots.push(root); }
         else if roots.last() != Some(&root) { return Err(ShredError::ErasureSetRootMismatch); }
         stream.extend_from_slice(data);
         if complete {

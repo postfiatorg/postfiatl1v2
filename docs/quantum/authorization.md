@@ -66,8 +66,8 @@ What exists today (updated 2026-12-07):
   ([validator emergency key rotation](../runbooks/validator-emergency-key-rotation.md)).
   On the devnet, Cobalt ratified such a rotation for validator 5 at height 924
   ([Cobalt adversarial results](../governance/cobalt-adversarial-verification-results.md)).
-- **Account keys on `postfiat-wan-devnet-2`.** On the live controlled devnet,
-  no account key-rotation transaction is active. An address binds its ML-DSA
+- **Account keys on `postfiat-wan-devnet-2`.** In the earlier devnet,
+  no account key-rotation transaction was active. An address binds its ML-DSA
   public key on first spend, and later spends must use that key. If a key may
   be compromised but still works, sweep the funds to a fresh address. The
   protocol cannot recover a lost key
@@ -83,7 +83,7 @@ What exists today (updated 2026-12-07):
 
 ```mermaid
 flowchart TD
-  subgraph Today[Active on devnet-2]
+  subgraph Today[Devnet-2 history]
     Lost[Validator key compromised or lost]
     Update[Governed validator-registry update<br/>current-registry ML-DSA authorizations]
     NewKey[Replacement ML-DSA-65 key active<br/>old-key votes rejected]

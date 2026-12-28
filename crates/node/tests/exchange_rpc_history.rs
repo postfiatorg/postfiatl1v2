@@ -3,9 +3,12 @@
 //! shielded withdrawal as a credit of the recipient account. Every response
 //! is checked with the Rust SDK response validator.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -50,11 +53,7 @@ fn unique_root() -> PathBuf {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("ephemeral local address")
-        .port()
+    ports::free_base_port(1)
 }
 
 fn wait_for_file(path: &Path) {
@@ -106,6 +105,7 @@ fn finalize_memo_payment(data_dir: &Path) -> String {
     let mut fee = 1;
     let signed = loop {
         let unsigned = UnsignedPaymentV2 {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: postfiat_execution::genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
@@ -126,7 +126,16 @@ fn finalize_memo_payment(data_dir: &Path) -> String {
             public_key_hex: key.public_key_hex.clone(),
             signature_hex: bytes_to_hex(&signature),
         };
-        let minimum = postfiat_execution::minimum_payment_v2_fee_for_ledger(&ledger, &signed);
+        let reserve = postfiat_execution::payment_v2_state_expansion_fee(&ledger, &signed);
+        let minimum = postfiat_execution::signed_fee_v1(
+            serde_json::to_vec(&signed),
+            postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+            &signed.algorithm_id,
+            false,
+            reserve,
+            reserve > 0,
+        )
+        .expect("payment fee");
         if fee >= minimum {
             break signed;
         }

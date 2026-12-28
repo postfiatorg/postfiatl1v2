@@ -157,6 +157,8 @@ impl Fixture {
                 expires_at_height: 100,
             };
             let unsigned = UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(&genesis),
                 protocol_version: genesis.protocol_version,
@@ -218,6 +220,9 @@ impl Fixture {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
+            root_accounts: genesis.root_account_hash.is_some(),
+            account_verification_units: genesis.account_verification_units,
+            fastpay_compact_filings: false,
         };
         let batch =
             build_mixed_transaction_batch_with_assets(&domain, vec![], vec![], transactions)
@@ -258,7 +263,7 @@ impl Fixture {
                     validators: vec![],
                     quorum: 0,
                     registry_root: String::new(),
-                    votes: vec![],
+                    votes: vec![].into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: "22".repeat(48),

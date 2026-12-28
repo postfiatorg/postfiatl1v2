@@ -50,6 +50,55 @@ pub struct PacketCancelledEventV1 {
     pub cancelled_at: u64,
 }
 
+pub const PACKET_CANCELLED_V1_SIGNATURE: &str =
+    "PacketCancelled(bytes32,bytes32,bytes32,uint64,uint64)";
+pub const PACKET_CANCELLED_V2_SIGNATURE: &str = "PacketCancelledV2(bytes32,bytes32,bytes32,bytes32,bytes32,address,bytes32,bytes32,uint64,uint64,uint64,uint64,uint64)";
+
+pub fn packet_cancelled_v1_topic() -> [u8; 32] {
+    ethereum_keccak256(PACKET_CANCELLED_V1_SIGNATURE.as_bytes())
+}
+
+pub fn packet_cancelled_v2_topic() -> [u8; 32] {
+    ethereum_keccak256(PACKET_CANCELLED_V2_SIGNATURE.as_bytes())
+}
+
+/// Solidity abi.encode(string, bytes, bytes), with three 96-byte tails.
+pub fn source_receipt_commitment(root: &[u8; 48], debit: &[u8; 48]) -> [u8; 32] {
+    let mut abi = [0u8; 384];
+    for (i, bytes) in [
+        b"postfiat.pftl_uniswap.source_receipt.v1".as_slice(),
+        root,
+        debit,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let offset = 96 * (i + 1);
+        abi[i * 32 + 24..i * 32 + 32].copy_from_slice(&(offset as u64).to_be_bytes());
+        abi[offset + 31] = bytes.len() as u8;
+        abi[offset + 32..offset + 32 + bytes.len()].copy_from_slice(bytes);
+    }
+    ethereum_keccak256(&abi)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacketCancelledEventV2 {
+    pub controller: [u8; 20],
+    pub packet_digest: [u8; 32],
+    pub source_packet_commitment: [u8; 32],
+    pub route_id_commitment: [u8; 32],
+    pub source_receipt_commitment: [u8; 32],
+    pub sender_commitment: [u8; 32],
+    pub ethereum_recipient: [u8; 20],
+    pub asset_commitment: [u8; 32],
+    pub settlement_asset_commitment: [u8; 32],
+    pub refund_amount_atoms: u64,
+    pub settlement_value_atoms: u64,
+    pub deadline: u64,
+    pub cancelled_at: u64,
+    pub cancelled_block_height: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReturnBurnedEventV1 {
     pub controller: [u8; 20],
@@ -95,7 +144,7 @@ pub struct EthereumProofError {
 }
 
 impl EthereumProofError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -116,25 +165,25 @@ impl std::fmt::Display for EthereumProofError {
 impl std::error::Error for EthereumProofError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Rlp<'a> {
+pub(super) enum Rlp<'a> {
     Bytes(&'a [u8]),
-    List(Vec<Rlp<'a>>),
+    List(Vec<Rlp<'a>>, usize),
 }
 
 impl<'a> Rlp<'a> {
-    fn bytes(&self, field: &'static str) -> Result<&'a [u8], EthereumProofError> {
+    pub(super) fn bytes(&self, field: &'static str) -> Result<&'a [u8], EthereumProofError> {
         match self {
             Self::Bytes(bytes) => Ok(bytes),
-            Self::List(_) => Err(EthereumProofError::new(
+            Self::List(_, _) => Err(EthereumProofError::new(
                 "ethereum_rlp_type_mismatch",
                 format!("{field} must be RLP bytes"),
             )),
         }
     }
 
-    fn list(&self, field: &'static str) -> Result<&[Rlp<'a>], EthereumProofError> {
+    pub(super) fn list(&self, field: &'static str) -> Result<&[Rlp<'a>], EthereumProofError> {
         match self {
-            Self::List(items) => Ok(items),
+            Self::List(items, _) => Ok(items),
             Self::Bytes(_) => Err(EthereumProofError::new(
                 "ethereum_rlp_type_mismatch",
                 format!("{field} must be an RLP list"),
@@ -210,6 +259,47 @@ pub fn decode_packet_consumed_event_v2(
     })
 }
 
+pub fn verify_packet_cancelled_event_v2(
+    log: &EthereumLogV1,
+    expected: &PacketCancelledEventV2,
+) -> Result<(), EthereumProofError> {
+    let actual = decode_packet_cancelled_event_v2(log, expected.controller)?;
+    require_exact_event("PacketCancelledV2", &actual, expected)
+}
+
+pub fn decode_packet_cancelled_event_v2(
+    log: &EthereumLogV1,
+    expected_controller: [u8; 20],
+) -> Result<PacketCancelledEventV2, EthereumProofError> {
+    require_event_header(log, expected_controller, PACKET_CANCELLED_V2_SIGNATURE, 4)?;
+    Ok(PacketCancelledEventV2 {
+        controller: log.emitter,
+        packet_digest: log.topics[1],
+        source_packet_commitment: log.topics[2],
+        route_id_commitment: log.topics[3],
+        source_receipt_commitment: data_word(&log.data, 0, 10, "PacketCancelledV2.receipt")?,
+        sender_commitment: data_word(&log.data, 1, 10, "PacketCancelledV2.sender")?,
+        ethereum_recipient: data_address(&log.data, 2, 10, "PacketCancelledV2.recipient")?,
+        asset_commitment: data_word(&log.data, 3, 10, "PacketCancelledV2.asset")?,
+        settlement_asset_commitment: data_word(
+            &log.data,
+            4,
+            10,
+            "PacketCancelledV2.settlement_asset",
+        )?,
+        refund_amount_atoms: data_u64(&log.data, 5, 10, "PacketCancelledV2.amount")?,
+        settlement_value_atoms: data_u64(&log.data, 6, 10, "PacketCancelledV2.settlement_value")?,
+        deadline: data_u64(&log.data, 7, 10, "PacketCancelledV2.deadline")?,
+        cancelled_at: data_u64(&log.data, 8, 10, "PacketCancelledV2.cancelled_at")?,
+        cancelled_block_height: data_u64(
+            &log.data,
+            9,
+            10,
+            "PacketCancelledV2.cancelled_block_height",
+        )?,
+    })
+}
+
 pub fn verify_packet_cancelled_event(
     log: &EthereumLogV1,
     expected: &PacketCancelledEventV1,
@@ -222,12 +312,7 @@ pub fn decode_packet_cancelled_event(
     log: &EthereumLogV1,
     expected_controller: [u8; 20],
 ) -> Result<PacketCancelledEventV1, EthereumProofError> {
-    require_event_header(
-        log,
-        expected_controller,
-        "PacketCancelled(bytes32,bytes32,bytes32,uint64,uint64)",
-        4,
-    )?;
+    require_event_header(log, expected_controller, PACKET_CANCELLED_V1_SIGNATURE, 4)?;
     Ok(PacketCancelledEventV1 {
         controller: log.emitter,
         packet_digest: log.topics[1],
@@ -838,7 +923,9 @@ fn verify_node_reference(
     }
 }
 
-fn decode_hex_prefix_path(encoded: &[u8]) -> Result<(bool, Vec<u8>), EthereumProofError> {
+pub(super) fn decode_hex_prefix_path(
+    encoded: &[u8],
+) -> Result<(bool, Vec<u8>), EthereumProofError> {
     if encoded.is_empty() {
         return Err(EthereumProofError::new(
             "ethereum_receipt_compact_path_invalid",
@@ -965,7 +1052,7 @@ fn decode_successful_receipt_log(
     })
 }
 
-fn parse_rlp_exact(input: &[u8]) -> Result<Rlp<'_>, EthereumProofError> {
+pub(super) fn parse_rlp_exact(input: &[u8]) -> Result<Rlp<'_>, EthereumProofError> {
     let mut item_count = 0_usize;
     let (item, consumed) = parse_rlp(input, 0, &mut item_count)?;
     if consumed != input.len() {
@@ -1078,7 +1165,7 @@ fn parse_rlp_list<'a>(
             .ok_or_else(rlp_length_overflow)?;
         items.push(item);
     }
-    Ok((Rlp::List(items), end))
+    Ok((Rlp::List(items, end), end))
 }
 
 fn decode_long_length(
@@ -1120,7 +1207,7 @@ fn rlp_truncated() -> EthereumProofError {
     EthereumProofError::new("ethereum_rlp_truncated", "RLP payload is truncated")
 }
 
-fn bytes_to_nibbles(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn bytes_to_nibbles(bytes: &[u8]) -> Vec<u8> {
     let mut nibbles = Vec::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
         nibbles.push(byte >> 4);
@@ -1368,6 +1455,95 @@ mod tests {
                 .code(),
             "ethereum_event_abi_size_invalid"
         );
+    }
+
+    #[test]
+    fn cancellation_v2_exact_abi_and_proof_boundaries() {
+        use postfiat_crypto_provider::bytes_to_hex;
+        let topic = packet_cancelled_v2_topic();
+        let receipt_hash = source_receipt_commitment(&[1; 48], &[2; 48]);
+        assert_eq!(
+            bytes_to_hex(&topic),
+            "cf3501c0ffc9144006f8abedd3f1c871161be568932382840309d957ff8075ef"
+        );
+        assert_eq!(
+            bytes_to_hex(&receipt_hash),
+            "fa184c36d4c02bb02950bd9b1549d928512430d73cd6d664ad4a1c151725bc7b"
+        );
+        let topics = [topic, [1; 32], [2; 32], [3; 32]];
+        let data = [
+            receipt_hash,
+            [4; 32],
+            abi_address([5; 20]),
+            [6; 32],
+            [7; 32],
+            abi_u64(60),
+            abi_u64(120),
+            abi_u64(500),
+            abi_u64(501),
+            abi_u64(140),
+        ]
+        .concat();
+        let (root, proof) = single_receipt_proof(receipt_with_topics(1, [8; 20], &topics, &data));
+        let log = verify_ethereum_receipt_log(root, &proof, 0).unwrap();
+        let mut expected = PacketCancelledEventV2 {
+            controller: [8; 20],
+            packet_digest: [1; 32],
+            source_packet_commitment: [2; 32],
+            route_id_commitment: [3; 32],
+            source_receipt_commitment: receipt_hash,
+            sender_commitment: [4; 32],
+            ethereum_recipient: [5; 20],
+            asset_commitment: [6; 32],
+            settlement_asset_commitment: [7; 32],
+            refund_amount_atoms: 60,
+            settlement_value_atoms: 120,
+            deadline: 500,
+            cancelled_at: 501,
+            cancelled_block_height: 140,
+        };
+        verify_packet_cancelled_event_v2(&log, &expected).unwrap();
+        expected.refund_amount_atoms -= 1;
+        assert_eq!(
+            verify_packet_cancelled_event_v2(&log, &expected)
+                .unwrap_err()
+                .code(),
+            "ethereum_event_binding_mismatch"
+        );
+        assert_eq!(
+            decode_packet_cancelled_event(&log, log.emitter)
+                .unwrap_err()
+                .code(),
+            "ethereum_event_topic_mismatch"
+        );
+        let error = |bad: EthereumLogV1| {
+            decode_packet_cancelled_event_v2(&bad, [8; 20])
+                .unwrap_err()
+                .code()
+        };
+        for size in [319, 321] {
+            let mut bad = log.clone();
+            bad.data.resize(size, 0);
+            assert_eq!(error(bad), "ethereum_event_abi_size_invalid");
+        }
+        for byte in [64, 160, 192, 224, 256, 288] {
+            let mut bad = log.clone();
+            bad.data[byte] = 1;
+            assert_eq!(
+                error(bad),
+                if byte == 64 {
+                    "ethereum_event_address_padding_invalid"
+                } else {
+                    "ethereum_event_integer_overflow"
+                }
+            );
+        }
+        let mut bad = log.clone();
+        bad.topics.pop();
+        assert_eq!(error(bad), "ethereum_event_topic_count_invalid");
+        let mut bad = log;
+        bad.emitter[0] ^= 1;
+        assert_eq!(error(bad), "ethereum_event_emitter_mismatch");
     }
 
     #[test]

@@ -126,7 +126,7 @@ def test_runner_writes_run_files_that_admissibility_cli_accepts(tmp_path, capsys
     capsys.readouterr()
     assert admissibility.main(args) == 0
     printed = json.loads(capsys.readouterr().out)
-    assert printed["flags"] == 0 and printed["replay_unreliable"] is False
+    assert printed["flags"] == 20 and printed["replay_unreliable"] is False
     assert printed["packet_coverage"] == {"candidates": 61, "with_packet": 20, "missing_packet": 41}
     assert printed["counts_by_class"]["admissible"] == 20 and printed["counts_by_class"]["missing"] == 41
     adm = json.loads((tmp_path / "out/admissibility.json").read_text())
@@ -154,7 +154,7 @@ def test_four_runs_over_two_stubbed_owners_give_the_fixture_admissibility(tmp_pa
         counts = flags["admissibility_summary"]["counts_by_class"]
         flagged = {op["validator_id"] for op in flags["operators"] if op["identity_flag"] == "flag"}
         if out == "same":
-            assert len(flagged) == data["expected_flags"]["legitimacy_score_zero"] == 13
+            assert len(flagged) == data["expected_flags"]["legitimacy_score_zero"] == 33
             assert counts["admissible"] == 55 and flags["replay_unreliable"] is False
         else:
             status = {op["validator_id"]: op["admissibility"] for op in flags["operators"]}
@@ -309,10 +309,8 @@ def test_runner_pins_are_the_package_and_spec_pins():
     readme, spec = (HERE / "README.md").read_text(), SPEC.read_text()
     for digest in (run_host.PROMPT_SHA256, run_host.RESPONSE_SCHEMA_SHA256):
         assert digest in readme and digest in spec
-    # Pin decision of 2026-10-26: spec §6 does not pin the runner, so the manifest section has no runner hash.
     runner_sha = pl.file_sha256(HERE / "run_host.py")
-    assert runner_sha not in json.dumps(pl.manifest_section()) and "run_host" not in json.dumps(pl.execution_profile())
-    assert "**Decision, 2026-10-26.**" in readme
+    assert pl.manifest_section()["runner_sha256"] == runner_sha
 
 
 # --- run-file owners, run indexes and provider hosts (spec §5, §9) -----------------
@@ -361,7 +359,7 @@ def assert_outage(printed: dict, adm: dict, problem: str) -> None:
 
 def test_four_clean_run_files_give_the_fixture_flags(worked_round, tmp_path, capsys):
     printed, adm = run_admissibility(worked_round, tmp_path, capsys, clean_runs(worked_round))
-    assert printed["flags"] == 13 and printed["run_file_problems"] == [] and adm["outage"] is False
+    assert printed["flags"] == 33 and printed["run_file_problems"] == [] and adm["outage"] is False
 
 
 def test_owner_label_that_differs_from_the_files_host_owner_is_an_outage(worked_round, tmp_path, capsys):

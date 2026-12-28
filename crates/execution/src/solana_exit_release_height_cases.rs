@@ -78,6 +78,7 @@ mod release_height_cases {
             compatibility.solana_exit_open_height = Some(0);
         }
         let operation = VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: ledger.trustlines[0].account.clone(),
             issuer: ledger.nav_assets[0].issuer.clone(),
             asset_id: ledger.nav_assets[0].asset_id.clone(),
@@ -92,6 +93,8 @@ mod release_height_cases {
         };
         let transaction = SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(&genesis),
                 protocol_version: genesis.protocol_version,
@@ -127,6 +130,8 @@ mod release_height_cases {
         let holder = address_from_public_key(&key.public_key);
         let mut ledger = series_ledger(&genesis, &holder);
         let unsigned = postfiat_types::UnsignedAssetTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
@@ -137,6 +142,7 @@ mod release_height_cases {
             fee: 1_000,
             sequence: 1,
             operation: AssetTransactionOperation::AssetBurn(postfiat_types::AssetBurnOperation {
+                orchard_delivery: None,
                 owner: holder.clone(),
                 issuer: "issuer".into(),
                 asset_id: postfiat_types::solana_exit::SERIES.into(),

@@ -50,6 +50,24 @@ func deriveAEADKeyNonce(ss, ctKem, coin []byte) ([]byte, []byte) {
 	return derive("PFT-SH-KEM-KEY-V2")[:32], derive("PFT-SH-KEM-NONCE-V2")[:12]
 }
 
+func deriveV3(ss, ek, ct, coin []byte) ([]byte, []byte) {
+	extract := hmac.New(sha512.New384, make([]byte, 48))
+	extract.Write(ss)
+	recipient := sha512.Sum384(ek)
+	expand := func(label string, bits uint32) []byte {
+		mac := hmac.New(sha512.New384, extract.Sum(nil))
+		mac.Write([]byte{0, 0, 0, 1})
+		mac.Write([]byte(label))
+		mac.Write([]byte{0})
+		mac.Write(recipient[:])
+		mac.Write(ct)
+		mac.Write(coin)
+		mac.Write(binary.BigEndian.AppendUint32(nil, bits))
+		return mac.Sum(nil)[:bits/8]
+	}
+	return expand("PFT-SH-KEM-KEY-V3", 256), expand("PFT-SH-KEM-NONCE-V3", 96)
+}
+
 func tryOpen(dk *mlkem.DecapsulationKey1024, addr [48]byte, coin, env []byte) (uint64, []byte, bool) {
 	ctKem := env[:1568]
 	ctAEAD := env[1568:]
@@ -57,16 +75,21 @@ func tryOpen(dk *mlkem.DecapsulationKey1024, addr [48]byte, coin, env []byte) (u
 	if err != nil {
 		return 0, nil, false
 	}
-	key, nonce := deriveAEADKeyNonce(ss, ctKem, coin)
-	blk, err := aes.NewCipher(key)
-	if err != nil {
-		return 0, nil, false
+	open := func(key, nonce []byte) ([]byte, error) {
+		blk, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		gcm, err := cipher.NewGCM(blk)
+		if err != nil {
+			return nil, err
+		}
+		return gcm.Open(nil, nonce, ctAEAD, coin)
 	}
-	gcm, err := cipher.NewGCM(blk)
+	pt, err := open(deriveV3(ss, dk.EncapsulationKey().Bytes(), ctKem, coin))
 	if err != nil {
-		return 0, nil, false
+		pt, err = open(deriveAEADKeyNonce(ss, ctKem, coin))
 	}
-	pt, err := gcm.Open(nil, nonce, ctAEAD, coin)
 	if err != nil || len(pt) != 86 {
 		return 0, nil, false
 	}

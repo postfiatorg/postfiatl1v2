@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
 VALIDATORS="${VALIDATORS:-4}"
 ROUNDS="${ROUNDS:-3}"
 ROOT_DIR="${ROOT_DIR:-reports/testnet-readiness-gate}"
@@ -38,9 +41,31 @@ write_certificate_metrics() {
   while IFS= read -r -d '' certificate_file; do
     local bytes
     bytes="$(wc -c <"$certificate_file" | tr -d ' ')"
+    local slot_counts
+    slot_counts="$(PYTHONPATH="$REPO_ROOT/python" python3 - "$certificate_file" <<'PYCODE'
+import json, sys
+from postfiat_rpc.compact_votes import commit_vote_slots, compact_records
+with open(sys.argv[1]) as f:
+    envelope = json.load(f)
+certificate = envelope["certificate"]
+commit = envelope.get("consensus_v2_commit")
+counts = {}
+for label, cert, kind in [("block", certificate, 1), *commit_vote_slots(commit)]:
+    if "vote_set" in cert or "signature_set" in cert:
+        names = commit["prepare_qc"]["validators"] if kind == 5 else cert["validators"]
+        root = cert["registry_root"] if kind == 1 else cert["domain"]["committee_root"]
+        counts[label] = len(compact_records(cert, kind, names, root))
+    elif kind == 5:
+        counts[label] = int(bool(cert["signature"]))
+    elif kind != 1:
+        counts[label] = len(cert["votes"])
+print(json.dumps(counts))
+PYCODE
+)"
     jq -c \
       --arg path "$certificate_file" \
       --argjson bytes "$bytes" \
+      --argjson slot_counts "$slot_counts" \
       '(.certificate // {}) as $certificate
         | ($certificate.votes // []) as $votes
         | {
@@ -49,9 +74,10 @@ write_certificate_metrics() {
           block_height: (.block_height // null),
           certificate_id: (.certificate_id // ""),
           registry_root: ($certificate.registry_root // ""),
-          vote_count: ($votes | length),
+          consensus_v2_vote_counts: ($slot_counts | del(.block)),
+          vote_count: ($slot_counts.block // ($votes | length)),
           votes_with_registry_root: (
-            $votes | map(select((.registry_root // "") != "")) | length
+            $slot_counts.block // ($votes | map(select((.registry_root // "") != "")) | length)
           ),
           votes_with_public_key_hex: (
             $votes
@@ -71,6 +97,7 @@ write_certificate_metrics() {
       total_bytes: (map(.bytes) | add // 0),
       max_bytes: (map(.bytes) | max // 0),
       vote_count: (map(.vote_count) | add // 0),
+      consensus_v2_vote_count: ([.[].consensus_v2_vote_counts[]] | add // 0),
       votes_with_registry_root: (map(.votes_with_registry_root) | add // 0),
       votes_with_public_key_hex: (map(.votes_with_public_key_hex) | add // 0),
       registry_root_bound: (

@@ -133,10 +133,10 @@ theorem consumeInputs_sum
                 · exact hstep a h
 
 theorem buildOutputsAux_sum
-    {ctx : VerificationContext} {existingIds seenOutIds : List ObjectId}
+    {versionFor : ObjectId → Nat} {ctx : VerificationContext} {existingIds seenOutIds : List ObjectId}
     {owner : OwnerId} {nonce asset idx : Nat}
     {outputs : List OwnedOutputSpec} {created : List OwnedObject}
-    (h : buildOutputsAux ctx existingIds owner nonce asset idx seenOutIds outputs = .ok created) :
+    (h : buildOutputsAux versionFor ctx existingIds owner nonce asset idx seenOutIds outputs = .ok created) :
     sumOwnedObjects created = sumOutputs outputs := by
   induction outputs generalizing idx seenOutIds created with
   | nil =>
@@ -151,7 +151,7 @@ theorem buildOutputsAux_sum
       · dsimp only at h
         split at h
         · cases h
-        · cases hrec : buildOutputsAux ctx existingIds owner nonce asset (idx + 1)
+        · cases hrec : buildOutputsAux versionFor ctx existingIds owner nonce asset (idx + 1)
               (ctx.deriveOutputId owner nonce idx spec :: seenOutIds) rest with
           | error e => simp [hrec, bind, Except.bind] at h
           | ok tail =>
@@ -194,7 +194,7 @@ theorem wrapToOwned_conserves
             simp only [hdeb] at h
             cases h
             have hsum := debitAccount_sum hdeb
-            have hlive : liveValue { s with accounts := accts', ownedObjects := s.ownedObjects ++ [{ id := objectId, version := 1, owner := owner, value := amount, asset := asset }] } = liveValue s := by
+            have hlive : liveValue { s with accounts := accts', ownedObjects := s.ownedObjects ++ [{ id := objectId, version := mintVersion s objectId, owner := owner, value := amount, asset := asset }] } = liveValue s := by
               unfold liveValue
               simp only [sumOwnedObjects_append, sumOwnedObjects]
               omega
@@ -223,7 +223,7 @@ theorem applyOwnedTransfer_conserves
         | ok triple =>
           rcases triple with ⟨rem, inputValue, asset⟩
           simp only [hcons] at h
-          cases hbuild : buildOutputsAux ctx (s.ownedObjects.map (·.id)) owner nonce asset 0 [] outputs with
+          cases hbuild : buildOutputsAux (mintVersion s) ctx (s.ownedObjects.map (·.id)) owner nonce asset 0 [] outputs with
           | error e => simp [hbuild] at h
           | ok created0 =>
             simp only [hbuild] at h
@@ -284,7 +284,8 @@ theorem applyOwnedUnwrap_conserves
                   have hlive : liveValue { s with
                       accounts := creditAccount s.accounts toAddr amount,
                       ownedObjects := rem ++ [{ id := ctx.deriveOutputId owner nonce 0 { owner := owner, value := inputValue - (amount + fee), asset := asset },
-                                                version := 1, owner := owner, value := inputValue - (amount + fee), asset := asset }],
+                                                version := mintVersion s (ctx.deriveOutputId owner nonce 0 { owner := owner, value := inputValue - (amount + fee), asset := asset }),
+                                                owner := owner, value := inputValue - (amount + fee), asset := asset }],
                       burnedFees := s.burnedFees + fee } + fee = liveValue s := by
                     unfold liveValue
                     simp only [sumOwnedObjects_append, sumOwnedObjects]

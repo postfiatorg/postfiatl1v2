@@ -1,7 +1,12 @@
 # Master State
 
-Recorded: `2026-11-21`; updated `2026-12-02`. Status: **the one source of truth for what the
-code is and what the network runs.**
+**21 December 2026.** The six `postfiat-testnet-1` validators run `r15`.
+The [operator report](https://github.com/postfiatorg/postfiatl1v2/pull/841)
+identifies [`d288ff67`](https://github.com/postfiatorg/postfiatl1v2/commit/d288ff67cc8d593c1287bb7af4970915d140f8b9)
+as equivalent public source. See [Current State](chain-state-current.md)
+for the restart and [Network Status](network-status.md) for current services.
+
+The release, bridge and B24 records below cover devnet-2 through 2 December.
 
 ## The rule
 
@@ -33,6 +38,8 @@ There is one line of code: `main` in this repository.
     rule above is met again.
 
 ## What the validators run
+
+### Devnet-2 release history
 
 Read on 2026-11-30, 04:23:40–04:24:51 UTC: `status` and `server_info`,
 validators 0–4 through existing local forwards and validator 5 on its own
@@ -365,6 +372,8 @@ documents only). The 111 code branches reduce to 64 distinct lines of work. Each
 it archived. The inventory lists them.
 
 ## Where the bridges run
+
+For the replacement vault and verifier see [testnet-1 bridges](network-status.md#usdc-bridges). The service locations below are historical.
 
 On 21 November 2026 every bridge service was moved to one checkout of `main`, at commit
 `7e67fc292`, one at a time, each followed by a check.

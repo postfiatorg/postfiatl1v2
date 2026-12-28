@@ -1,9 +1,12 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -14,8 +17,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-#[cfg(unix)]
-use std::sync::{Mutex, OnceLock};
 #[cfg(unix)]
 use std::thread::ThreadId;
 
@@ -29,15 +30,19 @@ use postfiat_types::{
 use serde::{Deserialize, Serialize};
 
 pub mod backend_mode;
+#[cfg(feature = "ledger-engine")]
+mod engine_anchor;
 pub mod fastswap_store;
 pub mod integrity;
 mod mempool_file;
+mod prepared_ledger;
 #[cfg(feature = "admission-work-counts")]
 pub use mempool_file::BEFORE_MEMPOOL_MUTATION;
 pub use mempool_file::{
     admission_version_conflict, is_admission_version_conflict, AdmissionMempoolFile,
     AdmissionReceiptFiles,
 };
+pub use prepared_ledger::PreparedLedger;
 pub mod ordered_history;
 pub mod pq_archive;
 pub mod pq_pool;
@@ -130,9 +135,36 @@ pub fn validate_state_file_value_size<T: Serialize + ?Sized>(
     label: &str,
     value: &T,
 ) -> io::Result<()> {
+    #[cfg(feature = "block-work-counts")]
+    if label == "replicated ledger state" {
+        transactional::block_work_counts::ledger_encoded();
+    }
     let mut counter = SerializedSizeCounter::default();
     serde_json::to_writer_pretty(&mut counter, value).map_err(invalid_data)?;
     validate_state_file_lengths(label, counter.bytes, counter.bytes, MAX_STATE_FILE_BYTES)
+}
+
+/// Room kept below [`MAX_STATE_FILE_BYTES`] for the growth of blocks that are
+/// already being built. A block carries at most 1 MiB of transaction payload.
+pub const STATE_GROWTH_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The exact size the whole-file bound of [`PreparedLedger`] is checked
+/// against: the legacy pretty encoding plus its integrity trailer. The value
+/// is counted, never allocated.
+pub fn ledger_state_file_bytes(ledger: &LedgerState) -> io::Result<u64> {
+    let mut counter = SerializedSizeCounter::default();
+    serde_json::to_writer_pretty(&mut counter, ledger).map_err(invalid_data)?;
+    Ok(counter
+        .bytes
+        .saturating_add((FILE_MAC_MARKER.len() + 2 * MAC_BYTES + 2) as u64))
+}
+
+/// Whether a ledger of `state_bytes` has entered the headroom below `limit`,
+/// where only transactions that do not grow the state may still be admitted.
+/// A ledger above the limit itself cannot be proposed at all, so the
+/// headroom is what keeps block production alive.
+pub fn state_growth_headroom_exhausted(state_bytes: u64, limit: u64) -> bool {
+    state_bytes > limit.saturating_sub(STATE_GROWTH_HEADROOM_BYTES.min(limit / 8))
 }
 
 #[derive(Debug, Clone)]
@@ -416,8 +448,10 @@ impl NodeStore {
         }
         self.write_genesis(genesis)?;
         self.write_node_state(node_state)?;
-        self.write_governance(&GovernanceState::new(genesis.validator_count))?;
-        self.write_ledger(&LedgerState::empty())?;
+        self.write_governance(&genesis.initial_governance())?;
+        if genesis.ledger_engine_activation_height.is_none() {
+            self.write_ledger(&LedgerState::empty())?;
+        }
         self.write_receipts(&[])?;
         self.write_blocks(&BlockLog::empty())?;
         self.write_batch_archive(&BatchArchive::empty())?;
@@ -438,13 +472,86 @@ impl NodeStore {
         let bytes = self
             .write_json_with_mac("genesis", json.as_bytes())
             .map_err(invalid_data)?;
-        atomic_write(self.data_dir.join(GENESIS_FILE), bytes)
+        let path = self.data_dir.join(GENESIS_FILE);
+        atomic_write(&path, bytes)?;
+        invalidate_genesis_cache_for_path(&path);
+        Ok(())
     }
 
     pub fn read_genesis(&self) -> io::Result<Genesis> {
-        let raw = self.read_body_with_mac(&self.data_dir.join(GENESIS_FILE), "genesis")?;
-        Genesis::from_json(&raw)
-            .map_err(|error| parse_error(&self.data_dir.join(GENESIS_FILE), "genesis", error))
+        self.read_genesis_arc().map(|genesis| (*genesis).clone())
+    }
+
+    pub fn read_genesis_arc(&self) -> io::Result<Arc<Genesis>> {
+        let path = self.data_dir.join(GENESIS_FILE);
+        if self.allow_legacy_migration || !cfg!(unix) {
+            let raw = self.read_body_with_mac(&path, "genesis")?;
+            let genesis =
+                Genesis::from_json(&raw).map_err(|error| parse_error(&path, "genesis", error))?;
+            invalidate_genesis_cache_for_path(&path);
+            return Ok(Arc::new(genesis));
+        }
+
+        let key_tag = self
+            .integrity_key
+            .mac(b"postfiat.storage.genesis-cache-key.v1", b"");
+        if let Ok(stamp) = genesis_file_stamp(&path) {
+            if let Ok(cache) = genesis_cache().lock() {
+                if let Some(entry) = cache
+                    .iter()
+                    .find(|entry| entry.stamp == stamp && entry.key_tag == key_tag)
+                {
+                    #[cfg(test)]
+                    GENESIS_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Arc::clone(&entry.genesis));
+                }
+            }
+        }
+
+        #[cfg(test)]
+        GENESIS_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+
+        let (raw, stamp) = match read_text_with_verified_genesis_stamp(&path, "genesis") {
+            Ok(result) => result,
+            Err(error) => {
+                invalidate_genesis_cache_for_path(&path);
+                return Err(error);
+            }
+        };
+        let body = match self.verify_file_body(&path, "genesis", raw) {
+            Ok(body) => body,
+            Err(error) => {
+                invalidate_genesis_cache_for_path(&path);
+                return Err(error);
+            }
+        };
+        let genesis = match Genesis::from_json(&body) {
+            Ok(genesis) => Arc::new(genesis),
+            Err(error) => {
+                invalidate_genesis_cache_for_path(&path);
+                return Err(parse_error(&path, "genesis", error));
+            }
+        };
+
+        if let Some(stamp) = stamp {
+            if let Ok(mut cache) = genesis_cache().lock() {
+                cache.retain(|entry| {
+                    !(entry.stamp.canonical_path == stamp.canonical_path
+                        && entry.key_tag == key_tag)
+                });
+                cache.push(CachedGenesisEntry {
+                    raw_path: path,
+                    stamp,
+                    key_tag,
+                    genesis: Arc::clone(&genesis),
+                });
+                while cache.len() > GENESIS_CACHE_MAX_ENTRIES {
+                    cache.remove(0);
+                }
+            }
+        }
+
+        Ok(genesis)
     }
 
     pub fn write_governance(&self, governance: &GovernanceState) -> io::Result<()> {
@@ -478,11 +585,46 @@ impl NodeStore {
             .map_err(|error| parse_error(&self.data_dir.join(NODE_STATE_FILE), "node state", error))
     }
 
+    #[cfg(feature = "ledger-engine")]
+    pub fn require_engine_writer(&self) -> io::Result<()> {
+        self.ensure_writable()
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    pub fn ledger_engine_seal_key(&self) -> [u8; 32] {
+        let mac = self
+            .integrity_key
+            .mac(b"postfiat.ledger-engine.local-seal.v1", b"");
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(&mac[..32]);
+        key
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    fn engine_parent(&self) -> io::Result<Option<Arc<LedgerState>>> {
+        if !self.data_dir.join(GENESIS_FILE).try_exists()? {
+            return Ok(None);
+        }
+        let genesis = self.read_genesis_arc()?;
+        if genesis.ledger_engine_activation_height.is_none() {
+            return Ok(None);
+        }
+        self.transactional_store()?.meta()?;
+        let read = ENGINE_LEDGER_READER
+            .get()
+            .ok_or_else(|| io::Error::other("engine interpreter is not installed"))?;
+        read(self, &genesis).map(Some)
+    }
+
     pub fn write_ledger(&self, ledger: &LedgerState) -> io::Result<()> {
         self.write_json(self.data_dir.join(LEDGER_FILE), ledger)
     }
 
     pub fn read_ledger(&self) -> io::Result<LedgerState> {
+        #[cfg(feature = "ledger-engine")]
+        if let Some(ledger) = self.engine_parent()? {
+            return Ok(Arc::unwrap_or_clone(ledger));
+        }
         if self.transactional_storage_active()? {
             return self
                 .transactional_store()?
@@ -490,6 +632,23 @@ impl NodeStore {
                 .ok_or_else(|| missing_transactional_state("ledger"));
         }
         self.read_json(self.data_dir.join(LEDGER_FILE))
+    }
+
+    /// An immutable finalized base for block execution. Callers replay their
+    /// speculative journal on a private copy before modifying the ledger.
+    pub fn read_block_ledger(&self) -> io::Result<Arc<LedgerState>> {
+        #[cfg(feature = "ledger-engine")]
+        if let Some(ledger) = self.engine_parent()? {
+            return Ok(ledger);
+        }
+        if self.transactional_storage_active()? {
+            return self
+                .transactional_store()?
+                .shared_ledger()?
+                .ok_or_else(|| missing_transactional_state("ledger"));
+        }
+        self.read_json(self.data_dir.join(LEDGER_FILE))
+            .map(Arc::new)
     }
 
     pub fn write_shielded(&self, shielded: &ShieldedState) -> io::Result<()> {
@@ -926,6 +1085,8 @@ impl NodeStore {
         let lock = acquire_mutation_lock(&self.data_dir, ORDERED_COMMIT_MUTATION_LOCK_FILE)?;
         #[cfg(unix)]
         let lock = track_ordered_commit_owner(lock);
+        #[cfg(debug_assertions)]
+        let lock = lock_order::note_commit_lock(lock, &self.data_dir);
         Ok(lock)
     }
 
@@ -934,13 +1095,15 @@ impl NodeStore {
             .mac(file_mac_domain(label).as_bytes(), body)
     }
 
-    fn jsonl_mac(&self, payload: &[u8]) -> [u8; MAC_BYTES] {
+    fn jsonl_mac(&self, chain: &str, payload: &[u8]) -> [u8; MAC_BYTES] {
         // Single fixed domain: the chain input (previous MAC || 0x00 ||
         // canonical payload) already binds every record to its position and
         // contents, so a per-label domain is unnecessary — and keeping the
         // label out of the MAC removes any write/read label drift.
-        self.integrity_key
-            .mac(b"postfiat.storage.jsonl-record.v1", payload)
+        self.integrity_key.mac_slices(
+            b"postfiat.storage.jsonl-record.v1",
+            &[chain.as_bytes(), &[0], payload],
+        )
     }
 
     /// Serialize `value` and append the keyed integrity trailer; see the
@@ -955,20 +1118,24 @@ impl NodeStore {
         body: &[u8],
         max_bytes: u64,
     ) -> io::Result<Vec<u8>> {
+        self.seal_json(label, body.to_vec(), max_bytes)
+    }
+
+    // Retain the serialization buffer for large state files such as the ordered-history bitmap.
+    fn seal_json(&self, label: &str, mut bytes: Vec<u8>, max_bytes: u64) -> io::Result<Vec<u8>> {
         // Canonical form: exactly one newline between body and trailer, and
         // the MAC always covers the body *without* that trailing newline so
         // the verify side can be unambiguous.
-        let stripped_body = strip_trailing_newlines(body);
+        let stripped_body = strip_trailing_newlines(&bytes);
         validate_state_file_lengths(
             "state",
-            body.len() as u64,
+            bytes.len() as u64,
             stripped_body.len() as u64,
             max_bytes,
         )?;
         let mac = self.file_mac(label, stripped_body);
-        let mut bytes =
-            Vec::with_capacity(stripped_body.len() + 1 + FILE_MAC_MARKER.len() + MAC_BYTES * 2 + 1);
-        bytes.extend_from_slice(stripped_body);
+        bytes.truncate(stripped_body.len());
+        bytes.reserve(2 + FILE_MAC_MARKER.len() + MAC_BYTES * 2);
         bytes.push(b'\n');
         bytes.extend_from_slice(FILE_MAC_MARKER.as_bytes());
         bytes.extend_from_slice(to_hex(&mac).as_bytes());
@@ -984,7 +1151,7 @@ impl NodeStore {
         self.verify_file_body(path, label, raw)
     }
 
-    fn verify_file_body(&self, path: &Path, label: &str, raw: String) -> io::Result<String> {
+    fn verify_file_body(&self, path: &Path, label: &str, mut raw: String) -> io::Result<String> {
         match split_mac_trailer(&raw) {
             Some((body, tag_hex)) => {
                 let tag = from_hex(tag_hex).ok_or_else(|| {
@@ -1003,7 +1170,8 @@ impl NodeStore {
                         ),
                     ));
                 }
-                Ok(body.to_owned())
+                raw.truncate(body.len());
+                Ok(raw)
             }
             None => {
                 if !self.allow_legacy_migration {
@@ -1042,12 +1210,8 @@ impl NodeStore {
         check: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
         self.ensure_writable()?;
-        let json = serde_json::to_string_pretty(value).map_err(invalid_data)?;
-        let bytes = self.write_bounded_json_with_mac(
-            "state file",
-            json.as_bytes(),
-            state_file_max_bytes(&path),
-        )?;
+        let json = serde_json::to_vec_pretty(value).map_err(invalid_data)?;
+        let bytes = self.seal_json("state file", json, state_file_max_bytes(&path))?;
         atomic_write_checked(path, bytes, check)
     }
 
@@ -1066,6 +1230,7 @@ impl NodeStore {
         path: PathBuf,
         value: &T,
     ) -> io::Result<()> {
+        let record_limit = self.jsonl_record_limit(&path);
         self.ensure_writable()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -1076,11 +1241,7 @@ impl NodeStore {
             .jsonl_append_calls
             .fetch_add(1, Ordering::Relaxed);
         let payload = serde_json::to_vec(value).map_err(invalid_data)?;
-        enforce_serialized_size(
-            "JSONL record",
-            payload.len() as u64,
-            MAX_JSONL_RECORD_BYTES as u64,
-        )?;
+        enforce_serialized_size("JSONL record", payload.len() as u64, record_limit as u64)?;
         let on_disk_len = match fs::metadata(&path) {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
@@ -1094,7 +1255,7 @@ impl NodeStore {
             self.verify_jsonl_prefix_against_tail(&path, &tail)?;
         }
         enforce_serialized_size("JSONL append file", tail.byte_offset, MAX_JSONL_FILE_BYTES)?;
-        let envelope = self.jsonl_envelope(&tail.chain, payload);
+        let envelope = self.jsonl_envelope(&tail.chain, payload)?;
         let envelope_json = serde_json::to_string(&envelope).map_err(invalid_data)?;
         let new_len = tail
             .byte_offset
@@ -1123,23 +1284,32 @@ impl NodeStore {
         Ok(())
     }
 
-    fn jsonl_envelope(&self, chain: &str, payload: Vec<u8>) -> JsonlEnvelope {
+    fn jsonl_record_limit(&self, path: &Path) -> usize {
+        if cfg!(feature = "new-devnet-accounts")
+            && path
+                .file_name()
+                .is_some_and(|name| name == BLOCKS_APPEND_FILE)
+            && self
+                .read_genesis()
+                .is_ok_and(|g| g.validator_profile.is_some())
+        {
+            return postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES;
+        }
+        MAX_JSONL_RECORD_BYTES
+    }
+
+    fn jsonl_envelope(&self, chain: &str, payload: Vec<u8>) -> io::Result<JsonlEnvelope> {
         // The MAC covers the canonical payload (round-tripped through
         // `serde_json::Value`) so verification does not depend on the struct
         // field order of whatever type was appended.
-        let record: serde_json::Value =
-            serde_json::from_slice(&payload).expect("payload is valid JSON");
-        let canonical = serde_json::to_vec(&record).expect("value is valid JSON");
-        let mut mac_input = Vec::with_capacity(chain.len() + 1 + canonical.len());
-        mac_input.extend_from_slice(chain.as_bytes());
-        mac_input.push(0);
-        mac_input.extend_from_slice(&canonical);
-        JsonlEnvelope {
+        let record: serde_json::Value = serde_json::from_slice(&payload).map_err(invalid_data)?;
+        let canonical = serde_json::to_vec(&record).map_err(invalid_data)?;
+        Ok(JsonlEnvelope {
             pftmac: JSONL_ENVELOPE_KIND.to_owned(),
             chain: chain.to_owned(),
             record,
-            mac: to_hex(&self.jsonl_mac(&mac_input)),
-        }
+            mac: to_hex(&self.jsonl_mac(chain, &canonical)),
+        })
     }
 
     /// Verify the keyed chain of an append file and return the accepted
@@ -1285,6 +1455,7 @@ impl NodeStore {
         path: &Path,
         label: &str,
     ) -> io::Result<Vec<T>> {
+        let record_limit = self.jsonl_record_limit(path);
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1327,19 +1498,19 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
             line_index = line_index.saturating_add(1);
-            if line.len() > MAX_JSONL_RECORD_BYTES.saturating_add(1) {
+            if line.len() > record_limit.saturating_add(1) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
                         "{label} `{}` line {line_index} exceeds {} bytes",
                         path.display(),
-                        MAX_JSONL_RECORD_BYTES
+                        record_limit
                     ),
                 ));
             }
@@ -1453,7 +1624,7 @@ impl NodeStore {
             let mut rewrite_chain = JSONL_CHAIN_GENESIS.to_owned();
             let mut rewrite_previous_chain = JSONL_CHAIN_GENESIS.to_owned();
             for payload in &raw_lines {
-                let envelope = self.jsonl_envelope(&rewrite_chain, payload.clone());
+                let envelope = self.jsonl_envelope(&rewrite_chain, payload.clone())?;
                 rewrite_previous_chain = rewrite_chain;
                 rewrite_chain = envelope.mac.clone();
                 body.extend_from_slice(
@@ -1521,10 +1692,6 @@ impl NodeStore {
             ));
         }
         let payload = serde_json::to_vec(&envelope.record).map_err(invalid_data)?;
-        let mut mac_input = Vec::with_capacity(expected_chain.len() + 1 + payload.len());
-        mac_input.extend_from_slice(expected_chain.as_bytes());
-        mac_input.push(0);
-        mac_input.extend_from_slice(&payload);
         let tag = from_hex(&envelope.mac).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1535,7 +1702,7 @@ impl NodeStore {
                 ),
             )
         })?;
-        if !macs_equal(&self.jsonl_mac(&mac_input), &tag) {
+        if !macs_equal(&self.jsonl_mac(expected_chain, &payload), &tag) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1629,19 +1796,16 @@ impl NodeStore {
             return Ok(JsonlTail::from_head(&head));
         }
 
+        let record_limit = self.jsonl_record_limit(path);
         let suffix_len = len.saturating_sub(head.byte_offset);
-        enforce_serialized_size(
-            "JSONL crash suffix",
-            suffix_len,
-            MAX_JSONL_RECORD_BYTES as u64 + 1,
-        )?;
+        enforce_serialized_size("JSONL crash suffix", suffix_len, record_limit as u64 + 1)?;
         let mut open_options = OpenOptions::new();
         open_options.read(true).write(!self.read_only);
         let mut file = open_options.open(path)?;
         file.seek(SeekFrom::Start(head.byte_offset))?;
         let mut suffix = Vec::with_capacity(suffix_len as usize);
         (&mut file)
-            .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+            .take(record_limit as u64 + 2)
             .read_to_end(&mut suffix)?;
         self.work_counters
             .crash_suffix_bytes_read
@@ -1707,6 +1871,7 @@ impl NodeStore {
     }
 
     fn read_jsonl_tail_full_v1(&self, path: &Path) -> io::Result<JsonlTail> {
+        let record_limit = self.jsonl_record_limit(path);
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -1719,7 +1884,7 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
@@ -1796,6 +1961,7 @@ impl NodeStore {
         if tail.byte_offset == 0 {
             return Ok(());
         }
+        let record_limit = self.jsonl_record_limit(path);
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -1808,12 +1974,12 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
-            if line.len() > MAX_JSONL_RECORD_BYTES.saturating_add(1) || !line.ends_with(b"\n") {
+            if line.len() > record_limit.saturating_add(1) || !line.ends_with(b"\n") {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -2171,6 +2337,25 @@ impl NodeStore {
         ))
     }
 
+    /// Repairs any uncommitted crash suffix (an extra synced record beyond its
+    /// `.head` checkpoint or an unterminated torn tail) on the four legacy
+    /// append logs so journal-recovery readers see an authenticated tail.
+    pub fn repair_jsonl_crash_tails(&self) -> io::Result<()> {
+        self.ensure_writable()?;
+        for file_name in [
+            RECEIPTS_APPEND_FILE,
+            ORDERED_BATCHES_APPEND_FILE,
+            BATCH_ARCHIVE_APPEND_FILE,
+            BLOCKS_APPEND_FILE,
+        ] {
+            let path = self.data_dir.join(file_name);
+            if path.exists() {
+                let _ = self.read_jsonl_tail(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn bind_jsonl_checkpoints_to_chain_tip(
         &self,
         tip: &ChainTipState,
@@ -2494,6 +2679,8 @@ fn is_ordered_commit_held_by_current_thread(file: &File) -> bool {
 pub struct StorageMutationLock {
     #[cfg(unix)]
     ordered_commit_owner_key: Option<(u64, u64)>,
+    #[cfg(debug_assertions)]
+    commit_lock_dir: Option<lock_order::HeldCommitLock>,
     _file: File,
 }
 
@@ -2502,8 +2689,90 @@ impl StorageMutationLock {
         Self {
             #[cfg(unix)]
             ordered_commit_owner_key: None,
+            #[cfg(debug_assertions)]
+            commit_lock_dir: None,
             _file: file,
         }
+    }
+}
+
+/// Debug-build check of the canonical lock order: the redb writer lease
+/// (`NodeStore::transactional_store_lease`) before `.ordered-commit.lock`.
+///
+/// A thread that holds the commit lock of a data directory and then opens
+/// that directory's redb writer (rather than reusing a handle its process
+/// already holds) waits on the sibling service while the sibling waits on the
+/// commit lock; the loser fails with `storage_writer_busy` at the lease
+/// deadline. Debug builds panic at the open, so tests catch every such path.
+#[cfg(debug_assertions)]
+pub(crate) mod lock_order {
+    use super::StorageMutationLock;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static HELD: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn key(dir: &Path) -> PathBuf {
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    /// Removes its directory from this thread's held set when the lock drops.
+    /// The held set is per thread, so the lock must drop on the thread that
+    /// took it; a move to another thread panics at the drop.
+    #[derive(Debug)]
+    pub(crate) struct HeldCommitLock(PathBuf, std::thread::ThreadId);
+
+    impl Drop for HeldCommitLock {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                assert_eq!(
+                    std::thread::current().id(),
+                    self.1,
+                    "`.ordered-commit.lock` of `{}` dropped on another thread than the one that took it",
+                    self.0.display()
+                );
+            }
+            HELD.with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some(index) = held.iter().rposition(|dir| *dir == self.0) {
+                    held.remove(index);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn note_commit_lock(
+        mut lock: StorageMutationLock,
+        data_dir: &Path,
+    ) -> StorageMutationLock {
+        let dir = key(data_dir);
+        HELD.with(|held| held.borrow_mut().push(dir.clone()));
+        lock.commit_lock_dir = Some(HeldCommitLock(dir, std::thread::current().id()));
+        lock
+    }
+
+    pub(crate) fn holds_commit_lock(data_dir: &Path) -> bool {
+        let dir = key(data_dir);
+        HELD.with(|held| held.borrow().contains(&dir))
+    }
+
+    /// Panics when this thread holds `data_dir`'s commit lock while it opens
+    /// a writer lease that no caller in this process holds yet.
+    ///
+    /// The rule is "an open that can wait on the other process", not "this
+    /// thread holds the lease": when any thread of this process already holds
+    /// the shared handle, the open reuses it without waiting, so the check
+    /// does not fire even if this thread itself took no lease first.
+    pub(crate) fn assert_lease_before_commit_lock(data_dir: &Path) {
+        assert!(
+            !holds_commit_lock(data_dir),
+            "lock order violation: opened the redb writer lease of `{}` while holding \
+             `.ordered-commit.lock`; take NodeStore::transactional_store_lease() before \
+             NodeStore::lock_ordered_commit()",
+            data_dir.display()
+        );
     }
 }
 
@@ -2820,6 +3089,25 @@ fn parse_error(
 
 pub fn atomic_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     atomic_write_checked(path, contents, |_| Ok(()))
+}
+
+/// Atomic replacement for rebuildable caches only. Neither the contents
+/// nor the directory entry is guaranteed to survive a crash.
+pub fn atomic_write_nosync(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp, mut file) = create_atomic_temp_file(path)?;
+    let result = file
+        .write_all(contents.as_ref())
+        .and_then(|()| file.flush());
+    drop(file);
+    result
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 pub fn atomic_write_checked(
@@ -3331,7 +3619,9 @@ mod tests {
                     "tesSUCCESS",
                 ))
                 .expect("serialize receipt");
-                let envelope = store.jsonl_envelope(&chain, payload);
+                let envelope = store
+                    .jsonl_envelope(&chain, payload)
+                    .expect("build jsonl envelope");
                 previous_chain = std::mem::replace(&mut chain, envelope.mac.clone());
                 body.extend_from_slice(
                     serde_json::to_string(&envelope)
@@ -3470,7 +3760,9 @@ mod tests {
         .expect("parse checkpoint");
         let payload = serde_json::to_vec(&sample_receipt("tx-crash-2", "tesSUCCESS"))
             .expect("serialize receipt");
-        let envelope = store.jsonl_envelope(&head.chain, payload);
+        let envelope = store
+            .jsonl_envelope(&head.chain, payload)
+            .expect("build jsonl envelope");
         let mut file = OpenOptions::new()
             .append(true)
             .open(&path)
@@ -3850,6 +4142,7 @@ mod tests {
             format!("tx-{index}"),
             SignedTransfer {
                 unsigned: UnsignedTransfer {
+                    everyday_intent: None,
                     chain_id: "postfiat-local".to_string(),
                     genesis_hash: "a".repeat(96),
                     protocol_version: 1,
@@ -3861,6 +4154,7 @@ mod tests {
                     amount: 1,
                     fee: 1,
                     sequence: 1,
+                    orchard_deposit_binding: None,
                 },
                 algorithm_id: "ML-DSA-65".to_string(),
                 public_key_hex: "00".to_string(),
@@ -3895,7 +4189,7 @@ mod tests {
                     validators: Vec::new(),
                     quorum: 0,
                     registry_root: String::new(),
-                    votes: Vec::new(),
+                    votes: Vec::new().into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: block_hash.to_string(),
@@ -4649,6 +4943,88 @@ mod tests {
 
         fs::remove_dir_all(dir).expect("cleanup");
     }
+
+    #[test]
+    fn read_genesis_cache_hits_and_invalidates_on_tamper_write_and_key_change() {
+        let dir = unique_test_dir("postfiat-storage-genesis-cache-test");
+        let store = NodeStore::new(&dir);
+        let genesis = Genesis::new("postfiat-genesis-cache-v1");
+        let state = NodeState::initialized("validator-0");
+        store.init(&genesis, &state).expect("init store");
+
+        let hits_before = GENESIS_CACHE_HITS.load(Ordering::Relaxed);
+        let misses_before = GENESIS_CACHE_MISSES.load(Ordering::Relaxed);
+        let first = store.read_genesis_arc().expect("first read");
+        assert_eq!(*first, genesis);
+        assert!(
+            GENESIS_CACHE_MISSES.load(Ordering::Relaxed) > misses_before,
+            "cold read must miss genesis cache"
+        );
+
+        let hits_after_first = GENESIS_CACHE_HITS.load(Ordering::Relaxed);
+        let second = store.read_genesis_arc().expect("second read");
+        assert_eq!(*second, genesis);
+        if cfg!(unix) {
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "warm read_genesis_arc must return the cached Arc on Unix"
+            );
+            assert!(
+                GENESIS_CACHE_HITS.load(Ordering::Relaxed) > hits_after_first,
+                "second read must hit genesis cache on Unix"
+            );
+            assert_eq!(store.read_genesis().expect("third read"), genesis);
+            assert!(GENESIS_CACHE_HITS.load(Ordering::Relaxed) > hits_before + 1);
+        } else {
+            assert_eq!(GENESIS_CACHE_HITS.load(Ordering::Relaxed), hits_after_first);
+            assert_eq!(store.read_genesis().expect("third read"), genesis);
+        }
+
+        // Tampering with the genesis file (and its MAC trailer) must invalidate
+        // the cache immediately and must not cache the error.
+        let genesis_path = dir.join(GENESIS_FILE);
+        let valid_bytes = fs::read(&genesis_path).expect("read valid genesis bytes");
+        let mut tampered_mac = valid_bytes.clone();
+        // Flip the last hex digit before trailing newline in the MAC trailer.
+        let flip_idx = tampered_mac.len().saturating_sub(2);
+        tampered_mac[flip_idx] = if tampered_mac[flip_idx] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        atomic_write(&genesis_path, tampered_mac).expect("write tampered mac");
+        for _ in 0..2 {
+            let err = store
+                .read_genesis()
+                .expect_err("tampered genesis MAC must fail");
+            assert!(err.to_string().contains("integrity MAC mismatch"), "{err}");
+        }
+
+        // Restoring the valid bytes must succeed again.
+        atomic_write(&genesis_path, valid_bytes).expect("restore valid genesis");
+        assert_eq!(store.read_genesis().expect("restored genesis"), genesis);
+
+        // Opening the same directory with a different integrity key must NOT
+        // hit the original key's cache entry and must fail MAC verification.
+        let other_key_path = dir.join("other-integrity.key");
+        let other_store = NodeStore::try_new_with_integrity_key(&dir, &other_key_path)
+            .expect("open store with alternate integrity key");
+        let err = other_store
+            .read_genesis()
+            .expect_err("different integrity key must not reuse cached genesis");
+        assert!(err.to_string().contains("integrity MAC mismatch"), "{err}");
+
+        // Overwriting genesis via write_genesis must invalidate the cache.
+        let updated = Genesis::new("postfiat-genesis-cache-v2");
+        store
+            .write_genesis(&updated)
+            .expect("write updated genesis");
+        let read_updated = store.read_genesis_arc().expect("read updated genesis");
+        assert_eq!(*read_updated, updated);
+        assert!(!Arc::ptr_eq(&first, &read_updated));
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
 }
 
 #[cfg(test)]
@@ -4685,4 +5061,174 @@ std::thread_local! { static WORK_COUNT: std::cell::Cell<u64> = const { std::cell
 #[cfg(feature = "admission-work-counts")]
 pub fn take_mempool_reads() -> u64 {
     WORK_COUNT.with(|n| n.replace(0))
+}
+
+const GENESIS_CACHE_MAX_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GenesisFileIdentity {
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GenesisFileStamp {
+    canonical_path: PathBuf,
+    identity: GenesisFileIdentity,
+}
+
+struct CachedGenesisEntry {
+    raw_path: PathBuf,
+    stamp: GenesisFileStamp,
+    key_tag: [u8; MAC_BYTES],
+    genesis: Arc<Genesis>,
+}
+
+static GENESIS_CACHE: OnceLock<Mutex<Vec<CachedGenesisEntry>>> = OnceLock::new();
+
+#[cfg(test)]
+static GENESIS_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static GENESIS_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn genesis_cache() -> &'static Mutex<Vec<CachedGenesisEntry>> {
+    GENESIS_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(unix)]
+fn genesis_identity_from_metadata(meta: &fs::Metadata) -> GenesisFileIdentity {
+    GenesisFileIdentity {
+        len: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
+fn genesis_file_stamp(path: &Path) -> io::Result<GenesisFileStamp> {
+    #[cfg(unix)]
+    {
+        let meta = fs::metadata(path)?;
+        let canonical_path = fs::canonicalize(path)?;
+        Ok(GenesisFileStamp {
+            canonical_path,
+            identity: genesis_identity_from_metadata(&meta),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "genesis stat-keyed cache requires Unix file identity",
+        ))
+    }
+}
+
+/// Read `path` from a single open file descriptor and bind its Unix `fstat`
+/// identity to the exact bytes read, verifying that the handle did not change
+/// during the read and that `path` still resolves to the same file object.
+/// Retries once on concurrent replacement and fails closed if still changing.
+fn read_text_with_verified_genesis_stamp(
+    path: &Path,
+    label: &str,
+) -> io::Result<(String, Option<GenesisFileStamp>)> {
+    #[cfg(not(unix))]
+    {
+        return Ok((read_text(path, label)?, None));
+    }
+    #[cfg(unix)]
+    {
+        for attempt in 0..2 {
+            let file = File::open(path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("failed to open {label} `{}`: {error}", path.display()),
+                )
+            })?;
+            let meta_before = file.metadata()?;
+            enforce_serialized_size(label, meta_before.len(), state_file_max_bytes(path))?;
+            let id_before = genesis_identity_from_metadata(&meta_before);
+
+            let mut raw = String::new();
+            BufReader::new(&file)
+                .read_to_string(&mut raw)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("failed to read {label} `{}`: {error}", path.display()),
+                    )
+                })?;
+
+            let meta_after = file.metadata()?;
+            let id_after = genesis_identity_from_metadata(&meta_after);
+            let path_stable = id_before == id_after
+                && fs::metadata(path).ok().is_some_and(|path_meta| {
+                    genesis_identity_from_metadata(&path_meta) == id_after
+                });
+            if path_stable {
+                let canonical_path = fs::canonicalize(path)?;
+                if fs::metadata(&canonical_path)
+                    .ok()
+                    .is_some_and(|canon_meta| {
+                        genesis_identity_from_metadata(&canon_meta) == id_after
+                    })
+                {
+                    return Ok((
+                        raw,
+                        Some(GenesisFileStamp {
+                            canonical_path,
+                            identity: id_after,
+                        }),
+                    ));
+                }
+            }
+            if attempt == 0 {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{label} `{}` changed concurrently during read",
+                    path.display()
+                ),
+            ));
+        }
+        unreachable!("loop returns on attempt 0 or 1")
+    }
+}
+
+fn invalidate_genesis_cache_for_path(path: &Path) {
+    let canonical = fs::canonicalize(path).ok();
+    if let Ok(mut cache) = genesis_cache().lock() {
+        cache.retain(|entry| {
+            entry.raw_path != path
+                && canonical
+                    .as_ref()
+                    .is_none_or(|canonical_path| entry.stamp.canonical_path != *canonical_path)
+        });
+    }
+}
+
+#[cfg(feature = "ledger-engine")]
+type EngineLedgerReader = fn(&NodeStore, &Genesis) -> io::Result<Arc<LedgerState>>;
+#[cfg(feature = "ledger-engine")]
+static ENGINE_LEDGER_READER: std::sync::OnceLock<EngineLedgerReader> = std::sync::OnceLock::new();
+#[cfg(feature = "ledger-engine")]
+pub fn install_engine_ledger_reader(reader: EngineLedgerReader) {
+    let _ = ENGINE_LEDGER_READER.set(reader);
 }

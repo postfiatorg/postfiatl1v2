@@ -291,10 +291,11 @@ def compute_key_binding_preimage(
     key_id: bytes,
     created_at_unix_ms: int,
     key_epoch: int,
+    sender_key_epoch: int = 0,
 ) -> bytes:
     chain_b = chain_id.encode("utf-8")
     acct_b = account.encode("utf-8")
-    return (
+    preimage = (
         DOMAIN_MESSAGE_KEY_BIND
         + b"\x00"
         + struct.pack(">I", len(chain_b))
@@ -305,6 +306,9 @@ def compute_key_binding_preimage(
         + key_id
         + struct.pack(">QI", created_at_unix_ms, key_epoch)
     )
+    if sender_key_epoch > 0:
+        preimage += struct.pack(">Q", sender_key_epoch)
+    return preimage
 
 
 def compute_nft_migrated_serial(source_chain: str, nftoken_id: str) -> int:
@@ -518,6 +522,35 @@ def enc_xwing_encryption_header(
     return b"".join(parts)
 
 
+def enc_message_key_binding(
+    *,
+    chain_id: str,
+    account: str,
+    xwing_public_key: bytes,
+    key_id: bytes,
+    created_at_unix_ms: int,
+    key_epoch: int,
+    signature_algorithm: int,
+    account_pubkey: bytes,
+    signature: bytes,
+    sender_key_epoch: int = 0,
+) -> bytes:
+    return b"".join(
+        [
+            pb_string(1, chain_id),
+            pb_string(2, account),
+            pb_bytes(3, xwing_public_key),
+            pb_bytes(4, key_id),
+            pb_varint(5, created_at_unix_ms),
+            pb_varint(6, key_epoch),
+            pb_varint(7, signature_algorithm),
+            pb_bytes(8, account_pubkey),
+            pb_bytes(9, signature),
+            pb_varint(10, sender_key_epoch),
+        ]
+    )
+
+
 def enc_message_header(
     *,
     protocol_version: int,
@@ -536,6 +569,7 @@ def enc_message_header(
     reply_to_cid: bytes = b"",
     payment_ref: bytes = b"",
     x402_receipt: bytes = b"",
+    sender_key_epoch: int = 0,
 ) -> bytes:
     return b"".join(
         [
@@ -555,6 +589,7 @@ def enc_message_header(
             pb_msg(14, reply_to_cid),
             pb_msg(15, payment_ref),
             pb_msg(16, x402_receipt),
+            pb_varint(17, sender_key_epoch),
         ]
     )
 
@@ -1405,6 +1440,59 @@ def build_canonical_vectors() -> dict[str, dict[str, Any]]:
         ]
     )
 
+    # --- V10: Option D ML-DSA-87 Envelope + MessageKeyBinding (pf<64-hex>, sender_key_epoch=1) ---
+    option_d_sender_acct = "pf" + ("0d" * 32)
+    v10_body = enc_text_message(
+        "Hello Post Fiat Option D ML-DSA-87!",
+        "text/plain",
+    )
+    v10_header = enc_message_header(
+        protocol_version=1,
+        chain_id=chain_id,
+        schema_name="pf.message.text.v1",
+        schema_id=100,
+        kind=4,  # CONTENT_KIND_CHAT
+        visibility=1,  # VISIBILITY_PUBLIC
+        body_encoding=1,  # BODY_ENCODING_PROTOBUF
+        cipher_suite=1,  # CIPHER_SUITE_NONE
+        sender_account=option_d_sender_acct,
+        created_at_unix_ms=1764202000000,
+        thread_id="thread-option-d-001",
+        sender_key_epoch=1,
+    )
+    v10_preimage = envelope_signing_preimage(1, v10_header, b"", v10_body)
+    v10_envelope = enc_envelope(
+        version=1,
+        header_bytes=v10_header,
+        encryption_header_bytes=b"",
+        body_bytes=v10_body,
+        signature_algorithm=2,  # SIGNATURE_ALGORITHM_ML_DSA_87
+        sender_pubkey=fixture_pk,
+        signature=fixture_sig,
+    )
+    v10_cid_bin, v10_cid_b32 = cidv1_raw_from_bytes(v10_envelope)
+    v10_kb_preimage = compute_key_binding_preimage(
+        chain_id=chain_id,
+        account=option_d_sender_acct,
+        xwing_public_key=recip_xwing_pk_fixture,
+        key_id=recip_key_id,
+        created_at_unix_ms=1764202000000,
+        key_epoch=1,
+        sender_key_epoch=1,
+    )
+    v10_key_binding = enc_message_key_binding(
+        chain_id=chain_id,
+        account=option_d_sender_acct,
+        xwing_public_key=recip_xwing_pk_fixture,
+        key_id=recip_key_id,
+        created_at_unix_ms=1764202000000,
+        key_epoch=1,
+        signature_algorithm=2,  # SIGNATURE_ALGORITHM_ML_DSA_87
+        account_pubkey=fixture_pk,
+        signature=fixture_sig,
+        sender_key_epoch=1,
+    )
+
     return {
         "V1_POINTER_V5_PUBLIC_TEXT": {
             "proto_type": "postfiat.message.v1.Pointer",
@@ -1499,6 +1587,21 @@ def build_canonical_vectors() -> dict[str, dict[str, Any]]:
             "ruling_proto_type": "postfiat.governance.v1.RulingAnchor",
             "ruling_hex": v9_ruling.hex(),
         },
+        "V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING": {
+            "proto_type": "postfiat.message.v1.Envelope",
+            "sender_account": option_d_sender_acct,
+            "sender_key_epoch": 1,
+            "signature_algorithm": 2,
+            "header_hex": v10_header.hex(),
+            "body_hex": v10_body.hex(),
+            "signing_preimage_sha256_hex": sha256(v10_preimage).hex(),
+            "envelope_hex": v10_envelope.hex(),
+            "cid_bin_hex": v10_cid_bin.hex(),
+            "cid_multibase": v10_cid_b32,
+            "key_binding_proto_type": "postfiat.message.v1.MessageKeyBinding",
+            "key_binding_preimage_sha256_hex": sha256(v10_kb_preimage).hex(),
+            "key_binding_hex": v10_key_binding.hex(),
+        },
     }
 
 
@@ -1539,7 +1642,7 @@ PROTO_MESSAGE_FIELDS: dict[str, tuple[str, ...]] = {
     "postfiat.message.v1.MessageKeyBinding": (
         "1 string chain_id", "2 string account", "3 bytes xwing_public_key", "4 bytes key_id",
         "5 uint64 created_at_unix_ms", "6 uint32 key_epoch", "7 SignatureAlgorithm signature_algorithm",
-        "8 bytes account_pubkey", "9 bytes signature",
+        "8 bytes account_pubkey", "9 bytes signature", "10 uint64 sender_key_epoch",
     ),
     "postfiat.message.v1.FastPayPaymentRef": (
         "1 PaymentLane lane", "2 string chain_id", "3 bytes order_hash", "4 bytes certificate_digest",
@@ -1565,7 +1668,7 @@ PROTO_MESSAGE_FIELDS: dict[str, tuple[str, ...]] = {
         "5 ContentKind kind", "6 Visibility visibility", "7 BodyEncoding body_encoding", "8 CipherSuite cipher_suite",
         "9 string sender_account", "10 uint64 created_at_unix_ms", "11 string task_id", "12 string thread_id",
         "13 string context_id", "14 IpfsCidRef reply_to_cid", "15 FastPayPaymentRef payment_ref",
-        "16 X402PaymentResponse x402_receipt",
+        "16 X402PaymentResponse x402_receipt", "17 uint64 sender_key_epoch",
     ),
     "postfiat.message.v1.Envelope": (
         "1 uint32 version", "2 bytes header_bytes", "3 bytes encryption_header_bytes", "4 bytes body_bytes",
@@ -1730,7 +1833,9 @@ PROTO_ENUM_VALUES: dict[str, tuple[str, ...]] = {
         "CIPHER_SUITE_UNSPECIFIED = 0", "CIPHER_SUITE_NONE = 1", "CIPHER_SUITE_XWING_XCHACHA20_POLY1305 = 2",
         "CIPHER_SUITE_LEGACY_X25519_XCHACHA20_POLY1305 = 3",
     ),
-    "postfiat.message.v1.SignatureAlgorithm": ("SIGNATURE_ALGORITHM_UNSPECIFIED = 0", "SIGNATURE_ALGORITHM_ML_DSA_65 = 1"),
+    "postfiat.message.v1.SignatureAlgorithm": (
+        "SIGNATURE_ALGORITHM_UNSPECIFIED = 0", "SIGNATURE_ALGORITHM_ML_DSA_65 = 1", "SIGNATURE_ALGORITHM_ML_DSA_87 = 2",
+    ),
     "postfiat.message.v1.BodyEncoding": (
         "BODY_ENCODING_UNSPECIFIED = 0", "BODY_ENCODING_PROTOBUF = 1", "BODY_ENCODING_CANONICAL_JSON = 2",
         "BODY_ENCODING_RAW_UTF8 = 3", "BODY_ENCODING_RAW_BYTES = 4",
@@ -2041,6 +2146,10 @@ def vector_proto_payloads(vectors: dict[str, dict[str, Any]]) -> list[tuple[str,
         ("V9.tr", "postfiat.governance.v1.SessionTranscript", bytes.fromhex(vectors["V9_GOVERNANCE_PACKET_AND_LIFECYCLE"]["transcript_hex"])),
         ("V9.min", "postfiat.governance.v1.GovernanceMinutes", bytes.fromhex(vectors["V9_GOVERNANCE_PACKET_AND_LIFECYCLE"]["minutes_hex"])),
         ("V9.rul", "postfiat.governance.v1.RulingAnchor", bytes.fromhex(vectors["V9_GOVERNANCE_PACKET_AND_LIFECYCLE"]["ruling_hex"])),
+        ("V10.env", "postfiat.message.v1.Envelope", bytes.fromhex(vectors["V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING"]["envelope_hex"])),
+        ("V10.hdr", "postfiat.message.v1.MessageHeader", bytes.fromhex(vectors["V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING"]["header_hex"])),
+        ("V10.body", "postfiat.message.v1.TextMessage", bytes.fromhex(vectors["V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING"]["body_hex"])),
+        ("V10.kb", "postfiat.message.v1.MessageKeyBinding", bytes.fromhex(vectors["V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING"]["key_binding_hex"])),
     ]
 
 
@@ -2184,6 +2293,7 @@ def verify_proto_sources_pure_python() -> None:
         "POINTER_FLAG_SEALED = 32;",
         "CIPHER_SUITE_XWING_XCHACHA20_POLY1305 = 2;",
         "SIGNATURE_ALGORITHM_ML_DSA_65 = 1;",
+        "SIGNATURE_ALGORITHM_ML_DSA_87 = 2;",
     ):
         if enum_entry not in msg_src:
             raise AssertionError(f"message.proto missing locked enum constant: {enum_entry}")
@@ -2322,6 +2432,76 @@ def run_negative_and_size_invariant_tests() -> None:
     assert len(prod_env) < MAX_SINGLE_ENVELOPE_BYTES
     assert_canonical_field_order(prod_env, "production-pq-envelope")
 
+    # 6. Production Option D ML-DSA-87 sizes: pk=2592B, sig=4627B, pf<64-hex>, sender_key_epoch=1
+    prod_mldsa87_pk = bytes([0x3E]) * 2592
+    prod_mldsa87_sig = bytes([0x4F]) * 4627
+    prod_optd_acct = "pf" + ("ab" * 32)
+    prod_optd_hdr = enc_message_header(
+        protocol_version=1,
+        chain_id="postfiat-devnet-2",
+        schema_name="pf.message.text.v1",
+        schema_id=100,
+        kind=4,
+        visibility=2,  # PRIVATE
+        body_encoding=1,
+        cipher_suite=2,
+        sender_account=prod_optd_acct,
+        created_at_unix_ms=1764202100000,
+        sender_key_epoch=1,
+    )
+    prod_optd_enc_hdr = enc_xwing_encryption_header(
+        cipher_suite=2,
+        aead_nonce=bytes([0x7B]) * 24,
+        aad_context=compute_aad_context("postfiat-devnet-2", prod_optd_hdr, 0),
+        chunk_index=0,
+        kdf_info=DOMAIN_XWING_WRAP_INFO.decode("ascii"),
+        recipients=[prod_wrap],
+    )
+    prod_optd_env = enc_envelope(
+        version=1,
+        header_bytes=prod_optd_hdr,
+        encryption_header_bytes=prod_optd_enc_hdr,
+        body_bytes=bytes([0x8C]) * 512,
+        signature_algorithm=2,  # SIGNATURE_ALGORITHM_ML_DSA_87
+        sender_pubkey=prod_mldsa87_pk,
+        signature=prod_mldsa87_sig,
+    )
+    assert len(prod_optd_env) < MAX_SINGLE_ENVELOPE_BYTES
+    assert_canonical_field_order(prod_optd_env, "production-option-d-mldsa87-envelope")
+    prod_optd_kb = enc_message_key_binding(
+        chain_id="postfiat-devnet-2",
+        account=prod_optd_acct,
+        xwing_public_key=prod_xwing_pk,
+        key_id=prod_key_id,
+        created_at_unix_ms=1764202100000,
+        key_epoch=1,
+        signature_algorithm=2,  # SIGNATURE_ALGORITHM_ML_DSA_87
+        account_pubkey=prod_mldsa87_pk,
+        signature=prod_mldsa87_sig,
+        sender_key_epoch=1,
+    )
+    assert_canonical_field_order(prod_optd_kb, "production-option-d-mldsa87-key-binding")
+    # Ensure legacy key-binding preimage (sender_key_epoch=0) and Option D preimage (sender_key_epoch=1) differ by exact 8-byte epoch suffix
+    kb_legacy_pre = compute_key_binding_preimage(
+        chain_id="postfiat-devnet-2",
+        account=prod_optd_acct,
+        xwing_public_key=prod_xwing_pk,
+        key_id=prod_key_id,
+        created_at_unix_ms=1764202100000,
+        key_epoch=1,
+        sender_key_epoch=0,
+    )
+    kb_optd_pre = compute_key_binding_preimage(
+        chain_id="postfiat-devnet-2",
+        account=prod_optd_acct,
+        xwing_public_key=prod_xwing_pk,
+        key_id=prod_key_id,
+        created_at_unix_ms=1764202100000,
+        key_epoch=1,
+        sender_key_epoch=1,
+    )
+    assert kb_optd_pre == kb_legacy_pre + struct.pack(">Q", 1)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate Contract C1 protobuf schemas and deterministic test vectors.")
@@ -2367,6 +2547,7 @@ def main() -> int:
                     "transcript_hex",
                     "minutes_hex",
                     "ruling_hex",
+                    "key_binding_hex",
                 )
             ):
                 if "sha256" in k or "sha3_384" in k or "hash" in k:

@@ -8,15 +8,18 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-use postfiat_bridge::{verify_ethereum_checkpoint_certificate, ROUTE_TRUST_CLASS_BFT_CHECKPOINT};
-use postfiat_crypto_provider::{
-    bytes_to_hex, hex_to_bytes, ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context,
-    ML_DSA_65_ALGORITHM,
-};
+#[cfg(test)]
+use postfiat_bridge::verify_ethereum_checkpoint_certificate;
+use postfiat_bridge::ROUTE_TRUST_CLASS_BFT_CHECKPOINT;
+#[cfg(test)]
+use postfiat_crypto_provider::ML_DSA_65_ALGORITHM;
+use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
 use postfiat_storage::{atomic_write, NodeStore};
+#[cfg(test)]
+use postfiat_types::FastSwapCommitteeV1;
 use postfiat_types::{
     EthereumCheckpointCertificateV1, EthereumCheckpointVoteV1, EthereumFinalizedCheckpointV1,
-    FastSwapCommitteeV1, FastSwapOpaqueHashV1, ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+    FastSwapOpaqueHashV1, ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,6 +73,7 @@ pub fn observe_ethereum_checkpoint(
 ) -> io::Result<EthereumFinalizedCheckpointV1> {
     let store = NodeStore::new(&options.data_dir);
     let ledger = store.read_ledger()?;
+    let genesis = store.read_genesis()?;
     let route = ledger
         .pftl_uniswap_route(&options.route_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "checkpoint route is not live"))?;
@@ -87,20 +91,8 @@ pub fn observe_ethereum_checkpoint(
         )
     })?;
     policy.validate().map_err(invalid_data)?;
-    let committee = ledger
-        .fastswap_committees
-        .iter()
-        .find(|committee| {
-            committee.domain.committee_epoch == policy.authority_epoch
-                && committee.domain.committee_root == policy.committee_root
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "checkpoint route committee is not present in live governed state",
-            )
-        })?;
-    committee.validate().map_err(invalid_data)?;
+    let authority = route_authority(&store, &genesis, &ledger, policy)?;
+    let committee = authority.source;
 
     let endpoint = EthereumRpcEndpoint::parse(&options.ethereum_rpc)?;
     let chain_id = rpc_hex_u64(&endpoint, "eth_chainId", serde_json::json!([]))?;
@@ -197,7 +189,7 @@ pub fn observe_ethereum_checkpoint(
         handoff_controller_code_hash: controller_code_hash,
         wrapped_navcoin_code_hash: wrapped_code_hash,
     };
-    governed_committee_for_checkpoint(&options.data_dir, &checkpoint)?;
+    governed_committee_for_checkpoint(&options.data_dir, &checkpoint, |_| Ok(()))?;
     write_json(&options.checkpoint_file, &checkpoint)?;
     Ok(checkpoint)
 }
@@ -207,7 +199,9 @@ pub fn sign_ethereum_checkpoint_vote(
 ) -> io::Result<EthereumCheckpointVoteV1> {
     let checkpoint: EthereumFinalizedCheckpointV1 =
         read_json_file(&options.checkpoint_file, "Ethereum checkpoint")?;
-    let committee = governed_committee_for_checkpoint(&options.data_dir, &checkpoint)?;
+    let committee = governed_committee_for_checkpoint(&options.data_dir, &checkpoint, |a| {
+        Ok(a.source.clone())
+    })?;
     verify_checkpoint_against_ethereum_rpc(&checkpoint, &options.ethereum_rpc)?;
     let validator = committee
         .validators
@@ -222,7 +216,12 @@ pub fn sign_ethereum_checkpoint_vote(
 
     let key_file = read_validator_key_file(&options.validator_key_file)?;
     let key_record = validator_key_record(&key_file, &options.validator)?;
-    if key_record.algorithm_id != ML_DSA_65_ALGORITHM
+    if key_record.algorithm_id
+        != committee
+            .domain
+            .signature_scheme()
+            .map_err(invalid_data)?
+            .algorithm_id()
         || hex_to_bytes(&key_record.public_key_hex).map_err(invalid_data)? != validator.public_key
     {
         return Err(io::Error::new(
@@ -263,10 +262,11 @@ pub fn sign_ethereum_checkpoint_vote(
     let signing_bytes = vote.signing_bytes(&checkpoint).map_err(invalid_data)?;
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
-    vote.signature = ml_dsa_65_sign_with_context(
+    vote.signature = postfiat_crypto_provider::signature::sign(
+        committee.domain.signature_scheme().map_err(invalid_data)?,
         &private_key,
-        &signing_bytes,
         ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+        &signing_bytes,
     )
     .map_err(invalid_data)?;
 
@@ -342,7 +342,6 @@ pub fn assemble_ethereum_checkpoint_certificate(
 ) -> io::Result<EthereumCheckpointCertificateV1> {
     let checkpoint: EthereumFinalizedCheckpointV1 =
         read_json_file(&options.checkpoint_file, "Ethereum checkpoint")?;
-    let committee = governed_committee_for_checkpoint(&options.data_dir, &checkpoint)?;
     if options.vote_files.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -356,7 +355,12 @@ pub fn assemble_ethereum_checkpoint_certificate(
         .collect::<io::Result<Vec<EthereumCheckpointVoteV1>>>()?;
     votes.sort_by(|left, right| left.validator_id.cmp(&right.validator_id));
     let certificate = EthereumCheckpointCertificateV1 { checkpoint, votes };
-    verify_ethereum_checkpoint_certificate(&committee, &certificate).map_err(invalid_data)?;
+    governed_committee_for_checkpoint(&options.data_dir, &certificate.checkpoint, |authority| {
+        authority
+            .verify(&certificate)
+            .map(|_| ())
+            .map_err(invalid_data)
+    })?;
     write_json(&options.certificate_file, &certificate)?;
     Ok(certificate)
 }
@@ -468,7 +472,7 @@ pub(crate) fn validate_checkpoint_signing_state(
     }
     if let Some(vote) = &state.vote {
         if vote.validator_id != validator_id
-            || !ml_dsa_65_verify_with_context(
+            || !postfiat_types::validator_profile::verify_committee_key(
                 validator_public_key,
                 &vote.signing_bytes(checkpoint).map_err(invalid_data)?,
                 &vote.signature,
@@ -489,10 +493,54 @@ pub(crate) fn write_private_json(path: &Path, value: &impl Serialize) -> io::Res
     crate::set_private_file_permissions(path)
 }
 
-fn governed_committee_for_checkpoint(
+fn route_authority<'a>(
+    store: &NodeStore,
+    genesis: &postfiat_types::Genesis,
+    ledger: &'a postfiat_types::LedgerState,
+    policy: &postfiat_types::EthereumRouteVerificationPolicyV1,
+) -> io::Result<postfiat_execution::EthereumAuthority<'a>> {
+    // Legacy stores can contain just genesis and ledger. Keep V1's profile predicate.
+    if let Some(source) = ledger.fastswap_committees.iter().find(|c| {
+        c.domain.committee_epoch == policy.authority_epoch
+            && c.domain.committee_root == policy.committee_root
+            && c.domain
+                .matches_validator_profile(genesis.validator_profile.is_some())
+    }) {
+        source.validate().map_err(invalid_data)?;
+        return Ok(postfiat_execution::EthereumAuthority {
+            source,
+            weighted: None,
+        });
+    }
+    let governance = store.read_governance()?;
+    let height = crate::next_block_height_from_chain_tip(store, genesis)?;
+    let compatibility =
+        crate::execution_actions::asset_execution_compatibility_for_genesis_and_governance(
+            genesis,
+            &governance,
+        );
+    let authority = postfiat_execution::resolve_ethereum_authority(
+        genesis,
+        ledger,
+        policy,
+        &compatibility,
+        height,
+    )
+    .map_err(|(_, reason)| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
+    if authority.weighted.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "checkpoint committee profile mismatch",
+        ));
+    }
+    Ok(authority)
+}
+
+fn governed_committee_for_checkpoint<T>(
     data_dir: &std::path::Path,
     checkpoint: &EthereumFinalizedCheckpointV1,
-) -> io::Result<FastSwapCommitteeV1> {
+    use_authority: impl FnOnce(postfiat_execution::EthereumAuthority<'_>) -> io::Result<T>,
+) -> io::Result<T> {
     checkpoint.validate().map_err(invalid_data)?;
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
@@ -514,20 +562,8 @@ fn governed_committee_for_checkpoint(
         )
     })?;
     policy.validate().map_err(invalid_data)?;
-    let committee = ledger
-        .fastswap_committees
-        .iter()
-        .find(|committee| {
-            committee.domain.committee_epoch == policy.authority_epoch
-                && committee.domain.committee_root == policy.committee_root
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "checkpoint route committee is not present in live governed state",
-            )
-        })?;
-    committee.validate().map_err(invalid_data)?;
+    let authority = route_authority(&store, &genesis, &ledger, policy)?;
+    let committee = authority.source;
 
     let genesis_hash =
         exact_hex::<48>("genesis hash", &postfiat_execution::genesis_hash(&genesis))?;
@@ -554,7 +590,7 @@ fn governed_committee_for_checkpoint(
             "Ethereum checkpoint does not exactly match the live governed route",
         ));
     }
-    Ok(committee.clone())
+    use_authority(authority)
 }
 
 const ETHEREUM_RPC_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -1363,7 +1399,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create bridge E2E dir");
 
-        let genesis = Genesis::new("postfiat-ethereum-checkpoint-bridge-e2e");
+        let mut genesis = Genesis::new("postfiat-ethereum-checkpoint-bridge-e2e");
+        genesis.bridge_quorum_policy_v2_activation_height = Some(1);
+        genesis.bridge_cancel_v2_activation_height = Some(15);
         let issuer_key = ml_dsa_65_keygen_from_seed(&[0x31; 32]);
         let operator_key = ml_dsa_65_keygen_from_seed(&[0x32; 32]);
         let issuer = address_from_public_key(&issuer_key.public_key);
@@ -1391,7 +1429,7 @@ mod tests {
         native_asset.max_supply = Some(1_000_000);
         let settlement_asset_id = settlement_asset.asset_id.clone();
         let native_asset_id = native_asset.asset_id.clone();
-        ledger.asset_definitions = vec![settlement_asset, native_asset];
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![settlement_asset, native_asset]);
 
         let mut nav_asset = NavTrackedAsset::new(
             native_asset_id.clone(),
@@ -1415,7 +1453,7 @@ mod tests {
             issuer.clone(),
         )
         .expect("settlement NAV asset");
-        ledger.nav_assets = vec![settlement_nav_asset, nav_asset];
+        ledger.nav_assets = postfiat_types::ledger_vec(vec![settlement_nav_asset, nav_asset]);
 
         let mut settlement_line =
             TrustLine::new(&operator, &issuer, &settlement_asset_id, 1_000, 10)
@@ -1423,7 +1461,7 @@ mod tests {
         settlement_line.balance = 350;
         let native_line = TrustLine::new(&operator, &issuer, &native_asset_id, 1_000, 10)
             .expect("native trustline");
-        ledger.trustlines = vec![settlement_line, native_line];
+        ledger.trustlines = postfiat_types::ledger_vec(vec![settlement_line, native_line]);
 
         let authority_keys = (0_u8..4)
             .map(|index| ml_dsa_65_keygen_from_seed(&[0x81 + index; 32]))
@@ -1500,6 +1538,23 @@ mod tests {
                 paused: false,
                 v2: None,
             });
+        let mut init = postfiat_types::PftlUniswapConsensusReceipt {
+            route_id: route_id.into(),
+            transition: "route_init".into(),
+            block_height: 1,
+            receipt_hash: String::new(),
+            state_before_hash: "00".repeat(48),
+            state_after_hash: postfiat_types::pftl_uniswap_route_state_hash(
+                &ledger.pftl_uniswap_routes[0],
+            ),
+            wallet: Some(operator.clone()),
+            amount_atoms: None,
+            packet_hash: None,
+            burn_event_hash: None,
+            redemption_settlement: None,
+        };
+        init.receipt_hash = postfiat_types::pftl_uniswap_consensus_receipt_computed_hash(&init);
+        ledger.append_pftl_receipt(init).unwrap();
         ledger
             .validate_asset_state(&genesis.chain_id)
             .expect("initial E2E asset state");
@@ -1664,6 +1719,7 @@ mod tests {
                     consumed_height: 100,
                     finalized_height: 112,
                     external_event_proof: Some(EthereumExternalEventProofV1 {
+                        inbound: None,
                         checkpoint_certificate: consume_certificate,
                         receipt_proof: consume_proof,
                         log_index: 0,
@@ -1774,6 +1830,7 @@ mod tests {
                 burn_height: return_burn_height,
                 finalized_height: return_finalized_height,
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: return_certificate,
                     receipt_proof: return_proof,
                     log_index: 0,
@@ -1798,8 +1855,14 @@ mod tests {
         let refund_source_commitment = postfiat_bridge::ethereum_keccak256(
             &hex_to_bytes(&refunded_packet_hash).expect("refund packet hash bytes"),
         );
-        let cancel_signature = postfiat_bridge::ethereum_keccak256(
-            b"PacketCancelled(bytes32,bytes32,bytes32,uint64,uint64)",
+        let cancel_signature = postfiat_bridge::packet_cancelled_v1_topic();
+        ledger.block_pftl_receipt_root().unwrap();
+        let history = &ledger.pftl_uniswap_receipts;
+        let receipt_commitment = postfiat_bridge::source_receipt_commitment(
+            &history.root_at(12).unwrap(),
+            &history
+                .debit_hash(route_id, &route.export_packets[&refunded_packet_hash])
+                .unwrap(),
         );
         let mut cancel_data = test_abi_u64(1_800).to_vec();
         cancel_data.extend_from_slice(&test_abi_u64(1_801));
@@ -1817,7 +1880,7 @@ mod tests {
                 cancel_signature,
                 refunded_packet_digest,
                 refund_source_commitment,
-                [0x74; 32],
+                receipt_commitment,
             ],
             &cancel_data,
         );
@@ -1847,6 +1910,9 @@ mod tests {
             &operator_key.private_key,
             PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
             AssetTransactionOperation::PftlUniswapRefundSource(PftlUniswapRefundSourceOperation {
+                cancelled_height: Some(140),
+                finalized_height: Some(152),
+                source_receipt_height: Some(12),
                 operator: operator.clone(),
                 route_id: route_id.to_string(),
                 packet_hash: refunded_packet_hash.clone(),
@@ -1857,12 +1923,51 @@ mod tests {
                 )
                 .expect("refund audit commitment"),
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: cancel_certificate,
                     receipt_proof: cancel_proof,
                     log_index: 0,
                 }),
             }),
         );
+        for (cancel, head, tree, expected) in [
+            (141, 152, 12, "pftl_uniswap_ethereum_height_mismatch"),
+            (140, 153, 12, "pftl_uniswap_ethereum_height_mismatch"),
+            (140, 152, 11, "pftl_uniswap_export_receipt_invalid"),
+            (140, 152, 20, "pftl_uniswap_export_receipt_invalid"),
+            (
+                140,
+                152,
+                13,
+                "pftl_uniswap_ethereum_cancellation_binding_mismatch",
+            ),
+        ] {
+            let mut op = refund.unsigned.operation.clone();
+            let AssetTransactionOperation::PftlUniswapRefundSource(fields) = &mut op else {
+                unreachable!()
+            };
+            fields.cancelled_height = Some(cancel);
+            fields.finalized_height = Some(head);
+            fields.source_receipt_height = Some(tree);
+            let bad = signed_bridge_asset_transaction(
+                &genesis,
+                &ledger,
+                &operator,
+                &operator_key.public_key,
+                &operator_key.private_key,
+                PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
+                op,
+            );
+            let before = ledger.clone();
+            let rejected = postfiat_execution::execute_asset_transaction(
+                &genesis,
+                &mut ledger,
+                &bad,
+                refund_block_height,
+            );
+            assert_eq!(rejected.code, expected, "{rejected:?}");
+            assert_eq!(ledger, before);
+        }
         let receipt = postfiat_execution::execute_asset_transaction(
             &genesis,
             &mut ledger,
@@ -1897,7 +2002,8 @@ mod tests {
         assert!(ledger.pftl_uniswap_receipts.iter().all(|receipt| {
             matches!(
                 receipt.transition.as_str(),
-                "primary_subscription"
+                "route_init"
+                    | "primary_subscription"
                     | "export_debit"
                     | "destination_consume"
                     | "return_imported"
@@ -1910,14 +2016,25 @@ mod tests {
 
     #[test]
     fn bridge_policy_update_moves_checkpoint_signing_to_rotated_committee() {
+        rotation(false);
+    }
+
+    #[test]
+    fn q07_weighted_committee_binding_rotation_and_assembly() {
+        rotation(true);
+    }
+
+    fn rotation(weighted: bool) {
+        use crate::execution_actions::bridge_governance_tests::commit;
         let root = std::env::temp_dir().join(format!(
-            "postfiat-ethereum-checkpoint-bridge-policy-update-{}",
+            "postfiat-ethereum-checkpoint-bridge-policy-update-{weighted}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create bridge policy update dir");
 
-        let genesis = Genesis::new("postfiat-ethereum-checkpoint-bridge-policy-update");
+        let mut genesis = Genesis::new("postfiat-ethereum-checkpoint-bridge-policy-update");
+        genesis.bridge_quorum_policy_v2_activation_height = weighted.then_some(2);
         let issuer_key = ml_dsa_65_keygen_from_seed(&[0x41; 32]);
         let issuer = address_from_public_key(&issuer_key.public_key);
         let mut ledger = LedgerState::new(vec![Account::new(
@@ -1932,8 +2049,8 @@ mod tests {
             .expect("native NAV asset");
         let settlement_asset_id = settlement_asset.asset_id.clone();
         let native_asset_id = native_asset.asset_id.clone();
-        ledger.asset_definitions = vec![settlement_asset, native_asset];
-        ledger.nav_assets = vec![NavTrackedAsset::new(
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![settlement_asset, native_asset]);
+        ledger.nav_assets = postfiat_types::ledger_vec(vec![NavTrackedAsset::new(
             native_asset_id.clone(),
             issuer.clone(),
             issuer.clone(),
@@ -1941,10 +2058,14 @@ mod tests {
             "USDC",
             issuer.clone(),
         )
-        .expect("NAV asset")];
+        .expect("NAV asset")]);
 
         // validator-3's genesis key (seed 0x94) was rotated to seed 0xa4.
         let committee = |epoch: u64, seeds: [u8; 4]| {
+            let mut seeds = seeds.to_vec();
+            if weighted {
+                seeds.push(0x95);
+            }
             let mut committee = FastSwapCommitteeV1 {
                 domain: FastSwapCommitteeDomainV1 {
                     chain: FastSwapChainDomainV1 {
@@ -1958,8 +2079,8 @@ mod tests {
                     fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
                     committee_epoch: epoch,
                     committee_root: FastSwapCommitteeRootV1::ZERO,
-                    validator_count: 4,
-                    quorum: 3,
+                    validator_count: seeds.len() as u16,
+                    quorum: if weighted { 4 } else { 3 },
                 },
                 validators: seeds
                     .iter()
@@ -1975,13 +2096,75 @@ mod tests {
         };
         let epoch1 = committee(1, [0x91, 0x92, 0x93, 0x94]);
         let epoch2 = committee(2, [0x91, 0x92, 0x93, 0xa4]);
-        ledger.fastswap_committees = vec![epoch1.clone(), epoch2.clone()];
+        ledger.fastswap_committees =
+            postfiat_types::ledger_vec(vec![epoch1.clone(), epoch2.clone()]);
 
+        let mut governance = postfiat_types::GovernanceState::new(1);
+        let weights = [30, 25, 20, 15, 10];
+        let pinned = |c: &FastSwapCommitteeV1| {
+            if weighted {
+                postfiat_bridge::BridgeAttestationCommittee::weighted_ethereum(c, &weights)
+                    .unwrap()
+                    .committee_root
+            } else {
+                c.domain.committee_root
+            }
+        };
+        if weighted {
+            let invalid = postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING;
+            for (epoch, c) in [(1, &epoch1), (2, &epoch2)] {
+                let prefix = format!(
+                    "bridge_quorum_v2:{}:",
+                    bytes_to_hex(&c.domain.committee_root.0)
+                );
+                let kind = format!("{prefix}{}", bytes_to_hex(&weights));
+                assert_eq!(
+                    commit(&genesis, &mut governance, &mut ledger, &kind, epoch, 1).code,
+                    postfiat_types::BRIDGE_GUARDRAIL_PREREQUISITE_MISSING
+                );
+                for bad in ["01010101", "0102030400", "ff01010101", "010203040Z"] {
+                    assert_eq!(
+                        commit(
+                            &genesis,
+                            &mut governance,
+                            &mut ledger,
+                            &format!("{prefix}{bad}"),
+                            epoch,
+                            2
+                        )
+                        .code,
+                        invalid
+                    );
+                }
+                assert!(commit(&genesis, &mut governance, &mut ledger, &kind, epoch, 2).accepted);
+                assert_eq!(
+                    commit(&genesis, &mut governance, &mut ledger, &kind, epoch, 3).code,
+                    invalid
+                );
+                assert_eq!(
+                    commit(
+                        &genesis,
+                        &mut governance,
+                        &mut ledger,
+                        &format!("{prefix}0101010101"),
+                        epoch,
+                        3
+                    )
+                    .code,
+                    invalid
+                );
+            }
+        }
+        let rules =
+            crate::execution_actions::asset_execution_compatibility_for_genesis_and_governance(
+                &genesis,
+                &governance,
+            );
         let controller_code = vec![0x60, 0x21, 0x60, 0x00];
         let wrapped_code = vec![0x60, 0x22, 0x60, 0x00];
         let policy = EthereumRouteVerificationPolicyV1 {
             authority_epoch: 1,
-            committee_root: epoch1.domain.committee_root,
+            committee_root: pinned(&epoch1),
             minimum_confirmations: 12,
             handoff_controller_code_hash: Keccak256::digest(&controller_code).into(),
             wrapped_navcoin_code_hash: Keccak256::digest(&wrapped_code).into(),
@@ -2022,34 +2205,127 @@ mod tests {
                 v2: None,
             });
 
-        let update = signed_bridge_asset_transaction(
+        let make_update = |root: FastSwapCommitteeRootV1| {
+            signed_bridge_asset_transaction(
+                &genesis,
+                &ledger,
+                &issuer,
+                &issuer_key.public_key,
+                &issuer_key.private_key,
+                postfiat_types::PFTL_UNISWAP_ROUTE_BRIDGE_POLICY_UPDATE_TRANSACTION_KIND,
+                AssetTransactionOperation::PftlUniswapRouteBridgePolicyUpdate(
+                    postfiat_types::PftlUniswapRouteBridgePolicyUpdateOperation {
+                        issuer: issuer.clone(),
+                        route_id: route_id.to_string(),
+                        authority_epoch: 2,
+                        committee_root: bytes_to_hex(&root.0),
+                        minimum_confirmations: 12,
+                        handoff_controller_code_hash: bytes_to_hex(
+                            &policy.handoff_controller_code_hash,
+                        ),
+                        wrapped_navcoin_code_hash: bytes_to_hex(&policy.wrapped_navcoin_code_hash),
+                    },
+                ),
+            )
+        };
+        let update = make_update(pinned(&epoch2));
+        if weighted {
+            let resolve = |gov: &postfiat_types::GovernanceState, height| {
+                let compat = rules.with_bridge_quorum_bindings(gov);
+                postfiat_execution::resolve_ethereum_authority(
+                    &genesis, &ledger, &policy, &compat, height,
+                )
+                .is_ok()
+            };
+            assert!(!resolve(&governance, 2));
+            assert!(resolve(&governance, 3));
+            let other = committee(1, [0x91, 0x92, 0x93, 0xb4]);
+            let mut parallel = ledger.clone();
+            parallel.fastswap_committees.push(other.clone());
+            let kind = format!(
+                "bridge_quorum_v2:{}:{}",
+                bytes_to_hex(&other.domain.committee_root.0),
+                bytes_to_hex(&weights)
+            );
+            let mut both = governance.clone();
+            assert!(commit(&genesis, &mut both, &mut parallel, &kind, 1, 2).accepted);
+            for roster in [&epoch1, &other] {
+                let mut pin = policy.clone();
+                pin.committee_root = pinned(roster);
+                let compat = rules.with_bridge_quorum_bindings(&both);
+                assert_eq!(
+                    postfiat_execution::resolve_ethereum_authority(
+                        &genesis, &parallel, &pin, &compat, 3,
+                    )
+                    .unwrap()
+                    .source,
+                    roster
+                );
+            }
+            let mut undated = governance.clone();
+            undated.amendment_activation_records.clear();
+            assert!(!resolve(&undated, 3));
+            let mut foreign = governance.clone();
+            foreign.amendments[0].chain_id.push_str("-other");
+            foreign.amendment_activation_records[0]
+                .chain_id
+                .push_str("-other");
+            assert!(!resolve(&foreign, 3));
+            let mut ambiguous = governance.clone();
+            ambiguous.amendments.push(governance.amendments[0].clone());
+            assert!(!resolve(&ambiguous, 3));
+            let downgrade = make_update(epoch2.domain.committee_root);
+            assert_eq!(
+                postfiat_execution::execute_asset_transaction_with_compatibility(
+                    &genesis,
+                    &mut ledger.clone(),
+                    &downgrade,
+                    5,
+                    rules
+                )
+                .code,
+                postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING
+            );
+            let mut busy = ledger.clone();
+            busy.pftl_uniswap_routes[0].outstanding_bridge_claims_atoms = 1;
+            busy.pftl_uniswap_routes[0].authorized_valid_supply_atoms = 1;
+            assert_eq!(
+                postfiat_execution::execute_asset_transaction_with_compatibility(
+                    &genesis, &mut busy, &update, 5, rules
+                )
+                .code,
+                "pftl_uniswap_bridge_policy_handoff_active"
+            );
+        }
+        let receipt = postfiat_execution::execute_asset_transaction_with_compatibility(
             &genesis,
-            &ledger,
-            &issuer,
-            &issuer_key.public_key,
-            &issuer_key.private_key,
-            postfiat_types::PFTL_UNISWAP_ROUTE_BRIDGE_POLICY_UPDATE_TRANSACTION_KIND,
-            AssetTransactionOperation::PftlUniswapRouteBridgePolicyUpdate(
-                postfiat_types::PftlUniswapRouteBridgePolicyUpdateOperation {
-                    issuer: issuer.clone(),
-                    route_id: route_id.to_string(),
-                    authority_epoch: 2,
-                    committee_root: bytes_to_hex(&epoch2.domain.committee_root.0),
-                    minimum_confirmations: 12,
-                    handoff_controller_code_hash: bytes_to_hex(
-                        &policy.handoff_controller_code_hash,
-                    ),
-                    wrapped_navcoin_code_hash: bytes_to_hex(&policy.wrapped_navcoin_code_hash),
-                },
-            ),
+            &mut ledger,
+            &update,
+            5,
+            rules,
         );
-        let receipt =
-            postfiat_execution::execute_asset_transaction(&genesis, &mut ledger, &update, 5);
         assert!(receipt.accepted, "{receipt:?}");
         let store = NodeStore::new(&root);
         store.write_genesis(&genesis).expect("write genesis");
         store.write_ledger(&ledger).expect("write ledger");
 
+        if weighted {
+            store.write_governance(&governance).unwrap();
+            store
+                .write_chain_tip(&postfiat_types::ChainTipState {
+                    schema: crate::storage_commit::CHAIN_TIP_SCHEMA.into(),
+                    chain_id: genesis.chain_id.clone(),
+                    genesis_hash: postfiat_execution::genesis_hash(&genesis),
+                    protocol_version: genesis.protocol_version,
+                    height: 5,
+                    block_hash: "11".repeat(48),
+                    state_root: "22".repeat(48),
+                    ordered_batch_count: 5,
+                    receipt_count: 5,
+                    history_base_height: 0,
+                })
+                .unwrap();
+        }
         let (rpc, rpc_thread) = spawn_test_ethereum_rpc(
             controller_code.clone(),
             wrapped_code.clone(),
@@ -2070,16 +2346,16 @@ mod tests {
         .expect("observe checkpoint under the rotated committee");
         rpc_thread.join().expect("Ethereum RPC test server");
         assert_eq!(checkpoint.authority_epoch, 2);
-        assert_eq!(checkpoint.committee_root, epoch2.domain.committee_root);
+        assert_eq!(checkpoint.committee_root, pinned(&epoch2));
 
-        let sign = |seed: u8, name: &str| {
+        let sign = |index: usize, seed: u8, name: &str| {
             let key = ml_dsa_65_keygen_from_seed(&[seed; 32]);
             let key_file = root.join(format!("{name}.key.json"));
             write_json(
                 &key_file,
                 &ValidatorKeyFile {
                     validators: vec![ValidatorKeyRecord {
-                        node_id: "validator-3".to_string(),
+                        node_id: format!("validator-{index}"),
                         algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
                         public_key_hex: bytes_to_hex(&key.public_key),
                         private_key_hex: bytes_to_hex(&key.private_key),
@@ -2093,7 +2369,7 @@ mod tests {
                     data_dir: root.clone(),
                     checkpoint_file: checkpoint_file.clone(),
                     ethereum_rpc: String::new(),
-                    validator: "validator-3".to_string(),
+                    validator: format!("validator-{index}"),
                     validator_key_file: key_file,
                     vote_file: root.join(format!("{name}.vote.json")),
                 },
@@ -2105,10 +2381,62 @@ mod tests {
                 checkpoint.observed_head_number,
             )
         };
-        let stale = sign(0x94, "stale").expect_err("stale genesis key must not sign epoch 2");
+        let stale = sign(3, 0x94, "stale").expect_err("stale genesis key must not sign epoch 2");
         assert_eq!(stale.kind(), io::ErrorKind::PermissionDenied);
-        let vote = sign(0xa4, "rotated").expect("rotated key signs for epoch 2");
+        let vote = sign(3, 0xa4, "rotated").expect("rotated key signs for epoch 2");
         assert_eq!(vote.validator_id, "validator-3");
+        if weighted {
+            let mut old = checkpoint.clone();
+            old.authority_epoch = 1;
+            old.committee_root = pinned(&epoch1);
+            assert!(governed_committee_for_checkpoint(&root, &old, |_| Ok(())).is_err());
+            let mut files = vec![root.join("rotated.vote.json")];
+            for (i, seed) in [(4, 0x95), (2, 0x93), (1, 0x92), (0, 0x91)] {
+                let name = format!("member-{i}");
+                sign(i, seed, &name).unwrap();
+                files.push(root.join(format!("{name}.vote.json")));
+                if files.len() >= 4 {
+                    let cert = assemble_ethereum_checkpoint_certificate(
+                        EthereumCheckpointCertificateAssembleOptions {
+                            data_dir: root.clone(),
+                            checkpoint_file: checkpoint_file.clone(),
+                            vote_files: files.clone(),
+                            certificate_file: root.join("weighted.json"),
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(cert.votes.len(), files.len());
+                    let authority = postfiat_execution::resolve_ethereum_authority(
+                        &genesis,
+                        &ledger,
+                        ledger.pftl_uniswap_routes[0]
+                            .ethereum_verification_policy
+                            .as_ref()
+                            .unwrap(),
+                        &rules,
+                        6,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        authority.verify(&cert).unwrap().1,
+                        checkpoint.digest().unwrap()
+                    );
+                    let signed: u64 = authority
+                        .weighted
+                        .unwrap()
+                        .members
+                        .iter()
+                        .filter(|m| {
+                            cert.votes
+                                .iter()
+                                .any(|v| v.validator_id.as_bytes() == m.member_id)
+                        })
+                        .map(|m| m.voting_power)
+                        .sum();
+                    assert_eq!(signed, if files.len() == 4 { 70 } else { 100 });
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2130,6 +2458,8 @@ mod tests {
         let mut fee = postfiat_execution::MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: postfiat_execution::genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,

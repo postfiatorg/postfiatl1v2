@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "imbl::vector::GenericVector::retain", reason = "collection dependency" },
+    { path = "imbl::vector::GenericVector::sort", reason = "collection dependency" },
+    { path = "imbl::vector::GenericVector::sort_by", reason = "collection dependency" },
+    { path = "imbl::vector::GenericVector::swap", reason = "collection dependency" },
+    { path = "imbl::vector::GenericVector::focus_mut", reason = "collection dependency" },
+]

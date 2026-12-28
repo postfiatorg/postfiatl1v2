@@ -64,6 +64,7 @@ impl SummaryChain {
         let keys = read_validator_key_file(&dir.join(VALIDATOR_KEYS_FILE)).expect("keys");
         let mut ledger = store.read_ledger().expect("ledger");
         ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 1,
             max_validity_blocks: 20,
@@ -154,6 +155,7 @@ impl SummaryChain {
     /// One block with a faucet transfer, through the validator's commit path.
     pub(super) fn commit_block(&self) {
         let write = self.transfer_block_write();
+        let _lease = self.store.transactional_store_lease().expect("writer lease");
         let lock = self.store.lock_ordered_commit().expect("commit lock");
         write_ordered_commit_with_journal_timed_locked(&self.store, &lock, write)
             .expect("commit block");
@@ -168,6 +170,7 @@ impl SummaryChain {
     fn commit_block_with_governance(&self, governance: GovernanceState) {
         let mut write = self.transfer_block_write_under(&governance);
         write.governance = Some(governance);
+        let _lease = self.store.transactional_store_lease().expect("writer lease");
         let lock = self.store.lock_ordered_commit().expect("commit lock");
         write_ordered_commit_with_journal_timed_locked(&self.store, &lock, write)
             .expect("commit block");
@@ -217,9 +220,14 @@ impl SummaryChain {
     ) -> OrderedCommitWrite {
         let tip = self.store.read_chain_tip().expect("tip");
         let block_height = tip.height + 1;
-        let (proposed, ordered_history) =
-            proposed_ordered_state(&self.store, genesis, &batch.batch_id, block_height)
-                .expect("ordered history");
+        let (proposed, ordered_history) = proposed_ordered_state(
+            &self.store,
+            genesis,
+            governance,
+            &batch.batch_id,
+            block_height,
+        )
+        .expect("ordered history");
         let mut ordered_batches = proposed;
         if ordered_history.is_none() {
             ordered_batches.pop();
@@ -588,6 +596,7 @@ fn read_summary_commit_refuses_to_start_when_the_summary_cannot_be_removed() {
     let chain = SummaryChain::new("unlink");
     chain.commit_block();
     let write = chain.transfer_block_write();
+    let _lease = chain.store.transactional_store_lease().expect("writer lease");
     let lock = chain.store.lock_ordered_commit().expect("commit lock");
     let summary_path = chain
         .dir
@@ -941,6 +950,7 @@ fn read_summary_answers_an_older_fastpay_committee_epoch_as_the_store() {
         &chain.store.read_governance().expect("governance"),
         ledger,
     );
+    let _lease = chain.store.transactional_store_lease().expect("writer lease");
     let lock = chain.store.lock_ordered_commit().expect("commit lock");
     write_ordered_commit_with_journal_timed_locked(&chain.store, &lock, write)
         .expect("commit epoch 2");

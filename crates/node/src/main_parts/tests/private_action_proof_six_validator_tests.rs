@@ -190,6 +190,7 @@ mod private_action_proof_six_validator_tests {
         .expect("swap proof");
         eprintln!("s6 swap proof built in {:.1}s", proof_started.elapsed().as_secs_f64());
         let swap = serde_json::to_string(&ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+            relayer: None,
             swap_json: std::fs::read_to_string(&swap_file).unwrap(),
         }))
         .unwrap();

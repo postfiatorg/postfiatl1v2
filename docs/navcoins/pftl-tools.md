@@ -121,6 +121,41 @@ writing it. The certificate is the `Control` operation of
 signed with `ethereum-checkpoint-vote-sign`, which signs Ethereum checkpoints;
 its votes come from the FastSwap service request `fastswap_checkpoint_status`.
 
+### Sign the FastLane submission fee
+
+After fee schedule v1 activates, a separate ML-DSA-65 account pays for
+`Redeem`, `AnchorCheckpoint`, `Control` and `IssuerControl`. Use a node
+wallet key file and a current local ledger. On root-profile chains, fund the
+[32-byte fee address](../specs/fee-schedule-v1.md) derived from that key.
+The signer reports the address if the account is missing. The 20-byte
+address in the key file is for legacy chains.
+
+Start with a complete primary transaction. For the control certificate above,
+wrap it once before signing.
+
+```bash
+jq '{operation: {kind: "control", certificate: .}}' activate-2.certificate.json > primary.json
+postfiat-node fastlane-submission-fee-sign --data-dir DIR \
+  --fastlane-primary-file primary.json --sponsor-key-file sponsor.json --output-file signed.json
+postfiat-node rpc --data-dir DIR --method mempool_submit_fastlane_primary --fastlane-primary-file signed.json
+```
+
+The signer uses the minimum fee and the next sequence from the ledger.
+Wait for one filing to commit before signing another with the same account.
+Use a new output path. Before activation, skip signing and submit the
+original filing.
+
+For issuer control, install both binaries built with `new-devnet-accounts`
+in the same directory. To assemble and sign in one step, run
+
+```bash
+postfiat-root-account attach-issuer-control certificate.json approval.json signed.json \
+  --data-dir DIR --sponsor-key-file sponsor.json
+```
+
+Omit both flags to assemble without a fee. The issuer approval can still be
+prepared offline.
+
 ## Python modules
 
 Python source under `python/postfiat_rpc/` mirrors the NAV operation builders and

@@ -2,7 +2,7 @@
 """B23 OPS lane: read-only devnet-2 state check.
 
 Reads only. Submits nothing, signs nothing, opens no key file. Reuses the RPC
-transport in the MINT lane's .scratch-deposit/pftl.py (imported, never edited).
+transport in the MINT lane's ops/b23/helpers/pftl.py (imported, never edited).
 
 Usage: PYTHONDONTWRITEBYTECODE=1 python3 ops/b23/state_check.py OUTDIR
 """
@@ -12,7 +12,7 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".scratch-deposit"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ops" / "b23" / "helpers"))
 import pftl  # noqa: E402
 
 ISSUER = "pffcb93d9f87a843a8aa34e1adf241f5d58143e81b"

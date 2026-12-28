@@ -1,257 +1,389 @@
-# Post Fiat: A Buy-Side Internet of Value
+# Post Fiat and the Internet of Value
 
-A fund reports ten million dollars in net assets and 100,000 shares. Each share appears to be worth $100. Now suppose the fund has issued another 1,000 shares on a second ledger and left them off the register. The same assets back only $99.01 per share, rounded to cents. A perfectly accurate proof of the ten million dollars would still support the wrong price.
+Money can cross systems in one payment. Try sending a friend half of a hedged portfolio.
 
-Post Fiat is a ledger where authorized validators check transfers of financial claims. The “buy side” means investors and the managers who invest on their behalf. The goal is for them to carry evidence of ownership, valuation and settlement between venues. What should a fund manager require before accepting the next order?
+**[What runs today][status]** · On `postfiat-testnet-1`, payments and votes use post-quantum signatures while reserve and bridge proofs still use classical cryptography. The portfolio service is being built.
 
-**The ledger can reject an order that would leave reported backing below required claims. It cannot discover the missing 1,000 shares on its own.** A manager needs an independent register of claims across venues before relying on that price. This paper separates the checks implemented today from that proposed reconciliation and shows what each would catch.
+## 1. What has to travel with the money?
 
-## 1. Scope, guarantees and trust boundaries
+A broker holds the shares. Another venue holds a contract that gains when the shares fall. Cash backing that contract sits in a third account. Send half the shares alone and both people inherit a bet neither wanted.
 
-A **NAVCoin** represents a unit of exposure under an issuer's valuation rules. Net asset value (NAV) is the value of assets less liabilities per unit. The issuer defines the rights attached to the unit, including who may redeem it and on what terms. Validators check the ledger rules that govern it. A custodian still controls any securities held outside the ledger.
+Only the manager in this example sees all three accounts at once. Ask what half the portfolio is worth and you get a number. Ask why it owns these companies and you get an explanation written after the decision. Even a complete list of holdings leaves out the rejected alternatives.
 
-**CODE** describes an implementation at `117110071`. The numbered rules summarize acceptance conditions for the stated profiles. **SPEC ONLY** describes an economic model or proposed extension. **LIVE** would require separate evidence of deployment, configuration and operation. This paper makes no such claim. See [Network Status](status/network-status.md) for operational reporting.
+An AI can make thousands of judgments in one run. If people must investigate each choice from scratch, faster selection simply moves the queue to the reviewer.
 
-| A holder asks | What the ledger can establish | What the holder must establish separately |
+**Post Fiat is the internet of value rebuilt for the age of AI and quantum computers.** Its design puts a whole portfolio on one ledger as a coin, with a price the holder can calculate, a selection decision the holder can replay and keys designed to protect the record for years.
+
+The promise of an internet of value is more than a decade old: money should move between ledgers as easily as a message. It was made for currencies moved by people. Portfolios are now moving onto ledgers, machines increasingly choose what goes in them, and quantum computers threaten the signatures protecting both. Those three changes are what this system is built for.
+
+Follow Mira through the proposed service. She deposits USDC, a digital dollar token, in a vault on another blockchain called Solana. A bridge connects the two ledgers. It credits her with pfUSDC, a receipt she can spend on Post Fiat.
+
+Mira buys 1,000 shares of a hedged portfolio at $1 each. Each share is a coin called a **NAVCoin**. She sends 500 to a friend in payment for research. Now each has half the exposure to both sides of the trade. The manager needn’t sell a single share of stock.
+
+What backs the coins, and who chose those stocks? The portfolio sponsor sets the investment rule. An AI proposes the holdings. Task Node, a system for assigning and reviewing work, connects the proposal to its evidence through signed messages.
+
+![A signed assignment leads to proposed holdings. Reserve evidence sets the share price. A deposit on Solana funds a wallet that can trade the shares. Validators certify the resulting ledger.][system]
+
+## 2. What is a NAVCoin worth?
+
+A NAVCoin represents a proportional claim on a portfolio reserve. Subtract debts from assets and divide by outstanding shares to get **net asset value** per share, or NAV.
+
+Suppose the portfolio holds 100 shares of stock and a contract that gains as much as those shares lose and loses as much as they gain. If the stock rises $1, the shares gain $100 and the contract loses $100. That offset is the aim of a **market-neutral** portfolio. Contract payments, trading costs and differences between the two prices still affect NAV.
+
+Buying from another holder changes who owns the shares. Subscribing directly adds money to the reserve and creates shares. Redeeming retires shares and records what the reserve owes the departing holder until payment settles.
+
+![Subscription adds money and shares. Trading changes the owner without changing supply. Redemption retires shares and leaves a claim until the holder receives payment.][life]
+
+### Who pays for a missing deposit?
+
+Suppose $1 million backs a million shares. A dealer wants 50,000 more against $50,000 still on the way. If the dealer gets the shares and the money never arrives, each share is worth about $0.95238. Mira’s 500 shares lose $23.81.
+
+For a subscription through a trading venue, the [ledger checks][account] that the reserve receives the deposit in the same transaction that creates the shares. An issuer can also deliver shares already included in the reserve report. They were counted when the price was set, so delivering them takes no second deposit.
+
+### Check the price
+
+A reserve report identifies the price sources, valuation rule, share count and observation period. Validators check a proof that the approved calculation ran on the reported figures. They also check those figures against the ledger.
+
+Count in atoms, the smallest units. **A** means assets less reported debts plus eligible deposits recorded separately, counted once. **S** is supply in share atoms and **U** is share atoms per coin. For positive supply, round the price **F** down and required backing up.
+
+```math
+F = ⌊A × U / S⌋
+⌈S × F / U⌉ ≤ A
+```
+
+Take a second portfolio. It reports $10,000 backing 3,000.5 coins, with a million atoms per dollar and per coin. Divide 10,000,000,000 × 1,000,000 by 3,000,500,000. The price rounds down to **$3.332777**. Required backing rounds up to 9,999,997,389 atoms. Quoting just one atom more per coin would leave the reserve 389 atoms short.
+
+### The $2,000 debt
+
+A creditor produces a signed statement showing that this portfolio owed $2,000 when the manager reported zero debt. The proof and every line of arithmetic above can still pass if the loan appears nowhere in the evidence or ledger.
+
+Now suppose the missing $2,000 was owed to holders who had already redeemed. Validators see those unpaid claims on the ledger and reject the report. A manager cannot erase that debt by leaving it off a statement.
+
+Validators cannot see the outside loan, and they do not judge loans. The creditor takes the signed statement to the issuer, the party responsible for the coins. The issuer can pause new issues and redemptions and submit a corrected report. Validators then check the new proof, supply and backing.
+
+With supply unchanged, $8,000 divided by 3,000.5 rounds down to **$2.666222**. Holders absorb the 20% loss in backing. They can keep their coins or request redemption once the route reopens.
+
+### What does a holder own?
+
+The ledger proves three things: how many shares Mira holds, the price from the last accepted report, and, once she redeems directly, the fixed amount of her claim. The issuer’s published terms say who must pay and in what order. The ledger cannot reach into a brokerage account, so Mira should read those terms as carefully as the price.
+
+A recorded redemption claim keeps its original amount. If someone already left at the inflated price, the remaining holders bear the extra shortfall. Who reimburses them remains unresolved.
+
+## 3. When can a holder rely on a payment?
+
+Mira’s friend sees the transfer in a wallet. Is it safe to deliver the research?
+
+Post Fiat uses **proof of authority**. A public roster names the validators entitled to vote. Each has one vote. A proposer orders transactions into a block. The other validators repeat the work and compare a fingerprint of the resulting ledger. They vote first on the proposal and then on committing it.
+
+On the six-validator test network, [five matching votes][quorums] at each stage make the block final. A final block can contain a failed payment, so the friend checks the receipt and the 500-share credit before sending the report.
+
+### Who chooses the voters?
+
+The rules chosen at launch specify who can change the roster. One arrangement requires council approval. Another requires signatures from the current validators.
+
+The design goes further with **Cobalt**, a method for validators who do not all trust the same people. Each keeps its own list of operators it relies on. Cobalt accepts a change to the roster only when enough of those lists agree and overlap. As long as the number of faulty validators stays within the stated bound, two conflicting changes cannot both pass. There is no fixed election day. Each approved change names the block at which it takes effect.
+
+A [program on a general blockchain][compare] can enforce the same portfolio accounting. It inherits the chain’s voting rules. Running a separate chain is worth the cost when holders need a named group accountable for settlement and post-quantum signatures on both payments and votes from launch.
+
+A small roster concentrates trust until independent operators join. If one operator controls two of six voters, a single outage at that operator can stop Mira’s withdrawal.
+
+### Who pays the validators?
+
+Most chains pay validators by printing new coins, which dilutes everyone who does not run one. Post Fiat prints none. The supply of its native coin, **PFT**, is fixed at [100 billion][supply] when the main network starts. A payment costs a small fee in PFT, and the ledger destroys it. Sending 5 PFT with a fee of 0.001 costs 5.001, and the supply falls by 0.001.
+
+Validators receive no part of that fee. They run a machine because they need the ledger to be right: a desk that saves $1 of reconciliation on each of 2,000 orders a month can spend $2,000 on validating and break even. The XRP Ledger showed that a payment network can run without validator rewards. And because votes belong to named validators, buying coins buys no votes.
+
+### Why set money aside?
+
+An ordinary payment waits its turn because two payments can compete for the same balance. **FastPay** lets a payer set money aside in a finalized deposit. The deposit creates a coin with an owner and a version number.
+
+Validators reserve that version before signing an order. With at most one faulty voter in six, two groups of five share an honest voter who refuses a conflicting order. A merchant can collect a certificate, the signed votes for that payment, in one round trip without waiting for unrelated payments. The recipient can spend once a certified block records settlement.
+
+![An ordinary payment waits for ordering. FastPay reserves a previously funded coin and collects signatures directly. The recipient checks certified settlement before spending.][fastpay]
+
+### How does Mira get her money back?
+
+Mira swaps her remaining 500 coins for shares in a different portfolio. Both transfers succeed together or neither does. She wants cash today, so she sells the new shares for 490 pfUSDC. At a dollar per receipt and $500 of backing, selling now costs her $10 before fees.
+
+On the way in, a deposit proof established that the designated Solana vault received the funds. Post Fiat credits that deposit once. On the way out, Mira burns her receipts. Solana verifies the finalized burn before releasing USDC. Payment and cancellation use the same one-time marker, so only one can succeed. Mira checks the credit on Solana before counting the money as hers.
+
+## 4. Machine judgment and the right to challenge
+
+Fiat money rests on judgment. A committee setting interest rates can publish minutes, forecasts and every vote while leaving the decisive judgment in the room. Give another committee the same papers and it has no procedure for reproducing the decision. That is what this paper means by fiat, and what the name Post Fiat answers: **judgment that can be run again.**
+
+The same problem arises when someone judges which companies belong in a portfolio or which validators deserve trust. The project’s [first paper][old] asked the second question. Giving a machine that job changes little unless someone else can repeat the decision and challenge it.
+
+**Replay means identical inputs produce identical output bytes.** Save the documents, instructions, model version, software, hardware settings and output format. A second operator repeats the run, compares every byte and applies the same rule to turn scores into holdings.
+
+Signing the evidence list before trading lets Mira detect a later substitution. A challenger can identify a disputed line, supply contrary evidence and show which holding changes. The sponsor publishes the correction alongside the original so reviewers can replay both.
+
+![A reviewer follows signed evidence through the model and compares the output byte for byte. A challenge sends disputed evidence back for correction. The authorized decision identifies the version used.][judgment]
+
+### The portfolio that failed
+
+[Researchers][studies] asked a model to score 1,000 companies against four investment themes. Two machines produced identical responses for all 4,000 decisions. Three themes became portfolios.
+
+The fourth was Critical Minerals. The diversification rule needed at least five companies to fill the portfolio. Only three qualified, leaving 40% unfilled. The program rejected the index. To include two companies that scored below the threshold, the sponsor would have to change the published test. Mira could see the change before buying.
+
+### The mistake that replay preserved
+
+In a [second experiment][studies], a model scored the institutions behind 55 validators. Two independently owned machines ran the test twice each. All 165 comparisons against the first run matched. Yet 36 profiles scored zero, including all 20 Post Fiat profiles. A test of name recognition misses the work of an unfamiliar operator.
+
+An earlier version had a deeper problem. **42 of 55 profiles disclosed validator list membership.** The model judging reputation could see whom others already trusted.
+
+Researchers rebuilt the profiles using identity evidence alone. Two affiliations fell away because no primary source connected the institutions to those validators. Twelve scores fell and three rose. A perfect replay of the old inputs would have preserved the mistake.
+
+### Who still decides?
+
+The sponsor decides whether to trade. In a validator review, a model can flag a candidate for closer inspection. The existing authorities retain the vote.
+
+Machine governance changes what people vote on. In the proposed system, authorities adopt a published test for admission. Validators enforce its result for every candidate. Changing the test requires a new authorization. Mira can ask whether the people choosing the rule changed it after seeing who passed.
+
+## 5. Keys that last
+
+**On the test network, public payments and validator votes already use signatures designed to resist quantum computers. The proofs behind reserves and bridges still rely on classical cryptography.**
+
+Imagine the friend keeps the 500 coins for ten years. The old receipt shows who received them. If the account still accepts a vulnerable signature, a thief with a sufficiently powerful [quantum computer][nist] could forge a new payment for all 500 coins. The thief has no need to rewrite the old block.
+
+Post Fiat separates control of the account from permission to spend. The owner uses a long-term key to appoint a daily signer. Replacing that signer preserves the address. Both signatures use [post-quantum methods][keys], with different mathematical foundations.
+
+Protecting an old payment from disclosure takes a third key. Someone who saves an encrypted payment today can try to identify the recipient and amount years later. Changing the spending key leaves that copy untouched. The private payment design protects the contents with a separate secret shared with the recipient.
+
+![The owner appoints a spending key without changing address. Separate signatures protect payments and votes. Encryption protects private notes. Reserve and bridge proofs still need separate upgrades.][quantum]
+
+### What runs today
+
+| Stage | Evidence on the controlled test network |
+| --- | --- |
+| [Live on testnet][evidence] | Payments, encrypted reward messages, validator votes and two-way transfers through Solana. Both reported portfolios had zero shares outstanding. |
+| Being built | Mira’s full portfolio journey, private transfers and a public message browser. |
+| Research | Binding machine selection of holdings and validators, and lending against portfolio shares. |
+
+In the finished service, Mira’s friend receives half a portfolio with the hedge intact. The friend can [recompute the price][proof], see every claim recorded against the reserve, and rerun the judgment that chose the holdings. The manager’s word is no longer needed for the arithmetic, the recorded claims or the model run. The custodian must still hold the assets, the issuer must still disclose its debts and pay redemptions, and the price source must still tell the truth. A holder can now see exactly where trust begins.
+
+---
+
+## Annex
+
+### A. Constants and accounting
+
+| Parameter | Value and scope |
+| --- | --- |
+| Native currency | [100 billion PFT at mainnet genesis][supply]. One PFT contains 1,000,000 atoms. No inflationary block reward. |
+| Reserve freshness | For the [SP1 reserve proof system with ledger adjustment][reserve], at most 100 blocks from the observation cutoff. A cutoff at 500 permits use through 600 at the latest. |
+| Opening price | At zero supply the separate adjustment must be zero. The price is one valuation unit. At positive supply the price must be positive. |
+| Testnet finality | Five matching votes from six validators in each voting stage. One arbitrary fault tolerated under the assumptions below. |
+
+**Who receives the money?** At the [primary market example’s][primary] 0.5% fee, $1,005 buys $1,000 of new shares. The reserve receives $1,000. The $5 dealing fee stays separate. A sponsor can contract with an analyst to produce a replayable selection. Their agreement decides how the analyst gets paid. On resale the buyer pays the seller and a venue can charge for matching them.
+
+PFT, the ledger’s native coin, pays for settlement. The [minimum transfer fee][fees] reflects encoded size and account creation. Sending 5 PFT with a fee of 1,000 atoms costs 5.001 PFT. The ledger burns the fee in full. Validators receive neither those fees nor newly issued coins. An operator spending $2,000 monthly and saving $1 per order on reconciliation breaks even at 2,000 orders. PFT promises no yield, appreciation, portfolio share or queue priority.
+
+#### How a share enters the count
+
+| Operation | Ledger check |
+| --- | --- |
+| Routed subscription | Under the [adjusted reserve rules][reserve], the recorded [increase in principal][accounting] must match the incoming reserve amount. A promise to pay fails this test. |
+| Direct issue | [NavMintAtNav][mint] draws on supply already covered by the finalized report. It does not always require fresh principal. If it uses bridge settlement, the [matching allocation][allocation] must be unused and is retired at issuance. |
+| Private issue | The adjusted [private path][privateguard] rejects an issue backed only by pooled settlement evidence. |
+| Inventory | The [asset family][family] includes related series. [Issued supply][issued] includes balances, open escrows, locked offers and applicable route holdings. [Private balances][inventory] count too. |
+| Direct redemption | Burn the shares and record a debt. [Pending debts][liability] set a minimum for reported liabilities. Adding them to inventory would count retired shares again. A [recorded claim][available] survives a price refresh and settles once. |
+
+The [challenge test][dispute] and [transaction handler][correction] distinguish the waiting period from a right to challenge. The adjusted SP1 profile verifies the proof on submission and refuses the ordinary challenge transaction. The [issuer’s halt][halt] and a new report are separate actions. Transaction order records when a claim arose. It establishes no creditor ranking.
+
+### B. Quorums and changes of authority
+
+Fix one roster at one height. Assume authentic signatures, reliable fingerprints, identical execution and honest voters preserving votes and locks across restarts. For **n** validators, **f** counts tolerated faults and **q** is the minimum vote count.
+
+```math
+f = ⌊(n − 1) / 3⌋
+q = ⌊2n / 3⌋ + 1
+```
+
+For six voters, f = 1 and q = 5. Two sets of five overlap by at least **2q − n = 4** voters. Conflicting certificates in one round would require four double votes, including at least three honest voters under these assumptions. Across rounds, [Consensus v2][consensus] also restricts what a validator can support after recording a lock. Two silent validators leave just four votes.
+
+![Five Prepare votes support moving to Precommit. The five Precommit voters share at least four voters with the first group. The recipient checks the accepted payment receipt separately.][finality]
+
+**How often can the roster change?** There is no periodic election. The founding configuration selects the procedure.
+
+- In the [council profile][council], an admission, removal or key rotation must clear the approval threshold. It cannot displace a pending change. The first effective block must follow inclusion. A change included at 100 can first apply at 101.
+- In the [registry][registry] with quorum enforcement active, the current roster signs by quorum. Only [one update can be pending][pending] through its activation block. It must activate [within 100,000 blocks][horizon] of inclusion. An activation at 100 leaves the old roster signing 100 and the new roster signing 101. [Cobalt authority][cobalt], where selected, adds agreement across trust lists and continuity checks. Active bridge rules can also constrain rotation.
+
+**Settlement.** For a native [FastPay order][fast], inputs = payment + change + burned fee. In atoms, 10,000,000 = 6,000,000 + 3,998,000 + 2,000. The spending rule in the paper describes accounts with a long-term root key. FastSwap exchanges prefunded balances on reciprocal signed terms. An exit claim returns value to the main ledger. The [Solana bridge][bridge] checks deposit identity and finality. The destination credit confirms payout.
+
+### C. Five ways to hold value
+
+The first two rows describe products. The other rows separate application design from settlement. Compare the Ethereum vault and the NAVCoin using the same custodian, valuation inputs and replay procedure.
+
+| Example | Application rules | Ledger rules |
 | --- | --- | --- |
-| What backs my units? | A specified calculation used the committed inputs and matched the configured proof and accounting rules. | The custodian controls the assets, recorded all debts and avoided pledging the same assets elsewhere. |
-| Can I leave? | A claim was recorded, or a particular settlement actually executed. | There is enough accessible cash and the issuer can honor any remaining obligation. |
-| Who can see the trade? | A shielded exchange can verify both legs without publishing the note openings. | Timing, public entry and exit, counterparties or network records may identify the trader. |
-| Is the payment final? | A particular committee certified a block or a particular payment order. | Which evidence makes the output usable, who controls the validators and whether recovery remains available. |
+| [Franklin OnChain fund][fund] | Shareholders transfer fund shares. The fund [calculates NAV][fundnav] under [board oversight][board]. The transfer agent keeps the official record. | The selected network checks signatures and orders transfers. |
+| [USDC on Ethereum][usdc] | Dollar redemption target and [reserve reporting][reserves]. A [contract administrator][circle] can upgrade the implementation. | Ethereum orders transfers. Validators do not audit reserve accounts. |
+| [Ethereum vault][vault] | A transferable vault can check deposits, price inputs and redemptions. Its code determines [upgrade rights][upgrade]. | Validators repeat execution. [Finality weight tracks staked ETH][stake]. The chain does not select holdings. |
+| [XRP Ledger token][xrpl] | An issuer can represent a share and publish its valuation and selection method. | Trusted validators vote on [amendments][amend]. Account signatures use [classical keys][xrkeys]. |
+| Post Fiat NAVCoin | The sponsor chooses the investment rule. Holders can replay it with the evidence. | Covered [reserve checks][reserve] are native to block execution. Each named validator has one vote. |
 
-The analysis assumes an authentic starting ledger, secure keys, correct implementations and the stated bounds on dishonest validators. A corrupt price source can mislead honest validators. A committee that stops signing can interrupt settlement even if every balance is correct.
+**Application choice.** A shared Ethereum vault can refuse the dealer’s unfunded subscription just as Post Fiat does. An additional vault must implement or reuse the rule. Both depend on [external prices][oracle] and honest custody. Either application can publish a model run. Neither network’s validators judge whether the stocks are good investments.
 
-### 1.1 Follow a redemption through the ledger
+**The ten-year holder.** On Ethereum, an upgradeable [smart account][smart] can change its signature checks. An ordinary account still using classical authorization needs to migrate before a forgery becomes possible. Account upgrades alone leave [validator signatures][bls] unchanged. Ethereum’s [public roadmap][ethkeys] describes new wallet signature options, a switch to post-quantum validator signatures and work to combine many signatures into compact proofs. Moving the 500 coins to a protected account secures the owner’s permission to spend. Changing how the chain certifies that transfer takes a network upgrade. Applications and bridges need their own upgrades.
 
-Use a hypothetical fund with $7 million in equities, $3.2 million in cash and $200,000 in liabilities. Of the cash, $700,000 is available for immediate on-ledger settlement. The resulting $10 million is an illustrative balance sheet, independent of any deployed issuer.
+Post Fiat’s testnet already uses post-quantum signatures for public payments and validator votes. It must still replace classical reserve and bridge proofs. If a bridge with $1,000 in custody issued 1,000 valid receipts and another 1,000 against a forged deposit, only 50 cents would back each receipt. A smaller roster also exposes holders to correlated outages. A team that accepts Ethereum’s consensus and migration plan can implement the portfolio there without recruiting an independent validator network.
 
-Each unit needs four records. The **asset** identifies the exposure. The **methodology** specifies how to value it. The **custody record** identifies who holds the backing. The **settlement record** identifies where the unit can move. Separating these records lets an auditor ask whether a token changed hands, a new claim was created, or a custodian actually paid cash.
+### D. Keys and remaining risks
 
-Consider an investor redeeming **50 shares at $100** with no fees. Follow the ordinary public path under the reserve and ordering profiles below.
+The [account profile][root] uses a hash-based SLH-DSA-SHA2-256s root to appoint a consenting signer. A root signature takes 29,792 bytes. The lattice-based ML-DSA-87 signature for everyday payments and profile votes takes 4,627 bytes. Five occupy 23,135 bytes before metadata. The larger root signature is needed only for infrequent account decisions.
 
-1. **Set the price.** The issuer submits a reserve proof. Validators combine its net assets with eligible ledger deposits. Once finalized, the resulting price can support orders within its time and volume limits (R1–R3). The manager separately reconciles the external register (R4).
-2. **Record the claim.** The investor authorizes a redemption. In a block containing that request, execution checks the price and remaining capacity. With the full $10,000 allowance available, the debit consumes $5,000 of it and creates a $5,000 obligation (R5).
-3. **Verify the record.** A holder checks the Consensus v2 certificate for the block and verifies the execution result. A certified block can contain a rejected request. If the committee changed, the holder also needs an authenticated membership history. Cobalt checks proposed changes to trust relationships (R9–R10).
-4. **Collect payment.** The investor still needs evidence that the cash leg settled. For a bridge release, reconcile the ledger settlement with the credit at the destination. Until then the investor has a claim.
+In [PFSH03][notes], a private payment protocol, ML-KEM-1024 establishes a shared secret and AES-256-GCM encrypts and authenticates the private record of value. Each input carries an ML-DSA-65 signature. A one-use tag prevents duplicate spending. Independent cryptographic review remains necessary.
 
-Other paths answer different questions. Asset-Orchard lets holders exchange private notes (R7–R8). FastPay certifies transfers of eligible coins and FastSwap coordinates a swap decision (R11–R12). None is a required stage in this public redemption or evidence of a custodian's payout.
-
-### 1.2 How a reserve observation becomes a price
-
-**R1 · Authenticate the observation (CODE).** Under the SP1 NAV reserve profile, an issuer or reserve operator submits a packet for one epoch, a numbered valuation period. SP1 proves execution of a designated program. The ledger verifies its Groth16 proof against the configured program key. The 584-byte public statement begins with `PFNAV001` and big-endian version 1.
-
-The statement binds the genesis, asset, proof profile, valuation policy, source list, unit, epoch and observation interval. It classifies quantity evidence separately from valuation evidence. A verified holding can still have an estimated price. Each classification must account for all 1–64 sources. Net assets must equal gross assets less liabilities. A profile excluding issuer-controlled sources rejects any controlled quantity count, valuation count or value.
-
-**R2 · Reconcile supply and backing (CODE).** The proof reports a base value. The ledger adds an **overlay** for eligible backing received outside that base. Use the observation's start height b and end height c. Read the saved ledger at c. Include subscription allocations retired for issuance after b and principal credited after b on eligible settlement routes. A route specifies how value moves between assets or ledgers.
-
-For b = 90 and c = 100, a credit at 90 stays out of the overlay. A qualifying credit at 91 enters it. A credit at 101 is absent from the snapshot. The issuer must exclude the credit at 91 from the base or the same money could count twice. The packet binds the proof and the ledger adjustment. The adjustment cannot exceed 10% of base net assets or 100,000 whole valuation units, whichever is smaller. Its increase over the preceding adjustment cannot exceed 10,000 units.
-
-Let A be the combined assets in valuation atoms, S the authorized share atoms and U the number of share atoms in one NAVCoin. An atom is the smallest integer unit. For S greater than zero, the price F in valuation atoms per whole share must satisfy
-
-```text
-F = floor(A × U / S) > 0
-issued inventory ≤ S
-ceil(S × F / U) ≤ A
-```
-
-For zero supply the overlay must be zero and F must equal one whole valuation unit in atoms. For the example fund at six decimals on both sides, A = 10,000,000,000,000 and S = 100,000,000,000. With U = 1,000,000 the result is F = 100,000,000, or $100. If the extra 1,000 shares in the opening example are visible in issued inventory, the packet fails the inventory check. If nobody reports them and no connected record exposes them, the check cannot discover them.
-
-**R3 · Limit reuse of a price (CODE).** The executor reads the saved ledger projection at cutoff c. Submission must follow by 1–10 blocks. Finalization requires an eligible submitted packet and expiry of any challenge window. A priced write must match the finalized packet and still have sufficient backing. Block c + 100 is the last possible use under the hard age limit. A profile or route can expire earlier.
-
-The executor checks the trial state after each write. It adjusts authorized supply for shares created and retired, deducts redemption obligations from available assets and counts both purchases and redemptions toward a gross limit of 10,000 whole valuation units. A direct mint uses existing authorized capacity. A route subscription can expand it. Switching routes cannot refresh the limit.
-
-Take a separate one-dollar fixture. The ledger starts with 101,000 units, adds 5,000, redeems 2,000 and adds another 3,000. It now owes 107,000 units. The gross movement is 10,000. A further redemption of 10 lowers the net obligation but fails `nav_epoch_flow_exceeded`. This protects the price boundary at the cost of immediate access.
-
-### 1.3 Supply perimeter, cohort-segregated redemptions, and the cash leg
-
-**R4 · Count each claim once (SPEC ONLY reconciliation model).** At a common cutoff, classify each unit by its current economic owner and location. In this model a locked unit backing a foreign token counts only through that token. An uncompleted transfer occupies the in-flight category until the destination credit or source refund is confirmed.
-
-```text
-native + shielded + external + in flight = authorized claims
-70,000 +   12,000 +   15,000 +     3,000 = 100,000
-```
-
-The overlay includes matching shielded inventory. A bridge receipt verifier can authenticate a specific receipt against a finalized block. Neither proves completeness of this four-way register across every external venue. Reconcile identifiers as well as totals. One missing claim and one duplicate of equal size can cancel numerically.
-
-**R5 · Distinguish a redemption from payment (CODE).** A direct redemption debits the owner's balance and records the amount, price and epoch. The overlay accounts for that obligation immediately. A later refresh must preserve the claim. A retired allocation is a record of backing already used for issuance. Settlement against it checks the amount, prior releases and available receipt capacity. Replaying a settled claim must fail. An outstanding claim can therefore coexist with an updated NAV.
-
-**Cash reconciliation.** Suppose a bridge holds 1,000 cash tokens. The register shows 850 outstanding, 100 deposited but awaiting credit and 50 burned but awaiting release. All 1,000 are spoken for. Paying the 50 reduces both custody and pending releases. Cancelling the burn and restoring 50 outstanding instead leaves custody unchanged. Counting the restored balance and the pending release together would overstate the liability.
-
-**Who pays for an illiquid exit? (SPEC ONLY)** Suppose holders of 10,000 shares request a total of $1 million. This is a queue. At $100 a share, R3 admits at most 100 shares per fresh $10,000 allowance, even with no subscriptions. Processing the queue would require at least 100 such allowances at a constant price. For the cost comparison alone, hold the mark fixed and aggregate the sales. Suppose selling their proportional portfolio yields $990,000 after costs. Spreading the $10,000 shortfall across all shares charges continuing holders $9,000. A segregated redemption would lock the departing shares, assign the realized proceeds to that group and retire the shares upon settlement. They receive $99 each. The remaining $9 million still backs 90,000 shares at $100. This requires enforceable segregation, an agreed allocation of costs and a procedure for failed sales. The ledger claim alone supplies none of those terms.
-
-### 1.4 Liquidity, stale prices and the cost of dealing
-
-**How much cash can leave? (SPEC ONLY)** Consider a policy that counts equities at 80% for liquidity and at full market value for NAV. Cash counts at par. The fund's liquidity measure is `0.8 × $7m + $3.2m − $0.2m = $8.6m`. Require at least 85% of net assets after each withdrawal. For cash payment r,
-
-```text
-8,600,000 − r ≥ 0.85 × (10,000,000 − r)
-0.15 × r ≤ 100,000
-```
-
-The policy permits at most $666,666.66 in whole cents, or 6,666 whole shares at $100. Paying out the full $700,000 would leave $7.9 million against $9.3 million, about 84.95%. Even the smaller policy limit is only an upper bound. R3 can restrict an actual transaction much sooner. Starting again from the original balance sheet, adding equities worth x consumes five cents of liquidity headroom per dollar. The same policy caps that addition at $2 million.
-
-**What if the market moves first? (illustrative)** Suppose the true price rises to $102 while the last verified price remains $100. Assume the route admits a subscriber who buys 100 shares for $10,000 before fees, using the entire gross allowance. The combined fund is worth $10,210,000 across 100,100 shares. The original holders lose about $199.80 in aggregate relative to their pre-trade mark. That amount accrues to the new subscriber. An age limit reduces the time available for this trade. It cannot bound a price jump.
-
-An alternative issuer policy could commit orders before the next observation and settle only at the new price within each buyer's limit. Buyers would bear more price uncertainty. A missed valuation would delay execution. This forward-pricing proposal is **SPEC ONLY**.
-
-**Route arithmetic (CODE).** After vault-safety activation the base inflow rounds up and the base outflow rounds down before the route multiplier. One share valued at 901,031.13 settlement atoms costs at least 901,032 base atoms to subscribe. A redemption at 9,995 basis points pays `floor(901,031 × 9,995 / 10,000) = 900,580`. A minimum of 900,581 rejects the trade. This single atom matters when an order can be split repeatedly.
-
-### 1.5 What an independent observer can challenge
-
-A proof can preserve the privacy of a calculation while the public learns its totals. The observer's harder problem is identifying what was left out. Consider two issuers presenting the same $1 million custody balance. Each statement can be authentic. Two separately valid proofs can still leave $2 million of claims backed by only $1 million.
-
-**What can a creditor check?** Reconcile three records at the same cutoff, in the same units for each asset.
-
-1. **Asset attestation (CODE).** Verify the source signatures or attested transcript against the governed route, observation window and reserve proof public values. The route check excludes reuse of a registered custody source across issuers. It cannot discover an undisclosed lien, an unregistered alias or a liability outside the submitted records.
-2. **Public liabilities (CODE).** Reconcile issued supply to outstanding units across public balances, escrow and other custody, including each shielded reserve and collected fees exactly once. Deposits and exits reclassify backing. Only authorized creation and retirement change issued supply. Count unpaid redemption obligations against available assets even after the shares have been retired. Check the per-asset turnstiles in R8 separately. A surplus in one asset cannot cover a shortfall in another.
-3. **Creditor inclusion (ROADMAP).** A Provisions-style extension would publish a signed Merkle-sum root per issuer, asset and cutoff. Each leaf commits to a unique blinded creditor identifier and a nonnegative balance. Internal hashes bind both child hashes and checked sums. Give each creditor its opening and ordered sibling hashes and sums to recompute the root and total. Require range and no-overflow proofs for hidden amounts, reconcile the root total against the public register without double counting, and compare eligible controlled assets against all included claims. A missing creditor must be able to dispute omission. Even a valid path proves inclusion of only that claim. The current reserve proof issues no such receipt.
-
-**R6 · Determine whether a challenge can halt the asset (CODE).** The active SP1 reserve profile in R1 verifies the proof on submission. A challenge transaction against that packet fails with `nav_packet_consensus_verified`. A manager who finds missing shares cannot rely on this transaction to stop trading.
-
-On a profile that permits challenges, a holder can instead risk a bond to halt the asset before a disputed price takes effect. The challenger must meet the profile minimum and maintain the account reserve after paying. The executor marks the packet challenged and halts the asset. A second challenge to that packet fails.
-
-At finalization the executor resolves nonzero challenge bonds for that asset through the finalized epoch. If a different packet wins **in the same epoch**, the challenger gets the bond back. Otherwise the issuer receives it, even if the issuer skipped the disputed epoch. The executor clears each bond after crediting it. The potential benefit to the holder is preventing a bad trade. There is no bounty for detecting an omission.
-
-### 1.6 What a private exchange proves
-
-A shielded note is a claim whose details can be opened by its holder. A public commitment fixes those details. A nullifier marks a note as spent without publishing the opening. **Asset-Orchard** uses these records to exchange two assets in one action.
-
-**R7 · Verify both legs (CODE).** Select the circuit for the execution height. Check the chain domain, spend authorizations, pinned verification key and proof. The node requires zero swap action fee, a retained tree root, unused nullifiers and fresh output commitments. It checks accounting records against the verified action and requires equal input and output commitment sums. A bad proof or a failed check prevents the swap from applying.
-
-The pricing circuit has a useful counterexample. In this test, pfUSDC and pNOK are the two asset identifiers. At a ratio of 21/2,000,000, 20,000,000 pfUSDC atoms exchange for 210 pNOK atoms. Changing both sides of the pNOK transfer to 211 still conserves each asset. It fails the price constraint. This mock-prover example separates a correctly priced exchange from a merely balanced exchange.
-
-**R8 · Keep public inventory by asset (CODE).** For ordinary entry and exit, the pool adds deposits and subtracts withdrawals independently for each asset. Start with 1,000 atoms of A and 500 of B. After withdrawing 400 A, a request for 601 A fails `asset_orchard_accounting_underflow` and leaves both balances unchanged. A withdrawal of 600 A passes this check. Surplus B cannot pay a claim on A.
-
-This cap limits public extraction. If a proof system failed, a counterfeit note could still consume real inventory before a legitimate holder exits. Amounts, timing and destination accounts can also identify thinly traded flows. One holder's disclosure proves nothing about all other positions.
-
-**Two pools, two risk limits.** The genesis PQ pool identity is `PFT-PQ-SHIELDED-POOL-V1` in `crates/types/src/pq_payment.rs`. Chain, genesis and protocol version bind its payment context. Domain eligibility, governance activation and freezes still govern use. This Binius pool uses PFSH03, ML-DSA spend authorizations and ML-KEM delivery. Its transparent proof relies on the [conditional masked-code analysis](specs/pq-private-payments-v4-pfsh04.md#round-34-sampling-and-masked-reedsolomon-distance). PFSH04 remains a proposal.
-
-Orchard and Binius keep separate roots, spent-note indexes, verifiers and per-asset backing. Neither accepts the other's notes or debits its inventory. In Binius, `reserve′ = reserve + mint − exit − inner_fee` must fit an unsigned 64-bit amount. Orchard enforces its own turnstile. A quantum break of Orchard could expose old ciphertexts or allow counterfeit withdrawals up to its remaining inventory. It gives no direct authority to mint Binius notes. A withdrawn unit can still circulate publicly, so isolation cannot compensate an injured holder.
-
-**Sunset policy (ROADMAP).** Announce a governance cutoff for new Orchard deposits, allow a monitored withdrawal window while verification is still credible, then reconcile remaining claims and retire the pool only after resolution. Migration requires a finalized Orchard exit to a public balance and a separately authorized Shield of an eligible asset into Binius. Amount and timing can link the two actions. If classical soundness is already in doubt, suspend automatic exits for reconciliation. No private conversion proof or automatic sunset height is assumed.
-
-### 1.7 Market design for private exchange
-
-**Does crossing orders hide trading intent? (SPEC ONLY)** Imagine a sealed auction in which limit orders cross at one price. At that price buyers want 900 units and sellers offer 800. The auction can match 800 on each side, leaving 100 to buy. A report of the 100-unit residual alone omits the 1,700 units of gross interest. It can still reveal the most informative part of the trade.
-
-Suppose an informed buyer supplied the last 100 units and all other interest balanced. A dealer receiving only the residual faces entirely informed flow. If the dealer sells at $100 and the next independent mark is $102, the dealer loses $200 on those units before fees or hedging. Small residual volume gives no guarantee of small price impact.
-
-A defensible experiment would commit orders before the cutoff, require a stated price limit and leave unmatched orders unfilled unless the trader separately approved external execution. Compare signed price changes after equal time intervals for crossed, unmatched and routed orders. Group related orders by participant. Report fill rates and trading costs alongside any reduction in disclosed volume. R7 verifies bilateral settlement. It implements no auction or automatic external routing.
-
-## 2. When can a holder rely on settlement?
-
-### 2.1 Ordered blocks and changes of authority
-
-**R9 · Certify the same block (CODE).** Consensus v2 uses a registry of authorized validators. For n members, the quorum is `floor(2n / 3) + 1`. A quorum certificate is a set of authenticated votes for a common statement. The commit verifier checks the proposal, its justification and both prepare and precommit certificates. They must certify the same proposal block and round in their respective phases. Duplicate votes, a foreign domain and a certificate encoded for the wrong activation height fail verification.
-
-For seven validators, two groups of five share at least three members. If at most two are dishonest, at least one honest signer lies in the intersection. Agreement across rounds also depends on retaining voting locks through restarts. With only four validators available, a new quorum cannot form.
-
-**Two-phase view change (CODE).** [HotStuff §7.2](https://arxiv.org/pdf/1803.05069) motivates the local recovery rule. A timeout closes the view for fresh votes. Its signer must report a verified Prepare certificate covering any durable precommit. A later proposal quotes the previous view's quorum timeout certificate and follows its elected high certificate, if present. A conflicting Prepare requires either a newer verified Prepare certificate for the proposed block or a timeout quorum at or above the local lock whose highest report is absent or strictly below the lock. The latter excludes a commit at that lock under honest intersection. It authorizes that Prepare only. The signer retains its durable lock and voting history. Compact bounded timeout evidence authenticates the reports and carries the elected certificate. Historical evidence still resolves every referenced certificate. See `authorize_consensus_v2_prepare_vote` and `verify_consensus_v2_timeout_certificate` in `crates/ordering_fast/src/consensus_v2.rs`.
-
-**R10 · Check a change of membership (CODE).** The Cobalt safety check compares the groups on which the old and new configurations rely. For a group of size n, threshold q and declared fault budget t, require `t < 2q − n` and `2t < q`. For every covered old/new pair, compute
-
-```text
-minimum overlap = max(0, old threshold + new threshold − distinct IDs in the union)
-```
-
-Require that minimum to exceed the declared number of potentially dishonest identities across the transition. Also check registry and trust-graph roots, parent linkage, a strictly later activation height, coverage and any required challenge clearance.
-
-Replace G with H in the set A through G. The union now has eight IDs. Hold the fault budget at two. Thresholds of five on both sides guarantee only two common signers. Both could be dishonest. Thresholds of six guarantee four, so at least two must be honest. Both thresholds meet the local inequalities. Only the six-vote threshold passes this transition check. The second configuration needs six available validators and tolerates only one absence. The tighter bound costs availability.
-
-The six-vote example illustrates the inequality. The ordinary [Cobalt admission profile](specs/consensus-v2.md) fixes the threshold at `floor(2n/3)+1`. An operator cannot raise it ad hoc. At a designated slot the incumbent orders one witnessed transition or one registry operation. Each successor must independently pass the parent, graph and honest-overlap checks. A missed slot requires a new proposal and signatures. Multiple identities may share one operator.
-
-**What if progress stops?** Live asynchronous binary Byzantine agreement (ABBA) has no approved common random source. The implementation rejects both simulation coins in live mode. The deterministic fallback in `build_mvba_valid_input_set` sorts valid candidate IDs, removes duplicates and chooses the least. Equal input sets yield equal choices. Different views need not converge. This rule supplies neither unpredictable randomness nor asynchronous termination.
-
-A governance stall leaves the last authorized roster in force. If its block quorum still responds, validators can change views and finalize ordinary work. If the incumbent loses quorum, halt at the last certified state. Recover its quorum with intact signing history and verified state before resuming. A timer, minority vote or unilateral rollback cannot install a replacement. A missing quorum cannot distinguish a partition from permanent loss.
-
-**Offline halt rescue (SPEC ONLY for this revision).** To abandon the old domain, independently verify and pin the last finalized chain ID, genesis, height, block ID and state root. Require an expected nonzero recovery epoch and a previously provisioned, ordered council of 4–128 distinct ML-DSA-65 keys. Under `postfiat.governance.halt-rescue.v1`, more than two thirds must sign the council, checkpoint, epoch, new chain ID and successor genesis in strictly increasing member order. Without those pins and signatures, remain halted.
-
-This separate governance decision authorizes review of a successor. It cannot certify that the old chain has stopped, commit an old-chain block, reset a lock or import balances. Review migration independently. Clients must opt into the successor trust anchor and operators must start separate signing databases.
-
-### 2.2 Fast payments and swaps
-
-**R11 · Separate certification, application and recovery (CODE).** FastPay lets an owner request signatures on specific versions of owned coins before ordering an individual payment in a block. The recipient should distinguish three events.
-
-1. **Certificate.** Verify the owner, input versions, order, committee epoch, recovery window and quorum. The [updated wallet](specs/transparent-transaction-envelope.md) also signs an input digest, required by the new opt-in genesis rule after this baseline. A missing reply leaves the outcome uncertain.
-2. **Application.** A validator's acknowledgement binds the order, certificate and resulting state to that validator. It does not tell a disconnected replica which effects it missed. Check the destination's eligibility for issued assets.
-3. **Ordered recovery.** Under recovery v2, a valid decision at or after the recovery close can apply a revealed certificate or cancel an eligible order. The ledger records the decision against the input versions so they cannot be used again. This replay protection is called a fence. A conflicting revealed spend blocks cancellation.
-
-In a four-validator test an order uses version 1, expires at height 101 and closes recovery at 102. With no revealed certificate, three valid cancellation attestations suffice at 102. Two signatures or one duplicated vote fail. Cancellation advances the object to version 2. Replaying the same owner's decision leaves state unchanged. A different owner cannot replay it.
-
-Rotation can force a wait. A committee remains relevant through its last order height plus the maximum validity and recovery intervals. In the rotation fixture the old committee accepts orders through 110 and the new committee starts at 111. Both are relevant at 120, so cancellation returns `NotYetValid`. After the old horizon expires the old quorum is refused and the new quorum can authorize cancellation. The owner still needs evidence and block space.
-
-**R12 · Preserve a swap decision (CODE).** FastSwap uses a separate state machine. It locks a certified precommit for the swap ID and effects digest. A commit must match the locked decision at the same or a later round. A conflicting terminal decision fails. Without both owners' abort, objective cancellation requires finalized primary height **strictly greater** than expiry. At expiry 500, height 500 fails and 501 satisfies this condition. A local clock cannot decide the swap.
-
-### 2.3 What post-quantum authentication costs
-
-The root account profile separates an SLH-DSA-SHA2-256s identity key from an appointed ML-DSA-87 spending key. The legacy account path uses ML-DSA-65. The peer session uses ephemeral ML-KEM-1024 key establishment. Session authentication, account authorization and proof verification protect different data.
-
-| Profile | Public key bytes | Signature bytes | Use |
-| --- | ---: | ---: | --- |
-| ML-DSA-65 | 1,952 | 3,309 | Legacy accounts |
-| ML-DSA-87 | 2,592 | 4,627 | Everyday authority and active profile votes |
-| SLH-DSA-SHA2-256s | 64 | 29,792 | Root control |
-
-A compact v2 vote set carries a 55-byte header and five bytes of metadata per signature. Five ML-DSA-87 votes require 23,215 bytes. Seventeen require 78,799 bytes. Those are sizes for one set, before enclosing certificates, transmission or retransmission. In the compact FastPay profile a recovery filing with 64 inputs and 17 of 25 votes fits the 131,072-byte budget. Including all 25 votes at that input count exceeds it.
-
-Asset-Orchard spends use classical RedPallas authorizations and Halo 2 proofs, and the batch that carries them has no account-level ML-DSA outer envelope. Recorded note ciphertexts remain exposed to future decryption advances. SP1's Groth16 wrapper also relies on classical cryptography and setup assumptions. Replacing account keys cannot restore historical confidentiality.
-
-## 3. When would a manager switch?
-
-A fund administrator can test whether a shared register reduces the work of matching investor balances to custody records. The appropriate comparison is the same portfolio, size, cutoff and usable exit on the incumbent system. Count unresolved breaks, elapsed settlement time and total cost, including proving, data licenses, independent observation, support for failed exits and key custody.
-
-| Operating model for the same fund | What the manager can compare | Work that remains |
+| Source of risk | What the design checks | What remains |
 | --- | --- | --- |
-| One transfer agent maintains the register | A single source of issued balances and redemption status | Reconcile broker copies and custody statements |
-| Tokens on independent venues with separate registers | Local settlement receipts at each venue | Match transfers, locks and refunds across registers |
-| Post Fiat with the reserve overlay | A common price, inventory check and gross limit across covered routes | Audit external claims, pay for proof production and queue excess orders |
+| Custodian | Reconcile principal, shares and redemption debts | Missing assets or undisclosed debts |
+| Price source | Approved calculation and cutoff | False inputs can pass correct arithmetic |
+| Validators | Quorum signatures, locks and authorized succession | Common control or two silent voters in six |
+| Bridge | Finality, deposit identity and one-use payout marker | Source chain assumptions and availability of withdrawals |
+| Model | Signed inputs, replay and a challenge before adoption | Biased evidence and bad objectives |
+| Thief with a spending key | Root can replace signer | Valid spending before replacement stands |
+| Future quantum computer | Post-quantum account and vote signatures. Separate encryption for new private notes. | Reserve and bridge proofs use the classical Groth16 system. The older privacy protocol is Orchard. Orchard uses classical signatures and note encryption. Its action batch has no account-level ML-DSA outer envelope. |
 
-If one agent already sees every claim, adding a proof may cost more than the errors it prevents. The strongest case for sharing state is two distributors that could each accept the last $5,000 of capacity. With R3, execution of the first order exhausts that capacity and the second fails. Measure both the avoided overissue and the cost of delaying the second client.
+### E. Evidence for the experiments
 
-A simple illustrative spread schedule charges 50 basis points on subscription and five on redemption. On $1 million of subscriptions and $1 million of redemptions that produces $5,500 gross on **$2 million of combined volume** before costs. It predicts neither demand nor net income. A token trading below reported NAV offers no assured arbitrage when redemptions are delayed or closed.
+**Portfolio selection.** The [index experiment][index] used the Qwen3.8-27B-FP8 model with fixed SGLang software settings and batches of 32 on two H200 computers. Four themes × 1,000 companies gave 4,000 byte comparisons. For Critical Minerals the three qualifying scores were 100, 92 and 92 against a threshold of 70. At one fifth apiece the three names filled 60%.
 
-Native PFT pays ledger fees. The replay code totals the amounts actually burned in receipts. Burned fees provide no income to the issuer or validators. Consider a validator spending $3,000 per month on operations and saving $2 per reconciled order. It would need 1,500 such orders a month to break even without other compensation. These are illustrative inputs. A validator that bears the costs while another firm captures the savings needs a separate funding agreement. A shortfall that takes three of seven validators offline would stop new certificates under R9.
+**Validator recognition.** The [identity-only study][identity] used the same model on two independently owned H200-class machines. Two runs on each machine produced three comparisons with the reference run for each of 55 profiles. The 165 scoring comparisons and 27 padding comparisons all matched. The report documents the earlier membership clues and the changed scores.
 
-The mainnet supply constant is 10^17 atoms, or 100 billion PFT at six decimals. The separate genesis default is 10^9 atoms. Read the selected genesis for a chain's actual starting value.
+**Admission.** In an [evidence trial][trial], three wallets lacked required links to validator identities and signed work. Both runs held all three. The [admission policy][admission] separates screening from authorization. The [original paper][old], [delegation proposal][delegation] and [selection rule][direction] describe the path from advice to a binding test.
 
-For the example fund, the critical decision is whether an independent party can reconcile the extra 1,000 shares **before** the next subscription. If it cannot, the administrator should withhold the quote. Neither faster certification nor a private trade repairs an incomplete register.
+**Messages.** FastPay rewards paid by Task Node on testnet carry a [`pf.ptr` memo][messages] that points to an encrypted [reward notice][reward]. The public explorer does not show memos yet. The [node][rows] returns them in the [account_tx method][rpc]. The wider message profile, for exchange between independent clients, is still a specification. Verification checks the message fingerprint, signature and connection between signer and payer.
 
-## 4. Rule → code → test
+### F. What the proofs establish
 
-To reproduce the gross limit and overlap examples, use a checkout of [revision 117110071](https://github.com/postfiatorg/postfiatl1v2/tree/117110071ef4c5d02be62879de93528f64d82955) with the Rust build dependencies installed. Run from the repository root and check that each filter runs one passing test.
+[Lean][lean] checks mathematical arguments under stated assumptions. The declaration links open the exact source lines. The adjacent tests cover implementations.
 
-```bash
-cargo test --locked --release -p postfiat-execution --lib n15_gross_equality_recovery_and_no_route_reset
-cargo test --locked --release -p postfiat-consensus-cobalt --lib cobalt_quorum_overlap_property_matches_minimum_possible_quorum_intersection
-```
-
-Paths start at `crates/`. The cases below establish specific behaviors in source fixtures. They provide no network performance measurement or custody audit.
-
-| Rule | Implementation | Focused evidence |
+| Claim and public record | Lean declaration and implementation test | Outside the proof |
 | --- | --- | --- |
-| R1–R3 | `execution/src/nav_overlay.rs` · `submit`, `bind_submission`, `projected` | `execution/src/market_nav_execution_tests.rs` · `ar07_wrong_supply_fails_closed`, `ar07_stale_proof_fails_closed`. `execution/src/nav_overlay_tests.rs` · `n15_gross_equality_recovery_and_no_route_reset` tests accounting after proof verification |
-| R4 | `execution/src/nav_overlay.rs` · `issued` and `pftl_uniswap_proofs/src/lib.rs` · `verify_receipt_witness` | `execution/src/nav_overlay_tests.rs` · `n10_shared_bucket_order_and_orchard_capacity`, `pftl_uniswap_proofs/src/tests.rs` · `disagreeing_route_rejected` cover parts of the reconciliation model |
-| R5–R6 | `execution/src/nft_escrow_asset_execution.rs` · `NavReserveChallenge`, `execution/src/nav_vault_asset_execution.rs` · `apply_nav_redeem_vault_bridge_settlement`, `resolve_nav_challenge_bonds` | `execution/src/nav_overlay_tests.rs` · `n22_claim_survives_refresh_settles_once`, `execution/src/navcoin_vault_safety_tests.rs` · `public_redeem_rounding_follows_activation_height`, `execution/src/bridge_governance_execution_tests.rs` · `nav_bonded_challenge_resolves_refund_and_forfeit_paths` |
-| R7–R8 | `privacy_orchard/src/verify.rs` · `verify_serialized_asset_orchard_swap_action_for_execution`, `node/src/orchard_state_application.rs` · `validate_asset_orchard_swap_accounting`, `debit_asset_orchard_balance` | `privacy_orchard/src/asset_orchard_circuit_tests.rs` · `pricing_binding_rejects_one_atom_pnok_demo_fix_deviation`, `node/src/tests/asset_orchard_ingress_binding_tests.rs` · `debit_asset_orchard_balance_enforces_per_asset_accounting_and_underflow` |
-| R9 | `ordering_fast/src/consensus_v2.rs` · `verify_consensus_v2_commit` | `ordering_fast/src/consensus_v2/tests.rs` · `durable_lock_rejects_conflict_and_precommit_qc_is_the_only_commit_boundary` |
-| R10 | `consensus_cobalt/src/trust_graph_governance.rs` · `verify_cobalt_safety_witness`, `consensus_cobalt/src/internal_validation.rs` · `safety_witness_intersections` | `consensus_cobalt/src/tests.rs` · `cobalt_safety_witness_accepts_bounded_single_rotation`, `cobalt_safety_witness_rejects_rotation_without_honest_quorum_overlap`, `unauthenticated_signed_beacon_cannot_select_a_live_coin` |
-| R11 | `execution/src/owned_transfer_recovery.rs` · `execute_fastpay_recovery_decision_v2` | `execution/src/fastpay_recovery_v2_tests.rs` · `honest_cancel_of_unvoted_order_succeeds_with_attestations`, `cancel_waits_while_two_committees_can_certify_the_inputs` |
-| R12 | `execution/src/fastswap_decision.rs` · `accept_decision_qc`, `objective_cancel_valid` | Same file · `terminal_decision_cannot_change`, `cancellation_uses_primary_height_not_wall_clock` |
+| [NAV floor fits backing][nav] | [`NavcoinVault.computeNavFloor_satisfies_backing_invariant`][floor] · [Floor test][floor-test] · [Price expiry][expiry] | Assumes full backing. Excludes hidden debts and the SP1 reserve proof system. |
+| [Five-of-six quorum block][votes] | [`ConsensusV2.bft_quorum_intersection_honest`][overlap] · [Four and six voters][quorum-test] | One roster. Operator independence needs separate evidence. |
+| [One committed block per height][final] | [`ConsensusV2.bft_commit_agreement`][agreement] · [Delayed votes][delay] · [Receipt][receipt] | Assumes authentic certificates and signer discipline. No deadline for progress. |
+| [Fees leave supply][fees] | [`FeeScheduleV1.v1_fee_burn_conservation`][fees-lean] · [Genesis and transfers][supply-test] | Covers one fee operation. Genesis sets the initial quantity separately. |
+| [FastPay conserves value][conservation] | [`FastPayV3.applyOwnedTransferCertV3At_conserves`][pay-lean] · [Transfer conservation][pay-test] · [Single burn][once] | Assumes successful application. A certificate alone leaves settlement open. |
+| [One credit per Solana deposit][bridge] | [`BridgeFinality.SolanaBridge.solana_no_duplicate_deposit_credit`][duplicate] · [Duplicate deposit][deposit-test] | Assumes sound handoffs between validator sets. A deposit proof says nothing about future payout. |
+| [Root and appointee consent][root] | [`AccountGovV1.appoint_requires_valid_root_signature_and_consent`][consent] · [Appointment and replacement][key-test] | Signature validity is an input. The theorem does not establish algorithm security. |
+| [Public balance, unspent notes and burns stay within supply][private] | [`PFSH02.ValueConservation.theorem3b_joint_conservation_burned`][joint] · [Wallet reconciliation][wallet] | Earlier private payment model. Assumes collision freedom and consistent accounting. Excludes secrecy. |
+| [Cobalt continuity][cobalt] and [FastSwap decisions][fast] | No matching Lean theorem. [Rotation check][rotate] · [Swap balances][balances] · [Final decision][decision] | These tests cover particular transitions. |
+| [Message binding][messages] and [judgment replay][identity] | No matching Lean theorem. [Envelope vectors][vectors] · [Compare runs][compareruns] | A signature cannot prove agreement by another party. Reproducibility leaves policy quality open. |
 
-For the byte counts see `crypto_provider/src/signature/tests.rs` · `scheme_metadata_matches_standards_and_cnsa_policy`, `types/src/compact_vote.rs` · `compact_vote_set_v2_len` and `types/src/fastpay_recovery_types.rs`. For PFT accounting see `types/src/core_chain.rs` and `node/src/block_replay_wallet.rs` · `native_pft_fee_burn_total`.
+At [revision 0418f0bea][revision], `scripts/check-lean-formal-proofs --check-sources` finds seven changed source references out of 100 across account governance, bridge finality and NAVCoin accounting. This compares fingerprints. The [proof builds][lean] run separately.
 
-## Appendix: Academic Literature & Standards
+### G. Network evidence
 
-1. [FastPay: High-Performance Byzantine Fault Tolerant Settlement](https://arxiv.org/pdf/2003.11506) — Mathieu Baudet, George Danezis, Alberto Sonnino (2020).
-2. [Cobalt: BFT Governance in Open Networks](https://arxiv.org/pdf/1802.07240) — Ethan MacBrough (2018).
-3. [Provisions: Privacy-Preserving Proofs of Solvency for Bitcoin Exchanges](https://eprint.iacr.org/2015/1008) — Gaby G. Dagher, Benedikt Bunz, Joseph Bonneau, Jeremy Clark, Dan Boneh (2015).
-4. [Ethereum Foundation Post-Quantum Roadmap](https://pq.ethereum.org/) — Ethereum Foundation Post-Quantum Research (2025).
-5. [Continuous Auctions and Insider Trading](https://www.edegan.com/pdfs/Kyle%20%281985%29%20-%20Continuous%20Auctions%20and%20Insider%20Trader.pdf) — Albert S. Kyle (1985).
+The [explorer][explorer] shows the controlled, unaudited testnet live. The [network report][network] of 21 December describes its launch and still lists the earlier signature size. At the 22 December 2026 snapshot through block 6,500, the [B24 brokerage portfolio][b24] reported $423,447.73 and the [BMNRC hedged portfolio][reading] $651.43, rounded to cents. [Both][coins] showed zero supply and a $1 opening price. Both valuations had expired.
 
-| Paper invariant | Post Fiat design | Code location | Honest gap |
-| --- | --- | --- | --- |
-| [1] A single-owner transfer needs exclusive authorization, replay protection and a path to redemption | Distinguish apply acknowledgements from ordered recovery and version fencing | `crates/execution/src/owned_transfer_recovery.rs` · `execute_fastpay_recovery_decision_v2` | Eligibility, inclusion, committee availability and capacity can delay spendability |
-| [2] Local subset thresholds and honest linkage protect agreement | Check the declared cover and cross-registry minimum intersection | `validate_essential_subset`, `verify_cobalt_safety_witness` and `safety_witness_intersections` | No proof of independent operators or live ABBA common randomness |
-| [3] Solvency relates controlled assets to included liabilities | Verify the submitted reserve context and supply | `crates/execution/src/nav_sp1_verifier.rs` · `validate_nav_reserve_public_values_context_v2` | Registered routes exclude duplicate sources. Off-register claims and creditor inclusion remain open |
-| [4] Migration must cover each vulnerable primitive and operational dependency | Separate account, transport, proof and note assumptions | `crates/node/src/transport_session.rs` and `crates/types/src/compact_vote.rs` | Classical Orchard and Groth16 remain. Device support and archive confidentiality require separate review |
-| [5] Informed trading affects price via observed order flow | Model net imbalance and adverse selection in §1.7 | `crates/privacy_orchard/src/verify.rs` · `verify_serialized_asset_orchard_swap_action_for_execution` | Bilateral verification supplies no batch matcher, measured price impact or guaranteed liquidity |
+[FastSwap activation][swap] is recorded. A completed swap is unverified. The Solana route needs renewal each Solana epoch. Ethereum USDC is unavailable on this testnet. Cobalt authority and private PFSH03 payments ran on an earlier test network.
+
+[Archive of earlier papers][archive]
+
+[status]: https://postfiat.org/whitepaper/#what-runs-today
+[system]: https://postfiat.org/whitepaper/figures/system.svg
+[life]: https://postfiat.org/whitepaper/figures/life.svg
+[account]: https://postfiat.org/whitepaper/#a-constants-and-accounting
+[quorums]: https://postfiat.org/whitepaper/#b-quorums-and-changes-of-authority
+[compare]: https://postfiat.org/whitepaper/#c-five-ways-to-hold-value
+[fastpay]: https://postfiat.org/whitepaper/figures/fastpay.svg
+[judgment]: https://postfiat.org/whitepaper/figures/judgment.svg
+[studies]: https://postfiat.org/whitepaper/#e-evidence-for-the-experiments
+[nist]: https://www.nist.gov/cybersecurity-and-privacy/what-post-quantum-cryptography
+[keys]: https://postfiat.org/whitepaper/#d-keys-and-remaining-risks
+[quantum]: https://postfiat.org/whitepaper/figures/quantum.svg
+[evidence]: https://postfiat.org/whitepaper/#g-network-evidence
+[proof]: https://postfiat.org/whitepaper/#f-what-the-proofs-establish
+[supply]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/types/src/core_chain.rs#L12
+[reserve]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/specs/navcoin-vault-v1.md
+[primary]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/navcoins/primary-market-accounting.md
+[fees]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/specs/transparent-transaction-envelope.md
+[accounting]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nav_overlay.rs#L1677-L1800
+[mint]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nft_escrow_asset_execution.rs#L3893-L4037
+[allocation]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nav_vault_asset_execution.rs#L1263-L1364
+[privateguard]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nav_overlay.rs#L1951-L1991
+[family]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/issued_asset_ledger_helpers.rs#L1720-L1761
+[issued]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/issued_asset_ledger_helpers.rs#L1422-L1715
+[inventory]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nav_overlay.rs#L70-L110
+[liability]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nav_overlay.rs#L910
+[available]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nav_overlay_tests.rs#L1162
+[dispute]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nav_overlay_tests.rs#L740
+[correction]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nft_escrow_asset_execution.rs#L3174-L3232
+[halt]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nft_escrow_asset_execution.rs#L4167-L4195
+[consensus]: https://postfiat.org/docs/l1/architecture/finality/
+[finality]: https://postfiat.org/whitepaper/figures/finality.svg
+[council]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/types/src/validator_profile/changes.rs#L109-L515
+[registry]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/governance/validator-registry.md
+[pending]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/node/src/tests/governance_bft_quorum.rs#L1755
+[horizon]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/node/src/execution_actions.rs#L3585
+[cobalt]: https://postfiat.org/docs/l1/governance/cobalt/
+[fast]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/specs/fast-lanes-v1.md
+[bridge]: https://postfiat.org/docs/l1/architecture/settlement-lanes/#solana-usdc-route
+[fund]: https://www.franklintempleton.com/press-releases/news-room/2024/franklin-templeton-announces-availability-of-peer-to-peer-transfers-for-franklin-onchain-u.s.-government-money-fund
+[fundnav]: https://www.franklintempleton.com/investments/options/money-market-funds/products/29386
+[board]: https://www.sec.gov/Archives/edgar/data/1786958/000113322826014598/fougmf-efp28350_ncsrs.htm
+[usdc]: https://developers.circle.com/stablecoins/what-is-usdc
+[reserves]: https://www.circle.com/transparency
+[circle]: https://github.com/circlefin/stablecoin-evm/blob/master/README.md
+[vault]: https://eips.ethereum.org/EIPS/eip-4626
+[upgrade]: https://ethereum.org/en/developers/docs/smart-contracts/upgrading/
+[stake]: https://ethereum.org/en/developers/docs/consensus-mechanisms/pos/
+[xrpl]: https://xrpl.org/docs/concepts/tokens
+[amend]: https://xrpl.org/docs/concepts/networks-and-servers/amendments
+[xrkeys]: https://xrpl.org/docs/concepts/accounts/cryptographic-keys
+[oracle]: https://ethereum.org/en/developers/docs/oracles/
+[smart]: https://eips.ethereum.org/EIPS/eip-4337
+[bls]: https://ethereum.org/en/developers/docs/consensus-mechanisms/pos/keys/
+[ethkeys]: https://ethereum.org/roadmap/security/quantum-resistance/
+[root]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/specs/signatures-multischeme-v1.md
+[notes]: https://postfiat.org/docs/l1/quantum/private-payments/
+[index]: https://postfiat.org/blog/agentic-indexing/
+[identity]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/governance/institution-reputation-packets-h200-results-20260904.md
+[trial]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/governance/tasknode-unl-shadow-run-20260904.md
+[admission]: https://postfiat.org/docs/l1/governance/validator-registry/
+[old]: https://postfiat.org/whitepaper/legacy-governance/
+[delegation]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/governance/deterministic-governance-agent-plan.md
+[direction]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/governance/ai-governance-direction-20260903.md
+[messages]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/specs/message-protocol-v1.md
+[reward]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/wallet-proxy/message-protocol.js#L1308
+[rows]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/node/src/block_finality.rs#L1151-L1189
+[rpc]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/docs/rpc/methods.md#L34
+[lean]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/formal/lean/README.md
+[nav]: https://postfiat.org/docs/l1/navcoins/
+[floor]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/formal/lean/navcoin-vault/NavcoinVault/MarketPolicy.lean#L205
+[floor-test]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/types/src/tests.rs#L2367
+[expiry]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/nav_overlay_tests.rs#L835
+[votes]: https://postfiat-explorer-api.fly.dev/api/explorer/v1/block/6485
+[overlap]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/formal/lean/consensus-v2/ConsensusV2/Quorum.lean#L259
+[quorum-test]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/ordering_fast/src/consensus_v2/tests.rs#L607
+[final]: https://postfiat.org/docs/l1/architecture/finality/
+[agreement]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/formal/lean/consensus-v2/ConsensusV2/Safety.lean#L553
+[delay]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/ordering_fast/src/consensus_v2/tests/round_monotonicity.rs#L357
+[receipt]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/node/src/tests/consensus_history.rs#L38
+[fees-lean]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/formal/lean/fee-schedule-v1/FeeScheduleV1/Safety.lean#L167
+[supply-test]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/node/src/tests/genesis_native_supply_100b_tests.rs#L54
+[conservation]: https://postfiat.org/docs/l1/architecture/settlement-lanes/
+[pay-lean]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/formal/lean/fastpay-v3/FastPayV3/Conservation.lean#L313
+[pay-test]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/owned_transfer_recovery.rs#L3733
+[once]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/node/src/tests/fastpay_account_epoch.rs#L141
+[duplicate]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean#L945
+[deposit-test]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/node/src/tests/solana_bridge_tests.rs#L110
+[consent]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/formal/lean/account-gov-v1/AccountGovV1/Safety.lean#L1216
+[key-test]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/node/src/tests/fastpay_account_epoch.rs#L110
+[private]: https://postfiat.org/docs/l1/quantum/private-payments/
+[joint]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/formal/lean/PFSH02/ValueConservation.lean#L401
+[wallet]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/node/src/tests/pq_payment_accounting.rs#L520
+[rotate]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/consensus_cobalt/src/tests.rs#L263
+[balances]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/atomic_swap_execution_tests.rs#L380
+[decision]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/crates/execution/src/fastswap_decision.rs#L581
+[vectors]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/python/tests/test_message_protocol.py#L320
+[revision]: https://github.com/postfiatorg/postfiatl1v2/tree/0418f0bea52b2c75d9751a0c95c0434aa92e54c0
+[network]: https://postfiat.org/docs/l1/status/network-status/
+[explorer]: https://postfiat-explorer-api.fly.dev/api/explorer/v1/summary
+[b24]: https://postfiat-explorer-api.fly.dev/api/explorer/v1/block/5364
+[reading]: https://postfiat-explorer-api.fly.dev/api/explorer/v1/block/5770
+[coins]: https://postfiat-explorer-api.fly.dev/api/explorer/v1/coins
+[swap]: https://postfiat-explorer-api.fly.dev/api/explorer/v1/block/2501
+[archive]: https://postfiat.org/whitepaper/archive/
+[compareruns]: https://github.com/postfiatorg/postfiatl1v2/blob/0418f0bea52b2c75d9751a0c95c0434aa92e54c0/benchmarks/ai-governance/institution-reputation-packets-20260904/compare_runs.py

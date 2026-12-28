@@ -1,0 +1,33 @@
+{
+  "caught_up_at_height": 102,
+  "crash_recovery_ok": true,
+  "crashed_validator": 3,
+  "early": {
+    "first_height": 10,
+    "last_height": 30,
+    "p50_ms": 45.354240999999995,
+    "p95_ms": 63.374041000000005
+  },
+  "final_block_hash": "adf66738675da396447bc737ee3fd8a63b346b028de0cd4406de757ed3fb4230ad35fb4e72bb8f6f1096f06e98843bf8",
+  "height_slope_ms_per_block": 0.059851160858771284,
+  "late": {
+    "first_height": 150,
+    "last_height": 200,
+    "p50_ms": 44.496109,
+    "p95_ms": 86.166415
+  },
+  "latency_metric": "proposer_local_apply_ms",
+  "max_p95_ms": 500.0,
+  "max_slope_ms_per_block": 1.0,
+  "measured_blocks": 200,
+  "p50_ms": 47.511398,
+  "p95_ms": 75.732641,
+  "pass": true,
+  "proposed_again_at_height": 103,
+  "requested_blocks": 200,
+  "rss_mb_end": 501.265625,
+  "rss_mb_start": 250.24609375,
+  "stage": "SOAK",
+  "stopped_at_height": 100,
+  "validators": 4
+}

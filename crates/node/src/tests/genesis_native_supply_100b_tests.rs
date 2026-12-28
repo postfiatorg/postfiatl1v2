@@ -15,6 +15,7 @@ fn sample_mainnet_lane(reserved_atoms: u64) -> GenesisExternalLane {
         release_window_blocks: 86_400,
         release_cap_bps: 200,
         policy: GenesisExternalLanePolicy {
+            settlement: None,
             chain_id: 8453,
             lock_contract_address: format!("0x{}", "1a".repeat(20)),
             token_address: format!("0x{}", "2b".repeat(20)),
@@ -186,7 +187,7 @@ fn genesis_file_and_topology_support_100b_supply_with_30b_external_lane() {
     fs::create_dir_all(&root).expect("create root dir");
 
     // Plain 100B genesis file (no external lanes).
-    let plain_genesis = Genesis::new_with_validator_count("postfiat-mainnet-plain", 4)
+    let plain_genesis = Genesis::for_new_chain("postfiat-mainnet-plain", 4)
         .with_native_supply_atoms(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
     let plain_genesis_path = root.join("plain-genesis.json");
     fs::write(

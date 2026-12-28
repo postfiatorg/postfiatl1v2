@@ -98,19 +98,26 @@ pub fn pfusdc_egress_witness(
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "withdrawal exit leaf is absent")
         })?;
-    let merkle_proof = postfiat_types::bridge_exit_merkle_proof_v1(&leaves, leaf_index)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let rejections =
+        super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, block.header.height)?;
+    let hashes = super::batch_snapshot::bridge_settlement_commitments(
+        &leaves,
+        &rejections,
+        &ledger.solana_exclusions_at(block.header.height),
+    )
+    .map_err(io::Error::other)?;
+    let merkle_proof =
+        postfiat_types::bridge_settlement_proof_v1(&hashes, leaf_index, leaves[leaf_index].clone())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     postfiat_types::verify_bridge_exit_merkle_proof_v1(expected_root, &merkle_proof)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
     let bucket = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .find(|bucket| bucket.bucket_id == redemption.bucket_id)
+        .vault_bridge_bucket(&redemption.bucket_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "withdrawal bucket is absent"))?;
     let route_profile = if redemption.withdrawal_packet.source_chain_id
         == postfiat_types::SOLANA_EGRESS_PACKET_CHAIN
-        && postfiat_types::solana_exit::matches_bucket(
+        && postfiat_types::solana_exit::custody(&genesis.chain_id).matches(
             bucket,
             postfiat_types::solana_exit::second_release_active(
                 &genesis.chain_id,
@@ -156,6 +163,7 @@ pub fn pfusdc_egress_witness(
         schema: PFUSDC_EGRESS_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
+        genesis: genesis.clone(),
         protocol_version: genesis.protocol_version,
         bridge_exit_root_activation_height: activation_height,
         prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
@@ -174,6 +182,88 @@ pub fn pfusdc_egress_witness(
         .validate_bounds()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(witness)
+}
+
+pub fn pfusdc_refund_witness(
+    options: PfUsdcCheckpointWitnessOptions,
+    deposit_id: &str,
+) -> io::Result<postfiat_types::ArcRefundWitnessV1> {
+    let store = NodeStore::new(options.data_dir.clone());
+    let checkpoint = pfusdc_checkpoint_witness(options)?;
+    let ledger = store.read_ledger()?;
+    let height = checkpoint.block.header.height;
+    let receipts = receipts_for_block(&store.read_receipts()?, &checkpoint.block.receipt_ids)?;
+    let exits =
+        bridge_exit_leaves_for_block(&store.read_governance()?, &ledger, &receipts, height)?;
+    let rejections = super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, height)?;
+    let index = rejections
+        .iter()
+        .position(|leaf| leaf.deposit_id == deposit_id)
+        .ok_or_else(|| io::Error::other("deposit not cancelled in target block"))?;
+    let hashes = super::batch_snapshot::bridge_settlement_commitments(
+        &exits,
+        &rejections,
+        &ledger.solana_exclusions_at(height),
+    )
+    .map_err(io::Error::other)?;
+    let rejection = postfiat_types::bridge_settlement_proof_v1(
+        &hashes,
+        exits.len() + index,
+        rejections[index].clone(),
+    )
+    .map_err(io::Error::other)?;
+    let root = checkpoint
+        .block
+        .header
+        .bridge_exit_root
+        .as_deref()
+        .ok_or_else(|| io::Error::other("missing bridge exit root"))?;
+    postfiat_types::verify_bridge_rejection_proof_v1(root, &rejection).map_err(io::Error::other)?;
+    Ok(postfiat_types::ArcRefundWitnessV1 {
+        checkpoint,
+        rejection,
+    })
+}
+
+pub fn solana_refund_witness(
+    options: PfUsdcCheckpointWitnessOptions,
+    deposit_id: &str,
+) -> io::Result<postfiat_types::SolanaRefundWitness> {
+    let store = NodeStore::new(options.data_dir.clone());
+    let checkpoint = pfusdc_checkpoint_witness(options)?;
+    let ledger = store.read_ledger()?;
+    let height = checkpoint.block.header.height;
+    let receipts = receipts_for_block(&store.read_receipts()?, &checkpoint.block.receipt_ids)?;
+    let exits =
+        bridge_exit_leaves_for_block(&store.read_governance()?, &ledger, &receipts, height)?;
+    let rejections = super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, height)?;
+    let exclusions = ledger.solana_exclusions_at(height);
+    let index = exclusions
+        .iter()
+        .position(|leaf| leaf.deposit_id == deposit_id)
+        .ok_or_else(|| io::Error::other("deposit not excluded in target block"))?;
+    let hashes =
+        super::batch_snapshot::bridge_settlement_commitments(&exits, &rejections, &exclusions)
+            .map_err(io::Error::other)?;
+    let exclusion = postfiat_types::bridge_settlement_proof_v1(
+        &hashes,
+        exits.len() + rejections.len() + index,
+        exclusions[index].clone(),
+    )
+    .map_err(io::Error::other)?;
+    let root = checkpoint
+        .block
+        .header
+        .bridge_exit_root
+        .as_deref()
+        .ok_or_else(|| io::Error::other("missing bridge exit root"))?;
+    exclusions[index]
+        .verify_refund(height, root, &exclusion)
+        .map_err(io::Error::other)?;
+    Ok(postfiat_types::SolanaRefundWitness {
+        checkpoint,
+        exclusion,
+    })
 }
 
 pub fn pfusdc_checkpoint_witness(
@@ -209,6 +299,7 @@ pub fn pfusdc_checkpoint_witness(
         schema: PFUSDC_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
+        genesis: genesis.clone(),
         protocol_version: genesis.protocol_version,
         prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
         finality_ancestry: segment.finality_ancestry,
@@ -376,6 +467,7 @@ pub fn pftl_uniswap_receipt_witness(
         schema: PFTL_UNISWAP_RECEIPT_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
+        genesis: genesis.clone(),
         protocol_version: genesis.protocol_version,
         prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
         finality_ancestry: segment.finality_ancestry,
@@ -456,6 +548,7 @@ pub fn pftl_uniswap_checkpoint_proof_input_v2(
             schema: PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.to_string(),
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
+            genesis: genesis.clone(),
             protocol_version: genesis.protocol_version,
             prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
             finality_ancestry: segment.finality_ancestry,
@@ -633,6 +726,37 @@ fn pfusdc_committee_at_height(
     postfiat_ordering_fast::ConsensusV2ValidatorSet,
     Vec<ValidatorRegistryEntry>,
 )> {
+    if genesis.compact_votes_at(height) {
+        let (names, registry) =
+            consensus_artifacts::committee_for_vote_height(store, genesis, height)?;
+        if genesis.validator_profile.is_some() {
+            let (set, epoch) = consensus_artifacts::validator_set_for_height(
+                genesis, governance, &registry, &names, height, 1,
+            )?;
+            if epoch != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "egress requires genesis roster",
+                ));
+            }
+            let entries = names
+                .iter()
+                .map(|id| {
+                    let record = validator_registry_record(&registry, id)?;
+                    Ok(ValidatorRegistryEntry {
+                        node_id: id.clone(),
+                        public_key_hex: record.public_key_hex.clone(),
+                        algorithm_id: record.algorithm_id.clone(),
+                        active: true,
+                    })
+                })
+                .collect::<io::Result<_>>()?;
+            return Ok((set, entries));
+        }
+        let (mut set, entries) = pfusdc_consensus_committee(&registry, &names)?;
+        set.compact_vote_activation_height = genesis.compact_vote_activation_height;
+        return Ok((set, entries));
+    }
     let mut registry = read_validator_registry_replay_base(store)?;
     let mut validator_ids = local_validator_ids(genesis.validator_count)?;
     let mut updates = governance

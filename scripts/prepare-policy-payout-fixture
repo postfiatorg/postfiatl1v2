@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Prepare an extracted, disposable H=11 test tree. Never ship this build."""
+from pathlib import Path
+import hashlib
+import json
+import re
+import sys
+
+if len(sys.argv) != 3:
+    sys.exit("usage: prepare-policy-payout-fixture EXTRACTED_TREE THROWAWAY_PUBLIC_PINS")
+tree = Path(sys.argv[1]).resolve()
+pins = json.loads(Path(sys.argv[2]).read_text())
+if (tree == Path(__file__).resolve().parents[1] or (tree / ".git").exists()
+        or pins["switch"] != 11 or len(pins["seats"]) != 6
+        or not re.fullmatch("[a-f0-9]{96}", pins["genesis"])):
+    sys.exit("require a separate unpacked tree and a disposable six-seat profile")
+types = tree / "crates/types/src"
+node = tree / "crates/node/src"
+exits = types / "solana_exit.rs"
+if pins["genesis"] in exits.read_text():
+    sys.exit("require a new rehearsal genesis")
+
+
+def patch(file, old, replacement, count=1):
+    source = file.read_text()
+    if source.count(old) != count:
+        sys.exit(f"review {file.name} before preparing this fixture")
+    file.write_text(source.replace(old, replacement))
+
+
+def profile_hash(profile):
+    body = "".join(f"{key}={value}\n" for key, value in profile.items())
+    return hashlib.sha3_384(b"postfiat.vault_bridge.route_profile_hash.v1\0" + body.encode()).hexdigest()
+
+
+descriptor = types / "solana_exit_testnet.json"
+profile = json.loads(descriptor.read_text())
+before = profile_hash(profile)
+profile["activation_height"] = 9
+descriptor.write_text(json.dumps(profile))
+patch(exits, before, profile_hash(profile))
+patch(exits, "pub const TESTNET_HEIGHT: u64 = 3000", "pub const TESTNET_HEIGHT: u64 = 9")
+patch(exits, "(TESTNET_CHAIN, TESTNET_GENESIS, Some(TESTNET_HEIGHT))",
+      f'(TESTNET_CHAIN, "{pins["genesis"]}", Some(TESTNET_HEIGHT))', 2)
+validators = types / "validator_profile.rs"
+patch(validators, "pub const RELEASE: Option<u64> = None;", "pub const RELEASE: Option<u64> = Some(11);")
+patch(validators, "digest == crate::solana_exit::TESTNET_GENESIS", f'digest == "{pins["genesis"]}"')
+(node / "policy-keys.json").write_text(json.dumps(pins))
+patch(node / "policy_cutover.rs", "    s.policy_cutover = Some(c);",
+      '    s.policy_cutover = Some(c);\n    include!("../examples/validator_profile_network/pending.inc");')

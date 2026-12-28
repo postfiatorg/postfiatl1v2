@@ -25,6 +25,15 @@ pub const CONSENSUS_V2_SAFETY_DIR: &str = "consensus-v2-safety";
 #[doc(hidden)]
 pub const CONSENSUS_V2_QC_DIR: &str = "consensus-v2-qcs";
 
+/// Verification of delayed evidence uses the committee for its signed height.
+pub fn consensus_v2_context_for_height(
+    data_dir: &Path,
+    height: u64,
+) -> io::Result<(ConsensusV2Domain, ConsensusV2ValidatorSet)> {
+    let genesis = NodeStore::new(data_dir).read_genesis()?;
+    crate::consensus_artifacts::vote_context_at(data_dir, &genesis, height)
+}
+
 pub fn live_consensus_v2_context(
     data_dir: &Path,
 ) -> io::Result<(ConsensusV2Domain, ConsensusV2ValidatorSet)> {
@@ -54,6 +63,9 @@ pub fn live_consensus_v2_context(
     let next_height = committed_height
         .checked_add(1)
         .ok_or_else(|| invalid_data("consensus v2 next height overflow"))?;
+    if genesis.compact_votes_at(next_height) {
+        return crate::consensus_artifacts::vote_context_at(data_dir, &genesis, next_height);
+    }
     let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
     let committee_epoch = 1u64
         .checked_add(
@@ -75,8 +87,9 @@ pub fn live_consensus_v2_context(
             public_key_hex,
         })
         .collect::<Vec<_>>();
-    let validators = ConsensusV2ValidatorSet::try_new(validators)
+    let mut validators = ConsensusV2ValidatorSet::try_new(validators)
         .map_err(|error| invalid_data(format!("consensus v2 validator set: {error}")))?;
+    validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
     let live_genesis_hash = genesis_hash(&genesis);
     let domain = consensus_v2_domain(
         genesis.chain_id,
@@ -86,6 +99,24 @@ pub fn live_consensus_v2_context(
         &validators,
     );
     Ok((domain, validators))
+}
+
+/// A live signer uses the next-block committee. Reject a mismatched height
+/// before recording authorization or sending bytes to the signer.
+pub(crate) fn signing_context_for_height(
+    data_dir: &Path,
+    height: u64,
+) -> io::Result<(ConsensusV2Domain, ConsensusV2ValidatorSet)> {
+    let (domain, set) = live_consensus_v2_context(data_dir)?;
+    if set.compact_vote_activation_height.is_some() {
+        let (expected, _) = consensus_v2_context_for_height(data_dir, height)?;
+        if domain != expected {
+            return Err(invalid_data(
+                "signing committee differs from committee at vote height",
+            ));
+        }
+    }
+    Ok((domain, set))
 }
 
 /// The chain's timeout-QC merge activation height (genesis field, else the
@@ -226,7 +257,7 @@ pub(crate) fn persist_consensus_v2_prepare_authorization_with<T>(
         &ConsensusV2SafetyState,
     ) -> io::Result<T>,
 ) -> io::Result<T> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = signing_context_for_height(data_dir, proposal.round.height)?;
     let merge_activation = live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?;
     if proposal.domain != domain {
         return Err(invalid_data(
@@ -246,6 +277,12 @@ pub(crate) fn persist_consensus_v2_prepare_authorization_with<T>(
         )
         .map_err(|error| invalid_data(format!("consensus v2 prepare authorization: {error}")))?;
         write_consensus_v2_safety_state(data_dir, &next)?;
+        crate::crash_injection::cut(
+            "C1a",
+            data_dir,
+            Some(proposal.round.height),
+            Some(proposal.round.view),
+        );
         after_persist(&domain, &validators, &next)
     })
 }
@@ -272,7 +309,7 @@ pub(crate) fn persist_consensus_v2_precommit_authorization_with<T>(
         &ConsensusV2SafetyState,
     ) -> io::Result<T>,
 ) -> io::Result<T> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = signing_context_for_height(data_dir, prepare_qc.round.height)?;
     if prepare_qc.domain != domain {
         return Err(invalid_data(
             "consensus v2 prepare QC does not use live domain",
@@ -285,8 +322,63 @@ pub(crate) fn persist_consensus_v2_precommit_authorization_with<T>(
                 .map_err(|error| {
                     invalid_data(format!("consensus v2 precommit authorization: {error}"))
                 })?;
+        // Persist the already-verified prepare QC before writing safety state
+        // that references it (fast no-op if the identical QC is already on disk).
+        write_verified_consensus_v2_qc_locked(data_dir, prepare_qc)?;
         write_consensus_v2_safety_state(data_dir, &next)?;
+        crate::crash_injection::cut(
+            "C3a",
+            data_dir,
+            Some(prepare_qc.round.height),
+            Some(prepare_qc.round.view),
+        );
         after_persist(&domain, &validators, &next)
+    })
+}
+
+/// Persist a QC that the caller has ALREADY cryptographically verified against
+/// the live `(domain, validators)` for `certificate.round.height`, while
+/// already holding `with_safety_guard(data_dir, certificate.round.height, ...)`.
+fn write_verified_consensus_v2_qc_locked(
+    data_dir: &Path,
+    certificate: &ConsensusV2QuorumCertificate,
+) -> io::Result<ConsensusV2QcRef> {
+    let reference = consensus_v2_qc_ref(certificate)
+        .map_err(|error| invalid_data(format!("consensus v2 QC reference: {error}")))?;
+    let path = consensus_v2_qc_path(data_dir, &certificate.domain, &certificate.certificate_id);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let existing: ConsensusV2QuorumCertificate =
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    invalid_data(format!(
+                        "consensus v2 QC `{}` parse failed: {error}",
+                        path.display()
+                    ))
+                })?;
+            if existing != *certificate {
+                return Err(invalid_data(
+                    "consensus v2 QC ID already contains different certificate",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut bytes = serde_json::to_vec_pretty(certificate).map_err(invalid_data)?;
+            bytes.push(b'\n');
+            atomic_write(&path, bytes)?;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(reference)
+}
+
+/// Persist a QC that the caller has ALREADY cryptographically verified against
+/// the live `(domain, validators)` for `certificate.round.height`.
+pub(crate) fn write_verified_consensus_v2_qc(
+    data_dir: &Path,
+    certificate: &ConsensusV2QuorumCertificate,
+) -> io::Result<ConsensusV2QcRef> {
+    with_safety_guard(data_dir, certificate.round.height, || {
+        write_verified_consensus_v2_qc_locked(data_dir, certificate)
     })
 }
 
@@ -296,7 +388,9 @@ pub fn persist_consensus_v2_qc(
     data_dir: &Path,
     certificate: &ConsensusV2QuorumCertificate,
 ) -> io::Result<ConsensusV2QcRef> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let genesis = NodeStore::new(data_dir).read_genesis()?;
+    let (domain, validators) =
+        crate::consensus_artifacts::vote_context_at(data_dir, &genesis, certificate.round.height)?;
     if certificate.domain != domain {
         return Err(invalid_data("consensus v2 QC does not use live domain"));
     }
@@ -308,34 +402,7 @@ pub fn persist_consensus_v2_qc(
     // height without adding a safety check for this certificate.
     verify_consensus_v2_qc(&domain, &validators, certificate)
         .map_err(|error| invalid_data(format!("consensus v2 QC: {error}")))?;
-    let reference = consensus_v2_qc_ref(certificate)
-        .map_err(|error| invalid_data(format!("consensus v2 QC reference: {error}")))?;
-    with_safety_guard(data_dir, certificate.round.height, || {
-        let path = consensus_v2_qc_path(data_dir, &certificate.domain, &certificate.certificate_id);
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let existing: ConsensusV2QuorumCertificate = serde_json::from_slice(&bytes)
-                    .map_err(|error| {
-                        invalid_data(format!(
-                            "consensus v2 QC `{}` parse failed: {error}",
-                            path.display()
-                        ))
-                    })?;
-                if existing != *certificate {
-                    return Err(invalid_data(
-                        "consensus v2 QC ID already contains different certificate",
-                    ));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let mut bytes = serde_json::to_vec_pretty(certificate).map_err(invalid_data)?;
-                bytes.push(b'\n');
-                atomic_write(&path, bytes)?;
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(reference.clone())
-    })
+    write_verified_consensus_v2_qc(data_dir, certificate)
 }
 
 fn is_valid_consensus_v2_qc_id(certificate_id: &str) -> bool {
@@ -354,8 +421,21 @@ fn validate_consensus_v2_qc_id(certificate_id: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The stored QC `reference` names, if this validator holds it. Not verified
-/// here: a consumer verifies it when it stores it.
+/// A compact QC must be valid even when read from a durable sidecar.
+pub(crate) fn check_historical_qc(
+    data_dir: &Path,
+    qc: &ConsensusV2QuorumCertificate,
+) -> io::Result<()> {
+    let genesis = NodeStore::new(data_dir).read_genesis()?;
+    if genesis.compact_vote_activation_height.is_some() || qc.votes.legacy().is_none() {
+        let (domain, validators) =
+            crate::consensus_artifacts::vote_context_at(data_dir, &genesis, qc.round.height)?;
+        verify_consensus_v2_qc(&domain, &validators, qc).map_err(invalid_data)?;
+    }
+    Ok(())
+}
+
+/// Read the QC named by the reference, checking compact evidence against its historical registry.
 pub fn read_stored_consensus_v2_qc(
     data_dir: &Path,
     domain: &ConsensusV2Domain,
@@ -381,6 +461,7 @@ pub fn read_stored_consensus_v2_qc(
                     expected_path.display()
                 )));
             }
+            check_historical_qc(data_dir, &certificate)?;
             return Ok(Some(certificate));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -411,6 +492,7 @@ pub fn read_stored_consensus_v2_qc(
                     legacy_path.display()
                 )));
             }
+            check_historical_qc(data_dir, &certificate)?;
             Ok(Some(certificate))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -418,7 +500,7 @@ pub fn read_stored_consensus_v2_qc(
     }
 }
 
-/// Each distinct QC the votes of `certificate` name, in vote order, resolved
+/// Each distinct QC required by `certificate`, in vote order, resolved
 /// in `graph`. The timeout certificate file carries them.
 pub fn consensus_v2_timeout_certificate_high_qcs(
     graph: &ConsensusV2QcGraph,
@@ -427,11 +509,7 @@ pub fn consensus_v2_timeout_certificate_high_qcs(
     certificate: &ConsensusV2TimeoutCertificate,
 ) -> Result<Vec<ConsensusV2QuorumCertificate>, postfiat_ordering_fast::OrderingError> {
     let mut qcs = Vec::new();
-    for reference in certificate
-        .votes
-        .iter()
-        .filter_map(|vote| vote.high_qc.as_ref())
-    {
+    for reference in certificate.required_qcs() {
         let qc = graph.resolve_verified(domain, validators, reference)?;
         if !qcs.contains(qc) {
             qcs.push(qc.clone());
@@ -600,12 +678,7 @@ pub fn read_consensus_v2_qc_graph_for_timeout_certificate(
     validators: &ConsensusV2ValidatorSet,
     certificate: &ConsensusV2TimeoutCertificate,
 ) -> io::Result<ConsensusV2QcGraph> {
-    let references = certificate.high_qc.iter().chain(
-        certificate
-            .votes
-            .iter()
-            .filter_map(|vote| vote.high_qc.as_ref()),
-    );
+    let references = certificate.high_qc.iter().chain(certificate.required_qcs());
     read_consensus_v2_qc_graph_for_refs(data_dir, domain, validators, references)
 }
 
@@ -626,12 +699,11 @@ pub fn read_consensus_v2_qc_graph_for_proposal(
     let references = valid_qc
         .into_iter()
         .chain(timeout_certificate.and_then(|certificate| certificate.high_qc.as_ref()))
-        .chain(timeout_certificate.into_iter().flat_map(|certificate| {
-            certificate
-                .votes
-                .iter()
-                .filter_map(|vote| vote.high_qc.as_ref())
-        }));
+        .chain(
+            timeout_certificate
+                .into_iter()
+                .flat_map(|certificate| certificate.required_qcs()),
+        );
     read_consensus_v2_qc_graph_for_refs(data_dir, domain, validators, references)
 }
 
@@ -732,7 +804,7 @@ pub(crate) fn consensus_v2_timeout_vote_once(
         &ConsensusV2SafetyState,
     ) -> io::Result<ConsensusV2TimeoutVote>,
 ) -> io::Result<ConsensusV2TimeoutVote> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = signing_context_for_height(data_dir, round.height)?;
     with_safety_guard(data_dir, round.height, || {
         let vote_path = consensus_v2_timeout_vote_path(data_dir, &domain, round);
         match std::fs::read(&vote_path) {
@@ -818,7 +890,7 @@ fn persist_consensus_v2_timeout_authorization_selected_with<T>(
         &ConsensusV2SafetyState,
     ) -> io::Result<T>,
 ) -> io::Result<T> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = signing_context_for_height(data_dir, round.height)?;
     with_safety_guard(data_dir, round.height, || {
         let current = read_consensus_v2_safety_state(data_dir, &domain, round.height)?;
         let high_qc = select_high_qc(&current);
@@ -1042,11 +1114,12 @@ mod tests {
                 signer: proposer,
                 public_key_hex: key.public_key_hex.clone(),
                 signature_hex: "00".to_string(),
-            },
+            }
+            .into(),
         };
         let signing_bytes =
             consensus_v2_proposal_signing_bytes(&proposal).expect("proposal signing bytes");
-        proposal.signature.signature_hex = bytes_to_hex(
+        proposal.signature.legacy_mut().unwrap().signature_hex = bytes_to_hex(
             &ml_dsa_65_sign_with_context(
                 &hex_to_bytes(&key.private_key_hex).expect("private key"),
                 &signing_bytes,
@@ -1161,14 +1234,18 @@ mod tests {
         )
         .expect("prepare QC");
         let mut tampered_qc = prepare_qc.clone();
-        tampered_qc.votes[0]
+        tampered_qc.votes.legacy_mut().unwrap()[0]
             .signature
             .signature_hex
             .replace_range(0..2, "00");
-        if tampered_qc.votes[0].signature.signature_hex
-            == prepare_qc.votes[0].signature.signature_hex
+        if tampered_qc.votes.legacy_mut().unwrap()[0]
+            .signature
+            .signature_hex
+            == prepare_qc.votes.legacy().unwrap()[0]
+                .signature
+                .signature_hex
         {
-            tampered_qc.votes[0]
+            tampered_qc.votes.legacy_mut().unwrap()[0]
                 .signature
                 .signature_hex
                 .replace_range(0..2, "ff");
@@ -1194,17 +1271,6 @@ mod tests {
         reloaded_graph
             .resolve_verified(&domain, &validators, &persisted_qc)
             .expect("resolve persisted prepare QC after restart");
-        let timeout_state =
-            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
-                .expect("persist timeout authorization");
-        assert_eq!(timeout_state.highest_timeout_round, Some(round));
-        assert!(timeout_state.last_signed_timeout_digest.is_some());
-        let duplicate_timeout =
-            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
-                .expect_err("duplicate timeout after restart must fail closed");
-        assert!(duplicate_timeout
-            .to_string()
-            .contains("timeout vote would violate durable round monotonicity"));
         let locked = persist_consensus_v2_precommit_authorization(&data_dir, &prepare_qc)
             .expect("persist precommit authorization");
         assert_eq!(
@@ -1220,6 +1286,17 @@ mod tests {
         assert!(duplicate_precommit
             .to_string()
             .contains("newer non-nil prepare QC"));
+        let timeout_state =
+            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
+                .expect("persist timeout authorization");
+        assert_eq!(timeout_state.highest_timeout_round, Some(round));
+        assert!(timeout_state.last_signed_timeout_digest.is_some());
+        let duplicate_timeout =
+            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
+                .expect_err("duplicate timeout after restart must fail closed");
+        assert!(duplicate_timeout
+            .to_string()
+            .contains("timeout vote would violate durable round monotonicity"));
 
         std::fs::remove_dir_all(data_dir).expect("cleanup consensus v2 store");
     }
@@ -1383,7 +1460,17 @@ mod tests {
 
     #[test]
     fn a_timeout_certificate_carries_each_distinct_qc_its_votes_name() {
-        let (data_dir, domain, validators, keys) = carried_qc_test_chain();
+        check_timeout_ancestry(None);
+    }
+
+    #[test]
+    fn compact_timeout_relay_only_needs_the_elected_qc() {
+        check_timeout_ancestry(Some(1));
+    }
+
+    fn check_timeout_ancestry(compact_height: Option<u64>) {
+        let (data_dir, domain, mut validators, keys) = carried_qc_test_chain();
+        validators.compact_vote_activation_height = compact_height;
         let first = test_qc(
             &domain,
             &validators,
@@ -1446,11 +1533,30 @@ mod tests {
             None,
         )
         .expect("timeout certificate");
-        assert_eq!(
+        let carried =
             consensus_v2_timeout_certificate_high_qcs(&graph, &domain, &validators, &certificate)
-                .expect("carried QCs"),
-            vec![first, second]
-        );
+                .expect("carried QCs");
+        if compact_height.is_some() {
+            assert_eq!(carried, vec![second.clone()]);
+            assert!(!certificate.permits_ancestry(&[]));
+            assert!(!certificate.permits_ancestry(std::slice::from_ref(&first)));
+            assert!(!certificate.permits_ancestry(&[first, second]));
+        } else {
+            assert_eq!(carried, vec![first, second]);
+        }
+        assert!(certificate.permits_ancestry(&carried));
+        let mut receiver = ConsensusV2QcGraph::default();
+        for qc in carried {
+            receiver.insert_verified(&domain, &validators, qc).unwrap();
+        }
+        postfiat_ordering_fast::verify_consensus_v2_timeout_certificate(
+            &domain,
+            &validators,
+            &certificate,
+            &receiver,
+            None,
+        )
+        .expect("a fresh receiver can verify with the carried ancestry alone");
         std::fs::remove_dir_all(data_dir).expect("cleanup carried QC chain");
     }
 
@@ -1596,12 +1702,16 @@ mod tests {
         // 3. 1-byte signature tamper fails closed even if an intact legacy copy exists.
         std::fs::write(&legacy_path, &original_bytes).expect("write intact legacy copy");
         let mut tampered_qc = qc_one.clone();
-        tampered_qc.votes[0]
+        tampered_qc.votes.legacy_mut().unwrap()[0]
             .signature
             .signature_hex
             .replace_range(0..2, "00");
-        if tampered_qc.votes[0].signature.signature_hex == qc_one.votes[0].signature.signature_hex {
-            tampered_qc.votes[0]
+        if tampered_qc.votes.legacy_mut().unwrap()[0]
+            .signature
+            .signature_hex
+            == qc_one.votes.legacy().unwrap()[0].signature.signature_hex
+        {
+            tampered_qc.votes.legacy_mut().unwrap()[0]
                 .signature
                 .signature_hex
                 .replace_range(0..2, "ff");
@@ -1707,5 +1817,45 @@ mod tests {
         );
 
         std::fs::remove_dir_all(data_dir).expect("cleanup tamper test");
+    }
+
+    #[test]
+    fn timeout_then_same_view_precommit_refusal_preserves_persisted_state() {
+        let (data_dir, domain, validators, keys) = carried_qc_test_chain();
+        let round = ConsensusV2Round { height: 1, view: 0 };
+        let prepare_qc = test_qc(
+            &domain,
+            &validators,
+            &keys,
+            round,
+            ConsensusV2Phase::Prepare,
+        );
+        persist_consensus_v2_qc(&data_dir, &prepare_qc).expect("persist valid prepare QC");
+
+        // Persist a timeout at round (1, 0) with no high_qc, then reload from disk.
+        let timed_out = persist_consensus_v2_timeout_authorization(&data_dir, round, None)
+            .expect("persist timeout authorization");
+        let reloaded_before = read_consensus_v2_safety_state(&data_dir, &domain, 1)
+            .expect("reload safety state after timeout");
+        assert_eq!(reloaded_before, timed_out);
+        assert_eq!(reloaded_before.highest_timeout_round, Some(round));
+        assert!(reloaded_before.highest_precommit_round.is_none());
+        assert!(reloaded_before.locked_qc.is_none());
+
+        // Attempting a same-view precommit with a valid prepare QC must fail closed
+        // and leave persisted lock and signing marks completely unchanged.
+        let err = persist_consensus_v2_precommit_authorization(&data_dir, &prepare_qc)
+            .expect_err("same-view precommit after persisted timeout must be rejected");
+        assert!(
+            err.to_string().contains("durable cross-phase round"),
+            "{err}"
+        );
+        let reloaded_after = read_consensus_v2_safety_state(&data_dir, &domain, 1)
+            .expect("reload safety state after rejected precommit");
+        assert_eq!(reloaded_after, reloaded_before);
+        assert!(reloaded_after.locked_qc.is_none());
+        assert!(reloaded_after.highest_precommit_round.is_none());
+
+        std::fs::remove_dir_all(data_dir).expect("cleanup timeout-precommit store test");
     }
 }

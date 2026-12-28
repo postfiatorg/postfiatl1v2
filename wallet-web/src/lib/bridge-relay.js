@@ -4,6 +4,10 @@ const BRIDGE_ROUTE_ID = 'ethereum-mainnet-usdc-v1';
 const BRIDGE_SOURCE_CHAIN_ID = 1;
 const TERMINAL_JOB_STATUSES = new Set(['accepted', 'failed']);
 
+export function bridgeJobCompleted(job) {
+  return job?.status === 'accepted' && job.receipt_code === 'ACCEPTED';
+}
+
 async function bridgeJson(url, options = {}) {
   const response = await fetch(url, options);
   const payload = await response.json().catch(() => ({}));
@@ -100,6 +104,7 @@ export async function waitForBridgeReadiness(
 export async function waitForBridgeJob(
   jobId,
   {
+    proxyAuthToken,
     pollIntervalMs = 2000,
     timeoutMs = 45 * 60 * 1000,
     onStatus = null,
@@ -111,11 +116,11 @@ export async function waitForBridgeJob(
     if (signal?.aborted) throw new DOMException('Bridge status polling aborted', 'AbortError');
     const result = await bridgeJson(
       `/api/bridge/jobs/${encodeURIComponent(jobId)}`,
-      { signal },
+      { signal, headers: proxyAuthToken ? { Authorization: `Bearer ${proxyAuthToken}` } : {} },
     );
     onStatus?.(result);
     if (TERMINAL_JOB_STATUSES.has(result.status)) {
-      if (result.status === 'accepted' && result.receipt_code === 'ACCEPTED') return result;
+      if (bridgeJobCompleted(result)) return result;
       const error = new Error(result.message || 'The proof-backed PFTL claim failed.');
       error.payload = result;
       throw error;
@@ -188,6 +193,7 @@ export async function relayVaultDeposit({
   }, jobCreateOptions);
   onStatus?.(created);
   return waitForBridgeJob(created.job_id, {
+    proxyAuthToken,
     onStatus,
   });
 }

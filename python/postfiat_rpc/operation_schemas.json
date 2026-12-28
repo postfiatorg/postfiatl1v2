@@ -1,6 +1,9 @@
 {
  "operations": {
   "account_set": "AccountSetOperation",
+  "appoint_everyday_key": "EverydayKeyAppointment",
+  "arc_deposit_cancel_v1": "ArcDepositCancelOperation",
+  "arc_header_sync_v1": "ArcHeaderSyncOperation",
   "asset_burn": "AssetBurnOperation",
   "asset_clawback": "AssetClawbackOperation",
   "asset_create": "AssetCreateOperation",
@@ -11,6 +14,7 @@
   "escrow_finish": "EscrowFinishOperation",
   "external_lane_export_v1": "ExternalLaneExportOperationV1",
   "external_lane_release_v1": "ExternalLaneReleaseOperationV1",
+  "fund_protection": "FundProtection",
   "fx_fix_pause_v1": "FxFixPauseOperationV1",
   "fx_fix_register_v1": "FxFixRegisterOperationV1",
   "fx_fix_reservation_create_v1": "FxFixReservationCreateOperationV1",
@@ -32,6 +36,7 @@
   "nav_reserve_submit": "NavReserveSubmitOperation",
   "nft_burn": "NftBurnOperation",
   "nft_mint": "NftMintOperation",
+  "nft_offer": "NftOfferOperation",
   "nft_transfer": "NftTransferOperation",
   "offer_cancel": "OfferCancelOperation",
   "offer_create": "OfferCreateOperation",
@@ -51,6 +56,10 @@
   "pftl_uniswap_route_init": "PftlUniswapRouteInitOperation",
   "pftl_uniswap_route_init_v2": "PftlUniswapRouteInitV2Operation",
   "pftl_uniswap_route_pause": "PftlUniswapRoutePauseOperation",
+  "recover_owned_object_v1": "RecoverOwnedObject",
+  "replace_everyday_key": "EverydayKeyAppointment",
+  "root_native_payment": "RootPayment",
+  "set_fastpay_guard": "FastPayGuardEdit",
   "solana_bridge_proof_v1": "SolanaProofOperation",
   "trust_set": "TrustSetOperation",
   "vault_bridge_bucket_impair": "VaultBridgeBucketImpairOperation",
@@ -75,7 +84,21 @@
    "set_flags": "int",
    "clear_flags": "int"
   },
+  "ArcDepositCancelOperation": {
+   "submitter": "required",
+   "asset_id": "required",
+   "evidence_root": "required",
+   "unadmitted": "option"
+  },
+  "ArcHeaderSyncOperation": {
+   "submitter": "required",
+   "policy_hash": "required",
+   "route_epoch": "required",
+   "proof": "required",
+   "public_values": "required"
+  },
   "AssetBurnOperation": {
+   "orchard_delivery": "option",
    "owner": "required",
    "issuer": "required",
    "asset_id": "required",
@@ -88,7 +111,11 @@
    "amount": "required",
    "offer_ids": "vec",
    "escrow_ids": "vec",
-   "include_bridge_hold": "bool"
+   "include_bridge_hold": "bool",
+   "owned_inputs": [
+    "vec",
+    "OwnedObjectRef"
+   ]
   },
   "AssetCreateOperation": {
    "issuer": "required",
@@ -100,6 +127,35 @@
    "requires_authorization": "bool",
    "freeze_enabled": "bool",
    "clawback_enabled": "bool"
+  },
+  "BaseBeaconProof": {
+   "slot": "required",
+   "beacon_root": "required",
+   "sync_committee_root": "required",
+   "block_number": "required",
+   "state_root": "required",
+   "parent_hash": "required",
+   "proof": "required"
+  },
+  "BaseFinalityProof": {
+   "l1_receipts_root": "required",
+   "beacon": [
+    "option",
+    "BaseBeaconProof"
+   ],
+   "receipt": [
+    "required",
+    "EthereumReceiptProofV1"
+   ],
+   "log_index": "required",
+   "output_header": "required",
+   "message_passer_storage_root": "required",
+   "parents": "required"
+  },
+  "BridgeChainDomain": {
+   "chain_id": "required",
+   "genesis_hash": "required",
+   "protocol_version": "required"
   },
   "BridgeHoldClaimOperation": {
    "recipient": "required",
@@ -146,6 +202,7 @@
    "signature": "required"
   },
   "EthereumExternalEventProofV1": {
+   "inbound": "option",
    "checkpoint_certificate": [
     "required",
     "EthereumCheckpointCertificateV1"
@@ -160,7 +217,7 @@
    "schema_version": "required",
    "pftl_domain": [
     "required",
-    "FastSwapChainDomainV1"
+    "BridgeChainDomain"
    ],
    "route_id": "required",
    "route_config_digest": "required",
@@ -189,6 +246,15 @@
    "handoff_controller_code_hash": "required",
    "wrapped_navcoin_code_hash": "required"
   },
+  "EverydayKeyAppointment": {
+   "rotation": "option",
+   "everyday_scheme": "option",
+   "initial_limit": "option",
+   "account": "required",
+   "epoch": "required",
+   "consent_signature_base64": "required",
+   "everyday_public_key_base64": "required"
+  },
   "ExternalLaneExportOperationV1": {
    "sender": "required",
    "lane_id": "required",
@@ -196,6 +262,10 @@
    "base_recipient": "required"
   },
   "ExternalLaneReleaseOperationV1": {
+   "finality": [
+    "option",
+    "BaseFinalityProof"
+   ],
    "submitter": "required",
    "lane_id": "required",
    "source_chain_id": "required",
@@ -208,10 +278,16 @@
     "EthereumExternalEventProofV1"
    ]
   },
-  "FastSwapChainDomainV1": {
-   "chain_id": "required",
-   "genesis_hash": "required",
-   "protocol_version": "required"
+  "FastPayGuardEdit": {
+   "limit": "option",
+   "account": "required",
+   "epoch": "required",
+   "enabled": "required"
+  },
+  "FundProtection": {
+   "funder": "required",
+   "recipient": "required",
+   "amount": "required"
   },
   "FxFixPacketV1": {
    "version": "required",
@@ -505,7 +581,40 @@
    "reserve_packet_hash": "required",
    "reserve_accounts": "vec",
    "sp1_proof_bytes": "vec",
-   "sp1_public_values": "vec"
+   "sp1_public_values": "vec",
+   "source_provenance": [
+    "vec",
+    "NavSourceEvidenceV1"
+   ]
+  },
+  "NavSourceEvidenceV1": {
+   "tls_server_name": "required",
+   "query_template_hash": "required",
+   "response_context": "required",
+   "timestamp": "required",
+   "reserve_value": "required",
+   "signatures": [
+    "required",
+    "NavSourceSignatureV1"
+   ]
+  },
+  "NavSourceSignatureV1": {
+   "key_index": "required",
+   "transcript_hash": "option",
+   "session": [
+    "option",
+    "NavTlsSession"
+   ],
+   "signature": "required"
+  },
+  "NavTlsSession": {
+   "client_random": "required",
+   "server_random": "required",
+   "finished": "required",
+   "request": "required",
+   "ciphertext": "required",
+   "opening_proof": "required",
+   "server_records": "required"
   },
   "NftBurnOperation": {
    "nft_id": "required",
@@ -522,6 +631,10 @@
    "flags": "int",
    "collection_flags": "int",
    "issuer_transfer_fee": "int"
+  },
+  "NftOfferOperation": {
+   "nft_id": "required",
+   "action": "required"
   },
   "NftTransferOperation": {
    "nft_id": "required",
@@ -545,6 +658,10 @@
   "OfferPruneIneligibleOperation": {
    "pruner": "required",
    "offer_ids": "required"
+  },
+  "OwnedObjectRef": {
+   "id": "required",
+   "version": "required"
   },
   "PaymentMemo": {
    "memo_type": "str",
@@ -662,7 +779,10 @@
    "external_event_proof": [
     "option",
     "EthereumExternalEventProofV1"
-   ]
+   ],
+   "cancelled_height": "option",
+   "finalized_height": "option",
+   "source_receipt_height": "option"
   },
   "PftlUniswapReturnImportOperation": {
    "operator": "required",
@@ -760,6 +880,32 @@
    "route_id": "required",
    "paused": "required"
   },
+  "RecoverOwnedObject": {
+   "rebind_descriptor": "option",
+   "account": "required",
+   "epoch": "required",
+   "input": [
+    "required",
+    "OwnedObjectRef"
+   ],
+   "asset": "required",
+   "amount": "required"
+  },
+  "RootBusinessAuthorization": {
+   "epoch": "required",
+   "everyday_approval": "option"
+  },
+  "RootPayment": {
+   "account": "required",
+   "epoch": "required",
+   "recipient": "required",
+   "amount": "required",
+   "memos": [
+    "vec",
+    "PaymentMemo"
+   ],
+   "everyday_approval": "option"
+  },
   "SolanaProofOperation": {
    "submitter": "required",
    "profile_hash": "required",
@@ -786,6 +932,10 @@
    "policy_hash": "required"
   },
   "VaultBridgeBurnToRedeemOperation": {
+   "venue": [
+    "option",
+    "VenueAdmission"
+   ],
    "owner": "required",
    "issuer": "required",
    "asset_id": "required",
@@ -943,6 +1093,11 @@
    ]
   },
   "VaultBridgeWithdrawalExecutionAttestation": {
+   "observer_scheme": "option",
+   "account_grant": [
+    "option",
+    "WithdrawalObserverGrant"
+   ],
    "attestor": "required",
    "observation_root": "required",
    "signature_hex": "required",
@@ -965,6 +1120,23 @@
    "tx_hash": "required",
    "log_index": "required",
    "confirmation_depth": "int"
+  },
+  "VenueAdmission": {
+   "dex": "required",
+   "market": "required",
+   "dex_index": "required",
+   "market_index": "required",
+   "asset_id": "required",
+   "halt_trading": "required",
+   "available": "required",
+   "signature": "required"
+  },
+  "WithdrawalObserverGrant": {
+   "authority": [
+    "required",
+    "RootBusinessAuthorization"
+   ],
+   "expires_at_height": "required"
   },
   "YoloTargetPublicValuesV1": {
    "schema": "required",

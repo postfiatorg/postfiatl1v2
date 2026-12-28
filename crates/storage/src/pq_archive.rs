@@ -31,7 +31,9 @@ fn persist_body(dir: &Path, id: &str, payment: &PqPayment) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let parent = path.parent().unwrap();
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("PQ body path missing parent"))?;
     fs::create_dir_all(parent)?;
     sync_parent_dir(parent)?;
     atomic_write(path, payment.bytes())

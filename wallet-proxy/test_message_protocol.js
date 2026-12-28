@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // Deterministic Contract C1 vector round-trips + full-size real PQ (ML-DSA-65 +
 // IETF X-Wing ml_kem768_x25519 + XChaCha20-Poly1305) envelope & manifest tests.
@@ -8,6 +9,12 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const mp = require('./message-protocol');
+
+// Historical vectors are evaluated at their original issuance time.
+function verifyFixtureBinding(value, options = {}) {
+  const binding = value instanceof Uint8Array ? mp.decodeMessageKeyBinding(value) : value;
+  return mp.verifyMessageKeyBinding(value, { nowMs: Number(binding.created_at_unix_ms), ...options });
+}
 
 const ADDRESS_VECTORS_PATH = path.resolve(__dirname, '..', 'docs', 'fixtures', 'addresses', 'pftl-address-vectors-v1.json');
 
@@ -29,6 +36,7 @@ const C1 = {
   V7: C1_DOC.V7_X402_HEADERS,
   V8: C1_DOC.V8_NFT_METADATA_AND_MIGRATION,
   V9: C1_DOC.V9_GOVERNANCE_PACKET_AND_LIFECYCLE,
+  V10: C1_DOC.V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING,
 };
 
 // Every protobuf payload of the canonical vectors, as listed by vector_proto_payloads in
@@ -57,6 +65,10 @@ const CANONICAL_PAYLOADS = [
   ['V9', 'transcript_hex', null], // postfiat.governance.v1.SessionTranscript: outside this SDK
   ['V9', 'minutes_hex', null], // postfiat.governance.v1.GovernanceMinutes: outside this SDK
   ['V9', 'ruling_hex', null], // postfiat.governance.v1.RulingAnchor: outside this SDK
+  ['V10', 'envelope_hex', 'Envelope'],
+  ['V10', 'header_hex', 'MessageHeader'],
+  ['V10', 'body_hex', 'TextMessage'],
+  ['V10', 'key_binding_hex', 'MessageKeyBinding'],
 ];
 
 function testCanonicalVectors() {
@@ -148,6 +160,25 @@ function testCanonicalVectors() {
   assert.equal(mp.encodeX402PaymentResponse(resp).toString('hex'), C1.V7.response_hex);
   const b64 = mp.encodeX402Header(Buffer.from(C1.V7.required_hex, 'hex'));
   assert.equal(mp.decodeX402Header(b64).toString('hex'), C1.V7.required_hex);
+
+  // V10 Option D ML-DSA-87 Envelope + MessageKeyBinding
+  const env10 = mp.decodeEnvelope(Buffer.from(C1.V10.envelope_hex, 'hex'), { enforceCanonicalOrder: true });
+  assert.equal(env10.signature_algorithm, mp.SignatureAlgorithm.ML_DSA_87);
+  assert.equal(mp.encodeEnvelope(env10).toString('hex'), C1.V10.envelope_hex);
+  const hdr10 = mp.decodeMessageHeader(env10.header_bytes, { enforceCanonicalOrder: true });
+  assert.equal(hdr10.sender_account, C1.V10.sender_account);
+  assert.equal(hdr10.sender_key_epoch, C1.V10.sender_key_epoch);
+  assert.equal(
+    mp.sha256(mp.envelopeSigningPreimage(env10.version, env10.header_bytes, env10.encryption_header_bytes, env10.body_bytes)).toString('hex'),
+    C1.V10.signing_preimage_sha256_hex
+  );
+  const cid10 = mp.cidv1RawFromBytes(Buffer.from(C1.V10.envelope_hex, 'hex'));
+  assert.equal(cid10.cidBin.toString('hex'), C1.V10.cid_bin_hex);
+  assert.equal(cid10.multibaseCid, C1.V10.cid_multibase);
+  const kb10 = mp.decodeMessageKeyBinding(Buffer.from(C1.V10.key_binding_hex, 'hex'), { enforceCanonicalOrder: true });
+  assert.equal(kb10.signature_algorithm, mp.SignatureAlgorithm.ML_DSA_87);
+  assert.equal(kb10.sender_key_epoch, C1.V10.sender_key_epoch);
+  assert.equal(mp.sha256(mp.computeKeyBindingPreimage(kb10)).toString('hex'), C1.V10.key_binding_preimage_sha256_hex);
 }
 
 function testEveryCanonicalPayloadEncodesByteForByte() {
@@ -162,7 +193,7 @@ function testEveryCanonicalPayloadEncodesByteForByte() {
     assert.equal(reencoded.toString('hex'), raw.toString('hex'), `${vector}.${field} ${type} does not re-encode byte for byte`);
     checked += 1;
   }
-  assert.equal(checked, 17);
+  assert.equal(checked, 21);
 }
 
 function testPaymentRefHashesAre48Bytes() {
@@ -209,7 +240,12 @@ async function testRealPqRoundtrips() {
     account_pubkey: senderKeys.publicKey,
     account_secret_key: senderKeys.secretKey,
   });
-  const verifiedBinding = await mp.verifyMessageKeyBinding(kbBytes);
+  const clockPins = new Map();
+  for (const nowMs of [1764201600000 - 1, 1764201600000 + 90 * 86400000]) {
+    await assert.rejects(mp.verifyMessageKeyBinding(kbBytes, { nowMs, bindingPins: clockPins }), /expired/);
+    assert.equal(clockPins.size, 0);
+  }
+  const verifiedBinding = await verifyFixtureBinding(kbBytes);
   assert.equal(verifiedBinding.signature.length, mp.ML_DSA_65_SIGNATURE_BYTES);
   assert.equal(verifiedBinding.xwing_public_key.length, mp.XWING_PUBKEY_BYTES);
 
@@ -267,6 +303,12 @@ async function testRealPqRoundtrips() {
     assert.deepEqual(opened.plaintextBody, rewardPlaintext);
     assert.equal(mp.decodeRewardNotice(opened.plaintextBody).reward_id, 'reward-live-001');
   }
+
+  await assert.rejects(mp.openEnvelope(sealed.envelopeBytes, {
+    expectedRecipientAccount: senderAccount,
+    recipientKeyId: recip1.keyId,
+    recipientXWingSecretKey: recip1.secretKey,
+  }), /recipient account mismatch/);
 
   // Anchor-binding negative checks enforced inside openEnvelope():
   await assert.rejects(
@@ -429,21 +471,61 @@ async function testKeyBindingIsSignedByTheNamedAccount() {
 
   // Another account's binding, signed by a key that has nothing to do with that account.
   const forOwnerByOutsider = await bindingSignedBy(outsider, ownerAccount);
-  await assert.rejects(() => mp.verifyMessageKeyBinding(forOwnerByOutsider.bytes), refusedAsNotTheAccountKey);
-  await assert.rejects(() => mp.verifyMessageKeyBinding(forOwnerByOutsider.binding), refusedAsNotTheAccountKey);
+  await assert.rejects(() => verifyFixtureBinding(forOwnerByOutsider.bytes), refusedAsNotTheAccountKey);
+  await assert.rejects(() => verifyFixtureBinding(forOwnerByOutsider.binding), refusedAsNotTheAccountKey);
 
   // The checksummed spelling of the signer's own account is not the form a binding carries.
   const checksummedAccount = `pf${ownerAccount.slice(2).toUpperCase()}`;
   const forChecksummedSpelling = await bindingSignedBy(owner, checksummedAccount);
-  await assert.rejects(() => mp.verifyMessageKeyBinding(forChecksummedSpelling.bytes), refusedAsNotTheAccountKey);
+  await assert.rejects(() => verifyFixtureBinding(forChecksummedSpelling.bytes), refusedAsNotTheAccountKey);
 
   const forOwnerByOwner = await bindingSignedBy(owner, ownerAccount);
-  const verified = await mp.verifyMessageKeyBinding(forOwnerByOwner.bytes);
+  const verified = await verifyFixtureBinding(forOwnerByOwner.bytes);
   assert.equal(verified.account, ownerAccount);
 
   // The owner's binding with the signature of another message is still refused.
   const tampered = { ...forOwnerByOwner.binding, key_epoch: 8 };
-  await assert.rejects(() => mp.verifyMessageKeyBinding(tampered), /signature invalid/);
+  await assert.rejects(() => verifyFixtureBinding(tampered), /signature invalid/);
+}
+
+async function testEqualEpochBindingConflict() {
+  const { mlDsa65 } = await mp.loadPqModules();
+  const sender = mlDsa65.keygen(crypto.randomBytes(32));
+  const first = await mp.generateRotatableXWingKeypair();
+  const second = await mp.generateRotatableXWingKeypair();
+  const sign = (overrides = {}) => mp.signMessageKeyBinding({
+    chain_id: 'chain-a',
+    account: mp.deriveAccountAddress(sender.publicKey),
+    account_pubkey: sender.publicKey,
+    account_secret_key: sender.secretKey,
+    created_at_unix_ms: 123,
+    key_epoch: 0,
+    xwing_public_key: first.publicKey,
+    ...overrides,
+  });
+  const original = await sign();
+  const conflict = await sign({ xwing_public_key: second.publicKey });
+  const changedTime = await sign({ created_at_unix_ms: 124 });
+  await assert.rejects(verifyFixtureBinding({
+    ...original.binding, xwing_public_key: first.publicKey.subarray(1),
+  }), /xwing_public_key must be 1216 bytes/);
+  await verifyFixtureBinding(original.bytes);
+  await assert.rejects(verifyFixtureBinding(conflict.bytes), /key_epoch conflict/);
+  await assert.rejects(verifyFixtureBinding(changedTime.binding), /key_epoch conflict/);
+  // Neither conflict replaces the pin. Identical replay and independent chains still work.
+  await verifyFixtureBinding(original.binding);
+  await verifyFixtureBinding((await sign({ chain_id: 'chain-b' })).bytes);
+  const next = await sign({ key_epoch: 1, xwing_public_key: second.publicKey });
+  await assert.rejects(verifyFixtureBinding({ ...original.binding, key_epoch: 1 }), /signature invalid/);
+  await assert.rejects(verifyFixtureBinding((await sign({ key_epoch: 1 })).bytes), /replace the previous/);
+  await verifyFixtureBinding(next.bytes);
+  await assert.rejects(verifyFixtureBinding(original.bytes), /key_epoch rollback/);
+
+  // A wallet can restore its own pins independently of the process default.
+  const bindingPins = new Map();
+  await verifyFixtureBinding(original.bytes, { bindingPins });
+  const restored = new Map(JSON.parse(JSON.stringify([...bindingPins])));
+  await assert.rejects(verifyFixtureBinding(conflict.bytes, { bindingPins: restored }), /key_epoch conflict/);
 }
 
 async function testCekCommitmentBlindedSealedAndEpochRotation() {
@@ -490,6 +572,21 @@ async function testCekCommitmentBlindedSealedAndEpochRotation() {
     requireCekCommitment: true,
   });
   assert.equal(opened.plaintextBody.toString('utf8'), 'js-blinded-sealed-hello');
+
+  for (const visibility of [mp.Visibility.PRIVATE, mp.Visibility.SEALED]) {
+    const legacy = await mp.sealEnvelope({
+      header: { ...header, visibility },
+      bodyPlaintext: Buffer.from('legacy'),
+      senderPubkey: sender.publicKey,
+      senderSecretKey: sender.secretKey,
+      recipients: [{ xwingPublicKey: bob.publicKey, account: 'bob' }],
+      emitCekCommitment: false,
+    });
+    const keys = { recipientKeyId: bob.keyId, recipientXWingSecretKey: bob.secretKey };
+    await assert.rejects(mp.openEnvelope(legacy.envelopeBytes, keys), /cek_commitment missing/);
+    const archived = await mp.openEnvelope(legacy.envelopeBytes, { ...keys, requireCekCommitment: false });
+    assert.equal(archived.plaintextBody.toString(), 'legacy');
+  }
 
   // Eve cannot open blinded SEALED envelope
   await assert.rejects(
@@ -538,15 +635,37 @@ async function testCekCommitmentBlindedSealedAndEpochRotation() {
     sender_pubkey: Buffer.from(sender.publicKey),
     signature: Buffer.from(mlDsa65.sign(preimage, sender.secretKey)),
   });
-  await assert.rejects(
-    () =>
-      mp.openEnvelope(forgedEnv, {
-        recipientKeyId: bob.keyId,
-        recipientXWingSecretKey: bob.secretKey,
-        requireCekCommitment: true,
-      }),
-    /cek_commitment mismatch/
-  );
+  for (const requireCekCommitment of [true, false]) {
+    await assert.rejects(mp.openEnvelope(forgedEnv, {
+      recipientKeyId: bob.keyId,
+      recipientXWingSecretKey: bob.secretKey,
+      requireCekCommitment,
+    }), /cek_commitment mismatch/);
+  }
+
+  // 2b) Spec section 2.4: an unset (0) or unknown visibility is refused, even when the envelope
+  // is correctly signed and carries a well-formed encryption header.
+  for (const badVisibility of [mp.Visibility.UNSPECIFIED, 7]) {
+    const badHdrBytes = mp.encodeMessageHeader({ ...header, visibility: badVisibility });
+    const badPreimage = mp.envelopeSigningPreimage(1, badHdrBytes, forgedEncHdrBytes, bodyCt);
+    const badEnv = mp.encodeEnvelope({
+      version: 1,
+      header_bytes: badHdrBytes,
+      encryption_header_bytes: forgedEncHdrBytes,
+      body_bytes: bodyCt,
+      signature_algorithm: mp.SignatureAlgorithm.ML_DSA_65,
+      sender_pubkey: Buffer.from(sender.publicKey),
+      signature: Buffer.from(mlDsa65.sign(badPreimage, sender.secretKey)),
+    });
+    await assert.rejects(
+      () =>
+        mp.openEnvelope(badEnv, {
+          recipientKeyId: bob.keyId,
+          recipientXWingSecretKey: bob.secretKey,
+        }),
+      /unsupported MessageHeader\.visibility/
+    );
+  }
 
   // 3) Non-seed epoch rotation & monotonic anti-downgrade verification
   const bootstrap = await mp.signMessageKeyBinding({
@@ -568,7 +687,7 @@ async function testCekCommitmentBlindedSealedAndEpochRotation() {
     account_secret_key: sender.secretKey,
   });
   assert.equal(rotated.binding.key_epoch, 1);
-  const v1 = await mp.verifyMessageKeyBinding(rotated.bytes, {
+  const v1 = await verifyFixtureBinding(rotated.bytes, {
     expectedChainId: 'postfiat-devnet-2',
     expectedAccount: senderAddr,
     minKnownEpoch: 1,
@@ -576,7 +695,7 @@ async function testCekCommitmentBlindedSealedAndEpochRotation() {
   assert.equal(v1.key_epoch, 1);
   await assert.rejects(
     () =>
-      mp.verifyMessageKeyBinding(bootstrap.bytes, {
+      verifyFixtureBinding(bootstrap.bytes, {
         expectedChainId: 'postfiat-devnet-2',
         expectedAccount: senderAddr,
         minKnownEpoch: 1,
@@ -652,6 +771,100 @@ async function testRecipientCapsAndChainIdNulGuard() {
   assert.equal(decapCalls, 0);
 }
 
+// Spec section 2.4: each visibility has one cipher suite, in the signed header and in the encryption
+// header. sealEnvelope refuses any other, so these envelopes are framed, encrypted and signed by hand:
+// only the label is wrong.
+async function testReaderRefusesWrongCipherSuite() {
+  const { mlDsa65, xwing } = await mp.loadPqModules();
+  const sender = mlDsa65.keygen(crypto.randomBytes(32));
+  const bob = await mp.generateRotatableXWingKeypair();
+  const { PUBLIC, PRIVATE, SEALED } = mp.Visibility;
+  const { NONE, XWING_XCHACHA20_POLY1305: XWING } = mp.CipherSuite;
+
+  async function envelope(visibility, headerSuite, encryptionSuite) {
+    const header = mp.encodeMessageHeader({
+      protocol_version: 1,
+      chain_id: 'postfiat-devnet-2',
+      sender_account: mp.deriveAccountAddress(sender.publicKey),
+      kind: mp.ContentKind.CHAT,
+      visibility,
+      cipher_suite: headerSuite,
+      schema_id: mp.SCHEMA_ID.TEXT_V1,
+    });
+    let encryptionHeader = Buffer.alloc(0);
+    let body = Buffer.from('hello');
+    if (visibility !== PUBLIC) {
+      const aad = mp.computeAadContext('postfiat-devnet-2', header, 0);
+      const cek = crypto.randomBytes(32);
+      const bodyNonce = crypto.randomBytes(24);
+      const wrapNonce = crypto.randomBytes(24);
+      const label = visibility === PRIVATE ? 'postfiat-l1-v2/xwing-wrap/private/v2' : mp.DOMAIN_XWING_WRAP_INFO;
+      // PRIVATE v2 binds the account's hash into the key; the account is empty here.
+      const info = visibility === PRIVATE ? `${label}/${crypto.createHash('sha256').digest('hex')}` : label;
+      const { cipherText, sharedSecret } = xwing.encapsulate(bob.publicKey);
+      const kek = mp.deriveXWingWrapKek(Buffer.from(sharedSecret), aad, bob.keyId, info);
+      encryptionHeader = mp.encodeXWingEncryptionHeader({
+        cipher_suite: encryptionSuite,
+        aead_nonce: bodyNonce,
+        aad_context: aad,
+        chunk_index: 0,
+        kdf_info: label,
+        recipients: [{
+          recipient_key_id: bob.keyId,
+          xwing_ciphertext: Buffer.from(cipherText),
+          wrap_nonce: wrapNonce,
+          wrapped_cek: await mp.xchacha20Poly1305Encrypt(kek, wrapNonce, cek, aad),
+        }],
+        cek_commitment: mp.computeCekCommitment(cek, aad),
+      });
+      body = await mp.xchacha20Poly1305Encrypt(cek, bodyNonce, body, aad);
+    }
+    const preimage = mp.envelopeSigningPreimage(1, header, encryptionHeader, body);
+    return mp.encodeEnvelope({
+      version: 1,
+      header_bytes: header,
+      encryption_header_bytes: encryptionHeader,
+      body_bytes: body,
+      signature_algorithm: mp.SignatureAlgorithm.ML_DSA_65,
+      sender_pubkey: Buffer.from(sender.publicKey),
+      signature: Buffer.from(mlDsa65.sign(preimage, sender.secretKey)),
+    });
+  }
+  const open = async (...labels) =>
+    mp.openEnvelope(await envelope(...labels), { recipientKeyId: bob.keyId, recipientXWingSecretKey: bob.secretKey });
+
+  for (const [visibility, suite] of [[PUBLIC, NONE], [PRIVATE, XWING], [SEALED, XWING]]) {
+    assert.equal((await open(visibility, suite, suite)).plaintextBody.toString('utf8'), 'hello');
+    for (const wrong of [0, 1, 2, 3, 9].filter((s) => s !== suite)) {
+      await assert.rejects(open(visibility, wrong, suite), /MessageHeader\.cipher_suite \d does not match visibility/);
+      if (visibility !== PUBLIC) {
+        await assert.rejects(open(visibility, suite, wrong), /unsupported XWingEncryptionHeader\.cipher_suite/);
+      }
+    }
+  }
+}
+
+// The same signed bytes as python/tests/test_message_protocol.py, so the two readers can't drift apart.
+async function testSharedReaderLabels() {
+  const file = path.resolve(__dirname, '..', 'docs', 'fixtures', 'message-protocol', 'reader-labels-v1.json');
+  const { recipient_key_id_hex: keyId, messages } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const refusals = {
+    'header suite': /MessageHeader\.cipher_suite \d does not match visibility/,
+    'encryption suite': /unsupported XWingEncryptionHeader\.cipher_suite/,
+    visibility: /unsupported MessageHeader\.visibility: 0/,
+    'unbound wrap': /legacy unbound PRIVATE wrap/,
+  };
+  assert.equal(messages.length, 11);
+  for (const message of messages) {
+    const opened = mp.openEnvelope(Buffer.from(message.envelope_base64, 'base64'), {
+      recipientKeyId: Buffer.from(keyId, 'hex'),
+      xwingDecapFn: () => Buffer.from(message.kem_shared_hex, 'hex'),
+    });
+    if (message.expect === 'opens') assert.equal((await opened).plaintextBody.toString('utf8'), 'hello');
+    else await assert.rejects(opened, refusals[message.expect]);
+  }
+}
+
 async function main() {
   const extension = Buffer.from('f00101', 'hex');
   for (const decode of [mp.decodeEnvelope, mp.decodeMessageKeyBinding, mp.decodeX402PaymentRequired,
@@ -665,8 +878,11 @@ async function main() {
   testPaymentRefHashesAre48Bytes();
   await testRealPqRoundtrips();
   await testKeyBindingIsSignedByTheNamedAccount();
+  await testEqualEpochBindingConflict();
   await testCekCommitmentBlindedSealedAndEpochRotation();
   await testRecipientCapsAndChainIdNulGuard();
+  await testReaderRefusesWrongCipherSuite();
+  await testSharedReaderLabels();
   console.log('test_message_protocol: all C1 vectors, real PQ, cek_commitment, blinded SEALED, epoch-rotation & DoS-cap tests passed');
 }
 

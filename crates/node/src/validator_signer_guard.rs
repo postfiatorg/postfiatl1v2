@@ -60,6 +60,7 @@ fn unavailable() -> io::Error {
 pub(super) mod faults {
     use std::cell::Cell;
     thread_local! {
+        pub(crate) static BEFORE_LOCK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
         pub(crate) static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
         pub(crate) static SYNCS: Cell<u64> = const { Cell::new(0) };
         pub(crate) static NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
@@ -422,6 +423,10 @@ fn read_state(directory: &Path) -> io::Result<State> {
 
 /// Writes `state` as `state.json` atomically and syncs file and directory.
 fn write_state(directory: &Path, state: &State) -> io::Result<()> {
+    write_state_inner(directory, state, false)
+}
+
+fn write_state_inner(directory: &Path, state: &State, allow_c8_fault: bool) -> io::Result<()> {
     let encoded = serde_json::to_vec(state).map_err(malformed)?;
     let bytes = serde_json::to_vec(&SealedState {
         state: state.clone(),
@@ -448,6 +453,9 @@ fn write_state(directory: &Path, state: &State) -> io::Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temporary)?;
     file.write_all(&bytes)?;
+    if allow_c8_fault {
+        crate::crash_injection::maybe_inject_sync_error("C8c", directory)?;
+    }
     sync_file(&file, false)?;
     std::fs::rename(&temporary, directory.join("state.json"))?;
     sync_directory(directory)
@@ -461,6 +469,11 @@ pub(crate) struct ImportCount {
 }
 
 impl SignerGuard {
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    pub(super) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub(super) fn available(&self) -> bool {
         !self.consensus_poisoned.load(AtomicOrdering::SeqCst)
             && !self.lanes_poisoned.load(AtomicOrdering::SeqCst)
@@ -470,14 +483,34 @@ impl SignerGuard {
         if self.consensus_poisoned.load(AtomicOrdering::SeqCst) {
             return Err(unavailable());
         }
-        self.consensus.lock().map_err(|_| unavailable())
+        crate::crash_injection::barrier("poison_waiter");
+        #[cfg(test)]
+        if let Some(wait) = faults::BEFORE_LOCK.take() {
+            wait();
+        }
+        let guard = self.consensus.lock().map_err(|_| unavailable())?;
+        // A writer can fail persistence while we are waiting for this lock.
+        if self.consensus_poisoned.load(AtomicOrdering::SeqCst) {
+            return Err(unavailable());
+        }
+        Ok(guard)
     }
 
     fn lanes(&self) -> io::Result<MutexGuard<'_, fastpay::FastPayLedger>> {
         if self.lanes_poisoned.load(AtomicOrdering::SeqCst) {
             return Err(unavailable());
         }
-        self.lanes.lock().map_err(|_| unavailable())
+        crate::crash_injection::barrier("poison_waiter");
+        #[cfg(test)]
+        if let Some(wait) = faults::BEFORE_LOCK.take() {
+            wait();
+        }
+        let guard = self.lanes.lock().map_err(|_| unavailable())?;
+        // A writer can fail persistence while we are waiting for this lock.
+        if self.lanes_poisoned.load(AtomicOrdering::SeqCst) {
+            return Err(unavailable());
+        }
+        Ok(guard)
     }
 
     /// Appends one lane record; a failure poisons the lane record.
@@ -487,7 +520,7 @@ impl SignerGuard {
         new: fastpay::Entries,
     ) -> io::Result<()> {
         let (line, entries) = fastpay::FastPayLedger::encode(new)?;
-        if let Err(error) = ledger.append(&line, entries) {
+        if let Err(error) = ledger.append(&self.directory, &line, entries) {
             self.lanes_poisoned.store(true, AtomicOrdering::SeqCst);
             return Err(refusal("validator_signer_state_unavailable", error));
         }
@@ -607,7 +640,7 @@ impl SignerGuard {
     }
 
     fn persist(&self, state: &State) -> io::Result<()> {
-        write_state(&self.directory, state)
+        write_state_inner(&self.directory, state, true)
     }
 
     /// Writes the node's recorded consensus rounds into the marks: each
@@ -707,7 +740,10 @@ impl SignerGuard {
         // a vote/proposal signature under another ML-DSA context.
         // A Task Node binding proof has no consensus slot either; the signer
         // has already checked that the message is a current challenge.
-        if context == TRANSPORT_AUTH_CONTEXT || context == TASKNODE_VALIDATOR_BINDING_CONTEXT {
+        if context == TRANSPORT_AUTH_CONTEXT
+            || context == TASKNODE_VALIDATOR_BINDING_CONTEXT
+            || context == postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT
+        {
             return Ok(());
         }
         // An attendance vote says "I verified this block" and nothing else:
@@ -715,6 +751,15 @@ impl SignerGuard {
         // slot. It must still be an attendance message for this guard's chain,
         // signed as the key's own validator.
         if context == postfiat_types::BLOCK_ATTENDANCE_SIGNATURE_CONTEXT {
+            let scheme = postfiat_types::validator_profile::signer_scheme(&public.algorithm_id)
+                .map_err(malformed)?;
+            let message = if scheme == postfiat_crypto_provider::SignatureScheme::MlDsa65 {
+                message
+            } else {
+                message
+                    .strip_suffix(&[postfiat_types::compact_vote::compact_scheme_tag(scheme)])
+                    .ok_or_else(|| malformed("attendance scheme differs from signing key"))?
+            };
             let (domain, chain_id, genesis, height, block_id, validator): (
                 String,
                 String,
@@ -818,6 +863,9 @@ impl SignerGuard {
             self.consensus_poisoned.store(true, AtomicOrdering::SeqCst);
             return Err(refusal("validator_signer_state_unavailable", error));
         }
+        if context == CONSENSUS_V2_VOTE_CONTEXT && slot.phase == "prepare" {
+            crate::crash_injection::cut("C1b", &self.directory, Some(slot.height), Some(slot.view));
+        }
         *state = next;
         Ok(())
     }
@@ -871,14 +919,34 @@ fn validate_consensus_export(
     Ok(())
 }
 
+fn consensus_v2_phase_rank(context: &[u8], phase: &str) -> Option<u8> {
+    if context == CONSENSUS_V2_VOTE_CONTEXT {
+        match phase {
+            "prepare" => Some(0),
+            "precommit" => Some(1),
+            _ => None,
+        }
+    } else if context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT {
+        match phase {
+            "prepare" | "precommit" => Some(2),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 /// The node's `require_consensus_v2_monotone_round` and its one timeout
 /// per round (`authorize_consensus_v2_timeout_vote`), kept by the signer:
 /// a consensus-v2 prepare, precommit or timeout vote is refused below a
 /// round any of the four vote families (prepare and precommit votes,
 /// prepare-phase and precommit-phase timeouts) of this key and chain has
-/// already signed, and a second timeout vote for one round is refused
-/// whatever its phase. Proposals and the legacy block contexts keep their
-/// own family only.
+/// already signed; within the same round, fresh signing must follow strict
+/// forward phase order (`prepare < precommit < timeout`, enforcing atomic
+/// view abort after a timeout in either phase), while exact retries of an
+/// already-authorized same-round slot remain idempotent; and a second
+/// timeout vote for one round is refused whatever its phase. Proposals and
+/// the legacy block contexts keep their own family only.
 fn refuse_cross_phase_regression(
     state: &State,
     public_bytes: &[u8],
@@ -886,10 +954,14 @@ fn refuse_cross_phase_regression(
     slot: &Slot,
     family: &str,
 ) -> io::Result<()> {
-    if context != CONSENSUS_V2_VOTE_CONTEXT && context != CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT {
+    let Some(request_rank) = consensus_v2_phase_rank(context, &slot.phase) else {
         return Ok(());
-    }
+    };
     let round = (slot.height, slot.view);
+    let same_slot_existing = state
+        .families
+        .get(family)
+        .filter(|old| (old.height, old.view) == round);
     for sibling_context in [CONSENSUS_V2_VOTE_CONTEXT, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT] {
         for phase in ["prepare", "precommit"] {
             let sibling = family_id(public_bytes, sibling_context, slot, phase)?;
@@ -905,14 +977,23 @@ fn refuse_cross_phase_regression(
                     "request is below a round another consensus-v2 vote phase already signed",
                 ));
             }
-            if context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
-                && sibling_context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
-                && (mark.height, mark.view) == round
-            {
-                return Err(refusal(
-                    "validator_signer_double_sign",
-                    "a timeout vote for this round was already signed in the other phase",
-                ));
+            if (mark.height, mark.view) == round {
+                if context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
+                    && sibling_context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
+                {
+                    return Err(refusal(
+                        "validator_signer_double_sign",
+                        "a timeout vote for this round was already signed in the other phase",
+                    ));
+                }
+                if let Some(sibling_rank) = consensus_v2_phase_rank(sibling_context, phase) {
+                    if sibling_rank > request_rank && same_slot_existing.is_none() {
+                        return Err(refusal(
+                            "validator_signer_stale_round",
+                            "request regresses the consensus-v2 phase for a round another phase already signed",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1193,6 +1274,19 @@ impl Fields<'_> {
     }
 }
 
+#[cfg(all(debug_assertions, target_os = "linux"))]
+pub(super) fn decoded_prepare_round(
+    public: &ValidatorPublicKey,
+    context: &[u8],
+    message: &[u8],
+) -> Option<(u64, u64)> {
+    if context != CONSENSUS_V2_VOTE_CONTEXT {
+        return None;
+    }
+    let slot = decode_slot(public, context, message).ok()?;
+    (slot.phase == "prepare").then_some((slot.height, slot.view))
+}
+
 fn decode_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> io::Result<Slot> {
     if [
         CONSENSUS_V2_PROPOSAL_CONTEXT,
@@ -1223,7 +1317,7 @@ fn decode_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
         // Signature fields are absent from the signed encoding. The public key
         // and validator id come from held custody, never from caller metadata.
         let signature = ConsensusV2Signature {
-            algorithm_id: ML_DSA_65_ALGORITHM.into(),
+            algorithm_id: public.algorithm_id.clone(),
             signer: public.node_id.clone(),
             public_key_hex: public.public_key_hex.clone(),
             signature_hex: "00".into(),
@@ -1245,7 +1339,7 @@ fn decode_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
                 valid_qc,
                 timeout_certificate_id,
                 proposer: proposer.clone(),
-                signature,
+                signature: signature.into(),
             };
             (
                 consensus_v2_proposal_signing_bytes(&value).map_err(malformed)?,
@@ -1296,7 +1390,8 @@ fn decode_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
                 )
             }
         };
-        if !f.0.is_empty() || encoded != message || validator != public.node_id {
+        // Re-encoding checks the complete preimage including its scheme suffix.
+        if encoded != message || validator != public.node_id {
             return Err(malformed(
                 "noncanonical message or signer identity mismatch",
             ));

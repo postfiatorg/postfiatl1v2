@@ -41,32 +41,7 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         .map(|receipt| receipt.tx_id.clone())
         .collect::<Vec<_>>();
     validate_unique_receipt_ids(&receipt_ids, "block proposal")?;
-    postfiat_storage::validate_state_file_value_size("replicated ledger state", plan.ledger)?;
-    postfiat_storage::validate_state_file_value_size(
-        "replicated governance state",
-        plan.governance,
-    )?;
-    postfiat_storage::validate_state_file_value_size("replicated shielded state", plan.shielded)?;
-    postfiat_storage::validate_state_file_value_size("replicated bridge state", plan.bridge)?;
-
-    let state_root = match plan.ordered_history {
-        Some(ordered_history) => replicated_state_root_v2(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            ordered_history,
-            plan.shielded,
-            plan.bridge,
-        )?,
-        None => replicated_state_root(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            plan.ordered_batches,
-            plan.shielded,
-            plan.bridge,
-        )?,
-    };
+    let state_root = crate::block_state_work::proposal_root(&plan)?;
     let payload_json = serde_json::to_string(plan.payload).map_err(invalid_data)?;
     let payload_hash =
         batch_archive_payload_hash(plan.genesis, plan.batch_kind, plan.batch_id, &payload_json)?;
@@ -81,19 +56,10 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         plan.receipts,
         block_height,
     )?;
-    let pftl_uniswap_receipt_root = if plan
+    let pftl_uniswap_receipt_root = plan
         .ledger
-        .pftl_uniswap_routes
-        .iter()
-        .any(|route| route.v2.is_some())
-    {
-        Some(
-            postfiat_types::pftl_uniswap_consensus_receipt_root(&plan.ledger.pftl_uniswap_receipts)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-        )
-    } else {
-        None
-    };
+        .block_pftl_receipt_root()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let external_lane_export_root = external_lane_export_root_for_block(
         plan.genesis,
         plan.governance,
@@ -149,9 +115,22 @@ pub(super) fn bridge_exit_root_for_block(
     }
 
     let leaves = bridge_exit_leaves_for_block(governance, ledger, receipts, block_height)?;
-    bridge_exit_merkle_root_v1(&leaves)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    let rejections = if governance
+        .pfusdc_arc_recovery_v1_activation_height()
+        .is_some_and(|h| h > 0 && block_height >= h)
+    {
+        bridge_rejection_leaves_for_block(ledger, block_height)?
+    } else {
+        Vec::new()
+    };
+    bridge_settlement_commitments(
+        &leaves,
+        &rejections,
+        &ledger.solana_exclusions_at(block_height),
+    )
+    .and_then(|hashes| postfiat_types::bridge_settlement_root_v1(&hashes))
+    .map(Some)
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// The most exports one block carries: the export root's leaf bound. A batch
@@ -246,6 +225,55 @@ pub(crate) fn external_lane_export_packets_for_block(
     Ok(packets.into_iter().map(|(_, packet)| packet).collect())
 }
 
+/// Withdrawal order is historical. Append cancellations in canonical deposit order
+/// so archive reconstruction is independent of ledger iteration order.
+pub(super) fn bridge_rejection_leaves_for_block(
+    ledger: &LedgerState,
+    height: u64,
+) -> io::Result<Vec<postfiat_types::BridgeDepositRejectionLeafV1>> {
+    let mut leaves = Vec::new();
+    for record in &ledger.vault_bridge_deposits {
+        if record.finalized_at_height != height {
+            continue;
+        }
+        let route_binding = match record.status.as_str() {
+            postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED => {
+                record.evidence.route_binding.clone()
+            }
+            postfiat_types::ARC_EXCLUDED => {
+                postfiat_types::arc_timeout_route(&record.evidence.route_binding)
+                    .map_err(io::Error::other)?
+            }
+            _ => continue,
+        };
+        leaves.push(postfiat_types::BridgeDepositRejectionLeafV1 {
+            policy_hash: record.policy_hash.clone(),
+            route_binding,
+            deposit_id: record.evidence.deposit_id.clone(),
+        });
+    }
+    leaves
+        .sort_by(|a, b| (&a.route_binding, &a.deposit_id).cmp(&(&b.route_binding, &b.deposit_id)));
+    Ok(leaves)
+}
+
+pub(super) fn bridge_settlement_commitments(
+    exits: &[BridgeExitLeafV1],
+    rejections: &[postfiat_types::BridgeDepositRejectionLeafV1],
+    exclusions: &[&postfiat_types::SolanaDepositExclusion],
+) -> Result<Vec<String>, String> {
+    exits
+        .iter()
+        .map(BridgeExitLeafV1::commitment)
+        .chain(
+            rejections
+                .iter()
+                .map(postfiat_types::BridgeDepositRejectionLeafV1::commitment),
+        )
+        .chain(exclusions.iter().map(|leaf| leaf.commitment()))
+        .collect()
+}
+
 pub(super) fn bridge_exit_leaves_for_block(
     governance: &GovernanceState,
     ledger: &LedgerState,
@@ -275,9 +303,7 @@ pub(super) fn bridge_exit_leaves_for_block(
             ));
         }
         let bucket = ledger
-            .vault_bridge_bucket_states
-            .iter()
-            .find(|bucket| bucket.bucket_id == redemption.bucket_id)
+            .vault_bridge_bucket(&redemption.bucket_id)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -415,6 +441,50 @@ pub struct VerifiedBlockCertificateFile {
 impl VerifiedBlockCertificateFile {
     pub fn as_block_certificate_file(&self) -> &BlockCertificateFile {
         &self.certificate_file
+    }
+
+    pub fn from_profile_commit(
+        data_dir: &Path,
+        proposal: &BlockProposalFile,
+        commit: postfiat_types::ConsensusV2Commit,
+    ) -> io::Result<Self> {
+        let store = NodeStore::new(data_dir);
+        let genesis = store.read_genesis()?;
+        if genesis.validator_profile.is_none() {
+            return Err(invalid_data(
+                "precommit reference requires the registered validator profile",
+            ));
+        }
+        verify_consensus_v2_commit_for_block(data_dir, proposal, &commit)?;
+        let (validators, registry) = consensus_artifacts::committee_for_vote_height(
+            &store,
+            &genesis,
+            proposal.block_height,
+        )?;
+        let precommit = consensus_artifacts::precommit_reference(&commit)?;
+        let certificate_file = BlockCertificateFile {
+            schema: BLOCK_CERTIFICATE_FILE_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            block_height: proposal.block_height,
+            view: proposal.view,
+            proposer: proposal.proposer.clone(),
+            block_hash: None,
+            proposal_hash: Some(block_proposal_hash(proposal)?),
+            certificate_id: precommit.certificate_id.clone(),
+            certificate: BlockCertificate {
+                registry_root: validator_registry_root(&registry, &validators)?,
+                quorum: block_certificate_quorum(&validators)?,
+                validators,
+                votes: postfiat_types::CertificateVotes::Precommit { precommit },
+            },
+            fastpay_pre_state_effects: proposal.fastpay_pre_state_effects.clone(),
+            consensus_v2_commit: Some(commit),
+            block_time_ms: proposal.block_time_ms,
+            late_votes: proposal.late_votes.clone(),
+        };
+        Ok(Self { certificate_file })
     }
 
     pub fn attach_consensus_v2_commit(
@@ -673,6 +743,13 @@ fn apply_batch_with_timings_inner(
 
     let stage_start = std::time::Instant::now();
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
+    crate::policy_cutover::project(
+        &genesis,
+        &mut governance,
+        &mut ledger,
+        chain_tip.height.saturating_add(1),
+        &chain_tip.block_hash,
+    );
     let block_height = chain_tip
         .height
         .checked_add(1)
@@ -682,8 +759,13 @@ fn apply_batch_with_timings_inner(
     let read_blocks_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
-    let (proposed_ordered_batches, ordered_history) =
-        proposed_ordered_state(&store, &genesis, &ordered_reference.batch_id, block_height)?;
+    let (proposed_ordered_batches, ordered_history) = proposed_ordered_state(
+        &store,
+        &genesis,
+        &governance,
+        &ordered_reference.batch_id,
+        block_height,
+    )?;
     let mut ordered_batches = proposed_ordered_batches.clone();
     if ordered_history.is_none() {
         ordered_batches.pop();
@@ -719,33 +801,42 @@ fn apply_batch_with_timings_inner(
     let bridge = store.read_bridge()?;
     let read_aux_state_ms = apply_batch_elapsed_ms(stage_start);
 
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_pre_state_effects_for_next_block(&store, &ledger)?,
-    };
+    let supplied_effects = certificate_material
+        .external_certificate
+        .as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_effects,
+        true,
+    )?;
 
     let stage_start = std::time::Instant::now();
     let compatibility =
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
     ensure_atomic_swap_batch_allowed(&batch, block_height, compatibility)?;
-    let orchard_balances = shielded
-        .orchard
-        .as_ref()
-        .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-    let receipts = execute_transparent_batch_with_orchard(
+    let receipts = crate::execution_actions::execute_transparent_batch_with_limits(
         &genesis,
         &governance,
         &mut ledger,
         &batch,
         block_height,
         compatibility,
-        orchard_balances,
-    );
+        &shielded,
+        &fastpay_pre_state_effects,
+    )?;
     let execute_batch_ms = apply_batch_elapsed_ms(stage_start);
 
     let batch_id = ordered_reference.batch_id;
@@ -779,6 +870,7 @@ fn apply_batch_with_timings_inner(
         &certificate_material,
         replay_block_file.as_deref(),
         &options.batch_file,
+        genesis.large_block_files(),
     )?;
     let stage_start = std::time::Instant::now();
     let prepared_commit = prepare_ordered_commit_timed(OrderedCommitPlan {
@@ -890,6 +982,7 @@ fn apply_batch_with_timings_inner(
 pub fn bridge_upsert_domain(options: BridgeDomainOptions) -> io::Result<BridgeDomain> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let mut bridge = store.read_bridge()?;
     let domain = upsert_domain_with_metadata(
         &mut bridge,
@@ -916,6 +1009,7 @@ pub fn bridge_upsert_domain(options: BridgeDomainOptions) -> io::Result<BridgeDo
 pub fn bridge_transfer(options: BridgeTransferOptions) -> io::Result<BridgeTransfer> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let governance = store.read_governance()?;
     let witness_epoch =
         resolve_bridge_witness_epoch(options.witness_epoch, governance.bridge_witness_epoch)?;
@@ -960,7 +1054,11 @@ pub fn bridge_transfer(options: BridgeTransferOptions) -> io::Result<BridgeTrans
         return Err(error);
     }
 
-    match apply_simulated_transfer(&mut bridge, request.clone()) {
+    match postfiat_bridge::apply_simulated_transfer_for_profile(
+        &mut bridge,
+        request.clone(),
+        genesis.validator_profile.is_some(),
+    ) {
         Ok(transfer) => {
             store.write_bridge(&bridge)?;
             store.append_receipt(Receipt::accepted(
@@ -988,6 +1086,7 @@ pub fn bridge_transfer(options: BridgeTransferOptions) -> io::Result<BridgeTrans
 pub fn bridge_pause(options: BridgePauseOptions) -> io::Result<BridgeDomain> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let mut bridge = store.read_bridge()?;
     let domain =
         set_domain_paused(&mut bridge, &options.domain_id, options.paused).map_err(bridge_error)?;
@@ -1009,6 +1108,7 @@ pub fn create_bridge_domain_batch(
 ) -> io::Result<BridgeActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let actions = vec![BridgeAction::Domain(BridgeDomainAction {
         domain_id: options.domain_id,
         name: options.name,
@@ -1029,6 +1129,7 @@ pub fn create_bridge_transfer_batch(
 ) -> io::Result<BridgeActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let governance = store.read_governance()?;
     let witness_epoch =
         resolve_bridge_witness_epoch(options.witness_epoch, governance.bridge_witness_epoch)?;
@@ -1072,6 +1173,7 @@ pub fn create_bridge_pause_batch(
 ) -> io::Result<BridgeActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let actions = vec![BridgeAction::Pause(BridgePauseAction {
         domain_id: options.domain_id,
         paused: options.paused,
@@ -1090,9 +1192,11 @@ pub fn apply_bridge_batch_with_replay(
     replay_block_file: Option<PathBuf>,
 ) -> io::Result<Vec<Receipt>> {
     let store = NodeStore::new(&options.data_dir);
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;
+    crate::policy::check_bridge_at_tip(store.data_dir())?;
     let mut bridge = store.read_bridge()?;
     let mut governance = store.read_governance()?;
     let validator_registry =
@@ -1109,7 +1213,7 @@ pub fn apply_bridge_batch_with_replay(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
     let (proposed_ordered_batches, ordered_history) =
-        proposed_ordered_state(&store, &genesis, &batch.batch_id, block_height)?;
+        proposed_ordered_state(&store, &genesis, &governance, &batch.batch_id, block_height)?;
     let mut ordered_batches = proposed_ordered_batches.clone();
     if ordered_history.is_none() {
         ordered_batches.pop();
@@ -1133,24 +1237,64 @@ pub fn apply_bridge_batch_with_replay(
         &certificate_material,
         replay_block_file.as_deref(),
         &options.batch_file,
+        genesis.large_block_files(),
     )?;
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_pre_state_effects_for_next_block(&store, &ledger)?,
-    };
-
-    let receipts = execute_bridge_batch(
+    let supplied_effects = certificate_material
+        .external_certificate
+        .as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let mint_before = ledger.fastpay_mint_version;
+    let fences_before = ledger.fastpay_version_fences.len();
+    let reveals_before = ledger.fastpay_recovery_reveals.len();
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
         &genesis,
-        &mut bridge,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store,
+        &genesis,
+        &mut ledger,
+        &shielded,
         &batch,
-        governance.bridge_witness_epoch,
-        &validator_registry,
-    );
+        supplied_effects,
+        true,
+    )?;
+    let bridge_registry = if genesis.ledger_engine_activation_height.is_some() {
+        due_activations
+            .registry
+            .as_ref()
+            .unwrap_or(&validator_registry)
+    } else {
+        &validator_registry
+    };
+    let receipts = crate::account_direct::bridge(
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &mut bridge,
+        &governance,
+        &batch,
+        bridge_registry,
+        &fastpay_pre_state_effects,
+        crate::block_replay_wallet::FastPayFenceRules::at(&genesis, &governance, block_height),
+    )?;
+    // The bridge batch itself never touches the ledger, and without FastPay
+    // effects or a rollback the stored ledger stays as it is. Otherwise write
+    // it only when the final ledger, after any root-account settlement,
+    // differs from the stored parent; held effects can leave it unchanged.
+    let fastpay_changed = (!fastpay_pre_state_effects.is_empty()
+        || (governance
+            .fastpay_redemption_v1_activation_height()
+            .is_some_and(|h| block_height >= h)
+            && ledger.fastpay_mint_version != mint_before)
+        || ledger.fastpay_version_fences.len() != fences_before
+        || ledger.fastpay_recovery_reveals.len() != reveals_before)
+        && genesis.ledger_engine_activation_height.is_none()
+        && *store.read_block_ledger()? != ledger;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,
@@ -1207,7 +1351,10 @@ pub fn apply_bridge_batch_with_replay(
         &store,
         &commit_lock,
         OrderedCommitWrite {
-            ledger: None,
+            ledger: (genesis.ledger_engine_activation_height.is_some()
+                || fastpay_changed
+                || !ledger.nav_ancestors.is_empty())
+            .then_some(ledger),
             governance: due_activations.governance_changed.then_some(governance),
             shielded: None,
             bridge: Some(bridge),
@@ -1357,7 +1504,12 @@ fn verify_bridge_state(
             witness_epoch: transfer.witness_epoch,
             witness_attestation: transfer.witness_attestation.clone(),
         };
-        let replayed = apply_simulated_transfer(&mut replay, request).map_err(|error| {
+        let replayed = postfiat_bridge::apply_simulated_transfer_for_profile(
+            &mut replay,
+            request,
+            genesis.validator_profile.is_some(),
+        )
+        .map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1438,8 +1590,23 @@ fn build_bridge_witness_attestation(
         .map(|index| index + 1)
         .unwrap_or(1)
         .max(1);
-    let validator_keys = ensure_validator_keys(store, validator_count)?;
+    let validator_keys = if genesis.validator_profile.is_some() {
+        read_validator_key_file(&store.data_dir().join(VALIDATOR_KEYS_FILE))?
+    } else {
+        ensure_validator_keys(store, validator_count)?
+    };
     let key_record = validator_key_record(&validator_keys, signer)?;
+    let scheme = genesis
+        .validator_scheme(&key_record.algorithm_id)
+        .map_err(invalid_data)?;
+    if genesis.validator_profile.is_some()
+        && !load_active_validator_pubkeys(store.data_dir())?
+            .contains(&(signer.to_owned(), key_record.public_key_hex.clone()))
+    {
+        return Err(invalid_data(
+            "bridge witness key differs from the effective validator registry",
+        ));
+    }
     let genesis_hash_hex = genesis_hash(genesis);
     let chain_domain = BridgeWitnessChainDomain {
         chain_id: &genesis.chain_id,
@@ -1458,13 +1625,23 @@ fn build_bridge_witness_attestation(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
     let signature_seed = bridge_witness_signature_seed(&message)?;
-    let signature = ml_dsa_65_sign_with_context_seed(
-        &private_key,
-        &message,
-        BRIDGE_WITNESS_SIGNATURE_CONTEXT,
-        &signature_seed,
-    )
-    .map_err(invalid_data)?;
+    let signature = if genesis.validator_profile.is_some() {
+        postfiat_crypto_provider::signature::sign(
+            scheme,
+            &private_key,
+            BRIDGE_WITNESS_SIGNATURE_CONTEXT,
+            &message,
+        )
+        .map_err(invalid_data)?
+    } else {
+        ml_dsa_65_sign_with_context_seed(
+            &private_key,
+            &message,
+            BRIDGE_WITNESS_SIGNATURE_CONTEXT,
+            &signature_seed,
+        )
+        .map_err(invalid_data)?
+    };
     let attestation_id = bridge_witness_attestation_id(
         chain_domain,
         domain,
@@ -1500,6 +1677,20 @@ fn bridge_witness_signature_seed(message: &[u8]) -> io::Result<[u8; 32]> {
 enum SnapshotVerificationBasis {
     FullHistory,
     FinalizedCheckpoint,
+}
+
+pub(super) fn checkpoint_header_roots_match(
+    profile: bool,
+    committed: &postfiat_types::ConsensusV2BlockRef,
+    header: &BlockHeader,
+) -> bool {
+    committed.bridge_exit_root == header.bridge_exit_root
+        && (!profile
+            || (committed.pftl_uniswap_receipt_root == header.pftl_uniswap_receipt_root
+                && committed.external_lane_export_root == header.external_lane_export_root
+                && (header.block_time_ms.is_some() || header.late_votes.is_empty())
+                && committed.time_and_late_votes_root
+                    == optional_time_and_late_votes_root(header.block_time_ms, &header.late_votes)))
 }
 
 pub fn verify_finalized_checkpoint(
@@ -1565,8 +1756,7 @@ pub fn verify_finalized_checkpoint(
     // The durable tip counter records raw receipt journal appends. Legacy
     // rejected-then-accepted retries intentionally collapse to one canonical
     // receipt in `read_receipts`, so the raw counter may be greater. It must
-    // never be smaller than the canonical set, and every receipt referenced by
-    // the finalized checkpoint is still required exactly once below.
+    // never be smaller than the canonical set.
     if chain_tip.receipt_count < receipts.len() as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1589,26 +1779,33 @@ pub fn verify_finalized_checkpoint(
             "finalized checkpoint receipt count does not match its receipt id list",
         ));
     }
-    let receipt_counts =
-        receipts
+    validate_unique_receipt_ids(&checkpoint.receipt_ids, "finalized checkpoint")?;
+    if store.transactional_storage_active()? {
+        // read_receipts uses receipts_in_block_order, which looks up every
+        // occurrence by (id, height). Only the final block's slice belongs
+        // to this checkpoint, even if earlier blocks retried the same id.
+        let start = receipts.len().saturating_sub(checkpoint.receipt_ids.len());
+        if !receipts[start..]
             .iter()
-            .fold(HashMap::<&str, usize>::new(), |mut counts, receipt| {
-                *counts.entry(receipt.tx_id.as_str()).or_default() += 1;
-                counts
-            });
-    for receipt_id in &checkpoint.receipt_ids {
-        if receipt_counts
-            .get(receipt_id.as_str())
-            .copied()
-            .unwrap_or_default()
-            != 1
+            .map(|receipt| &receipt.tx_id)
+            .eq(&checkpoint.receipt_ids)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "finalized checkpoint references missing or duplicate receipt `{receipt_id}`"
-                ),
+            return Err(invalid_data(
+                "finalized checkpoint receipt ids do not match the tip",
             ));
+        }
+    } else {
+        // Legacy journals have no height key and canonicalize retries.
+        let mut counts = HashMap::<&str, usize>::new();
+        for receipt in &receipts {
+            *counts.entry(&receipt.tx_id).or_default() += 1;
+        }
+        for receipt_id in &checkpoint.receipt_ids {
+            if counts.get(receipt_id.as_str()) != Some(&1) {
+                return Err(invalid_data(format!(
+                    "finalized checkpoint references missing or duplicate receipt `{receipt_id}`"
+                )));
+            }
         }
     }
 
@@ -1633,9 +1830,26 @@ pub fn verify_finalized_checkpoint(
             "finalized checkpoint archived payload hash mismatch",
         ));
     }
-    verify_archived_payload(&genesis, checkpoint, archive_entry)?;
-
     let governance = store.read_governance()?;
+    if checkpoint.header.batch_kind == "shielded"
+        && governance.pq_quota_active_at(
+            &genesis.chain_id,
+            &genesis_hash(&genesis),
+            genesis.protocol_version,
+            checkpoint.header.height,
+        )
+    {
+        block_replay_wallet::verify_archived_payload_with_state(
+            &genesis,
+            checkpoint,
+            archive_entry,
+            &governance,
+            &store.read_shielded()?,
+        )?;
+    } else {
+        verify_archived_payload(&genesis, checkpoint, archive_entry)?;
+    }
+
     let next_height = checkpoint
         .header
         .height
@@ -1647,26 +1861,26 @@ pub fn verify_finalized_checkpoint(
         &live_validator_registry,
         &active_validator_ids(&next_governance)?,
     )?;
-    let validator_ids = active_validator_ids(&governance)?;
-    let validator_registry = validator_registry_for_committed_block(
-        &live_validator_registry,
-        &governance,
-        checkpoint.header.height,
-    )?;
+    let (validator_ids, validator_registry) = if genesis.compact_votes_at(checkpoint.header.height)
+    {
+        consensus_artifacts::vote_registry_at(
+            &genesis,
+            &governance,
+            &live_validator_registry,
+            checkpoint.header.height,
+        )?
+    } else {
+        (
+            active_validator_ids(&governance)?,
+            validator_registry_for_committed_block(
+                &live_validator_registry,
+                &governance,
+                checkpoint.header.height,
+            )?,
+        )
+    };
     validate_validator_registry_for_validators(&validator_registry, &validator_ids)?;
     verify_block_certificate_evidence(&genesis, checkpoint, &validator_registry, &validator_ids)?;
-    let validators = validator_ids
-        .iter()
-        .map(|validator_id| {
-            let record = validator_registry_record(&validator_registry, validator_id)?;
-            Ok(postfiat_ordering_fast::ConsensusV2Validator {
-                validator_id: validator_id.clone(),
-                public_key_hex: record.public_key_hex.clone(),
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let validators = postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
-        .map_err(invalid_data)?;
     let committee_epoch = 1u64
         .checked_add(
             governance
@@ -1681,6 +1895,14 @@ pub fn verify_finalized_checkpoint(
                 "finalized checkpoint committee epoch overflow",
             )
         })?;
+    let (validators, committee_epoch) = consensus_artifacts::validator_set_for_height(
+        &genesis,
+        &governance,
+        &validator_registry,
+        &validator_ids,
+        checkpoint.header.height,
+        committee_epoch,
+    )?;
     let domain = postfiat_ordering_fast::consensus_v2_domain(
         genesis.chain_id.clone(),
         genesis_hash(&genesis),
@@ -1714,9 +1936,14 @@ pub fn verify_finalized_checkpoint(
         };
     if committed.height != checkpoint.header.height
         || committed.parent_block_id != expected_parent
-        || committed.payload_hash != payload_hash
+        || committed.payload_hash
+            != crate::consensus_v2_finality::finality_payload_commitment(
+                &genesis,
+                &payload_hash,
+                &checkpoint.receipt_ids,
+                &checkpoint.fastpay_pre_state_effects,
+            )?
         || committed.state_root != checkpoint.header.state_root
-        || committed.bridge_exit_root != checkpoint.header.bridge_exit_root
         || committed.block_id != checkpoint.header.block_hash
         || commit.proposal.proposer != checkpoint.header.proposer
         || commit.proposal.round.view != checkpoint.header.view
@@ -1725,6 +1952,19 @@ pub fn verify_finalized_checkpoint(
             io::ErrorKind::InvalidData,
             "consensus v2 finality certificate does not bind the exact checkpoint block and state",
         ));
+    }
+
+    if !checkpoint_header_roots_match(
+        genesis.validator_profile.is_some(),
+        &committed,
+        &checkpoint.header,
+    ) {
+        let message = if genesis.validator_profile.is_some() {
+            "finalized checkpoint header commitment mismatch"
+        } else {
+            "consensus v2 finality certificate does not bind the exact checkpoint block and state"
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
 
     Ok(FinalizedCheckpointVerificationReport {
@@ -1814,6 +2054,16 @@ fn export_snapshot_with_basis(
     basis: SnapshotVerificationBasis,
 ) -> io::Result<SnapshotManifest> {
     let dest = &options.snapshot_dir;
+    if NodeStore::try_new(&options.data_dir)?
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "use engine-checkpoint-export for this genesis",
+        ));
+    }
     if dest.join(".integrity.key").try_exists()?
         || (dest.join(GENESIS_FILE).try_exists()?
             && !dest.join(SNAPSHOT_MANIFEST_FILE).try_exists()?)
@@ -2060,6 +2310,7 @@ fn import_signed_snapshot_with_basis(
             node_id: options.node_id,
         },
         basis,
+        unsigned,
     )
 }
 
@@ -2069,16 +2320,240 @@ pub fn import_signed_snapshot_from_finalized_checkpoint(
     import_signed_snapshot_with_basis(options, SnapshotVerificationBasis::FinalizedCheckpoint)
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeploymentFileStatIdentity {
+    len: u64,
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeploymentFileStatStamp {
+    #[cfg(unix)]
+    canonical_path: PathBuf,
+    #[cfg(unix)]
+    identity: DeploymentFileStatIdentity,
+}
+
+#[cfg(unix)]
+pub(super) fn deployment_file_identity_from_meta(
+    meta: &std::fs::Metadata,
+) -> DeploymentFileStatIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+
+    DeploymentFileStatIdentity {
+        len: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn verify_open_handle_stamp(
+    path: &Path,
+    meta_before: &std::fs::Metadata,
+    meta_after: &std::fs::Metadata,
+) -> Option<DeploymentFileStatStamp> {
+    let id_before = deployment_file_identity_from_meta(meta_before);
+    let id_after = deployment_file_identity_from_meta(meta_after);
+    if id_before != id_after {
+        return None;
+    }
+    let path_meta = std::fs::metadata(path).ok()?;
+    if deployment_file_identity_from_meta(&path_meta) != id_after {
+        return None;
+    }
+    let canonical_path = std::fs::canonicalize(path).ok()?;
+    let canon_meta = std::fs::metadata(&canonical_path).ok()?;
+    if deployment_file_identity_from_meta(&canon_meta) != id_after {
+        return None;
+    }
+    Some(DeploymentFileStatStamp {
+        canonical_path,
+        identity: id_after,
+    })
+}
+
+pub(super) fn read_deployment_file_stamp(path: &Path) -> Option<DeploymentFileStatStamp> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        let canonical_path = std::fs::canonicalize(path).ok()?;
+        let canon_meta = std::fs::metadata(&canonical_path).ok()?;
+        let id = deployment_file_identity_from_meta(&meta);
+        if deployment_file_identity_from_meta(&canon_meta) != id {
+            return None;
+        }
+        Some(DeploymentFileStatStamp {
+            canonical_path,
+            identity: id,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(super) fn read_file_bytes_with_verified_stamp(
+    path: &Path,
+    label: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<(Vec<u8>, Option<DeploymentFileStatStamp>)> {
+    use std::io::Read as _;
+
+    for attempt in 0..2 {
+        let mut file = std::fs::File::open(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        let meta_before = file.metadata().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        if let Some(limit) = max_bytes {
+            if meta_before.len() > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{label} `{}` exceeds {limit} bytes", path.display()),
+                ));
+            }
+        }
+        let mut bytes = Vec::new();
+        let read_result = match max_bytes {
+            Some(limit) => (&mut file)
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut bytes),
+            None => file.read_to_end(&mut bytes),
+        };
+        read_result.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        if let Some(limit) = max_bytes {
+            if bytes.len() as u64 > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{label} `{}` exceeds {limit} bytes", path.display()),
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = attempt;
+            return Ok((bytes, None));
+        }
+        #[cfg(unix)]
+        {
+            let meta_after = file.metadata().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("{label} `{}` read failed: {error}", path.display()),
+                )
+            })?;
+            if let Some(stamp) = verify_open_handle_stamp(path, &meta_before, &meta_after) {
+                return Ok((bytes, Some(stamp)));
+            }
+            if attempt == 0 {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{label} `{}` changed concurrently during read",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    unreachable!("loop returns on attempt 0 or 1")
+}
+
+pub(super) fn sha256_file_hex_with_verified_stamp(
+    path: &Path,
+    label: &str,
+) -> io::Result<(String, Option<DeploymentFileStatStamp>)> {
+    use std::io::Read as _;
+
+    for attempt in 0..2 {
+        let mut file = std::fs::File::open(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        #[cfg(unix)]
+        let meta_before = file.metadata().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 65_536];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(bytes_read) => Sha2Digest::update(&mut hasher, &buffer[..bytes_read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{label} `{}` read failed: {error}", path.display()),
+                    ));
+                }
+            }
+        }
+        let digest = bytes_to_hex(&hasher.finalize());
+        #[cfg(not(unix))]
+        {
+            let _ = attempt;
+            return Ok((digest, None));
+        }
+        #[cfg(unix)]
+        {
+            let meta_after = file.metadata().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("{label} `{}` read failed: {error}", path.display()),
+                )
+            })?;
+            if let Some(stamp) = verify_open_handle_stamp(path, &meta_before, &meta_after) {
+                return Ok((digest, Some(stamp)));
+            }
+            if attempt == 0 {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{label} `{}` changed concurrently during read",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    unreachable!("loop returns on attempt 0 or 1")
+}
+
 pub(super) fn sha256_file_hex(path: &Path, label: &str) -> io::Result<String> {
-    let bytes = std::fs::read(path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("{label} `{}` read failed: {error}", path.display()),
-        )
-    })?;
-    let mut hasher = Sha256::new();
-    Sha2Digest::update(&mut hasher, &bytes);
-    Ok(bytes_to_hex(&hasher.finalize()))
+    sha256_file_hex_with_verified_stamp(path, label).map(|(digest, _)| digest)
 }
 
 pub(super) fn validate_deployment_identifier(value: &str, label: &str) -> io::Result<()> {
@@ -2183,8 +2658,30 @@ fn validate_deployment_validator_bindings(
 pub(super) fn read_deployment_validator_bindings_file(
     path: &Path,
 ) -> io::Result<Vec<DeploymentValidatorBinding>> {
+    read_deployment_validator_bindings_file_with_stamps(path).map(|(bindings, _)| bindings)
+}
+
+/// Each file read for a bindings document, with the stat stamp it was verified against.
+pub(super) type DeploymentFileStamps = Vec<(PathBuf, Option<DeploymentFileStatStamp>)>;
+
+pub(super) fn read_deployment_validator_bindings_file_with_stamps(
+    path: &Path,
+) -> io::Result<(Vec<DeploymentValidatorBinding>, DeploymentFileStamps)> {
+    let (raw_bytes, bindings_stamp) = read_file_bytes_with_verified_stamp(
+        path,
+        "deployment validator bindings",
+        Some(MAX_LOCAL_JSON_FILE_BYTES),
+    )?;
     let input: DeploymentValidatorBindingsFile =
-        read_json_file(path, "deployment validator bindings")?;
+        serde_json::from_slice(&raw_bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed to parse deployment validator bindings `{}`: {error}",
+                    path.display()
+                ),
+            )
+        })?;
     if input.schema != DEPLOYMENT_VALIDATOR_BINDINGS_SCHEMA {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2194,6 +2691,7 @@ pub(super) fn read_deployment_validator_bindings_file(
             ),
         ));
     }
+    let mut tracked_stamps = vec![(path.to_path_buf(), bindings_stamp)];
     let mut bindings = Vec::with_capacity(input.validators.len());
     for validator in input.validators {
         validate_deployment_identifier(&validator.validator_id, "validator_id")?;
@@ -2206,16 +2704,20 @@ pub(super) fn read_deployment_validator_bindings_file(
                     "deployment validator service paths must be absolute",
                 ));
             }
+            let (service_unit_sha256, unit_stamp) = sha256_file_hex_with_verified_stamp(
+                &service.service_unit_file,
+                "deployment validator service unit",
+            )?;
+            tracked_stamps.push((service.service_unit_file, unit_stamp));
+            let (environment_sha256, env_stamp) = sha256_file_hex_with_verified_stamp(
+                &service.environment_file,
+                "deployment validator environment",
+            )?;
+            tracked_stamps.push((service.environment_file, env_stamp));
             services.push(DeploymentServiceArtifact {
                 service_id: service.service_id,
-                service_unit_sha256: sha256_file_hex(
-                    &service.service_unit_file,
-                    "deployment validator service unit",
-                )?,
-                environment_sha256: sha256_file_hex(
-                    &service.environment_file,
-                    "deployment validator environment",
-                )?,
+                service_unit_sha256,
+                environment_sha256,
             });
         }
         bindings.push(DeploymentValidatorBinding {
@@ -2224,7 +2726,7 @@ pub(super) fn read_deployment_validator_bindings_file(
         });
     }
     validate_deployment_validator_bindings(&bindings, None)?;
-    Ok(bindings)
+    Ok((bindings, tracked_stamps))
 }
 
 fn deployment_manifest_payload(manifest: &DeploymentManifest) -> io::Result<Vec<u8>> {
@@ -2601,7 +3103,7 @@ fn deployment_key_file_transport_unit(
 ) -> String {
     let ready_file = data_dir.join("readiness/transport-validator.ready.json");
     format!(
-        "[Unit]\nDescription=PostFiat L1 validator {validator_id}\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser=postfiat\nGroup=postfiat\nEnvironmentFile={release_config_dir}/{validator_id}.transport.env\nExecStartPre=/usr/bin/rm -f {ready_file}\nExecStartPre={verify_command}\nExecStart={binary_path} transport-validator-serve --unsafe-devnet-file-signer --unsafe-devnet-json-storage --data-dir {data_dir} --topology {release_config_dir}/topology.json --key-file {data_dir}/validator_keys.json --vote-dir {data_dir}/transport_votes --bind-host {bind_host} --max-connections 10000 --timeout-ms 900000 --event-log {log_dir}/transport-validator-events.ndjson\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nReadWritePaths={data_dir} {log_dir}\nUMask=0077\nLimitNOFILE=65536\nLimitCORE=0\nTasksMax=1024\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\nStandardOutput=append:{log_dir}/stdout.log\nStandardError=append:{log_dir}/stderr.log\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=PostFiat L1 validator {validator_id}\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser=postfiat\nGroup=postfiat\nEnvironmentFile={release_config_dir}/{validator_id}.transport.env\nExecStartPre=/usr/bin/rm -f {ready_file}\nExecStartPre={verify_command}\nExecStart={binary_path} transport-validator-node --unsafe-devnet-file-signer --unsafe-devnet-json-storage --data-dir {data_dir} --topology {release_config_dir}/topology.json --key-file {data_dir}/validator_keys.json --vote-dir {data_dir}/transport_votes --bind-host {bind_host} --max-connections 10000 --timeout-ms 90000 --heartbeat-ms 60000 --view-timeout-ms 120000 --max-view-timeout-ms 300000 --poll-ms 250 --round-timeout-ms 60000 --event-log {log_dir}/transport-validator-events.ndjson\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nReadWritePaths={data_dir} {log_dir}\nUMask=0077\nLimitNOFILE=65536\nLimitCORE=0\nTasksMax=4096\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\nStandardOutput=append:{log_dir}/stdout.log\nStandardError=append:{log_dir}/stderr.log\n\n[Install]\nWantedBy=multi-user.target\n",
         release_config_dir = release_config_dir.display(),
         ready_file = ready_file.display(),
         verify_command = deployment_manifest_verify_command(
@@ -2697,7 +3199,7 @@ fn deployment_signer_socket(validator_id: &str) -> PathBuf {
 /// `postfiat-<validator>-signer.service`: `validator-signer-serve` as its own
 /// user, holding the key and the double-sign guard under
 /// `/var/lib/postfiat-signer/<validator>`. One process serves both clients,
-/// rpc-serve and transport-validator-serve, which run as the same `postfiat`
+/// rpc-serve and transport-validator-node, which run as the same `postfiat`
 /// user; that uid comes from the host's `/etc/postfiat/signer/<validator>.env`
 /// (the only unbound file; the staged `<validator>.signer.env` is bound by
 /// the manifest). `Type=notify`: the signer reports ready once its socket
@@ -2718,7 +3220,7 @@ fn deployment_signer_unit(
         .join(DEPLOYMENT_SIGNER_USER)
         .join(validator_id);
     format!(
-        "[Unit]\nDescription=PostFiat L1 validator signer {validator_id}\nBefore=postfiat-{validator_id}.service postfiat-{validator_id}-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=notify\nNotifyAccess=main\nUser={DEPLOYMENT_SIGNER_USER}\nGroup={DEPLOYMENT_SIGNER_CLIENTS_GROUP}\nEnvironmentFile={release_config_dir}/{validator_id}.signer.env\nEnvironmentFile=/etc/postfiat/signer/{validator_id}.env\nExecStartPre={verify_command}\nExecStart={binary_path} validator-signer-serve --key-file {state}/validator_keys.json --state-dir {state}/guard --chain-id {chain_id} --genesis-hash {genesis_hash} --socket {socket} --socket-group {DEPLOYMENT_SIGNER_CLIENTS_GROUP} --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nRuntimeDirectoryMode=0750\nStateDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nStateDirectoryMode=0700\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nPrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=PostFiat L1 validator signer {validator_id}\nBefore=postfiat-{validator_id}.service postfiat-{validator_id}-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=notify\nNotifyAccess=main\nUser={DEPLOYMENT_SIGNER_USER}\nGroup={DEPLOYMENT_SIGNER_CLIENTS_GROUP}\nEnvironmentFile={release_config_dir}/{validator_id}.signer.env\nEnvironmentFile=/etc/postfiat/signer/{validator_id}.env\nExecStartPre={verify_command}\nExecStart={binary_path} validator-signer-serve --key-file {state}/validator_keys.json --link-key-file {state}/validator_link_keys.json --state-dir {state}/guard --chain-id {chain_id} --genesis-hash {genesis_hash} --socket {socket} --socket-group {DEPLOYMENT_SIGNER_CLIENTS_GROUP} --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nRuntimeDirectoryMode=0750\nStateDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nStateDirectoryMode=0700\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nPrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
         release_config_dir = release_config_dir.display(),
         binary_path = binary_path.display(),
         state = state.display(),
@@ -2919,7 +3421,7 @@ pub fn stage_deployment_validator_units(
             write_public_deployment_artifact(
                 &transport_environment,
                 format!(
-                    "{base_environment}POSTFIAT_DEPLOYMENT_VERIFIED_RECORD={}/readiness/transport.deployment-verified.json\nPOSTFIAT_PREWARM_SHIELDED_VERIFIER=1\nPOSTFIAT_PREWARM_ASSET_ORCHARD_SWAP_VERIFIER=1\nPOSTFIAT_PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER=1\nPOSTFIAT_TRANSPORT_VALIDATOR_READY_FILE={}/readiness/transport-validator.ready.json\nPOSTFIAT_TRANSPORT_BLOCK_VOTE_READY_FILE={}/readiness/transport-block-vote.ready.json\n",
+                    "{base_environment}POSTFIAT_DEPLOYMENT_VERIFIED_RECORD={}/readiness/transport.deployment-verified.json\nPOSTFIAT_VALIDATOR_SESSION_HELLO=v2\nPOSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session\nPOSTFIAT_PREWARM_SHIELDED_VERIFIER=1\nPOSTFIAT_PREWARM_ASSET_ORCHARD_SWAP_VERIFIER=1\nPOSTFIAT_PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER=1\nPOSTFIAT_TRANSPORT_VALIDATOR_READY_FILE={}/readiness/transport-validator.ready.json\nPOSTFIAT_TRANSPORT_BLOCK_VOTE_READY_FILE={}/readiness/transport-block-vote.ready.json\n",
                     data_dir.display(),
                     data_dir.display(),
                     data_dir.display(),
@@ -3484,6 +3986,25 @@ pub(crate) fn read_consensus_v2_artifact_snapshot(
     Ok(snapshot)
 }
 
+fn check_snapshot_qc(data_dir: &Path, directory: &str, bytes: &[u8]) -> io::Result<()> {
+    if directory == CONSENSUS_V2_QC_DIR {
+        let genesis = NodeStore::new(data_dir).read_genesis()?;
+        if genesis.compact_vote_activation_height.is_none() {
+            let entry: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid_data)?;
+            if entry.get("vote_set").is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected compact QC in legacy snapshot",
+                ));
+            }
+            return Ok(());
+        }
+        let qc = serde_json::from_slice(bytes).map_err(invalid_data)?;
+        crate::consensus_v2_store::check_historical_qc(data_dir, &qc)?;
+    }
+    Ok(())
+}
+
 fn consensus_v2_artifact_snapshot_bytes(data_dir: &Path, directory: &str) -> io::Result<Vec<u8>> {
     let source_dir = data_dir.join(directory);
     let mut paths = match std::fs::read_dir(&source_dir) {
@@ -3525,6 +4046,7 @@ fn consensus_v2_artifact_snapshot_bytes(data_dir: &Path, directory: &str) -> io:
                 ),
             )
         })?;
+        check_snapshot_qc(data_dir, directory, &bytes)?;
         files.push(ConsensusV2ArtifactSnapshotFile {
             name,
             bytes_hex: bytes_to_hex(&bytes),
@@ -3601,6 +4123,7 @@ fn restore_consensus_v2_artifact_snapshot(
             ));
         }
         serde_json::from_slice::<serde_json::Value>(&bytes).map_err(invalid_data)?;
+        check_snapshot_qc(data_dir, expected_directory, &bytes)?;
         atomic_write(target.join(&file.name), bytes)?;
         prior_name = Some(file.name);
     }
@@ -3886,13 +4409,13 @@ impl FreshCheckpointImport {
 fn import_snapshot_with_basis(
     options: SnapshotImportOptions,
     basis: SnapshotVerificationBasis,
+    manifest: SnapshotManifest,
 ) -> io::Result<StatusReport> {
     let SnapshotImportOptions {
         data_dir,
         snapshot_dir,
         node_id,
     } = options;
-    let manifest = read_snapshot_manifest(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE))?;
     if manifest.snapshot_version != SNAPSHOT_VERSION
         && manifest.snapshot_version != PRE_STORAGE_SNAPSHOT_VERSION
         && manifest.snapshot_version != LEGACY_SNAPSHOT_VERSION
@@ -3968,6 +4491,13 @@ fn import_snapshot_into_staging(
                 io::ErrorKind::InvalidData,
                 format!("snapshot file `{}` byte length mismatch", file.name),
             ));
+        }
+        if file.name == GENESIS_FILE
+            && serde_json::from_slice::<Genesis>(&bytes)?
+                .ledger_engine_activation_height
+                .is_some()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "use engine-checkpoint-import with independently pinned genesis, committee and root"));
         }
         if file.name == BATCH_ARCHIVE_FILE {
             let portable: postfiat_storage::pq_archive::SnapshotBatchArchive =
@@ -4134,13 +4664,34 @@ fn import_snapshot_into_staging(
 }
 
 pub fn import_snapshot(options: SnapshotImportOptions) -> io::Result<StatusReport> {
-    import_snapshot_with_basis(options, SnapshotVerificationBasis::FullHistory)
+    let manifest = read_snapshot_manifest(&options.snapshot_dir.join(SNAPSHOT_MANIFEST_FILE))?;
+    import_snapshot_with_basis(options, SnapshotVerificationBasis::FullHistory, manifest)
 }
 
+/// Pin the exact exported manifest (including governance and validator registry
+/// file hashes) using a digest obtained independently from a trusted source.
 pub fn import_snapshot_from_finalized_checkpoint(
     options: SnapshotImportOptions,
+    trusted_manifest_sha256: &str,
 ) -> io::Result<StatusReport> {
-    import_snapshot_with_basis(options, SnapshotVerificationBasis::FinalizedCheckpoint)
+    let raw = read_bounded_json_text_file(
+        &options.snapshot_dir.join(SNAPSHOT_MANIFEST_FILE),
+        "snapshot manifest",
+    )?;
+    if !bytes_to_hex(&Sha256::digest(raw.as_bytes())).eq_ignore_ascii_case(trusted_manifest_sha256)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot manifest does not match trusted checkpoint SHA-256",
+        ));
+    }
+    // Parse the same bytes that were authenticated, even if the source changes.
+    let manifest = serde_json::from_str(&raw).map_err(invalid_data)?;
+    import_snapshot_with_basis(
+        options,
+        SnapshotVerificationBasis::FinalizedCheckpoint,
+        manifest,
+    )
 }
 
 #[cfg(test)]
@@ -4219,4 +4770,52 @@ mod snapshot_import_bounds_tests {
 
         std::fs::remove_dir_all(snapshot_dir).expect("cleanup snapshot fixture");
     }
+}
+
+#[test]
+fn arc_timeout_leaf_requires_terminal_exclusion_and_binds_vault_domain() {
+    let mut ledger = LedgerState::new(Vec::new());
+    let evidence: postfiat_types::VaultBridgeDepositEvidence = serde_json::from_str(include_str!(
+        "../../../docs/evidence/arc-mvp-20260828/deposit-evidence.json"
+    ))
+    .unwrap();
+    let deadline = 10 + postfiat_types::ARC_EXCLUSION_GRACE_BLOCKS;
+    let mut record = postfiat_types::VaultBridgeDepositRecord::new(
+        "ab".repeat(48),
+        postfiat_types::vault_bridge_deposit_evidence_root(&evidence).unwrap(),
+        evidence.clone(),
+        "cd".repeat(48),
+        "",
+        "",
+        "",
+        "relayer",
+        10,
+        deadline,
+    )
+    .unwrap();
+    record.status = postfiat_types::ARC_EXCLUSION_REQUESTED.into();
+    ledger.vault_bridge_deposits.push(record);
+    assert!(bridge_rejection_leaves_for_block(&ledger, deadline)
+        .unwrap()
+        .is_empty());
+    ledger.vault_bridge_deposits[0].status = postfiat_types::ARC_EXCLUDED.into();
+    ledger.vault_bridge_deposits[0].finalized_at_height = deadline;
+    ledger.vault_bridge_deposits[0].validate().unwrap();
+    let leaves = bridge_rejection_leaves_for_block(&ledger, deadline).unwrap();
+    assert_eq!(leaves.len(), 1);
+    assert_eq!(leaves[0].deposit_id, evidence.deposit_id);
+    assert_eq!(
+        leaves[0].route_binding,
+        "b558889d56a39d99629cb909881902e1e36c2bdc878114507899be827657a2a7"
+    );
+    let hashes = bridge_settlement_commitments(&[], &leaves, &[]).unwrap();
+    let root = postfiat_types::bridge_settlement_root_v1(&hashes).unwrap();
+    let mut proof =
+        postfiat_types::bridge_settlement_proof_v1(&hashes, 0, leaves[0].clone()).unwrap();
+    postfiat_types::verify_bridge_rejection_proof_v1(&root, &proof).unwrap();
+    proof.leaf.route_binding = evidence.route_binding;
+    assert!(postfiat_types::verify_bridge_rejection_proof_v1(&root, &proof).is_err());
+    assert!(bridge_rejection_leaves_for_block(&ledger, deadline + 1)
+        .unwrap()
+        .is_empty());
 }

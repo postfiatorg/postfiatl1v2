@@ -14,6 +14,16 @@ struct BridgePolicyFixture {
     policy: EthereumRouteVerificationPolicyV1,
 }
 
+fn bridge_policy_member_key(seed: u8) -> postfiat_crypto_provider::signature::SignatureKeyPair {
+    use postfiat_crypto_provider::signature::{self, SignatureScheme};
+    let scheme = if root_fixture_enabled() {
+        postfiat_types::validator_profile::ACTIVE
+    } else {
+        SignatureScheme::MlDsa65
+    };
+    signature::keygen_from_seed(scheme, &[seed; 32]).expect("committee member")
+}
+
 fn bridge_policy_committee(genesis: &Genesis, epoch: u64, seeds: &[u8]) -> FastSwapCommitteeV1 {
     let mut committee = FastSwapCommitteeV1 {
         domain: FastSwapCommitteeDomainV1 {
@@ -27,7 +37,11 @@ fn bridge_policy_committee(genesis: &Genesis, epoch: u64, seeds: &[u8]) -> FastS
                 ),
                 protocol_version: genesis.protocol_version,
             },
-            fastswap_schema_version: postfiat_types::FASTSWAP_SCHEMA_VERSION_V1,
+            fastswap_schema_version: if root_fixture_enabled() {
+                2
+            } else {
+                postfiat_types::FASTSWAP_SCHEMA_VERSION_V1
+            },
             committee_epoch: epoch,
             committee_root: FastSwapCommitteeRootV1::ZERO,
             validator_count: u16::try_from(seeds.len()).expect("committee size"),
@@ -38,7 +52,7 @@ fn bridge_policy_committee(genesis: &Genesis, epoch: u64, seeds: &[u8]) -> FastS
             .enumerate()
             .map(|(index, seed)| FastSwapValidatorV1 {
                 validator_id: format!("validator-{index}"),
-                public_key: ml_dsa_65_keygen_from_seed(&[*seed; 32]).public_key,
+                public_key: bridge_policy_member_key(*seed).public_key,
             })
             .collect(),
     };
@@ -47,23 +61,26 @@ fn bridge_policy_committee(genesis: &Genesis, epoch: u64, seeds: &[u8]) -> FastS
 }
 
 fn bridge_policy_fixture() -> BridgePolicyFixture {
-    let genesis = Genesis::new("postfiat-local");
+    let genesis = fixture_genesis("postfiat-local");
     let issuer_key = ml_dsa_65_keygen_from_seed(&[0x61; 32]);
     let reserve_key = ml_dsa_65_keygen_from_seed(&[0x62; 32]);
-    let issuer = address_from_public_key(&issuer_key.public_key);
-    let reserve = address_from_public_key(&reserve_key.public_key);
+    let issuer = fixture_address(&issuer_key.public_key);
+    let reserve = fixture_address(&reserve_key.public_key);
     let mut ledger = LedgerState::new(vec![
-        Account::new(
+        fixture_account(
             issuer.clone(),
             100_000,
             Some(bytes_to_hex(&issuer_key.public_key)),
         ),
-        Account::new(
+        fixture_account(
             reserve.clone(),
             100_000,
             Some(bytes_to_hex(&reserve_key.public_key)),
         ),
     ]);
+    if genesis.root_account_hash.is_some() {
+        initialize_appointment_index(&mut ledger);
+    }
     let receipt = bridge_policy_execute(
         &genesis,
         &mut ledger,

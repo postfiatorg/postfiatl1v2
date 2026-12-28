@@ -1335,9 +1335,10 @@ fn validate_vault_bridge_receipt_status(status: &str) -> Result<(), String> {
 fn validate_vault_bridge_deposit_status(status: &str) -> Result<(), String> {
     validate_text_field("vault_bridge_deposit.status", status)?;
     match status {
-        VAULT_BRIDGE_DEPOSIT_STATUS_PENDING
+        ARC_EXCLUSION_REQUESTED | ARC_EXCLUDED
+        | VAULT_BRIDGE_DEPOSIT_STATUS_PENDING
         | VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED
-        | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => Ok(()),
+        | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED | VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED => Ok(()),
         _ => Err(
             "vault_bridge_deposit.status must be pending, challenged, or finalized".to_string(),
         ),
@@ -1803,7 +1804,18 @@ fn validate_redemption_state_for_chain(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftOffer {
+    pub id: String,
+    pub maker: String,
+    pub sell: bool,
+    pub price: u64,
+    pub expires: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NftDefinition {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<NftOffer>,
     pub nft_id: String,
     pub issuer: String,
     pub collection_id: String,
@@ -1835,6 +1847,7 @@ impl NftDefinition {
         let collection_id = collection_id.into();
         let nft_id = nft_id(chain_id, &issuer, &collection_id, serial)?;
         let nft = Self {
+            offers: Vec::new(),
             nft_id,
             issuer,
             collection_id,
@@ -1859,6 +1872,17 @@ impl NftDefinition {
             return Err("nft.serial must be nonzero".to_string());
         }
         validate_text_field("nft.owner", &self.owner)?;
+        let mut makers = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for offer in &self.offers {
+            validate_lower_hex_len("offer.id", &offer.id, 96)?;
+            validate_text_field("offer.maker", &offer.maker)?;
+            if self.burned || self.offers.len() > 65 || offer.price == 0 || offer.expires == 0
+                || offer.sell != (offer.maker == self.owner)
+                || !makers.insert(&offer.maker) || !ids.insert(&offer.id) {
+                return Err("invalid NFT order book".into());
+            }
+        }
         validate_lower_hex_max(
             "nft.metadata_hash",
             &self.metadata_hash,
@@ -1911,6 +1935,9 @@ pub fn nft_id(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Escrow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub escrow_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -1946,6 +1973,7 @@ impl Escrow {
         let recipient = recipient.into();
         let escrow_id = escrow_id(chain_id, &owner, owner_sequence)?;
         let escrow = Self {
+            creation_intent: None,
             escrow_id,
             owner,
             owner_sequence,
@@ -1997,7 +2025,10 @@ impl Escrow {
 
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate()?;
-        let expected_escrow_id = escrow_id(chain_id, &self.owner, self.owner_sequence)?;
+        let expected_escrow_id = match &self.creation_intent {
+            Some(intent) => intent.object_id(b"postfiat.escrow.v2")?,
+            None => escrow_id(chain_id, &self.owner, self.owner_sequence)?,
+        };
         if self.escrow_id != expected_escrow_id {
             return Err("escrow.escrow_id does not match chain, owner, and sequence".to_string());
         }
@@ -2015,6 +2046,10 @@ pub fn escrow_id(chain_id: &str, owner: &str, owner_sequence: u64) -> Result<Str
     Ok(hash_hex_domain(ESCROW_ID_DOMAIN, preimage.as_bytes()))
 }
 
+pub fn validate_escrow_condition_digest(condition: &str) -> Result<(), String> {
+    validate_lower_hex_len("escrow.condition", condition, ESCROW_CONDITION_HASH_HEX_LEN)
+}
+
 pub fn escrow_condition_hash(condition: &str) -> Result<String, String> {
     validate_optional_text_field("escrow.condition", condition, MAX_ESCROW_CONDITION_BYTES)?;
     Ok(hash_hex_domain(
@@ -2025,6 +2060,9 @@ pub fn escrow_condition_hash(condition: &str) -> Result<String, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub offer_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -2058,6 +2096,7 @@ impl Offer {
         let owner = owner.into();
         let offer_id = offer_id(chain_id, &owner, owner_sequence)?;
         let offer = Self {
+            creation_intent: None,
             offer_id,
             owner,
             owner_sequence,
@@ -2132,7 +2171,10 @@ impl Offer {
 
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate()?;
-        let expected_offer_id = offer_id(chain_id, &self.owner, self.owner_sequence)?;
+        let expected_offer_id = match &self.creation_intent {
+            Some(intent) => intent.object_id(b"postfiat.offer.v2")?,
+            None => offer_id(chain_id, &self.owner, self.owner_sequence)?,
+        };
         if self.offer_id != expected_offer_id {
             return Err("offer.offer_id does not match chain, owner, and sequence".to_string());
         }
@@ -2388,6 +2430,7 @@ pub const PFTL_UNISWAP_ROUTE_SCHEMA_V2: u32 = 2;
 pub const PFTL_UNISWAP_ORDER_STATUS_RESERVED: &str = "reserved";
 pub const PFTL_UNISWAP_ORDER_STATUS_CONSUMED: &str = "consumed";
 pub const PFTL_UNISWAP_ORDER_STATUS_RELEASED: &str = "released";
+pub const NATIVE_ONLY: &str = "NATIVE_ONLY";
 pub const PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY: &str = "TRUSTLESS_FINALITY";
 pub const PFTL_UNISWAP_TRUST_CLASS_BFT_CHECKPOINT: &str = "BFT_CHECKPOINT";
 pub const PFTL_UNISWAP_BPS_DENOMINATOR: u32 = 10_000;
@@ -2537,6 +2580,14 @@ pub struct PftlUniswapSourceCustody {
     pub spread_atoms: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reservation_escrows: BTreeMap<String, u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "nav_overlay::principal_map"
+    )]
+    pub principal_by_height: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_principal_update_height: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2928,6 +2979,9 @@ impl PftlUniswapConsensusReturnImport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PftlUniswapRouteV2State {
+    /// None before funding, Some(0) after irreversible retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_owner_atoms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funding_sequence: Option<u64>,
     pub route_schema_version: u32,
@@ -2959,7 +3013,11 @@ impl PftlUniswapRouteV2State {
                     .to_string(),
             );
         }
-        if self.outbound_verification_class != PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY
+        if self.outbound_verification_class == NATIVE_ONLY {
+            if self.return_verification_class != NATIVE_ONLY || !self.export_entitlements.is_empty() {
+                return Err("native-only route cannot grant export rights or accept returns".into());
+            }
+        } else if self.outbound_verification_class != PFTL_UNISWAP_TRUST_CLASS_TRUSTLESS_FINALITY
             || self.return_verification_class != PFTL_UNISWAP_TRUST_CLASS_BFT_CHECKPOINT
         {
             return Err(
@@ -3094,6 +3152,10 @@ pub struct PftlUniswapConsensusRouteState {
 }
 
 impl PftlUniswapConsensusRouteState {
+    pub fn native_only(&self) -> bool {
+        self.route_trust_class == NATIVE_ONLY && self.v2.as_ref().is_some_and(|v| v.outbound_verification_class == NATIVE_ONLY)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_text_field("pftl_uniswap_route.route_id", &self.route_id)?;
         if self.route_family != PFTL_UNISWAP_ROUTE_FAMILY_PRIMARY_MINT {
@@ -3124,23 +3186,41 @@ impl PftlUniswapConsensusRouteState {
         if self.native_nav_asset_id == self.settlement_asset_id {
             return Err("pftl_uniswap_route native and settlement assets must differ".to_string());
         }
-        validate_evm_address_text("pftl_uniswap_route.handoff_controller", &self.handoff_controller)?;
-        validate_evm_address_text("pftl_uniswap_route.settlement_adapter", &self.settlement_adapter)?;
-        validate_evm_address_text("pftl_uniswap_route.wrapped_navcoin_token", &self.wrapped_navcoin_token)?;
-        if self.ethereum_chain_id == 0
-            || self.route_supply_cap_atoms == 0
-            || self.packet_notional_cap_atoms == 0
-            || self.return_finality_blocks == 0
-        {
-            return Err(
-                "pftl_uniswap_route chain, cap, and finality fields must be nonzero"
-                    .to_string(),
-            );
-        }
-        if let Some(policy) = &self.ethereum_verification_policy {
-            policy.validate().map_err(|error| {
-                format!("pftl_uniswap_route Ethereum verification policy: {error:?}")
-            })?;
+        if self.native_only() {
+            if self.v2.as_ref().is_none_or(|v| {
+                v.outbound_verification_class != NATIVE_ONLY
+                    || v.primary_market_policy.spread_recipient.is_some()
+                    || v.issue_capacity_used_atoms.checked_sub(v.redeem_capacity_used_atoms)
+                        != Some(self.authorized_valid_supply_atoms)
+            }) || self.route_supply_cap_atoms == 0
+                || self.ethereum_chain_id != 0 || self.packet_notional_cap_atoms != 0
+                || self.return_finality_blocks != 0 || self.ethereum_verification_policy.is_some()
+                || !self.handoff_controller.is_empty() || !self.settlement_adapter.is_empty()
+                || !self.wrapped_navcoin_token.is_empty() || !self.export_packets.is_empty()
+                || !self.return_imports.is_empty()
+                || self.authorized_valid_supply_atoms != self.pftl_spendable_supply_atoms
+            {
+                return Err("native-only route has invalid supply or bridge state".into());
+            }
+        } else {
+            validate_evm_address_text("pftl_uniswap_route.handoff_controller", &self.handoff_controller)?;
+            validate_evm_address_text("pftl_uniswap_route.settlement_adapter", &self.settlement_adapter)?;
+            validate_evm_address_text("pftl_uniswap_route.wrapped_navcoin_token", &self.wrapped_navcoin_token)?;
+            if self.ethereum_chain_id == 0
+                || self.route_supply_cap_atoms == 0
+                || self.packet_notional_cap_atoms == 0
+                || self.return_finality_blocks == 0
+            {
+                return Err(
+                    "pftl_uniswap_route chain, cap, and finality fields must be nonzero"
+                        .to_string(),
+                );
+            }
+            if let Some(policy) = &self.ethereum_verification_policy {
+                policy.validate().map_err(|error| {
+                    format!("pftl_uniswap_route Ethereum verification policy: {error:?}")
+                })?;
+            }
         }
         if self.primary_subscription_nonces.len() > MAX_PFTL_UNISWAP_ROUTE_ENTRIES
             || self.export_packets.len() > MAX_PFTL_UNISWAP_ROUTE_ENTRIES
@@ -3161,11 +3241,19 @@ impl PftlUniswapConsensusRouteState {
                     .to_string());
             }
         }
+        let mut claims = 0u64;
         for (packet_hash, packet) in &self.export_packets {
             packet.validate()?;
+            if packet.status == PFTL_UNISWAP_EXPORT_STATUS_SOURCE_DEBITED {
+                claims = claims.checked_add(packet.amount_atoms)
+                    .ok_or("pftl_uniswap_route source-debited claim overflow")?;
+            }
             if packet_hash != &packet.packet_hash {
                 return Err("pftl_uniswap_route export packet key mismatch".to_string());
             }
+        }
+        if claims != self.outstanding_bridge_claims_atoms {
+            return Err("pftl_uniswap_route claims differ from source-debited exports".into());
         }
         for (nonce, packet_hash) in &self.export_nonces {
             validate_lower_hex_len("pftl_uniswap_route.export_nonce", nonce, 64)?;
@@ -3300,6 +3388,9 @@ pub fn pftl_uniswap_route_state_hash(route: &PftlUniswapConsensusRouteState) -> 
     }
     if let Some(v2) = &route.v2 {
         let policy = &v2.primary_market_policy;
+        if let Some(locked) = v2.locked_owner_atoms {
+            preimage.push_str(&format!("v2.locked_owner_atoms={locked}\n"));
+        }
         if let Some(sequence) = v2.funding_sequence {
             preimage.push_str(&format!("v2.funding_sequence={sequence}\n"));
         }
@@ -3762,131 +3853,196 @@ fn pftl_uniswap_receipt_merkle_node(left: &[u8; 48], right: &[u8; 48]) -> [u8; 4
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(remote = "Self")]
 pub struct LedgerState {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_retirement_height: Option<u64>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_parameters: Option<root_accounts::ScheduledAccountParameters>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_lane_control: Option<root_accounts::ScheduledLaneControl>,
+    /// Present from root-profile genesis. Retired key fingerprints stay bound so
+    /// an outstanding key-only output can never be redirected to another address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub everyday_key_owners: Option<LedgerMap<root_accounts::KeyAppointment>>,
     #[serde(default)]
-    pub accounts: Vec<Account>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub asset_definitions: Vec<AssetDefinition>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trustlines: Vec<TrustLine>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub escrows: Vec<Escrow>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nfts: Vec<NftDefinition>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub offers: Vec<Offer>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nav_assets: Vec<NavTrackedAsset>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nav_reserve_packets: Vec<NavReservePacket>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nav_redemptions: Vec<NavRedemption>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nav_proof_profiles: Vec<NavProofProfile>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub yolo_target_registrations: Vec<YoloTargetRegistrationV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub yolo_target_receipts: Vec<YoloTargetReceiptV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nav_attestors: Vec<NavAttestor>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub market_ops_policies: Vec<MarketOpsPolicyRegistration>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub market_ops_envelopes: Vec<FinalizedMarketOpsEnvelope>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fx_fix_states: Vec<FxFixStateV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fx_fix_reservations: Vec<FxFixReservationV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vault_bridge_receipts: Vec<VaultBridgeReceipt>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vault_bridge_bucket_states: Vec<VaultBridgeBucketState>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vault_bridge_allocations: Vec<VaultBridgeAllocation>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vault_bridge_redemptions: Vec<VaultBridgeRedemption>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vault_bridge_deposits: Vec<VaultBridgeDepositRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pftl_uniswap_routes: Vec<PftlUniswapConsensusRouteState>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pftl_uniswap_source_custody: Vec<PftlUniswapSourceCustody>,
+    pub accounts: LedgerVec<Account>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub asset_definitions: LedgerVec<AssetDefinition>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub trustlines: LedgerVec<TrustLine>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub escrows: LedgerVec<Escrow>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub nfts: LedgerVec<NftDefinition>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub offers: OfferRows,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub nav_assets: LedgerVec<NavTrackedAsset>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub nav_reserve_packets: LedgerVec<NavReservePacket>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nav_cutoff: LedgerMap<NavCutoffSnapshotRecordV1>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nav_flow: LedgerMap<NavAssetFlowStateV1>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nav_ancestors: LedgerMap<NavCutoffAncestorV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub nav_redemptions: LedgerVec<NavRedemption>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub nav_proof_profiles: LedgerVec<NavProofProfile>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub yolo_target_registrations: LedgerVec<YoloTargetRegistrationV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub yolo_target_receipts: LedgerVec<YoloTargetReceiptV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub nav_attestors: LedgerVec<NavAttestor>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub market_ops_policies: LedgerVec<MarketOpsPolicyRegistration>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub market_ops_envelopes: LedgerVec<FinalizedMarketOpsEnvelope>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fx_fix_states: LedgerVec<FxFixStateV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fx_fix_reservations: LedgerVec<FxFixReservationV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub vault_bridge_receipts: LedgerVec<VaultBridgeReceipt>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub vault_bridge_bucket_states: LedgerVec<VaultBridgeBucketState>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub vault_bridge_allocations: LedgerVec<VaultBridgeAllocation>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub vault_bridge_redemptions: LedgerVec<VaultBridgeRedemption>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub vault_bridge_deposits: LedgerVec<VaultBridgeDepositRecord>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub pftl_uniswap_routes: LedgerVec<PftlUniswapConsensusRouteState>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub pftl_uniswap_source_custody: LedgerVec<PftlUniswapSourceCustody>,
     /// Public protocol custody in exact source-series atoms. Absent when empty.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub collected_private_fees: std::collections::BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pftl_uniswap_receipts: Vec<PftlUniswapConsensusReceipt>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub owned_objects: Vec<OwnedObject>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub collected_private_fees: LedgerMap<u64>,
+    #[serde(default, skip_serializing_if = "PftlReceiptHistory::is_empty")]
+    pub pftl_uniswap_receipts: PftlReceiptHistory,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub owned_objects: LedgerVec<OwnedObject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_recovery_policy: Option<FastPayRecoveryPolicyV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fastpay_recovery_committees: Vec<FastPayRecoveryCommitteeV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fastpay_recovery_reveals: Vec<FastPayRecoveryRevealV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fastpay_version_fences: Vec<FastPayVersionFenceV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fast_lane_reserves: Vec<FastLaneReserveBalanceV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fast_lane_deposit_receipts: Vec<FastLaneDepositReceiptV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub redeemed_fast_lane_exit_claims: Vec<FastSwapExitClaimIdV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fast_lane_asset_rules: Vec<FastAssetRuleV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fast_lane_holder_permits: Vec<FastHolderPermitV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fastswap_policy_snapshots: Vec<FastSwapPolicySnapshotV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fastswap_committees: Vec<FastSwapCommitteeV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fast_lane_prepare_fences: Vec<FastLanePrepareFenceV1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fast_lane_checkpoint_anchors: Vec<FastLaneCheckpointCertificateV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fastpay_recovery_committees: LedgerVec<FastPayRecoveryCommitteeV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fastpay_recovery_reveals: LedgerVec<FastPayRecoveryRevealV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fastpay_version_fences: LedgerVec<FastPayVersionFenceV1>,
+    /// New objects start above every input version whose replay fence was pruned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_mint_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fast_lane_reserves: LedgerVec<FastLaneReserveBalanceV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fast_lane_deposit_receipts: LedgerVec<FastLaneDepositReceiptV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub redeemed_fast_lane_exit_claims: LedgerVec<FastSwapExitClaimIdV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fast_lane_asset_rules: LedgerVec<FastAssetRuleV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fast_lane_holder_permits: LedgerVec<FastHolderPermitV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fastswap_policy_snapshots: LedgerVec<FastSwapPolicySnapshotV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fastswap_committees: LedgerVec<FastSwapCommitteeV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fast_lane_prepare_fences: LedgerVec<FastLanePrepareFenceV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fast_lane_checkpoint_anchors: LedgerVec<FastLaneCheckpointCertificateV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastswap_activation_height: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ethereum_arbitrum_finality_states: Vec<EthereumArbitrumFinalityStateV2>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub arc_finality_states: Vec<PfUsdcArcFinalityStateV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub ethereum_arbitrum_finality_states: LedgerVec<EthereumArbitrumFinalityStateV2>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub arc_finality_states: LedgerVec<PfUsdcArcFinalityStateV1>,
     /// Governance-pinned Ethereum beacon anchors (R2-1). A route profile with
     /// no anchor here admits old 26-field deposits, as main did; a profile with
     /// an anchor admits only 29-field proofs that start from it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub beacon_finality_states: Vec<PfUsdcBeaconFinalityStateV1>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub beacon_finality_states: LedgerVec<PfUsdcBeaconFinalityStateV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub solana_route: Option<SolanaRouteState>,
+    pub solana_route: LedgerOption<SolanaRouteState>,
     /// The first client retains its release-6 encoding and commitment.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub additional_solana_routes: BTreeMap<String, SolanaRouteState>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fast_ingress_campaigns: Vec<FastIngressCampaignStateV1>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub additional_solana_routes: LedgerMap<SolanaRouteState>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub fast_ingress_campaigns: LedgerVec<FastIngressCampaignStateV1>,
     /// Genesis external lane records; empty on every chain without lanes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_lanes: Vec<ExternalLaneState>,
+    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
+    pub external_lanes: LedgerVec<ExternalLaneState>,
     /// Keyed NFT store active at `nft_scaling_v1_activation_height`.
     /// Key: `nft_id` (96 lowercase hex).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub nfts_by_id: BTreeMap<String, NftDefinition>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nfts_by_id: LedgerMap<NftDefinition>,
     /// Permanent serial-reuse tombstones active at `nft_scaling_v1_activation_height`.
     /// Key: `nft_id` (96 lowercase hex). Value: block height minted (0 for migrated pre-activation records).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub used_nft_serials: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub used_nft_serials: LedgerMap<u64>,
     /// Keyed collection policy map eliminating O(N) linear scan on `nft_mint`.
     /// Key: `nft_collection_policy_key(issuer, collection_id)` (96 lowercase hex).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub nft_collection_policies: BTreeMap<String, NftCollectionPolicyV1>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nft_collection_policies: LedgerMap<NftCollectionPolicyV1>,
     /// Aggregated cross-chain bridge holds keyed strictly by `asset_bridge_hold_key(asset_id, recipient)`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub asset_bridge_holds: BTreeMap<String, AssetBridgeHoldV1>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub asset_bridge_holds: LedgerMap<AssetBridgeHoldV1>,
     /// Revoked fast-lane holder permits keyed by `permit_id_hex` -> `revoked_at_height`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub revoked_fast_lane_holder_permits: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub revoked_fast_lane_holder_permits: LedgerMap<u64>,
+}
+
+macro_rules! text_lookup {
+    ($field:ident, $key:ident, $position:ident, $read:ident, $write:ident, $ty:ty) => {
+        pub fn $position(&self, key: &str) -> Option<usize> {
+            #[cfg(feature = "keyed-ledger")]
+            { if self.$field.has_identity_index() { return self.$field.identity_position(key.as_bytes()); } }
+            self.$field.iter().position(|row| row.$key == key)
+        }
+        pub fn $read(&self, key: &str) -> Option<&$ty> {
+            self.$position(key).and_then(|slot| self.$field.get(slot))
+        }
+        pub fn $write(&mut self, key: &str) -> Option<&mut $ty> {
+            let slot = self.$position(key)?;
+            self.$field.get_mut(slot)
+        }
+    };
 }
 
 impl LedgerState {
+    pub fn everyday_cutoff(&self) -> Option<u64> {
+        self.everyday_key_owners.as_ref()?;
+        let lane = self.fastpay_recovery_policy.as_ref()
+            .and_then(|p| p.retired_schemes.get(root_accounts::EVERYDAY.algorithm_id()).copied());
+        self.everyday_retirement_height.into_iter().chain(lane).min()
+    }
+
+    pub fn everyday_retired(&self, height: u64) -> bool {
+        self.everyday_cutoff().is_some_and(|h| height >= h)
+    }
+
+    pub fn allows_appointment(&self, scheme: postfiat_crypto_provider::signature::SignatureScheme, height: u64) -> bool {
+        if scheme == root_accounts::EVERYDAY { return !self.everyday_retired(height); }
+        self.everyday_retired(height) && scheme == root_accounts::SUCCESSOR
+            && self.account_parameters.as_ref().is_some_and(|p|
+                p.successor.effective_height <= height && p.successor.scheme == scheme.algorithm_id())
+    }
+
+    pub fn requires_account_recovery(&self, account: &Account, height: u64) -> bool {
+        self.everyday_retired(height) && !account.root_authority.as_ref().is_some_and(|a|
+            a.everyday_scheme == root_accounts::SUCCESSOR.algorithm_id()
+            && self.allows_appointment(root_accounts::SUCCESSOR, height))
+    }
+
     pub fn solana_clients(&self) -> impl Iterator<Item = &SolanaRouteState> {
         self.solana_route.iter().chain(self.additional_solana_routes.values())
     }
@@ -4008,59 +4164,8 @@ impl LedgerState {
 
     pub fn new(accounts: Vec<Account>) -> Self {
         Self {
-            accounts,
-            asset_definitions: Vec::new(),
-            trustlines: Vec::new(),
-            escrows: Vec::new(),
-            nfts: Vec::new(),
-            offers: Vec::new(),
-            nav_assets: Vec::new(),
-            nav_reserve_packets: Vec::new(),
-            nav_redemptions: Vec::new(),
-            nav_proof_profiles: Vec::new(),
-            yolo_target_registrations: Vec::new(),
-            yolo_target_receipts: Vec::new(),
-            nav_attestors: Vec::new(),
-            market_ops_policies: Vec::new(),
-            market_ops_envelopes: Vec::new(),
-            fx_fix_states: Vec::new(),
-            fx_fix_reservations: Vec::new(),
-            vault_bridge_receipts: Vec::new(),
-            vault_bridge_bucket_states: Vec::new(),
-            vault_bridge_allocations: Vec::new(),
-            vault_bridge_redemptions: Vec::new(),
-            vault_bridge_deposits: Vec::new(),
-            pftl_uniswap_routes: Vec::new(),
-            pftl_uniswap_source_custody: Vec::new(),
-            collected_private_fees: Default::default(),
-            pftl_uniswap_receipts: Vec::new(),
-            owned_objects: Vec::new(),
-            fastpay_recovery_policy: None,
-            fastpay_recovery_committees: Vec::new(),
-            fastpay_recovery_reveals: Vec::new(),
-            fastpay_version_fences: Vec::new(),
-            fast_lane_reserves: Vec::new(),
-            fast_lane_deposit_receipts: Vec::new(),
-            redeemed_fast_lane_exit_claims: Vec::new(),
-            fast_lane_asset_rules: Vec::new(),
-            fast_lane_holder_permits: Vec::new(),
-            fastswap_policy_snapshots: Vec::new(),
-            fastswap_committees: Vec::new(),
-            fast_lane_prepare_fences: Vec::new(),
-            fast_lane_checkpoint_anchors: Vec::new(),
-            fastswap_activation_height: None,
-            ethereum_arbitrum_finality_states: Vec::new(),
-            arc_finality_states: Vec::new(),
-            beacon_finality_states: Vec::new(),
-            solana_route: None,
-            additional_solana_routes: BTreeMap::new(),
-            fast_ingress_campaigns: Vec::new(),
-            external_lanes: Vec::new(),
-            nfts_by_id: BTreeMap::new(),
-            used_nft_serials: BTreeMap::new(),
-            nft_collection_policies: BTreeMap::new(),
-            asset_bridge_holds: BTreeMap::new(),
-            revoked_fast_lane_holder_permits: BTreeMap::new(),
+            accounts: crate::ledger_vec(accounts),
+            ..Self::default()
         }
     }
 
@@ -4070,59 +4175,10 @@ impl LedgerState {
         trustlines: Vec<TrustLine>,
     ) -> Self {
         Self {
-            accounts,
-            asset_definitions,
-            trustlines,
-            escrows: Vec::new(),
-            nfts: Vec::new(),
-            offers: Vec::new(),
-            nav_assets: Vec::new(),
-            nav_reserve_packets: Vec::new(),
-            nav_redemptions: Vec::new(),
-            nav_proof_profiles: Vec::new(),
-            yolo_target_registrations: Vec::new(),
-            yolo_target_receipts: Vec::new(),
-            nav_attestors: Vec::new(),
-            market_ops_policies: Vec::new(),
-            market_ops_envelopes: Vec::new(),
-            fx_fix_states: Vec::new(),
-            fx_fix_reservations: Vec::new(),
-            vault_bridge_receipts: Vec::new(),
-            vault_bridge_bucket_states: Vec::new(),
-            vault_bridge_allocations: Vec::new(),
-            vault_bridge_redemptions: Vec::new(),
-            vault_bridge_deposits: Vec::new(),
-            pftl_uniswap_routes: Vec::new(),
-            pftl_uniswap_source_custody: Vec::new(),
-            collected_private_fees: Default::default(),
-            pftl_uniswap_receipts: Vec::new(),
-            owned_objects: Vec::new(),
-            fastpay_recovery_policy: None,
-            fastpay_recovery_committees: Vec::new(),
-            fastpay_recovery_reveals: Vec::new(),
-            fastpay_version_fences: Vec::new(),
-            fast_lane_reserves: Vec::new(),
-            fast_lane_deposit_receipts: Vec::new(),
-            redeemed_fast_lane_exit_claims: Vec::new(),
-            fast_lane_asset_rules: Vec::new(),
-            fast_lane_holder_permits: Vec::new(),
-            fastswap_policy_snapshots: Vec::new(),
-            fastswap_committees: Vec::new(),
-            fast_lane_prepare_fences: Vec::new(),
-            fast_lane_checkpoint_anchors: Vec::new(),
-            fastswap_activation_height: None,
-            ethereum_arbitrum_finality_states: Vec::new(),
-            arc_finality_states: Vec::new(),
-            beacon_finality_states: Vec::new(),
-            solana_route: None,
-            additional_solana_routes: BTreeMap::new(),
-            fast_ingress_campaigns: Vec::new(),
-            external_lanes: Vec::new(),
-            nfts_by_id: BTreeMap::new(),
-            used_nft_serials: BTreeMap::new(),
-            nft_collection_policies: BTreeMap::new(),
-            asset_bridge_holds: BTreeMap::new(),
-            revoked_fast_lane_holder_permits: BTreeMap::new(),
+            accounts: crate::ledger_vec(accounts),
+            asset_definitions: crate::ledger_vec(asset_definitions),
+            trustlines: crate::ledger_vec(trustlines),
+            ..Self::default()
         }
     }
 
@@ -4133,117 +4189,19 @@ impl LedgerState {
         escrows: Vec<Escrow>,
     ) -> Self {
         Self {
-            accounts,
-            asset_definitions,
-            trustlines,
-            escrows,
-            nfts: Vec::new(),
-            offers: Vec::new(),
-            nav_assets: Vec::new(),
-            nav_reserve_packets: Vec::new(),
-            nav_redemptions: Vec::new(),
-            nav_proof_profiles: Vec::new(),
-            yolo_target_registrations: Vec::new(),
-            yolo_target_receipts: Vec::new(),
-            nav_attestors: Vec::new(),
-            market_ops_policies: Vec::new(),
-            market_ops_envelopes: Vec::new(),
-            fx_fix_states: Vec::new(),
-            fx_fix_reservations: Vec::new(),
-            vault_bridge_receipts: Vec::new(),
-            vault_bridge_bucket_states: Vec::new(),
-            vault_bridge_allocations: Vec::new(),
-            vault_bridge_redemptions: Vec::new(),
-            vault_bridge_deposits: Vec::new(),
-            pftl_uniswap_routes: Vec::new(),
-            pftl_uniswap_source_custody: Vec::new(),
-            collected_private_fees: Default::default(),
-            pftl_uniswap_receipts: Vec::new(),
-            owned_objects: Vec::new(),
-            fastpay_recovery_policy: None,
-            fastpay_recovery_committees: Vec::new(),
-            fastpay_recovery_reveals: Vec::new(),
-            fastpay_version_fences: Vec::new(),
-            fast_lane_reserves: Vec::new(),
-            fast_lane_deposit_receipts: Vec::new(),
-            redeemed_fast_lane_exit_claims: Vec::new(),
-            fast_lane_asset_rules: Vec::new(),
-            fast_lane_holder_permits: Vec::new(),
-            fastswap_policy_snapshots: Vec::new(),
-            fastswap_committees: Vec::new(),
-            fast_lane_prepare_fences: Vec::new(),
-            fast_lane_checkpoint_anchors: Vec::new(),
-            fastswap_activation_height: None,
-            ethereum_arbitrum_finality_states: Vec::new(),
-            arc_finality_states: Vec::new(),
-            beacon_finality_states: Vec::new(),
-            solana_route: None,
-            additional_solana_routes: BTreeMap::new(),
-            fast_ingress_campaigns: Vec::new(),
-            external_lanes: Vec::new(),
-            nfts_by_id: BTreeMap::new(),
-            used_nft_serials: BTreeMap::new(),
-            nft_collection_policies: BTreeMap::new(),
-            asset_bridge_holds: BTreeMap::new(),
-            revoked_fast_lane_holder_permits: BTreeMap::new(),
+            accounts: crate::ledger_vec(accounts),
+            asset_definitions: crate::ledger_vec(asset_definitions),
+            trustlines: crate::ledger_vec(trustlines),
+            escrows: crate::ledger_vec(escrows),
+            ..Self::default()
         }
     }
 
     pub fn new_with_nfts(accounts: Vec<Account>, nfts: Vec<NftDefinition>) -> Self {
         Self {
-            accounts,
-            asset_definitions: Vec::new(),
-            trustlines: Vec::new(),
-            escrows: Vec::new(),
-            nfts,
-            offers: Vec::new(),
-            nav_assets: Vec::new(),
-            nav_reserve_packets: Vec::new(),
-            nav_redemptions: Vec::new(),
-            nav_proof_profiles: Vec::new(),
-            yolo_target_registrations: Vec::new(),
-            yolo_target_receipts: Vec::new(),
-            nav_attestors: Vec::new(),
-            market_ops_policies: Vec::new(),
-            market_ops_envelopes: Vec::new(),
-            fx_fix_states: Vec::new(),
-            fx_fix_reservations: Vec::new(),
-            vault_bridge_receipts: Vec::new(),
-            vault_bridge_bucket_states: Vec::new(),
-            vault_bridge_allocations: Vec::new(),
-            vault_bridge_redemptions: Vec::new(),
-            vault_bridge_deposits: Vec::new(),
-            pftl_uniswap_routes: Vec::new(),
-            pftl_uniswap_source_custody: Vec::new(),
-            collected_private_fees: Default::default(),
-            pftl_uniswap_receipts: Vec::new(),
-            owned_objects: Vec::new(),
-            fastpay_recovery_policy: None,
-            fastpay_recovery_committees: Vec::new(),
-            fastpay_recovery_reveals: Vec::new(),
-            fastpay_version_fences: Vec::new(),
-            fast_lane_reserves: Vec::new(),
-            fast_lane_deposit_receipts: Vec::new(),
-            redeemed_fast_lane_exit_claims: Vec::new(),
-            fast_lane_asset_rules: Vec::new(),
-            fast_lane_holder_permits: Vec::new(),
-            fastswap_policy_snapshots: Vec::new(),
-            fastswap_committees: Vec::new(),
-            fast_lane_prepare_fences: Vec::new(),
-            fast_lane_checkpoint_anchors: Vec::new(),
-            fastswap_activation_height: None,
-            ethereum_arbitrum_finality_states: Vec::new(),
-            arc_finality_states: Vec::new(),
-            beacon_finality_states: Vec::new(),
-            solana_route: None,
-            additional_solana_routes: BTreeMap::new(),
-            fast_ingress_campaigns: Vec::new(),
-            external_lanes: Vec::new(),
-            nfts_by_id: BTreeMap::new(),
-            used_nft_serials: BTreeMap::new(),
-            nft_collection_policies: BTreeMap::new(),
-            asset_bridge_holds: BTreeMap::new(),
-            revoked_fast_lane_holder_permits: BTreeMap::new(),
+            accounts: crate::ledger_vec(accounts),
+            nfts: crate::ledger_vec(nfts),
+            ..Self::default()
         }
     }
 
@@ -4254,137 +4212,51 @@ impl LedgerState {
         offers: Vec<Offer>,
     ) -> Self {
         Self {
-            accounts,
-            asset_definitions,
-            trustlines,
-            escrows: Vec::new(),
-            nfts: Vec::new(),
-            offers,
-            nav_assets: Vec::new(),
-            nav_reserve_packets: Vec::new(),
-            nav_redemptions: Vec::new(),
-            nav_proof_profiles: Vec::new(),
-            yolo_target_registrations: Vec::new(),
-            yolo_target_receipts: Vec::new(),
-            nav_attestors: Vec::new(),
-            market_ops_policies: Vec::new(),
-            market_ops_envelopes: Vec::new(),
-            fx_fix_states: Vec::new(),
-            fx_fix_reservations: Vec::new(),
-            vault_bridge_receipts: Vec::new(),
-            vault_bridge_bucket_states: Vec::new(),
-            vault_bridge_allocations: Vec::new(),
-            vault_bridge_redemptions: Vec::new(),
-            vault_bridge_deposits: Vec::new(),
-            pftl_uniswap_routes: Vec::new(),
-            pftl_uniswap_source_custody: Vec::new(),
-            collected_private_fees: Default::default(),
-            pftl_uniswap_receipts: Vec::new(),
-            owned_objects: Vec::new(),
-            fastpay_recovery_policy: None,
-            fastpay_recovery_committees: Vec::new(),
-            fastpay_recovery_reveals: Vec::new(),
-            fastpay_version_fences: Vec::new(),
-            fast_lane_reserves: Vec::new(),
-            fast_lane_deposit_receipts: Vec::new(),
-            redeemed_fast_lane_exit_claims: Vec::new(),
-            fast_lane_asset_rules: Vec::new(),
-            fast_lane_holder_permits: Vec::new(),
-            fastswap_policy_snapshots: Vec::new(),
-            fastswap_committees: Vec::new(),
-            fast_lane_prepare_fences: Vec::new(),
-            fast_lane_checkpoint_anchors: Vec::new(),
-            fastswap_activation_height: None,
-            ethereum_arbitrum_finality_states: Vec::new(),
-            arc_finality_states: Vec::new(),
-            beacon_finality_states: Vec::new(),
-            solana_route: None,
-            additional_solana_routes: BTreeMap::new(),
-            fast_ingress_campaigns: Vec::new(),
-            external_lanes: Vec::new(),
-            nfts_by_id: BTreeMap::new(),
-            used_nft_serials: BTreeMap::new(),
-            nft_collection_policies: BTreeMap::new(),
-            asset_bridge_holds: BTreeMap::new(),
-            revoked_fast_lane_holder_permits: BTreeMap::new(),
+            accounts: crate::ledger_vec(accounts),
+            asset_definitions: crate::ledger_vec(asset_definitions),
+            trustlines: crate::ledger_vec(trustlines),
+            offers: offers.into(),
+            ..Self::default()
         }
     }
 
     pub fn empty() -> Self {
-        Self {
-            accounts: Vec::new(),
-            asset_definitions: Vec::new(),
-            trustlines: Vec::new(),
-            escrows: Vec::new(),
-            nfts: Vec::new(),
-            offers: Vec::new(),
-            nav_assets: Vec::new(),
-            nav_reserve_packets: Vec::new(),
-            nav_redemptions: Vec::new(),
-            nav_proof_profiles: Vec::new(),
-            yolo_target_registrations: Vec::new(),
-            yolo_target_receipts: Vec::new(),
-            nav_attestors: Vec::new(),
-            market_ops_policies: Vec::new(),
-            market_ops_envelopes: Vec::new(),
-            fx_fix_states: Vec::new(),
-            fx_fix_reservations: Vec::new(),
-            vault_bridge_receipts: Vec::new(),
-            vault_bridge_bucket_states: Vec::new(),
-            vault_bridge_allocations: Vec::new(),
-            vault_bridge_redemptions: Vec::new(),
-            vault_bridge_deposits: Vec::new(),
-            pftl_uniswap_routes: Vec::new(),
-            pftl_uniswap_source_custody: Vec::new(),
-            collected_private_fees: Default::default(),
-            pftl_uniswap_receipts: Vec::new(),
-            owned_objects: Vec::new(),
-            fastpay_recovery_policy: None,
-            fastpay_recovery_committees: Vec::new(),
-            fastpay_recovery_reveals: Vec::new(),
-            fastpay_version_fences: Vec::new(),
-            fast_lane_reserves: Vec::new(),
-            fast_lane_deposit_receipts: Vec::new(),
-            redeemed_fast_lane_exit_claims: Vec::new(),
-            fast_lane_asset_rules: Vec::new(),
-            fast_lane_holder_permits: Vec::new(),
-            fastswap_policy_snapshots: Vec::new(),
-            fastswap_committees: Vec::new(),
-            fast_lane_prepare_fences: Vec::new(),
-            fast_lane_checkpoint_anchors: Vec::new(),
-            fastswap_activation_height: None,
-            ethereum_arbitrum_finality_states: Vec::new(),
-            arc_finality_states: Vec::new(),
-            beacon_finality_states: Vec::new(),
-            solana_route: None,
-            additional_solana_routes: BTreeMap::new(),
-            fast_ingress_campaigns: Vec::new(),
-            external_lanes: Vec::new(),
-            nfts_by_id: BTreeMap::new(),
-            used_nft_serials: BTreeMap::new(),
-            nft_collection_policies: BTreeMap::new(),
-            asset_bridge_holds: BTreeMap::new(),
-            revoked_fast_lane_holder_permits: BTreeMap::new(),
-        }
+        Self::default()
     }
 
-    pub fn account(&self, address: &str) -> Option<&Account> {
-        self.accounts
-            .iter()
-            .find(|account| account.address == address)
+    text_lookup!(accounts, address, account_position, account, account_mut, Account);
+    text_lookup!(trustlines, trustline_id, trustline_position, trustline, trustline_mut, TrustLine);
+    text_lookup!(escrows, escrow_id, escrow_position, escrow, escrow_mut, Escrow);
+    text_lookup!(asset_definitions, asset_id, asset_definition_position, asset_definition, asset_definition_mut, AssetDefinition);
+    pub fn offer_position(&self, id: &str) -> Option<usize> {
+        self.offers.position_by_id(id)
     }
+    pub fn offer(&self, id: &str) -> Option<&Offer> {
+        self.offer_position(id).map(|slot| &self.offers[slot])
+    }
+    pub fn offer_mut(&mut self, id: &str) -> Option<&mut Offer> {
+        self.offers.get_mut(self.offer_position(id)?)
+    }
+    text_lookup!(nav_assets, asset_id, nav_asset_position, nav_asset, nav_asset_mut, NavTrackedAsset);
+    text_lookup!(nav_proof_profiles, profile_id, nav_proof_profile_position, nav_proof_profile, nav_proof_profile_mut, NavProofProfile);
+    text_lookup!(nav_attestors, address, nav_attestor_position, nav_attestor, nav_attestor_mut, NavAttestor);
+    text_lookup!(nav_redemptions, redemption_id, nav_redemption_position, nav_redemption, nav_redemption_mut, NavRedemption);
+    text_lookup!(nfts, nft_id, legacy_nft_position, legacy_nft, legacy_nft_mut, NftDefinition);
+    text_lookup!(owned_objects, id, owned_object_position, owned_object, owned_object_mut, OwnedObject);
+    text_lookup!(fastpay_version_fences, lock_id, fastpay_fence_position, fastpay_fence, fastpay_fence_mut, FastPayVersionFenceV1);
 
-    pub fn account_mut(&mut self, address: &str) -> Option<&mut Account> {
-        self.accounts
-            .iter_mut()
-            .find(|account| account.address == address)
-    }
+    text_lookup!(vault_bridge_receipts, receipt_id, vault_bridge_receipt_position, vault_bridge_receipt, vault_bridge_receipt_mut, VaultBridgeReceipt);
+
+    text_lookup!(vault_bridge_bucket_states, bucket_id, vault_bridge_bucket_position, vault_bridge_bucket, vault_bridge_bucket_mut, VaultBridgeBucketState);
+
+    text_lookup!(vault_bridge_allocations, allocation_id, vault_bridge_allocation_position, vault_bridge_allocation, vault_bridge_allocation_mut, VaultBridgeAllocation);
+
+    text_lookup!(vault_bridge_redemptions, redemption_id, vault_bridge_redemption_position, vault_bridge_redemption, vault_bridge_redemption_mut, VaultBridgeRedemption);
+
+    text_lookup!(pftl_uniswap_routes, route_id, pftl_uniswap_route_position, pftl_uniswap_route, pftl_uniswap_route_mut, PftlUniswapConsensusRouteState);
 
     pub fn ensure_account(&mut self, address: &str) -> &mut Account {
-        if let Some(index) = self
-            .accounts
-            .iter()
-            .position(|account| account.address == address)
+        if let Some(index) = self.account_position(address)
         {
             return &mut self.accounts[index];
         }
@@ -4393,41 +4265,54 @@ impl LedgerState {
         &mut self.accounts[index]
     }
 
-    pub fn asset_definition(&self, asset_id: &str) -> Option<&AssetDefinition> {
-        self.asset_definitions
-            .iter()
-            .find(|asset| asset.asset_id == asset_id)
-    }
-
-    pub fn trustline(&self, trustline_id: &str) -> Option<&TrustLine> {
-        self.trustlines
-            .iter()
-            .find(|line| line.trustline_id == trustline_id)
-    }
-
     pub fn trustline_for_account_asset(&self, account: &str, asset_id: &str) -> Option<&TrustLine> {
-        self.trustlines
-            .iter()
-            .find(|line| line.account == account && line.asset_id == asset_id)
+        self.trustline_for_account_asset_position(account, asset_id).and_then(|i| self.trustlines.get(i))
     }
 
-    pub fn escrow(&self, escrow_id: &str) -> Option<&Escrow> {
-        self.escrows
-            .iter()
-            .find(|escrow| escrow.escrow_id == escrow_id)
+    pub fn trustline_for_account_asset_position(&self, account: &str, asset_id: &str) -> Option<usize> {
+        #[cfg(feature="keyed-ledger")]
+        if self.trustlines.has_identity_index() { return self.trustlines.first_matching(&crate::keyed_ledger::pair_key(account, asset_id)); }
+        self.trustlines.iter().position(|line| line.account == account && line.asset_id == asset_id)
+    }
+
+    pub fn block_pftl_receipt_root(&self) -> Result<Option<String>, String> {
+        let header = self.pftl_uniswap_routes.iter().any(|route| route.v2.is_some());
+        if !header && self.pftl_uniswap_receipts.is_empty() { return Ok(None); }
+        let root = self.pftl_uniswap_receipts.block_root()?;
+        Ok(header.then(|| bytes_to_hex(&root)))
+    }
+
+    pub fn owned_count_for(&self, owner: &str) -> usize {
+        #[cfg(feature="keyed-ledger")]
+        if let Some(count) = self.owned_objects.matching_count(owner.as_bytes()) { return count; }
+        self.owned_objects.iter().filter(|row| row.owner_address.is_none() && row.owner_pubkey_hex == owner).count()
+    }
+
+    pub fn owned_count_for_address(&self, address: &str) -> usize {
+        #[cfg(feature="keyed-ledger")]
+        if let Some(count) = self.owned_objects.matching_count(&crate::keyed_ledger::pair_key("address", address)) { return count; }
+        self.owned_objects.iter().filter(|row| row.owner_address.as_deref() == Some(address)).count()
+    }
+
+    pub fn fastpay_input_fenced(&self, input: &OwnedObjectRef) -> bool {
+        #[cfg(feature="keyed-ledger")]
+        if self.fastpay_version_fences.has_identity_index() {
+            return self.fastpay_version_fences.first_matching(&crate::keyed_ledger::fence_key(input)).is_some();
+        }
+        self.fastpay_version_fences.iter().any(|f| f.inputs.contains(input))
     }
 
     pub fn nft(&self, nft_id: &str) -> Option<&NftDefinition> {
         self.nfts_by_id
             .get(nft_id)
-            .or_else(|| self.nfts.iter().find(|nft| nft.nft_id == nft_id))
+            .or_else(|| self.legacy_nft(nft_id))
     }
 
     pub fn nft_mut(&mut self, nft_id: &str) -> Option<&mut NftDefinition> {
-        if let Some(nft) = self.nfts_by_id.get_mut(nft_id) {
-            return Some(nft);
+        if self.nfts_by_id.contains_key(nft_id) {
+            return self.nfts_by_id.get_mut(nft_id);
         }
-        self.nfts.iter_mut().find(|nft| nft.nft_id == nft_id)
+        self.legacy_nft_mut(nft_id)
     }
 
     pub fn all_nfts(&self) -> impl Iterator<Item = &NftDefinition> {
@@ -4446,22 +4331,6 @@ impl LedgerState {
     ) -> Option<&mut AssetBridgeHoldV1> {
         let key = asset_bridge_hold_key(asset_id, recipient);
         self.asset_bridge_holds.get_mut(&key)
-    }
-
-    pub fn offer(&self, offer_id: &str) -> Option<&Offer> {
-        self.offers.iter().find(|offer| offer.offer_id == offer_id)
-    }
-
-    pub fn nav_asset(&self, asset_id: &str) -> Option<&NavTrackedAsset> {
-        self.nav_assets
-            .iter()
-            .find(|nav_asset| nav_asset.asset_id == asset_id)
-    }
-
-    pub fn nav_asset_mut(&mut self, asset_id: &str) -> Option<&mut NavTrackedAsset> {
-        self.nav_assets
-            .iter_mut()
-            .find(|nav_asset| nav_asset.asset_id == asset_id)
     }
 
     pub fn nav_reserve_packet(
@@ -4488,12 +4357,6 @@ impl LedgerState {
                 && packet.epoch == epoch
                 && packet.reserve_packet_hash == reserve_packet_hash
         })
-    }
-
-    pub fn nav_proof_profile(&self, profile_id: &str) -> Option<&NavProofProfile> {
-        self.nav_proof_profiles
-            .iter()
-            .find(|profile| profile.profile_id == profile_id)
     }
 
     pub fn ethereum_arbitrum_finality_state(
@@ -4558,24 +4421,6 @@ impl LedgerState {
         })
     }
 
-    pub fn nav_attestor(&self, address: &str) -> Option<&NavAttestor> {
-        self.nav_attestors
-            .iter()
-            .find(|attestor| attestor.address == address)
-    }
-
-    pub fn nav_redemption(&self, redemption_id: &str) -> Option<&NavRedemption> {
-        self.nav_redemptions
-            .iter()
-            .find(|redemption| redemption.redemption_id == redemption_id)
-    }
-
-    pub fn nav_redemption_mut(&mut self, redemption_id: &str) -> Option<&mut NavRedemption> {
-        self.nav_redemptions
-            .iter_mut()
-            .find(|redemption| redemption.redemption_id == redemption_id)
-    }
-
     pub fn market_ops_policy_for_envelope(
         &self,
         envelope: &MarketOpsEnvelope,
@@ -4593,48 +4438,6 @@ impl LedgerState {
         self.market_ops_envelopes
             .iter()
             .find(|record| record.asset_id == asset_id && record.epoch == epoch)
-    }
-
-    pub fn vault_bridge_receipt(&self, receipt_id: &str) -> Option<&VaultBridgeReceipt> {
-        self.vault_bridge_receipts
-            .iter()
-            .find(|receipt| receipt.receipt_id == receipt_id)
-    }
-
-    pub fn vault_bridge_receipt_mut(&mut self, receipt_id: &str) -> Option<&mut VaultBridgeReceipt> {
-        self.vault_bridge_receipts
-            .iter_mut()
-            .find(|receipt| receipt.receipt_id == receipt_id)
-    }
-
-    pub fn vault_bridge_bucket(&self, bucket_id: &str) -> Option<&VaultBridgeBucketState> {
-        self.vault_bridge_bucket_states
-            .iter()
-            .find(|bucket| bucket.bucket_id == bucket_id)
-    }
-
-    pub fn vault_bridge_bucket_mut(&mut self, bucket_id: &str) -> Option<&mut VaultBridgeBucketState> {
-        self.vault_bridge_bucket_states
-            .iter_mut()
-            .find(|bucket| bucket.bucket_id == bucket_id)
-    }
-
-    pub fn vault_bridge_allocation(&self, allocation_id: &str) -> Option<&VaultBridgeAllocation> {
-        self.vault_bridge_allocations
-            .iter()
-            .find(|allocation| allocation.allocation_id == allocation_id)
-    }
-
-    pub fn vault_bridge_redemption(&self, redemption_id: &str) -> Option<&VaultBridgeRedemption> {
-        self.vault_bridge_redemptions
-            .iter()
-            .find(|redemption| redemption.redemption_id == redemption_id)
-    }
-
-    pub fn vault_bridge_redemption_mut(&mut self, redemption_id: &str) -> Option<&mut VaultBridgeRedemption> {
-        self.vault_bridge_redemptions
-            .iter_mut()
-            .find(|redemption| redemption.redemption_id == redemption_id)
     }
 
     pub fn vault_bridge_deposit(
@@ -4655,21 +4458,6 @@ impl LedgerState {
         self.vault_bridge_deposits
             .iter_mut()
             .find(|record| record.asset_id == asset_id && record.evidence_root == evidence_root)
-    }
-
-    pub fn pftl_uniswap_route(&self, route_id: &str) -> Option<&PftlUniswapConsensusRouteState> {
-        self.pftl_uniswap_routes
-            .iter()
-            .find(|route| route.route_id == route_id)
-    }
-
-    pub fn pftl_uniswap_route_mut(
-        &mut self,
-        route_id: &str,
-    ) -> Option<&mut PftlUniswapConsensusRouteState> {
-        self.pftl_uniswap_routes
-            .iter_mut()
-            .find(|route| route.route_id == route_id)
     }
 
     pub fn escrow_indexes(&self, chain_id: &str) -> Result<EscrowIndexes, String> {
@@ -4827,6 +4615,19 @@ impl LedgerState {
             }
         }
         let mut solana_deposit_ids = BTreeSet::new();
+        for route in solana_policies.values() {
+            let pins = route.profile.solana.as_ref().ok_or("missing Solana pins")?;
+            for (id, leaf) in &route.exclusions {
+                leaf.validate()?;
+                if pins.safety.is_none() || id != &leaf.deposit_id
+                    || leaf.route_binding != pins.route_binding
+                    || leaf.excluded_at_height < route.profile.activation_height
+                    || !solana_deposit_ids.insert(id)
+                {
+                    return Err("duplicate or misbound Solana deposit exclusion".into());
+                }
+            }
+        }
         let mut vault_bridge_receipt_ids = BTreeSet::new();
         for receipt in &self.vault_bridge_receipts {
             if let Some(evidence) = &receipt.solana_deposit_evidence {
@@ -4995,22 +4796,7 @@ impl LedgerState {
         if self.pftl_uniswap_receipts.len() > MAX_PFTL_UNISWAP_RECEIPTS {
             return Err("pftl_uniswap receipt count exceeds bounded consensus limit".to_string());
         }
-        let mut pftl_uniswap_receipt_hashes = BTreeSet::new();
-        for receipt in &self.pftl_uniswap_receipts {
-            receipt.validate()?;
-            if !pftl_uniswap_receipt_hashes.insert(receipt.receipt_hash.clone()) {
-                return Err(format!(
-                    "duplicate pftl_uniswap receipt hash `{}`",
-                    receipt.receipt_hash
-                ));
-            }
-            if !pftl_uniswap_route_ids.contains(&receipt.route_id) {
-                return Err(format!(
-                    "pftl_uniswap receipt `{}` references missing route `{}`",
-                    receipt.receipt_hash, receipt.route_id
-                ));
-            }
-        }
+        self.pftl_uniswap_receipts.validate_routes(&pftl_uniswap_route_ids)?;
         for (hold_key, hold) in &self.asset_bridge_holds {
             hold.validate()?;
             if hold_key != &hold.hold_key {
@@ -5113,22 +4899,7 @@ impl LedgerState {
                 return Err(format!("duplicate asset id `{}`", asset.asset_id));
             }
         }
-        let mut offer_ids = BTreeSet::new();
-        for offer in &self.offers {
-            offer.validate_for_chain(chain_id)?;
-            if !offer_ids.insert(offer.offer_id.clone()) {
-                return Err(format!("duplicate offer id `{}`", offer.offer_id));
-            }
-            for asset_id in [&offer.taker_gets_asset_id, &offer.taker_pays_asset_id] {
-                if asset_id != "PFT" && !asset_ids.contains(asset_id) {
-                    return Err(format!(
-                        "offer `{}` references missing asset `{asset_id}`",
-                        offer.offer_id
-                    ));
-                }
-            }
-        }
-        Ok(())
+        self.offers.validate(chain_id, asset_ids)
     }
 
     pub fn validate_nav_state(&self, chain_id: &str) -> Result<(), String> {
@@ -5326,6 +5097,7 @@ impl LedgerState {
         let mut reservations = BTreeSet::new();
         let mut totals = BTreeMap::<&str,(u64,u64)>::new();
         for row in &self.pftl_uniswap_source_custody {
+            row.validate_principal(1, u64::MAX)?;
             if !keys.insert((&row.route_id,&row.asset_id)) { return Err("duplicate source custody".to_string()); }
             let route = self.pftl_uniswap_route(&row.route_id).ok_or("source custody route missing")?;
             let v2 = route.v2.as_ref().ok_or("source custody requires v2 route")?;
@@ -5353,5 +5125,19 @@ impl LedgerState {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(feature = "new-devnet-accounts")))]
+#[test]
+fn default_ledger_ignores_appointment_index() {
+    let original = LedgerState::new(vec![Account::new("alice", 42, None)]);
+    let plain = serde_json::to_value(&original).unwrap();
+    for index in [serde_json::json!({}), serde_json::json!("unrecognized")] {
+        let mut extended = plain.clone();
+        extended["everyday_key_owners"] = index;
+        let ledger: LedgerState = serde_json::from_value(extended).unwrap();
+        assert_eq!(ledger, original);
+        assert_eq!(serde_json::to_value(ledger).unwrap(), plain);
     }
 }

@@ -107,6 +107,7 @@ contract PFTLFinalityVerifierV1 {
 
     bytes private constant CANONICAL_MAGIC = "PFTL-PFUSDC-TIER4";
     bytes private constant EGRESS_SCHEMA = "postfiat.pfusdc.egress_public_values.v1";
+    bytes32 public constant ARC_REFUND_PROGRAM_VKEY = 0x00715b7fb990295ea83cbcf6fbba3eb5537c3ee7b04a974385c78b1605c046c9;
     bytes private constant CHECKPOINT_SCHEMA = "postfiat.pfusdc.checkpoint_public_values.v1";
     bytes32 private constant ACCEPTED_CODE_HASH = keccak256("accepted");
 
@@ -249,6 +250,23 @@ contract PFTLFinalityVerifierV1 {
             decoded.finalizedBlockHeight,
             decoded.committeeRootCommitment
         );
+    }
+
+    /// The dedicated SP1 guest verifies the Merkle path against the exit root
+    /// of the same quorum-certified block encoded in the checkpoint suffix.
+    function verifyDepositRejection(bytes calldata data, bytes calldata proof) external view
+        returns (bytes32 routeBinding, bytes32 depositId)
+    {
+        if (proof.length < 4 || proof.length > maxProofBytes) revert ProofTooLarge(proof.length, maxProofBytes);
+        if (data.length <= 130 || data.length > maxPublicValuesBytes) revert NonCanonicalPublicValues("refund_length");
+        if (bytes18(data[:18]) != bytes18("PFTL-ARC-REFUND-V1")) revert NonCanonicalPublicValues("refund_domain");
+        if (keccak256(data[18:66]) != routeProfileHashCommitment ||
+            block.chainid != arbitrumChainId || msg.sender.codehash != vaultRuntimeCodeHash ||
+            token.codehash != tokenRuntimeCodeHash) revert WrongBinding("refund_route");
+        DecodedCheckpoint memory checkpoint = _decodeCheckpoint(data[130:]);
+        _requireCheckpointBindings(checkpoint);
+        sp1Verifier.verifyProof(ARC_REFUND_PROGRAM_VKEY, data, proof);
+        return (bytes32(data[66:98]), bytes32(data[98:130]));
     }
 
     function decodePublicValues(bytes calldata publicValues) external pure returns (DecodedEgress memory) {

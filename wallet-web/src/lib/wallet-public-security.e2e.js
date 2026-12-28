@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +14,7 @@ const REPOSITORY_ROOT = resolve(WALLET_ROOT, '..');
 const PROXY_ROOT = join(REPOSITORY_ROOT, 'wallet-proxy');
 const DIST_ROOT = join(WALLET_ROOT, 'dist');
 const TEST_TOKEN = 'wallet-public-browser-test-token-00000001';
+const FUNDING_PATH = '/api/navswap/devnet-fund-pfusdc';
 
 async function listen(server) {
   await new Promise((resolveListen, reject) => {
@@ -85,6 +87,7 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
   const proxyPort = await listen(probe);
   await stopServer(probe);
   const walletOrigin = `http://127.0.0.1:${proxyPort}`;
+  const outboxDir = await mkdtemp(join(tmpdir(), 'postfiat-wallet-public-security-'));
   const output = [];
   const child = spawn(process.execPath, ['server.js'], {
     cwd: PROXY_ROOT,
@@ -98,6 +101,7 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
       FASTPAY_ROUTE_WARMUP_ENABLED: 'false',
       NAVSWAP_RUN_STORE_PATH: '',
       NAVSWAP_IDEMPOTENCY_STORE_PATH: '',
+      FASTPAY_CERTIFICATE_OUTBOX_PATH: join(outboxDir, 'fastpay-certificate-outbox.json'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -175,15 +179,19 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
       assert.equal(response.headers()['cache-control'], 'no-store');
     }
 
-    const sameOriginMutationStatus = await page.evaluate(async () => {
-      const response = await fetch('/api/navswap/fund-pfusdc', {
+    const postWithoutToken = (path) => page.evaluate(async (url) => {
+      const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ wallet_address: 'pf-browser-security', amount_atoms: '1' }),
       });
-      return response.status;
+      return { status: response.status, code: (await response.json()).code };
+    }, path);
+    const sameOriginMutation = await postWithoutToken(FUNDING_PATH);
+    assert.deepEqual(sameOriginMutation, { status: 401, code: 'proxy_auth_required' });
+    assert.deepEqual(await postWithoutToken('/api/navswap/fund-pfusdc'), {
+      status: 404, code: 'proxy_route_unknown',
     });
-    assert.equal(sameOriginMutationStatus, 401);
 
     const cspBehavior = await page.evaluate(async (foreignOrigin) => {
       const inline = document.createElement('script');
@@ -228,9 +236,9 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
 
     const crossOriginPage = await context.newPage();
     await crossOriginPage.goto(`${attackerOrigin}/`, { waitUntil: 'load' });
-    const crossOriginBlocked = await crossOriginPage.evaluate(async ({ origin, token }) => {
+    const crossOriginBlocked = await crossOriginPage.evaluate(async ({ url, token }) => {
       try {
-        await fetch(`${origin}/api/navswap/fund-pfusdc`, {
+        await fetch(url, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${token}`,
@@ -242,7 +250,7 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
       } catch (_) {
         return true;
       }
-    }, { origin: walletOrigin, token: TEST_TOKEN });
+    }, { url: walletOrigin + FUNDING_PATH, token: TEST_TOKEN });
     assert.equal(crossOriginBlocked, true);
 
     const acceptance = {
@@ -255,7 +263,7 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
       checks: {
         csp_runtime: cspBehavior,
         foreign_frame_blocked: true,
-        unauthenticated_mutation_status: sameOriginMutationStatus,
+        unauthenticated_mutation_status: sameOriginMutation.status,
         foreign_origin_mutation_blocked: crossOriginBlocked,
         html_cache_control: rootHeaders['cache-control'],
         hashed_asset_cache_control: 'public, max-age=31536000, immutable',
@@ -270,5 +278,6 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
     if (browser) await browser.close();
     await stopServer(attacker);
     await terminate(child);
+    await rm(outboxDir, { recursive: true, force: true });
   }
 });

@@ -70,6 +70,7 @@ mod private_action_pricing_six_validator_tests {
         .expect("swap proof");
         eprintln!("s6 {label} swap proof built in {:.1}s", started.elapsed().as_secs_f64());
         serde_json::to_string(&ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+            relayer: None,
             swap_json: std::fs::read_to_string(&action_file).unwrap(),
         }))
         .unwrap()

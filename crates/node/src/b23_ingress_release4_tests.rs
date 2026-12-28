@@ -201,6 +201,8 @@ fn lifecycle_rejection(claim: bool) -> Receipt {
     };
     let transaction = SignedAssetTransaction {
         unsigned: UnsignedAssetTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
@@ -404,6 +406,8 @@ fn b23_release4_signed_finalize_and_claim_credit_epoch11_child_from_postproof_fi
     ];
     for (index, (kind, operation)) in operations.into_iter().enumerate() {
         let unsigned = UnsignedAssetTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,

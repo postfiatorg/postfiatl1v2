@@ -64,7 +64,7 @@ impl Chain {
                 public_key_hex: String::new(),
                 signature_hex: "00".to_string(),
             })
-            .collect();
+            .collect::<Vec<_>>();
         self.blocks.push(BlockRecord {
             header: BlockHeader {
                 height,
@@ -85,7 +85,7 @@ impl Chain {
                     validators: (0..4).map(|index| format!("validator-{index}")).collect(),
                     quorum: 3,
                     registry_root: String::new(),
-                    votes,
+                    votes: votes.into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: format!("{:096x}", 0xb10c_u64 * 1_000 + height),
@@ -172,6 +172,40 @@ fn three_blocks() -> Chain {
     chain.push(101_000, vec![late]);
     chain.push(102_000, Vec::new());
     chain
+}
+
+#[test]
+fn a_resend_into_a_filled_slot_costs_no_relay_budget() {
+    let chain = three_blocks();
+    let vote = chain.slow(3);
+    let dir = tempfile::tempdir().unwrap();
+    let store = NodeStore::new(dir.path());
+    store.write_genesis(&chain.genesis).unwrap();
+    store.write_governance(&chain.governance).unwrap();
+    write_validator_registry_file(&dir.path().join(VALIDATOR_REGISTRY_FILE), &chain.registry)
+        .unwrap();
+    store.write_ordered_batches(&[]).unwrap();
+    store
+        .write_blocks(&BlockLog {
+            blocks: chain.blocks,
+        })
+        .unwrap();
+    let tip = reconstruct_chain_tip_for_genesis(&store, &chain.genesis).unwrap();
+    store.write_chain_tip(&tip).unwrap();
+
+    // Fill the slot locally so even a resend across a minute boundary must
+    // leave the sender without a budget entry.
+    let votes = std::slice::from_ref(&vote);
+    assert_eq!(
+        admit_late_votes_to_pool(dir.path(), None, votes).unwrap(),
+        1
+    );
+    assert_eq!(read_late_vote_pool(dir.path()).unwrap(), votes);
+    assert_eq!(
+        admit_late_votes_to_pool(dir.path(), Some(SLOW), votes).unwrap(),
+        0
+    );
+    assert!(!RELAY_BUDGET.lock().unwrap().contains_key(SLOW));
 }
 
 #[test]
@@ -397,6 +431,8 @@ fn the_same_block_committed_at_different_views_gives_the_same_answer() {
     block
         .certificate
         .votes
+        .legacy_mut()
+        .unwrap()
         .retain(|vote| vote.validator != "validator-1");
     block.certificate_id = "another certificate".to_string();
     let slow = at_view_zero.slow(3);
@@ -449,6 +485,7 @@ fn rotation(
             .collect()
     };
     ValidatorRegistryUpdateRecord {
+        cobalt_safety_witness: None,
         schema: "postfiat-validator-registry-update-v1".to_string(),
         update_id: format!("{activation_height:096}"),
         chain_id: "postfiat-block-clock-test".to_string(),

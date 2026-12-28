@@ -14,9 +14,12 @@
 
 #![allow(dead_code)]
 
+#[path = "../common/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -131,23 +134,9 @@ fn copy_dir(source: &Path, destination: &Path) {
 /// The first of `2 * validators` contiguous loopback ports, all free when
 /// probed: `topology-consensus-v2` gives validator `i` the ports
 /// `base + 2i` (transport) and `base + 2i + 1` (RPC).
-fn free_base_port(validators: u32) -> u16 {
+pub fn free_base_port(validators: u32) -> u16 {
     let span = u16::try_from(validators * 2).expect("port span");
-    let start = 20_000 + (std::process::id() % 200) as u16 * 128;
-    let mut base = start;
-    for _ in 0..400 {
-        if base.checked_add(span).is_none_or(|end| end > 60_000) {
-            base = 20_000;
-        }
-        let held = (0..span)
-            .map(|offset| TcpListener::bind(("127.0.0.1", base + offset)))
-            .collect::<Result<Vec<_>, _>>();
-        if held.is_ok() {
-            return base;
-        }
-        base += span.max(64);
-    }
-    panic!("no free run of {span} loopback ports");
+    ports::free_base_port(span)
 }
 
 impl LocalChain {
@@ -383,6 +372,14 @@ impl LocalChain {
     /// `transport-validator-serve` arguments for validator `index` signing
     /// with the key file in its data directory (`place_key_in_data_dir`).
     pub fn transport_args_with_key_file(&self, index: usize) -> Vec<String> {
+        self.transport_args_with_connection_limit(index, 1000)
+    }
+
+    pub fn transport_args_with_connection_limit(
+        &self,
+        index: usize,
+        max_connections: usize,
+    ) -> Vec<String> {
         let data_dir = self.data_dir(index);
         vec![
             node_bin(),
@@ -397,7 +394,7 @@ impl LocalChain {
             "--vote-dir".to_string(),
             path(&data_dir.join("transport_votes")),
             "--max-connections".to_string(),
-            "1000".to_string(),
+            max_connections.to_string(),
             "--timeout-ms".to_string(),
             "120000".to_string(),
             "--event-log".to_string(),
@@ -539,11 +536,29 @@ impl LocalChain {
     /// Sends one faucet transfer to the proposer of the next height through
     /// its `rpc-serve` and returns the finality result and the new tip.
     pub fn finalize_transfer(&self, label: &str, amount: u64) -> (Value, (u64, String, String)) {
+        let (mut result, tip) = self.finalize_transfer_report(label, amount);
+        (result["finality"].take(), tip)
+    }
+
+    /// Includes the RPC's round report path for callers measuring block apply.
+    pub fn finalize_transfer_report(
+        &self,
+        label: &str,
+        amount: u64,
+    ) -> (Value, (u64, String, String)) {
+        self.finalize_transfer_to(label, amount, format!("pf{}", "1".repeat(40)))
+    }
+
+    pub fn finalize_transfer_to(
+        &self,
+        label: &str,
+        amount: u64,
+        recipient: String,
+    ) -> (Value, (u64, String, String)) {
         let parent = self.tip(0).0;
         let height = parent + 1;
         let proposer = self.proposer(height);
         let port = self.rpc_ports[proposer];
-        let recipient = format!("pf{}", "1".repeat(40));
         let quote = decode_transfer_fee_quote_summary(&rpc_call(
             port,
             &transfer_fee_quote_request(
@@ -556,6 +571,7 @@ impl LocalChain {
         ))
         .expect("transfer quote");
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: quote.chain_id,
             genesis_hash: quote.genesis_hash,
             protocol_version: quote.protocol_version,
@@ -567,6 +583,7 @@ impl LocalChain {
             amount: quote.amount,
             fee: quote.minimum_fee,
             sequence: quote.sequence,
+            orchard_deposit_binding: None,
         };
         let private_key = hex_to_bytes(&self.faucet.private_key_hex).expect("faucet key");
         let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
@@ -584,7 +601,8 @@ impl LocalChain {
                 json!({ "signed_transfer_json": serde_json::to_string(&signed).expect("json") }),
             ),
         );
-        let finality = response.result.expect("finality result")["finality"].clone();
+        let result = response.result.expect("finality result");
+        let finality = &result["finality"];
         assert_eq!(finality["confirmed"], true, "{label}: {finality}");
         assert_eq!(finality["receipt"]["accepted"], true, "{label}: {finality}");
         let tip = (
@@ -601,7 +619,7 @@ impl LocalChain {
                 .to_string(),
         );
         assert_eq!(tip.0, height, "{label}");
-        (finality, tip)
+        (result, tip)
     }
 }
 
@@ -650,10 +668,23 @@ pub fn rpc_call(port: u16, request: &RpcRequest) -> RpcResponse {
     response
 }
 
+/// `status`, asked again for up to 30 s while the node answers that its
+/// store is busy (a sibling service holds the writer lease for a moment).
 pub fn rpc_status(port: u16) -> Value {
-    rpc_call(port, &status_request("status"))
-        .result
-        .expect("status result")
+    let started = std::time::Instant::now();
+    loop {
+        let request = status_request("status");
+        let response = rpc_call_raw(port, &request);
+        if response.ok {
+            return response.result.expect("status result");
+        }
+        let error = format!("{:?}", response.error);
+        assert!(
+            error.contains("storage_writer_busy") && started.elapsed() < Duration::from_secs(30),
+            "RPC status failed: {error}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 pub fn raw_rpc(port: u16, method: &str, params: Value) -> Value {

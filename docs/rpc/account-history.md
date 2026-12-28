@@ -3,6 +3,10 @@
 Account history is exposed through server-side bounded `account_tx` reads and a
 disk-backed retained-history index.
 
+Wallet activity on `postfiat-testnet-1` requires that index on each read
+replica. After a restart, check [replica indexing](../runbooks/account-tx-index.md#testnet-1-read-replicas)
+before interpreting an empty history as an account with no activity.
+
 ## What It Solves
 
 Wallets, explorers, custodians, and operators need a way to ask:
@@ -27,12 +31,16 @@ Wallets, explorers, custodians, and operators need a way to ask:
 ## Rows
 
 A row is listed for an account when the account is the row's `from` or `to`.
-Rows come from two block kinds:
+The `batch_kind` field identifies the source of each row.
 
 - `batch_kind: "transparent"`: transfers, `payment_v2`, asset, atomic swap,
   escrow, NFT and offer operations, including offer fills.
 - `batch_kind: "shielded"`: shielded withdrawals that credit a transparent
   account (see below).
+- `batch_kind: "fastpay"` covers confirmed `owned_transfer_v3` outputs and
+  `owned_unwrap_v3` orders, including those in governance and bridge blocks.
+  Independent object keys resolve to the account in the descriptor. Issued
+  amounts include `asset_id`. Native PFT omits it.
 
 Escrow rows name the account that signed and paid:
 
@@ -53,6 +61,16 @@ A finish is listed only in the recipient's history, and a cancel only in the
 owner's. The owner's balance does not change at a finish, so the finish does
 not appear in the owner's history. An owner watches `account_escrows` or
 `escrow_info` for the escrow's end.
+
+On root-account chains an accepted Solana USDC deposit proof keeps its
+submitter row and adds a `solana_deposit` row for each credit. Its
+`tx_role` is `bridge_credit`, `from` is `solana`, `to` is the recipient and
+`amount` is in millionths of USDC. The journal does not carry the series ID.
+The credit has zero fee and sequence. Use `tx_id` and the zero-based journal
+`fill_index` to distinguish credits, including multiple credits to one
+recipient. Rejected proofs and held receipts produce no credit.
+A `vault_bridge_burn_to_redeem` with a Solana destination carries
+`tx_role` `solana_withdrawal`. Acceptance confirms the burn only.
 
 Every row carries `accepted` and `receipt_code` from the receipt. A row with
 `accepted: false` did not transfer its `amount`; a `tec_` receipt may still
@@ -168,12 +186,11 @@ withdrawal credit (hashes shortened):
 
 ## `tx` Transaction Rows
 
-`tx` adds `transaction_rows`: the `account_tx` rows of that transaction, built
-by the same code from the archived batch of the block that finalized it. A
-`payment_v2` or `issued_payment_v2` therefore returns its memo contents from
-`tx` too, and a shielded withdrawal returns its credit row. `transaction_rows`
-is omitted when the transaction affects no transparent account or when its archived batch is not
-retained. It is not part of `proof_id`.
+`tx` returns the same rows as `account_tx` for the requested transaction.
+FastPay rows come directly from the block's confirmed effects. Other rows
+require the archived batch, including memo contents for `payment_v2` and
+`issued_payment_v2` and credit rows for shielded withdrawals. The node omits
+`transaction_rows` when no rows are available. The field is outside `proof_id`.
 
 ## Result Window and `truncated`
 
@@ -189,14 +206,20 @@ without it, the newest blocks at or below `to_height` (the chain tip when
 blocks above it.
 
 The disk index, the archive scan and `tx` build their rows with the same
-function (`account_tx_rows_for_block`), so they return the same rows. The
+function (`collect_account_tx_rows`), so they return the same rows. The
 Python fallback (`_account_tx_client_side_scan`) covers a subset,
 including atomic swaps (one row per leg the account owns or receives,
-`tx_role` `leg_0` or `leg_1`), memo contents and Orchard withdrawals. It skips PQ Shield and Exit. Use the node archive scan or disk index for these rows. A governed collector withdrawal credits the destination trustline without producing an account-history row. Use the certified governance receipt and series balance for reconciliation. It
+`tx_role` `leg_0` or `leg_1`), memo contents and Orchard withdrawals. If the
+server disallows `account_tx`, this fallback skips FastPay effects, PQ Shield
+and Exit. Use a node serving `account_tx` for these rows. The Python fallback
 numbers rows after a block's swaps and FastLane primary transactions so
 `transaction_index` and `tx_id` match the index and the archive scan
 (`python/tests/test_account_tx_fallback.py`,
 `python/tests/test_account_tx_exchange_rows.py`).
+
+A governed collector withdrawal credits the destination trustline without
+producing an account-history row. Use the certified governance receipt and
+series balance for reconciliation.
 
 Every row keeps its receipt's `accepted` flag and `receipt_code`. A row whose
 `receipt_code` starts with `tec_` was rejected but fee-claimed: `fee` left
@@ -229,9 +252,12 @@ postfiat-node account-tx-index-build --data-dir <validator-data>
 The build extends a current index from its tip, or rebuilds it from every
 retained block when it cannot be extended.
 
-Schema `postfiat-account-tx-index-v5` adds public PQ payment rows. It retains the
-v3 chunk layout and the v4 attribution of `escrow_finish` to the recipient who
-signed it. After upgrading from v1–v4, run `account-tx-index-build` once to
+Schema `postfiat-account-tx-index-v9` includes confirmed FastPay effects
+from every block kind, including governance and bridge blocks. Earlier versions
+added FastPay asset IDs and independent object keys (v8), Solana credits and withdrawal
+roles (v7), confirmed FastPay v3 rows (v6), public PQ payment rows (v5),
+`escrow_finish` attribution to the signing recipient (v4) and chunked storage (v3).
+After upgrading from v1–v8, run `account-tx-index-build` once to
 rebuild from retained blocks. Until then,
 `account_tx_index_status` reports the index unusable with
 `unsupported account_tx index schema`, and `account_tx` answers from the
@@ -246,7 +272,7 @@ These transparent balance changes are not `account_tx` rows yet:
 - transparent debits into a shielded pool (`orchard_deposit_v1` funding
   transfers, `asset_orchard_ingress_*` burns);
 - FastLane primary deposits and redemptions;
-- FastPay owned-lane certificates. Their memos are returned with the order by
+- FastPay owned-lane certificates before their effects enter a block. Their memos are returned with the order by
   `owned_certificate`.
 
 ## Evidence

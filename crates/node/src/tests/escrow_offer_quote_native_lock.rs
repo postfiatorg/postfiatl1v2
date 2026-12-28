@@ -111,7 +111,7 @@ fn native_escrow_create(owner: &str, recipient: &str, amount: u64) -> EscrowTran
         recipient: recipient.to_string(),
         asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
         amount,
-        condition: "repro-197".to_string(),
+        condition: postfiat_types::escrow_condition_hash("repro-197").unwrap(),
         finish_after: 0,
         cancel_after: 50,
     })
@@ -641,7 +641,7 @@ fn issued_escrow_create_quote_subtracts_no_native_lock() {
         recipient: recipient.address.clone(),
         asset_id,
         amount: ISSUED_HOLDING,
-        condition: "issued-no-lock".to_string(),
+        condition: postfiat_types::escrow_condition_hash("issued-no-lock").unwrap(),
         finish_after: 0,
         cancel_after: 50,
     });
@@ -692,4 +692,97 @@ fn issued_sell_native_buy_offer_quote_subtracts_no_native_lock() {
     let receipts = apply_pending(&devnet, "issued-offer");
     assert!(receipts.len() == 1 && receipts[0].accepted, "{receipts:?}");
     fs::remove_dir_all(devnet.data_dir).expect("cleanup");
+}
+
+#[test]
+fn offer_limit_price_preview_and_quote_agree_on_dust_at_next_height() {
+    let devnet = init_devnet("dex-limit-price-preview");
+    let seller = keygen_holder();
+    let buyer = keygen_holder();
+    fund(&devnet, &seller.address, FUNDING, 1);
+    fund(&devnet, &buyer.address, FUNDING, 2);
+    let asset = setup_issued_holding(&devnet, &[&seller, &buyer]);
+    let ask = OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+        owner: seller.address.clone(),
+        taker_gets_asset_id: asset.clone(),
+        taker_gets_amount: 2,
+        taker_pays_asset_id: "PFT".into(),
+        taker_pays_amount: 1,
+        expiration_height: 0,
+    });
+    submit_offer(&devnet, &sign_offer(&devnet, &seller, 2, &ask)).unwrap();
+    assert!(apply_pending(&devnet, "ask")[0].accepted);
+    let bid = OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+        owner: buyer.address.clone(),
+        taker_gets_asset_id: "PFT".into(),
+        taker_gets_amount: 2,
+        taker_pays_asset_id: asset,
+        taker_pays_amount: 3,
+        expiration_height: 0,
+    });
+    let signed = sign_offer(&devnet, &buyer, 2, &bid);
+    let preview = || {
+        b23_facility_offer_preview(SignedOfferTransactionJsonSubmitOptions {
+            data_dir: devnet.data_dir.clone(),
+            signed_offer_transaction_json: serde_json::to_string(&signed).unwrap(),
+        })
+        .unwrap()
+    };
+    let before = devnet.store.read_ledger().unwrap();
+    assert!(quote_offer(&devnet, &buyer.address, &bid).will_create_residual_offer);
+    assert_eq!(preview().code, "partially_filled");
+
+    // Supply the next-height governance snapshot without advancing the book.
+    let height = u32::try_from(devnet.store.read_chain_tip().unwrap().height + 1).unwrap();
+    let mut governance = devnet.store.read_governance().unwrap();
+    let mut amendment = super::vault_bridge_governed_route::amendment(
+        postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
+        height,
+        0,
+    );
+    amendment.genesis_hash = genesis_hash(&devnet.genesis);
+    governance.amendments.push(amendment);
+    devnet.store.write_governance(&governance).unwrap();
+    let quote = quote_offer(&devnet, &buyer.address, &bid);
+    assert!(!quote.will_create_residual_offer);
+    assert_eq!(quote.offer_object_reserve, 0);
+    assert_eq!(quote.state_expansion_fee, 0);
+    let result = preview();
+    assert_eq!(result.code, "filled");
+    assert_eq!(result.state_expansion_fee, 0);
+    assert!(result.offer_id.is_none());
+    assert_eq!(devnet.store.read_ledger().unwrap(), before);
+    fs::remove_dir_all(devnet.data_dir).unwrap();
+}
+
+#[test]
+fn dex_grid_quote_and_mempool_refuse_dust_at_the_next_height() {
+    let devnet = init_devnet("dex-grid-preview");
+    let holder = keygen_holder();
+    fund(&devnet, &holder.address, FUNDING, 1);
+    let asset = setup_dex_asset(&devnet, &holder);
+    let mut pair = ["PFT", asset.as_str()];
+    pair.sort();
+    let op = native_sell_offer(&holder.address, &asset, 1);
+    let before = quote_offer(&devnet, &holder.address, &op);
+    let signed = sign_offer(&devnet, &holder, before.sequence, &op);
+    let height = u32::try_from(devnet.store.read_chain_tip().unwrap().height + 1).unwrap();
+    let mut governance = devnet.store.read_governance().unwrap();
+    let kind = format!("dex_tick_lot_v1:{}:{}:10:2", pair[0], pair[1]);
+    let mut amendment = super::vault_bridge_governed_route::amendment(&kind, height, 0);
+    amendment.genesis_hash = genesis_hash(&devnet.genesis);
+    governance.amendments.push(amendment);
+    devnet.store.write_governance(&governance).unwrap();
+    let err = offer_fee_quote(OfferFeeQuoteOptions {
+        data_dir: devnet.data_dir.clone(),
+        source: holder.address.clone(),
+        operation_json: serde_json::to_string(&op).unwrap(),
+        sequence: None,
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("offer_invalid_"), "{err}");
+    let err = submit_offer(&devnet, &signed).unwrap_err();
+    assert!(err.to_string().contains("offer_invalid_"), "{err}");
+    assert!(devnet.store.read_ledger().unwrap().offers.is_empty());
+    fs::remove_dir_all(devnet.data_dir).unwrap();
 }

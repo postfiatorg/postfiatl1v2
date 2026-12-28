@@ -40,15 +40,37 @@ fn run() -> io::Result<()> {
                 .unwrap_or("1")
                 .parse::<u32>()
                 .map_err(|_| invalid("--protocol-version must be an integer"))?;
-            let service = CobaltShadowService::initialize(
+            let identity = CobaltShadowIdentity {
+                node_id: required_flag(&args, "--node-id")?.to_string(),
+                chain_id: required_flag(&args, "--chain-id")?.to_string(),
+                genesis_hash: required_flag(&args, "--genesis-hash")?.to_string(),
+                protocol_version,
+            };
+            let scheme = if let Some(path) = optional_flag(&args, "--genesis-file") {
+                let genesis: postfiat_types::Genesis =
+                    serde_json::from_slice(&fs::read(path)?).map_err(json_error)?;
+                genesis.validate().map_err(invalid)?;
+                if identity.chain_id != genesis.chain_id
+                    || identity.genesis_hash != postfiat_execution::genesis_hash(&genesis)
+                    || identity.protocol_version != genesis.protocol_version
+                {
+                    return Err(invalid("Cobalt initialization domain differs from genesis"));
+                }
+                genesis
+                    .validator_scheme(if genesis.validator_profile.is_some() {
+                        postfiat_types::validator_profile::ACTIVE.algorithm_id()
+                    } else {
+                        postfiat_crypto_provider::ML_DSA_65_ALGORITHM
+                    })
+                    .map_err(invalid)?
+            } else {
+                postfiat_crypto_provider::signature::SignatureScheme::MlDsa65
+            };
+            let service = CobaltShadowService::initialize_with_scheme(
                 data_dir,
-                CobaltShadowIdentity {
-                    node_id: required_flag(&args, "--node-id")?.to_string(),
-                    chain_id: required_flag(&args, "--chain-id")?.to_string(),
-                    genesis_hash: required_flag(&args, "--genesis-hash")?.to_string(),
-                    protocol_version,
-                },
+                identity,
                 CobaltShadowLimits::default(),
+                scheme,
             )?;
             serde_json::to_value(service.status()).map_err(json_error)?
         }
@@ -79,13 +101,32 @@ fn run() -> io::Result<()> {
                 &required_path(&args, "--validator-bindings")?,
                 4 * 1024 * 1024,
             )?;
-            let binding = build_registry_binding_manifest(
+            let mut binding = build_registry_binding_manifest(
                 required_flag(&args, "--registry-root")?,
                 validator_registry,
                 validator_bindings,
                 quorum,
                 activation_height,
             )?;
+            if let Some(parent) = optional_flag(&args, "--graph-parent") {
+                let graph = &binding.trust_graph;
+                let domain = postfiat_consensus_cobalt::CobaltDomain {
+                    chain_id: graph.chain_id.clone(),
+                    genesis_hash: graph.genesis_hash.clone(),
+                    protocol_version: graph.protocol_version,
+                };
+                let next = postfiat_node::cobalt_handoff::cobalt_successor_graph(
+                    &domain,
+                    &binding.registry_root,
+                    &binding.active_validators,
+                    activation_height,
+                    (parent != "foundation").then_some(parent),
+                )?;
+                if next.trust_views[0].essential_subsets[0].quorum != quorum {
+                    return Err(invalid("authority binding requires the block quorum"));
+                }
+                binding.trust_graph = next;
+            }
             serde_json::to_value(binding).map_err(json_error)?
         }
         "bind" => {
@@ -503,10 +544,10 @@ fn usage() -> io::Error {
 
 fn usage_text() -> &'static str {
     "usage:
-  postfiat-cobalt-shadow init --data-dir PATH --node-id ID --chain-id ID --genesis-hash HASH [--protocol-version N]
+  postfiat-cobalt-shadow init --data-dir PATH --node-id ID --chain-id ID --genesis-hash HASH [--protocol-version N] [--genesis-file PATH]
   postfiat-cobalt-shadow status --data-dir PATH
   postfiat-cobalt-shadow validator-binding --data-dir PATH --registry-root HASH --validator-key-file PATH
-  postfiat-cobalt-shadow build-binding --registry-root HASH --validator-registry PATH --validator-bindings PATH --quorum N --activation-height N
+  postfiat-cobalt-shadow build-binding --registry-root HASH --validator-registry PATH --validator-bindings PATH --quorum N --activation-height N [--graph-parent foundation|HASH]
   postfiat-cobalt-shadow bind --data-dir PATH --registry-binding PATH
   postfiat-cobalt-shadow authority-lineage-reset --data-dir PATH --node-data-dir PATH --registry-binding PATH --archive-dir PATH
   postfiat-cobalt-shadow registry-lineage-reset --data-dir PATH --node-data-dir PATH --previous-registry-binding PATH --registry-binding PATH --archive-dir PATH

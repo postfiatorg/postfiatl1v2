@@ -23,7 +23,9 @@ private def assertTrue (label : String) (cond : Bool) : IO Unit :=
   else
     throw (IO.userError s!"[FAIL] {label}")
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
+  if let ["--trace", path] := args then return ← Conformance.checkFile path
+  unless args.isEmpty do throw (IO.userError "usage: consensus_v2_check [--trace FILE]")
   IO.println "=== Post Fiat Consensus v2 Formal Verification Executable Harness ==="
 
   -- 1. Universal BFT Quorum Arithmetic Check (n = 1..100, far beyond Rust's n <= 20 bound)
@@ -93,6 +95,8 @@ def main : IO Unit := do
   let propRepropose : Proposal := {
     round := ⟨10, 1⟩, block := 500, validQc := prepQc10.toRef?, tcId := some 2001, proposer := 3
   }
+  expectErr "TC reporting the lock cannot justify a different block"
+    (authorizePrepareVote s2 c4 [prepQc10] { propRepropose with block := 999 } (some tc10))
   let s3 ← expectOk "view-1 re-proposal of locked block 500 accepted"
     (authorizePrepareVote s2 c4 [prepQc10] propRepropose (some tc10))
   expectErr "round regression to view 0 after view-1 prepare rejected"
@@ -175,18 +179,123 @@ def main : IO Unit := do
   assertTrue "merge rule equals the released rule where that accepts, and ignores vote order"
     extendsOk
 
-  -- 6. Finding 2 (known cost, not changed): Timeout(0, none) -> Precommit(A, 0) fails view 1
-  IO.println "\n[6] Finding 2 (known cost: one extra view): same-view Timeout then Precommit fails view 1"
+  IO.println "\n[6] Atomic view abort and forward phase progression"
   let b2s0 ← expectOk "initialSafetyState(1)" (initialSafetyState 1)
   let b2s1 ← expectOk "Prepare(A, 0)" (authorizePrepareVote b2s0 bug2Committee [] bug2PropA0 none)
   let b2s2 ← expectOk "Timeout(0, none)" (authorizeTimeoutVote b2s1 [] bug2R0 none)
-  let b2s3 ← expectOk "Precommit(A, 0) AFTER Timeout(0, none) allowed by Rust"
-    (authorizePrecommitVote b2s2 bug2Committee bug2PrepQcA0)
-  let _ ← expectOk "view-1 fresh proposal B != A passes verifyProposal against TC(0, none)"
-    (verifyProposal bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None))
-  expectErr "locked validator refuses view-1 proposal B (view 1 fails; view 2 re-proposes A)"
-    (authorizePrepareVote b2s3 bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None))
-  expectErr "applyPrecommitVoteStrict (a possible later change, not in Rust) refuses Precommit(A, 0)"
-    (applyPrecommitVoteStrict b2s2 bug2PrepQcA0)
+  expectErr "Precommit after timeout" (authorizePrecommitVote b2s2 bug2Committee bug2PrepQcA0)
+  let _ ← expectOk "Prepare(B, 1) after timeout"
+    (authorizePrepareVote b2s2 bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None))
+  let pc ← expectOk "Precommit with QC" (authorizePrecommitVote b2s0 bug2Committee bug2PrepQcA0)
+  expectErr "Prepare after precommit" (authorizePrepareVote pc bug2Committee [] bug2PropA0 none)
+  expectErr "Timeout cannot conceal a prior precommit" (authorizeTimeoutVote pc [] bug2R0 none)
+  let _ ← expectOk "TC excluding a lone lock authorizes the next prepare"
+    (authorizePrepareVote pc bug2Committee [] bug2PropB1 (some bug2Tc0None))
+  let timed ← expectOk "Timeout without prepare" (authorizeTimeoutVote b2s0 [] bug2R0 none)
+  expectErr "Prepare after timeout" (authorizePrepareVote timed bug2Committee [] bug2PropA0 none)
+
+  -- 7. Compact consensus vote codec, pre-verification refusals (#579), activation gate & compact commit
+  IO.println "\n[7] Compact consensus vote sets: codec roundtrip, #579 refusals, activation gate & commit"
+  let root48 : List UInt8 := (List.range 48).map UInt8.ofNat
+  let badRoot48 : List UInt8 := (UInt8.ofNat 1) :: root48.drop 1
+  let sigMlDsa65 : List UInt8 := List.replicate SignatureScheme.mlDsa65.signatureLen (0x42 : UInt8)
+  let sigMlDsa87 : List UInt8 := List.replicate SignatureScheme.mlDsa87.signatureLen (0x43 : UInt8)
+  let sigSlh : List UInt8 := List.replicate SignatureScheme.slhDsaSha2_256s.signatureLen (0x44 : UInt8)
+  let cc4 : CompactCommittee := {
+    base := c4
+    committeeRoot := root48
+    voteScheme := .mlDsa65
+    compactVoteActivationHeight := some 5
+  }
+  let r5 : Round := ⟨5, 0⟩
+  -- leaderForView? [0, 1, 2, 3] 5 0 = 1
+  let prop5 : Proposal := {
+    round := r5, block := 777, validQc := none, tcId := none, proposer := 1
+  }
+  let prepSigned5 : List SignedVote := [
+    { vote := { round := r5, phase := .prepare, block := some 777, validator := 0 },
+      scheme := .mlDsa65, signature := sigMlDsa65 },
+    { vote := { round := r5, phase := .prepare, block := some 777, validator := 1 },
+      scheme := .mlDsa65, signature := sigMlDsa65 },
+    { vote := { round := r5, phase := .prepare, block := some 777, validator := 3 },
+      scheme := .mlDsa65, signature := sigMlDsa65 }
+  ]
+  let prepSet5 ← expectOk "packQcVotes(prepare, 3-of-4 ML-DSA-65)" (packQcVotes cc4 .prepare prepSigned5)
+  let prepBytes5 ← match prepSet5.encode with
+    | .ok bs => do IO.println s!"  [PASS] CompactVoteSet.encode ({bs.length} bytes)"; pure bs
+    | .error e => throw (IO.userError s!"[FAIL] CompactVoteSet.encode: {repr e}")
+  assertTrue "encoded length equals worked spec vector size (54 + 3*(5+3309) = 9996 bytes)"
+    (prepBytes5.length == 9996)
+  let prepDecoded5 ← match CompactVoteSet.decode prepBytes5 with
+    | .ok s => do IO.println "  [PASS] CompactVoteSet.decode"; pure s
+    | .error e => throw (IO.userError s!"[FAIL] CompactVoteSet.decode: {repr e}")
+  assertTrue "decode(encode(set)) == set" (prepDecoded5 == prepSet5)
+  let prepUnpacked5 ← expectOk "unpackQcVotes recovers original signed votes"
+    (unpackQcVotes cc4 r5 .prepare (some 777) prepDecoded5)
+  assertTrue "unpack(pack(votes)) == votes" (prepUnpacked5 == prepSigned5)
+  -- Pre-verification refusals (#579)
+  expectErr "wrong committee root refused before verification"
+    (cc4.checkCompact { prepSet5 with committeeRoot := badRoot48 } .prepare)
+  expectErr "wrong slot kind refused before verification"
+    (cc4.checkCompact prepSet5 .precommit)
+  expectErr "duplicate signer position refused before verification"
+    (cc4.checkCompact { prepSet5 with votes := [
+      { signerPosition := 0, scheme := .mlDsa65, signature := sigMlDsa65 },
+      { signerPosition := 0, scheme := .mlDsa65, signature := sigMlDsa65 },
+      { signerPosition := 3, scheme := .mlDsa65, signature := sigMlDsa65 }
+    ] } .prepare)
+  expectErr "out-of-bounds signer position refused before verification"
+    (cc4.checkCompact { prepSet5 with votes := [
+      { signerPosition := 0, scheme := .mlDsa65, signature := sigMlDsa65 },
+      { signerPosition := 1, scheme := .mlDsa65, signature := sigMlDsa65 },
+      { signerPosition := 4, scheme := .mlDsa65, signature := sigMlDsa65 }
+    ] } .prepare)
+  expectErr "mismatched scheme (ML-DSA-87 on ML-DSA-65 committee) refused"
+    (cc4.checkCompact { prepSet5 with votes := [
+      { signerPosition := 0, scheme := .mlDsa87, signature := sigMlDsa87 },
+      { signerPosition := 1, scheme := .mlDsa65, signature := sigMlDsa65 },
+      { signerPosition := 3, scheme := .mlDsa65, signature := sigMlDsa65 }
+    ] } .prepare)
+  expectErr "reserved SLH-DSA scheme tag refused on ML-DSA-65 committee"
+    (cc4.checkCompact { prepSet5 with votes := [
+      { signerPosition := 0, scheme := .slhDsaSha2_256s, signature := sigSlh },
+      { signerPosition := 1, scheme := .mlDsa65, signature := sigMlDsa65 },
+      { signerPosition := 3, scheme := .mlDsa65, signature := sigMlDsa65 }
+    ] } .prepare)
+  expectErr "below-quorum compact set refused"
+    (cc4.checkCompact { prepSet5 with votes := prepSet5.votes.take 2 } .prepare)
+  -- Height-gating & full compact commit
+  let preGateQc : HeightGatedQC := {
+    round := ⟨4, 0⟩, phase := .prepare, block := some 777,
+    votes := .compact prepSet5, certId := 5001
+  }
+  expectErr "compact QC rejected below activation height (h=4 < 5)"
+    (verifyHeightGatedQC cc4 preGateQc)
+  let postGateLegacyQc : HeightGatedQC := {
+    round := r5, phase := .prepare, block := some 777,
+    votes := .legacy (prepSigned5.map (·.vote)), certId := 5002
+  }
+  expectErr "legacy QC rejected at activation height (h=5 >= 5)"
+    (verifyHeightGatedQC cc4 postGateLegacyQc)
+  let pcSigned5 : List SignedVote := prepSigned5.map fun sv =>
+    { sv with vote := { sv.vote with phase := .precommit } }
+  let pcSet5 ← expectOk "packQcVotes(precommit, 3-of-4 ML-DSA-65)" (packQcVotes cc4 .precommit pcSigned5)
+  let propSigSet5 : CompactVoteSet := {
+    kind := .proposalSignature, committeeRoot := root48, committeeSize := 4,
+    votes := [{ signerPosition := 1, scheme := .mlDsa65, signature := sigMlDsa65 }]
+  }
+  let compactCommit5 : CompactCommit := {
+    proposal := prop5
+    proposalSigSet := propSigSet5
+    priorQcs := []
+    tc := none
+    prepareQc := { round := r5, phase := .prepare, block := some 777,
+                   votes := .compact prepSet5, certId := 5003 }
+    precommitQc := { round := r5, phase := .precommit, block := some 777,
+                     votes := .compact pcSet5, certId := 5004 }
+  }
+  let compactCommitted ← expectOk "verifyCompactCommit(height 5, block 777)"
+    (verifyCompactCommit cc4 [] compactCommit5)
+  assertTrue "compact committed block equals 777" (compactCommitted == 777)
 
   IO.println "\n=== ALL CHECKS PASSED ==="

@@ -259,8 +259,7 @@ fn qualify_yolo_four_validator_chain(fixture_json: &str) {
             view: None,
             timeout_certificate_file: None,
             skip_block_log_verify: false,
-        })
-        .unwrap();
+        })?;
         assert!(report.round_ok);
         assert_eq!(report.vote_count, 4);
         rounds.push(report);
@@ -280,10 +279,10 @@ fn qualify_yolo_four_validator_chain(fixture_json: &str) {
             accepted.push(receipts.iter().map(|r| r.accepted).collect::<Vec<_>>());
         }
         assert!(accepted.iter().all(|row| row == &accepted[0]));
-        accepted[0].clone()
+        Ok::<_, io::Error>(accepted[0].clone())
     };
     assert_eq!(
-        certify(1, BATCH_KIND_GOVERNANCE, governance_batch),
+        certify(1, BATCH_KIND_GOVERNANCE, governance_batch).unwrap(),
         vec![true]
     );
     let store = NodeStore::new(&primary);
@@ -334,6 +333,19 @@ fn qualify_yolo_four_validator_chain(fixture_json: &str) {
             ledger.account(&signer.address).unwrap().sequence + 1,
             operation,
         );
+        if matches!(height, 3 | 5) {
+            let governance = store.read_governance().unwrap();
+            let receipt = postfiat_execution::execute_asset_transaction_with_compatibility(
+                &genesis,
+                &mut ledger.clone(),
+                &transaction,
+                height,
+                asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
+            );
+            assert!(!receipt.accepted);
+            let expected = if height == 3 { "yolo_run_inactive" } else { "duplicate_yolo_receipt" };
+            assert_eq!(receipt.code, expected);
+        }
         if height == 4 {
             valid_tx_id = postfiat_execution::asset_transaction_tx_id(&transaction);
         }
@@ -345,12 +357,26 @@ fn qualify_yolo_four_validator_chain(fixture_json: &str) {
         )
         .unwrap()
         .batch;
-        let path = primary.join(format!("target-{height}.batch.json"));
+        let mut path = primary.join(format!("target-{height}.batch.json"));
         write_batch_file(&path, &batch).unwrap();
-        assert_eq!(
-            certify(height, BATCH_KIND_TRANSPARENT, path),
-            vec![height == 2 || height == 4]
-        );
+        // V1 refuses rejected SP1 submissions at proposal time. Advance
+        // those heights with a valid batch so all four stores still replay
+        // five certified rounds across activation and the duplicate attempt.
+        if matches!(height, 3 | 5) {
+            let error = certify(height, BATCH_KIND_TRANSPARENT, path.clone()).unwrap_err();
+            assert_eq!(error.to_string(), "cannot propose a rejected SP1 transaction");
+            assert_eq!(store.read_ledger().unwrap(), ledger);
+            path = primary.join(format!("transfer-{height}.batch.json"));
+            create_transfer_batch(BatchTransferOptions {
+                data_dir: primary.clone(),
+                key_file: None,
+                to: format!("pf{}", "b".repeat(40)),
+                amount: ACCOUNT_RESERVE,
+                batch_file: path.clone(),
+            })
+            .unwrap();
+        }
+        assert_eq!(certify(height, BATCH_KIND_TRANSPARENT, path).unwrap(), vec![true]);
     }
     let expected = store.read_ledger().unwrap();
     assert_eq!(expected.yolo_target_receipts.len(), 1);

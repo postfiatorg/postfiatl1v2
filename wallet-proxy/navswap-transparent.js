@@ -368,9 +368,20 @@ wss } = runtime;
         return text;
     }
 
-    function parseNavswapWalletAddress(value) {
-        const address = String(value || '').trim();
-        if (!/^pf[0-9a-f]{40}$/.test(address)) {
+    function parseNavswapWalletAddress(value, options = {}) {
+        if (typeof value !== 'string') {
+            const err = new Error('wallet_address must be a lowercase PostFiat account address');
+            err.code = 'invalid_navswap_wallet_address';
+            throw err;
+        }
+        const address = value.trim();
+        const rootAccountChain = options?.rootAccountChain ?? null;
+        const pattern = rootAccountChain === true
+            ? /^pf[0-9a-f]{64}$/
+            : rootAccountChain === false
+                ? /^pf[0-9a-f]{40}$/
+                : /^pf(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+        if (!pattern.test(address)) {
             const err = new Error('wallet_address must be a lowercase PostFiat account address');
             err.code = 'invalid_navswap_wallet_address';
             throw err;
@@ -3745,7 +3756,7 @@ wss } = runtime;
         }
     }
 
-    async function executeTransparentNavswapRun(body = {}, rpcRequest = rpcTcpRequest) {
+    async function executeTransparentNavswapRun(body = {}, rpcRequest = rpcTcpRequest, scope) {
         const route = navswapRouteFromBody(body);
         let quote;
         try {
@@ -3760,7 +3771,7 @@ wss } = runtime;
                 message: error.message || 'Transparent NAVSwap completion request is invalid.',
             };
         }
-        const run = createNavswapRun(route, body, quote);
+        const run = createNavswapRun(route, body, quote, scope);
         recordNavswapRunEvent(run, 'operator_completion_requested', 'Transparent NAVSwap operator completion requested.', {
             stage: quote.operator_completion?.stage || null,
             status: quote.operator_completion?.status || null,
@@ -4148,7 +4159,7 @@ wss } = runtime;
         }
     }
 
-    async function executePftlUniswapHandoffRun(body = {}, rpcRequest = rpcTcpRequest) {
+    async function executePftlUniswapHandoffRun(body = {}, rpcRequest = rpcTcpRequest, scope) {
         const route = navswapRouteFromBody(body);
         let quote;
         try {
@@ -4163,7 +4174,7 @@ wss } = runtime;
                 message: error.message || 'PFTL-Uniswap completion request is invalid.',
             };
         }
-        const run = createNavswapRun(route, body, quote);
+        const run = createNavswapRun(route, body, quote, scope);
         recordNavswapRunEvent(run, 'operator_completion_requested', 'PFTL-Uniswap controlled operator completion requested.', {
             stage: quote.operator_completion?.stage || null,
             trust_class: quote.operator_completion?.trust_class || 'CONTROLLED',

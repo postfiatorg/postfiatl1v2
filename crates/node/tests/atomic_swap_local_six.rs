@@ -1,6 +1,9 @@
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -208,6 +211,20 @@ fn activate_atomic_swaps_in_fresh_genesis(data_dir: &Path) {
         .expect("align initial chain tip with activated genesis");
 }
 
+// The qNAV and A666 proofs commit to the deployed genesis, including its activation heights.
+fn init_wan_devnet_2_rehearsal(data_dir: &Path) -> postfiat_types::Genesis {
+    postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
+        data_dir: data_dir.to_path_buf(),
+        node_id: "validator-0".to_string(),
+        genesis_file: Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/pfeth-reserve-replay/genesis.json"),
+    })
+    .expect("initialize the archived WAN devnet genesis");
+    NodeStore::new(data_dir)
+        .read_genesis()
+        .expect("read WAN devnet genesis")
+}
+
 fn activate_consensus_v2_in_fresh_genesis(data_dir: &Path) {
     let store = NodeStore::new(data_dir);
     let mut genesis = store.read_genesis().expect("read genesis");
@@ -254,23 +271,7 @@ fn split_validator_key(data_dir: &Path, validator: &str) -> PathBuf {
 }
 
 fn free_base_port() -> u16 {
-    for base in (31_000u16..60_000).step_by(32) {
-        let mut listeners = Vec::new();
-        let mut available = true;
-        for offset in 0..(VALIDATORS as u16 * 2) {
-            match TcpListener::bind(("127.0.0.1", base + offset)) {
-                Ok(listener) => listeners.push(listener),
-                Err(_) => {
-                    available = false;
-                    break;
-                }
-            }
-        }
-        if available {
-            return base;
-        }
-    }
-    panic!("no contiguous local port range available");
+    ports::free_base_port(2 * VALIDATORS as u16)
 }
 
 fn wait_for_file(path: &Path, timeout: Duration) {
@@ -771,6 +772,7 @@ fn bootstrap_fastswap_committee(harness: &Harness, data_dirs: &[PathBuf]) -> Fas
         .as_u64()
         .expect("committee bootstrap height");
     let payload = FastSwapGovernanceBootstrapPayloadV1 {
+        issuer_approvals: Vec::new(),
         committee: committee.clone(),
         asset_rules: Vec::new(),
         policies: Vec::new(),
@@ -1631,6 +1633,7 @@ fn finalize_nav_epoch(
         data_dir,
         issuer,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer_address.to_string(),
             submitter: issuer_address.to_string(),
             asset_id: asset_id.to_string(),
@@ -1966,6 +1969,8 @@ fn reject_dev_key_asset_finality(
     let quote =
         decode_asset_fee_quote_summary(&quote_response).expect("decode rejected asset quote");
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
         protocol_version: quote.protocol_version,
@@ -2117,6 +2122,8 @@ fn submit_dev_key_asset_finality_observed(
     let quote =
         decode_asset_fee_quote_summary(&quote_response).expect("decode dev-key asset quote");
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
         protocol_version: quote.protocol_version,
@@ -2219,6 +2226,7 @@ fn submit_faucet_transfer_finality(
     assert_eq!(quote.to, recipient, "{label} quote recipient");
     assert_eq!(quote.amount, amount, "{label} quote amount");
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
         protocol_version: quote.protocol_version,
@@ -2230,6 +2238,7 @@ fn submit_faucet_transfer_finality(
         amount: quote.amount,
         fee: quote.minimum_fee,
         sequence: quote.sequence,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&faucet.private_key_hex).expect("decode test faucet key");
     let signature =
@@ -2307,17 +2316,7 @@ fn provider_neutral_qnav_proof_finalizes_and_survives_six_validator_restart() {
 
     let mut harness = Harness::new();
     let seed_dir = harness.root.join("qnav-seed");
-    init(InitOptions {
-        data_dir: seed_dir.clone(),
-        chain_id: QNAV_CHAIN_ID.to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: VALIDATORS as u32,
-    })
-    .expect("initialize qNAV six-validator seed");
-    activate_consensus_v2_in_fresh_genesis(&seed_dir);
-    let qualified_genesis = NodeStore::new(&seed_dir)
-        .read_genesis()
-        .expect("read qNAV genesis");
+    let qualified_genesis = init_wan_devnet_2_rehearsal(&seed_dir);
     assert_eq!(
         genesis_hash(&qualified_genesis),
         "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9"
@@ -2450,6 +2449,7 @@ fn provider_neutral_qnav_proof_finalizes_and_survives_six_validator_restart() {
         &rpc_ports,
         &operator,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer_id.address.clone(),
             submitter: operator_id.address.clone(),
             asset_id: QNAV_ASSET_ID.to_string(),
@@ -3136,17 +3136,7 @@ fn a666_generate_pre_migration_network(inputs: &A666LifecycleInputs) -> A666Rehe
 
     let mut harness = Harness::new();
     let seed_dir = harness.root.join("a666-public-successor-seed");
-    init(InitOptions {
-        data_dir: seed_dir.clone(),
-        chain_id: A666_CHAIN_ID.to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: VALIDATORS as u32,
-    })
-    .expect("initialize exact A666 migration seed");
-    activate_consensus_v2_in_fresh_genesis(&seed_dir);
-    let qualified_genesis = NodeStore::new(&seed_dir)
-        .read_genesis()
-        .expect("read exact A666 genesis");
+    let qualified_genesis = init_wan_devnet_2_rehearsal(&seed_dir);
     assert_eq!(
         genesis_hash(&qualified_genesis),
         public_values.pftl_genesis_hash
@@ -3372,6 +3362,7 @@ fn a666_successor_lifecycle_from_network(
         &rpc_ports,
         &reserve_operator,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: A666_ISSUER.to_string(),
             submitter: A666_RESERVE_OPERATOR.to_string(),
             asset_id: A666_ASSET_ID.to_string(),
@@ -3649,6 +3640,7 @@ fn a666_successor_lifecycle_from_network(
         &rpc_ports,
         &pfusdc_issuer,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: pfusdc_issuer.address.clone(),
             submitter: pfusdc_issuer.address.clone(),
             asset_id: PFUSDC_ASSET_ID.to_string(),
@@ -3954,6 +3946,7 @@ fn a666_successor_lifecycle_from_network(
         &rpc_ports,
         &reserve_operator,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: A666_ISSUER.to_string(),
             submitter: A666_RESERVE_OPERATOR.to_string(),
             asset_id: A666_ASSET_ID.to_string(),
@@ -4202,6 +4195,7 @@ fn a666_successor_lifecycle_from_network(
                 consumed_height: consume_height,
                 finalized_height: consume_finalized_height,
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: ethereum_checkpoint_certificate(
                         &committee,
                         &harness.node(0),
@@ -4285,6 +4279,7 @@ fn a666_successor_lifecycle_from_network(
             burn_height: return_burn_height,
             finalized_height: return_finalized_height,
             external_event_proof: Some(EthereumExternalEventProofV1 {
+                inbound: None,
                 checkpoint_certificate: ethereum_checkpoint_certificate(
                     &committee,
                     &harness.node(0),

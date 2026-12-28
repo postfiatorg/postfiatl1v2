@@ -53,10 +53,11 @@ use postfiat_proofs::{
 };
 use postfiat_types::{
     Account, AssetDefinition, AssetOrchardAssetBalance, AtomicSwapAuthorization, AtomicSwapLeg,
-    BridgeState, BridgeWitnessAttestation, ConsensusV2Round, Escrow, EthereumReceiptProofV1,
-    FastAssetControlActionV1, FastAssetControlCommandV1, FastAssetIdV1, FastAssetRuleHashV1,
-    FastHolderPermitIdV1, FastHolderPermitV1, FastLaneCheckpointV1, FastLaneControlActionV1,
-    FastLaneDepositV1, FastLaneExitClaimV1, FastLaneExitIntentV1, FastObjectIdV1, FastObjectKeyV1,
+    BridgeState, BridgeWitnessAttestation, ConsensusV2Domain, ConsensusV2QcRef, ConsensusV2Round,
+    ConsensusV2SafetyState, Escrow, EthereumReceiptProofV1, FastAssetControlActionV1,
+    FastAssetControlCommandV1, FastAssetIdV1, FastAssetRuleHashV1, FastHolderPermitIdV1,
+    FastHolderPermitV1, FastLaneCheckpointV1, FastLaneControlActionV1, FastLaneDepositV1,
+    FastLaneExitClaimV1, FastLaneExitIntentV1, FastObjectIdV1, FastObjectKeyV1,
     FastPayRecoveryCommitteeV1, FastSwapAuthorizationV1, FastSwapCertificateV1,
     FastSwapChainDomainV1, FastSwapCommitteeDomainV1, FastSwapCommitteeRootV1, FastSwapDecisionV1,
     FastSwapEffectsDigestV1, FastSwapEffectsV1, FastSwapIntentV1, FastSwapOpaqueHashV1,
@@ -226,6 +227,7 @@ fn fuzz_transaction_codec(iterations: usize) -> Result<FuzzTargetReport, Box<dyn
     let key_pair = ml_dsa_65_keygen()?;
     let genesis = Genesis::new("postfiat-fuzz");
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -237,6 +239,7 @@ fn fuzz_transaction_codec(iterations: usize) -> Result<FuzzTargetReport, Box<dyn
         amount: 7,
         fee: MIN_TRANSFER_FEE,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let signature = ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes())?;
     let valid = SignedTransfer {
@@ -482,6 +485,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         terminal_tombstone: None,
     };
     let deposit = FastLaneDepositV1 {
+        everyday_intent: None,
         domain: signed.intent.domain.chain.clone(),
         source_address: signed.intent.party_0.owner_address.clone(),
         source_pubkey: signed.intent.party_0.owner_pubkey.clone(),
@@ -495,6 +499,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         nonce: [32; 32],
     };
     let exit_claim = FastLaneExitClaimV1 {
+        owner_address: None,
         exit_claim_id: postfiat_types::FastSwapExitClaimIdV1([33; 48]),
         committee: signed.intent.domain.clone(),
         owner_pubkey: signed.intent.party_0.owner_pubkey.clone(),
@@ -529,6 +534,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         redeemed_exit_claim_root: FastSwapOpaqueHashV1([39; 48]),
         drain_ready: false,
         fenced_policy_epochs: Vec::new(),
+        handoff: None,
     };
     let asset_control = SignedFastAssetControlCommandV1 {
         command: FastAssetControlCommandV1 {
@@ -544,6 +550,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         signature: vec![43; 64],
     };
     let mut holder_permit = FastHolderPermitV1 {
+        recovery_address: None,
         permit_id: FastHolderPermitIdV1::ZERO,
         asset_id: signed.intent.party_0.offered_asset_id,
         owner_pubkey: signed.intent.party_1.owner_pubkey.clone(),
@@ -712,6 +719,7 @@ fn signed_fuzz_fastswap() -> Result<SignedFastSwapIntentV1, Box<dyn Error>> {
         fee_burn_pft: 1,
     };
     let intent = FastSwapIntentV1 {
+        owner_authorities: None,
         domain: FastSwapCommitteeDomainV1 {
             chain: FastSwapChainDomainV1 {
                 chain_id: "postfiat-fuzz-fastswap".to_owned(),
@@ -780,6 +788,8 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
         expires_at_height: 100,
         swap_nonce: repeated_hex('2'),
         leg_0: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_0.clone(),
             recipient: owner_1.clone(),
             issuer: address_from_public_key(&issuer_0_key.public_key),
@@ -789,6 +799,8 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
             fee: 1_000,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_1.clone(),
             recipient: owner_0.clone(),
             issuer: address_from_public_key(&issuer_1_key.public_key),
@@ -804,12 +816,14 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
     let transaction = SignedAtomicSwapTransaction {
         unsigned,
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_0_key.public_key),
             signature_hex: bytes_to_hex(&signature_0),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_1_key.public_key),
@@ -914,6 +928,7 @@ fn signed_fuzz_transfer(
 ) -> Result<SignedTransfer, Box<dyn Error>> {
     let public_key_hex = bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -925,6 +940,7 @@ fn signed_fuzz_transfer(
         amount,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     let signature = ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes())?;
     Ok(SignedTransfer {
@@ -1073,6 +1089,7 @@ fn fuzz_owned_object_asset_invariants(
 
         let fresh_ledger = || {
             LedgerState::new(vec![Account {
+                root_authority: None,
                 address: "source".to_string(),
                 balance: 1_000,
                 sequence: 0,
@@ -1130,6 +1147,7 @@ fn fuzz_owned_object_asset_invariants(
         collision_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "same-id".to_string(),
                 version: 1,
                 owner_pubkey_hex: "existing-owner".to_string(),
@@ -1156,6 +1174,7 @@ fn fuzz_owned_object_asset_invariants(
         issued_unwrap_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "issued".to_string(),
                 version: 1,
                 owner_pubkey_hex: "owner".to_string(),
@@ -1173,6 +1192,7 @@ fn fuzz_owned_object_asset_invariants(
         report.assert_invariant(issued_unwrap_ledger == before);
 
         let mut credit_overflow_ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: "recipient".to_string(),
             balance: u64::MAX,
             sequence: 0,
@@ -1182,6 +1202,7 @@ fn fuzz_owned_object_asset_invariants(
         credit_overflow_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "native".to_string(),
                 version: 1,
                 owner_pubkey_hex: "owner".to_string(),
@@ -1256,6 +1277,7 @@ fn fuzz_owned_object_asset_invariants(
         certified_unwrap_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "issued-certified".to_string(),
                 version: 1,
                 owner_pubkey_hex: "owner".to_string(),
@@ -1316,6 +1338,7 @@ fn fuzz_pruned_external_lane(
         release_window_blocks: 2,
         release_cap_bps: 10_000,
         policy: postfiat_types::GenesisExternalLanePolicy {
+            settlement: None,
             chain_id: 8453,
             lock_contract_address: format!("0x{}", "1a".repeat(20)),
             token_address: format!("0x{}", "2b".repeat(20)),
@@ -1423,6 +1446,7 @@ fn fuzz_native_supply_invariants(iterations: usize) -> Result<FuzzTargetReport, 
             0,
         )?);
         ledger.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("native-owned-{iteration}"),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -1557,6 +1581,7 @@ fn fuzz_native_supply_invariants(iterations: usize) -> Result<FuzzTargetReport, 
 
         let mut issued = LedgerState::new(vec![Account::new("issued-exclusion", 1, None)]);
         issued.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("issued-owned-{iteration}"),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -1666,6 +1691,7 @@ fn fuzz_issued_supply_invariants(iterations: usize) -> Result<FuzzTargetReport, 
 
         let mut unsupported_owned = ledger.clone();
         unsupported_owned.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("issued-owned-{iteration}"),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -3120,6 +3146,7 @@ fn fuzz_nav_reserve_submit_operation(
     iterations: usize,
 ) -> Result<FuzzTargetReport, Box<dyn Error>> {
     let valid = NavReserveSubmitOperation {
+        source_provenance: Vec::new(),
         issuer: "pfissuer".to_string(),
         submitter: "pfsubmitter".to_string(),
         asset_id: "11".repeat(48),
@@ -3314,10 +3341,69 @@ fn fuzz_fastpay_recovery_committee_window(
     Ok(report)
 }
 
+// Sign once per view so increasing the corpus does not repeat ML-DSA work.
+fn consensus_prepare_qcs(
+    domain: &ConsensusV2Domain,
+    validators: &ConsensusV2ValidatorSet,
+    key: &MlDsa65KeyPair,
+    views: usize,
+) -> Result<(ConsensusV2QcGraph, Vec<ConsensusV2QcRef>), Box<dyn Error>> {
+    use postfiat_ordering_fast::{
+        certify_consensus_v2_votes, consensus_v2_block_ref, consensus_v2_vote_signing_bytes,
+        CONSENSUS_V2_VOTE_CONTEXT,
+    };
+    use postfiat_types::{
+        ConsensusV2Phase, ConsensusV2Signature, ConsensusV2Vote, CONSENSUS_V2_VOTE_SCHEMA,
+    };
+
+    let validator = &validators.validators[0];
+    let block =
+        consensus_v2_block_ref(domain, 1, "11".repeat(48), "22".repeat(48), "33".repeat(48))?;
+    let mut graph = ConsensusV2QcGraph::default();
+    let mut refs = Vec::with_capacity(views);
+    for view in 0..views {
+        let round = ConsensusV2Round {
+            height: 1,
+            view: view as u64,
+        };
+        let mut vote = ConsensusV2Vote {
+            schema: CONSENSUS_V2_VOTE_SCHEMA.into(),
+            domain: domain.clone(),
+            round,
+            phase: ConsensusV2Phase::Prepare,
+            block: Some(block.clone()),
+            validator: validator.validator_id.clone(),
+            signature: ConsensusV2Signature {
+                algorithm_id: ML_DSA_65_ALGORITHM.into(),
+                signer: validator.validator_id.clone(),
+                public_key_hex: validator.public_key_hex.clone(),
+                signature_hex: "00".into(),
+            },
+        };
+        vote.signature.signature_hex = bytes_to_hex(&ml_dsa_65_sign_with_context_seed(
+            &key.private_key,
+            &consensus_v2_vote_signing_bytes(&vote)?,
+            CONSENSUS_V2_VOTE_CONTEXT,
+            &[view as u8; 32],
+        )?);
+        let qc = certify_consensus_v2_votes(
+            domain,
+            validators,
+            round,
+            vote.phase,
+            vote.block.clone(),
+            vec![vote],
+        )?;
+        refs.push(graph.insert_verified(domain, validators, qc)?);
+    }
+    Ok((graph, refs))
+}
+
 fn fuzz_consensus_round_monotonicity(
     iterations: usize,
 ) -> Result<FuzzTargetReport, Box<dyn Error>> {
-    let key_pair = ml_dsa_65_keygen()?;
+    const VIEWS: usize = 32;
+    let key_pair = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[1; 32]);
     let validators = ConsensusV2ValidatorSet::try_new(vec![ConsensusV2Validator {
         validator_id: "validator-fuzz".to_string(),
         public_key_hex: bytes_to_hex(&key_pair.public_key),
@@ -3329,13 +3415,14 @@ fn fuzz_consensus_round_monotonicity(
         1,
         &validators,
     );
+    let (graph, prepare_qcs) = consensus_prepare_qcs(&domain, &validators, &key_pair, VIEWS)?;
     let mut report = FuzzTargetReport::new("consensus-round-monotonicity", iterations, iterations);
 
     for index in 0..iterations {
         let mut state = initial_consensus_v2_safety_state(&domain, 1)?;
-        let prepare_view = (index.wrapping_mul(17).wrapping_add(3) % 32) as u64;
-        let precommit_view = (index.wrapping_mul(29).wrapping_add(5) % 32) as u64;
-        let timeout_view = (index.wrapping_mul(43).wrapping_add(7) % 32) as u64;
+        let prepare_view = (index.wrapping_mul(17).wrapping_add(3) % VIEWS) as u64;
+        let precommit_view = (index.wrapping_mul(29).wrapping_add(5) % VIEWS) as u64;
+        let timeout_view = (index.wrapping_mul(43).wrapping_add(7) % VIEWS) as u64;
         if index & 1 != 0 {
             state.highest_prepare_round = Some(ConsensusV2Round {
                 height: 1,
@@ -3356,7 +3443,7 @@ fn fuzz_consensus_round_monotonicity(
         }
         let attempted = ConsensusV2Round {
             height: 1,
-            view: (index.wrapping_mul(61).wrapping_add(11) % 32) as u64,
+            view: (index.wrapping_mul(61).wrapping_add(11) % VIEWS) as u64,
         };
         let prior_rounds = [
             state.highest_prepare_round,
@@ -3371,18 +3458,36 @@ fn fuzz_consensus_round_monotonicity(
             .highest_timeout_round
             .is_none_or(|prior| prior < attempted);
         let expected_accept = cross_phase_ok && same_phase_ok;
-        let result = authorize_consensus_v2_timeout_vote(
-            &state,
-            &domain,
-            &validators,
-            attempted,
-            None,
-            &ConsensusV2QcGraph::default(),
-        );
+        let authorize = |state: &ConsensusV2SafetyState, high_qc: Option<&ConsensusV2QcRef>| {
+            authorize_consensus_v2_timeout_vote(
+                state,
+                &domain,
+                &validators,
+                attempted,
+                high_qc,
+                &graph,
+            )
+        };
+        if let Some(round) = state.highest_precommit_round {
+            // The precommit watermark alone rules out an omitted or older report.
+            report.assert_invariant(authorize(&state, None).is_err());
+            if let Some(older) = prepare_qcs[..round.view as usize].last() {
+                report.assert_invariant(authorize(&state, Some(older)).is_err());
+            }
+
+            // Supply the matching verified prepare QC to isolate round monotonicity.
+            let qc = &prepare_qcs[round.view as usize];
+            state.locked_qc = Some(qc.clone());
+            state.high_qc = Some(qc.clone());
+        }
+        let result = authorize(&state, state.high_qc.as_ref());
         report.record_parse(result.is_ok());
         report.assert_invariant(result.is_ok() == expected_accept);
         if let Ok(next) = result {
+            report.assert_invariant(next.locked_qc == state.locked_qc);
+            report.assert_invariant(next.high_qc == state.high_qc);
             report.assert_invariant(next.highest_timeout_round == Some(attempted));
+            report.assert_invariant(authorize(&next, next.high_qc.as_ref()).is_err());
             report.assert_invariant(next.highest_prepare_round == state.highest_prepare_round);
             report.assert_invariant(next.highest_precommit_round == state.highest_precommit_round);
         }

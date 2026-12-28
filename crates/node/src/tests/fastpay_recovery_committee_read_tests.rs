@@ -58,12 +58,13 @@ fn two_epoch_fixture(name: &str) -> (std::path::PathBuf, postfiat_types::LedgerS
     };
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
         activation_height: 10,
         max_validity_blocks: 20,
         max_recovery_blocks: 20,
     });
-    ledger.fastpay_recovery_committees = vec![committee(1, 10, 100, 1), committee(2, 101, 200, 11)];
+    ledger.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee(1, 10, 100, 1), committee(2, 101, 200, 11)]);
     store.write_ledger(&ledger).expect("write ledger");
     (data_dir, ledger)
 }

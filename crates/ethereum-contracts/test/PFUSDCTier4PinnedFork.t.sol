@@ -12,6 +12,7 @@ import {IArbitrumBridgeV1, PfUsdcIngressAnchorV1} from "../src/PfUsdcIngressAnch
 
 interface Tier4ForkVm {
     function createSelectFork(string calldata url, uint256 blockNumber) external returns (uint256);
+    function readFileBinary(string calldata path) external view returns (bytes memory);
     function envString(string calldata key) external returns (string memory);
 }
 
@@ -40,13 +41,24 @@ contract PFUSDCTier4PinnedForkTest {
     bytes32 private constant ANCHOR_RUNTIME_HASH = 0x3a5e3f49d40d340dd996975d29bb4a17669ab3a8f32f1dc1d0c13e1889825fc0;
     bytes32 private constant ROUTE_BINDING = 0xd072739d73648a6b3bf853ab284da9072584ad83605a16a66de4748b110b795c;
 
+    // Release bb2ea0595, built with this suite's solc 0.8.24 optimizer settings.
+    // Replay its creation code on the pinned fork, including all immutable
+    // substitutions, even as the development contracts gain new statements.
+    function _deployFrozen(string memory name, bytes memory args) private returns (address deployed) {
+        bytes memory code = bytes.concat(vm.readFileBinary(string.concat("test/fixtures/tier4-bb2ea0595/", name, ".bin")), args);
+        assembly {
+            deployed := create(0, add(code, 32), mload(code))
+        }
+        require(deployed != address(0), "frozen constructor failed");
+    }
+
     function testPinnedArbitrumSepoliaDependenciesAndFrozenRuntime() public {
         vm.createSelectFork(vm.envString("ARBITRUM_SEPOLIA_RPC_URL"), ARBITRUM_SEPOLIA_BLOCK);
         require(block.chainid == ARBITRUM_SEPOLIA_CHAIN_ID, "wrong Arbitrum Sepolia chain");
         require(TOKEN.codehash == TOKEN_RUNTIME_HASH, "canonical USDC runtime hash drift");
         require(SP1_VERIFIER.codehash == SP1_RUNTIME_HASH, "SP1 verifier runtime hash drift");
 
-        PFTLFinalityVerifierV1 verifier = new PFTLFinalityVerifierV1(
+        PFTLFinalityVerifierV1 verifier = PFTLFinalityVerifierV1(_deployFrozen("PFTLFinalityVerifierV1", abi.encode(
             PFTLFinalityVerifierV1.Config({
                 sp1Verifier: ISP1Verifier(SP1_VERIFIER),
                 programVKey: 0x00eaaf9372917c3edf9d6fdf70ff64ae08ba25e13cb1e2b2ab7b6e9585d50cd4,
@@ -66,21 +78,21 @@ contract PFUSDCTier4PinnedForkTest {
                 initialFinalizedHeight: 1,
                 initialCommitteeRootCommitment: 0xaaffb2ebf63f1201c65bef3f71537474225cedafdd30dfe0f3a2bfe5887bdc11
             })
-        );
+        )));
         require(address(verifier).codehash == FINALITY_RUNTIME_HASH, "finality verifier runtime hash drift");
         require(
             verifier.programVKey() == 0x00eaaf9372917c3edf9d6fdf70ff64ae08ba25e13cb1e2b2ab7b6e9585d50cd4,
             "vkey readback drift"
         );
 
-        ERC20BridgeVaultV2 vault = new ERC20BridgeVaultV2(
+        ERC20BridgeVaultV2 vault = ERC20BridgeVaultV2(_deployFrozen("ERC20BridgeVaultV2", abi.encode(
             IERC20BridgeTokenV2(TOKEN),
             IPFTLFinalityVerifierV1(address(verifier)),
             TOKEN_RUNTIME_HASH,
             IArbSysPfUsdcV1(ARB_SYS),
             FROZEN_ANCHOR,
             FROZEN_OWNER
-        );
+        )));
         require(address(vault).codehash == VAULT_RUNTIME_HASH, "vault runtime hash drift");
         require(address(vault.token()) == TOKEN, "vault token readback drift");
         require(vault.ingressAnchor() == FROZEN_ANCHOR, "vault anchor readback drift");
@@ -92,9 +104,9 @@ contract PFUSDCTier4PinnedForkTest {
         require(block.chainid == ETHEREUM_SEPOLIA_CHAIN_ID, "wrong Ethereum Sepolia chain");
         require(ETHEREUM_BRIDGE.codehash == ETHEREUM_BRIDGE_RUNTIME_HASH, "Arbitrum bridge runtime hash drift");
 
-        PfUsdcIngressAnchorV1 anchor = new PfUsdcIngressAnchorV1(
+        PfUsdcIngressAnchorV1 anchor = PfUsdcIngressAnchorV1(_deployFrozen("PfUsdcIngressAnchorV1", abi.encode(
             IArbitrumBridgeV1(ETHEREUM_BRIDGE), FROZEN_VAULT, TOKEN, ARBITRUM_SEPOLIA_CHAIN_ID, ROUTE_BINDING
-        );
+        )));
         require(address(anchor).codehash == ANCHOR_RUNTIME_HASH, "ingress anchor runtime hash drift");
         require(anchor.l2Vault() == FROZEN_VAULT, "anchor vault readback drift");
         require(anchor.l2Token() == TOKEN, "anchor token readback drift");

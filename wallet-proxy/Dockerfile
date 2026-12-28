@@ -17,3 +17,7 @@ USER node
 
 EXPOSE 8080
 CMD ["node", "server.js"]
+
+# Compact FastPay recovery uses the matching wallet WASM build. At runtime
+# mount the repository's wallet-extension at /wallet-extension read-only
+# (including package.json for ESM and wasm/). See payment-latency-v1.md W4.

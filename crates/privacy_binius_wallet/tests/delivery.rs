@@ -35,8 +35,19 @@ fn independent_delivery_cases() {
     assert!(wallet.try_scan_output(&coin, &false_opening).is_none());
     assert!(wallet.try_scan_output(&coin, &corrupt).is_none());
     assert!(wrong.try_scan_output(&coin, &valid).is_none());
-    let bytes = [coin.as_slice(), &valid, &false_opening].concat();
-    assert!(include_bytes!("../vectors/delivery.bin").as_slice() == bytes);
+    let legacy = include_bytes!("../vectors/delivery.bin");
+    assert_eq!(coin, legacy[..48]);
+    assert_eq!(
+        wallet.try_scan_output(&coin, legacy[48..1718].try_into().unwrap()),
+        Some((123, [7; 78]))
+    );
+    assert!(wallet
+        .try_scan_output(&coin, legacy[1718..].try_into().unwrap())
+        .is_none());
+    let mut repeated = ChaCha20Rng::from_seed([18; 32]);
+    let fresh =
+        seal_stealth_envelope(&wallet.ek_bytes, &coin, 123, &[7; 78], &mut repeated).unwrap();
+    assert_ne!(&valid[..1568], &fresh[..1568]);
 }
 
 #[test]
@@ -62,4 +73,15 @@ fn scan_a_page_of_nonmatching_outputs_on_one_key() {
         "4096 nonmatching output trials, 1 key, {time:.6} s, {:.0} outputs/s",
         4096.0 / time
     );
+}
+
+#[test]
+fn counter_kdf_vector() {
+    use pft_binius_shielded::payment::derive_aead_key_nonce;
+    let (key, nonce) = derive_aead_key_nonce(&[1; 32], &[2; 1568], &[3; 1568], &[4; 48]);
+    assert_eq!(
+        hex::encode(key),
+        "a8543ae105dbcc9df4c022271c11b7b6dcdf5fe9b3386e9c83dc7c9d6edf26d4"
+    );
+    assert_eq!(hex::encode(nonce), "7a334a0a93cdf72e6cc7ba7a");
 }

@@ -10,6 +10,8 @@ mod b23_signing_tests;
 pub mod identity_signing;
 pub mod nft_signing;
 pub mod pillar78_builders;
+#[cfg(feature = "new-devnet-accounts")]
+pub mod root_account_signing;
 pub mod unified_kdf;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod w3_signing_tests;
@@ -20,14 +22,11 @@ use postfiat_rpc_sdk::{
     wallet_backup_from_master_seed, wallet_fastpay_transfer_certificate_digest_v3,
     wallet_fastpay_transfer_lock_id_v1, wallet_fastpay_unwrap_certificate_digest_v3,
     wallet_fastpay_unwrap_lock_id_v1, wallet_identity_from_backup,
-    wallet_sign_asset_transaction_from_fields, wallet_sign_asset_transaction_from_quote,
-    wallet_sign_escrow_transaction_from_fields, wallet_sign_escrow_transaction_from_quote,
     wallet_sign_owned_deposit as sdk_wallet_sign_owned_deposit,
     wallet_sign_owned_transfer_order_v3, wallet_sign_owned_unwrap_order_v3,
     wallet_sign_payment_v2_from_fields, wallet_sign_transfer_from_fields,
     wallet_verify_fastpay_apply_ack_v1, RpcRequest, RpcResponse, TransferFeeQuoteSummary,
-    WalletBackupFile, WalletSignAssetTransactionFields, WalletSignEscrowTransactionFields,
-    WalletSignPaymentV2Fields, WalletSignTransferFields,
+    WalletBackupFile, WalletSignPaymentV2Fields, WalletSignTransferFields,
 };
 use postfiat_types::{
     FastPayApplyAckV1, FastPayRecoveryCapabilitiesV1, OwnedCertificateDomain, OwnedDepositV1,
@@ -40,6 +39,22 @@ use zeroize::Zeroizing;
 const PFTL_SWAP_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.intent.v1";
 const PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.signed_intent.v1";
 const PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1: &[u8] = b"postfiat.pftl_swap.intent.v1";
+
+fn check_wallet_fee(fee: u64) -> Result<(), String> {
+    postfiat_rpc_sdk::WalletFeeLimit::default()
+        .check(fee)
+        .map_err(|error| error.to_string())
+}
+
+fn check_quoted_wallet_fee(response: &RpcResponse) -> Result<(), String> {
+    let fee = response
+        .result
+        .as_ref()
+        .and_then(|result| result.get("minimum_fee"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("Missing or invalid minimum_fee")?;
+    check_wallet_fee(fee)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +127,7 @@ fn browser_pftl_swap_lower_hex(value: &str, len: usize) -> bool {
 
 impl BrowserPftlSwapIntentV1 {
     fn validate(&self, backup: &WalletBackupFile, wallet_address: &str) -> Result<(), String> {
+        check_wallet_fee(self.maximum_fee_atoms)?;
         let valid = self.schema == PFTL_SWAP_INTENT_SCHEMA_V1
             && self.chain_id == backup.chain_id
             && browser_pftl_swap_bounded_id(&self.chain_id)
@@ -255,16 +271,18 @@ pub fn wallet_prepare_pftl_uniswap_mint_packet(
 #[wasm_bindgen]
 pub fn wallet_keygen(
     chain_id: &str,
-    master_seed_hex: &str,
+    master_seed_hex: String,
     account_index: u32,
 ) -> Result<JsValue, JsValue> {
-    let backup = wallet_backup_from_master_seed(chain_id, master_seed_hex, account_index)
+    let master_seed_hex = Zeroizing::new(master_seed_hex);
+    let backup = wallet_backup_from_master_seed(chain_id, &master_seed_hex, account_index)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     let identity =
         wallet_identity_from_backup(&backup).map_err(|e| JsValue::from_str(&e.to_string()))?;
 
-    let backup_json =
-        serde_json::to_string(&backup).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let backup_json = Zeroizing::new(
+        serde_json::to_string(&backup).map_err(|e| JsValue::from_str(&e.to_string()))?,
+    );
 
     let result = js_sys::Object::new();
     js_sys::Reflect::set(&result, &"address".into(), &identity.address.clone().into())
@@ -275,8 +293,12 @@ pub fn wallet_keygen(
         &identity.public_key_hex.clone().into(),
     )
     .map_err(|_| JsValue::from_str("reflect set failed"))?;
-    js_sys::Reflect::set(&result, &"backup_json".into(), &backup_json.into())
-        .map_err(|_| JsValue::from_str("reflect set failed"))?;
+    js_sys::Reflect::set(
+        &result,
+        &"backup_json".into(),
+        &JsValue::from_str(&backup_json),
+    )
+    .map_err(|_| JsValue::from_str("reflect set failed"))?;
     Ok(result.into())
 }
 
@@ -284,10 +306,11 @@ pub fn wallet_keygen(
 #[wasm_bindgen]
 pub fn wallet_address_from_seed(
     chain_id: &str,
-    master_seed_hex: &str,
+    master_seed_hex: String,
     account_index: u32,
 ) -> Result<String, JsValue> {
-    let backup = wallet_backup_from_master_seed(chain_id, master_seed_hex, account_index)
+    let master_seed_hex = Zeroizing::new(master_seed_hex);
+    let backup = wallet_backup_from_master_seed(chain_id, &master_seed_hex, account_index)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     let identity =
         wallet_identity_from_backup(&backup).map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -340,16 +363,17 @@ pub fn wallet_sign_pftl_swap_intent(
 /// Returns: SignedTransfer as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_transfer(
-    backup_json: &str,
+    backup_json: String,
     quote_json: Option<String>,
     intent_json: Option<String>,
 ) -> Result<JsValue, JsValue> {
+    let backup_json = Zeroizing::new(backup_json);
     let (Some(quote_json), Some(intent_json)) = (quote_json, intent_json) else {
         return Err(JsValue::from_str(
             "transfer quote and intent must be valid JSON",
         ));
     };
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
+    let backup: WalletBackupFile = serde_json::from_str(&backup_json)
         .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
     let quote: TransferFeeQuoteSummary = serde_json::from_str(&quote_json).map_err(|e| {
         JsValue::from_str(&format!(
@@ -369,6 +393,7 @@ pub fn wallet_sign_transfer(
             "transfer quote does not match the reviewed sender, recipient, and amount",
         ));
     }
+    check_wallet_fee(quote.minimum_fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_transfer_from_fields(
         &backup,
         WalletSignTransferFields {
@@ -393,14 +418,14 @@ pub fn wallet_sign_transfer(
 /// Returns: SignedTransfer as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_transfer_fields(
-    backup_json: &str,
+    backup_json: String,
     fields_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
+    let backup = parse_browser_backup(backup_json)?;
     let fields: WalletSignTransferFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_transfer_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -413,12 +438,12 @@ pub fn wallet_sign_transfer_fields(
 /// fields_json: WalletSignPaymentV2Fields as JSON string
 /// Returns: SignedPaymentV2 as JS object
 #[wasm_bindgen]
-pub fn wallet_sign_payment_v2(backup_json: &str, fields_json: &str) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
+pub fn wallet_sign_payment_v2(backup_json: String, fields_json: &str) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
     let fields: WalletSignPaymentV2Fields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_payment_v2_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -429,11 +454,10 @@ pub fn wallet_sign_payment_v2(backup_json: &str, fields_json: &str) -> Result<Js
 /// transaction. The wallet backup never crosses the browser boundary.
 #[wasm_bindgen]
 pub fn wallet_sign_owned_deposit(
-    backup_json: &str,
+    backup_json: String,
     deposit_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
+    let backup = parse_browser_backup(backup_json)?;
     let deposit: OwnedDepositV1 = serde_json::from_str(deposit_json)
         .map_err(|e| JsValue::from_str(&format!("owned deposit parse: {e}")))?;
     let transaction = sdk_wallet_sign_owned_deposit(&backup, deposit)
@@ -441,24 +465,22 @@ pub fn wallet_sign_owned_deposit(
     to_json_js_value(&transaction)
 }
 
-/// Sign an asset transaction using a fee quote from the RPC server.
+/// Sign an asset transaction using a fee quote from the RPC server, only when
+/// the quote matches the `asset_fee_quote` request the caller sent.
 ///
 /// backup_json: WalletBackupFile as JSON string
 /// quote_json: raw RPC response JSON string containing AssetFeeQuoteSummary
+/// request_json: the asset_fee_quote RPC request the caller sent, as a JSON string
 /// Returns: SignedAssetTransaction as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_asset_transaction(
-    backup_json: &str,
+    backup_json: String,
     quote_json: &str,
+    request_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
-    let quote_response: RpcResponse = serde_json::from_str(quote_json)
-        .map_err(|e| JsValue::from_str(&format!("quote parse: {e}")))?;
-
-    let signed = wallet_sign_asset_transaction_from_quote(&backup, &quote_response)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-
+    let backup_json = Zeroizing::new(backup_json);
+    let signed = b23_signing::sign_asset_quote_for_browser(&backup_json, quote_json, request_json)
+        .map_err(|error| js_sys::Error::new(&error))?;
     to_json_js_value(&signed)
 }
 
@@ -469,38 +491,31 @@ pub fn wallet_sign_asset_transaction(
 /// Returns: SignedAssetTransaction as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_asset_transaction_fields(
-    backup_json: &str,
+    backup_json: String,
     fields_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
-    let fields: WalletSignAssetTransactionFields = serde_json::from_str(fields_json)
-        .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
-
-    let signed = wallet_sign_asset_transaction_from_fields(&backup, fields)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-
+    let backup = parse_browser_backup(backup_json)?;
+    let signed = b23_signing::sign_asset_fields_for_browser(&backup, fields_json)
+        .map_err(|error| js_sys::Error::new(&error))?;
     to_json_js_value(&signed)
 }
 
-/// Sign an escrow transaction using a fee quote from the RPC server.
+/// Sign an escrow transaction using a fee quote from the RPC server, only when
+/// the quote matches the `escrow_fee_quote` request the caller sent.
 ///
 /// backup_json: WalletBackupFile as JSON string
 /// quote_json: raw RPC response JSON string containing EscrowFeeQuoteSummary
+/// request_json: the escrow_fee_quote RPC request the caller sent, as a JSON string
 /// Returns: SignedEscrowTransaction as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_escrow_transaction(
-    backup_json: &str,
+    backup_json: String,
     quote_json: &str,
+    request_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
-    let quote_response: RpcResponse = serde_json::from_str(quote_json)
-        .map_err(|e| JsValue::from_str(&format!("quote parse: {e}")))?;
-
-    let signed = wallet_sign_escrow_transaction_from_quote(&backup, &quote_response)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-
+    let backup_json = Zeroizing::new(backup_json);
+    let signed = b23_signing::sign_escrow_quote_for_browser(&backup_json, quote_json, request_json)
+        .map_err(|error| js_sys::Error::new(&error))?;
     to_json_js_value(&signed)
 }
 
@@ -511,17 +526,12 @@ pub fn wallet_sign_escrow_transaction(
 /// Returns: SignedEscrowTransaction as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_escrow_transaction_fields(
-    backup_json: &str,
+    backup_json: String,
     fields_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
-    let fields: WalletSignEscrowTransactionFields = serde_json::from_str(fields_json)
-        .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
-
-    let signed = wallet_sign_escrow_transaction_from_fields(&backup, fields)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-
+    let backup = parse_browser_backup(backup_json)?;
+    let signed = b23_signing::sign_escrow_fields_for_browser(&backup, fields_json)
+        .map_err(|error| js_sys::Error::new(&error))?;
     to_json_js_value(&signed)
 }
 
@@ -537,12 +547,14 @@ pub fn wallet_sign_escrow_transaction_fields(
 /// Returns: SignedOfferTransaction as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_offer_transaction(
-    backup_json: &str,
+    backup_json: String,
     quote_json: &str,
     request_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let envelope = b23_signing::sign_offer_quote_for_browser(backup_json, quote_json, request_json)
-        .map_err(|error| JsValue::from_str(&error))?;
+    let backup_json = Zeroizing::new(backup_json);
+    let envelope =
+        b23_signing::sign_offer_quote_for_browser(&backup_json, quote_json, request_json)
+            .map_err(|error| js_sys::Error::new(&error))?;
     to_json_js_value(&envelope)
 }
 
@@ -553,13 +565,12 @@ pub fn wallet_sign_offer_transaction(
 /// Returns: SignedOfferTransaction as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_offer_transaction_fields(
-    backup_json: &str,
+    backup_json: String,
     fields_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
+    let backup = parse_browser_backup(backup_json)?;
     let envelope = b23_signing::sign_offer_fields_for_browser(&backup, fields_json)
-        .map_err(|e| JsValue::from_str(&e))?;
+        .map_err(|e| js_sys::Error::new(&e))?;
     to_json_js_value(&envelope)
 }
 
@@ -569,11 +580,14 @@ pub fn wallet_sign_offer_transaction_fields(
 /// order_json: OwnedTransferOrder as JSON string
 /// Returns: JS object { owner_pubkey_hex, owner_signature_hex, order }
 #[wasm_bindgen]
-pub fn wallet_sign_owned_transfer(backup_json: &str, order_json: &str) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
+pub fn wallet_sign_owned_transfer(
+    backup_json: String,
+    order_json: &str,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
     let order: OwnedTransferOrder = serde_json::from_str(order_json)
         .map_err(|e| JsValue::from_str(&format!("order parse: {e}")))?;
+    check_wallet_fee(order.fee).map_err(|error| js_sys::Error::new(&error))?;
     validate_owned_certificate_domain_for_wallet(&backup, &order.domain)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -619,11 +633,11 @@ pub fn wallet_sign_owned_transfer(backup_json: &str, order_json: &str) -> Result
 /// order_json: OwnedUnwrapOrder as JSON string
 /// Returns: JS object { owner_pubkey_hex, owner_signature_hex, order }
 #[wasm_bindgen]
-pub fn wallet_sign_owned_unwrap(backup_json: &str, order_json: &str) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
+pub fn wallet_sign_owned_unwrap(backup_json: String, order_json: &str) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
     let order: OwnedUnwrapOrder = serde_json::from_str(order_json)
         .map_err(|e| JsValue::from_str(&format!("order parse: {e}")))?;
+    check_wallet_fee(order.fee).map_err(|error| js_sys::Error::new(&error))?;
     validate_owned_certificate_domain_for_wallet(&backup, &order.domain)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -656,16 +670,45 @@ pub fn wallet_sign_owned_unwrap(backup_json: &str, order_json: &str) -> Result<J
     Ok(result.into())
 }
 
+/// Identify the locally signed envelope using the node's canonical transaction ID.
+#[wasm_bindgen]
+pub fn wallet_transaction_id(kind: &str, signed_json: &str) -> Result<String, JsValue> {
+    let id = match kind {
+        "transfer" => {
+            serde_json::from_str(signed_json).map(|tx| postfiat_execution::transfer_tx_id(&tx))
+        }
+        "payment_v2" => {
+            serde_json::from_str(signed_json).map(|tx| postfiat_execution::payment_v2_tx_id(&tx))
+        }
+        "asset" => serde_json::from_str(signed_json)
+            .map(|tx| postfiat_execution::asset_transaction_tx_id(&tx)),
+        "escrow" => serde_json::from_str(signed_json)
+            .map(|tx| postfiat_execution::escrow_transaction_tx_id(&tx)),
+        "offer" => serde_json::from_str(signed_json)
+            .map(|tx| postfiat_execution::offer_transaction_tx_id(&tx)),
+        "fastlane_primary" => {
+            let tx: postfiat_types::FastLanePrimaryTransactionV1 =
+                serde_json::from_str(signed_json)
+                    .map_err(|_| js_sys::Error::new("Invalid FastLane transaction"))?;
+            return tx
+                .tx_id()
+                .map(|id| bytes_to_hex(&id.0))
+                .map_err(|_| js_sys::Error::new("Invalid FastLane transaction ID").into());
+        }
+        _ => return Err(js_sys::Error::new("Unknown signed transaction kind").into()),
+    };
+    id.map_err(|_| js_sys::Error::new("Invalid signed transaction").into())
+}
+
 /// Sign a recovery-safe FastPay v3 transfer against the exact live capability
 /// returned by `owned_recovery_capabilities`.
 #[wasm_bindgen]
 pub fn wallet_sign_owned_transfer_v3(
-    backup_json: &str,
+    backup_json: String,
     order_json: &str,
     capabilities_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|error| JsValue::from_str(&format!("backup parse: {error}")))?;
+    let backup = parse_browser_backup(backup_json)?;
     let order: OwnedTransferOrderV3 = serde_json::from_str(order_json)
         .map_err(|error| JsValue::from_str(&format!("FastPay v3 order parse: {error}")))?;
     let capabilities: FastPayRecoveryCapabilitiesV1 = serde_json::from_str(capabilities_json)
@@ -678,12 +721,11 @@ pub fn wallet_sign_owned_transfer_v3(
 /// Sign a recovery-safe FastPay v3 unwrap against the exact live capability.
 #[wasm_bindgen]
 pub fn wallet_sign_owned_unwrap_v3(
-    backup_json: &str,
+    backup_json: String,
     order_json: &str,
     capabilities_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|error| JsValue::from_str(&format!("backup parse: {error}")))?;
+    let backup = parse_browser_backup(backup_json)?;
     let order: OwnedUnwrapOrderV3 = serde_json::from_str(order_json)
         .map_err(|error| JsValue::from_str(&format!("FastPay v3 unwrap parse: {error}")))?;
     let capabilities: FastPayRecoveryCapabilitiesV1 = serde_json::from_str(capabilities_json)
@@ -737,6 +779,66 @@ pub fn wallet_verify_fastpay_apply_ack(
     wallet_verify_fastpay_apply_ack_v1(&acknowledgement, validator_public_key_hex)
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
     Ok(true)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn wallet_build_fastpay_recovery_filing_inner(
+    committee_json: &str,
+    transaction_json: &str,
+    compact: Option<bool>,
+) -> Result<String, String> {
+    let committee = serde_json::from_str(committee_json).map_err(|e| e.to_string())?;
+    let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
+        serde_json::from_str(transaction_json).map_err(|e| e.to_string())?;
+    let filing = postfiat_rpc_sdk::build_fastpay_recovery_filing_in_form(
+        &committee,
+        transaction.operation,
+        compact.unwrap_or(false),
+    )?;
+    serde_json::to_string(&filing).map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn wallet_build_fastpay_recovery_confirmation_inner(
+    transaction_json: &str,
+    compact: Option<bool>,
+) -> Result<String, String> {
+    let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
+        serde_json::from_str(transaction_json).map_err(|e| e.to_string())?;
+    let filing = postfiat_rpc_sdk::build_fastpay_recovery_confirmation_in_form(
+        transaction.operation,
+        compact.unwrap_or(false),
+    )?;
+    serde_json::to_string(&filing).map_err(|e| e.to_string())
+}
+
+/// Verify collected witnesses and serialize the quorum filing before submission.
+/// `compact` selects compact tags 9/10 (`true`, from
+/// `fastpay_compact_recovery_activation_height`) or legacy tags 6/7 (`false`,
+/// before activation or when unset). Defaults to `false` when omitted so
+/// callers that do not supply activation status never emit compact tags on
+/// pre-activation chains.
+#[cfg(feature = "new-devnet-accounts")]
+#[wasm_bindgen]
+pub fn wallet_build_fastpay_recovery_filing(
+    committee_json: &str,
+    transaction_json: &str,
+    compact: Option<bool>,
+) -> Result<String, JsValue> {
+    wallet_build_fastpay_recovery_filing_inner(committee_json, transaction_json, compact)
+        .map_err(|error| JsValue::from_str(&error))
+}
+
+/// Serialize a witness-free FastPay recovery confirmation decision in compact
+/// (tag 10, `compact = true`) or legacy (tag 7, `compact = false`) form.
+#[cfg(feature = "new-devnet-accounts")]
+#[wasm_bindgen]
+pub fn wallet_build_fastpay_recovery_confirmation(
+    transaction_json: &str,
+    compact: Option<bool>,
+) -> Result<String, JsValue> {
+    wallet_build_fastpay_recovery_confirmation_inner(transaction_json, compact)
+        .map_err(|error| JsValue::from_str(&error))
 }
 
 /// Canonical, domain-separated signing bytes for an owned-transfer order.
@@ -1024,14 +1126,15 @@ pub fn parse_rpc_response(response_json: &str) -> Result<JsValue, JsValue> {
     Ok(result.into())
 }
 
-/// Generate a random 32-byte master seed (64 hex chars).
+/// Generate a checksummed recovery code for a random 32-byte master seed.
 ///
 /// Uses getrandom with the `js` feature for browser-compatible randomness.
 #[wasm_bindgen]
-pub fn random_master_seed() -> Result<String, JsValue> {
-    let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).map_err(|e| JsValue::from_str(&format!("random: {e}")))?;
-    Ok(bytes_to_hex(&seed))
+pub fn random_master_seed() -> Result<js_sys::JsString, JsValue> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(seed.as_mut()).map_err(|e| JsValue::from_str(&format!("random: {e}")))?;
+    let hex = postfiat_rpc_sdk::recovery_code(&seed);
+    Ok(js_sys::JsString::from(hex.as_str()))
 }
 
 // Simple incrementing counter for request IDs
@@ -1041,12 +1144,34 @@ fn counter() -> u64 {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-fn pq_network(chain: &str, genesis_hex: &str) -> Result<Vec<u8>, JsError> {
+fn pq_network_inner(chain: &str, genesis_hex: &str) -> Result<Vec<u8>, &'static str> {
     let genesis = postfiat_crypto_provider::hex_to_bytes(genesis_hex)
         .ok()
         .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| JsError::new("invalid genesis"))?;
-    postfiat_types::pq_address::network_frame(chain, &genesis).map_err(JsError::new)
+        .ok_or("invalid genesis")?;
+    postfiat_types::pq_address::network_frame(chain, &genesis)
+}
+
+fn pq_encode_address_inner(
+    chain: &str,
+    genesis_hex: &str,
+    owner: &[u8],
+    kem: &[u8],
+) -> Result<String, &'static str> {
+    postfiat_types::pq_address::encode(
+        &pq_network_inner(chain, genesis_hex)?,
+        owner.try_into().map_err(|_| "invalid owner commitment")?,
+        kem.try_into().map_err(|_| "invalid encapsulation key")?,
+    )
+}
+
+fn pq_check_address_inner(
+    chain: &str,
+    genesis_hex: &str,
+    address: &str,
+) -> Result<(), &'static str> {
+    postfiat_types::pq_address::decode(&pq_network_inner(chain, genesis_hex)?, address)?;
+    Ok(())
 }
 
 /// Encode only the recipient's public owner commitment and ML-KEM encapsulation key.
@@ -1057,22 +1182,13 @@ pub fn pq_encode_address(
     owner: &[u8],
     kem: &[u8],
 ) -> Result<String, JsError> {
-    Ok(postfiat_types::pq_address::encode(
-        &pq_network(chain, genesis_hex)?,
-        owner
-            .try_into()
-            .map_err(|_| JsError::new("invalid owner commitment"))?,
-        kem.try_into()
-            .map_err(|_| JsError::new("invalid encapsulation key"))?,
-    ))
+    pq_encode_address_inner(chain, genesis_hex, owner, kem).map_err(JsError::new)
 }
 
 /// Check the public checksum and network before asking the native prover to pay.
 #[wasm_bindgen]
 pub fn pq_check_address(chain: &str, genesis_hex: &str, address: &str) -> Result<(), JsError> {
-    postfiat_types::pq_address::decode(&pq_network(chain, genesis_hex)?, address)
-        .map_err(JsError::new)?;
-    Ok(())
+    pq_check_address_inner(chain, genesis_hex, address).map_err(JsError::new)
 }
 
 /// Decode the same canonical payment as a validator. Amount strings preserve all u64 bits.
@@ -1117,7 +1233,7 @@ fn parse_browser_backup(backup_json: String) -> Result<WalletBackupFile, JsValue
 
 // --- Unified v2 BIP-39 KDF ---
 
-/// Derive a public-only unified KDF preview from NFKD-normalized BIP-39 inputs.
+/// Derive a public-only unified KDF preview from BIP-39 inputs normalized internally to NFKD.
 /// Zero secret material crosses the WASM boundary.
 #[wasm_bindgen]
 pub fn wallet_bip39_derive_public_preview(
@@ -1144,7 +1260,7 @@ pub fn wallet_bip39_derive_public_preview(
 }
 
 /// Derive a local browser wallet initialization payload (ML-DSA backup + v2 Nostr identity)
-/// from NFKD-normalized BIP-39 inputs.
+/// from BIP-39 inputs normalized internally to NFKD.
 #[wasm_bindgen]
 pub fn wallet_bip39_derive_wallet_init(
     mnemonic_nfkd: String,
@@ -1201,6 +1317,23 @@ pub fn wallet_encode_npub(xonly_pubkey_hex: &str) -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn wallet_decode_npub(npub: &str) -> Result<String, JsValue> {
     unified_kdf::decode_npub(npub).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Derive the canonical Contract C1 §4.3 32-byte X-Wing message-key seed (64 lowercase hex)
+/// from 32-byte master entropy hex using `HKDF-SHA256(salt = chain_id, info = "postfiat-l1-v2/message-key/v1")`.
+#[wasm_bindgen]
+pub fn wallet_derive_c1_message_key_seed(
+    master_entropy_hex: String,
+    chain_id: &str,
+) -> Result<String, JsValue> {
+    let master_entropy_hex = Zeroizing::new(master_entropy_hex);
+    let entropy = Zeroizing::new(
+        postfiat_crypto_provider::hex_to_bytes(&master_entropy_hex)
+            .map_err(|e| JsValue::from_str(&format!("master_entropy hex decode: {e}")))?,
+    );
+    let seed = unified_kdf::derive_c1_message_key_seed(entropy.as_slice(), chain_id)
+        .map_err(|e| JsValue::from_str(&e))?;
+    Ok(bytes_to_hex(seed.as_slice()))
 }
 
 // --- Pillar 4 NFT signing ---
@@ -1289,7 +1422,7 @@ pub fn wallet_sign_nft_transaction(
     let quote_response: RpcResponse = serde_json::from_str(quote_json)
         .map_err(|e| JsValue::from_str(&format!("nft quote parse: {e}")))?;
     let signed = nft_signing::sign_nft_transaction_quote(&backup, &quote_response)
-        .map_err(|e| JsValue::from_str(&e))?;
+        .map_err(|e| js_sys::Error::new(&e))?;
     to_json_js_value(&signed)
 }
 
@@ -1304,7 +1437,7 @@ pub fn wallet_sign_nft_transaction_fields(
         serde_json::from_str(fields_json)
             .map_err(|e| JsValue::from_str(&format!("nft fields parse: {e}")))?;
     let signed = nft_signing::sign_nft_transaction_fields(&backup, fields)
-        .map_err(|e| JsValue::from_str(&e))?;
+        .map_err(|e| js_sys::Error::new(&e))?;
     to_json_js_value(&signed)
 }
 
@@ -1725,4 +1858,177 @@ pub fn wallet_build_credential_create_and_accept(
     )
     .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&payload)
+}
+
+#[cfg(test)]
+mod pq_address_wasm_tests {
+    use super::{pq_check_address_inner, pq_encode_address_inner};
+
+    #[test]
+    fn pq_address_wasm_wrappers_enforce_fips_203_modulus_bound() {
+        let chain = "postfiat-test";
+        let genesis_hex = "42".repeat(48);
+        let owner = [17u8; 48];
+
+        // Valid ML-KEM-1024 key (fill(1) -> coeffs 257 and 16, both < 3329) encodes & checks.
+        let valid_kem = [1u8; 1568];
+        let encoded = pq_encode_address_inner(chain, &genesis_hex, &owner, &valid_kem)
+            .expect("valid ML-KEM-1024 key must encode");
+        pq_check_address_inner(chain, &genesis_hex, &encoded)
+            .expect("encoded address must pass pq_check_address");
+
+        // fill(31) -> first packed 12-bit coefficient is 0x0f1f = 3871 >= 3329 -> rejected.
+        let non_canonical_kem = [31u8; 1568];
+        assert_eq!(
+            pq_encode_address_inner(chain, &genesis_hex, &owner, &non_canonical_kem),
+            Err("invalid ML-KEM-1024 encapsulation key")
+        );
+    }
+}
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+mod fastpay_recovery_wasm_tests {
+    use super::{
+        wallet_build_fastpay_recovery_confirmation_inner,
+        wallet_build_fastpay_recovery_filing_inner,
+    };
+    use postfiat_crypto_provider::{bytes_to_hex, signature};
+    use postfiat_execution::{owned_transfer_v3_signing_bytes, OWNED_TRANSFER_CONTEXT_V3};
+    use postfiat_types::{
+        root_accounts::{everyday_lane_context, EVERYDAY},
+        validator_profile::ACTIVE,
+        *,
+    };
+
+    #[test]
+    fn wasm_fastpay_recovery_wrappers_gate_compact_vs_legacy_tags() {
+        let members: Vec<_> = (0..4)
+            .map(|i| (format!("validator-{i}"), signature::keygen(ACTIVE).unwrap()))
+            .collect();
+        let committee = FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
+            "wasm-recovery-test".into(),
+            "aa".repeat(48),
+            1,
+            1,
+            1,
+            100,
+            members
+                .iter()
+                .map(|(id, kp)| (id.clone(), bytes_to_hex(&kp.public_key)))
+                .collect(),
+            ACTIVE,
+        )
+        .unwrap();
+        let domain = committee.certificate_domain();
+        let owner = signature::keygen(EVERYDAY).unwrap();
+        let mut order = OwnedTransferOrderV3 {
+            domain: domain.clone(),
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(1),
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 1,
+                lock_id: String::new(),
+                valid_from_height: 1,
+                expires_at_height: 5,
+                recovery_closes_at_height: 10,
+            },
+            inputs: vec![OwnedObjectRef {
+                id: "11".repeat(48),
+                version: 1,
+            }],
+            outputs: vec![OwnedOutputSpec {
+                owner_pubkey_hex: bytes_to_hex(&owner.public_key),
+                value: 99,
+                asset: "PFT".into(),
+            }],
+            fee: 1,
+            nonce: 1,
+            memos: Vec::new(),
+        };
+        order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
+        let msg = owned_transfer_v3_signing_bytes(&order);
+        let owner_ctx = everyday_lane_context(OWNED_TRANSFER_CONTEXT_V3, 1);
+        let owner_sig =
+            bytes_to_hex(&signature::sign(EVERYDAY, &owner.private_key, &owner_ctx, &msg).unwrap());
+        let owner_pk = bytes_to_hex(&owner.public_key);
+        let votes = members
+            .iter()
+            .map(|(id, kp)| OwnedTransferVote {
+                validator_id: id.clone(),
+                signature_hex: bytes_to_hex(
+                    &signature::sign(ACTIVE, &kp.private_key, OWNED_TRANSFER_CONTEXT_V3, &msg)
+                        .unwrap(),
+                ),
+            })
+            .collect();
+        let committee_json = serde_json::to_string(&committee).unwrap();
+        let reveal_tx = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+                certificate: FastPayCertificateV1::Transfer(OwnedTransferCertificateV3 {
+                    order: order.clone(),
+                    owner_pubkey_hex: owner_pk.clone(),
+                    owner_signature_hex: owner_sig.clone(),
+                    votes,
+                }),
+            },
+        };
+        let reveal_json = serde_json::to_string(&reveal_tx).unwrap();
+
+        // Default (None) and Some(false) emit legacy tag 6; Some(true) emits compact tag 9.
+        for compact in [None, Some(false)] {
+            let built: FastLanePrimaryTransactionV1 = serde_json::from_str(
+                &wallet_build_fastpay_recovery_filing_inner(&committee_json, &reveal_json, compact)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                built.operation,
+                FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
+            ));
+        }
+        let compact_built: FastLanePrimaryTransactionV1 = serde_json::from_str(
+            &wallet_build_fastpay_recovery_filing_inner(&committee_json, &reveal_json, Some(true))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            compact_built.operation,
+            FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+        ));
+
+        // Witness-free confirmation: None/Some(false) -> tag 7, Some(true) -> tag 10.
+        let confirm_tx = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+                request: FastPayRecoveryDecisionRequestV1 {
+                    schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                    submitted_at_height: 11,
+                    signed_order: FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+                        order,
+                        owner_pubkey_hex: owner_pk,
+                        owner_signature_hex: owner_sig,
+                    }),
+                    cancel_attestations: Vec::new(),
+                },
+            },
+        };
+        let confirm_json = serde_json::to_string(&confirm_tx).unwrap();
+        for compact in [None, Some(false)] {
+            let built: FastLanePrimaryTransactionV1 = serde_json::from_str(
+                &wallet_build_fastpay_recovery_confirmation_inner(&confirm_json, compact).unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                built.operation,
+                FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+            ));
+        }
+        let compact_confirm: FastLanePrimaryTransactionV1 = serde_json::from_str(
+            &wallet_build_fastpay_recovery_confirmation_inner(&confirm_json, Some(true)).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            compact_confirm.operation,
+            FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. }
+        ));
+    }
 }

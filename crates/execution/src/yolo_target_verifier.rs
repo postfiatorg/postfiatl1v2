@@ -10,16 +10,25 @@ pub fn verify_yolo_target_sp1_groth16(
     registration: &YoloTargetRegisterOperationV1,
     submission: &YoloTargetSubmitOperationV1,
 ) -> Result<YoloTargetPublicValuesV1, String> {
-    registration.validate()?;
-    submission.validate()?;
+    verify_yolo_target_with_code(registration, submission, false).map_err(|(_, message)| message)
+}
+
+fn verify_yolo_target_with_code(
+    registration: &YoloTargetRegisterOperationV1,
+    submission: &YoloTargetSubmitOperationV1,
+    schedule_active: bool,
+) -> Result<YoloTargetPublicValuesV1, (&'static str, String)> {
+    let invalid = |message| ("invalid_yolo_proof", message);
+    registration.validate().map_err(invalid)?;
+    submission.validate().map_err(invalid)?;
     if submission.registration_id != registration.registration_id()
         || submission.submitter != registration.submitter
         || submission.replay_id_sha256 != registration.replay_id_sha256
     {
-        return Err("target submission registration/submitter/replay binding differs".to_string());
+        return Err(invalid("target submission registration/submitter/replay binding differs".to_string()));
     }
-    let values = YoloTargetPublicValuesV1::decode(&submission.sp1_public_values)?;
-    registration.validate_public_values(&values)?;
+    let values = YoloTargetPublicValuesV1::decode(&submission.sp1_public_values).map_err(invalid)?;
+    registration.validate_public_values(&values).map_err(invalid)?;
     verify_bounded_sp1_groth16_with_config(
         YOLO_TARGET_SP1_GROTH16_VERIFIER_V1,
         YOLO_TARGET_SP1_GROTH16_VERIFIER_V1,
@@ -29,7 +38,13 @@ pub fn verify_yolo_target_sp1_groth16(
         &submission.sp1_proof_bytes,
         &submission.sp1_public_values,
     )
-    .map_err(|_| "target Groth16 verification failed".to_string())?;
+    .map_err(|error| {
+        if schedule_active {
+            (error.code(), error.message())
+        } else {
+            invalid("target Groth16 verification failed".to_string())
+        }
+    })?;
     Ok(values)
 }
 
@@ -90,11 +105,22 @@ fn register_yolo_target_run(
     Ok(())
 }
 
+#[cfg(test)]
 fn submit_yolo_target_receipt(
     ledger: &mut LedgerState,
     operation: &YoloTargetSubmitOperationV1,
     transaction_hash: &str,
     height: u64,
+) -> Result<(), (&'static str, String)> {
+    submit_yolo_target_with_schedule(ledger, operation, transaction_hash, height, false)
+}
+
+fn submit_yolo_target_with_schedule(
+    ledger: &mut LedgerState,
+    operation: &YoloTargetSubmitOperationV1,
+    transaction_hash: &str,
+    height: u64,
+    schedule_active: bool,
 ) -> Result<(), (&'static str, String)> {
     operation
         .validate()
@@ -139,8 +165,7 @@ fn submit_yolo_target_receipt(
             "target run already has a receipt".to_string(),
         ));
     }
-    verify_yolo_target_sp1_groth16(&registration.operation, operation)
-        .map_err(|e| ("invalid_yolo_proof", e))?;
+    verify_yolo_target_with_code(&registration.operation, operation, schedule_active)?;
     ledger
         .yolo_target_receipts
         .push(postfiat_types::YoloTargetReceiptV1 {

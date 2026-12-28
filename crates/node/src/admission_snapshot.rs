@@ -14,7 +14,51 @@ pub(super) struct AdmissionSnapshot {
     pub(super) sorted: std::sync::OnceLock<bool>,
     pub(super) checked_receipts: Mutex<Option<ReceiptVersion>>,
     tolerant_escrow: Mutex<Option<EscrowPrefix>>,
+    root_prefix: Mutex<Option<VerifiedControlPrefix>>,
+    ordinary_count: usize,
     senders: HashMap<String, SenderPending>,
+}
+
+struct VerifiedControlPrefix {
+    base: LedgerState,
+    genesis: Genesis,
+    height: u64,
+    compatibility: postfiat_execution::AssetExecutionCacheKey,
+    ledger: Arc<LedgerState>,
+    ordinary: Arc<MempoolState>,
+}
+
+impl VerifiedControlPrefix {
+    fn new(
+        base: &LedgerState,
+        execution: &PendingExecution<'_>,
+        ledger: LedgerState,
+        ordinary: MempoolState,
+    ) -> Self {
+        Self {
+            base: base.clone(),
+            genesis: execution.genesis.clone(),
+            height: execution.block_height,
+            compatibility: execution.compatibility.cache_key(),
+            ledger: Arc::new(ledger),
+            ordinary: Arc::new(ordinary),
+        }
+    }
+
+    fn matches(&self, base: &LedgerState, execution: &PendingExecution<'_>) -> bool {
+        self.height == execution.block_height
+            && self.compatibility == execution.compatibility.cache_key()
+            && self.genesis == *execution.genesis
+            && self.base == *base
+    }
+}
+
+fn ordinary_pending(state: &MempoolState) -> MempoolState {
+    let mut ordinary = state.clone();
+    ordinary
+        .pending_asset_transactions
+        .retain(|e| !e.transaction.unsigned.uses_root_authority());
+    ordinary
 }
 
 pub(super) enum ReceiptVersion {
@@ -41,6 +85,7 @@ struct EscrowPrefix {
 struct SenderPending {
     count: u64,
     sequences: HashSet<u64>,
+    root_sequences: HashSet<u64>,
     max_sequence: u64,
     swap: bool,
 }
@@ -56,9 +101,13 @@ impl AdmissionSnapshot {
     fn new(path: &Path, state: Arc<MempoolState>, file: AdmissionMempoolFile) -> Self {
         let mut senders = HashMap::<String, SenderPending>::new();
         let mut ids = HashSet::new();
-        let mut add = |sender: &str, sequence, swap, count| {
+        let mut add = |sender: &str, sequence, swap, count, root| {
             let item = senders.entry(sender.to_owned()).or_default();
             item.count += count;
+            if root {
+                item.root_sequences.insert(sequence);
+                return;
+            }
             item.sequences.insert(sequence);
             item.max_sequence = item.max_sequence.max(sequence);
             item.swap |= swap;
@@ -70,6 +119,7 @@ impl AdmissionSnapshot {
                 e.transfer.unsigned.sequence,
                 false,
                 1,
+                false,
             );
         }
         for e in &state.pending_payment_v2 {
@@ -79,6 +129,7 @@ impl AdmissionSnapshot {
                 e.payment.unsigned.sequence,
                 false,
                 1,
+                false,
             );
         }
         macro_rules! source_family {
@@ -90,11 +141,22 @@ impl AdmissionSnapshot {
                         e.transaction.unsigned.sequence,
                         false,
                         1,
+                        e.transaction.unsigned.root_business.is_some(),
                     );
                 }
             };
         }
-        source_family!(&state.pending_asset_transactions);
+        for e in &state.pending_asset_transactions {
+            ids.insert(e.tx_id.clone());
+            let root = e.transaction.unsigned.uses_root_authority();
+            add(
+                &e.transaction.unsigned.source,
+                e.transaction.unsigned.sequence,
+                false,
+                u64::from(!e.transaction.unsigned.operation.is_key_edit()),
+                root,
+            );
+        }
         source_family!(&state.pending_escrow_transactions);
         source_family!(&state.pending_nft_transactions);
         source_family!(&state.pending_offer_transactions);
@@ -102,8 +164,14 @@ impl AdmissionSnapshot {
             ids.insert(e.tx_id.clone());
             let a = &e.transaction.unsigned.leg_0;
             let b = &e.transaction.unsigned.leg_1;
-            add(&a.owner, a.sequence, true, 1);
-            add(&b.owner, b.sequence, true, u64::from(a.owner != b.owner));
+            add(&a.owner, a.sequence, true, 1, a.root_authority.is_some());
+            add(
+                &b.owner,
+                b.sequence,
+                true,
+                u64::from(a.owner != b.owner),
+                b.root_authority.is_some(),
+            );
         }
         for e in &state.pending_fastlane_primary {
             ids.insert(e.tx_id.clone());
@@ -113,23 +181,31 @@ impl AdmissionSnapshot {
                     signed.deposit.sequence,
                     false,
                     1,
+                    signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
                 ),
                 postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => add(
                     &signed.deposit.source_address,
                     signed.deposit.sequence,
                     false,
                     1,
+                    signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
                 ),
-                _ => {}
+                op => {
+                    if let Some(fee) = op.submission_fee() {
+                        add(&fee.fee_payer, fee.sequence, false, 1, false);
+                    }
+                }
             }
         }
         Self {
+            ordinary_count: state.ordinary_count(),
             file,
             state,
             path: path.to_owned(),
             senders,
             ids,
             tolerant_escrow: Mutex::default(),
+            root_prefix: Mutex::default(),
             sorted: Default::default(),
             checked_receipts: Default::default(),
         }
@@ -140,7 +216,7 @@ impl AdmissionSnapshot {
     pub fn next_sequence(&self, sender: &str, committed: u64) -> io::Result<u64> {
         self.senders
             .get(sender)
-            .map_or(committed, |s| s.max_sequence)
+            .map_or(committed, |s| s.max_sequence.max(committed))
             .checked_add(1)
             .ok_or_else(|| {
                 io::Error::new(
@@ -155,6 +231,28 @@ impl AdmissionSnapshot {
         &self,
         store: &NodeStore,
         add: impl FnOnce(&mut MempoolState),
+    ) -> io::Result<Arc<MempoolState>> {
+        self.append_with_prefix(store, add, None)
+    }
+
+    pub fn append_control(
+        &self,
+        store: &NodeStore,
+        updated: MempoolState,
+        base: &LedgerState,
+        execution: &PendingExecution<'_>,
+        overlay: LedgerState,
+    ) -> io::Result<Arc<MempoolState>> {
+        let prefix =
+            VerifiedControlPrefix::new(base, execution, overlay, ordinary_pending(&updated));
+        self.append_with_prefix(store, |state| *state = updated, Some(prefix))
+    }
+
+    fn append_with_prefix(
+        &self,
+        store: &NodeStore,
+        add: impl FnOnce(&mut MempoolState),
+        prefix: Option<VerifiedControlPrefix>,
     ) -> io::Result<Arc<MempoolState>> {
         let _lock = store.lock_mempool_mutation()?;
         let current = store.open_admission_mempool()?;
@@ -172,11 +270,9 @@ impl AdmissionSnapshot {
         let file = store.write_admission_mempool_unlocked(&updated)?;
         let updated = Arc::new(updated);
         if let Some(file) = file {
-            let snapshot = Arc::new(AdmissionSnapshot::new(
-                store.data_dir(),
-                updated.clone(),
-                file,
-            ));
+            let mut snapshot = AdmissionSnapshot::new(store.data_dir(), updated.clone(), file);
+            snapshot.root_prefix = Mutex::new(prefix);
+            let snapshot = Arc::new(snapshot);
             let mut files = FILES
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -192,9 +288,18 @@ impl AdmissionSnapshot {
             .get(sender)
             .is_some_and(|s| s.sequences.contains(&sequence))
     }
+    pub fn has_account_sequence(&self, sender: &str, sequence: u64, root: bool) -> bool {
+        if root {
+            return self
+                .senders
+                .get(sender)
+                .is_some_and(|s| s.root_sequences.contains(&sequence));
+        }
+        self.has_sender_sequence(sender, sequence)
+    }
     pub fn limit_refusal(&self, sender: &str) -> Option<(io::ErrorKind, &'static str, String)> {
         crate::mempool_proposals::admission_limit_refusal(
-            self.len(),
+            self.ordinary_count,
             sender,
             self.count(sender),
             self.senders.get(sender).is_some_and(|s| s.swap),
@@ -241,6 +346,41 @@ impl AdmissionSnapshot {
         execution: &PendingExecution<'_>,
         stage: PendingStage,
     ) -> Result<Arc<LedgerState>, StalePending> {
+        if execution.genesis.root_account_hash.is_some() && self.state.len() != self.ordinary_count
+        {
+            let (overlay, ordinary) = {
+                let mut slot = self
+                    .root_prefix
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !slot
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.matches(base, execution))
+                {
+                    let mut ledger = base.clone();
+                    for control in self
+                        .pending_asset_transactions
+                        .iter()
+                        .filter(|e| e.transaction.unsigned.uses_root_authority())
+                    {
+                        crate::mempool_pending_view::run_entries(
+                            std::slice::from_ref(control),
+                            execution,
+                            &mut ledger,
+                        )?;
+                    }
+                    *slot = Some(VerifiedControlPrefix::new(
+                        base,
+                        execution,
+                        ledger,
+                        ordinary_pending(self),
+                    ));
+                }
+                let prefix = slot.as_ref().expect("verified root controls");
+                (prefix.ledger.clone(), prefix.ordinary.clone())
+            };
+            return snapshot_checkpoint(&self.path, &overlay, &ordinary, execution, stage);
+        }
         snapshot_checkpoint(&self.path, base, &self.state, execution, stage)
     }
 }
@@ -298,10 +438,11 @@ pub fn warm_admission_quotes(data_dir: &Path) -> io::Result<()> {
     }
     let genesis = store.read_genesis()?;
     let base = admission_base_ledger(&store)?;
+    let bridge_governance = store.read_governance()?;
     let execution = PendingExecution {
         genesis: &genesis,
         block_height: next_block_height_from_chain_tip(&store, &genesis)?,
-        compatibility: asset_execution_compatibility_from_store(&store)?,
+        compatibility: asset_execution_compatibility_from_store(&store, &bridge_governance)?,
         orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
             &store, &snapshot,
         )?,

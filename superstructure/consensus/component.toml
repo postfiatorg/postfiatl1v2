@@ -100,11 +100,11 @@ status = "Fixed in the code (PR #367) by a new rule that accepts two certificate
 theorems = ["ConsensusV2.bug1_both_prepare_qcs_valid", "ConsensusV2.bug1_every_quorum_deadlocks_highestTimeoutQc", "ConsensusV2.bug1_fixed_succeeds_every_quorum"]
 
 [[proofs.found]]
-says = "A validator can time out and then still lock on a block in the same round, so it then refuses the next fresh proposal."
-numbers = "Four validators, height 1. A validator times out in round 0 holding no certificate, then casts its final vote for block A in round 0. In round 1 a fresh proposal for block B is valid, and that validator refuses it."
-size = "One extra round. A Rust test drives this case to a final block in round 2. It is not a freeze."
-status = "Not changed. The Rust keeps this behaviour. Tracked in issue #375."
-theorems = ["ConsensusV2.bug2_timeout_then_precommit_same_view_allowed", "ConsensusV2.bug2_timeout_then_precommit_stalls_next_view"]
+says = "A validator could time out and then still lock on a block in the same round, so it then refused the next fresh proposal."
+numbers = "Four validators, height 1. A validator timed out in round 0 holding no certificate, then cast its final vote for block A in round 0. In round 1 a fresh proposal for block B was valid, and that validator refused it."
+size = "One extra round. It was not a freeze."
+status = "Fixed in the code. After a timeout a validator signs nothing more in that round. The theorem runs the same case under the new rule: the late vote is refused, and block B gets its vote in round 1."
+theorems = ["ConsensusV2.bug2_timeout_blocks_precommit_and_allows_next_view", "ConsensusV2.timeout_blocks_signing"]
 
 [[proofs.not_covered]]
 says = "That the running Rust code matches the rules the proofs are about."

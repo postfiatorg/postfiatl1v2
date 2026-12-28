@@ -86,8 +86,10 @@ enum CipherSuite {
 // Envelope and key-binding signature algorithm.
 enum SignatureAlgorithm {
   SIGNATURE_ALGORITHM_UNSPECIFIED = 0;
-  // Post-quantum ML-DSA-65 (FIPS 204), matching postfiatl1v2 account keys.
+  // Post-quantum ML-DSA-65 (FIPS 204), matching legacy postfiatl1v2 account keys (1952B pk / 3309B sig).
   SIGNATURE_ALGORITHM_ML_DSA_65 = 1;
+  // Post-quantum ML-DSA-87 (FIPS 204), matching Option D appointed everyday keys (2592B pk / 4627B sig).
+  SIGNATURE_ALGORITHM_ML_DSA_87 = 2;
 }
 
 // Encoding of the logical message body (before encryption if private/sealed).
@@ -213,7 +215,7 @@ message XWingEncryptionHeader {
 // prior to minting a Pillar 6 on-chain identity.
 message MessageKeyBinding {
   string chain_id = 1;
-  // postfiatl1v2 account address derived from account_pubkey.
+  // postfiatl1v2 account address (derived from account_pubkey for ML-DSA-65, or Option D pf<64-hex> root address).
   string account = 2;
   // 1216-byte X-Wing public key: 1184-byte ML-KEM-768 encapsulation key || 32-byte X25519 public key.
   bytes xwing_public_key = 3;
@@ -222,10 +224,13 @@ message MessageKeyBinding {
   uint64 created_at_unix_ms = 5;
   uint32 key_epoch = 6;
   SignatureAlgorithm signature_algorithm = 7;
-  // ML-DSA-65 public key (1952 bytes).
+  // Signing public key (1952 bytes for ML-DSA-65; 2592 bytes for Option D ML-DSA-87).
   bytes account_pubkey = 8;
-  // ML-DSA-65 signature over domain "postfiat-l1-v2/message-key-bind/v1" and canonical binding fields.
+  // Signature over domain "postfiat-l1-v2/message-key-bind/v1" and canonical binding fields (3309B ML-DSA-65 / 4627B ML-DSA-87).
   bytes signature = 9;
+  // Option D everyday-key appointment epoch (0 / omitted for legacy ML-DSA-65 accounts; >= 1 for Option D pf<64-hex> accounts).
+  // Verifiers bind account_pubkey against on-chain account.root_authority (account, sender_key_epoch).
+  uint64 sender_key_epoch = 10;
 }
 
 // Canonical settlement reference for FastPay transfers and consensus-lane payments.
@@ -315,7 +320,7 @@ message MessageHeader {
   Visibility visibility = 6;
   BodyEncoding body_encoding = 7;
   CipherSuite cipher_suite = 8;
-  // Sender postfiatl1v2 account address (MUST match account derived from Envelope.sender_pubkey).
+  // Sender postfiatl1v2 account address (derived from Envelope.sender_pubkey for ML-DSA-65, or Option D pf<64-hex> root address).
   string sender_account = 9;
   uint64 created_at_unix_ms = 10;
   string task_id = 11;
@@ -324,12 +329,15 @@ message MessageHeader {
   IpfsCidRef reply_to_cid = 14;
   FastPayPaymentRef payment_ref = 15;
   X402PaymentResponse x402_receipt = 16;
+  // Option D everyday-key appointment epoch (0 / omitted for legacy ML-DSA-65 accounts; >= 1 for Option D pf<64-hex> accounts).
+  // Verifiers bind Envelope.sender_pubkey against on-chain account.root_authority (sender_account, sender_key_epoch).
+  uint64 sender_key_epoch = 17;
 }
 
 // Canonical pf.message.v1 (alias pf.msg.v1) signed envelope stored as a single IPFS CIDv1 raw block (<= 1 MiB).
 //
 // ZERO RE-SERIALIZATION RULE:
-// Verifiers MUST verify the IPFS CIDv1 raw digest and the ML-DSA-65 signature over the exact
+// Verifiers MUST verify the IPFS CIDv1 raw digest and the ML-DSA-65 or Option D ML-DSA-87 signature over the exact
 // transmitted raw byte fields (header_bytes, encryption_header_bytes, body_bytes) BEFORE decoding
 // nested messages, and MUST NEVER re-serialize protobuf to verify a signature or hash.
 message Envelope {
@@ -341,11 +349,11 @@ message Envelope {
   bytes encryption_header_bytes = 3;
   // Plaintext body bytes (when PUBLIC) or XChaCha20-Poly1305 ciphertext + 16-byte tag (when PRIVATE or SEALED).
   bytes body_bytes = 4;
-  // Signature algorithm (MUST be SIGNATURE_ALGORITHM_ML_DSA_65 for v1).
+  // Signature algorithm (SIGNATURE_ALGORITHM_ML_DSA_65 for legacy accounts; SIGNATURE_ALGORITHM_ML_DSA_87 for Option D).
   SignatureAlgorithm signature_algorithm = 5;
-  // Sender's ML-DSA-65 public key (1952 bytes).
+  // Sender's signing public key (1952 bytes for ML-DSA-65; 2592 bytes for Option D ML-DSA-87).
   bytes sender_pubkey = 6;
-  // ML-DSA-65 signature over the raw-byte signing preimage defined in docs/specs/message-protocol-v1.md.
+  // Signature over the raw-byte signing preimage defined in docs/specs/message-protocol-v1.md (3309B ML-DSA-65 / 4627B ML-DSA-87).
   bytes signature = 7;
 }
 

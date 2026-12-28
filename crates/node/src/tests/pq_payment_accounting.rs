@@ -365,6 +365,7 @@ fn refusal_cases(f: &Fixture, payment: &PqPayment, issued: bool, step: usize, he
             postfiat_types::ASSET_BURN_TRANSACTION_KIND,
             terms.account.unwrap().sequence,
             AssetTransactionOperation::AssetBurn(postfiat_types::AssetBurnOperation {
+                orchard_delivery: None,
                 owner: alice.clone(),
                 issuer: ledger.asset_definition(&f.child).unwrap().issuer.clone(),
                 asset_id: f.child.clone(),
@@ -756,6 +757,8 @@ fn two_wallets_settle_both_assets_and_reconcile_every_certified_block() {
                     .header
                     .certificate
                     .votes
+                    .legacy()
+                    .unwrap()
                     .iter()
                     .filter(|v| v.accept)
                     .count()

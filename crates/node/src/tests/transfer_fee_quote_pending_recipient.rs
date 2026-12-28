@@ -251,6 +251,7 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
     };
     let faucet_quote = memo_quote(&faucet.address);
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -272,7 +273,7 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
         public_key_hex: faucet.public_key_hex.clone(),
         signature_hex: bytes_to_hex(&signature),
     };
-    submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
+    let memo_entry = submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
         data_dir: data_dir.clone(),
         signed_payment_v2_json: serde_json::to_string(&payment).expect("payment json"),
     })
@@ -321,6 +322,13 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
         "the plain transfer created the recipient, as quoted"
     );
 
+    // The same memo quote must work if cleanup trails the block.
+    let after_prune = memo_quote(&faucet.address);
+    let mut retained = MempoolState::empty();
+    retained.pending_payment_v2.push(memo_entry);
+    NodeStore::new(&data_dir).write_mempool(&retained).unwrap();
+    assert_eq!(memo_quote(&faucet.address), after_prune);
+
     fs::remove_dir_all(data_dir).expect("cleanup");
 }
 
@@ -330,7 +338,12 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
 /// exists with the unwrapped amount for each quote that names it.
 #[test]
 fn fee_quotes_start_from_the_ledger_admission_uses() {
-    let (root, dirs, owner) = super::fastpay_payment_safety::active_fastpay_fixture();
+    const UNWRAP_FEE: u64 = 214;
+    let (root, dirs, owner) = super::fastpay_payment_safety::active_fastpay_fixture_with_value(
+        unique_test_dir("fastpay-quote-credit"),
+        0,
+        99 + UNWRAP_FEE,
+    );
     let unwrapped_to = "pf00000000000000000000000000000000000000a9".to_string();
     let store = NodeStore::new(&dirs[0]);
     let committed = store.read_ledger().expect("committed ledger");
@@ -338,6 +351,7 @@ fn fee_quotes_start_from_the_ledger_admission_uses() {
     let mut order = postfiat_types::OwnedUnwrapOrderV3 {
         domain: committee.certificate_domain(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: 1,
             lock_id: "00".repeat(48),
@@ -351,7 +365,7 @@ fn fee_quotes_start_from_the_ledger_admission_uses() {
         }],
         to_address: unwrapped_to.clone(),
         amount: 99,
-        fee: 1,
+        fee: UNWRAP_FEE,
         asset: "PFT".into(),
         nonce: 43,
         memos: Vec::new(),
@@ -545,4 +559,60 @@ fn fee_quotes_start_from_the_ledger_admission_uses() {
     );
 
     fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn fee_schedule_v1_next_height_quote_and_signed_fee() {
+    let data_dir = init_devnet("fee-v1-quote");
+    let faucet = read_transfer_key_file(&data_dir, None).unwrap();
+    let quote = quote_faucet_transfer(&data_dir, &faucet.address);
+    let pending = submit_faucet_transfer(&data_dir, RECIPIENT, AMOUNT).unwrap();
+    let bytes = serde_json::to_vec(&pending.transfer).unwrap().len() as u64;
+    assert!(quote.fee_schedule_v1_active);
+    assert_eq!(quote.quote_height, 1);
+    assert_eq!(quote.effective_minimum_fee, bytes.div_ceil(512) + 11);
+    assert_eq!(quote.minimum_fee, pending.transfer.unsigned.fee);
+    let fast = fastpay_fee_quote(FastPayFeeQuoteOptions {
+        data_dir: data_dir.clone(),
+        operation: "transfer".into(),
+        owner_pubkey_hex: None,
+        inputs_count: 1,
+        outputs_count: 1,
+        memo_bytes: 0,
+        estimated_weight_bytes: Some(48577),
+    })
+    .unwrap();
+    assert!(fast.fee_schedule_v1_active);
+    assert_eq!(
+        fast.effective_minimum_fee,
+        25 + 95 + 1 + 20 + 16 * fast.quorum_votes
+    );
+    assert_eq!(fast.vote_fee, 16 * fast.quorum_votes);
+    assert_eq!(fast.state_fee, 20);
+    fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn fee_schedule_v1_quote_switches_on_the_next_block() {
+    let data_dir = unique_test_dir("fee-v1-crossing");
+    let mut genesis = Genesis::for_new_chain("postfiat-local", 1);
+    genesis.fee_schedule_v1_activation_height = Some(2);
+    init_with_genesis(data_dir.clone(), "validator-0".into(), genesis).unwrap();
+    let faucet = read_transfer_key_file(&data_dir, None).unwrap();
+    let legacy = quote_faucet_transfer(&data_dir, &faucet.address);
+    assert!(!legacy.fee_schedule_v1_active);
+    assert_eq!(legacy.quote_height, 1);
+    let first = submit_faucet_transfer(&data_dir, SINK, AMOUNT).unwrap();
+    assert_eq!(first.transfer.unsigned.fee, legacy.minimum_fee);
+    assert!(apply_pending(&data_dir, 1)[0].accepted);
+    let current = quote_faucet_transfer(&data_dir, &faucet.address);
+    assert!(current.fee_schedule_v1_active);
+    assert_eq!(current.quote_height, 2);
+    assert_eq!(current.minimum_fee, legacy.minimum_fee + 1);
+    let second = submit_faucet_transfer(&data_dir, RECIPIENT, AMOUNT).unwrap();
+    assert_eq!(second.transfer.unsigned.fee, current.effective_minimum_fee);
+    let receipt = &apply_pending(&data_dir, 2)[0];
+    assert!(receipt.accepted);
+    assert_eq!(receipt.fee_burned, current.effective_minimum_fee);
+    fs::remove_dir_all(data_dir).unwrap();
 }

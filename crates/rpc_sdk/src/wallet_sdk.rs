@@ -3,6 +3,169 @@ use postfiat_crypto_provider::{signature, AllowedSchemes, SignatureKeyPair, TX_S
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
+/// Local signing policy in native PFT atoms, per signing account.
+pub const DEFAULT_MAX_SIGNED_FEE_ATOMS: u64 = 100_000;
+
+#[derive(Clone, Copy, Debug)]
+pub struct WalletFeeLimit(pub u64);
+
+impl Default for WalletFeeLimit {
+    fn default() -> Self {
+        Self(DEFAULT_MAX_SIGNED_FEE_ATOMS)
+    }
+}
+
+impl WalletFeeLimit {
+    pub fn check(self, fee: u64) -> Result<(), WalletSdkError> {
+        if fee > self.0 {
+            return Err(WalletSdkError::new(format!(
+                "Fee exceeds wallet limit of {} atoms (quoted {fee})",
+                self.0
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Signing identity selected by the wallet. Appointments bind an everyday
+/// backup to the public account and chain domain supplied by the caller.
+#[derive(Clone, Copy)]
+pub enum WalletAccount<'a> {
+    Legacy(&'a WalletBackupFile),
+    #[cfg(feature = "new-devnet-accounts")]
+    Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash,
+        backup: &'a crate::root_accounts::EverydayBackup,
+        chain_id: &'a str,
+        genesis_hash: &'a str,
+        protocol_version: u32,
+        owner: postfiat_types::root_accounts::RootAddress,
+        epoch: u64,
+    },
+}
+
+impl<'a> From<&'a WalletBackupFile> for WalletAccount<'a> {
+    fn from(backup: &'a WalletBackupFile) -> Self {
+        Self::Legacy(backup)
+    }
+}
+
+impl WalletAccount<'_> {
+    pub(super) fn everyday_intent(
+        self,
+        supplied: Option<postfiat_types::root_accounts::EverydayIntent>,
+    ) -> Result<Option<postfiat_types::root_accounts::EverydayIntent>, WalletSdkError> {
+        #[cfg(feature = "new-devnet-accounts")]
+        if let Self::Appointed {
+            epoch, chain_hash, ..
+        } = self
+        {
+            let intent = postfiat_types::root_accounts::EverydayIntent { epoch, chain_hash };
+            if supplied.is_some_and(|value| value != intent) {
+                return Err(WalletSdkError::new(
+                    "intent epoch differs from the active appointment",
+                ));
+            }
+            return Ok(Some(intent));
+        }
+        if supplied.is_some() {
+            return Err(WalletSdkError::new(
+                "everyday intent requires an appointed account",
+            ));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn key(
+        self,
+        chain: &str,
+        genesis: &str,
+        version: u32,
+    ) -> Result<SignatureKeyPair, WalletSdkError> {
+        let _ = (genesis, version);
+        match self {
+            Self::Legacy(backup) => {
+                if chain != backup.chain_id {
+                    return Err(WalletSdkError::new(format!(
+                        "chain_id `{chain}` does not match wallet backup chain_id `{}`",
+                        backup.chain_id
+                    )));
+                }
+                derive_account_signing_key(backup)
+            }
+            #[cfg(feature = "new-devnet-accounts")]
+            Self::Appointed {
+                backup,
+                chain_id,
+                genesis_hash,
+                protocol_version,
+                epoch,
+                ..
+            } => {
+                if epoch == 0
+                    || chain_id != chain
+                    || genesis_hash != genesis
+                    || protocol_version != version
+                {
+                    return Err(WalletSdkError::new(
+                        "wallet appointment epoch or chain domain mismatch",
+                    ));
+                }
+                backup.restore().map_err(WalletSdkError::new)
+            }
+        }
+    }
+
+    pub(super) fn address(self, public: &[u8]) -> String {
+        match self {
+            Self::Legacy(_) => address_from_public_key(public),
+            #[cfg(feature = "new-devnet-accounts")]
+            Self::Appointed { owner, .. } => owner.to_string(),
+        }
+    }
+
+    pub(super) fn sign(
+        self,
+        key: &SignatureKeyPair,
+        lane: &[u8],
+        message: &[u8],
+        error: &str,
+    ) -> Result<Vec<u8>, WalletSdkError> {
+        let context: std::borrow::Cow<'_, [u8]> = match self {
+            Self::Legacy(_) => std::borrow::Cow::Borrowed(lane),
+            #[cfg(feature = "new-devnet-accounts")]
+            Self::Appointed { epoch, .. } if lane == TX_SIGNATURE_CONTEXT => {
+                std::borrow::Cow::Owned(postfiat_types::root_accounts::everyday_context(epoch))
+            }
+            #[cfg(feature = "new-devnet-accounts")]
+            Self::Appointed { epoch, .. } => std::borrow::Cow::Owned(
+                postfiat_types::root_accounts::everyday_lane_context(lane, epoch),
+            ),
+        };
+        let sig = signature::sign(key.scheme, &key.private_key, context.as_ref(), message)
+            .map_err(|e| WalletSdkError::new(e.to_string()))?;
+        signature::verify(key.scheme, &key.public_key, context.as_ref(), message, &sig)
+            .map_err(|_| WalletSdkError::new(error))?;
+        Ok(sig)
+    }
+
+    fn check_destinations(self, fields: &[(&'static str, &str)]) -> Result<(), WalletSdkError> {
+        #[cfg(feature = "new-devnet-accounts")]
+        if matches!(self, Self::Appointed { .. }) {
+            return fields
+                .iter()
+                .all(|(_, dest)| postfiat_types::root_accounts::RootAddress::is_canonical(dest))
+                .then_some(())
+                .ok_or_else(|| {
+                    WalletSdkError::new(
+                        "invalid_recipient_address: expected a canonical root account destination",
+                    )
+                });
+        }
+        wallet_require_canonical_destinations(fields)
+    }
+}
+
 pub fn wallet_backup_from_master_seed(
     chain_id: impl Into<String>,
     master_seed_hex: impl AsRef<str>,
@@ -10,7 +173,7 @@ pub fn wallet_backup_from_master_seed(
 ) -> Result<WalletBackupFile, WalletSdkError> {
     let chain_id = chain_id.into();
     validate_wallet_chain_id(&chain_id)?;
-    let backup = WalletBackupFile {
+    let mut backup = WalletBackupFile {
         schema: WALLET_BACKUP_FILE_SCHEMA.to_string(),
         algorithm_id: AllowedSchemes::ml_dsa_65_only()
             .default_scheme()
@@ -21,8 +184,26 @@ pub fn wallet_backup_from_master_seed(
         chain_id,
         account_index,
         key_role: WALLET_KEY_ROLE_TRANSPARENT_SPEND.to_string(),
-        master_seed_hex: normalized_wallet_master_seed_hex(master_seed_hex.as_ref())?,
+        master_seed_hex: String::new(),
+        child_seed: String::new(),
+        checksum: String::new(),
     };
+    let raw = master_seed_hex.as_ref();
+    let hex = if let Some(encoded) = raw.strip_prefix("pfseed1-") {
+        let (hex, _) = encoded
+            .split_once('-')
+            .ok_or_else(|| WalletSdkError::new("missing seed checksum"))?;
+        let seed = Zeroizing::new(wallet_master_seed_bytes(hex)?);
+        if recovery_code(&seed).as_str() != raw {
+            return Err(WalletSdkError::new("invalid seed checksum"));
+        }
+        hex
+    } else {
+        raw
+    };
+    let child = derive_child(&backup, hex)?;
+    backup.child_seed = crypto_bytes_to_hex(child.as_slice());
+    backup.checksum = backup_checksum(&backup);
     validate_wallet_backup_file(&backup)?;
     Ok(backup)
 }
@@ -118,20 +299,37 @@ pub fn validate_transfer_quote_for_request(
     Ok(())
 }
 
-pub fn wallet_sign_transfer_from_quote(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_transfer_from_quote<'a>(
+    backup: impl Into<WalletAccount<'a>>,
+    request: &RpcRequest,
+    quote: &TransferFeeQuoteSummary,
+) -> Result<SignedTransfer, WalletSdkError> {
+    wallet_sign_transfer_from_quote_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        request,
+        quote,
+    )
+}
+
+pub fn wallet_sign_transfer_from_quote_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
     request: &RpcRequest,
     quote: &TransferFeeQuoteSummary,
 ) -> Result<SignedTransfer, WalletSdkError> {
     validate_transfer_quote_for_request(request, quote)?;
-    let identity = wallet_identity_from_backup(backup)?;
-    if quote.from != identity.address {
+    let backup = backup.into();
+    let key = backup.key(&quote.chain_id, &quote.genesis_hash, quote.protocol_version)?;
+    let address = backup.address(&key.public_key);
+    if quote.from != address {
         return Err(WalletSdkError::new(format!(
             "transfer quote sender `{}` does not match wallet address `{}`",
-            quote.from, identity.address
+            quote.from, address
         )));
     }
-    wallet_sign_transfer_from_fields(
+    wallet_sign_transfer_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignTransferFields {
             chain_id: quote.chain_id.clone(),
@@ -145,17 +343,25 @@ pub fn wallet_sign_transfer_from_quote(
     )
 }
 
-pub fn wallet_sign_transfer_from_fields(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_transfer_from_fields<'a>(
+    backup: impl Into<WalletAccount<'a>>,
     fields: WalletSignTransferFields,
 ) -> Result<SignedTransfer, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    if fields.chain_id != backup.chain_id {
-        return Err(WalletSdkError::new(format!(
-            "transfer chain_id `{}` does not match wallet backup chain_id `{}`",
-            fields.chain_id, backup.chain_id
-        )));
-    }
+    wallet_sign_transfer_from_fields_with_fee_limit(WalletFeeLimit::default(), backup, fields)
+}
+
+pub fn wallet_sign_transfer_from_fields_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
+    fields: WalletSignTransferFields,
+) -> Result<SignedTransfer, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
+    let backup = backup.into();
+    let key_pair = backup.key(
+        &fields.chain_id,
+        &fields.genesis_hash,
+        fields.protocol_version,
+    )?;
     if fields.amount == 0 {
         return Err(WalletSdkError::new(
             "wallet transfer amount must be nonzero",
@@ -169,12 +375,12 @@ pub fn wallet_sign_transfer_from_fields(
             "wallet transfer sequence must be nonzero",
         ));
     }
-    wallet_require_canonical_destinations(&[("transfer.to", fields.to.as_str())])?;
+    backup.check_destinations(&[("transfer.to", fields.to.as_str())])?;
 
-    let key_pair = derive_account_signing_key(backup)?;
-    let from = address_from_public_key(&key_pair.public_key);
+    let from = backup.address(&key_pair.public_key);
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedTransfer {
+        everyday_intent: backup.everyday_intent(None)?,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -186,11 +392,13 @@ pub fn wallet_sign_transfer_from_fields(
         amount: fields.amount,
         fee: fields.fee,
         sequence: fields.sequence,
+        orchard_deposit_binding: None,
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = sign_account_bytes(
+    let signature = backup.sign(
         &key_pair,
+        TX_SIGNATURE_CONTEXT,
         &signing_bytes,
         "wallet transfer signature verification failed",
     )?;
@@ -204,17 +412,25 @@ pub fn wallet_sign_transfer_from_fields(
     Ok(signed)
 }
 
-pub fn wallet_sign_payment_v2_from_fields(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_payment_v2_from_fields<'a>(
+    backup: impl Into<WalletAccount<'a>>,
     fields: WalletSignPaymentV2Fields,
 ) -> Result<SignedPaymentV2, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    if fields.chain_id != backup.chain_id {
-        return Err(WalletSdkError::new(format!(
-            "payment chain_id `{}` does not match wallet backup chain_id `{}`",
-            fields.chain_id, backup.chain_id
-        )));
-    }
+    wallet_sign_payment_v2_from_fields_with_fee_limit(WalletFeeLimit::default(), backup, fields)
+}
+
+pub fn wallet_sign_payment_v2_from_fields_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
+    fields: WalletSignPaymentV2Fields,
+) -> Result<SignedPaymentV2, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
+    let backup = backup.into();
+    let key_pair = backup.key(
+        &fields.chain_id,
+        &fields.genesis_hash,
+        fields.protocol_version,
+    )?;
     if fields.amount == 0 {
         return Err(WalletSdkError::new("wallet payment amount must be nonzero"));
     }
@@ -226,12 +442,12 @@ pub fn wallet_sign_payment_v2_from_fields(
             "wallet payment sequence must be nonzero",
         ));
     }
-    wallet_require_canonical_destinations(&[("payment.to", fields.to.as_str())])?;
+    backup.check_destinations(&[("payment.to", fields.to.as_str())])?;
 
-    let key_pair = derive_account_signing_key(backup)?;
-    let from = address_from_public_key(&key_pair.public_key);
+    let from = backup.address(&key_pair.public_key);
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: backup.everyday_intent(None)?,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -247,8 +463,9 @@ pub fn wallet_sign_payment_v2_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = sign_account_bytes(
+    let signature = backup.sign(
         &key_pair,
+        TX_SIGNATURE_CONTEXT,
         &signing_bytes,
         "wallet payment v2 signature verification failed",
     )?;
@@ -262,8 +479,20 @@ pub fn wallet_sign_payment_v2_from_fields(
     Ok(signed)
 }
 
-pub fn wallet_sign_asset_transaction_from_quote(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_asset_transaction_from_quote<'a>(
+    backup: impl Into<WalletAccount<'a>>,
+    quote_response: &RpcResponse,
+) -> Result<SignedAssetTransaction, WalletSdkError> {
+    wallet_sign_asset_transaction_from_quote_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        quote_response,
+    )
+}
+
+pub fn wallet_sign_asset_transaction_from_quote_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
     quote_response: &RpcResponse,
 ) -> Result<SignedAssetTransaction, WalletSdkError> {
     let result = validated_summary_result(quote_response, RpcResponseKind::AssetFeeQuote)
@@ -279,7 +508,8 @@ pub fn wallet_sign_asset_transaction_from_quote(
         WalletSdkError::new(format!("asset fee quote operation parse failed: {error}"))
     })?;
     operation.validate().map_err(WalletSdkError::new)?;
-    wallet_sign_asset_transaction_from_fields(
+    wallet_sign_asset_transaction_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignAssetTransactionFields {
             chain_id: clean_string_field(result, "chain_id")
@@ -302,17 +532,29 @@ pub fn wallet_sign_asset_transaction_from_quote(
     )
 }
 
-pub fn wallet_sign_asset_transaction_from_fields(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_asset_transaction_from_fields<'a>(
+    backup: impl Into<WalletAccount<'a>>,
     fields: WalletSignAssetTransactionFields,
 ) -> Result<SignedAssetTransaction, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    if fields.chain_id != backup.chain_id {
-        return Err(WalletSdkError::new(format!(
-            "asset transaction chain_id `{}` does not match wallet backup chain_id `{}`",
-            fields.chain_id, backup.chain_id
-        )));
-    }
+    wallet_sign_asset_transaction_from_fields_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        fields,
+    )
+}
+
+pub fn wallet_sign_asset_transaction_from_fields_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
+    fields: WalletSignAssetTransactionFields,
+) -> Result<SignedAssetTransaction, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
+    let backup = backup.into();
+    let key_pair = backup.key(
+        &fields.chain_id,
+        &fields.genesis_hash,
+        fields.protocol_version,
+    )?;
     if fields.fee == 0 {
         return Err(WalletSdkError::new(
             "wallet asset transaction fee must be nonzero",
@@ -324,8 +566,7 @@ pub fn wallet_sign_asset_transaction_from_fields(
         ));
     }
 
-    let key_pair = derive_account_signing_key(backup)?;
-    let source = address_from_public_key(&key_pair.public_key);
+    let source = backup.address(&key_pair.public_key);
     if fields.source != source {
         return Err(WalletSdkError::new(format!(
             "asset transaction source `{}` does not match wallet address `{}`",
@@ -334,6 +575,8 @@ pub fn wallet_sign_asset_transaction_from_fields(
     }
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: backup.everyday_intent(None)?,
+        root_business: None,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -347,8 +590,9 @@ pub fn wallet_sign_asset_transaction_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = sign_account_bytes(
+    let signature = backup.sign(
         &key_pair,
+        TX_SIGNATURE_CONTEXT,
         &signing_bytes,
         "wallet asset transaction signature verification failed",
     )?;
@@ -359,14 +603,26 @@ pub fn wallet_sign_asset_transaction_from_fields(
         signature_hex: crypto_bytes_to_hex(&signature),
     };
     signed.validate().map_err(WalletSdkError::new)?;
-    wallet_require_canonical_destinations(
+    backup.check_destinations(
         &postfiat_execution::asset_transaction_destination_addresses(&signed),
     )?;
     Ok(signed)
 }
 
-pub fn wallet_sign_escrow_transaction_from_quote(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_escrow_transaction_from_quote<'a>(
+    backup: impl Into<WalletAccount<'a>>,
+    quote_response: &RpcResponse,
+) -> Result<SignedEscrowTransaction, WalletSdkError> {
+    wallet_sign_escrow_transaction_from_quote_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        quote_response,
+    )
+}
+
+pub fn wallet_sign_escrow_transaction_from_quote_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
     quote_response: &RpcResponse,
 ) -> Result<SignedEscrowTransaction, WalletSdkError> {
     let result = validated_summary_result(quote_response, RpcResponseKind::EscrowFeeQuote)
@@ -382,7 +638,8 @@ pub fn wallet_sign_escrow_transaction_from_quote(
         WalletSdkError::new(format!("escrow fee quote operation parse failed: {error}"))
     })?;
     operation.validate().map_err(WalletSdkError::new)?;
-    wallet_sign_escrow_transaction_from_fields(
+    wallet_sign_escrow_transaction_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignEscrowTransactionFields {
             chain_id: clean_string_field(result, "chain_id")
@@ -405,17 +662,29 @@ pub fn wallet_sign_escrow_transaction_from_quote(
     )
 }
 
-pub fn wallet_sign_escrow_transaction_from_fields(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_escrow_transaction_from_fields<'a>(
+    backup: impl Into<WalletAccount<'a>>,
     fields: WalletSignEscrowTransactionFields,
 ) -> Result<SignedEscrowTransaction, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    if fields.chain_id != backup.chain_id {
-        return Err(WalletSdkError::new(format!(
-            "escrow transaction chain_id `{}` does not match wallet backup chain_id `{}`",
-            fields.chain_id, backup.chain_id
-        )));
-    }
+    wallet_sign_escrow_transaction_from_fields_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        fields,
+    )
+}
+
+pub fn wallet_sign_escrow_transaction_from_fields_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
+    fields: WalletSignEscrowTransactionFields,
+) -> Result<SignedEscrowTransaction, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
+    let backup = backup.into();
+    let key_pair = backup.key(
+        &fields.chain_id,
+        &fields.genesis_hash,
+        fields.protocol_version,
+    )?;
     if fields.fee == 0 {
         return Err(WalletSdkError::new(
             "wallet escrow transaction fee must be nonzero",
@@ -427,8 +696,7 @@ pub fn wallet_sign_escrow_transaction_from_fields(
         ));
     }
 
-    let key_pair = derive_account_signing_key(backup)?;
-    let source = address_from_public_key(&key_pair.public_key);
+    let source = backup.address(&key_pair.public_key);
     if fields.source != source {
         return Err(WalletSdkError::new(format!(
             "escrow transaction source `{}` does not match wallet address `{}`",
@@ -437,6 +705,8 @@ pub fn wallet_sign_escrow_transaction_from_fields(
     }
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: backup.everyday_intent(None)?,
+        root_business: None,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -450,8 +720,9 @@ pub fn wallet_sign_escrow_transaction_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = sign_account_bytes(
+    let signature = backup.sign(
         &key_pair,
+        TX_SIGNATURE_CONTEXT,
         &signing_bytes,
         "wallet escrow transaction signature verification failed",
     )?;
@@ -462,14 +733,26 @@ pub fn wallet_sign_escrow_transaction_from_fields(
         signature_hex: crypto_bytes_to_hex(&signature),
     };
     signed.validate().map_err(WalletSdkError::new)?;
-    wallet_require_canonical_destinations(
+    backup.check_destinations(
         &postfiat_execution::escrow_transaction_destination_addresses(&signed),
     )?;
     Ok(signed)
 }
 
-pub fn wallet_sign_nft_transaction_from_quote(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_nft_transaction_from_quote<'a>(
+    backup: impl Into<WalletAccount<'a>>,
+    quote_response: &RpcResponse,
+) -> Result<SignedNftTransaction, WalletSdkError> {
+    wallet_sign_nft_transaction_from_quote_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        quote_response,
+    )
+}
+
+pub fn wallet_sign_nft_transaction_from_quote_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
     quote_response: &RpcResponse,
 ) -> Result<SignedNftTransaction, WalletSdkError> {
     let result = validated_summary_result(quote_response, RpcResponseKind::NftFeeQuote)
@@ -485,7 +768,8 @@ pub fn wallet_sign_nft_transaction_from_quote(
         WalletSdkError::new(format!("nft fee quote operation parse failed: {error}"))
     })?;
     operation.validate().map_err(WalletSdkError::new)?;
-    wallet_sign_nft_transaction_from_fields(
+    wallet_sign_nft_transaction_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignNftTransactionFields {
             chain_id: clean_string_field(result, "chain_id")
@@ -508,17 +792,29 @@ pub fn wallet_sign_nft_transaction_from_quote(
     )
 }
 
-pub fn wallet_sign_nft_transaction_from_fields(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_nft_transaction_from_fields<'a>(
+    backup: impl Into<WalletAccount<'a>>,
     fields: WalletSignNftTransactionFields,
 ) -> Result<SignedNftTransaction, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    if fields.chain_id != backup.chain_id {
-        return Err(WalletSdkError::new(format!(
-            "nft transaction chain_id `{}` does not match wallet backup chain_id `{}`",
-            fields.chain_id, backup.chain_id
-        )));
-    }
+    wallet_sign_nft_transaction_from_fields_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        fields,
+    )
+}
+
+pub fn wallet_sign_nft_transaction_from_fields_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
+    fields: WalletSignNftTransactionFields,
+) -> Result<SignedNftTransaction, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
+    let backup = backup.into();
+    let key_pair = backup.key(
+        &fields.chain_id,
+        &fields.genesis_hash,
+        fields.protocol_version,
+    )?;
     if fields.fee == 0 {
         return Err(WalletSdkError::new(
             "wallet nft transaction fee must be nonzero",
@@ -530,8 +826,7 @@ pub fn wallet_sign_nft_transaction_from_fields(
         ));
     }
 
-    let key_pair = derive_account_signing_key(backup)?;
-    let source = address_from_public_key(&key_pair.public_key);
+    let source = backup.address(&key_pair.public_key);
     if fields.source != source {
         return Err(WalletSdkError::new(format!(
             "nft transaction source `{}` does not match wallet address `{}`",
@@ -540,6 +835,8 @@ pub fn wallet_sign_nft_transaction_from_fields(
     }
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: backup.everyday_intent(None)?,
+        root_business: None,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -553,8 +850,9 @@ pub fn wallet_sign_nft_transaction_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = sign_account_bytes(
+    let signature = backup.sign(
         &key_pair,
+        TX_SIGNATURE_CONTEXT,
         &signing_bytes,
         "wallet nft transaction signature verification failed",
     )?;
@@ -565,9 +863,9 @@ pub fn wallet_sign_nft_transaction_from_fields(
         signature_hex: crypto_bytes_to_hex(&signature),
     };
     signed.validate().map_err(WalletSdkError::new)?;
-    wallet_require_canonical_destinations(
-        &postfiat_execution::nft_transaction_destination_addresses(&signed),
-    )?;
+    backup.check_destinations(&postfiat_execution::nft_transaction_destination_addresses(
+        &signed,
+    ))?;
     Ok(signed)
 }
 
@@ -956,13 +1254,27 @@ pub const OFFER_QUOTE_REQUEST_REQUIRED: &str =
 /// this SDK's `OfferTransactionOperation`, which does not hold a field it does
 /// not know. A quote that echoes such a field is refused, because the signature
 /// would leave it out.
-pub fn wallet_sign_offer_transaction_for_request(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_offer_transaction_for_request<'a>(
+    backup: impl Into<WalletAccount<'a>>,
+    request: &RpcRequest,
+    quote_response: &RpcResponse,
+) -> Result<SignedOfferTransaction, WalletSdkError> {
+    wallet_sign_offer_transaction_for_request_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        request,
+        quote_response,
+    )
+}
+
+pub fn wallet_sign_offer_transaction_for_request_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
     request: &RpcRequest,
     quote_response: &RpcResponse,
 ) -> Result<SignedOfferTransaction, WalletSdkError> {
     let (result, requested) = offer_quote_checked_for_request(request, quote_response)?;
-    sign_validated_offer_quote(backup, result, &requested)
+    sign_validated_offer_quote(fee_limit, backup, result, &requested)
 }
 
 /// Signs nothing.
@@ -1005,8 +1317,9 @@ fn offer_operation_not_preserved(
 /// Signs the operation of `result`, a validated `offer_fee_quote` result that
 /// is for the request whose operation is `requested`
 /// ([`validate_offer_quote_for_request`]).
-fn sign_validated_offer_quote(
-    backup: &WalletBackupFile,
+fn sign_validated_offer_quote<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
     result: &Value,
     requested: &Value,
 ) -> Result<SignedOfferTransaction, WalletSdkError> {
@@ -1030,7 +1343,8 @@ fn sign_validated_offer_quote(
         ));
     }
     operation.validate().map_err(WalletSdkError::new)?;
-    wallet_sign_offer_transaction_from_fields(
+    wallet_sign_offer_transaction_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignOfferTransactionFields {
             chain_id: clean_string_field(result, "chain_id")
@@ -1053,17 +1367,29 @@ fn sign_validated_offer_quote(
     )
 }
 
-pub fn wallet_sign_offer_transaction_from_fields(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_offer_transaction_from_fields<'a>(
+    backup: impl Into<WalletAccount<'a>>,
     fields: WalletSignOfferTransactionFields,
 ) -> Result<SignedOfferTransaction, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    if fields.chain_id != backup.chain_id {
-        return Err(WalletSdkError::new(format!(
-            "offer transaction chain_id `{}` does not match wallet backup chain_id `{}`",
-            fields.chain_id, backup.chain_id
-        )));
-    }
+    wallet_sign_offer_transaction_from_fields_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        fields,
+    )
+}
+
+pub fn wallet_sign_offer_transaction_from_fields_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
+    fields: WalletSignOfferTransactionFields,
+) -> Result<SignedOfferTransaction, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
+    let backup = backup.into();
+    let key_pair = backup.key(
+        &fields.chain_id,
+        &fields.genesis_hash,
+        fields.protocol_version,
+    )?;
     if fields.fee == 0 {
         return Err(WalletSdkError::new(
             "wallet offer transaction fee must be nonzero",
@@ -1075,8 +1401,7 @@ pub fn wallet_sign_offer_transaction_from_fields(
         ));
     }
 
-    let key_pair = derive_account_signing_key(backup)?;
-    let source = address_from_public_key(&key_pair.public_key);
+    let source = backup.address(&key_pair.public_key);
     if fields.source != source {
         return Err(WalletSdkError::new(format!(
             "offer transaction source `{}` does not match wallet address `{}`",
@@ -1085,6 +1410,8 @@ pub fn wallet_sign_offer_transaction_from_fields(
     }
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: backup.everyday_intent(None)?,
+        root_business: None,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -1098,8 +1425,9 @@ pub fn wallet_sign_offer_transaction_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = sign_account_bytes(
+    let signature = backup.sign(
         &key_pair,
+        TX_SIGNATURE_CONTEXT,
         &signing_bytes,
         "wallet offer transaction signature verification failed",
     )?;
@@ -1117,6 +1445,15 @@ pub fn wallet_sign_owned_transfer_order(
     backup: &WalletBackupFile,
     order: OwnedTransferOrder,
 ) -> Result<WalletOwnedTransferSignature, WalletSdkError> {
+    wallet_sign_owned_transfer_order_with_fee_limit(WalletFeeLimit::default(), backup, order)
+}
+
+pub fn wallet_sign_owned_transfer_order_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    order: OwnedTransferOrder,
+) -> Result<WalletOwnedTransferSignature, WalletSdkError> {
+    fee_limit.check(order.fee)?;
     validate_wallet_backup_file(backup)?;
     validate_owned_certificate_domain_for_wallet(backup, &order.domain)?;
     require_owned_certificate_domain_schema(
@@ -1165,6 +1502,15 @@ pub fn wallet_sign_owned_unwrap_order(
     backup: &WalletBackupFile,
     order: OwnedUnwrapOrder,
 ) -> Result<WalletOwnedUnwrapSignature, WalletSdkError> {
+    wallet_sign_owned_unwrap_order_with_fee_limit(WalletFeeLimit::default(), backup, order)
+}
+
+pub fn wallet_sign_owned_unwrap_order_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    order: OwnedUnwrapOrder,
+) -> Result<WalletOwnedUnwrapSignature, WalletSdkError> {
+    fee_limit.check(order.fee)?;
     validate_wallet_backup_file(backup)?;
     validate_owned_certificate_domain_for_wallet(backup, &order.domain)?;
     require_owned_certificate_domain_schema(
@@ -1212,13 +1558,43 @@ pub fn wallet_sign_owned_unwrap_order(
     })
 }
 
-pub fn wallet_sign_owned_transfer_order_v3(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_owned_transfer_order_v3<'a>(
+    backup: impl Into<WalletAccount<'a>>,
     order: postfiat_types::OwnedTransferOrderV3,
     capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
 ) -> Result<postfiat_types::SignedOwnedTransferOrderV3, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    validate_fastpay_v3_wallet_context(backup, &order.domain, &order.recovery, capabilities)?;
+    wallet_sign_owned_transfer_order_v3_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        order,
+        capabilities,
+    )
+}
+
+pub fn wallet_sign_owned_transfer_order_v3_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
+    order: postfiat_types::OwnedTransferOrderV3,
+    capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
+) -> Result<postfiat_types::SignedOwnedTransferOrderV3, WalletSdkError> {
+    fee_limit.check(order.fee)?;
+    let backup = backup.into();
+    let key_pair = backup.key(
+        &order.domain.chain_id,
+        &order.domain.genesis_hash,
+        order.domain.protocol_version,
+    )?;
+    let expected_epoch = match backup {
+        WalletAccount::Legacy(_) => None,
+        #[cfg(feature = "new-devnet-accounts")]
+        WalletAccount::Appointed { epoch, .. } => Some(epoch),
+    };
+    if expected_epoch != order.recovery.owner_key_epoch {
+        return Err(WalletSdkError::new(
+            "FastPay order epoch does not match the wallet",
+        ));
+    }
+    validate_fastpay_v3_wallet_context(&order.domain, &order.recovery, capabilities)?;
     if order.inputs.is_empty() || order.outputs.is_empty() {
         return Err(WalletSdkError::new(
             "FastPay v3 transfer requires inputs and outputs",
@@ -1229,25 +1605,14 @@ pub fn wallet_sign_owned_transfer_order_v3(
             "FastPay v3 transfer lock ID does not match its order",
         ));
     }
-    let key_pair = derive_wallet_key_pair(backup)?;
     let owner_pubkey_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let signing_bytes = postfiat_execution::owned_transfer_v3_signing_bytes(&order);
-    let signature = ml_dsa_65_sign_with_context(
-        &key_pair.private_key,
-        &signing_bytes,
+    let signature = backup.sign(
+        &key_pair,
         postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
-    )
-    .map_err(|error| WalletSdkError::new(format!("FastPay v3 transfer sign failed: {error}")))?;
-    if !ml_dsa_65_verify_with_context(
-        &key_pair.public_key,
         &signing_bytes,
-        &signature,
-        postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
-    ) {
-        return Err(WalletSdkError::new(
-            "FastPay v3 transfer signature verification failed",
-        ));
-    }
+        "FastPay signature verification failed",
+    )?;
     Ok(postfiat_types::SignedOwnedTransferOrderV3 {
         order,
         owner_pubkey_hex,
@@ -1255,13 +1620,43 @@ pub fn wallet_sign_owned_transfer_order_v3(
     })
 }
 
-pub fn wallet_sign_owned_unwrap_order_v3(
-    backup: &WalletBackupFile,
+pub fn wallet_sign_owned_unwrap_order_v3<'a>(
+    backup: impl Into<WalletAccount<'a>>,
     order: postfiat_types::OwnedUnwrapOrderV3,
     capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
 ) -> Result<postfiat_types::SignedOwnedUnwrapOrderV3, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    validate_fastpay_v3_wallet_context(backup, &order.domain, &order.recovery, capabilities)?;
+    wallet_sign_owned_unwrap_order_v3_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        order,
+        capabilities,
+    )
+}
+
+pub fn wallet_sign_owned_unwrap_order_v3_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    backup: impl Into<WalletAccount<'a>>,
+    order: postfiat_types::OwnedUnwrapOrderV3,
+    capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
+) -> Result<postfiat_types::SignedOwnedUnwrapOrderV3, WalletSdkError> {
+    fee_limit.check(order.fee)?;
+    let backup = backup.into();
+    let key_pair = backup.key(
+        &order.domain.chain_id,
+        &order.domain.genesis_hash,
+        order.domain.protocol_version,
+    )?;
+    let expected_epoch = match backup {
+        WalletAccount::Legacy(_) => None,
+        #[cfg(feature = "new-devnet-accounts")]
+        WalletAccount::Appointed { epoch, .. } => Some(epoch),
+    };
+    if expected_epoch != order.recovery.owner_key_epoch {
+        return Err(WalletSdkError::new(
+            "FastPay order epoch does not match the wallet",
+        ));
+    }
+    validate_fastpay_v3_wallet_context(&order.domain, &order.recovery, capabilities)?;
     if order.inputs.is_empty() || order.to_address.is_empty() || order.amount == 0 {
         return Err(WalletSdkError::new(
             "FastPay v3 unwrap requires inputs, amount, and destination",
@@ -1272,25 +1667,14 @@ pub fn wallet_sign_owned_unwrap_order_v3(
             "FastPay v3 unwrap lock ID does not match its order",
         ));
     }
-    let key_pair = derive_wallet_key_pair(backup)?;
     let owner_pubkey_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let signing_bytes = postfiat_execution::owned_unwrap_v3_signing_bytes(&order);
-    let signature = ml_dsa_65_sign_with_context(
-        &key_pair.private_key,
-        &signing_bytes,
+    let signature = backup.sign(
+        &key_pair,
         postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
-    )
-    .map_err(|error| WalletSdkError::new(format!("FastPay v3 unwrap sign failed: {error}")))?;
-    if !ml_dsa_65_verify_with_context(
-        &key_pair.public_key,
         &signing_bytes,
-        &signature,
-        postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
-    ) {
-        return Err(WalletSdkError::new(
-            "FastPay v3 unwrap signature verification failed",
-        ));
-    }
+        "FastPay signature verification failed",
+    )?;
     Ok(postfiat_types::SignedOwnedUnwrapOrderV3 {
         order,
         owner_pubkey_hex,
@@ -1336,13 +1720,12 @@ pub fn wallet_verify_fastpay_apply_ack_v1(
 }
 
 fn validate_fastpay_v3_wallet_context(
-    backup: &WalletBackupFile,
     domain: &OwnedCertificateDomain,
     recovery: &postfiat_types::FastPayOrderRecoveryV1,
     capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
 ) -> Result<(), WalletSdkError> {
     capabilities.validate().map_err(WalletSdkError::new)?;
-    validate_owned_certificate_domain_for_wallet(backup, domain)?;
+    validate_owned_domain_chain(&domain.chain_id, domain)?;
     require_owned_certificate_domain_schema(
         domain,
         postfiat_types::OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3,
@@ -1440,6 +1823,13 @@ pub fn validate_owned_certificate_domain_for_wallet(
     backup: &WalletBackupFile,
     domain: &OwnedCertificateDomain,
 ) -> Result<(), WalletSdkError> {
+    validate_owned_domain_chain(&backup.chain_id, domain)
+}
+
+fn validate_owned_domain_chain(
+    chain_id: &str,
+    domain: &OwnedCertificateDomain,
+) -> Result<(), WalletSdkError> {
     if !matches!(
         domain.schema.as_str(),
         postfiat_types::OWNED_CERTIFICATE_DOMAIN_SCHEMA_V2
@@ -1449,10 +1839,10 @@ pub fn validate_owned_certificate_domain_for_wallet(
             "FastPay certificate domain uses an unsupported schema",
         ));
     }
-    if domain.chain_id != backup.chain_id {
+    if domain.chain_id != chain_id {
         return Err(WalletSdkError::new(format!(
             "FastPay certificate domain chain `{}` does not match wallet chain `{}`",
-            domain.chain_id, backup.chain_id
+            domain.chain_id, chain_id
         )));
     }
     if domain.protocol_version == 0 {
@@ -1490,8 +1880,51 @@ fn require_owned_certificate_domain_schema(
     Ok(())
 }
 
-fn validate_wallet_backup_file(backup: &WalletBackupFile) -> Result<(), WalletSdkError> {
-    if backup.schema != WALLET_BACKUP_FILE_SCHEMA {
+pub fn recovery_code(seed: &[u8; 32]) -> Zeroizing<String> {
+    let digest = Zeroizing::new(crypto_hash_bytes("postfiat.recovery.v1", seed));
+    let mut out = Zeroizing::new(String::with_capacity(89));
+    out.push_str("pfseed1-");
+    out.push_str(&Zeroizing::new(crypto_bytes_to_hex(seed)));
+    out.push('-');
+    out.push_str(&crypto_bytes_to_hex(&digest[..8]));
+    out
+}
+
+fn backup_checksum(backup: &WalletBackupFile) -> String {
+    let body = Zeroizing::new(
+        serde_json::to_vec(&(
+            &backup.schema,
+            &backup.algorithm_id,
+            &backup.kdf,
+            &backup.derivation_domain,
+            &backup.chain_id,
+            backup.account_index,
+            &backup.key_role,
+            &backup.child_seed,
+        ))
+        .expect("fixed wallet fields"),
+    );
+    crypto_bytes_to_hex(&crypto_hash_bytes("postfiat.wallet.backup.v2", &body)[..16])
+}
+
+pub fn validate_wallet_backup_file(backup: &WalletBackupFile) -> Result<(), WalletSdkError> {
+    if backup.schema == WALLET_BACKUP_FILE_SCHEMA {
+        if !backup.master_seed_hex.is_empty()
+            || backup.checksum != backup_checksum(backup)
+            || backup.child_seed.len() != 64
+            || !backup
+                .child_seed
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(WalletSdkError::new(
+                "invalid wallet child or backup checksum",
+            ));
+        }
+    } else if backup.schema != "postfiat-wallet-backup-v1"
+        || !backup.child_seed.is_empty()
+        || !backup.checksum.is_empty()
+    {
         return Err(WalletSdkError::new(format!(
             "wallet backup uses unsupported schema `{}`",
             backup.schema
@@ -1525,6 +1958,9 @@ fn validate_wallet_backup_file(backup: &WalletBackupFile) -> Result<(), WalletSd
             backup.key_role
         )));
     }
+    if backup.schema == WALLET_BACKUP_FILE_SCHEMA {
+        return Ok(());
+    }
     let normalized_seed =
         Zeroizing::new(normalized_wallet_master_seed_hex(&backup.master_seed_hex)?);
     if backup.master_seed_hex.as_str() != normalized_seed.as_str() {
@@ -1552,24 +1988,6 @@ pub(super) fn derive_account_signing_key(
         .map_err(|error| WalletSdkError::new(error.to_string()))
 }
 
-pub(super) fn sign_account_bytes(
-    key: &SignatureKeyPair,
-    message: &[u8],
-    verification_error: &'static str,
-) -> Result<Vec<u8>, WalletSdkError> {
-    let signature = signature::sign(key.scheme, &key.private_key, TX_SIGNATURE_CONTEXT, message)
-        .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    signature::verify(
-        key.scheme,
-        &key.public_key,
-        TX_SIGNATURE_CONTEXT,
-        message,
-        &signature,
-    )
-    .map_err(|_| WalletSdkError::new(verification_error))?;
-    Ok(signature)
-}
-
 pub fn derive_wallet_key_pair(
     backup: &WalletBackupFile,
 ) -> Result<postfiat_crypto_provider::MlDsa65KeyPair, WalletSdkError> {
@@ -1588,7 +2006,19 @@ pub fn derive_wallet_key_pair(
 
 fn derive_wallet_seed(backup: &WalletBackupFile) -> Result<Zeroizing<[u8; 32]>, WalletSdkError> {
     validate_wallet_backup_file(backup)?;
-    let master_seed = Zeroizing::new(wallet_master_seed_bytes(&backup.master_seed_hex)?);
+    if backup.schema == WALLET_BACKUP_FILE_SCHEMA {
+        return wallet_master_seed_bytes(&backup.child_seed).map(Zeroizing::new);
+    }
+    derive_child(backup, &backup.master_seed_hex)
+}
+
+// Private-only derivation. Keep the v1 address mapping, but give the signer
+// only its own role, chain and index child, never its parent or sibling keys.
+fn derive_child(
+    backup: &WalletBackupFile,
+    hex: &str,
+) -> Result<Zeroizing<[u8; 32]>, WalletSdkError> {
+    let master_seed = Zeroizing::new(wallet_master_seed_bytes(hex)?);
     let master_seed_hex = Zeroizing::new(crypto_bytes_to_hex(&master_seed[..]));
     let derivation_payload = Zeroizing::new(
         serde_json::to_vec(&(
@@ -1628,4 +2058,32 @@ fn wallet_master_seed_bytes(seed_hex: &str) -> Result<[u8; 32], WalletSdkError> 
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&bytes);
     Ok(seed)
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    #[test]
+    fn checksummed_recovery_and_isolated_children() {
+        let parent = [0x34; 32];
+        let code = recovery_code(&parent);
+        let mut child = wallet_backup_from_master_seed("test", code.as_str(), 0).unwrap();
+        let sibling = wallet_backup_from_master_seed("test", code.as_str(), 1).unwrap();
+        assert_ne!(child.child_seed, sibling.child_seed);
+        let mut corrupted = code.clone();
+        corrupted.replace_range(8..9, "0");
+        assert!(wallet_backup_from_master_seed("test", corrupted.as_str(), 0).is_err());
+        let json = serde_json::to_string(&child).unwrap();
+        assert!(!json.contains("master_seed_hex") && !json.contains(&"34".repeat(32)));
+        let restored = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            wallet_identity_from_backup(&child).unwrap(),
+            wallet_identity_from_backup(&restored).unwrap()
+        );
+        child.account_index = 1;
+        assert!(wallet_identity_from_backup(&child).is_err());
+        child.account_index = 0;
+        child.child_seed.replace_range(0..1, "g");
+        assert!(wallet_identity_from_backup(&child).is_err());
+    }
 }

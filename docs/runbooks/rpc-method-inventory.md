@@ -1,7 +1,7 @@
 # RPC Method Inventory
 
 Status: code-derived inventory
-Date: 2026-12-01
+Date: 2026-12-19
 Report: `docs/runbooks/rpc-method-inventory.json`
 
 This inventory is generated from Rust SDK method constants, node RPC dispatch,
@@ -14,10 +14,10 @@ method lacks an explicit posture.
 
 ## Summary
 
-- Total methods observed: 177
+- Total methods observed: 178
 - Read-only public methods: 93
 - Public cryptographically authorized protocol mutations: 12
-- Controlled write gated methods: 17
+- Controlled write gated methods: 18
 - Privacy-alpha gated methods: 4
 - Private action admission methods: 2
 - Owned-lane methods (switchable): 9
@@ -137,6 +137,7 @@ method lacks an explicit posture.
 | mempool_submit_signed_escrow_transaction | controlled_write_gated | no | yes | yes | yes | yes |  |
 | mempool_submit_signed_escrow_transaction_finality | controlled_write_gated | no | yes | no | no | yes |  |
 | mempool_submit_signed_nft_transaction | controlled_write_gated | no | yes | yes | yes | yes |  |
+| mempool_submit_signed_nft_transaction_finality | controlled_write_gated | no | yes | no | no | no |  |
 | mempool_submit_signed_offer_transaction | controlled_write_gated | no | yes | yes | yes | yes |  |
 | mempool_submit_signed_offer_transaction_finality | controlled_write_gated | no | yes | no | no | no |  |
 | mempool_submit_signed_payment_v2 | controlled_write_gated | no | yes | yes | yes | yes |  |

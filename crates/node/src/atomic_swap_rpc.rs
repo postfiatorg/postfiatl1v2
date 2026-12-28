@@ -59,6 +59,8 @@ pub struct AtomicSwapFeeQuoteOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtomicSwapLegFeeQuoteReport {
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub owner: String,
     pub sender_balance: u64,
     pub sender_sequence: u64,
@@ -73,6 +75,10 @@ pub struct AtomicSwapLegFeeQuoteReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtomicSwapFeeQuoteReport {
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub parent_height: u64,
@@ -102,20 +108,24 @@ pub struct AtomicSwapTargetBatchOptions {
 }
 
 fn atomic_swap_quote_placeholder(
+    genesis: &Genesis,
     unsigned: UnsignedAtomicSwapTransaction,
 ) -> SignedAtomicSwapTransaction {
-    let placeholder_public_key = "00".repeat(ML_DSA_65_PUBLIC_KEY_BYTES);
-    let placeholder_signature = "00".repeat(ML_DSA_65_SIGNATURE_BYTES);
+    let scheme = genesis.account_signature_scheme(false);
+    let placeholder_public_key = "00".repeat(scheme.public_key_len());
+    let placeholder_signature = "00".repeat(scheme.signature_len());
     SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: unsigned.leg_0.owner.clone(),
-            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            algorithm_id: scheme.algorithm_id().to_string(),
             public_key_hex: placeholder_public_key.clone(),
             signature_hex: placeholder_signature.clone(),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: unsigned.leg_1.owner.clone(),
-            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            algorithm_id: scheme.algorithm_id().to_string(),
             public_key_hex: placeholder_public_key,
             signature_hex: placeholder_signature,
         },
@@ -174,7 +184,8 @@ pub fn atomic_swap_fee_quote(
             "atomic swap quote height overflow",
         )
     })?;
-    let compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     if compatibility.atomic_swap_paused {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -233,18 +244,28 @@ pub fn atomic_swap_fee_quote(
         io::Error::new(io::ErrorKind::InvalidInput, "leg_1 owner sequence overflow")
     })?;
 
+    let intent = |account: &postfiat_types::Account| {
+        let chain_hash = genesis.root_account_hash?;
+        let epoch = account.root_authority.as_ref()?.epoch;
+        Some(postfiat_types::root_accounts::EverydayIntent { chain_hash, epoch })
+    };
     let unsigned = UnsignedAtomicSwapTransaction {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: genesis
+            .account_signature_scheme(false)
+            .algorithm_id()
+            .into(),
         rfq_hash: options.rfq_hash,
         market_envelope_hash: options.market_envelope_hash,
         nav_epoch: options.nav_epoch,
         expires_at_height: options.expires_at_height,
         swap_nonce: options.swap_nonce,
         leg_0: AtomicSwapLeg {
+            everyday_intent: intent(owner_0),
+            root_authority: None,
             owner: options.leg_0.owner,
             recipient: options.leg_0.recipient,
             issuer: options.leg_0.issuer,
@@ -254,6 +275,8 @@ pub fn atomic_swap_fee_quote(
             fee: MIN_TRANSFER_FEE,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: intent(owner_1),
+            root_authority: None,
             owner: options.leg_1.owner,
             recipient: options.leg_1.recipient,
             issuer: options.leg_1.issuer,
@@ -267,7 +290,7 @@ pub fn atomic_swap_fee_quote(
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
-    let mut quote_transaction = atomic_swap_quote_placeholder(unsigned);
+    let mut quote_transaction = atomic_swap_quote_placeholder(&genesis, unsigned);
     validate_atomic_swap_market_binding(&ledger, &quote_transaction).map_err(
         |(code, message)| {
             io::Error::new(
@@ -276,21 +299,21 @@ pub fn atomic_swap_fee_quote(
             )
         },
     )?;
+    let v1 = compatibility.fee_schedule_v1_active(quote_height);
     let mut stabilized = false;
     for _ in 0..32 {
-        let base_fee = minimum_atomic_swap_fee(&quote_transaction);
-        let minimum_0 = base_fee
-            .checked_add(atomic_swap_leg_state_expansion_fee(
-                &ledger,
-                &quote_transaction.unsigned.leg_0,
-            ))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "leg_0 fee overflow"))?;
-        let minimum_1 = base_fee
-            .checked_add(atomic_swap_leg_state_expansion_fee(
-                &ledger,
-                &quote_transaction.unsigned.leg_1,
-            ))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "leg_1 fee overflow"))?;
+        let minimum_0 = postfiat_execution::effective_atomic_leg_fee(
+            &ledger,
+            &quote_transaction,
+            &quote_transaction.unsigned.leg_0,
+            v1,
+        );
+        let minimum_1 = postfiat_execution::effective_atomic_leg_fee(
+            &ledger,
+            &quote_transaction,
+            &quote_transaction.unsigned.leg_1,
+            v1,
+        );
         if quote_transaction.unsigned.leg_0.fee == minimum_0
             && quote_transaction.unsigned.leg_1.fee == minimum_1
         {
@@ -307,7 +330,6 @@ pub fn atomic_swap_fee_quote(
         ));
     }
 
-    let base_fee = minimum_atomic_swap_fee(&quote_transaction);
     let state_expansion_0 =
         atomic_swap_leg_state_expansion_fee(&ledger, &quote_transaction.unsigned.leg_0);
     let state_expansion_1 =
@@ -320,9 +342,19 @@ pub fn atomic_swap_fee_quote(
         postfiat_execution::required_account_reserve(&quote_transaction.unsigned.leg_0.owner);
     let reserve_1 =
         postfiat_execution::required_account_reserve(&quote_transaction.unsigned.leg_1.owner);
-    let weight = atomic_swap_transaction_weight_bytes(&quote_transaction);
+    let weight = if v1 {
+        serde_json::to_vec(&quote_transaction)
+            .map_err(invalid_data)?
+            .len()
+    } else {
+        atomic_swap_transaction_weight_bytes(&quote_transaction)
+    };
 
     Ok(AtomicSwapFeeQuoteReport {
+        fee_schedule_v1_active: v1,
+        effective_minimum_fee: minimum_0
+            .checked_add(minimum_1)
+            .ok_or_else(|| invalid_data("fee_overflow"))?,
         schema: ATOMIC_SWAP_FEE_QUOTE_SCHEMA.to_string(),
         transaction_kind: postfiat_types::ATOMIC_SWAP_TRANSACTION_KIND.to_string(),
         parent_height: parent.height,
@@ -339,7 +371,8 @@ pub fn atomic_swap_fee_quote(
             sender_sequence: owner_0_sequence,
             sequence: sequence_0,
             mempool_pending_for_owner: pending_0,
-            base_atomic_swap_fee: base_fee,
+            effective_minimum_fee: minimum_0,
+            base_atomic_swap_fee: minimum_0 - state_expansion_0,
             state_expansion_fee: state_expansion_0,
             minimum_fee: minimum_0,
             sender_balance_after_fee: balance_after_0,
@@ -352,7 +385,8 @@ pub fn atomic_swap_fee_quote(
             sender_sequence: owner_1_sequence,
             sequence: sequence_1,
             mempool_pending_for_owner: pending_1,
-            base_atomic_swap_fee: base_fee,
+            effective_minimum_fee: minimum_1,
+            base_atomic_swap_fee: minimum_1 - state_expansion_1,
             state_expansion_fee: state_expansion_1,
             minimum_fee: minimum_1,
             sender_balance_after_fee: balance_after_1,
@@ -366,7 +400,19 @@ pub fn atomic_swap_fee_quote(
 pub fn submit_signed_atomic_swap_transaction_json_to_mempool(
     options: SignedAtomicSwapTransactionJsonSubmitOptions,
 ) -> io::Result<MempoolAtomicSwapEntry> {
-    if options.signed_atomic_swap_transaction_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
+    let size = options.signed_atomic_swap_transaction_json.len();
+    let root_extra = if cfg!(feature = "new-devnet-accounts") {
+        4 * postfiat_types::root_accounts::ROOT.signature_len()
+    } else {
+        0
+    };
+    if size > MAX_SIGNED_TRANSFER_JSON_BYTES + root_extra
+        || (size > MAX_SIGNED_TRANSFER_JSON_BYTES
+            && NodeStore::new(&options.data_dir)
+                .read_genesis()?
+                .root_account_hash
+                .is_none())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -376,6 +422,12 @@ pub fn submit_signed_atomic_swap_transaction_json_to_mempool(
     }
     let signed: SignedAtomicSwapTransaction =
         serde_json::from_str(&options.signed_atomic_swap_transaction_json).map_err(invalid_data)?;
+    if size > crate::mempool_proposals::swap_json_byte_limit(&signed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "swap JSON exceeds its signer byte allowance",
+        ));
+    }
     admit_signed_atomic_swap_to_mempool(&options.data_dir, signed)
 }
 
@@ -409,7 +461,8 @@ pub fn create_atomic_swap_mempool_batch_for_tx_id(
         ));
     }
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let mut dry_run_ledger = ledger;
     let receipt = execute_atomic_swap_transaction_with_compatibility(
         &genesis,

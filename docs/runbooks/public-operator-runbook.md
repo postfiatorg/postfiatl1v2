@@ -7,11 +7,11 @@ Audience: a prospective validator operator with no prior relationship to this
 project — "a stranger" — preparing to run an l1v2 validator when the public
 testnet opens.
 
-!!! warning "The public testnet is not open"
+!!! warning "Outside validator admission"
 
-    There is no public l1v2 network to join today. The only running network is
-    the closed controlled devnet `postfiat-wan-devnet-2`
-    ([current state](../status/chain-state-current.md)). This runbook
+    The controlled network is `postfiat-testnet-1`. The six validators
+    reported on [21 December](../status/chain-state-current.md) run `r15`.
+    This observation establishes no outside voting admission. This runbook
     documents, journey by journey, what a public operator will do, using only
     commands that exist in this repository now. Where a step is not yet
     possible for an outsider, a boxed gap note names the blocking item from
@@ -25,7 +25,7 @@ testnet opens.
 
 | Component and evidence | Chain / height | Last observed | Result |
 | --- | --- | --- | --- |
-| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 2059 | 2026-11-30 04:23:40–04:24:51 UTC | Six validators on v0.5.0-devnet2, one tip and state root |
+| [Validator release](https://github.com/postfiatorg/postfiatl1v2/pull/841) | postfiat-testnet-1 / 4376 | 2026-12-21 01:31 UTC | Six validators on r15, one state root |
 | [Validator-trust authority](https://github.com/postfiatorg/postfiatl1v2/blob/003af00011c6af086f14f4d4017e450a11eaf45f/docs/governance/cobalt.md#current-controlled-devnet-state) | postfiat-wan-devnet-2 / 924 | 2026-08-26 06:35:50 UTC | Cobalt last verified active for validator trust |
 | [Lane-export proof identity](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45938002025) | Source build / n/a | 2026-11-27T04:22:33Z | Unverified (workflow failure, comparison failure) |
 
@@ -39,7 +39,7 @@ testnet opens.
 generated validator and RPC service units are systemd units with strict
 sandboxing (`ProtectSystem=strict`, `NoNewPrivileges=true`, `UMask=0077`),
 running as a dedicated `postfiat` user. No committed hardware sizing exists
-yet for public operators; the controlled devnet runs six validators on
+yet for public operators; the earlier devnet ran six validators on
 commodity cloud hosts, and the genesis specification requires that
 verification work fit a reviewed commodity-hardware budget
 ([genesis spec §7](../architecture/l1v2-testnet-genesis-and-launch-spec.md)).
@@ -65,11 +65,10 @@ cargo build --release -p postfiat-node
 sha256sum target/release/postfiat-node         # record your own binary hash
 ```
 
-As of 30 November 2026, compare your recorded hash against the published
-`v0.5.0-devnet2` checksum (verification note below). For the controlled devnet, the deployed
-binary hash is recorded in [current state](../status/chain-state-current.md);
-your locally built hash will differ unless you build the exact deployed
-source revision with the same toolchain.
+Compare your recorded hash with the approved release for the intended
+chain and genesis. The November checksums and snapshot below apply only to
+devnet-2. For testnet-1, follow the [release process](../release-process.md)
+and [replica checks](account-tx-index.md#testnet-1-read-replicas).
 
 !!! note "Public devnet release available, checked 2026-11-30"
 
@@ -206,7 +205,7 @@ replaces `transport-validator-serve` on a validator that drives the chain
 (never both on one data directory); `rpc-serve` keeps running beside it, and
 its finality submits wait for the loop. The example unit is
 [`systemd/postfiat-validator-node.service.example`](https://github.com/postfiatorg/postfiatl1v2/blob/main/systemd/postfiat-validator-node.service.example).
-The controlled devnet's release predates it.
+The November devnet-2 release predates it.
 
 **Transport connection limits.** The service admits up to 256 open connections,
 reads up to 16 frames and answers up to 16 requests concurrently. It reserves

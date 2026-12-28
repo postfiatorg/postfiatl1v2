@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // owned_fence_status budget: each new fan-out spends a token of its source
 // address and of the gateway; joining a fan-out in flight spends none.

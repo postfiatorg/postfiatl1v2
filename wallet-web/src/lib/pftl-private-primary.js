@@ -1,3 +1,6 @@
+import { parseNavcoinUnits } from './navcoin-primary-route.js';
+import { assertWalletNetwork } from './utils.js';
+
 const READINESS_SCHEMA = 'postfiat.wallet.pftl_private_swap_readiness.v1';
 const UPSTREAM_READINESS_SCHEMA = 'postfiat.pftl_swap.readiness.v1';
 const QUOTE_SCHEMA = 'postfiat.pftl_swap.quote.v1';
@@ -151,10 +154,19 @@ export function buildPftlPrivateIntent({ quote, walletAddress, controlledWalletI
   };
 }
 
-export function signPftlPrivateIntent({ wasm, backupJson, intent } = {}) {
-  if (!wasm?.wallet_sign_pftl_swap_intent) throw new Error('Wallet WASM does not support Private NAVCoin signing');
+export function signPftlPrivateIntent({ wasm, backupJson, intent, reviewedQuote, confirmReview = text => window.confirm(text) } = {}) {
+  assertWalletNetwork(reviewedQuote);
   if (!backupJson) throw new Error('The unlocked wallet backup is unavailable');
-  const signed = wasm.wallet_sign_pftl_swap_intent(backupJson, JSON.stringify(intent));
+  const review = [
+    `Sign private ${intent.direction} on ${intent.chain_id}?`,
+    `Genesis: ${intent.genesis_hash}`,
+    `Protocol: ${intent.protocol_version}`,
+    `Input: ${intent.input_amount_atoms} ${intent.direction === 'issue' ? 'pfUSDC' : 'NAVCoin'} atoms`,
+    `Minimum output: ${intent.minimum_output_amount_atoms} ${intent.direction === 'issue' ? 'NAVCoin' : 'pfUSDC'} atoms`,
+    `Maximum fee: ${intent.maximum_fee_atoms} PFT atoms`,
+  ].join('\n');
+  if (!confirmReview(review)) throw new Error('Private swap cancelled');
+  const signed = wasm.signReviewed(backupJson, 'private_primary', reviewedQuote, intent);
   if (signed?.schema !== SIGNED_INTENT_SCHEMA
     || signed?.intent?.idempotency_key !== intent.idempotency_key
     || signed?.intent?.quote_id !== intent.quote_id) {
@@ -163,13 +175,20 @@ export function signPftlPrivateIntent({ wasm, backupJson, intent } = {}) {
   return signed;
 }
 
+function matchPrivateJob(response, intent) {
+  if (!intent.idempotency_key || !intent.quote_id || response?.swap?.idempotency_key !== intent.idempotency_key
+    || response.swap.quote_id !== intent.quote_id) throw new Error('Private NAVCoin job differs from the signed intent');
+  return response;
+}
+
 export async function submitPftlPrivateIntent(signedIntent, options = {}) {
   if (signedIntent?.schema !== SIGNED_INTENT_SCHEMA) throw new Error('A signed Private NAVCoin intent is required');
-  return requestJson('/api/pftl-private-swap/jobs', {
+  const response = await requestJson('/api/pftl-private-swap/jobs', {
     method: 'POST',
     body: { signed_intent: signedIntent },
     ...options,
   });
+  return matchPrivateJob(response, signedIntent.intent);
 }
 
 export async function loadPftlPrivateStatus(idempotencyKey, options = {}) {
@@ -212,7 +231,7 @@ export async function completePftlPrivateIntent(
     }
     if (signal?.aborted) throw new DOMException('Private NAVCoin polling aborted', 'AbortError');
     await abortableDelay(pollIntervalMs, signal);
-    response = await loadPftlPrivateStatus(signedIntent.intent.idempotency_key, options);
+    response = matchPrivateJob(await loadPftlPrivateStatus(signedIntent.intent.idempotency_key, options), signedIntent.intent);
     onStatus?.(response);
     state = response?.swap?.state;
   }
@@ -225,7 +244,7 @@ export async function completePftlPrivateIntent(
   // Status is deliberately public and omits note references. A same-intent replay
   // returns the committed output reference without creating another swap.
   const committed = await submitPftlPrivateIntent(signedIntent, options);
-  if (committed?.swap?.state !== 'COMMITTED') throw new Error('Committed Private NAVCoin replay was not stable');
+  if (committed.swap.state !== 'COMMITTED') throw new Error('Committed Private NAVCoin replay was not stable');
   return committed;
 }
 
@@ -241,15 +260,9 @@ export function parsePrivateNavcoinAmountAtoms(value, { decimals = 6, maximumAto
     || !Number.isSafeInteger(maximumAtoms) || maximumAtoms <= 0) {
     throw new Error('Private NAVCoin amount policy is invalid');
   }
-  const text = String(value || '').trim();
-  const pattern = new RegExp(`^(?:0|[1-9][0-9]*)(?:\\.[0-9]{0,${decimals}})?$`);
-  if (!pattern.test(text)) {
-    throw new Error(`NAVCoin amount must have at most ${decimals} decimal places`);
-  }
-  const [whole, fraction = ''] = text.split('.');
-  const scale = 10n ** BigInt(decimals);
-  const atoms = BigInt(whole) * scale + BigInt((fraction + '0'.repeat(decimals)).slice(0, decimals) || '0');
-  if (atoms <= 0n || atoms > BigInt(maximumAtoms)) {
+  const atoms = parseNavcoinUnits(value, decimals);
+  if (atoms === null) throw new Error(`NAVCoin amount must be positive with at most ${decimals} decimal places`);
+  if (atoms > BigInt(maximumAtoms)) {
     throw new Error('Controlled Private NAVCoin size is outside the resident service limit');
   }
   return Number(atoms);

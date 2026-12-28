@@ -1,14 +1,13 @@
 # FastPay v3 recovery: a hand-written Lean 4 model
 
-This package is a hand-written Lean 4 model of FastPay v3 ordered recovery: the reveal and
-decision rules in `crates/execution/src/owned_transfer_recovery.rs`. It is not mechanically
-linked to the Rust code. Lean checks the theorems about the model; it does not check that the
-model matches the Rust. The model was written by reading the Rust, and it helped find three
-bugs in it (PR #366).
+This package models FastPay v3 settlement, ordered recovery and record pruning in
+`crates/execution/src/owned_transfer_recovery.rs`. Lean proves properties of the
+hand-written model. A differential test compares the model with signed Rust executions
+on fixed traces. The original model helped find three bugs in the Rust code (PR #366).
 
-- 82 public theorems (95 with private lemmas), kernel-checked, standard axioms only (`propext`, `Classical.choice`,
+- 150 theorem statements including private lemmas, kernel-checked, standard axioms only (`propext`, `Classical.choice`,
   `Quot.sound`). No `sorry`, `admit`, `native_decide` or custom axiom.
-- 27 executable model checks (`lake exe fastpay_v3_check`).
+- 43 executable model checks (`lake exe fastpay_v3_check`).
 - Lean `v4.20.0`, no Mathlib. Every warning is an error (`lakefile.toml`).
 
 ## What is modelled
@@ -20,11 +19,36 @@ Two versions of the two recovery functions:
 | `recordRecoveryRevealLive`, `executeRecoveryDecisionLive` | `record_fastpay_recovery_reveal_v1`, `execute_fastpay_recovery_decision_v1` | historical rules, `main` at commit `cade001b2`; still run before recovery v2 activates |
 | `recordRecoveryRevealFixed`, `executeRecoveryDecisionFixed` | `record_fastpay_recovery_reveal_v2`, `execute_fastpay_recovery_decision_v2` | recovery v2 (PR #366), from `fastpay_recovery_v2_activation_height` |
 
-The fixed model mirrors the Rust v2 order of checks: a reveal is looked up by
+With pruning and vote pricing off, the fixed model follows the Rust v2 checks. A reveal is looked up by
 `(lock_id, order_digest)` before the capacity check, and a duplicate is still verified; a
 decision authenticates the owner before an idempotent replay, answers a replay only for the
 fence's owner, deduplicates reveals by `order_digest`, and cancels only with no overlapping
 reveal and a quorum of cancel attestations.
+
+At `db159c4e1`, `recordRecoveryRevealWithRules` adds current-input checks when pruning is active and rejects duplicate orders when vote pricing is active. The batch liveness result uses the original v2 admission rules. It does not promise admission of duplicate paid filings.
+
+`mintVersion` uses version 1 before activation. Afterwards it takes the maximum of the global floor and the successor of each retained input version for the same ID. `mintVersion_above_retired` assumes the floor was raised over the retired inputs. The arithmetic covers successful non-overflowing mints.
+
+## Permanent redemption and pruning
+
+[Redemption.lean](FastPayV3/Redemption.lean) verifies the certificate at expiry and records the
+actual L1 decision height. `permanent_redemption` requires a funded, verified, live claim and
+fence capacity. Its conclusion holds at every included height from activation and close onward.
+The model uses the existing single-committee and native-value abstractions. The caller supplies
+the applicable authority and fee policy. The new decision replay rule covers confirmations
+without cancel evidence. The historical cancellation proofs below concern recovery v2.
+
+[Pruning.lean](FastPayV3/Pruning.lean) models the active collector and the busy-block pre-pass
+on ledgers with unique object IDs and fence locks. It proves preservation of live claims and
+unresolved live reveals, protection of current effects and exclusion of previously fenced versions.
+The mint floor rises above retired inputs, including when their IDs can be reused.
+
+[Conformance.lean](FastPayV3/Conformance.lean) runs 60 transitions independently of Rust.
+Rust verifies ML-DSA signatures and binds symbolic IDs to keys, output hashes and complete
+certificate bodies. Each row compares the action, outcome, receipt fees where applicable,
+and both FastPay states (account balance, objects by ID, ordered reveals and fences, mint
+floor and cumulative burn). Four mutations must fail at the changed row. These fixtures
+exercise native transfers on the legacy account profile. They do not test unwrap or rotation.
 
 ## The bugs
 
@@ -84,6 +108,31 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
   `certified_payment_cannot_be_cancelled_bft`, `traceFixed_certified_payment_never_cancelled`,
   `cancel_attestations_exclude_conflicting_certificate`, `fixed_refuses_reviewer_cross_lock_cancel`,
   `fixed_reveal_batch_multisubset_invariant`, `fixed_recovery_confirm_liveness`.
+- Compact recovery, Option D epoch authority & guards, and minimum fee floor (`CompactRecovery.lean`,
+  27 public theorems):
+  - Height-gated activation (`fastpay_compact_recovery_activation_height`), root-key profile gating,
+    profile cap switch `(7, 16) -> (25, 64)`, and exact ML-DSA-87 wire-size arithmetic verifying
+    compact reveal (`116,398` B) and compact cancel (`116,425` B) fit within `131,072` B while `N = 30`
+    exceeds it (`compact_size_bound_25v_64inputs_le_131072`, `compact_reveal_exact_25v_64inputs`,
+    `compact_cancel_exact_25v_64inputs`, `compact_cancel_30v_exceeds_131072`,
+    `activeProfileCaps_pre_activation`, `activeProfileCaps_post_activation`).
+  - Compact binary reveal/cancel round-trip, canonical uniqueness (refusing non-minimal lock IDs and
+    explicit attestations), signed preimage preservation, identical ledger step equivalence, and refusal
+    below activation or outside the root-key profile (`compact_expand_roundtrip`,
+    `expand_compact_roundtrip`, `compact_expand_injective_on_canonical`,
+    `compact_expand_preserves_signed_preimage`, `compact_and_legacy_produce_identical_ledger_step`,
+    `compact_rejected_below_activation_or_non_root_profile`).
+  - Option D epoch-bound FastPay authority across everyday key rotation (R3), rejection of uncertified
+    votes on superseded epochs, spending-meter guard enforcement, guarded deposit root approval, and
+    unwrap change-object root-owner preservation (`certified_fastpay_settles_across_everyday_key_rotation`,
+    `uncertified_vote_rejected_after_epoch_supersede`, `fastpay_guard_blocks_everyday_spend_above_limit`,
+    `fastpay_guard_enabled_requires_root_approval`, `change_object_preserves_root_owner`).
+  - Sui-inspired minimum fee floor `25 + ceil(bytes/512) + max(0, outputs - inputs)*1000 + inputs`:
+    strict positivity, monotonicity in bytes and outputs, net new-object surcharge, and exact match
+    with all five Rust `train_a_regression_tests.rs` vectors (`fastpayMinimumFeeAtoms_pos`,
+    `fastpayMinimumFeeAtoms_mono_bytes`, `fastpayMinimumFeeAtoms_mono_outputs`,
+    `fastpayMinimumFeeAtoms_mono_bytes_outputs`, `fastpayMinimumFeeAtoms_net_new_object_surcharge`,
+    `fastpayMinimumFeeAtoms_regression_vectors`).
 - Helper and outcome lemmas: the rest (`FixedSpec.lean` and the list lemmas).
 
 ## What the model omits
@@ -97,25 +146,29 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
   certified or revealed at the decision height (`fastpay_cancel_relevant_committees`, and the
   wait while two are relevant after a rotation) is not modelled, nor are attestation domain and
   epoch fields, committee rotation, or cross-epoch certificates.
-- Fee v1 (`fastpay_fee_v1_activation_height`), the input-count cap, memos and the owned-object
-  per-account cap.
+- Memos validation, per-account owned-object soft cap (`MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP`),
+  and wire-level byte parsing of hex/base64 strings (the compact codec is modeled structurally with
+  explicit minimal/non-minimal encoding forms alongside exact ML-DSA-87 byte-size arithmetic).
 - Block anchoring, the consensusless fast path's checkpoints, mempool and replay order, and the
-  activation gate itself: the model has the two rule sets side by side, not the height switch.
-- Reveal pruning (there is none in Rust either; the table is capped at 4096 for ever).
+  recovery v2 activation gate itself (`StateMachine.lean` keeps the v1/v2 rule sets side by side;
+  `CompactRecovery.lean` models the compact recovery activation gate and `(7,16) -> (25,64)` cap switch).
+- Verification work budgets, block inclusion and the atomic staging of both pruning passes.
 - The Rust decision keeps the reveal with the smallest certificate digest after deduplication;
   the model keeps the last one. Both apply the same order.
 
 ## Reproduce
 
 ```bash
+# From the repository root. Set FASTPAY_V3_TRACE to save the Rust rows.
+cargo test -p postfiat-execution --test lean_fastpay_v3_conformance -- --nocapture
 cd formal/lean/fastpay-v3
 lake build                               # warnings are errors
 lake env lean FastPayV3/Verify.lean      # prints the axioms of the headline theorems
-lake exe fastpay_v3_check                # 27 executable model checks
+lake exe fastpay_v3_check                # 43 executable model checks
 ```
 
-`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (95, including private
-lemmas) and every transitively referenced package-local definition (359) for
+`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (150, including private
+lemmas) and every transitively referenced package-local definition (615) for
 `scripts/check-lean-formal-proofs` (PR #369). The checker builds with `--wfail`, audits the axioms
 of every declaration, replays every module with lean4checker `v4.20.0`, verifies every theorem and
 definition fingerprint as an exact match, and runs `fastpay_v3_check`. Refresh the manifest tables

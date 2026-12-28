@@ -1,4 +1,19 @@
+#[path = "pq_transport.rs"]
+pub mod pq_transport;
 use super::*;
+use crate::pq_payment_actions::{PqPins, PqWorkClass};
+use postfiat_types::pq_proof_quota::{PqBlockMeter, PqBlockQuota, PqPricingState, PqQuotaError};
+#[path = "consensus_artifacts_compact.rs"]
+mod compact;
+pub(crate) use compact::check_transport_certificate_file;
+pub(super) use compact::{
+    block_votes_for_height, committee_for_vote_height, precommit_reference,
+    validator_set_for_height, vote_context_at, vote_registry_at,
+};
+pub use compact::{
+    check_transport_certificate, compact_vote_registry_at, next_profile_vote_registry,
+};
+use compact::{compact_block_certificate_id, resolve_block_votes};
 
 impl OwnedBlockEvidence {
     pub(super) fn from_block(block: &BlockRecord) -> Self {
@@ -384,14 +399,28 @@ pub(super) fn block_certificate(
                 block_certificate_vote_message(genesis, evidence, validator, true, &registry_root)?;
             let private_key =
                 Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
-            let signature_seed = block_certificate_signature_seed(&message)?;
-            let signature = ml_dsa_65_sign_with_context_seed(
-                &private_key,
-                &message,
-                BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
-                &signature_seed,
-            )
-            .map_err(invalid_data)?;
+            let scheme = genesis
+                .validator_scheme(&key_record.algorithm_id)
+                .map_err(invalid_data)?;
+            let signature = if genesis.validator_profile.is_some() {
+                postfiat_crypto_provider::signature::sign(
+                    scheme,
+                    &private_key,
+                    BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                    &message,
+                )
+                .map_err(invalid_data)?
+            } else {
+                let signature_seed = block_certificate_signature_seed(&message)?;
+                ml_dsa_65_sign_with_context_seed(
+                    &private_key,
+                    &message,
+                    BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                    &signature_seed,
+                )
+                .map_err(invalid_data)?
+                .to_vec()
+            };
             Ok(BlockCertificateVote {
                 vote_id: block_certificate_vote_id(&message),
                 validator: validator.clone(),
@@ -406,8 +435,8 @@ pub(super) fn block_certificate(
     let certificate = BlockCertificate {
         validators: validators.to_vec(),
         quorum,
+        votes: block_votes_for_height(genesis, evidence.height, &registry_root, validators, votes)?,
         registry_root,
-        votes,
     };
     let certificate_id = block_certificate_id(genesis, evidence, &certificate)?;
     Ok((certificate_id, certificate))
@@ -509,41 +538,57 @@ pub(super) fn verify_external_block_certificate_timed(
     }
 
     let stage_start = std::time::Instant::now();
-    validate_block_certificate_vote_set(
-        &certificate_file.certificate.votes,
-        expected_validators,
-        "external block certificate",
-    )?;
-    if let Some(timings) = &mut timings {
-        timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
-    }
-
-    let stage_start = std::time::Instant::now();
-    let registry_root = certificate_registry_root(
-        &certificate_file.certificate.registry_root,
-        validator_registry,
-        expected_validators,
-        "external block certificate",
-    )?;
-    if let Some(timings) = &mut timings {
-        timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
-    }
-
-    let stage_start = std::time::Instant::now();
-    for vote in &certificate_file.certificate.votes {
-        verify_block_certificate_vote_for_evidence(
+    if genesis.validator_profile.is_some() {
+        compact::check_precommit_reference(
+            &certificate_file.certificate,
+            &certificate_file.certificate_id,
+            certificate_file.consensus_v2_commit.as_ref(),
+            validator_registry,
+            expected_validators,
+        )?;
+    } else {
+        let votes = resolve_block_votes(
             genesis,
             evidence,
+            &certificate_file.certificate,
             validator_registry,
-            vote,
-            &vote.validator,
-            &registry_root,
+            expected_validators,
         )?;
-    }
-    if let Some(timings) = &mut timings {
-        timings.certificate_vote_signature_ms = apply_batch_elapsed_ms(stage_start);
-    }
+        validate_block_certificate_vote_set(
+            &votes,
+            expected_validators,
+            "external block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
+        }
 
+        let stage_start = std::time::Instant::now();
+        let registry_root = certificate_registry_root(
+            &certificate_file.certificate.registry_root,
+            validator_registry,
+            expected_validators,
+            "external block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
+        }
+
+        let stage_start = std::time::Instant::now();
+        for vote in votes.iter() {
+            verify_block_certificate_vote_for_evidence(
+                genesis,
+                evidence,
+                validator_registry,
+                vote,
+                &vote.validator,
+                &registry_root,
+            )?;
+        }
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_signature_ms = apply_batch_elapsed_ms(stage_start);
+        }
+    }
     let stage_start = std::time::Instant::now();
     let certificate_id = block_certificate_id(genesis, evidence, &certificate_file.certificate)?;
     if certificate_file.certificate_id != certificate_id {
@@ -659,40 +704,127 @@ pub(super) fn verify_preverified_external_block_certificate_timed(
         timings.certificate_structural_ms = apply_batch_elapsed_ms(stage_start);
     }
 
-    let stage_start = std::time::Instant::now();
-    validate_block_certificate_vote_set(
-        &certificate_file.certificate.votes,
-        expected_validators,
-        "preverified block certificate",
-    )?;
-    if let Some(timings) = &mut timings {
-        timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
-    }
-
-    let stage_start = std::time::Instant::now();
-    let registry_root = certificate_registry_root(
-        &certificate_file.certificate.registry_root,
-        validator_registry,
-        expected_validators,
-        "preverified block certificate",
-    )?;
-    for vote in &certificate_file.certificate.votes {
-        if vote.registry_root != registry_root {
+    let certificate_id = if genesis.validator_profile.is_some() {
+        let stage_start = std::time::Instant::now();
+        compact::check_precommit_reference(
+            &certificate_file.certificate,
+            &certificate_file.certificate_id,
+            certificate_file.consensus_v2_commit.as_ref(),
+            validator_registry,
+            expected_validators,
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        let stage_start = std::time::Instant::now();
+        let id = block_certificate_id(genesis, evidence, &certificate_file.certificate)?;
+        if certificate_file.certificate_id != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "preverified block certificate vote registry root mismatch",
+                "preverified block certificate id mismatch",
             ));
         }
-    }
-    if let Some(timings) = &mut timings {
-        timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
-    }
+        if let Some(timings) = &mut timings {
+            timings.certificate_id_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        id
+    } else if genesis.compact_votes_at(evidence.height) {
+        let postfiat_types::CertificateVotes::Compact { vote_set } =
+            &certificate_file.certificate.votes
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "block certificate format differs from activation height",
+            ));
+        };
+        let stage_start = std::time::Instant::now();
+        let registry_root = certificate_registry_root(
+            &certificate_file.certificate.registry_root,
+            validator_registry,
+            expected_validators,
+            "preverified block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        let stage_start = std::time::Instant::now();
+        vote_set
+            .check_slot(
+                postfiat_types::compact_vote::CompactVoteSetKind::BlockCertificate,
+                &registry_root,
+                expected_validators,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        for vote in &vote_set.votes {
+            let name = &expected_validators[usize::from(vote.signer_position)];
+            let record = validator_registry_record(validator_registry, name)?;
+            if genesis.validator_scheme(&record.algorithm_id).is_err()
+                || vote.scheme.algorithm_id() != record.algorithm_id
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "preverified compact block vote scheme differs from registry",
+                ));
+            }
+        }
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        let stage_start = std::time::Instant::now();
+        let id = block_certificate_id(genesis, evidence, &certificate_file.certificate)?;
+        if certificate_file.certificate_id != id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "preverified block certificate id mismatch",
+            ));
+        }
+        if let Some(timings) = &mut timings {
+            timings.certificate_id_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        id
+    } else {
+        let votes = certificate_file.certificate.votes.legacy().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected compact block certificate",
+            )
+        })?;
+        let stage_start = std::time::Instant::now();
+        validate_block_certificate_vote_set(
+            votes,
+            expected_validators,
+            "preverified block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
+        }
 
-    let stage_start = std::time::Instant::now();
-    let certificate_id = certificate_file.certificate_id.clone();
-    if let Some(timings) = &mut timings {
-        timings.certificate_id_ms = apply_batch_elapsed_ms(stage_start);
-    }
+        let stage_start = std::time::Instant::now();
+        let registry_root = certificate_registry_root(
+            &certificate_file.certificate.registry_root,
+            validator_registry,
+            expected_validators,
+            "preverified block certificate",
+        )?;
+        for vote in votes {
+            if vote.registry_root != registry_root {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "preverified block certificate vote registry root mismatch",
+                ));
+            }
+        }
+        if let Some(timings) = &mut timings {
+            timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
+        }
+
+        let stage_start = std::time::Instant::now();
+        let id = certificate_file.certificate_id.clone();
+        if let Some(timings) = &mut timings {
+            timings.certificate_id_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        id
+    };
 
     let stage_start = std::time::Instant::now();
     if let Some(block_hash_value) = certificate_file.block_hash.as_ref() {
@@ -763,19 +895,31 @@ pub(super) fn verify_block_certificate_evidence(
             ),
         ));
     }
+    if genesis.validator_profile.is_some() {
+        return compact::check_precommit_reference(
+            &block.header.certificate,
+            &block.header.certificate_id,
+            block.header.consensus_v2_commit.as_ref(),
+            validator_registry,
+            expected_validators,
+        );
+    }
     let vote_set_context = format!("block {} certificate", block.header.height);
-    validate_block_certificate_vote_set(
-        &block.header.certificate.votes,
+    let votes = resolve_block_votes(
+        genesis,
+        &BlockEvidence::from_block(block),
+        &block.header.certificate,
+        validator_registry,
         expected_validators,
-        &vote_set_context,
     )?;
+    validate_block_certificate_vote_set(&votes, expected_validators, &vote_set_context)?;
     let registry_root = certificate_registry_root_or_legacy(
         &block.header.certificate.registry_root,
         validator_registry,
         expected_validators,
         &vote_set_context,
     )?;
-    for vote in &block.header.certificate.votes {
+    for vote in votes.iter() {
         verify_block_certificate_vote(
             genesis,
             block,
@@ -874,12 +1018,28 @@ pub(super) fn verify_block_certificate_vote_for_evidence(
     }
     let public_key = hex_to_bytes(&registry_record.public_key_hex).map_err(invalid_data)?;
     let signature = hex_to_bytes(&vote.signature_hex).map_err(invalid_data)?;
-    if !ml_dsa_65_verify_with_context(
-        &public_key,
-        &message,
-        &signature,
-        BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
-    ) {
+    let verified = if genesis.compact_votes_at(evidence.height) {
+        use postfiat_crypto_provider::signature::verify;
+        let scheme = genesis
+            .validator_scheme(&registry_record.algorithm_id)
+            .map_err(invalid_data)?;
+        verify(
+            scheme,
+            &public_key,
+            BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+            &message,
+            &signature,
+        )
+        .is_ok()
+    } else {
+        ml_dsa_65_verify_with_context(
+            &public_key,
+            &message,
+            &signature,
+            BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+        )
+    };
+    if !verified {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -948,12 +1108,18 @@ pub(super) fn verify_block_timeout_vote_for_target(
     }
     let public_key = hex_to_bytes(&registry_record.public_key_hex).map_err(invalid_data)?;
     let signature = hex_to_bytes(&vote.signature_hex).map_err(invalid_data)?;
-    if !ml_dsa_65_verify_with_context(
+    let scheme = genesis
+        .validator_scheme(&registry_record.algorithm_id)
+        .map_err(invalid_data)?;
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
         &public_key,
+        BLOCK_TIMEOUT_SIGNATURE_CONTEXT,
         &message,
         &signature,
-        BLOCK_TIMEOUT_SIGNATURE_CONTEXT,
-    ) {
+    )
+    .is_err()
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("block timeout vote `{expected_validator}` signature mismatch"),
@@ -1000,6 +1166,35 @@ pub(super) fn verify_block_timeout_certificate_material(
         ));
     }
     let expected_quorum = block_certificate_quorum(expected_validators)?;
+    if genesis.validator_profile.is_some() && certificate_file.certificate.votes.is_empty() {
+        let timeout = certificate_file
+            .consensus_v2_certificate
+            .as_ref()
+            .ok_or_else(|| invalid_data("missing profile timeout certificate"))?;
+        if !consensus_v2_active_at(genesis, certificate_file.block_height)
+            || !matches!(timeout.votes, postfiat_types::TimeoutVotes::Compact { .. })
+            || timeout.phase != postfiat_types::ConsensusV2Phase::Precommit
+            || timeout.validators != expected_validators
+            || timeout.quorum != expected_quorum
+            || certificate_file.certificate.quorum != timeout.quorum
+            || certificate_file.certificate.registry_root != timeout.domain.committee_root
+            || certificate_file.certificate.high_qc_id
+                != timeout
+                    .high_qc
+                    .as_ref()
+                    .map(|qc| qc.certificate_id.as_str())
+                    .unwrap_or("")
+            || !certificate_file.hotstuff_certificate_id.is_empty()
+            || certificate_file.certificate_id != timeout.certificate_id
+            || certificate_file.consensus_v2_high_qcs.len() > expected_validators.len()
+        {
+            return Err(invalid_data(
+                "profile timeout header differs from its certificate",
+            ));
+        }
+        // Callers next verify the v2 signatures against the local height's committee.
+        return Ok(());
+    }
     if certificate_file.certificate.quorum != expected_quorum
         || certificate_file.certificate.votes.len() < expected_quorum
         || certificate_file.certificate.votes.len() > expected_validators.len()
@@ -1663,6 +1858,39 @@ pub(super) fn block_certificate_id(
     evidence: &BlockEvidence<'_>,
     certificate: &BlockCertificate,
 ) -> io::Result<String> {
+    if genesis.validator_profile.is_some() {
+        return match &certificate.votes {
+            postfiat_types::CertificateVotes::Precommit { precommit } => {
+                Ok(precommit.certificate_id.clone())
+            }
+            _ => Err(invalid_data("profile block requires a precommit reference")),
+        };
+    }
+    let votes = match &certificate.votes {
+        postfiat_types::CertificateVotes::Compact { vote_set }
+            if genesis.compact_votes_at(evidence.height) =>
+        {
+            return compact_block_certificate_id(
+                &genesis.chain_id,
+                &genesis_hash(genesis),
+                genesis.protocol_version,
+                evidence,
+                certificate,
+                vote_set,
+            )
+        }
+        postfiat_types::CertificateVotes::Legacy { votes }
+            if !genesis.compact_votes_at(evidence.height) =>
+        {
+            votes
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "block certificate format differs from activation height",
+            ))
+        }
+    };
     if !evidence.fastpay_pre_state_effects.is_empty() {
         let encoded = serde_json::to_vec(&(
             "postfiat.block_certificate.v4",
@@ -1683,11 +1911,7 @@ pub(super) fn block_certificate_id(
                 evidence.receipt_ids,
                 evidence.fastpay_pre_state_effects,
             ),
-            (
-                &certificate.validators,
-                certificate.quorum,
-                &certificate.votes,
-            ),
+            (&certificate.validators, certificate.quorum, votes),
         ))
         .map_err(invalid_data)?;
         return Ok(hash_hex("postfiat.block_certificate.local.v4", &encoded));
@@ -1707,7 +1931,7 @@ pub(super) fn block_certificate_id(
             evidence.receipt_ids,
             &certificate.validators,
             certificate.quorum,
-            &certificate.votes,
+            votes,
         ))
         .map_err(invalid_data)?;
         return Ok(hash_hex("postfiat.block_certificate.local.v2", &encoded));
@@ -1727,7 +1951,7 @@ pub(super) fn block_certificate_id(
         evidence.receipt_ids,
         &certificate.validators,
         certificate.quorum,
-        &certificate.votes,
+        votes,
     ))
     .map_err(invalid_data)?;
     Ok(hash_hex("postfiat.block_certificate.local.v3", &encoded))
@@ -1891,16 +2115,32 @@ pub fn build_atomic_shielded_action_batch(
     genesis: &Genesis,
     actions: Vec<ShieldedAction>,
 ) -> io::Result<ShieldedActionBatch> {
+    build_atomic_shielded_action_batch_for_quota(genesis, actions, PqBlockQuota::default())
+}
+
+pub fn build_atomic_shielded_action_batch_for_quota(
+    genesis: &Genesis,
+    actions: Vec<ShieldedAction>,
+    quota: PqBlockQuota,
+) -> io::Result<ShieldedActionBatch> {
     if actions.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "atomic shielded batch requires at least one action",
         ));
     }
-    if actions.len() > atomic_action_limit(&actions) {
+    let limit = if actions
+        .iter()
+        .all(|a| matches!(a, ShieldedAction::PqPaymentV1(_)))
+    {
+        quota.max_pq_proofs_per_block.min(16) as usize
+    } else {
+        3
+    };
+    if actions.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "atomic shielded batch exceeds action limit (three ordinary or four PQ actions)",
+            "atomic shielded batch exceeds action limit (three ordinary or the effective PQ quota)",
         ));
     }
     for action in &actions {
@@ -1915,9 +2155,211 @@ pub fn build_atomic_shielded_action_batch(
     Ok(ShieldedActionBatch::new_atomic(batch_id, actions))
 }
 
-/// The current block header certifies one batch. Account across the complete
-/// iterator so additional batch framing cannot reset either consensus meter.
+pub(super) fn pq_account_limit(genesis: &Genesis) -> u64 {
+    u64::from(genesis.account_verification_units.map_or(
+        postfiat_types::root_accounts::DEFAULT_VERIFICATION_UNITS,
+        |n| n.get(),
+    ))
+}
+pub(super) fn quota_at(g: &Genesis, gov: &GovernanceState, h: u64) -> io::Result<PqBlockQuota> {
+    let hash = genesis_hash(g);
+    if gov.pq_quota_active_at(&g.chain_id, &hash, g.protocol_version, h) {
+        gov.pq_block_quota_at(&g.chain_id, &hash, g.protocol_version, h)
+            .map_err(invalid_data)
+    } else {
+        Ok(Default::default())
+    }
+}
+pub(super) fn active_pq(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+) -> bool {
+    b.actions
+        .iter()
+        .any(|a| matches!(a, ShieldedAction::PqPaymentV1(_)))
+        && gov.pq_quota_active_at(&g.chain_id, &genesis_hash(g), g.protocol_version, h)
+}
+
+pub(super) fn check_pq_block_with_pricing(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    height: u64,
+    batches: &[ShieldedActionBatch],
+    pricing_state: Option<&PqPricingState>,
+    effects_encoded_bytes: u64,
+    anchored_effects_work: u64,
+    active_validator_count: u64,
+) -> io::Result<PqBlockMeter> {
+    use postfiat_execution::pq_proof_quota::*;
+    let hash = genesis_hash(genesis);
+    if !governance.pq_quota_active_at(&genesis.chain_id, &hash, genesis.protocol_version, height) {
+        check_legacy_pq_block(genesis, governance, height, batches)?;
+        return Ok(Default::default());
+    }
+    let view = PqValidationView {
+        genesis,
+        genesis_hash: &hash,
+        governance,
+        candidate_height: height,
+        active_validator_count,
+        effects_encoded_bytes,
+        anchored_effects_work,
+        account_work_limit: pq_account_limit(genesis),
+        pricing_state,
+    };
+    let meter = check_pq_block_v1(&view, batches).map_err(invalid_data)?;
+    if meter.proofs == 0 {
+        for a in batches.iter().flat_map(|b| &b.actions) {
+            check_pq_pool_owner(a)?
+        }
+    }
+    Ok(meter)
+}
+/// Compatibility path for legacy batches and the pricing activation block.
+/// Later priced PQ payments require authenticated parent pages. Call
+/// check_pq_candidate with the actual ShieldedState for those blocks.
 pub(super) fn check_pq_block<'a>(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    batches: impl IntoIterator<Item = &'a ShieldedActionBatch>,
+) -> io::Result<()> {
+    if !gov.pq_quota_active_at(&g.chain_id, &genesis_hash(g), g.protocol_version, h) {
+        return check_legacy_pq_block(g, gov, h, batches);
+    }
+    let mut iter = batches.into_iter();
+    let Some(first) = iter.next() else {
+        return Ok(());
+    };
+    if let Some(other) = iter.next() {
+        if [first, other]
+            .into_iter()
+            .chain(iter)
+            .any(|b| active_pq(g, gov, h, b))
+        {
+            return Err(invalid_data(PqQuotaError::MultipleBatches));
+        }
+        return Ok(());
+    }
+    if active_pq(g, gov, h, first)
+        && gov
+            .pq_congestion_pricing_v1_activation_height(
+                &g.chain_id,
+                &genesis_hash(g),
+                g.protocol_version,
+            )
+            .is_some_and(|start| h > start)
+    {
+        return Err(invalid_data(
+            "priced PQ block requires parent shielded state via check_pq_candidate",
+        ));
+    }
+    check_pq_block_with_pricing(
+        g,
+        gov,
+        h,
+        std::slice::from_ref(first),
+        None,
+        0,
+        0,
+        gov.active_validator_count.into(),
+    )
+    .map(|_| ())
+}
+
+pub(super) fn shielded_account_work_for_height(
+    gov: &GovernanceState,
+    g: &Genesis,
+    h: u64,
+    b: &ShieldedActionBatch,
+) -> Result<u64, PqQuotaError> {
+    let base = shielded_account_work(b);
+    if !active_pq(g, gov, h, b) {
+        return Ok(base);
+    }
+    b.actions.iter().try_fold(base, |sum, a| {
+        let ShieldedAction::PqPaymentV1(p) = a else {
+            return Ok(sum);
+        };
+        let mode = p.parts().map_err(|_| PqQuotaError::Encoding)?.0.mode;
+        sum.checked_add(postfiat_types::pq_proof_quota::weights(mode).1)
+            .ok_or(PqQuotaError::MeterOverflow)
+    })
+}
+
+pub(super) fn check_pq_candidate(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+    shielded: &ShieldedState,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<PqBlockMeter> {
+    if !active_pq(g, gov, h, b) {
+        check_pq_block(g, gov, h, [b])?;
+        return Ok(Default::default());
+    }
+    let pricing = postfiat_execution::pq_proof_quota::recover_pq_pricing(
+        g,
+        &genesis_hash(g),
+        gov,
+        shielded,
+        h,
+    )
+    .map_err(invalid_data)?;
+    check_pq_effects(g, gov, h, b, pricing.as_ref(), effects)
+}
+
+pub(super) fn check_pq_effects(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+    pricing: Option<&PqPricingState>,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<PqBlockMeter> {
+    use postfiat_types::FastPayCertificateV1;
+    let bytes = if effects.is_empty() {
+        0
+    } else {
+        u64::try_from(serde_json::to_vec(effects).map_err(invalid_data)?.len())
+            .map_err(invalid_data)?
+    };
+    let mut work = 0u64;
+    for effect in effects {
+        let (owner, votes) = match effect
+            .certificate
+            .as_ref()
+            .ok_or_else(|| invalid_data(PqQuotaError::StateRejected))?
+        {
+            FastPayCertificateV1::Transfer(c) => (c.owner_signature_hex.len(), c.votes.len()),
+            FastPayCertificateV1::Unwrap(c) => (c.owner_signature_hex.len(), c.votes.len()),
+        };
+        work = work
+            .checked_add(postfiat_mempool_dag::direct_owner_work(owner))
+            .and_then(|w| w.checked_add(u64::try_from(votes).ok()?))
+            .ok_or_else(|| invalid_data(PqQuotaError::MeterOverflow))?;
+    }
+    let meter = check_pq_block_with_pricing(
+        g,
+        gov,
+        h,
+        std::slice::from_ref(b),
+        pricing,
+        bytes,
+        work,
+        gov.active_validator_count.into(),
+    )?;
+    if meter.proofs > 0 {
+        let payload = shielded_account_work_for_height(gov, g, h, b).map_err(invalid_data)?;
+        crate::account_block_budget::check_total(g, work, payload)
+            .map_err(|_| invalid_data(PqQuotaError::AccountBudget))?;
+    }
+    Ok(meter)
+}
+pub(super) fn check_legacy_pq_block<'a>(
     genesis: &Genesis,
     governance: &GovernanceState,
     height: u64,
@@ -1996,110 +2438,236 @@ pub(super) fn check_pq_block<'a>(
     Ok(())
 }
 
-pub(super) fn verify_development_pq_payments(
+pub(super) fn verify_development_pq_payments_for_height(
     genesis: &Genesis,
+    governance: &GovernanceState,
+    height: u64,
     batch: &ShieldedActionBatch,
-) -> io::Result<()> {
-    let payments: Vec<&postfiat_types::pq_payment::PqPayment> = batch
+    work_class: PqWorkClass,
+) -> io::Result<(PqPins, PqProofLatencyMetrics)> {
+    let quota = quota_at(genesis, governance, height)?;
+    let payments: Vec<_> = batch
         .actions
         .iter()
         .filter_map(|a| match a {
-            ShieldedAction::PqPaymentV1(payment) => Some(payment),
+            ShieldedAction::PqPaymentV1(p) => Some(p),
             _ => None,
         })
         .collect();
-    if payments.len() > postfiat_types::PQ_REHEARSAL_PROOFS {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "pq_block_limit"));
+    if payments.len() > quota.max_pq_proofs_per_block as usize {
+        return Err(invalid_data(PqQuotaError::BlockLimit));
     }
     if payments.is_empty() {
-        return Ok(());
+        return Ok((pq_payment_actions::pin(vec![]), Default::default()));
     }
+    let quota_active = active_pq(genesis, governance, height, batch);
     let hash = genesis_hash(genesis);
     if !postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &hash) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "PQ L1 profile is restricted to enabled PQ domains",
-        ));
+        return Err(if quota_active {
+            invalid_data(PqQuotaError::SettlementInactive)
+        } else {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PQ L1 profile is restricted to enabled PQ domains",
+            )
+        });
     }
-    let genesis_bytes: [u8; 48] = hex_to_bytes(&hash)
-        .map_err(invalid_data)?
-        .try_into()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid genesis hash length"))?;
     let chain = postfiat_types::pq_payment::Chain {
         id: &genesis.chain_id,
-        genesis: genesis_bytes,
+        genesis: hex_to_bytes(&hash)
+            .map_err(invalid_data)?
+            .try_into()
+            .map_err(|_| invalid_data(PqQuotaError::LocalUnavailable))?,
         protocol: genesis.protocol_version,
     };
-    // Run cheap encoding and exit-policy checks on every payment before proof verification.
+    let mut units = 0u64;
     for payment in &payments {
-        let (_, _, inner) = payment
+        let (terms, _, inner) = payment
             .parts()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if inner[64..72] != [0; 8] {
+            .map_err(|_| invalid_data(PqQuotaError::Encoding))?;
+        postfiat_privacy_binius::l1_public_statement(payment)
+            .map_err(|_| invalid_data(PqQuotaError::Encoding))?;
+        if terms.mode == postfiat_types::pq_payment::Mode::Exit {
             let address = format!("pf{}", bytes_to_hex(&inner[84..104]));
-            if let Some((_, reason)) =
-                postfiat_execution::destination_address_rejection(&[("pq_exit", &address)])
+            if postfiat_execution::destination_address_rejection_for_genesis(
+                genesis,
+                &[("pq_exit", &address)],
+            )
+            .is_some()
+                || (address == postfiat_execution::FEE_COLLECTOR_ADDRESS && quota_active)
             {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                return Err(invalid_data(PqQuotaError::RecipientPolicy));
             }
         }
+        units = units
+            .checked_add(postfiat_types::pq_proof_quota::weights(terms.mode).0)
+            .ok_or_else(|| invalid_data(PqQuotaError::MeterOverflow))?;
     }
-    if payments.len() == 1 {
-        pq_payment_actions::verify_statement(payments[0], chain).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("PQ L1 verification failed: {e:?}"),
-            )
-        })?;
+    let policy =
+        crate::lifecycle_queries::pq_runtime_policy(quota, quota_active).map_err(invalid_data)?;
+    pq_payment_actions::verify_group(&payments, chain, work_class, policy, height, units).map_err(
+        |e| {
+            if quota_active || e != PqQuotaError::InvalidProof {
+                invalid_data(e)
+            } else {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("PQ L1 verification failed: {e}"),
+                )
+            }
+        },
+    )
+}
+
+pub(super) fn check_pq_shape(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+) -> io::Result<()> {
+    if active_pq(g, gov, h, b) {
+        if !b.atomic {
+            return Err(invalid_data(PqQuotaError::AtomicBatchRequired));
+        }
+        if !b
+            .actions
+            .iter()
+            .all(|a| matches!(a, ShieldedAction::PqPaymentV1(_)))
+        {
+            return Err(invalid_data(PqQuotaError::MixedBatch));
+        }
+    }
+    Ok(())
+}
+
+/// A shielded block has one logical batch. Meter it before splitting execution
+/// into account phases. Charge the maximum native bundle width, even for
+/// malformed JSON, so the meter never needs to decode an untrusted proof.
+pub(super) fn check_orchard_block_budget(
+    genesis: &Genesis,
+    batch: &ShieldedActionBatch,
+) -> io::Result<()> {
+    if !genesis.orchard_resource_limits_v1 {
         return Ok(());
     }
-    // Verify up to PQ_REHEARSAL_PROOFS (4) proofs in parallel across scoped OS threads
-    // with cooperative early-abort: if any proof fails, siblings abort before heavy work.
-    let abort = std::sync::atomic::AtomicBool::new(false);
-    let results: Vec<Result<_, _>> = std::thread::scope(|scope| {
-        let abort_ref = &abort;
-        let handles: Vec<_> = payments
-            .iter()
-            .map(|payment| {
-                scope.spawn(move || {
-                    let res = pq_payment_actions::verify_statement_abortable(
-                        payment,
-                        chain,
-                        Some(abort_ref),
-                    );
-                    if res.is_err() {
-                        abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    res
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join().map_err(|_| {
-                    io::Error::new(io::ErrorKind::Other, "PQ verifier worker thread panicked")
-                })
-            })
-            .collect()
-    });
-    for result in results {
-        result?.map_err(|e| {
+    const BLOCK_UNITS: usize = 128;
+    const ASSET_PROOF: usize = 16;
+    let mut remaining = BLOCK_UNITS;
+    for action in &batch.actions {
+        let cost = match action {
+            ShieldedAction::OrchardV1(_)
+            | ShieldedAction::OrchardDepositV1(_)
+            | ShieldedAction::OrchardWithdrawV1(_) => DEFAULT_MAX_ORCHARD_ACTIONS,
+            ShieldedAction::ShieldedSwapV1(_) | ShieldedAction::AssetOrchardPrivateEgressV1(_) => {
+                ASSET_PROOF
+            }
+            ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(_)
+            | ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(_) => 2 * ASSET_PROOF,
+            ShieldedAction::AssetOrchardIngressV1(_)
+            | ShieldedAction::AssetOrchardIngressV2(_)
+            | ShieldedAction::AssetOrchardEgressV1(_) => 1,
+            ShieldedAction::Mint(_)
+            | ShieldedAction::Spend(_)
+            | ShieldedAction::Migrate(_)
+            | ShieldedAction::PqPaymentV1(_)
+            | ShieldedAction::PqFixtureHop { .. } => 0,
+        };
+        remaining = remaining.checked_sub(cost).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("PQ L1 verification failed: {e:?}"),
+                "orchard_block_verification_budget_exceeded",
             )
         })?;
     }
     Ok(())
 }
 
+pub(super) fn check_shielded_budget_at(
+    g: &Genesis,
+    gov: &GovernanceState,
+    height: u64,
+    batch: &ShieldedActionBatch,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<()> {
+    if !crate::fee_schedule_v1::active(g, gov, height) {
+        return check_orchard_block_budget(g, batch);
+    }
+    crate::fee_schedule_v1::check_batch(batch)?;
+    let work = shielded_account_work_for_height(gov, g, height, batch).map_err(invalid_data)?;
+    crate::account_block_budget::check_v1(
+        g,
+        effects,
+        work.saturating_add(crate::fee_schedule_v1::additional_signature_work(batch)),
+    )
+}
+
+/// The v1 caller has already checked the complete logical batch ID in the
+/// height-aware meter. Preserve legacy shape, ID and domain rules otherwise.
+pub(super) fn verify_shielded_for_height(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+    class: PqWorkClass,
+) -> io::Result<(PqPins, PqProofLatencyMetrics)> {
+    check_shielded_budget_at(g, gov, h, b, &[])?;
+    pq_payment_fixture::check_batch_domain(g, b)?;
+    check_pq_shape(g, gov, h, b)?;
+    if !active_pq(g, gov, h, b) && g.root_account_hash.is_some() {
+        crate::account_block_budget::check_total(g, 0, shielded_account_work(b))?;
+    }
+    let pins = verify_development_pq_payments_for_height(g, gov, h, b, class)?;
+    if !active_pq(g, gov, h, b) {
+        verify_legacy_batch_shape_and_id(g, b)?;
+    }
+    Ok(pins)
+}
+/// Charge transparent account signatures embedded in a shielded batch before proof verification.
+pub(super) fn shielded_account_work(batch: &ShieldedActionBatch) -> u64 {
+    use postfiat_types::root_accounts::{approval_work, everyday_work, ROOT, ROOT_VERIFY_FEE};
+    fn orchard_burn_work(tx: &postfiat_types::SignedAssetTransaction) -> u64 {
+        if tx.algorithm_id == ROOT.algorithm_id() {
+            ROOT_VERIFY_FEE
+                + approval_work(
+                    tx.unsigned
+                        .root_business
+                        .as_ref()
+                        .and_then(|auth| auth.everyday_approval.as_deref()),
+                )
+        } else {
+            everyday_work(&tx.algorithm_id)
+        }
+    }
+    batch
+        .actions
+        .iter()
+        .map(|action| match action {
+            ShieldedAction::OrchardDepositV1(p) => everyday_work(&p.funding_transfer.algorithm_id),
+            ShieldedAction::AssetOrchardIngressV1(p) => orchard_burn_work(&p.burn_transaction),
+            ShieldedAction::AssetOrchardIngressV2(p) => orchard_burn_work(&p.burn_transaction),
+            _ => 0,
+        })
+        .sum()
+}
+
 pub fn verify_shielded_action_batch_id(
     genesis: &Genesis,
     batch: &ShieldedActionBatch,
 ) -> io::Result<()> {
-    pq_payment_fixture::check_batch_domain(genesis, batch)?;
-    verify_development_pq_payments(genesis, batch)?;
+    verify_shielded_for_height(
+        genesis,
+        &genesis.initial_governance(),
+        0,
+        batch,
+        PqWorkClass::Consensus,
+    )
+    .map(|_| ())
+}
+
+pub(super) fn verify_legacy_batch_shape_and_id(
+    genesis: &Genesis,
+    batch: &ShieldedActionBatch,
+) -> io::Result<()> {
     if batch.atomic
         && (batch.actions.is_empty() || batch.actions.len() > atomic_action_limit(&batch.actions))
     {
@@ -2182,6 +2750,44 @@ pub(super) fn write_shielded_action_batch_file(
     atomic_write(path, format!("{json}\n"))
 }
 
+pub(super) fn read_shielded_action_batch_file_for_chain(
+    store: &NodeStore,
+    g: &Genesis,
+    path: &Path,
+) -> io::Result<ShieldedActionBatch> {
+    use postfiat_types::pq_proof_quota::*;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() || magic != *PQ_BINARY_BATCH_MAGIC {
+        return read_shielded_action_batch_file(path);
+    }
+    let gov = store.read_governance()?;
+    let h = read_chain_tip_or_reconstruct_for_genesis_read_only(store, g)?
+        .height
+        .checked_add(1)
+        .ok_or_else(|| invalid_data(PqQuotaError::MeterOverflow))?;
+    let hash = genesis_hash(g);
+    if !gov.pq_quota_active_at(&g.chain_id, &hash, g.protocol_version, h) {
+        return Err(invalid_data(PqQuotaError::SettlementInactive));
+    }
+    let mut bytes = magic.to_vec();
+    file.take(PQ_BATCH_LIMIT_BYTES - 3)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > PQ_BATCH_LIMIT_BYTES {
+        return Err(invalid_data(PqQuotaError::TransportBudget));
+    }
+    decode_binary_batch(
+        &bytes,
+        quota_at(g, &gov, h)?,
+        &g.chain_id,
+        &hash,
+        g.protocol_version,
+        None,
+    )
+    .map_err(invalid_data)
+}
+
 pub(super) fn read_shielded_action_batch_file(path: &Path) -> io::Result<ShieldedActionBatch> {
     let raw = read_bounded_json_text_file(path, "shielded action batch")?;
     if raw.len() > postfiat_types::pq_payment::REQUEST_LIMIT
@@ -2239,7 +2845,7 @@ pub(super) fn read_bridge_action_batch_file(path: &Path) -> io::Result<BridgeAct
     read_json_file(path, "bridge action batch")
 }
 
-pub(super) fn build_governance_action_batch(
+pub fn build_governance_action_batch(
     genesis: &Genesis,
     amendments: Vec<GovernanceAmendment>,
     registry_updates: Vec<ValidatorRegistryUpdateRecord>,
@@ -2305,7 +2911,7 @@ pub fn build_governance_action_batch_with_cobalt_authority_transition(
     ))
 }
 
-pub(super) fn build_governance_action_batch_with_fastswap_bootstraps(
+pub fn build_governance_action_batch_with_fastswap_bootstraps(
     genesis: &Genesis,
     fastswap_bootstraps: Vec<postfiat_types::FastSwapGovernanceBootstrapV1>,
 ) -> io::Result<GovernanceActionBatch> {
@@ -2324,6 +2930,11 @@ pub(super) fn build_governance_action_batch_with_fastswap_bootstraps(
         ),
     )?;
     Ok(GovernanceActionBatch {
+        root_approval: None,
+        validator_change: None,
+        profile_approval: None,
+        validator_decision_v2: None,
+        validator_decision_v1: None,
         batch_id,
         amendments,
         validator_registry_updates: registry_updates,
@@ -2436,7 +3047,7 @@ fn verify_fastpay_recovery_bootstrap_evidence(
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
 ) -> io::Result<()> {
     bootstrap
-        .validate_payload_binding()
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     verify_governance_amendment_evidence(genesis, &bootstrap.amendment)?;
     if bootstrap.payload.committee.chain_id != genesis.chain_id
@@ -2483,6 +3094,14 @@ fn verify_storage_commitment_action_bindings(
     let record_genesis_hash;
     let record_protocol_version;
     if let Some(record) = batch.storage_commitment_activations.first() {
+        // This is a chain rule shared by proposal validation and archived
+        // replay. Only the live path checks local migration readiness.
+        if genesis.ordered_history_v2_activation_height.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "storage_activation_genesis_conflict: genesis already fixes the storage activation height",
+            ));
+        }
         record
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -2530,7 +3149,7 @@ fn verify_storage_commitment_action_bindings(
     Ok(())
 }
 
-fn storage_commitment_action_batch_id(
+pub(super) fn storage_commitment_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<String> {
@@ -2582,10 +3201,74 @@ pub fn build_storage_commitment_cancellation_batch(
     Ok(batch)
 }
 
-pub(super) fn verify_governance_action_batch_id(
+fn verify_account_policy_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    let expected = genesis
+        .root_account_hash
+        .zip(batch.root_approval.as_ref())
+        .and_then(|(hash, approval)| {
+            let digest = hex_to_bytes(&genesis_hash(genesis)).ok()?.try_into().ok()?;
+            postfiat_types::root_accounts::account_policy_batch_id(hash, &digest, approval).ok()
+        });
+    if expected.as_ref() == Some(&batch.batch_id) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "governance batch has no recognized actions",
+    ))
+}
+
+pub fn validator_change_batch_id(
+    genesis: &Genesis,
+    batch: &GovernanceActionBatch,
+) -> io::Result<String> {
+    let change = batch
+        .validator_change
+        .as_ref()
+        .ok_or_else(|| invalid_data("expected validator change"))?;
+    if genesis.root_account_hash.is_none()
+        || batch.profile_approval.is_some()
+        || crate::cobalt_handoff::governance_batch_action_count(batch) != 1
+    {
+        return Err(invalid_data(
+            "expected a single validator change on the root-key profile",
+        ));
+    }
+    chain_bound_action_batch_id_for_genesis_hash(
+        genesis,
+        &genesis_hash(genesis),
+        "postfiat.validator.change.batch.v2",
+        "governance",
+        change,
+    )
+}
+
+fn verify_validator_change_id(genesis: &Genesis, batch: &GovernanceActionBatch) -> io::Result<()> {
+    if validator_change_batch_id(genesis, batch)? != batch.batch_id {
+        return Err(invalid_data("validator change batch id mismatch"));
+    }
+    Ok(())
+}
+
+pub fn verify_governance_action_batch_id(
+    genesis: &Genesis,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    if crate::cobalt_authority::is_trust_batch(batch) {
+        if crate::cobalt_authority::trust_batch_id(genesis, batch)? != batch.batch_id {
+            return Err(invalid_data("Cobalt profile batch ID mismatch"));
+        }
+        return Ok(());
+    }
+    check_quota_domains(genesis, batch)?;
+    postfiat_types::validator_profile::check_batch_roster_domain(genesis, batch)
+        .map_err(invalid_data)?;
+    if batch.validator_change.is_some() {
+        return verify_validator_change_id(genesis, batch);
+    }
     if !batch.cobalt_authority_transitions.is_empty()
         && (batch.cobalt_authority_transitions.len() != 1
             || !batch.amendments.is_empty()
@@ -2651,7 +3334,15 @@ pub(super) fn verify_governance_action_batch_id(
         ));
     }
     for amendment in &batch.amendments {
-        verify_governance_amendment_evidence(genesis, amendment)?;
+        if batch.validator_decision_v2.is_some() {
+            postfiat_consensus_cobalt::verify_policy_amendment_evidence(
+                &cobalt_domain(genesis),
+                amendment,
+            )
+            .map_err(invalid_data)?;
+        } else {
+            verify_governance_amendment_evidence(genesis, amendment)?;
+        }
     }
     let domain = cobalt_domain(genesis);
     for update in &batch.validator_registry_updates {
@@ -2696,6 +3387,12 @@ pub(super) fn verify_governance_action_batch_id(
         verify_governance_amendment_evidence(genesis, &activation.amendment)?;
     }
     verify_storage_commitment_action_bindings(genesis, batch)?;
+    if batch.validator_decision_v2.is_some() {
+        if batch.batch_id != crate::policy::batch_id(genesis, batch)? {
+            return Err(invalid_data("policy batch id mismatch"));
+        }
+        return Ok(());
+    }
     if batch.amendments.is_empty()
         && batch.validator_registry_updates.is_empty()
         && batch.cobalt_authority_transitions.is_empty()
@@ -2706,6 +3403,9 @@ pub(super) fn verify_governance_action_batch_id(
         && batch.storage_commitment_activations.is_empty()
         && batch.storage_commitment_cancellations.is_empty()
     {
+        if batch.root_approval.is_some() {
+            return verify_account_policy_batch_id(genesis, batch);
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "governance batch has no actions",
@@ -2856,6 +3556,12 @@ pub(super) fn verify_archived_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    if batch.validator_decision_v2.is_some() {
+        return verify_governance_action_batch_id(genesis, batch);
+    }
+    if batch.validator_change.is_some() {
+        return verify_validator_change_id(genesis, batch);
+    }
     if !batch.cobalt_authority_transitions.is_empty()
         && (batch.cobalt_authority_transitions.len() != 1
             || !batch.amendments.is_empty()
@@ -2974,6 +3680,9 @@ pub(super) fn verify_archived_governance_action_batch_id(
         && batch.storage_commitment_activations.is_empty()
         && batch.storage_commitment_cancellations.is_empty()
     {
+        if batch.root_approval.is_some() {
+            return verify_account_policy_batch_id(genesis, batch);
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "governance batch has no actions",
@@ -3265,6 +3974,10 @@ pub(super) fn mempool_batch_domain(genesis: &Genesis) -> MempoolBatchDomain {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
+        root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
+        fastpay_compact_filings: genesis.root_account_hash.is_some()
+            && genesis.fastpay_compact_recovery_activation_height.is_some(),
     }
 }
 
@@ -3362,6 +4075,7 @@ pub(super) fn validator_registry_update_authorization_signing_bytes(
 }
 
 fn verify_signed_governance_authorization_set<F>(
+    independent_approval: bool,
     label: &str,
     validators: &[String],
     quorum: usize,
@@ -3377,6 +4091,14 @@ fn verify_signed_governance_authorization_set<F>(
 where
     F: Fn(&SignedGovernanceAuthorizationV2) -> io::Result<Vec<u8>>,
 {
+    if independent_approval {
+        if !authorizations.is_empty() {
+            return Err(invalid_data(
+                "profile governance expects an independent quorum witness",
+            ));
+        }
+        return Ok(());
+    }
     if authorizations.len() != votes.len() || authorizations.len() != support.len() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -3496,6 +4218,7 @@ pub(super) fn verify_external_lane_amendment_admission(
 
 pub(super) fn requires_signed_pq_governance(amendment: &GovernanceAmendment) -> bool {
     postfiat_types::pq_fee_governance_kind(&amendment.kind)
+        || postfiat_types::is_pq_quota_governance_kind(&amendment.kind)
 }
 
 pub(super) fn requires_pq_registry(
@@ -3507,8 +4230,6 @@ pub(super) fn requires_pq_registry(
         || (amendment.kind == postfiat_types::PQ_REHEARSAL_V1
             && governance.pq_fee_schedule_in_force(height))
 }
-
-pub(super) use verify_signed_governance_batch as verify_live_signed_governance_batch;
 
 /// With the FastPay committee rules v1 in force, a batch carrying a FastPay
 /// committee install must have its signatures checked on every path: live,
@@ -3532,13 +4253,17 @@ pub(super) fn fastpay_committee_rules_v1_require_signatures(
 ///   quorum is the BFT quorum for its size;
 /// - its order window is 1,000 to 1,000,000 blocks long.
 pub(super) fn verify_fastpay_committee_rules_v1(
+    independent_approval: bool,
     validators: &[String],
     registry: &ValidatorRegistry,
+    lane_members: &[String],
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
 ) -> io::Result<()> {
     verify_fastpay_committee_rules_v1_with_min_window(
+        independent_approval,
         validators,
         registry,
+        lane_members,
         bootstrap,
         postfiat_execution::FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1,
     )
@@ -3548,15 +4273,17 @@ pub(super) fn verify_fastpay_committee_rules_v1(
 /// prepare command's `--min-window-blocks` (test fixtures). The consensus
 /// path always uses `FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1`.
 pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
+    independent_approval: bool,
     validators: &[String],
     registry: &ValidatorRegistry,
+    lane_members: &[String],
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
     min_window_blocks: u64,
 ) -> io::Result<()> {
     let refuse = |message: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
     let required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
     if bootstrap.amendment.quorum < required
-        || bootstrap.amendment.signed_authorizations.len() < required
+        || (!independent_approval && bootstrap.amendment.signed_authorizations.len() < required)
     {
         return refuse(format!(
             "fastpay_committee_rules_v1: a FastPay committee install needs signatures from at \
@@ -3595,7 +4322,16 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
             committee.quorum
         ));
     }
-    let mut active = validators.to_vec();
+    verify_fastpay_lane_members(registry, lane_members, committee)
+}
+
+fn verify_fastpay_lane_members(
+    registry: &ValidatorRegistry,
+    lane_members: &[String],
+    committee: &postfiat_types::FastPayRecoveryCommitteeV1,
+) -> io::Result<()> {
+    let refuse = |message: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    let mut active = lane_members.to_vec();
     active.sort();
     if committee
         .validators
@@ -3611,7 +4347,7 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
     for member in &committee.validators {
         let record = validator_registry_record(registry, &member.validator_id)?;
         if record.public_key_hex != member.public_key_hex
-            || record.algorithm_id != ML_DSA_65_ALGORITHM
+            || record.algorithm_id != member.algorithm_id
         {
             return refuse(format!(
                 "fastpay_committee_rules_v1: {} committee key is not its registered validator key",
@@ -3664,13 +4400,91 @@ fn verify_one_pending_validator_registry_update(
     Ok(())
 }
 
-pub(super) fn verify_signed_governance_batch(
+fn check_quota_domains(genesis: &Genesis, batch: &GovernanceActionBatch) -> io::Result<()> {
+    if batch.amendments.iter().any(|a| {
+        postfiat_types::is_pq_quota_governance_kind(&a.kind)
+            && crate::execution_actions::pq_governance_domain_rejection(a, Some(genesis)).is_some()
+    }) {
+        return Err(invalid_data(PqQuotaError::GovernanceDomain));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_live_signed_governance_batch(
     genesis: &Genesis,
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
+    if batch.validator_decision_v1.is_some()
+        || batch.validator_decision_v2.is_some()
+        || crate::cobalt_authority::active(genesis, proposal_slot)
+    {
+        return Err(invalid_data(
+            "validator decisions require the finalized parent",
+        ));
+    }
+    if crate::fee_schedule_v1::active(genesis, governance, proposal_slot) {
+        crate::fee_schedule_v1::governance_gate(batch).map_err(invalid_data)?;
+    }
+    check_quota_domains(genesis, batch)?;
+    if let Some(change) = &batch.validator_change {
+        if batch.root_approval.is_some() {
+            return Err(invalid_data(
+                "validator change cannot carry account root approval",
+            ));
+        }
+        verify_validator_change_id(genesis, batch)?;
+        return change
+            .check_with_nonce(
+                genesis,
+                &genesis_hash(genesis),
+                &governance.validator_changes,
+                proposal_slot,
+                governance.profile_governance_nonce,
+            )
+            .map_err(invalid_data);
+    }
+    if batch.profile_approval.is_none() || batch.root_approval.is_some() {
+        crate::execution_actions::verify_account_governance(
+            genesis,
+            governance,
+            batch,
+            proposal_slot,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    }
+    verify_governance_action_authorizations(genesis, governance, registry, batch, proposal_slot)
+}
+
+pub(super) fn verify_governance_action_authorizations(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+) -> io::Result<()> {
+    if crate::cobalt_authority::active(genesis, proposal_slot)
+        || batch.validator_decision_v1.is_some()
+        || batch.validator_decision_v2.is_some()
+    {
+        return Err(invalid_data(
+            "validator decisions require the finalized parent",
+        ));
+    }
+    verify_policy(genesis, governance, registry, batch, proposal_slot, false)
+}
+
+pub(super) fn verify_policy(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+    validator_quorum: bool,
+) -> io::Result<()> {
+    let independent = validator_quorum || batch.profile_approval.is_some();
     for amendment in &batch.amendments {
         if let Some((_, message)) =
             crate::execution_actions::pq_governance_domain_rejection(amendment, Some(genesis))
@@ -3700,17 +4514,19 @@ pub(super) fn verify_signed_governance_batch(
     {
         verify_one_pending_validator_registry_update(governance, registry, batch, proposal_slot)?;
     }
-    match crate::cobalt_handoff::verify_governance_authority_batch(
-        genesis,
-        governance,
-        registry,
-        batch,
-        proposal_slot,
-    )? {
-        crate::cobalt_handoff::GovernanceAuthorityBatchKind::Foundation => {}
-        crate::cobalt_handoff::GovernanceAuthorityBatchKind::AuthorityTransition
-        | crate::cobalt_handoff::GovernanceAuthorityBatchKind::CobaltValidatorTrustUpdate => {
-            return Ok(())
+    if !validator_quorum {
+        match crate::cobalt_handoff::verify_governance_authority_batch(
+            genesis,
+            governance,
+            registry,
+            batch,
+            proposal_slot,
+        )? {
+            crate::cobalt_handoff::GovernanceAuthorityBatchKind::Foundation => {}
+            crate::cobalt_handoff::GovernanceAuthorityBatchKind::AuthorityTransition
+            | crate::cobalt_handoff::GovernanceAuthorityBatchKind::CobaltValidatorTrustUpdate => {
+                return Ok(())
+            }
         }
     }
     let validators = active_validator_ids(governance)?;
@@ -3722,13 +4538,51 @@ pub(super) fn verify_signed_governance_batch(
         .count() as u64;
     let bft_quorum_v1 =
         postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot);
+    let subset: Vec<_> = batch
+        .amendments
+        .iter()
+        .filter(|a| postfiat_types::is_pq_quota_governance_kind(&a.kind))
+        .collect();
+    if !subset.is_empty() {
+        if !bft_quorum_v1 || independent {
+            return Err(invalid_data(PqQuotaError::GovernanceQuorum));
+        }
+        for a in &subset {
+            verify_signed_governance_authorization_set(
+                false,
+                "PQ quota",
+                &validators,
+                a.quorum,
+                &a.support,
+                &a.votes,
+                &a.signed_authorizations,
+                registry,
+                &registry_root,
+                committee_epoch,
+                proposal_slot,
+                |auth| governance_amendment_authorization_signing_bytes(a, auth),
+            )
+            .map_err(|_| invalid_data(PqQuotaError::GovernanceQuorum))?;
+        }
+        governance
+            .validate_pq_quota_governance_subset(
+                &genesis.chain_id,
+                &genesis_hash(genesis),
+                genesis.protocol_version,
+                proposal_slot,
+                &validators,
+                bft_quorum_v1,
+                &subset,
+            )
+            .map_err(invalid_data)?;
+    }
     let bft_required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
     // With the governance BFT quorum v1 every signed action needs a declared
     // quorum of at least the BFT quorum of the active validators. The
     // authorization-set check below then requires that many distinct valid
     // signatures from them, one per supporter.
     let require_bft = |label: &str, declared: usize, signed: usize| -> io::Result<()> {
-        if bft_quorum_v1 && (declared < bft_required || signed < bft_required) {
+        if bft_quorum_v1 && (declared < bft_required || (!independent && signed < bft_required)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -3757,6 +4611,7 @@ pub(super) fn verify_signed_governance_batch(
                 governance,
                 amendment,
                 proposal_slot,
+                independent,
             )
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         }
@@ -3793,7 +4648,12 @@ pub(super) fn verify_signed_governance_batch(
             proposal_slot,
         )?;
         crate::solana_exit_governance::refuse_unreleased_kind(genesis, amendment, proposal_slot)?;
-        verify_governance_amendment_evidence(genesis, amendment)?;
+        postfiat_consensus_cobalt::verify_governance_amendment_at(
+            &cobalt_domain(genesis),
+            amendment,
+            proposal_slot,
+        )
+        .map_err(invalid_data)?;
         if amendment.validators != validators {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -3805,7 +4665,12 @@ pub(super) fn verify_signed_governance_batch(
             amendment.quorum,
             amendment.signed_authorizations.len(),
         )?;
+        // The complete quota subset was authenticated before lifecycle checks.
+        if postfiat_types::is_pq_quota_governance_kind(&amendment.kind) {
+            continue;
+        }
         verify_signed_governance_authorization_set(
+            independent,
             "governance amendment",
             &amendment.validators,
             amendment.quorum,
@@ -3837,6 +4702,7 @@ pub(super) fn verify_signed_governance_batch(
             update.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            independent,
             "validator registry update",
             &update.validators,
             update.quorum,
@@ -3866,6 +4732,7 @@ pub(super) fn verify_signed_governance_batch(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            independent,
             "FastSwap governance bootstrap",
             &amendment.validators,
             amendment.quorum,
@@ -3894,10 +4761,26 @@ pub(super) fn verify_signed_governance_batch(
             amendment.quorum,
             amendment.signed_authorizations.len(),
         )?;
-        if governance.fastpay_committee_rules_v1_active(proposal_slot) {
-            verify_fastpay_committee_rules_v1(&validators, registry, bootstrap)?;
+        let committee_rules = governance.fastpay_committee_rules_v1_active(proposal_slot);
+        if committee_rules || genesis.validator_profile.is_some() {
+            let lane = lane_registry_at(genesis, governance, registry, proposal_slot)?;
+            let lane_members = lane_validator_ids(genesis, &lane, &validators);
+            if committee_rules {
+                verify_fastpay_committee_rules_v1(
+                    independent,
+                    &validators,
+                    &lane,
+                    &lane_members,
+                    bootstrap,
+                )?;
+            } else if lane_members.len() != validators.len()
+                || bootstrap.payload.committee.validators.len() != validators.len()
+            {
+                verify_fastpay_lane_members(&lane, &lane_members, &bootstrap.payload.committee)?;
+            }
         }
         verify_signed_governance_authorization_set(
+            independent,
             "FastPay recovery governance bootstrap",
             &amendment.validators,
             amendment.quorum,
@@ -3929,16 +4812,23 @@ pub(super) fn verify_signed_governance_batch(
         }
         if amendment
             .kind
-            .ends_with(postfiat_types::solana_exit::PROFILE_HASH)
-            && activation.profile == postfiat_types::solana_exit::descriptor()
+            .ends_with(postfiat_types::solana_exit::custody(&genesis.chain_id).profile_hash)
+            && activation.profile
+                == postfiat_types::solana_exit::custody(&genesis.chain_id).descriptor()
             && postfiat_types::solana_exit::release_height(
                 &genesis.chain_id,
                 &genesis_hash(genesis),
             )
             .is_some_and(|release| proposal_slot >= release)
         {
-            crate::solana_exit_governance::require_unanimity(amendment, &validators)
-                .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
+            crate::solana_exit_governance::require_registration(
+                genesis,
+                amendment,
+                &validators,
+                independent,
+                batch.validator_decision_v2.is_some(),
+            )
+            .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
         }
         require_bft(
             "vault bridge route profile activation",
@@ -3946,6 +4836,7 @@ pub(super) fn verify_signed_governance_batch(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            independent,
             "vault bridge route profile activation",
             &amendment.validators,
             amendment.quorum,
@@ -4993,7 +5884,9 @@ pub(super) fn validate_private_file_permissions(_path: &Path, _label: &str) -> i
     Ok(())
 }
 
-pub(super) fn invalid_data(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+pub(super) fn invalid_data(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
@@ -5083,6 +5976,26 @@ pub fn owned_certificate_domain(
 }
 
 pub fn owned_apply_report(options: NodeOptions, cert_json: &str) -> io::Result<OwnedApplyReport> {
+    let profile_store = NodeStore::new(&options.data_dir);
+    if profile_store.read_genesis()?.root_account_hash.is_some() {
+        let cert: postfiat_types::OwnedTransferCertificateV3 =
+            serde_json::from_str(cert_json).map_err(invalid_data)?;
+        let result = crate::fastpay_recovery_node::owned_apply_v3_with_result(
+            options,
+            cert,
+            &profile_store.read_node_state()?.node_id,
+        )?;
+        let effect = result.effect;
+        return Ok(OwnedApplyReport {
+            schema: "postfiat-owned-apply-report-v1".into(),
+            quorum: result.quorum,
+            validator_count: result.validator_count,
+            consumed_count: effect.as_ref().map_or(0, |e| e.consumed),
+            created_count: effect.as_ref().map_or(0, |e| e.created.len()),
+            created_objects: effect.map_or_else(Vec::new, |e| e.created),
+            summary: result.response.to_json_string()?,
+        });
+    }
     let cert: postfiat_types::OwnedTransferCertificate =
         serde_json::from_str(cert_json).map_err(|error| {
             io::Error::new(
@@ -5090,7 +6003,7 @@ pub fn owned_apply_report(options: NodeOptions, cert_json: &str) -> io::Result<O
                 format!("owned-transfer cert parse failed: {error}"),
             )
         })?;
-    let validator_pks = load_active_validator_pubkeys(&options.data_dir)?;
+    let validator_pks = load_lane_registry_keys(&options.data_dir)?;
     let n = validator_pks.len();
     let quorum = bft_quorum_threshold(n).map_err(|error| {
         io::Error::new(
@@ -5154,6 +6067,28 @@ pub fn owned_unwrap_apply_report(
     options: NodeOptions,
     cert_json: &str,
 ) -> io::Result<OwnedUnwrapApplyReport> {
+    let profile_store = NodeStore::new(&options.data_dir);
+    if profile_store.read_genesis()?.root_account_hash.is_some() {
+        let cert: postfiat_types::OwnedUnwrapCertificateV3 =
+            serde_json::from_str(cert_json).map_err(invalid_data)?;
+        let credited_to = cert.order.to_address.clone();
+        let result = crate::fastpay_recovery_node::owned_unwrap_apply_v3_with_result(
+            options,
+            cert,
+            &profile_store.read_node_state()?.node_id,
+        )?;
+        let effect = result.effect;
+        return Ok(OwnedUnwrapApplyReport {
+            schema: "postfiat-owned-unwrap-apply-report-v1".into(),
+            quorum: result.quorum,
+            validator_count: result.validator_count,
+            consumed_count: effect.as_ref().map_or(0, |e| e.consumed),
+            credited: effect.as_ref().map_or(0, |e| e.credited),
+            credited_to,
+            change_object: effect.and_then(|e| e.change_object),
+            summary: result.response,
+        });
+    }
     let cert: postfiat_types::OwnedUnwrapCertificate =
         serde_json::from_str(cert_json).map_err(|error| {
             io::Error::new(
@@ -5161,7 +6096,7 @@ pub fn owned_unwrap_apply_report(
                 format!("owned-unwrap cert parse failed: {error}"),
             )
         })?;
-    let validator_pks = load_active_validator_pubkeys(&options.data_dir)?;
+    let validator_pks = load_lane_registry_keys(&options.data_dir)?;
     let n = validator_pks.len();
     let quorum = bft_quorum_threshold(n).map_err(|error| {
         io::Error::new(
@@ -5231,6 +6166,13 @@ pub fn owned_sign(
     signed_order_json: &str,
     validator_id: &str,
 ) -> io::Result<String> {
+    if NodeStore::new(&options.data_dir)
+        .read_genesis()?
+        .root_account_hash
+        .is_some()
+    {
+        return owned_sign_v3(options, signed_order_json, validator_id);
+    }
     let signed: postfiat_types::SignedOwnedTransferOrder = serde_json::from_str(signed_order_json)
         .map_err(|error| {
             io::Error::new(
@@ -5291,6 +6233,13 @@ pub fn owned_unwrap_sign(
     signed_order_json: &str,
     validator_id: &str,
 ) -> io::Result<String> {
+    if NodeStore::new(&options.data_dir)
+        .read_genesis()?
+        .root_account_hash
+        .is_some()
+    {
+        return owned_unwrap_sign_v3(options, signed_order_json, validator_id);
+    }
     let signed: postfiat_types::SignedOwnedUnwrapOrder = serde_json::from_str(signed_order_json)
         .map_err(|error| {
             io::Error::new(
@@ -5338,6 +6287,16 @@ pub fn owned_unwrap_sign(
     .unwrap_or_else(|_| "{}".to_string()))
 }
 
+/// A profile operator can retain the ML committee signer across a vote-suite change.
+pub fn local_lane_key_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let lane = data_dir.join("committee_keys.json");
+    if lane.exists() {
+        lane
+    } else {
+        data_dir.join(VALIDATOR_KEYS_FILE)
+    }
+}
+
 /// Signs an owned-lane or FastPay message as `validator_id`. With a validator
 /// signer registered for `data_dir` (`rpc-serve --finality-signer-socket`)
 /// the signer process signs: it re-encodes `payload_json`, requires the same
@@ -5351,7 +6310,34 @@ pub(super) fn sign_owned_lane_message(
     message: &[u8],
     payload_json: &str,
 ) -> io::Result<Vec<u8>> {
-    if let Some(signer) = crate::registered_validator_signer_for_data_dir(data_dir) {
+    let socket = crate::registered_validator_signer_for_data_dir(data_dir);
+    #[cfg(feature = "new-devnet-accounts")]
+    if NodeStore::new(data_dir)
+        .read_genesis()?
+        .validator_profile
+        .is_some()
+    {
+        let file;
+        let signer: &dyn crate::validator_signer::ValidatorSigner = if let Some(signer) = &socket {
+            signer.as_ref()
+        } else {
+            file = validator_signer_for(&local_lane_key_path(data_dir))?;
+            file.as_ref()
+        };
+        let key = signer.validator_key(context, Some(validator_id))?;
+        if key.algorithm_id != postfiat_types::validator_profile::ACTIVE.algorithm_id()
+            || !load_lane_registry_keys(data_dir)?
+                .contains(&(validator_id.to_owned(), key.public_key_hex))
+        {
+            return Err(invalid_data(
+                "owned-lane signer differs from the active ML committee identity",
+            ));
+        }
+        if socket.is_none() {
+            return signer.sign(validator_id, context, message);
+        }
+    }
+    if let Some(signer) = socket {
         return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
     }
     let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
@@ -5401,6 +6387,78 @@ pub(super) fn load_owned_validator_secret_key(
     })
 }
 
+/// All writers serialize on owned_locks.guard. A different writer, a
+/// snapshot restore, or a torn append invalidates the in-process index.
+/// Only take a clean, previously synced entry. On any error drop it and
+/// replay from disk on the next call. No new on-disk format.
+#[cfg(unix)]
+mod owned_lock_index {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[derive(PartialEq, Eq)]
+    struct Identity {
+        dev: u64,
+        inode: u64,
+        len: u64,
+        modified: std::time::SystemTime,
+        changed: (i64, i64),
+    }
+
+    fn identity(path: PathBuf) -> io::Result<Option<Identity>> {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(Some(Identity {
+            dev: meta.dev(),
+            inode: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified()?,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }))
+    }
+
+    struct Entry {
+        dir: PathBuf,
+        snapshot: Option<Identity>,
+        wal: Identity,
+        state: LoadedOwnedInputLocks,
+    }
+    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn take(dir: &Path) -> Option<LoadedOwnedInputLocks> {
+        let mut cache = CACHE.lock().ok()?;
+        let pos = cache.iter().position(|entry| entry.dir == dir)?;
+        let entry = cache.swap_remove(pos);
+        drop(cache);
+        (identity(dir.join("owned_locks.wal")).ok()?? == entry.wal
+            && identity(dir.join("owned_locks.json")).ok()? == entry.snapshot)
+            .then_some(entry.state)
+    }
+
+    pub(super) fn remember(dir: &Path, state: LoadedOwnedInputLocks) {
+        let Ok(Some(wal)) = identity(dir.join("owned_locks.wal")) else {
+            return;
+        };
+        let Ok(snapshot) = identity(dir.join("owned_locks.json")) else {
+            return;
+        };
+        if let Ok(mut cache) = CACHE.lock() {
+            if cache.len() >= 8 {
+                cache.remove(0);
+            }
+            cache.push(Entry {
+                dir: dir.into(),
+                snapshot,
+                wal,
+                state,
+            });
+        }
+    }
+}
+
 pub(super) fn reserve_owned_input_locks(
     data_dir: &std::path::Path,
     inputs: &[postfiat_types::OwnedObjectRef],
@@ -5418,18 +6476,31 @@ pub(super) fn reserve_owned_input_locks(
         .open(&guard_path)?;
     guard.lock()?;
 
-    let loaded = load_owned_input_locks_with_format(data_dir)?;
+    #[cfg(unix)]
+    let index_dir = crate::fastpay_recovery_node::fastpay_hot_path_enabled()
+        .then(|| std::fs::canonicalize(data_dir))
+        .transpose()?;
+    #[cfg(unix)]
+    let cached = index_dir.as_deref().and_then(owned_lock_index::take);
+    #[cfg(not(unix))]
+    let cached: Option<LoadedOwnedInputLocks> = None;
+    let mut loaded = match cached {
+        Some(state) => state,
+        None => load_owned_input_locks_with_format(data_dir)?,
+    };
     if let Some(valid_len) = loaded.torn_tail_truncate_len {
         // Truncate any torn uncommitted partial line before appending the v2
         // upgrade marker or a new lock record so the next append does not fuse
         // with the torn fragment into one corrupt newline-terminated line.
         truncate_owned_lock_wal(data_dir, valid_len)?;
+        loaded.torn_tail_truncate_len = None;
     }
-    let locks_map = loaded.locks;
+    let locks_map = &mut loaded.locks;
     if !loaded.upgraded && !locks_map.is_empty() {
         // One-way upgrade of a v1 file on first open, before any signature:
         // from here on a release that reads only v1 refuses this file.
         append_owned_lock_wal(data_dir, &owned_lock_wal_v2_marker()?)?;
+        loaded.upgraded = true;
     }
 
     // A lock is on the object version, whatever committee or registry root it
@@ -5440,7 +6511,10 @@ pub(super) fn reserve_owned_input_locks(
     // on the same input version under the next epoch's new root.
     for input in inputs {
         let prefix = format!("{}:{}:", input.id, input.version);
-        for (key, existing) in &locks_map {
+        for (key, existing) in locks_map.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
             if !owned_lock_key_matches(key, &prefix) {
                 continue;
             }
@@ -5469,19 +6543,32 @@ pub(super) fn reserve_owned_input_locks(
         }
     }
     if entries.is_empty() {
-        return Ok(());
+        // An earlier process may have died after write_all but before sync.
+        // Seeing a complete record in the page cache is not proof of durability.
+        if !inputs.is_empty() {
+            let wal = std::fs::OpenOptions::new()
+                .write(true)
+                .open(data_dir.join("owned_locks.wal"))?;
+            sync_owned_lock_wal(data_dir, &wal)?;
+        }
+    } else {
+        let record = serde_json::json!({
+            "schema": OWNED_LOCK_WAL_SCHEMA_V2,
+            "operation": operation,
+            "registry_id": registry_id,
+            "order_hash": order_hash,
+            "entries": entries,
+        });
+        let mut encoded = serde_json::to_vec(&record).map_err(invalid_data)?;
+        encoded.push(b'\n');
+        append_owned_lock_wal(data_dir, &encoded)?;
+        loaded.upgraded = true;
+        locks_map.extend(entries);
     }
-
-    let record = serde_json::json!({
-        "schema": OWNED_LOCK_WAL_SCHEMA_V2,
-        "operation": operation,
-        "registry_id": registry_id,
-        "order_hash": order_hash,
-        "entries": entries,
-    });
-    let mut encoded = serde_json::to_vec(&record).map_err(invalid_data)?;
-    encoded.push(b'\n');
-    append_owned_lock_wal(data_dir, &encoded)?;
+    #[cfg(unix)]
+    if let Some(dir) = index_dir {
+        owned_lock_index::remember(&dir, loaded);
+    }
     Ok(())
 }
 
@@ -5508,11 +6595,11 @@ const OWNED_LOCK_WAL_SCHEMA_V2: &str = "postfiat-owned-lock-wal-v2";
 fn load_owned_input_locks(
     data_dir: &std::path::Path,
 ) -> io::Result<serde_json::Map<String, serde_json::Value>> {
-    load_owned_input_locks_with_format(data_dir).map(|loaded| loaded.locks)
+    load_owned_input_locks_with_format(data_dir).map(|loaded| loaded.locks.into_iter().collect())
 }
 
 struct LoadedOwnedInputLocks {
-    locks: serde_json::Map<String, serde_json::Value>,
+    locks: BTreeMap<String, serde_json::Value>,
     upgraded: bool,
     /// Byte length of the committed prefix when `owned_locks.wal` ends with an
     /// uncommitted partial line (no trailing `\n`). `None` when the WAL is
@@ -5527,25 +6614,28 @@ fn load_owned_input_locks_with_format(
     data_dir: &std::path::Path,
 ) -> io::Result<LoadedOwnedInputLocks> {
     let lock_path = data_dir.join("owned_locks.json");
-    let mut locks = match std::fs::read_to_string(&lock_path) {
-        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("owned_locks.json parse failed: {error}"),
-                )
-            })?
-            .as_object()
-            .cloned()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "owned_locks.json is not an object",
-                )
-            })?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
-        Err(error) => return Err(error),
-    };
+    let mut locks: BTreeMap<String, serde_json::Value> =
+        match std::fs::read_to_string(&lock_path) {
+            Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("owned_locks.json parse failed: {error}"),
+                    )
+                })?
+                .as_object()
+                .cloned()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "owned_locks.json is not an object",
+                    )
+                })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+            Err(error) => return Err(error),
+        }
+        .into_iter()
+        .collect();
 
     let wal_path = data_dir.join("owned_locks.wal");
     let wal = match std::fs::read(&wal_path) {
@@ -5653,20 +6743,28 @@ fn truncate_owned_lock_wal(data_dir: &std::path::Path, valid_len: u64) -> io::Re
 
 fn append_owned_lock_wal(data_dir: &std::path::Path, record: &[u8]) -> io::Result<()> {
     let wal_path = data_dir.join("owned_locks.wal");
-    let existed = wal_path.exists();
     let mut wal = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&wal_path)?;
     wal.write_all(record)?;
-    wal.sync_data()?;
-    if !existed {
-        // The first append must also make the directory entry durable. Every
-        // later reservation needs only one fdatasync, avoiding the old temp
-        // file fsync + rename + parent-directory fsync sequence.
-        std::fs::File::open(data_dir)?.sync_all()?;
+    #[cfg(test)]
+    if std::env::var("POSTFIAT_TEST_LOCK_CRASH").as_deref() == Ok("before") {
+        std::process::exit(86);
+    }
+    sync_owned_lock_wal(data_dir, &wal)?;
+    #[cfg(test)]
+    if std::env::var("POSTFIAT_TEST_LOCK_CRASH").as_deref() == Ok("after") {
+        std::process::exit(86);
     }
     Ok(())
+}
+
+fn sync_owned_lock_wal(data_dir: &Path, wal: &std::fs::File) -> io::Result<()> {
+    let _sync = crate::fastpay_recovery_node::PhaseTimer::start(|p| &mut p.lock_fsync_ms);
+    wal.sync_all()?;
+    // A previous first append may have failed before syncing the directory.
+    std::fs::File::open(data_dir)?.sync_all()
 }
 
 #[cfg(test)]
@@ -5755,15 +6853,28 @@ pub(super) fn load_validator_pubkeys(
 pub(super) fn load_active_validator_pubkeys(
     data_dir: &std::path::Path,
 ) -> io::Result<Vec<(String, String)>> {
-    load_active_validator_pubkeys_from(data_dir, None)
+    Ok(load_next_validator_keys(data_dir, None, false)?.public_keys)
 }
 
-/// [`load_active_validator_pubkeys`] from `committed_registry` instead of
-/// `validator_registry.json` when given.
-pub(super) fn load_active_validator_pubkeys_from(
+/// Registered lane keys for the next block.
+pub(super) fn load_lane_registry_keys(
+    data_dir: &std::path::Path,
+) -> io::Result<Vec<(String, String)>> {
+    Ok(load_next_validator_keys(data_dir, None, true)?.public_keys)
+}
+
+pub(super) struct NextValidatorKeys {
+    pub(super) active_ids: Vec<String>,
+    pub(super) public_keys: Vec<(String, String)>,
+}
+
+/// Read both sets at one height. After retirement a consensus member can
+/// hold certified effects even when it has no registered lane signing key.
+pub(super) fn load_next_validator_keys(
     data_dir: &std::path::Path,
     committed_registry: Option<&ValidatorRegistry>,
-) -> io::Result<Vec<(String, String)>> {
+    committee_keys: bool,
+) -> io::Result<NextValidatorKeys> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
@@ -5773,17 +6884,80 @@ pub(super) fn load_active_validator_pubkeys_from(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let (governance, registry) =
         validator_set_state_for_block_from(&store, &genesis, next_height, committed_registry)?;
-    active_validator_pubkeys_in(&registry, &governance)
+    let active_ids = active_validator_ids(&governance)?;
+    let public_keys = if committee_keys {
+        let lane = lane_registry_at(&genesis, &governance, &registry, next_height)?;
+        validator_pubkeys_for_ids(&lane, &lane_validator_ids(&genesis, &lane, &active_ids))?
+    } else {
+        validator_pubkeys_for_ids(&registry, &active_ids)?
+    };
+    Ok(NextValidatorKeys {
+        active_ids,
+        public_keys,
+    })
+}
+
+/// The ML committee slot survives a switch of the block voting suite.
+pub(super) fn lane_registry_at<'a>(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &'a ValidatorRegistry,
+    height: u64,
+) -> io::Result<std::borrow::Cow<'a, ValidatorRegistry>> {
+    if genesis.validator_profile.is_none() {
+        return Ok(std::borrow::Cow::Borrowed(registry));
+    }
+    let epoch = crate::cobalt_authority::effective_epoch(genesis, governance, height)
+        .map_err(invalid_data)?;
+    let validators = epoch
+        .members
+        .into_iter()
+        .filter(|member| {
+            epoch.scheme != postfiat_types::validator_profile::EMERGENCY
+                || !member.vote_key.is_empty()
+        })
+        .map(|member| ValidatorRegistryRecord {
+            node_id: member.validator_id,
+            algorithm_id: postfiat_types::validator_profile::ACTIVE
+                .algorithm_id()
+                .into(),
+            public_key_hex: member.vote_key,
+        })
+        .collect();
+    Ok(std::borrow::Cow::Owned(ValidatorRegistry { validators }))
+}
+
+/// A profile lane registry contains exactly the members with lane keys.
+pub(super) fn lane_validator_ids(
+    genesis: &Genesis,
+    registry: &ValidatorRegistry,
+    active: &[String],
+) -> Vec<String> {
+    if genesis.validator_profile.is_some() {
+        registry
+            .validators
+            .iter()
+            .map(|member| member.node_id.clone())
+            .collect()
+    } else {
+        active.to_vec()
+    }
 }
 
 pub(super) fn active_validator_pubkeys_in(
     registry: &ValidatorRegistry,
     governance: &GovernanceState,
 ) -> io::Result<Vec<(String, String)>> {
-    let validators = active_validator_ids(governance)?;
-    validate_validator_registry_for_validators(registry, &validators)?;
+    validator_pubkeys_for_ids(registry, &active_validator_ids(governance)?)
+}
+
+pub(super) fn validator_pubkeys_for_ids(
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<Vec<(String, String)>> {
+    validate_validator_registry_for_validators(registry, validators)?;
     Ok(
-        validator_registry_subset_for_validators(registry, &validators)?
+        validator_registry_subset_for_validators(registry, validators)?
             .validators
             .into_iter()
             .map(|record| (record.node_id, record.public_key_hex))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hkdf"
 	"crypto/mlkem"
 	"crypto/sha512"
@@ -84,5 +85,14 @@ func TestWalletRecoveryVector(t *testing.T) {
 	valid[len(valid)-1] ^= 1
 	if _, _, ok := tryOpen(dk, addr, coin, valid); ok {
 		t.Fatal("corrupt")
+	}
+}
+
+func TestCounterKDFMatchesRustDelivery(t *testing.T) {
+	key, nonce := deriveV3(bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 1568),
+		bytes.Repeat([]byte{3}, 1568), bytes.Repeat([]byte{4}, 48))
+	if hex.EncodeToString(key) != "a8543ae105dbcc9df4c022271c11b7b6dcdf5fe9b3386e9c83dc7c9d6edf26d4" ||
+		hex.EncodeToString(nonce) != "7a334a0a93cdf72e6cc7ba7a" {
+		t.Fatal("V3 envelope key or nonce disagrees with the Rust vector")
 	}
 }

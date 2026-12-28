@@ -21,6 +21,7 @@ fn main() {
 
     // --- ledger: move native value from the account lane into the owned lane ---
     let mut ledger = LedgerState::new(vec![Account {
+        root_authority: None,
         address: "pf-fastpay-demo-source".to_string(),
         balance: 100,
         sequence: 0,

@@ -689,6 +689,48 @@ theorem highestTimeoutQcFixed_extends_strict {votes : List TimeoutVote} {res : O
       have hm'm : qcRankEq m' m := qcRankEq_of_le_of_le (hall m' hspec.1).1 (hspec.2.1 m hmem)
       rw [(hall m' hspec.1).2 hm'm]
 
+/-! ## Timeout-QC activation (mempool-and-ordering-v1.md §§4.5, 6–7)
+
+Rust certification and verification both use `ConsensusV2TimeoutQcRule::at_height`
+at the certificate height. The effective merge height is an input here. Governance
+resolution, vote authentication and delivery are outside this selection step. -/
+
+def highestTimeoutQcAtHeight (activation : Option Height) (height : Height)
+    (votes : List TimeoutVote) : Except String (Option QcRef) :=
+  if activation.any (fun start => decide (start ≤ height)) then
+    highestTimeoutQcFixed votes
+  else highestTimeoutQc votes
+
+/-- Every successful Strict election survives any activation schedule, including
+    the exact certificate ID and the case of no reported QC. -/
+theorem highestTimeoutQcAtHeight_extends_strict {votes : List TimeoutVote} {res : Option QcRef}
+    (activation : Option Height) (height : Height) (h : highestTimeoutQc votes = .ok res) :
+    highestTimeoutQcAtHeight activation height votes = .ok res := by
+  unfold highestTimeoutQcAtHeight
+  split
+  · exact highestTimeoutQcFixed_extends_strict h
+  · exact h
+
+/-- A Strict refusal is repaired exactly from the scheduled height onward and
+    only if the top rank has no conflicting blocks. This includes the subset-QC
+    stall in `BugHunt.lean` and lower-rank ties seen before the maximum. -/
+theorem highestTimeoutQcAtHeight_repairs_iff {votes : List TimeoutVote} {e : String}
+    (activation : Option Height) (height : Height) (refused : highestTimeoutQc votes = .error e) :
+    (∃ res, highestTimeoutQcAtHeight activation height votes = .ok res) ↔
+      (∃ start, activation = some start ∧ start ≤ height) ∧ ¬ TopRankConflict votes := by
+  cases activation with
+  | none => simp [highestTimeoutQcAtHeight, refused]
+  | some start =>
+    by_cases active : start ≤ height
+    · simp [highestTimeoutQcAtHeight, active]
+      constructor
+      · rintro ⟨res, ok⟩ conflict
+        obtain ⟨_, err⟩ := highestTimeoutQcFixed_error_iff.mpr conflict
+        rw [ok] at err
+        contradiction
+      · exact highestTimeoutQcFixed_ok_of_single_block
+    · simp [highestTimeoutQcAtHeight, active, refused]
+
 /-! ## Timeout certificates -/
 
 /-- A timeout certificate that verifies carries exactly the merged rule's result. -/

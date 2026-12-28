@@ -47,7 +47,7 @@ pub const MAX_ATTENDANCE_HEIGHTS: u64 = 2_000;
 /// `status` warns when the tip's time is this far ahead of this machine's
 /// clock: at `BLOCK_TIME_MAX_FUTURE_DRIFT_MS` the validator refuses blocks.
 pub const CLOCK_BEHIND_WARNING_MS: u64 = 5_000;
-const MAX_POOL_FILE_BYTES: u64 = 64 * 1024;
+const MAX_POOL_FILE_BYTES: u64 = 128 * 1024;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -84,23 +84,21 @@ pub(crate) fn validate_block_clock_presence(
 /// Only the attendance read uses it: two nodes may hold different
 /// certificates for the same committed block (a view change), so no rule may.
 pub fn counted_in_certificate(block: &BlockRecord, validator: &str) -> bool {
-    block
-        .header
-        .certificate
+    let certificate = &block.header.certificate;
+    certificate
         .votes
-        .iter()
-        .any(|vote| vote.validator == validator)
+        .voters(&certificate.validators)
+        .any(|name| name == validator)
         || block
             .header
             .consensus_v2_commit
             .as_ref()
             .is_some_and(|commit| {
-                commit
-                    .prepare_qc
-                    .votes
-                    .iter()
-                    .chain(commit.precommit_qc.votes.iter())
-                    .any(|vote| vote.validator == validator)
+                [&commit.prepare_qc, &commit.precommit_qc].iter().any(|qc| {
+                    qc.votes
+                        .voters(&qc.validators)
+                        .any(|name| name == validator)
+                })
             })
 }
 
@@ -126,51 +124,55 @@ impl Committee {
             })
     }
 
-    fn key(&self, validator: &str) -> Option<&(String, String)> {
+    pub(crate) fn key(&self, validator: &str) -> Option<&(String, String)> {
         self.keys.get(validator)
     }
 }
 
-/// The committee in force at `height`: today's registry and validators with
-/// every registry update not yet in force at `height` undone. An update
-/// applies to blocks above its `activation_height`, and records the
-/// validators and the subject's key before it, so the state at `height` is
-/// read from the first such update; validators no update touches keep
-/// today's key. A rotation or removal after a block therefore changes nothing
-/// about who could vote for that block, and with which key.
+/// Governance records both sides of each transition. The transition at R is
+/// effective for R+1. Equal activation heights retain governance order.
 pub(crate) fn committee_at(
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
     height: u64,
 ) -> io::Result<Committee> {
-    let mut later = governance
-        .validator_registry_updates
-        .iter()
-        .enumerate()
-        .filter(|(_, update)| update.activation_height >= height)
-        .collect::<Vec<_>>();
-    later.sort_by_key(|(index, update)| (update.activation_height, *index));
-    let validators = match later.first() {
-        Some((_, update)) => validator_registry_update_previous_validators(update),
-        None => active_validator_ids(governance)?,
+    let mut updates: Vec<_> = governance.validator_registry_updates.iter().collect();
+    updates.sort_by_key(|update| update.activation_height);
+    let boundary = updates.partition_point(|update| update.activation_height < height);
+    let (past, future) = updates.split_at(boundary);
+    let changes_membership = |update: &&ValidatorRegistryUpdateRecord| {
+        update.previous_validators != update.new_validators
     };
+    let validators = if let Some(update) = future.iter().copied().find(changes_membership) {
+        validator_registry_update_previous_validators(update)
+    } else if let Some(update) = past.iter().rev().copied().find(changes_membership) {
+        validator_registry_update_new_validators(update)
+    } else {
+        active_validator_ids(governance)?
+    };
+    // For each subject, the last effective record (or the first pending
+    // predecessor) is authoritative. Untouched members keep their registered key.
+    let mut records = BTreeMap::new();
+    for update in future.iter().rev() {
+        records.insert(&update.subject_node_id, update.previous_record.as_ref());
+    }
+    for update in past {
+        records.insert(&update.subject_node_id, update.new_record.as_ref());
+    }
     let mut keys = BTreeMap::new();
     for validator in &validators {
-        let earlier_record = later
-            .iter()
-            .find(|(_, update)| &update.subject_node_id == validator)
-            .map(|(_, update)| update.previous_record.clone());
-        let key = match earlier_record {
-            Some(Some(record)) => Some((record.algorithm_id, record.public_key_hex)),
-            Some(None) => None,
+        let key = match records.get(validator) {
+            Some(record) => record
+                .filter(|r| r.active && r.node_id == *validator)
+                .map(|r| (&r.algorithm_id, &r.public_key_hex)),
             None => registry
                 .validators
                 .iter()
-                .find(|record| &record.node_id == validator)
-                .map(|record| (record.algorithm_id.clone(), record.public_key_hex.clone())),
+                .find(|r| r.node_id == *validator)
+                .map(|r| (&r.algorithm_id, &r.public_key_hex)),
         };
-        if let Some(key) = key {
-            keys.insert(validator.clone(), key);
+        if let Some((scheme, key)) = key {
+            keys.insert(validator.clone(), (scheme.clone(), key.clone()));
         }
     }
     Ok(Committee { validators, keys })
@@ -180,6 +182,7 @@ pub(crate) fn committee_at(
 /// from governance and its registry; `verify-blocks` records the committee it
 /// replayed each block with (`replayed`).
 pub(crate) struct Committees<'a> {
+    genesis: Option<&'a Genesis>,
     source: Option<(&'a GovernanceState, &'a ValidatorRegistry)>,
     cache: BTreeMap<u64, Committee>,
 }
@@ -187,14 +190,26 @@ pub(crate) struct Committees<'a> {
 impl<'a> Committees<'a> {
     pub(crate) fn new(governance: &'a GovernanceState, registry: &'a ValidatorRegistry) -> Self {
         Self {
+            genesis: None,
             source: Some((governance, registry)),
             cache: BTreeMap::new(),
         }
     }
 
+    fn for_chain(
+        genesis: &'a Genesis,
+        governance: &'a GovernanceState,
+        registry: &'a ValidatorRegistry,
+    ) -> Self {
+        let mut committees = Self::new(governance, registry);
+        committees.genesis = Some(genesis);
+        committees
+    }
+
     /// Committees recorded during a replay, one per replayed block.
     pub(crate) fn replayed() -> Self {
         Self {
+            genesis: None,
             source: None,
             cache: BTreeMap::new(),
         }
@@ -239,6 +254,12 @@ impl<'a> Committees<'a> {
             let (governance, registry) = self
                 .source
                 .ok_or_else(|| invalid(format!("no replayed committee for block {height}")))?;
+            if let Some(genesis) = self.genesis.filter(|g| g.validator_profile.is_some()) {
+                let (names, projected) =
+                    consensus_artifacts::vote_registry_at(genesis, governance, registry, height)?;
+                self.record(height, &names, &projected);
+                return Ok(&self.cache[&height]);
+            }
             let committee = committee_at(governance, registry, height)?;
             self.cache.insert(height, committee);
         }
@@ -263,6 +284,7 @@ pub(crate) struct ChainDomain {
     chain_id: String,
     genesis_hash: String,
     window_ms: u64,
+    profile: bool,
 }
 
 impl ChainDomain {
@@ -271,6 +293,7 @@ impl ChainDomain {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             window_ms: late_vote_window_ms(genesis),
+            profile: genesis.validator_profile.is_some(),
         }
     }
 }
@@ -284,6 +307,7 @@ fn check_attendance_vote(
     committees: &mut Committees<'_>,
     recent: &[BlockRecord],
     late_vote: &LateBlockVote,
+    carrier_height: u64,
 ) -> io::Result<usize> {
     let voted_height = late_vote.block_height;
     let validator = late_vote.validator.as_str();
@@ -296,6 +320,15 @@ fn check_attendance_vote(
         return Err(invalid(format!(
             "late vote from `{validator}` names another block than block {voted_height}"
         )));
+    }
+    if domain.profile
+        && !committees
+            .at(carrier_height)?
+            .keys
+            .values()
+            .any(|(id, _)| id == &late_vote.algorithm_id)
+    {
+        return Err(invalid("attendance suite retired at carrier height"));
     }
     let committee = committees.at(voted_height)?;
     let index = committee.position(validator).ok_or_else(|| {
@@ -313,23 +346,29 @@ fn check_attendance_vote(
             "late vote from `{validator}` for block {voted_height} has the wrong algorithm"
         )));
     }
-    let message = block_attendance_vote_message(
+    let mut message = block_attendance_vote_message(
         &domain.chain_id,
         &domain.genesis_hash,
         voted_height,
         &late_vote.block_id,
         validator,
     );
+    let scheme = postfiat_types::validator_profile::signer_scheme(algorithm_id).map_err(invalid)?;
+    if domain.profile {
+        message.push(postfiat_types::compact_vote::compact_scheme_tag(scheme));
+    }
     let verified = hex_to_bytes(public_key_hex)
         .ok()
         .zip(hex_to_bytes(&late_vote.signature_hex).ok())
         .is_some_and(|(public_key, signature)| {
-            ml_dsa_65_verify_with_context(
+            postfiat_crypto_provider::signature::verify(
+                scheme,
                 &public_key,
+                BLOCK_ATTENDANCE_SIGNATURE_CONTEXT,
                 &message,
                 &signature,
-                BLOCK_ATTENDANCE_SIGNATURE_CONTEXT,
             )
+            .is_ok()
         });
     if !verified {
         return Err(invalid(format!(
@@ -444,7 +483,7 @@ pub(crate) fn validate_block_clock_rules(
                 "late vote from `{validator}` for block {voted_height} is already carried by block {carrier}"
             )));
         }
-        let index = check_attendance_vote(&domain, committees, recent, late_vote)?;
+        let index = check_attendance_vote(&domain, committees, recent, late_vote, height)?;
         let key = (voted_height, index);
         if last.is_some_and(|last| key <= last) {
             return Err(invalid(format!(
@@ -514,7 +553,7 @@ pub(crate) fn validate_proposal_block_clock(
         validator_set_state_for_block(store, genesis, proposal.block_height)?;
     validate_block_clock_rules(
         genesis,
-        &mut Committees::new(&governance, &registry),
+        &mut Committees::for_chain(genesis, &governance, &registry),
         proposal.block_height,
         &recent,
         proposal.block_time_ms,
@@ -578,7 +617,7 @@ pub(crate) fn validate_certified_block_clock(
     let (governance, registry) = validator_set_state_for_block(&store, genesis, height)?;
     validate_block_clock_rules(
         genesis,
-        &mut Committees::new(&governance, &registry),
+        &mut Committees::for_chain(genesis, &governance, &registry),
         height,
         &recent,
         certificate.block_time_ms,
@@ -811,7 +850,7 @@ pub(crate) fn stamp_block_proposal(
         _ => now,
     };
     let (governance, registry) = validator_set_state_for_block(store, genesis, height)?;
-    let mut committees = Committees::new(&governance, &registry);
+    let mut committees = Committees::for_chain(genesis, &governance, &registry);
     let mut chosen = Vec::new();
     for vote in pool {
         let counted = recent_block(&recent, vote.block_height)
@@ -916,13 +955,19 @@ pub fn own_attendance_after_apply(
     }
     let signer = validator_signer_for(key_file)?;
     let key = signer.validator_key(BLOCK_ATTENDANCE_SIGNATURE_CONTEXT, Some(validator_id))?;
-    let message = block_attendance_vote_message(
+    let mut message = block_attendance_vote_message(
         &genesis.chain_id,
         &genesis_hash(&genesis),
         height,
         &block.header.block_hash,
         validator_id,
     );
+    let scheme = genesis
+        .validator_scheme(&key.algorithm_id)
+        .map_err(invalid)?;
+    if genesis.validator_profile.is_some() {
+        message.push(postfiat_types::compact_vote::compact_scheme_tag(scheme));
+    }
     let signature = signer.sign(validator_id, BLOCK_ATTENDANCE_SIGNATURE_CONTEXT, &message)?;
     let vote = LateBlockVote {
         block_height: height,
@@ -980,11 +1025,6 @@ pub fn admit_late_votes_to_pool(
         if late_votes.iter().any(|vote| vote.validator != sender) {
             return Err(invalid("a validator relays only its own attendance votes"));
         }
-        if !take_relay_budget(sender, late_votes.len()) {
-            return Err(invalid(format!(
-                "`{sender}` relayed more than {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} votes this minute"
-            )));
-        }
     }
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
@@ -1012,6 +1052,16 @@ pub fn admit_late_votes_to_pool(
     if wanted.is_empty() {
         return Ok(0);
     }
+    // Charged after the slot check: a resend of votes already kept (a reply
+    // lost on a session) costs nothing, while every vote that reaches
+    // signature verification is charged.
+    if let Some(sender) = sender {
+        if !take_relay_budget(sender, wanted.len()) {
+            return Err(invalid(format!(
+                "`{sender}` relayed more than {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} votes this minute"
+            )));
+        }
+    }
     let mut voted_blocks = Vec::new();
     for height in wanted
         .iter()
@@ -1024,13 +1074,15 @@ pub fn admit_late_votes_to_pool(
         .checked_add(1)
         .ok_or_else(|| invalid("block height overflow"))?;
     let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
-    let mut committees = Committees::new(&governance, &registry);
+    let mut committees = Committees::for_chain(&genesis, &governance, &registry);
     let domain = ChainDomain::of(&genesis);
     std::fs::create_dir_all(&dir)?;
     prune_height_files(&dir, tip.saturating_sub(POOL_KEEP_BLOCKS));
     let mut admitted = 0;
     for vote in wanted {
-        if check_attendance_vote(&domain, &mut committees, &voted_blocks, vote).is_err() {
+        if check_attendance_vote(&domain, &mut committees, &voted_blocks, vote, next_height)
+            .is_err()
+        {
             continue;
         }
         let path = slot(vote);

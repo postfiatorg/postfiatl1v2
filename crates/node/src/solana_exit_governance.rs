@@ -3,9 +3,12 @@ use postfiat_types::solana_exit;
 use std::borrow::Borrow;
 
 pub(super) fn is_registration_amendment(kind: &str) -> bool {
-    kind.strip_suffix(solana_exit::PROFILE_HASH)
-        .is_some_and(|prefix| {
-            prefix == postfiat_types::vault_bridge_route_amendment_prefix(solana_exit::FAMILY)
+    [&solana_exit::WAN, &solana_exit::TESTNET]
+        .iter()
+        .any(|route| {
+            kind.strip_suffix(route.profile_hash).is_some_and(|prefix| {
+                prefix == postfiat_types::vault_bridge_route_amendment_prefix(route.family)
+            })
         })
 }
 
@@ -14,7 +17,8 @@ pub(super) fn registers_descriptor(batch: &GovernanceActionBatch) -> bool {
         .vault_bridge_route_profile_activations
         .iter()
         .any(|a| {
-            is_registration_amendment(&a.amendment.kind) && a.profile == solana_exit::descriptor()
+            is_registration_amendment(&a.amendment.kind)
+                && a.profile == solana_exit::custody(&a.amendment.chain_id).descriptor()
         })
 }
 
@@ -78,6 +82,67 @@ pub(super) fn needs_signatures(
             || registers_descriptor(batch))
             && solana_exit::release_height(&genesis.chain_id, &genesis_hash(genesis))
                 .is_some_and(|h| h <= height))
+}
+
+/// On the root-account network the signed profile approval binds the whole
+/// batch, its exact inclusion height and nonce. The protocol forbids adding
+/// legacy authorizations to that batch. Support is a declaration, not a signature.
+fn profile_support(
+    genesis: &Genesis,
+    amendment: &GovernanceAmendment,
+    validators: &[String],
+    profile_approval: bool,
+    required: usize,
+) -> Result<(), String> {
+    if genesis.validator_profile.is_none()
+        || !profile_approval
+        || !amendment.signed_authorizations.is_empty()
+        || amendment.validators != validators
+        || amendment.support != validators
+        || amendment.quorum != required
+    {
+        return Err("Solana exit requires profile approval and the full declared roster".into());
+    }
+    Ok(())
+}
+
+fn policy_support(
+    a: &GovernanceAmendment,
+    validators: &[String],
+    verified: bool,
+) -> Result<(), String> {
+    let q = solana_exit::policy_quorum(validators.len());
+    if !verified
+        || a.validators != validators
+        || a.quorum != q
+        || a.support.len() != q
+        || !a.signed_authorizations.is_empty()
+    {
+        return Err("Solana decision requires verified validator policy".into());
+    }
+    Ok(())
+}
+
+pub(super) fn require_registration(
+    genesis: &Genesis,
+    amendment: &GovernanceAmendment,
+    validators: &[String],
+    profile_approval: bool,
+    policy: bool,
+) -> Result<(), String> {
+    if policy {
+        return policy_support(amendment, validators, profile_approval);
+    }
+    if genesis.chain_id == solana_exit::TESTNET_CHAIN {
+        return profile_support(
+            genesis,
+            amendment,
+            validators,
+            profile_approval,
+            validators.len(),
+        );
+    }
+    require_unanimity(amendment, validators)
 }
 
 pub(super) fn require_unanimity(
@@ -155,6 +220,7 @@ pub(super) fn validate_decision(
     governance: &GovernanceState,
     amendment: &GovernanceAmendment,
     height: u64,
+    profile_approval: bool,
 ) -> Result<(), String> {
     let (record, registration) = solana_exit::registered(governance)
         .ok_or("Solana exit decision requires the released descriptor")?;
@@ -172,7 +238,24 @@ pub(super) fn validate_decision(
                 .into(),
         );
     }
-    check_signers(genesis, governance, amendment, height)?;
+    if governance.policy_cutover.is_some() && crate::cobalt_authority::active(genesis, height) {
+        policy_support(
+            amendment,
+            &active_validator_ids(governance).map_err(|e| e.to_string())?,
+            profile_approval,
+        )?;
+    } else if genesis.chain_id == solana_exit::TESTNET_CHAIN {
+        let active = active_validator_ids(governance).map_err(|e| e.to_string())?;
+        let required = solana_exit::required_quorum(
+            &amendment.kind,
+            solana_exit::closed_since_registration(governance),
+            active.len(),
+            true,
+        );
+        profile_support(genesis, amendment, &active, profile_approval, required)?;
+    } else {
+        check_signers(genesis, governance, amendment, height)?;
+    }
     if solana_exit::retirement_height(governance).is_some() {
         return Err("Solana exit descriptor has been retired".into());
     }
@@ -182,7 +265,14 @@ pub(super) fn validate_decision(
         {
             return Err("Solana exit burns already opened or descriptor expired".into());
         }
-        verify_checkpoint_history(genesis, governance)?;
+        if genesis.chain_id == solana_exit::TESTNET_CHAIN
+            && governance
+                .bridge_exit_root_activation_height()
+                .is_none_or(|activation| activation > height)
+        {
+            return Err("Solana burns require an active bridge exit root".into());
+        }
+        verify_checkpoint_history(genesis, governance, height)?;
     } else if amendment.kind == solana_exit::CLOSE {
         if solana_exit::open_height(governance).is_none() {
             return Err("Solana exit burns are already closed".into());
@@ -210,9 +300,10 @@ pub(super) fn require_reconciled_bucket(
     height: u64,
 ) -> Result<(), String> {
     let second = second_release(genesis, height);
+    let route = solana_exit::custody(&genesis.chain_id);
     ledger
-        .vault_bridge_bucket(solana_exit::BUCKET)
-        .filter(|b| solana_exit::matches_bucket(b, false))
+        .vault_bridge_bucket(route.bucket)
+        .filter(|b| b.policy_hash == route.policy && route.matches(b, second))
         .ok_or("missing governed Solana source bucket")?;
     postfiat_execution::SolanaExitAccounting::read(
         &genesis.chain_id,
@@ -231,18 +322,22 @@ pub(super) fn apply_decision(
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
     amendment: &GovernanceAmendment,
     height: u64,
+    profile_approval: bool,
 ) -> Result<(), String> {
     let genesis = genesis.ok_or("Solana exit decision requires genesis")?;
-    validate_decision(genesis, governance, amendment, height)?;
+    validate_decision(genesis, governance, amendment, height, profile_approval)?;
     if amendment.kind == solana_exit::OPEN {
         let ledger = ledger.ok_or("opening Solana burns requires the committed ledger")?;
         return require_reconciled_bucket(genesis, ledger, orchard_balances, height);
     }
     if amendment.kind == solana_exit::RETIRE {
         let ledger = ledger.ok_or("Solana exit retirement requires canonical ledger")?;
-        if let Some(reason) =
-            redemption_obligation(ledger, height, second_release(genesis, height))?
-        {
+        if let Some(reason) = redemption_obligation(
+            &genesis.chain_id,
+            ledger,
+            height,
+            second_release(genesis, height),
+        )? {
             return Err(reason.into());
         }
         return Ok(());
@@ -350,6 +445,7 @@ const UNSUPPORTED_HEADERS: &[UnsupportedHeader] = &[UnsupportedHeader {
 pub(super) fn verify_checkpoint_history(
     genesis: &Genesis,
     governance: &GovernanceState,
+    height: u64,
 ) -> Result<(), String> {
     for format in UNSUPPORTED_HEADERS {
         if let Some(height) = (format.activation)(genesis, governance) {
@@ -357,6 +453,26 @@ pub(super) fn verify_checkpoint_history(
                 "Frozen Solana payout checker cannot cross {} at height {height}",
                 format.amendment
             ));
+        }
+    }
+    if genesis.chain_id == solana_exit::TESTNET_CHAIN {
+        // A coordinated recovery may replace keys without a journal entry.
+        let replaced = if crate::cobalt_authority::active(genesis, height) {
+            let original = genesis
+                .validator_profile
+                .as_ref()
+                .ok_or("missing validator profile")?
+                .epoch_at(&[], 1)?;
+            let live = crate::cobalt_authority::effective_epoch(genesis, governance, height)?;
+            original.scheme != live.scheme || original.members != live.members
+        } else {
+            false
+        };
+        if !governance.validator_changes.is_empty() || replaced {
+            return Err("Solana profile checker requires the original vote roster".into());
+        }
+        if governance.bridge_exit_root_activation_height().is_none() {
+            return Err("Solana profile checker requires a governed bridge exit root".into());
         }
     }
     let anchor = solana_exit::TRUSTED_CHECKPOINT_HEIGHT;
@@ -396,6 +512,7 @@ pub(super) fn verify_checkpoint_history(
 }
 
 fn redemption_obligation(
+    chain: &str,
     ledger: &LedgerState,
     height: u64,
     second: bool,
@@ -407,7 +524,7 @@ fn redemption_obligation(
     let buckets = ledger
         .vault_bridge_bucket_states
         .iter()
-        .filter(|b| solana_exit::matches_bucket(b, true))
+        .filter(|b| solana_exit::custody(chain).matches(b, true))
         .collect::<Vec<_>>();
     if buckets.is_empty() {
         return Err("missing governed Solana source bucket".into());
@@ -430,8 +547,8 @@ fn redemption_obligation(
     }
     // Bucket status and a stopped relayer do not permanently close proof admission.
     if ledger.solana_clients().any(|r| {
-        r.profile.asset_id == solana_exit::FAMILY
-            && r.profile.source_domain() == solana_exit::SOURCE_DOMAIN
+        r.profile.asset_id == solana_exit::custody(chain).family
+            && r.profile.source_domain() == solana_exit::custody(chain).domain
             && height < r.profile.expires_at_height
             && !ledger.solana_route_superseded(&r.profile)
     }) {
@@ -485,6 +602,20 @@ pub(super) fn verify_rotation_interlock(
     batch: &GovernanceActionBatch,
     height: u64,
 ) -> io::Result<()> {
+    crate::policy::payout::check_parent(genesis, ledger, batch, height)?;
+    if governance.policy_cutover.is_some() {
+        crate::policy::renewal::check_parent(ledger, batch)?;
+    }
+    if batch.validator_change.is_some()
+        && genesis.chain_id == solana_exit::TESTNET_CHAIN
+        && solana_exit::registered(governance).is_some()
+        && solana_exit::retirement_height(governance).is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "retire Solana exits before changing the profile roster",
+        ));
+    }
     let updates = &batch.validator_registry_updates;
     let changes_set = batch
         .amendments
@@ -568,8 +699,9 @@ fn require_change_allowed<L: Borrow<LedgerState>>(
             "Solana burns are open or opening; close burns first (the normal quorum suffices)"
         } else if solana_exit::open_height(governance).is_some() || opening {
             "Solana burns are open or opening; close burns in a separate unanimous block"
-        } else if let Some(reason) = redemption_obligation(read_ledger()?.borrow(), height, second)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        } else if let Some(reason) =
+            redemption_obligation(&genesis.chain_id, read_ledger()?.borrow(), height, second)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         {
             reason
         } else if !governance.amendment_activation_records.iter().any(|r| {

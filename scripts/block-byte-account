@@ -3,9 +3,10 @@
 
   scripts/block-byte-account STORE [--height H] [--batch-archive PATH] [--json]
 
-STORE is a data or snapshot folder (its blocks.json or blocks.append.jsonl is
-read), one of those files, or a file holding one BlockRecord. The block is the
-one at --height, or the last one.
+STORE is a data or snapshot folder (its blocks.json and blocks.append.jsonl are
+read and merged as the node reads them; the batch archive the same way), one of
+those files, or a file holding one BlockRecord. The block is the one at
+--height, or the last one.
 
 A block record is JSON (`BlockRecord`, crates/types/src/core_chain.rs). Each
 part is counted as serde_json writes it (compact, fields in stored order), so
@@ -33,8 +34,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from postfiat_rpc.compact_votes import commit_vote_slots, compact_positions, compact_records
 
 FRAME_CAP = 4_194_304
 # BLOCK_CERTIFICATE_FILE_SCHEMA, crates/node/src/lifecycle_queries.rs.
@@ -68,17 +73,78 @@ def flatten(obj: dict):
     return rows
 
 
+def read_state_json(path: Path):
+    """A whole-file state document. In a data folder it ends with a keyed
+    integrity line, `pftmac1:<96 hex>` (crates/storage/src/integrity.rs); the
+    line is dropped, not checked (same rule as read_node_json in
+    python/postfiat_rpc/cobalt.py)."""
+    text = path.read_text()
+    framed = text[:-1] if text.endswith("\n") else text
+    if "\npftmac1:" in framed:
+        framed, trailer = framed.rsplit("\n", 1)
+        if re.fullmatch(r"pftmac1:[0-9a-f]{96}", trailer) is None:
+            raise SystemExit(f"{path}: malformed integrity trailer")
+    return json.loads(framed)
+
+
+def read_jsonl_records(path: Path):
+    """The records of an append log. Authenticated logs wrap each one:
+    {"pftmac":..,"chain":..,"record":{..},"mac":..} (JsonlEnvelope,
+    crates/storage/src/lib.rs); legacy lines are the record itself."""
+    records = []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if isinstance(row, dict) and {"pftmac", "chain", "record", "mac"} <= row.keys():
+            row = row["record"]
+        records.append(row)
+    return records
+
+
+def merge_appended_block(blocks: list, block: dict) -> None:
+    """As merge_appended_block in crates/storage/src/lib.rs: an appended block
+    at a height already in blocks.json must equal it; otherwise it must extend
+    the tip by one."""
+    height = block["header"]["height"]
+    existing = next((b for b in blocks if b["header"]["height"] == height), None)
+    if existing is not None:
+        if existing == block:
+            return
+        raise SystemExit(f"appended block height {height} conflicts with materialized block")
+    if blocks and height != blocks[-1]["header"]["height"] + 1:
+        raise SystemExit(f"appended block height {height} does not extend materialized tip "
+                         f"{blocks[-1]['header']['height']}")
+    blocks.append(block)
+
+
+def merge_appended_archive_entry(batches: list, entry: dict) -> None:
+    """As merge_appended_archive_entry in crates/storage/src/lib.rs, keyed by
+    batch kind and batch id."""
+    key = (entry.get("batch_kind"), entry.get("batch_id"))
+    existing = next((b for b in batches if (b.get("batch_kind"), b.get("batch_id")) == key), None)
+    if existing is not None:
+        if existing == entry:
+            return
+        raise SystemExit(f"appended archive entry `{entry.get('batch_id')}` conflicts with materialized archive")
+    batches.append(entry)
+
+
 def load_blocks(path: Path):
     if path.is_dir():
-        for name in ("blocks.append.jsonl", "blocks.json"):
-            if (path / name).is_file():
-                return load_blocks(path / name)
-        raise SystemExit(f"no blocks.json or blocks.append.jsonl in {path}")
+        # As NodeStore::read_blocks: blocks.json, then the blocks.append.jsonl
+        # records merged onto it. Either file may be missing.
+        materialized, appended = path / "blocks.json", path / "blocks.append.jsonl"
+        if not materialized.is_file() and not appended.is_file():
+            raise SystemExit(f"no blocks.json or blocks.append.jsonl in {path}")
+        blocks = load_blocks(materialized) if materialized.is_file() else []
+        if appended.is_file():
+            for block in read_jsonl_records(appended):
+                merge_appended_block(blocks, block)
+        return blocks
     if path.suffix == ".jsonl":
-        # Authenticated logs wrap each record: {"pftmac":..,"chain":..,"record":{..}}.
-        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-        return [row.get("record", row) if "header" not in row else row for row in rows]
-    data = json.loads(path.read_text())
+        return read_jsonl_records(path)
+    data = read_state_json(path)
     if isinstance(data, dict) and "blocks" in data:
         return data["blocks"]
     if isinstance(data, dict) and "header" in data:
@@ -86,15 +152,25 @@ def load_blocks(path: Path):
     raise SystemExit(f"{path}: not a block log or a block record")
 
 
+def load_batches(path: Path):
+    if path.is_dir():
+        # As NodeStore::read_batch_archive: batch_archive.json, then the
+        # batch_archive.append.jsonl records merged onto it.
+        materialized, appended = path / "batch_archive.json", path / "batch_archive.append.jsonl"
+        batches = load_batches(materialized) if materialized.is_file() else []
+        if appended.is_file():
+            for entry in read_jsonl_records(appended):
+                merge_appended_archive_entry(batches, entry)
+        return batches
+    if path.suffix == ".jsonl":
+        return read_jsonl_records(path)
+    return read_state_json(path).get("batches", [])
+
+
 def find_batch(archive: Path | None, batch_id: str):
-    if archive is None or not archive.is_file():
+    if archive is None or not archive.exists():
         return None
-    if archive.suffix == ".jsonl":
-        rows = [json.loads(line) for line in archive.read_text().splitlines() if line.strip()]
-        batches = [row.get("record", row) for row in rows]
-    else:
-        batches = json.loads(archive.read_text()).get("batches", [])
-    return next((b for b in batches if b.get("batch_id") == batch_id), None)
+    return next((b for b in load_batches(archive) if b.get("batch_id") == batch_id), None)
 
 
 def hex_bytes(text: str) -> int:
@@ -125,6 +201,15 @@ def certificate_file_frame_bytes(block: dict) -> int:
     return len(json.dumps(text, ensure_ascii=False).encode()) - 2
 
 
+def vote_member(certificate, kind):
+    if "vote_set" in certificate:
+        root = certificate["registry_root"] if kind == 1 else certificate["domain"]["committee_root"]
+        positions = compact_positions(certificate, kind, certificate["validators"], root)
+        return member("vote_set", certificate["vote_set"]), len(positions)
+    votes = certificate.get("votes", [])
+    return member("votes", votes), len(votes)
+
+
 def account(block: dict, batch: dict | None) -> dict:
     header = block["header"]
     total = size(block)
@@ -133,15 +218,16 @@ def account(block: dict, batch: dict | None) -> dict:
     # Record level: header members, then the record's own members.
     for key, value in header.items():
         if key == "certificate":
-            votes = value.get("votes", [])
-            parts.append(("block certificate: votes", member("votes", votes), len(votes)))
-            parts.append(("block certificate: other fields", member(key, value) - member("votes", votes), None))
+            vote_bytes, count = vote_member(value, 1)
+            parts.append(("block certificate: votes", vote_bytes, count))
+            parts.append(("block certificate: other fields", member(key, value) - vote_bytes, None))
         elif key == "consensus_v2_commit" and value:
             rest = member(key, value)
             for name in ("prepare_qc", "precommit_qc"):
                 qc = value[name]
-                parts.append((f"{name}: votes", member("votes", qc["votes"]), len(qc["votes"])))
-                parts.append((f"{name}: other fields", member(name, qc) - member("votes", qc["votes"]), None))
+                vote_bytes, count = vote_member(qc, 2 if name == "prepare_qc" else 3)
+                parts.append((f"{name}: votes", vote_bytes, count))
+                parts.append((f"{name}: other fields", member(name, qc) - vote_bytes, None))
                 rest -= member(name, qc)
             for name in ("proposal", "prior_qcs", "timeout_certificate"):
                 if name in value:
@@ -163,17 +249,33 @@ def account(block: dict, batch: dict | None) -> dict:
     order = ("block certificate", "prepare_qc", "precommit_qc", "commit", "late votes", "header", "record")
     parts.sort(key=lambda part: next(i for i, prefix in enumerate(order) if part[0].startswith(prefix)))
 
-    votes = {}
-    cert_votes = header["certificate"].get("votes", [])
-    if cert_votes:
-        votes["block certificate vote (BlockCertificateVote)"] = cert_votes[0]
-    for name in ("prepare_qc", "precommit_qc"):
-        if commit.get(name, {}).get("votes"):
-            votes[f"{name} vote (ConsensusV2Vote)"] = commit[name]["votes"][0]
-    if (commit.get("timeout_certificate") or {}).get("votes"):
-        votes["timeout vote (ConsensusV2TimeoutVote)"] = commit["timeout_certificate"]["votes"][0]
     vote_tables = {}
-    for name, vote in votes.items():
+    certificate = header["certificate"]
+    vote_slots = [("block certificate", certificate, 1), *commit_vote_slots(commit)]
+    for label, cert, kind in vote_slots:
+        if "vote_set" in cert or "signature_set" in cert:
+            root = cert["registry_root"] if kind == 1 else cert["domain"]["committee_root"]
+            names = commit["prepare_qc"]["validators"] if kind == 5 else cert["validators"]
+            _, _, signature_length = compact_records(cert, kind, names, root)[0]
+            fields = [("signer_position", 2), ("scheme_tag", 1), ("signature_length", 2),
+                      ("signature", signature_length)]
+            vote_tables[f"{label} vote (compact binary record)"] = {
+                "bytes": sum(n for _, n in fields),
+                "signature_decoded_bytes": signature_length,
+                "public_key_decoded_bytes": 0,
+                "fields": fields,
+            }
+            continue
+        if kind == 5:
+            vote_type = "ConsensusV2Signature"
+            vote = cert["signature"]
+        else:
+            if not cert.get("votes"):
+                continue
+            vote_type = {1: "BlockCertificateVote", 2: "ConsensusV2Vote", 3: "ConsensusV2Vote",
+                         4: "ConsensusV2TimeoutVote"}[kind]
+            vote = cert["votes"][0]
+        name = f"{label} vote ({vote_type})"
         rows = flatten(vote)
         if sum(n for _, n in rows) != size(vote):
             raise SystemExit(f"internal: {name} rows do not add up")
@@ -252,13 +354,11 @@ def main(argv=None) -> int:
         block = next((b for b in blocks if b["header"]["height"] == args.height), None)
         if block is None:
             raise SystemExit(f"no block at height {args.height}")
+    # By default the store's folder: its batch_archive.json and
+    # batch_archive.append.jsonl, merged.
     archive = args.batch_archive
     if archive is None:
-        folder = args.store if args.store.is_dir() else args.store.parent
-        for name in ("batch_archive.append.jsonl", "batch_archive.json"):
-            if (folder / name).is_file():
-                archive = folder / name
-                break
+        archive = args.store if args.store.is_dir() else args.store.parent
     report = account(block, find_batch(archive, block["header"]["batch_id"]))
     if args.json:
         json.dump(report, sys.stdout, indent=2)

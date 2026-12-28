@@ -38,9 +38,9 @@ from pftl_schwab_tee.nitro_attestation import NitroNativeAttestationVerifier
 AWS_CREDENTIALS = Path.home() / "aws.txt"
 MINT_READER = TEE / "mint_reader" / "observe_deposit.py"
 # The MINT reader instantiates BrokerHubService with these unchanged defaults.
-SCHWAB_REMOTE = "pfrpc@productionrpc"
-SCHWAB_APP = Path("/home/pfrpc/repos/schwab.txt")
-SCHWAB_TOKENS = Path("/home/pfrpc/.config/navstrategies/schwab_tokens.json")
+SCHWAB_REMOTE = os.environ.get("PFTL_SCHWAB_REMOTE", "heartcenter@100.115.20.115")
+SCHWAB_APP = Path(os.environ.get("PFTL_SCHWAB_APP", "/home/heartcenter/repos/schwab.txt"))
+SCHWAB_TOKENS = Path(os.environ.get("PFTL_SCHWAB_TOKENS", "/home/heartcenter/.config/navstrategies/schwab_tokens.json"))
 PHASE2_BUDGET = Path.home() / "repos/b23-coord/evidence/tee/phase2/aws-budget.json"
 
 
@@ -358,7 +358,8 @@ def execute(plan, manifest, directory, aws, *, profile_operation, profile_cli, o
             profile_operation, profile_cli, directory)
         kms = infra.client(aws, "kms", plan)
         if infra.owned_keys(kms, plan): raise ValueError("run already owns a KMS key")
-        expected_policy = kms_policy.key_policy(plan, pcrs)
+        operator_arn = infra.client(aws, "sts", plan).get_caller_identity()["Arn"]
+        expected_policy = kms_policy.key_policy(plan, pcrs, operator_arn=operator_arn)
         # Same qualification policy, with a description matching real read-only use.
         created = kms.create_key(Policy=json.dumps(expected_policy), Description=plan["runId"] + " B23 read-only NAV",
             KeyUsage="ENCRYPT_DECRYPT", KeySpec="SYMMETRIC_DEFAULT", MultiRegion=False,

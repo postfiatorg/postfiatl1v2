@@ -1,3 +1,4 @@
+import { reviewTerminalQuote } from '../../scripts/wallet-terminal-quote-review.mjs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 
 import { chromium } from 'playwright';
@@ -226,8 +227,10 @@ try {
   const exportResult = await txBuilder.sendAssetTransfer(
     backupJson,
     expectedPftlAddress,
-    { operation: prepared.export },
+    { operation: prepared.export, reviewedQuote: await reviewTerminalQuote(await txBuilder.quoteAsset(expectedPftlAddress, prepared.export)) },
   );
+
+  await txBuilder.requireAccepted('asset', exportResult);
 
   const relayDeadline = Date.now() + 2_700_000;
   let relay = null;

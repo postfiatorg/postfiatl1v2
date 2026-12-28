@@ -240,19 +240,20 @@ pub fn verify_arc_ingress_witness_v2(
         return Err(ArcIngressError::WrongChain);
     }
 
-    let mut encoded = witness.header_rlp.as_slice();
-    let header = Header::decode(&mut encoded).map_err(|_| ArcIngressError::HeaderEncoding)?;
-    if !encoded.is_empty() {
-        return Err(ArcIngressError::HeaderEncoding);
-    }
-    if header.hash_slow().as_slice() != witness.arc_block_hash {
-        return Err(ArcIngressError::HeaderHashMismatch);
-    }
-    if header.number != witness.arc_block_height {
-        return Err(ArcIngressError::HeaderHeightMismatch);
-    }
-
-    verify_validator_quorum(witness)?;
+    let header = verified_header(
+        &witness.header_rlp,
+        witness.arc_block_height,
+        witness.arc_block_hash,
+    )?;
+    verify_validator_quorum(
+        witness.arc_chain_id,
+        witness.validator_set_commitment_in,
+        witness.arc_block_height,
+        witness.commit_round,
+        witness.arc_block_hash,
+        &witness.validators,
+        &witness.signatures,
+    )?;
     verify_receipt_and_deposit(witness, header.receipts_root)?;
 
     verify_validator_set_transition(witness, header.state_root)?;
@@ -271,6 +272,79 @@ pub fn verify_arc_ingress_witness_v2(
         validator_set_commitment_in: witness.validator_set_commitment_in,
         validator_set_commitment_out: witness.validator_set_commitment_out,
     })
+}
+
+fn verified_header(rlp: &[u8], height: u64, hash: [u8; 32]) -> Result<Header, ArcIngressError> {
+    let mut encoded = rlp;
+    let header = Header::decode(&mut encoded).map_err(|_| ArcIngressError::HeaderEncoding)?;
+    if !encoded.is_empty() {
+        return Err(ArcIngressError::HeaderEncoding);
+    }
+    if header.hash_slow().as_slice() != hash {
+        return Err(ArcIngressError::HeaderHashMismatch);
+    }
+    if header.number != height {
+        return Err(ArcIngressError::HeaderHeightMismatch);
+    }
+
+    Ok(header)
+}
+
+/// Standalone finality statement. The route selects the pinned input set on L1.
+/// No deposit or caller-supplied event is part of this proof.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArcHeaderSyncWitnessV1 {
+    pub arc_chain_id: u64,
+    pub header_rlp: Vec<u8>,
+    pub arc_block_height: u64,
+    pub arc_block_hash: [u8; 32],
+    pub commit_round: u32,
+    pub validators: Vec<ArcValidatorV1>,
+    pub signatures: Vec<ArcCommitSignatureV1>,
+    pub next_validators: Vec<ArcValidatorV1>,
+    pub validator_registry_proof: ArcValidatorRegistryProofV1,
+}
+
+pub fn verify_arc_header_sync_v1(w: &ArcHeaderSyncWitnessV1) -> Result<Vec<u8>, ArcIngressError> {
+    if w.arc_chain_id != ARC_TESTNET_CHAIN_ID
+        || w.arc_block_height == 0
+        || w.header_rlp.len() > MAX_ARC_HEADER_BYTES
+        || w.validators.is_empty()
+        || w.validators.len() > MAX_VALIDATORS
+        || w.signatures.is_empty()
+        || w.signatures.len() > MAX_SIGNATURES
+        || w.next_validators.len() > MAX_VALIDATORS
+    {
+        return Err(ArcIngressError::Bounds);
+    }
+    validate_registry_bounds(&w.validator_registry_proof)?;
+    let header = verified_header(&w.header_rlp, w.arc_block_height, w.arc_block_hash)?;
+    let input = validator_set_commitment(w.arc_chain_id, &w.validators)?;
+    verify_validator_quorum(
+        w.arc_chain_id,
+        input,
+        w.arc_block_height,
+        w.commit_round,
+        w.arc_block_hash,
+        &w.validators,
+        &w.signatures,
+    )?;
+    let output = validator_set_commitment(w.arc_chain_id, &w.next_validators)?;
+    verify_arc_validator_transition_v1(
+        w.arc_chain_id,
+        &w.next_validators,
+        output,
+        &w.validator_registry_proof,
+        header.state_root,
+    )?;
+    let mut bytes = b"PFTL-PFUSDC-ARC-HEADER-SYNC-V1".to_vec();
+    bytes.extend_from_slice(&w.arc_chain_id.to_be_bytes());
+    bytes.extend_from_slice(&w.arc_block_height.to_be_bytes());
+    bytes.extend_from_slice(&w.arc_block_hash);
+    bytes.extend_from_slice(&input);
+    bytes.extend_from_slice(&output);
+    Ok(bytes)
 }
 
 fn validate_bounds(witness: &ArcIngressWitnessV2) -> Result<(), ArcIngressError> {
@@ -303,6 +377,10 @@ fn validate_bounds(witness: &ArcIngressWitnessV2) -> Result<(), ArcIngressError>
         .validator_registry_proof
         .as_ref()
         .ok_or(ArcIngressError::RotationProofUnavailable)?;
+    validate_registry_bounds(proof)
+}
+
+fn validate_registry_bounds(proof: &ArcValidatorRegistryProofV1) -> Result<(), ArcIngressError> {
     if proof.active_validators.is_empty()
         || proof.active_validators.len() > MAX_VALIDATORS
         || proof.registry_account.proof_nodes.is_empty()
@@ -345,16 +423,24 @@ fn proof_nodes_bounded(nodes: &[Vec<u8>]) -> bool {
             .all(|node| !node.is_empty() && node.len() <= MAX_MPT_PROOF_NODE_BYTES)
 }
 
-fn verify_validator_quorum(witness: &ArcIngressWitnessV2) -> Result<(), ArcIngressError> {
-    let expected_commitment = validator_set_commitment(witness.arc_chain_id, &witness.validators)?;
-    if expected_commitment != witness.validator_set_commitment_in {
+fn verify_validator_quorum(
+    chain_id: u64,
+    commitment: [u8; 32],
+    height: u64,
+    round: u32,
+    hash: [u8; 32],
+    validators_in: &[ArcValidatorV1],
+    signatures: &[ArcCommitSignatureV1],
+) -> Result<(), ArcIngressError> {
+    let expected_commitment = validator_set_commitment(chain_id, validators_in)?;
+    if expected_commitment != commitment {
         return Err(ArcIngressError::ValidatorSetCommitmentMismatch);
     }
 
     let mut validators = BTreeMap::new();
     let mut prior: Option<(u64, [u8; 20])> = None;
     let mut total_power = 0u128;
-    for validator in &witness.validators {
+    for validator in validators_in {
         if let Some((prior_power, prior_address)) = prior {
             if validator.voting_power > prior_power
                 || (validator.voting_power == prior_power && validator.address <= prior_address)
@@ -383,7 +469,7 @@ fn verify_validator_quorum(witness: &ArcIngressWitnessV2) -> Result<(), ArcIngre
 
     let mut seen = BTreeSet::new();
     let mut signed_power = 0u128;
-    for signed in &witness.signatures {
+    for signed in signatures {
         if !seen.insert(signed.address) {
             return Err(ArcIngressError::DuplicateSigner);
         }
@@ -394,12 +480,7 @@ fn verify_validator_quorum(witness: &ArcIngressWitnessV2) -> Result<(), ArcIngre
             VerifyingKey::from_bytes(public_key).map_err(|_| ArcIngressError::InvalidSignature)?;
         let signature = Signature::from_slice(&signed.signature)
             .map_err(|_| ArcIngressError::InvalidSignature)?;
-        let preimage = commit_preimage(
-            witness.arc_block_height,
-            witness.commit_round,
-            witness.arc_block_hash,
-            signed.address,
-        );
+        let preimage = commit_preimage(height, round, hash, signed.address);
         key.verify_strict(&preimage, &signature)
             .map_err(|_| ArcIngressError::InvalidSignature)?;
         signed_power = signed_power
@@ -868,8 +949,12 @@ mod tests {
         proxy_code_hash: B256,
         implementation_code_hash: B256,
     ) -> (ArcIngressWitnessV2, B256) {
-        let validator_a_key = [1u8; 32];
-        let validator_b_key = [2u8; 32];
+        let validator_a_key = ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+            .verifying_key()
+            .to_bytes();
+        let validator_b_key = ed25519_dalek::SigningKey::from_bytes(&[2; 32])
+            .verifying_key()
+            .to_bytes();
         let validator_a = ArcValidatorV1 {
             address: address_from_public_key(&validator_a_key),
             public_key: validator_a_key,
@@ -1221,22 +1306,114 @@ mod tests {
     }
 
     #[test]
+    fn deposit_free_header_rotates_then_new_set_signs_a_provable_deposit() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let mut deposit: ArcIngressWitnessV2 = serde_json::from_slice(include_bytes!(
+            "../../../docs/evidence/arc-mvp-20260828/arc-ingress-witness.json"
+        ))
+        .unwrap();
+        let (registry, state_root) = synthetic_registry_transition(
+            ARC_VALIDATOR_REGISTRY_PROXY_CODE_HASH,
+            ARC_VALIDATOR_REGISTRY_IMPLEMENTATION_CODE_HASH,
+        );
+        let mut finalized = Header::decode(&mut deposit.header_rlp.as_slice()).unwrap();
+        finalized.state_root = state_root;
+        deposit.schema = ARC_INGRESS_WITNESS_SCHEMA_V2.into();
+        deposit.header_rlp = alloy_rlp::encode(&finalized);
+        deposit.arc_block_hash = finalized.hash_slow().0;
+        deposit.validators = registry.next_validators.clone();
+        deposit.next_validators = registry.next_validators;
+        deposit.validator_registry_proof = registry.validator_registry_proof;
+        deposit.validator_set_commitment_in =
+            validator_set_commitment(deposit.arc_chain_id, &deposit.validators).unwrap();
+        deposit.validator_set_commitment_out = deposit.validator_set_commitment_in;
+        deposit.signatures = [1, 2]
+            .map(|seed| {
+                let key = SigningKey::from_bytes(&[seed; 32]);
+                let address = address_from_public_key(&key.verifying_key().to_bytes());
+                ArcCommitSignatureV1 {
+                    address,
+                    signature: key
+                        .sign(&commit_preimage(
+                            finalized.number,
+                            deposit.commit_round,
+                            deposit.arc_block_hash,
+                            address,
+                        ))
+                        .to_bytes()
+                        .to_vec(),
+                }
+            })
+            .to_vec();
+        let next = verify_arc_ingress_witness_v2(&deposit).unwrap();
+        // A signs a deposit-free header whose authenticated registry contains B.
+        let header = Header {
+            number: deposit.arc_block_height - 1,
+            state_root: finalized.state_root,
+            ..Default::default()
+        };
+        let block_hash = header.hash_slow().0;
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let public_key = key.verifying_key().to_bytes();
+        let address = address_from_public_key(&public_key);
+        let mut sync = ArcHeaderSyncWitnessV1 {
+            arc_chain_id: deposit.arc_chain_id,
+            header_rlp: alloy_rlp::encode(&header),
+            arc_block_height: header.number,
+            arc_block_hash: block_hash,
+            commit_round: 0,
+            validators: vec![ArcValidatorV1 {
+                public_key,
+                address,
+                voting_power: 1,
+            }],
+            signatures: vec![ArcCommitSignatureV1 {
+                address,
+                signature: key
+                    .sign(&commit_preimage(header.number, 0, block_hash, address))
+                    .to_bytes()
+                    .to_vec(),
+            }],
+            next_validators: deposit.next_validators,
+            validator_registry_proof: deposit.validator_registry_proof.unwrap(),
+        };
+        let verified = verify_arc_header_sync_v1(&sync).unwrap();
+        assert_eq!(
+            &verified[verified.len() - 32..],
+            &next.validator_set_commitment_in
+        );
+        sync.signatures[0].signature[0] ^= 1;
+        assert_eq!(
+            verify_arc_header_sync_v1(&sync),
+            Err(ArcIngressError::InvalidSignature)
+        );
+        sync.signatures[0].signature[0] ^= 1;
+        sync.validator_registry_proof.registry_account.storage_root[0] ^= 1;
+        assert!(verify_arc_header_sync_v1(&sync).is_err());
+    }
+
+    #[test]
     fn live_golden_quorum_and_mutations() {
+        let check = |w: &ArcIngressWitnessV2| {
+            verify_validator_quorum(
+                w.arc_chain_id,
+                w.validator_set_commitment_in,
+                w.arc_block_height,
+                w.commit_round,
+                w.arc_block_hash,
+                &w.validators,
+                &w.signatures,
+            )
+        };
         let witness = golden_quorum_witness();
-        verify_validator_quorum(&witness).unwrap();
+        check(&witness).unwrap();
 
         let mut forged = witness.clone();
         forged.signatures[0].signature[0] ^= 1;
-        assert_eq!(
-            verify_validator_quorum(&forged),
-            Err(ArcIngressError::InvalidSignature)
-        );
+        assert_eq!(check(&forged), Err(ArcIngressError::InvalidSignature));
 
         let mut sub_quorum = witness;
         sub_quorum.signatures.truncate(1);
-        assert_eq!(
-            verify_validator_quorum(&sub_quorum),
-            Err(ArcIngressError::SubQuorum)
-        );
+        assert_eq!(check(&sub_quorum), Err(ArcIngressError::SubQuorum));
     }
 }

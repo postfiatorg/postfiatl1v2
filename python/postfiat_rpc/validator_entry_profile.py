@@ -15,14 +15,8 @@ The rules follow the locked
 - A round is clean for an operator when it is present in that round's frozen
   final scores, its domain was verified, and its final score is at or above the
   round's cutoff. This is the proposed default, pending its decision line.
-- ``identity_flag`` is ``flag`` only when an admissible model classification is
-  ``flag`` and the strict profile is not met; otherwise ``clear``.
-- ``resolve_flag_input`` returns ``none`` for a missing artifact, a wrong schema,
-  a non-shadow artifact, a pin mismatch, an absent or duplicated operator, or an
-  unknown flag value.
-- A flag input of ``none`` or ``clear`` selects the standard profile, and ``flag``
-  selects the strict one. A flag never removes an incumbent and only withholds a
-  new seat.
+- Unavailable evidence withholds a simulated new seat even if the
+  domain check passes. Domain evidence never suppresses a model flag.
 
 Everything here is ``SHADOW_ONLY``: no consensus path calls it.
 """
@@ -33,17 +27,35 @@ import json
 import re
 from typing import Any, Mapping, Sequence
 
-SCHEMA = "postfiat.validator_entry_profile.v1"
-DECISION_SCHEMA = "postfiat.validator_entry_profile.decision.v1"
-FLAGS_SCHEMA = "postfiat.identity_flag.v1"
-VERSION = 1
+SCHEMA = "postfiat.validator_entry_profile.v2"
+DECISION_SCHEMA = "postfiat.validator_entry_profile.decision.v2"
+FLAGS_SCHEMA = "postfiat.identity_flag.v2"
+VERSION = 2
 RULES = ("entry_profile_v1", "interim_domain_only")
-FLAG_INPUTS = ("none", "clear", "flag")
+PENDING = "unverified_pending"
+FLAG_INPUTS = (PENDING, "clear", "flag")
 MODEL_CLASSIFICATIONS = ("none", "clear", "flag")
 
+REASON_CODES = ("identity_not_established", "institution_domain_contradiction")
+CITED_FIELDS = (
+    "activities",
+    "business_summary",
+    "claimed_domain_and_official_urls",
+    "estimated_public_profile_size",
+    "evidence",
+    "public_identity",
+    "public_x_handle",
+    "region_of_incorporation_and_operations",
+    "uncertainty_and_conflicts",
+    "validator_coordinates",
+)
+REQUIRED_PINS = {
+    "profile_sha256", "prompt_sha256", "response_schema_sha256", "packet_set_sha256",
+    "requests_sha256", "subscorer_sha256", "entry_profile_sha256",
+}
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _FLAG_REASONS = {
-    "none": "no_flag_input_standard_profile",
+    PENDING: PENDING,
     "clear": "flag_clear_standard_profile",
     "flag": "flag_selects_strict_profile",
 }
@@ -139,12 +151,16 @@ def meets_strict_profile(parameters: Mapping[str, Any], operator: Mapping[str, A
     return domain_verified and clean >= params["required_clean_rounds"]
 
 
-def identity_flag(model_classification: str, strict_profile_met: bool) -> str:
-    """The spec's flag rule: an admissible model ``flag`` and an unmet strict profile."""
+def identity_flag(model_classification: str | None, strict_profile_met: bool) -> str:
+    """Only complete evidence can clear a shadow review."""
+    if model_classification is None:
+        return PENDING
     if model_classification not in MODEL_CLASSIFICATIONS:
         raise EntryProfileError("model_classification_unsupported")
     _bool(strict_profile_met, "strict_profile_met_invalid")
-    return "flag" if model_classification == "flag" and not strict_profile_met else "clear"
+    if model_classification == "flag":
+        return "flag"
+    return "clear" if model_classification == "clear" and strict_profile_met else PENDING
 
 
 def resolve_flag_input(
@@ -152,21 +168,39 @@ def resolve_flag_input(
     expected_pins: Mapping[str, Any],
     validator_id: str,
 ) -> str:
-    """Step 3's flag input from a flags artifact; any defect gives ``none``."""
-    if not isinstance(artifact, Mapping):
-        return "none"
+    """Reject legacy artifacts and inconsistent clearance claims."""
+    if not validator_id or not isinstance(artifact, Mapping):
+        return PENDING
     if artifact.get("schema") != FLAGS_SCHEMA or artifact.get("shadow_only") is not True:
-        return "none"
-    if artifact.get("pins") != dict(expected_pins):
-        return "none"
+        return PENDING
+    if (not isinstance(expected_pins, Mapping) or not REQUIRED_PINS.issubset(expected_pins)
+            or artifact.get("pins") != expected_pins
+            or not all(isinstance(v, str) and _HEX64.fullmatch(v) for v in expected_pins.values())):
+        return PENDING
     operators = artifact.get("operators")
     if not isinstance(operators, list):
-        return "none"
+        return PENDING
     matches = [row for row in operators if isinstance(row, Mapping) and row.get("validator_id") == validator_id]
     if len(matches) != 1:
-        return "none"
-    value = matches[0].get("identity_flag")
-    return value if value in ("clear", "flag") else "none"
+        return PENDING
+    row = matches[0]
+    packet = row.get("packet_sha256")
+    if (row.get("admissibility") != "admissible" or not isinstance(packet, str)
+            or not _HEX64.fullmatch(packet) or not isinstance(row.get("cited_fields"), list)
+            or not row["cited_fields"] or any(v not in CITED_FIELDS for v in row["cited_fields"])
+            or row["cited_fields"] != sorted(set(row["cited_fields"]))):
+        return PENDING
+    value = row.get("identity_flag")
+    if value != row.get("model_classification"):
+        return PENDING
+    if (value == "clear" and row.get("strict_profile_unmet") is False
+            and row.get("evidence_status") == "verified" and row.get("reason_codes") == []):
+        return "clear"
+    reasons = row.get("reason_codes")
+    if (value == "flag" and isinstance(reasons, list) and reasons
+            and all(r in REASON_CODES for r in reasons) and reasons == sorted(set(reasons))):
+        return "flag"
+    return PENDING
 
 
 def evaluate(parameters: Mapping[str, Any], operator: Mapping[str, Any]) -> dict[str, Any]:
@@ -179,17 +213,19 @@ def evaluate(parameters: Mapping[str, Any], operator: Mapping[str, Any]) -> dict
     incumbent = _bool(operator.get("incumbent"), "operator_incumbent_invalid")
     domain_verified = _bool(operator.get("domain_verified"), "operator_domain_verified_invalid")
     flag = operator.get("flag")
+    if flag in (None, "none") or (flag == "clear" and not domain_verified):
+        flag = PENDING
     if flag not in FLAG_INPUTS:
         raise EntryProfileError("operator_flag_unsupported")
     clean = consecutive_clean_rounds(operator.get("history", []), current_round)
     met = meets_strict_profile(parameters, operator)
 
     reasons = [_FLAG_REASONS[flag]]
-    profile = "strict" if flag == "flag" else "standard"
+    profile = {"flag": "strict", "clear": "standard", PENDING: "pending"}[flag]
     if incumbent:
         seat = "keeps_seat"
         reasons.append("incumbent_keeps_seat")
-    elif profile == "standard" or met:
+    elif profile == "standard" or (profile == "strict" and met):
         seat = "may_take_new_seat"
     else:
         seat = "new_seat_withheld"

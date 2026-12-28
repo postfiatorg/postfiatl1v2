@@ -124,7 +124,7 @@ export default function PrivateFix({ rpc, proxyAuthToken = '' }) {
     try {
       let current;
       if (recovery.job_id) {
-        current = await loadPnokFixJob(recovery.job_id);
+        current = await loadPnokFixJob(recovery.job_id, proxyAuthToken);
       } else {
         if (!proxyAuthToken) throw new Error('Authenticated localhost wallet session is unavailable');
         current = await createPnokFixJob({
@@ -140,6 +140,7 @@ export default function PrivateFix({ rpc, proxyAuthToken = '' }) {
       if (current.status !== 'accepted') setJob(current);
       if (!TERMINAL.has(current.status)) {
         current = await waitForPnokFixJob(current.job_id, {
+          proxyAuthToken,
           signal,
           onStatus: (status) => {
             if (status.status !== 'accepted') setJob(status);

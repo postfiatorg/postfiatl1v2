@@ -22,3 +22,6 @@ path = "src/flow.rs"
 postfiat-crypto-provider = { path = "../crypto_provider" }
 postfiat-types = { path = "../types" }
 postfiat-execution = { path = "../execution" }
+
+[lints]
+workspace = true

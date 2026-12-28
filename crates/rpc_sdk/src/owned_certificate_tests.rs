@@ -25,6 +25,7 @@ mod owned_certificate {
 
     fn recovery() -> FastPayOrderRecoveryV1 {
         FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: 7,
             lock_id: "00".repeat(48),

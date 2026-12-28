@@ -728,6 +728,10 @@ function createChainSettlementAdapter({
           resolve();
         }
       };
+      if (endpoints.length < requiredVotes) {
+        finish();
+        return;
+      }
       for (const ep of endpoints) {
         applyCertificateToEndpoint(ep, {
           certJson,
@@ -737,7 +741,7 @@ function createChainSettlementAdapter({
           expectedCertDigestHex,
         })
           .then((res) => {
-            if (!res.ok) return;
+            if (done || !res.ok) return;
             authenticatedAcks.add(ep.validatorId);
             if (res.finalizedHeight > finalizedHeight) finalizedHeight = res.finalizedHeight;
             if (authenticatedAcks.size >= requiredVotes) finish();
@@ -745,13 +749,20 @@ function createChainSettlementAdapter({
           .catch(() => {})
           .finally(() => {
             settledCount += 1;
-            if (settledCount >= endpoints.length) finish();
+            const maxPossible = authenticatedAcks.size + (endpoints.length - settledCount);
+            if (settledCount >= endpoints.length || maxPossible < requiredVotes) finish();
           });
       }
     });
 
     if (authenticatedAcks.size === 0) {
       return { accepted: false, reason: 'fastpay_apply_no_authenticated_ack' };
+    }
+    if (authenticatedAcks.size < requiredVotes) {
+      return {
+        accepted: false,
+        reason: `fastpay_apply_quorum_not_reached:${authenticatedAcks.size}/${requiredVotes}`,
+      };
     }
     metricsState.applyQuorumSamplesMs.push(Number((performance.now() - tApplyStart).toFixed(2)));
 

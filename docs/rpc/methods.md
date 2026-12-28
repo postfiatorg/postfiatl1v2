@@ -169,7 +169,7 @@ three fields.
 | `mempool_submit_signed_atomic_swap_transaction_finality` | Submit and return certificate/receipt finality for a signed W6 atomic swap. Success still requires an accepted receipt code. |
 | `mempool_submit_fastlane_primary` | Submit a source-signed, sequence-bound FastLane deposit or an ordered FastPay recovery action when the controlled signed-submit surface is enabled. |
 | `mempool_submit_fastlane_primary_finality` | Submit the same FastLane primary transaction through the finality-returning path. |
-| `mempool_submit_signed_transfer_finality`, `mempool_submit_signed_payment_v2_finality`, `mempool_submit_signed_asset_transaction_finality`, `mempool_submit_signed_escrow_transaction_finality`, `mempool_submit_signed_offer_transaction_finality` | Finality-returning forms of the submit methods above; enabled by `--allow-mempool-submit-finality`. |
+| `mempool_submit_signed_transfer_finality`, `mempool_submit_signed_payment_v2_finality`, `mempool_submit_signed_asset_transaction_finality`, `mempool_submit_signed_escrow_transaction_finality`, `mempool_submit_signed_nft_transaction_finality`, `mempool_submit_signed_offer_transaction_finality` | Finality-returning forms of the submit methods above; enabled by `--allow-mempool-submit-finality`. |
 | `consensus_v2_timeout_vote`, `shield_batch_finality` | Share the finality gate and its rate limit (`is_mempool_submit_signed_transfer_finality_method` in `crates/node/src/rpc_cli.rs`). |
 
 On a node whose data directory runs a validator block loop
@@ -182,6 +182,19 @@ then answer in the same shape. `consensus_v2_timeout_vote`,
 view are refused with `rpc_validator_loop_active`
 (`rpc_submit_via_validator_loop` in `crates/node/src/validator_loop.rs`).
 Without a loop the methods run their own round as before.
+
+For `mempool_submit_signed_nft_transaction_finality`, a standalone round
+can finalize an earlier transaction first. When the requested ID is pending
+or the validator loop reaches its wait limit, the response has `ok: false`,
+`error.code: rpc_finality_timeout` and an `rpc_finality_pending` event.
+Use the event's `subject` as `tx_id` in `receipts`. Wait for that receipt
+before signing another transaction. A rejected transaction has no pending event.
+
+An accepted standalone submission keeps its v1 receipt even if the round
+report fails. Check `result.report_status` for `written`, `write_failed` or
+`serialization_failed`. Only `written` means the report file was saved.
+Replaying the committed transaction returns its receipt with
+`idempotent_replay: true` and `report_status: not_applicable` on standalone RPC.
 
 Signed submit methods reject a destination address that is not a canonical
 `pf` + 40 lowercase hex address before admission. The error `code` is

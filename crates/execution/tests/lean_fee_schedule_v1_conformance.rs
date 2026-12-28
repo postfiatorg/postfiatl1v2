@@ -1,0 +1,230 @@
+use postfiat_execution::fee_schedule_v1::{
+    minimum_fee_v1, tx_proof_units_v1, SigScheme, TxFamily::*, TxMetrics,
+};
+use std::{fs, path::Path, process::Command};
+
+#[test]
+fn fee_schedule_v1_rust_trace_matches_lean() {
+    let metrics = TxMetrics::new;
+    let cert = TxMetrics {
+        quorum_votes: 5,
+        input_count: 1,
+        output_count: 1,
+        ..metrics(FastPayCert, 48_577)
+    };
+    let unwrap = TxMetrics {
+        quorum_votes: 5,
+        input_count: 1,
+        ..metrics(FastPayUnwrap, 44_696)
+    };
+    let lane = TxMetrics {
+        quorum_votes: 5,
+        creation_reserve: 10,
+        ..metrics(FastLaneCertificate, 65_536)
+    };
+    let vectors = [
+        ("fastlane_certificate", lane),
+        (
+            "fastlane_dual",
+            TxMetrics {
+                sig_scheme: SigScheme::SlhDsaRootWithEveryday,
+                ..lane
+            },
+        ),
+        ("transparent", metrics(TransparentTransfer, 11_022)),
+        (
+            "everyday",
+            TxMetrics {
+                sig_scheme: SigScheme::MlDsa87,
+                ..metrics(TransparentTransfer, 14_986)
+            },
+        ),
+        (
+            "root_payment",
+            TxMetrics {
+                sig_scheme: SigScheme::SlhDsaRootWithEveryday,
+                ..metrics(TransparentTransfer, 69_684)
+            },
+        ),
+        ("fastpay_cert_unpruned", cert),
+        (
+            "fastpay_cert_pruned",
+            TxMetrics {
+                fastpay_pruning_active: true,
+                ..cert
+            },
+        ),
+        ("fastpay_unwrap_unpruned", unwrap),
+        (
+            "fastpay_unwrap_pruned",
+            TxMetrics {
+                fastpay_pruning_active: true,
+                ..unwrap
+            },
+        ),
+        (
+            "fastswap",
+            TxMetrics {
+                quorum_votes: 10,
+                ..metrics(FastSwapSettlement, 183_049)
+            },
+        ),
+        (
+            "nav_reserve",
+            TxMetrics {
+                creation_reserve: 10,
+                proof_count: 1,
+                ..metrics(Sp1Groth16Asset, 14_801)
+            },
+        ),
+        ("nav_mint", metrics(NavCoinMint, 11_465)),
+        (
+            "orchard_native",
+            TxMetrics {
+                proof_count: 1,
+                orchard_action_count: 2,
+                ..metrics(OrchardNative, 18_929)
+            },
+        ),
+        (
+            "asset_orchard_swap",
+            TxMetrics {
+                proof_count: 1,
+                ..metrics(AssetOrchardSwap, 20_999)
+            },
+        ),
+        (
+            "asset_orchard_split",
+            TxMetrics {
+                proof_count: 2,
+                ..metrics(AssetOrchardSwap, 20_999)
+            },
+        ),
+        (
+            "asset_orchard_egress",
+            TxMetrics {
+                proof_count: 1,
+                ..metrics(AssetOrchardPrivateEgress, 16_488)
+            },
+        ),
+        (
+            "nft_mint",
+            TxMetrics {
+                creation_reserve: 10,
+                ..metrics(NftMint, 11_264)
+            },
+        ),
+        ("nft_offer", metrics(NftOfferAccept, 11_205)),
+        (
+            "governance_quorum",
+            TxMetrics {
+                amendment_count: 1,
+                ..metrics(GovernanceQuorumBatch, 22_538)
+            },
+        ),
+        (
+            "fastswap_two_quorums",
+            TxMetrics {
+                quorum_votes: 10,
+                ..metrics(FastSwapSettlement, 183_355)
+            },
+        ),
+        (
+            "fastpay_cert_quorum_17",
+            TxMetrics {
+                quorum_votes: 17,
+                fastpay_pruning_active: true,
+                payload_bytes: 178_635,
+                ..cert
+            },
+        ),
+        (
+            "fastpay_unwrap_quorum_17",
+            TxMetrics {
+                quorum_votes: 17,
+                fastpay_pruning_active: true,
+                payload_bytes: 173_498,
+                ..unwrap
+            },
+        ),
+        (
+            "fastpay_eight_outputs",
+            TxMetrics {
+                fastpay_pruning_active: true,
+                payload_bytes: 76_238,
+                output_count: 8,
+                ..cert
+            },
+        ),
+        (
+            "everyday_signed_payment",
+            TxMetrics {
+                sig_scheme: SigScheme::MlDsa87,
+                creates_new_account: true,
+                creation_reserve: 10,
+                ..metrics(TransparentTransfer, 15_376)
+            },
+        ),
+    ];
+    let proof = tx_proof_units_v1(&metrics(Sp1Groth16Asset, 0)).unwrap();
+    let limit = postfiat_types::FEE_V1_BLOCK_PROOF_COMPUTE_UNITS_MAX;
+    assert_eq!((proof, limit / proof), (1_000, 4));
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("rust.trace");
+    let mut rows = String::new();
+    let mut labels = std::collections::BTreeSet::new();
+    for (label, m) in vectors {
+        assert!(labels.insert(label));
+        let fee = minimum_fee_v1(&m).unwrap();
+        let units = tx_proof_units_v1(&m).unwrap();
+        rows.push_str(&format!("{label}\t{fee}\t{units}\n"));
+    }
+    assert_eq!(labels.len(), 24);
+    fs::write(&trace, &rows).unwrap();
+    let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean/fee-schedule-v1");
+    let executable = "fee_schedule_v1_check";
+    let build = Command::new("lake")
+        .current_dir(&model)
+        .args(["build", "--wfail", executable])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let check = || {
+        Command::new(model.join(".lake/build/bin").join(executable))
+            .arg("--trace")
+            .arg(&trace)
+            .output()
+            .unwrap()
+    };
+    let result = check();
+    assert!(
+        result.status.success(),
+        "{}\n{rows}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for mutated in [
+        rows.replace(
+            "asset_orchard_split\t84058\t2100",
+            "asset_orchard_split\t42058\t1050",
+        ),
+        rows.replace("fastlane_dual\t348", "fastlane_dual\t347"),
+        rows.replace("nav_reserve\t35059", "nav_reserve\t35058"),
+        rows.replace("fastpay_cert_pruned\t221", "fastpay_cert_pruned\t191"),
+        rows.replace("fastswap\t1055", "fastswap\t1000"),
+        rows.replace("orchard_native\t14053\t325", "orchard_native\t14053\t324"),
+        rows.replace(
+            "asset_orchard_swap\t42058\t1050",
+            "asset_orchard_swap\t42058\t1000",
+        ),
+    ] {
+        assert_ne!(mutated, rows);
+        fs::write(&trace, mutated).unwrap();
+        assert_eq!(check().status.code(), Some(1));
+    }
+    println!("fee-schedule-v1 differential oracle passed (24 vectors)");
+}

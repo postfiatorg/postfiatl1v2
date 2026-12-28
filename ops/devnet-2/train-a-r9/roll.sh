@@ -7,6 +7,10 @@ STAGE_ROOT=/home/postfiat/var/$REL
 S=$STAGE_ROOT/stage/rootfs
 EVID=$STAGE_ROOT/evidence
 SHA=$(cut -d" " -f1 "$EVID/binary.sha256")
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+candidate="$S/opt/postfiat/releases/$REL/postfiat-node"
+python3 "$REPO_ROOT/scripts/verify-release" --keyset-file /etc/postfiat/release-keyset.json \
+  --manifest-file "$(dirname "$candidate")/release-manifest.json" --binary-file "$candidate"
 HOSTS=(64.176.220.75 95.179.184.122 66.42.48.39 149.28.63.106 95.179.179.206 45.32.110.170)
 
 check_six_way() {

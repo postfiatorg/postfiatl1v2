@@ -283,6 +283,36 @@
     }
 
     #[test]
+    fn cobalt_fixed_roster_quorums_preserve_honest_overlap_at_six_and_twenty_five() {
+        // Check each fixed roster independently. Membership changes need their own witness.
+        for (size, quorum, faults) in [(6, 5, 1), (25, 17, 8)] {
+            let mut roster = validators(size);
+            roster.sort();
+            let (domain, old, new) =
+                canonical_transition_fixture_with_quorum(roster.clone(), roster, quorum);
+            let mut profile = safety_witness_profile();
+            profile.byzantine_budget = faults;
+            let report = verify_cobalt_safety_witness(
+                &domain,
+                &old,
+                &new,
+                safety_witness_input(&old, &new, profile),
+            )
+            .unwrap();
+            assert!(report.accepted, "size {size}: {}", report.reason);
+            assert_eq!(report.intersections.len(), 1);
+            assert_eq!(report.intersections[0].intersection_size, size);
+            assert!(report.intersections[0].safe);
+            // Even if every faulty member is shared, an honest signer remains.
+            let left = &report.old_cover[0].validators[..quorum];
+            let right = &report.new_cover[0].validators[size - quorum..];
+            let shared = sorted_intersection(left, right);
+            assert_eq!(shared.len(), 2 * quorum - size);
+            assert!(shared.len() > faults);
+        }
+    }
+
+    #[test]
     fn cobalt_quorum_overlap_property_matches_minimum_possible_quorum_intersection() {
         for quorum in 4..=7 {
             for overlap in 0..=7 {
@@ -1949,6 +1979,31 @@
     }
 
     #[test]
+    fn registry_committee_uses_the_declared_voting_scheme() {
+        use postfiat_crypto_provider::signature::{self, SignatureScheme};
+        use postfiat_types::validator_profile::{signer_scheme, ACTIVE, EMERGENCY};
+        for scheme in [SignatureScheme::MlDsa65, ACTIVE, EMERGENCY] {
+            if signer_scheme(scheme.algorithm_id()).is_err() {
+                continue;
+            }
+            let key = signature::keygen(scheme).unwrap();
+            let mut entry = registry_entry("validator-0", &bytes_to_hex(&key.public_key), true);
+            entry.algorithm_id = scheme.algorithm_id().into();
+            let committee =
+                CobaltSignatureCommittee::from_registry_entries(std::slice::from_ref(&entry)).unwrap();
+            assert!(committee.is_member("validator-0"));
+            if scheme != SignatureScheme::MlDsa65 {
+                let legacy = registry_entry(
+                    "validator-1",
+                    &bytes_to_hex(&test_validator_key("validator-1").public_key),
+                    true,
+                );
+                assert!(CobaltSignatureCommittee::from_registry_entries(&[entry, legacy]).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn cobalt_committee_builds_from_registry_entries() {
         let entries = ["validator-0", "validator-1"]
             .iter()
@@ -3316,12 +3371,27 @@
             postfiat_types::GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
         ] {
             let activation =
                 ratify_governance_amendment(&domain, &config, kind, 4096, support.clone())
@@ -5229,3 +5299,217 @@
         postfiat_types::solana_exit::set_second_release_for_tests(None);
     }
 
+    #[test]
+    fn full_linkage_enforces_liveness_bound_and_allows_unanimous_t0() {
+        let domain = test_domain();
+        let make_uniform_graph = |n: usize, t_s: usize, q_s: usize, version: u64, prev: Option<String>| {
+            let members = validators(n);
+            let s = build_essential_subset(&domain, members.clone(), t_s, q_s, Vec::new(), 1, None)
+                .expect("safety-valid essential subset");
+            let views = members
+                .iter()
+                .map(|v| build_trust_view(&domain, v, version, vec![s.clone()], "").unwrap())
+                .collect();
+            build_trust_graph(&domain, version, root('a'), 1, prev, views).unwrap()
+        };
+
+        // Unanimous (n_S = 4, q_S = 4, t_S = 0) satisfies q_S + t_S <= n_S:
+        // fully linked under zero faults and accepted for non-uniform governance certification.
+        let unanimous_graph = make_uniform_graph(4, 0, 4, 1, None);
+        let unanimous_report =
+            analyze_trust_graph(&domain, &unanimous_graph, &CobaltFaultModel::default())
+                .expect("analyze unanimous graph");
+        assert_eq!(unanimous_report.linked_pairs.len(), 6);
+        assert_eq!(unanimous_report.fully_linked_pairs.len(), 6);
+        assert!(unanimous_report.unsafe_pairs.is_empty());
+        let proposal = propose_nonuniform_governance_amendment(
+            &domain,
+            &unanimous_graph,
+            GOVERNANCE_KIND_VALIDATOR_SET,
+            4,
+        )
+        .expect("propose on unanimous graph");
+        certify_nonuniform_governance_amendment(
+            &domain,
+            &unanimous_graph,
+            &unanimous_report,
+            "validator-0",
+            &proposal,
+            validators(4),
+            1,
+        )
+        .expect("unanimous t_S = 0 graph certifies governance");
+
+        // Boundary-live BFT subsets (q_S + t_S <= n_S) are fully linked.
+        for (n, t_s, q_s) in [(4, 1, 3), (5, 1, 4), (6, 1, 5), (6, 1, 4)] {
+            let graph = make_uniform_graph(n, t_s, q_s, 1, None);
+            let report = analyze_trust_graph(&domain, &graph, &CobaltFaultModel::default())
+                .expect("analyze live BFT graph");
+            let expected_pairs = n * (n - 1) / 2;
+            assert_eq!(report.fully_linked_pairs.len(), expected_pairs);
+            assert!(report.unsafe_pairs.is_empty());
+        }
+
+        // Liveness-violating subsets (q_S + t_S > n_S, e.g. n_S=4, q_S=4, t_S=1 and n_S=6, q_S=5, t_S=2)
+        // remain structurally valid for safety-linkage classification (per oracle-contract.md),
+        // but fully_linked_shared_subset marks every pair unsafe ("linked but not fully linked for liveness")
+        // and blocks both non-uniform governance certification and lifecycle activation.
+        for (n, t_s, q_s) in [(4, 1, 4), (5, 1, 5), (6, 2, 5)] {
+            let graph = make_uniform_graph(n, t_s, q_s, 1, None);
+            let report = analyze_trust_graph(&domain, &graph, &CobaltFaultModel::default())
+                .expect("analyze non-live graph");
+            let expected_pairs = n * (n - 1) / 2;
+            assert_eq!(report.linked_pairs.len(), expected_pairs);
+            assert!(report.fully_linked_pairs.is_empty());
+            assert_eq!(report.unsafe_pairs.len(), expected_pairs);
+            assert!(report
+                .unsafe_pairs
+                .iter()
+                .all(|pair| pair.reason == "linked but not fully linked for liveness"));
+
+            let proposal = propose_nonuniform_governance_amendment(
+                &domain,
+                &graph,
+                GOVERNANCE_KIND_VALIDATOR_SET,
+                n as u32,
+            )
+            .expect("propose on non-live graph");
+            let cert_err = certify_nonuniform_governance_amendment(
+                &domain,
+                &graph,
+                &report,
+                "validator-0",
+                &proposal,
+                validators(n),
+                1,
+            )
+            .expect_err("non-live graph must not certify governance");
+            assert!(
+                cert_err.contains("unsafe pairs"),
+                "unexpected cert error for (n={n}, q={q_s}, t={t_s}): {cert_err}"
+            );
+        }
+
+        // Lifecycle transition that drops a live subset and leaves only a shared non-live
+        // (n_S = 4, q_S = 4, t_S = 1) subset is rejected even though all views share the subset ID.
+        let shared_live =
+            build_essential_subset(&domain, validators(4), 0, 4, Vec::new(), 1, None).unwrap();
+        let shared_non_live =
+            build_essential_subset(&domain, validators(4), 1, 4, Vec::new(), 1, None).unwrap();
+        let dual_views: Vec<TrustView> = validators(4)
+            .iter()
+            .map(|v| {
+                build_trust_view(
+                    &domain,
+                    v,
+                    1,
+                    vec![shared_live.clone(), shared_non_live.clone()],
+                    "",
+                )
+                .unwrap()
+            })
+            .collect();
+        let dual_graph =
+            build_trust_graph(&domain, 1, root('a'), 1, None, dual_views).unwrap();
+        assert!(analyze_trust_graph(&domain, &dual_graph, &CobaltFaultModel::default())
+            .unwrap()
+            .unsafe_pairs
+            .is_empty());
+        let non_live_only_view =
+            build_trust_view(&domain, "validator-0", 2, vec![shared_non_live], "").unwrap();
+        let lifecycle_err = build_trust_view_update_transition(
+            &domain,
+            &dual_graph,
+            non_live_only_view,
+            2,
+            &CobaltFaultModel::default(),
+        )
+        .expect_err("lifecycle transition leaving only shared non-live subset must fail");
+        assert!(
+            lifecycle_err.contains("unsafe before activation"),
+            "unexpected lifecycle error: {lifecycle_err}"
+        );
+    }
+
+
+    #[test]
+    fn bridge_quorum_ratification_recognizes_gates_and_validates_bound_weights() {
+        let config = EssentialSubsetConfig::all_of(vec!["validator-0".into()]);
+        let ratify = |kind, value| ratify_governance_amendment(
+            &test_domain(), &config, kind, value, config.validators.clone(),
+        );
+        let kind = format!("bridge_quorum_v2:{}:{}", root('a'), "ff".repeat(64));
+        for k in [
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT,
+            &kind,
+        ] {
+            assert_eq!(ratify(k, 12).unwrap().kind, k);
+        }
+        assert_eq!(ratify(&kind, 0).unwrap_err(), postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING);
+        assert!(ratify(&kind.replace("ff", "00"), 1).is_err());
+    }
+
+    #[test]
+    fn dex_grid_signatures_bind_pair_lot_tick_and_height() {
+        let config = EssentialSubsetConfig::all_of(vec!["validator-0".into()]);
+        let domain = test_domain();
+        let ratify = |kind: &str, height| {
+            ratify_governance_amendment(&domain, &config, kind, height, config.validators.clone())
+        };
+        let asset = root('a');
+        let kind = format!("dex_tick_lot_v1:PFT:{asset}:10:2");
+        let signed = ratify(&kind, 10).unwrap();
+        verify_governance_amendment(&domain, &signed).unwrap();
+        assert!(ratify(&kind, 0).is_err());
+        for bad in [
+            format!("dex_tick_lot_v1:{asset}:PFT:10:2"),
+            format!("dex_tick_lot_v1:PFT:{asset}:1:2"),
+            format!("dex_tick_lot_v1:PFT:{asset}:10:0"),
+        ] {
+            assert!(ratify(&bad, 10).is_err());
+        }
+        for changed in [
+            format!("dex_tick_lot_v1:PFT:{}:10:2", root('b')),
+            format!("dex_tick_lot_v1:PFT:{asset}:20:2"),
+            format!("dex_tick_lot_v1:PFT:{asset}:10:3"),
+        ] {
+            let mut tampered = signed.clone();
+            tampered.kind = changed;
+            assert!(verify_governance_amendment(&domain, &tampered).is_err());
+        }
+    }
+
+    #[test]
+    fn voting_rule2_policy_quorum_uses_inclusion_height() {
+        use postfiat_types::{solana_exit as exit, validator_profile::POLICY_RELEASE_FOR_TESTS};
+        let domain = test_domain();
+        let ids: Vec<_> = (0..6).map(|i| format!("validator-{i}")).collect();
+        exit::set_first_release_for_tests(Some(1));
+        exit::set_second_release_for_tests(None);
+        POLICY_RELEASE_FOR_TESTS.set(Some(10));
+        for activation_height in [9, 10, 11] {
+            for quorum in [5, 6] {
+                let a = ratify_governance_amendment_with_lifecycle(
+                    &domain,
+                    &EssentialSubsetConfig { validators: ids.clone(), quorum },
+                    exit::CLOSE,
+                    1,
+                    ids[..quorum].to_vec(),
+                    GovernanceAmendmentLifecycle {
+                        activation_height,
+                        ..GovernanceAmendmentLifecycle::immediate()
+                    },
+                ).unwrap();
+                for height in [9, 10, 11] {
+                    let result = verify_governance_amendment_at(&domain, &a, height);
+                    assert_eq!(result.is_ok(), quorum == if height < 10 { 6 } else { 5 },
+                        "block={height}, activation={activation_height}, quorum={quorum}: {result:?}");
+                }
+            }
+        }
+        POLICY_RELEASE_FOR_TESTS.set(None);
+        exit::set_first_release_for_tests(None);
+        exit::use_second_release_table_for_tests();
+    }

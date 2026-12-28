@@ -8,6 +8,10 @@ harness joins it by position) and give every validator its own host and ports.
 
 Runs the generator with a built node binary: POSTFIAT_NODE_BIN, or
 ${CARGO_TARGET_DIR:-target}/debug/postfiat-node. Sizes: argv, default 12 25.
+
+It also takes one validator through the runbook's own per-validator block, in
+a temp folder: the bundle's state must open on a host that has only that
+validator's key file.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,6 +29,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BASE_PORT = 40000
 RPC_BASE_PORT = 41000
+# The node state files the bundle copies from its source node.
+PUBLIC_STATE_FILES = (
+    "genesis.json", "governance.json", "ledger.json", "blocks.json", "batch_archive.json",
+    "mempool.json", "ordered_batches.json", "receipts.json", "shielded.json", "bridge.json",
+    "faucet_account.json", "validator_registry.json", "validator_registry_genesis.json",
+)
 
 
 def check(condition: bool, message: str) -> None:
@@ -31,7 +42,9 @@ def check(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def run_bundle(binary: Path, count: int, work: Path, hosts: list[str] | None) -> tuple[Path, Path]:
+def run_bundle(
+    binary: Path, count: int, work: Path, hosts: list[str] | None, extra_env: dict[str, str] | None = None,
+) -> tuple[Path, Path]:
     env = dict(
         os.environ,
         POSTFIAT_NODE_BIN=str(binary),
@@ -43,6 +56,7 @@ def run_bundle(binary: Path, count: int, work: Path, hosts: list[str] | None) ->
         OUT_DIR=str(work / "bundles"),
         PRIVATE_OUT_DIR=str(work / "private"),
         TMPDIR=str(work),
+        **(extra_env or {}),
     )
     result = subprocess.run(
         [str(ROOT / "scripts/testnet-config-bundle")],
@@ -126,6 +140,54 @@ def check_bundle(count: int, manifest_path: Path, private_dir: Path, hosts: list
         check(listed[rel]["sha256"] == hashlib.sha256(data).hexdigest() and listed[rel]["bytes"] == len(data), f"{count}: {rel}")
         check("validator_keys" not in rel and "faucet_key" not in rel, f"{count}: private file {rel} in bundle")
     check((bundle_dir / "runbook.md").is_file(), f"{count}: no runbook")
+
+
+def first_line(text: str) -> str:
+    """The node prints its usage text after an error line; keep the error."""
+    return (text.strip().splitlines() or [""])[0]
+
+
+def check_runbook_validator_setup(binary: Path) -> None:
+    """Run the runbook's `## Per Validator Setup` block for validator-1 of a
+    2-validator bundle, as written except `sudo`, with temp data and log roots,
+    from a copy of the bundle holding only validator-1's validator_keys.json."""
+    with tempfile.TemporaryDirectory(prefix="pf-bundle-runbook-") as tmp:
+        work = Path(tmp)
+        manifest_path, private_dir = run_bundle(binary, 2, work, None, {
+            "REMOTE_DATA_ROOT": str(work / "remote"),
+            "REMOTE_LOG_ROOT": str(work / "log"),
+            "BINARY_PATH": str(binary),
+        })
+        bundle_dir = manifest_path.parent
+        runbook = (bundle_dir / "runbook.md").read_text()
+        section = runbook.split("## Per Validator Setup", 1)[1]
+        block = section.split("```sh\n", 1)[1].split("```", 1)[0]
+        block = block.replace("validator-N", "validator-1").replace("sudo ", "")
+        operator = work / "operator"
+        shutil.copytree(bundle_dir, operator)
+        shutil.copy(private_dir / "validators" / "validator-1" / "validator_keys.json", operator / "validator_keys.json")
+        setup = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", block],
+            cwd=operator, capture_output=True, text=True, check=False, timeout=600,
+        )
+        check(setup.returncode == 0, f"runbook: per-validator block exited {setup.returncode}: {first_line(setup.stderr)}")
+
+        data_dir = work / "remote" / "validator-1"
+        status = subprocess.run([str(binary), "status", "--data-dir", str(data_dir)],
+                                capture_output=True, text=True, check=False)
+        check(status.returncode == 0, f"runbook: status exited {status.returncode}: {first_line(status.stderr)}")
+        report = json.loads(status.stdout)
+        check(report["node_id"] == "validator-1", f"runbook: status node_id {report['node_id']}")
+        manifest = json.loads(manifest_path.read_text())
+        check(report["genesis_hash"] == manifest["chain"]["genesis_hash"], "runbook: genesis hash differs from the bundle's")
+        verify = subprocess.run([str(binary), "verify-state", "--data-dir", str(data_dir)],
+                                capture_output=True, text=True, check=False)
+        check(verify.returncode == 0, f"runbook: verify-state exited {verify.returncode}: {first_line(verify.stderr)}")
+        check(json.loads(verify.stdout)["verified"] is True, "runbook: verify-state did not verify")
+        # The bundle ships no integrity key, so its state files carry no MAC line.
+        for name in PUBLIC_STATE_FILES:
+            last_line = (bundle_dir / name).read_text().rstrip("\r\n").splitlines()[-1]
+            check(not last_line.startswith("pftmac1:"), f"runbook: bundle {name} ends with the source node's pftmac1 line")
 
 
 def check_init_and_faucet_surface(binary: Path) -> str:
@@ -497,6 +559,12 @@ def main() -> int:
             print(
                 f"ok: init no-faucet-key-in-data-dir checks (build_profile={build_profile!r}; release faucet exclusion skipped)"
             )
+    except AssertionError as error:
+        failed += 1
+        print(f"FAIL: {error}", file=sys.stderr)
+    try:
+        check_runbook_validator_setup(binary)
+        print("ok: runbook per-validator block (validator-1 of 2): untagged public state, migrate, status, run, verify-state")
     except AssertionError as error:
         failed += 1
         print(f"FAIL: {error}", file=sys.stderr)

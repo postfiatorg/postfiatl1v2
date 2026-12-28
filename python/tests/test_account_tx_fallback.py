@@ -206,6 +206,36 @@ class AccountTxFallbackSwapRowTests(unittest.TestCase):
         self.assertFalse(scan.index_used)
         return scan.rows
 
+    def test_root_offer_and_escrow_history_uses_the_committed_intent(self):
+        # Public restore-profile vector. The two networks select different hash functions.
+        public = ("c8c8de22101ce134665b4e71bed9851bf256df8d90ed1639f87029ca402aa9b6d"
+                  "c9d3f6cfaf527c1387632728ea1266079a2c383b0db31bcd6a541f6f3ed7eae")
+        vectors = [
+            ("pf7762168c7ff3049cdf94546c760e11369aa0f1695912f941639d527b697605d6",
+             "a4cd419057a9ee1dbe697ebd1623126a11e1741ed2febab98932173a73f089039e0a492452cf7433352b4a430e7d8c70",
+             "d0009e5c398eace4fa2d348625138e9e5edb21ea8b718950ae8360cd752cab45edbc8c27e4fec630f793ad8c165a92a5"),
+            ("pfa16c83e4e57c2ea39e67992eff78323c42635f687eaf2746cd260970baa5415e",
+             "7fe079d80456c3052d1e10dc843c1df6234a6e5f94dd05170a966bcb12b950a95237733ea59befe4728caabe046c9016",
+             "fdbf6ba97a3c6bf9684f5f4d3e703f375a4b167c7b83a73a4d67a40083f0ebab65d482c930ff9e2875a043d249fd018f"),
+        ]
+        client = PostFiatRpcClient("127.0.0.1:1")
+        for i, (owner, escrow_id, offer_id) in enumerate(vectors):
+            escrow, offer = _escrow_create(owner), _offer_create(owner)
+            for tx in (escrow, offer):
+                if i == 0:
+                    unsigned = tx["unsigned"]
+                    unsigned.update(unsigned.pop("operation"))
+                tx["public_key_hex"] = public
+                tx["unsigned"].update(chain_id="fixture", source=owner, root_business={"epoch": 1})
+            payload = {"escrow_transactions": [escrow], "offer_transactions": [offer]}
+            with mock.patch.object(client, "receipts", return_value=[]):
+                rows = client._account_tx_rows_from_archive_entry(
+                    address=owner, block={"receipt_ids": ["11" * 48, "22" * 48]},
+                    batch_kind="transparent", batch_id="fixture", height=1,
+                    entry={"payload_json": payload},
+                )
+            self.assertEqual([rows[0].escrow_id, rows[1].offer_id], [escrow_id, offer_id])
+
     def test_escrow_finish_row_names_the_recipient_who_signed_it(self):
         payload = {
             "escrow_transactions": [

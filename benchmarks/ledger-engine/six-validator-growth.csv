@@ -1,0 +1,4 @@
+accounts,local_commit_ms,peer_redb_durable_median_ms,peer_vote_sign_median_ms,local_execution_ms,network_phases_ms,whole_block_ms
+1,74.766,14.464,2.186,1.032,549.738,919.117
+1000000,269.891,13.117,1.233,78.855,1019.011,1672.12
+5000000,871.582,11.088,2.393,407.881,4668.907,6666.318

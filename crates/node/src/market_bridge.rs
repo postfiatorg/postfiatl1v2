@@ -1197,6 +1197,30 @@ pub fn pfusdc_ingress_preflight(
     })
 }
 
+pub const VAULT_BRIDGE_ROUTE_NOT_ACTIVATED: &str = "vault_bridge_route_not_activated";
+
+fn committed_route_ledger(
+    genesis: &Genesis,
+    _store: &NodeStore,
+    snapshot: &postfiat_storage::transactional::TransactionalReadSnapshot,
+) -> io::Result<std::sync::Arc<LedgerState>> {
+    // Engine chains intentionally omit the redb ledger row. Never fall back to
+    // a different tip (or a legacy file) if either backend fails validation.
+    if genesis.ledger_engine_activation_height.is_some() {
+        #[cfg(feature = "keyed-ledger")]
+        return crate::keyed_ledger::runtime::parent_at_snapshot(_store, genesis, snapshot);
+        #[cfg(not(feature = "keyed-ledger"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "ledger engine genesis requires a keyed-ledger node",
+        ));
+    }
+    snapshot
+        .current_state("ledger")?
+        .map(std::sync::Arc::new)
+        .ok_or_else(|| io::Error::other("missing committed ledger"))
+}
+
 pub fn vault_bridge_route(options: VaultBridgeRouteOptions) -> io::Result<VaultBridgeRouteReport> {
     let store = NodeStore::new(options.data_dir);
     let genesis = store.read_genesis()?;
@@ -1209,15 +1233,14 @@ pub fn vault_bridge_route(options: VaultBridgeRouteOptions) -> io::Result<VaultB
             snapshot
                 .current_state("governance")?
                 .ok_or_else(|| io::Error::other("missing committed governance"))?,
-            snapshot
-                .current_state("ledger")?
-                .ok_or_else(|| io::Error::other("missing committed ledger"))?,
+            committed_route_ledger(&genesis, &store, &snapshot)?,
             snapshot
                 .current_state::<ShieldedState>("shielded")?
                 .ok_or_else(|| io::Error::other("missing committed shielded state"))?,
             tip,
         )
     } else {
+        let _store_lease = store.transactional_store_lease()?;
         let _lock = store.lock_ordered_commit()?;
         if store.read_ordered_commit_journal_raw()?.is_some() {
             return Err(io::Error::new(
@@ -1227,7 +1250,7 @@ pub fn vault_bridge_route(options: VaultBridgeRouteOptions) -> io::Result<VaultB
         }
         (
             store.read_governance()?,
-            store.read_ledger()?,
+            store.read_block_ledger()?,
             store.read_shielded()?,
             read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?,
         )
@@ -1270,6 +1293,21 @@ pub(super) fn vault_bridge_route_at_height(
         .transpose()?;
     let family = bucket.map_or(asset_id, |b| b.asset_id.as_str());
     let deny = |error: String| io::Error::new(io::ErrorKind::PermissionDenied, error);
+    let inactive = |reason: &str| {
+        deny(format!(
+            "{VAULT_BRIDGE_ROUTE_NOT_ACTIVATED}: vault bridge route not activated for asset {asset_id} at height {height}: {reason}"
+        ))
+    };
+    // Classify only absence and inactive windows. Ambiguous or invalid
+    // authorizations and mismatched backing remain verification errors.
+    let route_error = |error: String| match error.as_str() {
+        "vault bridge route authority is not activated"
+        | "vault bridge route authority is not active at this height"
+        | "vault bridge route has no active governed profile"
+        | "vault bridge route profile is not governed"
+        | "latest vault bridge route profile is expired" => inactive(&error),
+        _ => deny(error),
+    };
     let is_solana = bucket.is_some_and(|b| b.source_domain.starts_with("spl:"));
     let second = postfiat_types::solana_exit::second_release_active(
         &genesis.chain_id,
@@ -1280,9 +1318,13 @@ pub(super) fn vault_bridge_route_at_height(
         let released =
             postfiat_types::solana_exit::release_height(&genesis.chain_id, &genesis_hash(genesis));
         let (isolated, amendment) =
-            postfiat_types::solana_exit::active(governance, height).map_err(deny)?;
-        if released.is_none_or(|h| h > isolated.authorized_height)
-            || !bucket.is_some_and(|b| postfiat_types::solana_exit::matches_bucket(b, second))
+            postfiat_types::solana_exit::active(governance, height).map_err(|e| inactive(&e))?;
+        if amendment.chain_id != genesis.chain_id
+            || amendment.genesis_hash != genesis_hash(genesis)
+            || released.is_none_or(|h| h > isolated.authorized_height)
+            || !bucket.is_some_and(|b| {
+                postfiat_types::solana_exit::custody(&genesis.chain_id).matches(b, second)
+            })
         {
             return Err(deny("Solana source bucket has no active exit route".into()));
         }
@@ -1290,16 +1332,18 @@ pub(super) fn vault_bridge_route_at_height(
     } else if let Some(b) = bucket {
         let record = governance
             .authorized_vault_bridge_route_profile(family, &b.policy_hash)
-            .map_err(deny)?;
-        if record.profile.source_domain() != b.source_domain
-            || height < record.authorized_height
+            .map_err(route_error)?;
+        if record.profile.source_domain() != b.source_domain {
+            return Err(deny("Ethereum series route source domain mismatch".into()));
+        }
+        if height < record.authorized_height
             || height >= record.profile.expires_at_height
             || governance
                 .vault_bridge_route_authority_activation_height()
                 .is_none_or(|h| height < h)
         {
-            return Err(deny(
-                "Ethereum series has no authorized route at this height".into(),
+            return Err(inactive(
+                "Ethereum series has no authorized route at this height",
             ));
         }
         let amendment = governance
@@ -1311,7 +1355,7 @@ pub(super) fn vault_bridge_route_at_height(
     } else {
         let record = governance
             .active_vault_bridge_route_profile(family, height)
-            .map_err(deny)?;
+            .map_err(route_error)?;
         (
             record,
             governance
@@ -1446,12 +1490,14 @@ pub(super) fn vault_bridge_route_at_height(
             ledger
                 .vault_bridge_bucket_states
                 .iter()
-                .filter(|b| postfiat_types::solana_exit::matches_bucket(b, true))
+                .filter(|b| {
+                    postfiat_types::solana_exit::custody(&genesis.chain_id).matches(b, true)
+                })
                 .map(|b| b.bucket_id.clone())
                 .collect()
         }),
         decision_signatures: (is_solana && second)
-            .then(|| solana_exit_decision_signatures(governance))
+            .then(|| solana_exit_decision_signatures(genesis, governance))
             .transpose()?,
         schema: "postfiat.vault_bridge.route_report.v1".to_string(),
         chain_id: genesis.chain_id.clone(),
@@ -1473,6 +1519,7 @@ pub(super) fn vault_bridge_route_at_height(
 
 /// Signatures each Solana exit decision needs now under the second release.
 fn solana_exit_decision_signatures(
+    genesis: &Genesis,
     governance: &GovernanceState,
 ) -> io::Result<std::collections::BTreeMap<String, usize>> {
     use postfiat_types::solana_exit::{
@@ -1489,7 +1536,17 @@ fn solana_exit_decision_signatures(
         ("retire", RETIRE),
     ]
     .into_iter()
-    .map(|(name, kind)| (name.to_string(), required_quorum(kind, reopening, n, true)))
+    .map(|(name, kind)| {
+        let count = genesis
+            .validator_profile
+            .as_ref()
+            .filter(|_| genesis.chain_id == postfiat_types::solana_exit::TESTNET_CHAIN)
+            .map_or_else(
+                || required_quorum(kind, reopening, n, true),
+                |p| usize::from(p.governance_threshold),
+            );
+        (name.to_string(), count)
+    })
     .collect())
 }
 
@@ -1576,9 +1633,32 @@ pub fn navcoin_bridge_supply_status(
                         ),
                     )
                 })?;
-            let vault_safety_activation = match store.read_governance() {
-                Ok(governance) => governance.navcoin_vault_safety_v1_activation_height(),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            let (vault_safety_activation, strict_valuation_scale) = match store.read_governance() {
+                Ok(governance) => {
+                    let genesis = match store.read_genesis() {
+                        Ok(genesis) => Some(genesis),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(error),
+                    };
+                    let valuation_activation = genesis
+                        .as_ref()
+                        .and_then(|g| g.navcoin_valuation_scale_v1_activation_height)
+                        .or_else(|| governance.navcoin_valuation_scale_v1_activation_height());
+                    let strict_scale = match (valuation_activation, genesis.as_ref()) {
+                        (Some(activation), Some(genesis)) if activation > 0 => {
+                            match read_chain_tip_or_reconstruct_for_genesis(&store, genesis) {
+                                Ok(tip) => tip.height.saturating_add(1) >= activation,
+                                Err(_) => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    (
+                        governance.navcoin_vault_safety_v1_activation_height(),
+                        strict_scale,
+                    )
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (None, false),
                 Err(error) => return Err(error),
             };
             Ok(NavcoinBridgeSupplyReadReport {
@@ -1586,6 +1666,7 @@ pub fn navcoin_bridge_supply_status(
                     &ledger,
                     route,
                     vault_safety_activation,
+                    strict_valuation_scale,
                 )?,
                 spread_recipient: b23_route_spread_recipient(route),
                 funding_sequence: b23_route_funding_sequence(route),
@@ -1697,9 +1778,9 @@ fn pftl_uniswap_consensus_route_status_row(
         route_config_digest: route.route_config_digest.clone(),
         route_trust_class: route.route_trust_class.clone(),
         movement_model: "burn_mint".to_string(),
-        refund_model: if route.route_trust_class
-            == postfiat_bridge::ROUTE_TRUST_CLASS_BFT_CHECKPOINT
-        {
+        refund_model: if route.native_only() {
+            "no_export".to_string()
+        } else if route.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_BFT_CHECKPOINT {
             "checkpoint_verified".to_string()
         } else {
             "operator_attested_non_consumption".to_string()
@@ -1812,6 +1893,7 @@ fn pftl_uniswap_consensus_supply_status(
     ledger: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
     navcoin_vault_safety_v1_activation_height: Option<u64>,
+    strict_valuation_scale: bool,
 ) -> io::Result<PftlUniswapSupplyStatusReport> {
     route
         .validate()
@@ -1923,7 +2005,7 @@ fn pftl_uniswap_consensus_supply_status(
             .saturating_add(export_entitlement_atoms.unwrap_or_default())
     });
     let available_export_capacity_atoms = v2.map(|_| {
-        if route.paused || !route.live_value_enabled {
+        if route.native_only() || route.paused || !route.live_value_enabled {
             0
         } else {
             route
@@ -1950,13 +2032,20 @@ fn pftl_uniswap_consensus_supply_status(
                 ledger,
                 route,
                 state.primary_market_policy.max_order_atoms,
+                strict_valuation_scale,
             )
         })
         .transpose()?;
     let available_issue_atoms = v2.map(|state| {
         issue_capacity_remaining_atoms
             .unwrap_or_default()
-            .min(available_export_capacity_atoms.unwrap_or_default())
+            .min(
+                if route.native_only() && !route.paused && route.live_value_enabled {
+                    route.route_supply_cap_atoms
+                } else {
+                    available_export_capacity_atoms.unwrap_or_default()
+                },
+            )
             .min(state.primary_market_policy.max_order_atoms)
     });
     let available_redeem_atoms = v2.map(|state| {
@@ -1964,7 +2053,13 @@ fn pftl_uniswap_consensus_supply_status(
             .unwrap_or_default()
             .min(state.primary_market_policy.max_order_atoms)
             .min(route.pftl_spendable_supply_atoms)
-            .min(reserve_backed_nav_atoms.unwrap_or_default())
+            .min(
+                if route.native_only() && route.settlement_reserve_atoms > 0 {
+                    route.pftl_spendable_supply_atoms
+                } else {
+                    reserve_backed_nav_atoms.unwrap_or_default()
+                },
+            )
     });
     Ok(PftlUniswapSupplyStatusReport {
         source_settlement_custody: ledger
@@ -2020,6 +2115,7 @@ fn pftl_uniswap_consensus_supply_status(
         min_order_atoms: v2.map(|state| state.primary_market_policy.min_order_atoms),
         policy_valid_from_height: v2.map(|state| state.primary_market_policy.valid_from_height),
         policy_expires_at_height: v2.map(|state| state.primary_market_policy.expires_at_height),
+        native_price_valid_through: postfiat_execution::native_price_valid_through(ledger, route),
         max_nav_age_blocks: v2.map(|state| state.primary_market_policy.max_nav_age_blocks),
         pricing_nav_epoch: v2.map(|state| state.primary_market_policy.pricing_nav_epoch),
         pricing_reserve_packet_hash: v2.map(|state| {
@@ -2051,6 +2147,7 @@ fn pftl_uniswap_reserve_backed_nav_atoms(
     ledger: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
     maximum_atoms: u64,
+    strict_valuation_scale: bool,
 ) -> io::Result<u64> {
     let native_definition = ledger
         .asset_definition(&route.native_nav_asset_id)
@@ -2067,13 +2164,14 @@ fn pftl_uniswap_reserve_backed_nav_atoms(
             io::Error::new(io::ErrorKind::InvalidData, "missing settlement NAV state")
         })?;
     let required = |amount_atoms| {
-        required_vault_bridge_settlement_atoms(
+        required_vault_bridge_settlement_atoms_with_mode(
             amount_atoms,
             native_definition.precision,
             native_nav.nav_per_unit,
             &native_nav.valuation_unit,
             &settlement_nav.valuation_unit,
             settlement_definition.precision,
+            strict_valuation_scale,
         )
         .map_err(|(_, message)| io::Error::new(io::ErrorKind::InvalidData, message))
     };

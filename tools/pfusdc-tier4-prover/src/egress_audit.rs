@@ -62,6 +62,15 @@ pub fn audit(args: EgressAuditArgs) -> Result<()> {
         mutate_scalar(value, "/committee/0/public_key_hex")
     });
     reject_case!("bad_mldsa_signature_or_context", |value| {
+        if let Some(set) = value.pointer_mut(COMPACT_PRECOMMIT) {
+            return edit_compact_precommit(set, |records| {
+                records
+                    .first_mut()
+                    .ok_or_else(|| anyhow!("empty precommit QC"))?
+                    .signature[0] ^= 1;
+                Ok(())
+            });
+        }
         mutate_scalar(
             value,
             "/block/header/consensus_v2_commit/precommit_qc/votes/0/signature/signature_hex",
@@ -191,11 +200,37 @@ fn activation_after_block(value: &mut Value) -> Result<()> {
     )
 }
 
+const COMPACT_PRECOMMIT: &str = "/block/header/consensus_v2_commit/precommit_qc/vote_set";
+
+fn edit_compact_precommit(
+    value: &mut Value,
+    edit: impl FnOnce(&mut Vec<postfiat_types::compact_vote::CompactVote>) -> Result<()>,
+) -> Result<()> {
+    let mut set = postfiat_types::compact_vote::CompactVoteSet::from_base64(
+        value
+            .as_str()
+            .ok_or_else(|| anyhow!("expected base64 precommit QC"))?,
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    edit(&mut set.votes)?;
+    *value = Value::String(set.to_base64().map_err(|e| anyhow!("{e}"))?);
+    Ok(())
+}
+
 fn under_quorum(value: &mut Value) -> Result<()> {
     let quorum = value
         .pointer("/block/header/consensus_v2_commit/precommit_qc/quorum")
         .and_then(Value::as_u64)
         .ok_or_else(|| anyhow!("missing precommit quorum"))? as usize;
+    if let Some(set) = value.pointer_mut(COMPACT_PRECOMMIT) {
+        return edit_compact_precommit(set, |records| {
+            if quorum == 0 || records.len() < quorum {
+                bail!("base precommit below quorum");
+            }
+            records.truncate(quorum - 1);
+            Ok(())
+        });
+    }
     let votes = pointer_mut(
         value,
         "/block/header/consensus_v2_commit/precommit_qc/votes",

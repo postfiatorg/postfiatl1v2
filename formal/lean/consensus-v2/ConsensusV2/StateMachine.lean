@@ -172,18 +172,17 @@ def verifyTimeoutVote (c : Committee) (graph : QcGraph) (vote : TimeoutVote) : E
       throw "consensus v2 timeout high QC target mismatch"
     pure ()
 
-/-- The per-vote loop of `verify_consensus_v2_timeout_certificate`. -/
+/-- Common safety checks for both encodings. The bounded receiver need not
+    resolve losing reports. We abstract their shape checks away and retain
+    elected QC resolution in verifyProposal. Aggregators use verifyTimeoutVote. -/
 def checkTimeoutVotes (c : Committee) (graph : QcGraph) (tc : TimeoutCertificate) :
     List TimeoutVote → Except String Unit
   | [] => .ok ()
   | v :: rest =>
-    match verifyTimeoutVote c graph v with
-    | .error e => .error e
-    | .ok () =>
-      if v.round != tc.round || v.phase != tc.phase then
-        .error "consensus v2 TC vote target mismatch"
-      else
-        checkTimeoutVotes c graph tc rest
+    if v.validator ∉ c.validators ∨ v.round ≠ tc.round ∨ v.phase ≠ tc.phase then
+      .error "consensus v2 TC vote target mismatch"
+    else
+      checkTimeoutVotes c graph tc rest
 
 /-- Model of `verify_consensus_v2_timeout_certificate` from the merge activation height on
     (`ConsensusV2TimeoutQcRule::MergeSameBlock`). Every protocol-level theorem in this package
@@ -274,16 +273,20 @@ def validateSafetyState (s : SafetyState) : Except String Unit :=
   else
     .ok ()
 
-/-- Models `require_consensus_v2_monotone_round` (`consensus_v2.rs`):
-    rejects iff ANY persisted round is STRICTLY GREATER than `round`. -/
-def requireMonotoneRound (s : SafetyState) (round : Round) : Except String Unit :=
-  let regresses (opt : Option Round) : Bool :=
-    match opt with
-    | none => false
-    | some r => decide (round < r)
-  if regresses s.highestPrepareRound
-      || regresses s.highestPrecommitRound
-      || regresses s.highestTimeoutRound then
+/-- Rust ConsensusV2SigningPhase includes the terminal timeout in each round. -/
+inductive SigningPhase where
+  | prepare | precommit | timeout
+  deriving DecidableEq
+
+/-- Durable phase order permits equal rounds only for forward steps. -/
+def requireMonotoneRound (s : SafetyState) (round : Round) (phase : SigningPhase) :
+    Except String Unit :=
+  let prep := s.highestPrepareRound.any fun r =>
+    if phase = .prepare then decide (round ≤ r) else decide (round < r)
+  let pc := s.highestPrecommitRound.any fun r =>
+    if phase = .timeout then decide (round < r) else decide (round ≤ r)
+  let timedOut := s.highestTimeoutRound.any fun r => decide (round ≤ r)
+  if prep || pc || timedOut then
     .error "consensus v2 signing would regress the durable cross-phase round"
   else
     .ok ()
@@ -294,18 +297,27 @@ def updateHighQc (cur : Option QcRef) (ref : QcRef) : Option QcRef :=
   | none => some ref
   | some c => if qcRankLt c ref then some ref else some c
 
-/-- Models `authorize_consensus_v2_timeout_vote` (`consensus_v2.rs`). -/
+/-- Safety floor used in the proof. Rust additionally requires the report
+    to cover the highest known QC and checks block equality at equal rank. -/
+def reportsPrecommit (s : SafetyState) (hq : Option QcRef) : Bool :=
+  match s.highestPrecommitRound, hq with
+  | none, _ => true
+  | some _, none => false
+  | some r, some q => decide (r ≤ q.round)
+
 def authorizeTimeoutVote (s : SafetyState) (graph : QcGraph) (round : Round)
     (highQc? : Option QcRef) : Except String SafetyState :=
   match validateSafetyState s with
   | .error e => .error e
   | .ok () =>
-    if round.height != s.currentHeight then
+    if !reportsPrecommit s highQc? then
+      .error "consensus v2 timeout omits or regresses durable QC"
+    else if round.height != s.currentHeight then
       .error "consensus v2 timeout vote would violate durable round monotonicity"
     else if s.highestTimeoutRound.any (fun highest => decide (round ≤ highest)) then
       .error "consensus v2 timeout vote would violate durable round monotonicity"
     else
-      match requireMonotoneRound s round with
+      match requireMonotoneRound s round .timeout with
       | .error e => .error e
       | .ok () =>
         match highQc? with
@@ -325,8 +337,17 @@ def authorizeTimeoutVote (s : SafetyState) (graph : QcGraph) (round : Round)
                 highQc := updateHighQc s.highQc ref
               }
 
+/-- Only applied after verifyProposal has authenticated the TC and its maximum. -/
+def excludesCommit (verified : Option TimeoutCertificate) (lock : QcRef) : Bool :=
+  match verified with
+  | none => false
+  | some tc =>
+    tc.round.height == lock.round.height && decide (lock.round ≤ tc.round) &&
+      (match tc.highQc with | none => true | some q => decide (q.round < lock.round))
+
 /-- Models `apply_consensus_v2_prepare_vote_to_safety` (`consensus_v2.rs`). -/
-def applyPrepareVote (s : SafetyState) (proposal : Proposal) : Except String SafetyState :=
+def applyPrepareVote (s : SafetyState) (proposal : Proposal)
+    (verified : Option TimeoutCertificate := none) : Except String SafetyState :=
   match validateSafetyState s with
   | .error e => .error e
   | .ok () =>
@@ -335,7 +356,7 @@ def applyPrepareVote (s : SafetyState) (proposal : Proposal) : Except String Saf
     else if s.highestPrepareRound.any (fun r => decide (proposal.round ≤ r)) then
       .error "consensus v2 prepare vote would violate durable round monotonicity"
     else
-      match requireMonotoneRound s proposal.round with
+      match requireMonotoneRound s proposal.round .prepare with
       | .error e => .error e
       | .ok () =>
         let lockOk : Bool :=
@@ -346,7 +367,7 @@ def applyPrepareVote (s : SafetyState) (proposal : Proposal) : Except String Saf
               | none => false
               | some vqc =>
                 decide (locked.round < vqc.round) && (vqc.phase == .prepare) && (vqc.block == proposal.block)
-            (proposal.block == locked.block) || unlocks
+            (proposal.block == locked.block) || unlocks || excludesCommit verified locked
         if !lockOk then
           .error "consensus v2 prepare vote conflicts with durable lock"
         else
@@ -363,7 +384,7 @@ def authorizePrepareVote (s : SafetyState) (c : Committee) (graph : QcGraph)
     (proposal : Proposal) (tc? : Option TimeoutCertificate) : Except String SafetyState :=
   match verifyProposal c graph proposal tc? with
   | .error e => .error e
-  | .ok () => applyPrepareVote s proposal
+  | .ok () => applyPrepareVote s proposal tc?
 
 /-- Models `apply_consensus_v2_precommit_vote_to_safety` (`consensus_v2.rs`). -/
 def applyPrecommitVote (s : SafetyState) (prepareQc : QC) : Except String SafetyState :=
@@ -377,7 +398,7 @@ def applyPrecommitVote (s : SafetyState) (prepareQc : QC) : Except String Safety
     else if s.highestPrecommitRound.any (fun r => decide (prepareQc.round ≤ r)) then
       .error "consensus v2 precommit vote is not authorized by a newer non-nil prepare QC"
     else
-      match requireMonotoneRound s prepareQc.round with
+      match requireMonotoneRound s prepareQc.round .precommit with
       | .error e => .error e
       | .ok () =>
         match prepareQc.toRef? with
@@ -404,22 +425,6 @@ def authorizePrecommitVote (s : SafetyState) (c : Committee) (prepareQc : QC) :
   match verifyQC c prepareQc with
   | .error e => .error e
   | .ok () => applyPrecommitVote s prepareQc
-
-/-- Strict-timeout variant of `applyPrecommitVote`: rejects signing `Precommit` at a round
-    that this validator has already timed out (`highestTimeoutRound ≥ round`). -/
-def applyPrecommitVoteStrict (s : SafetyState) (prepareQc : QC) : Except String SafetyState :=
-  if s.highestTimeoutRound.any (fun r => decide (prepareQc.round ≤ r)) then
-    .error "consensus v2 precommit rejected after timeout at same or higher round"
-  else
-    applyPrecommitVote s prepareQc
-
-/-- Strict-timeout variant of `applyPrepareVote`: rejects signing `Prepare` at a round
-    that this validator has already timed out (`highestTimeoutRound ≥ round`). -/
-def applyPrepareVoteStrict (s : SafetyState) (proposal : Proposal) : Except String SafetyState :=
-  if s.highestTimeoutRound.any (fun r => decide (proposal.round ≤ r)) then
-    .error "consensus v2 prepare rejected after timeout at same or higher round"
-  else
-    applyPrepareVote s proposal
 
 /-- Models `consensus_v2_commit_from_precommit_qc` (`consensus_v2.rs`). -/
 def commitFromPrecommitQC (c : Committee) (qc : QC) : Except String BlockId := do

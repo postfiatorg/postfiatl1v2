@@ -119,9 +119,22 @@ fn vault_bridge_shell_env_value(value: &str) -> io::Result<String> {
     Ok(format!("'{}'", value.replace('\'', "'\\''")))
 }
 
+// This offline CLI prepares new transactions only. Consensus replay uses
+// the governed inclusion height and never calls these builders.
+fn ensure_supported_ingress(kind: &str, chain_id: u64) -> io::Result<()> {
+    if postfiat_types::is_arbitrum_bridge(kind, chain_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Arbitrum bridge ingress is retired",
+        ));
+    }
+    Ok(())
+}
+
 pub fn vault_bridge_bootstrap_bundle(
     options: VaultBridgeBootstrapBundleOptions,
 ) -> io::Result<VaultBridgeBootstrapBundleReport> {
+    ensure_supported_ingress(&options.verifier_kind, options.source_chain_id)?;
     if options.source_chain_id == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -381,6 +394,7 @@ pub fn vault_bridge_bootstrap_bundle(
 pub fn vault_bridge_deposit_intent(
     options: VaultBridgeDepositIntentOptions,
 ) -> io::Result<VaultBridgeDepositIntentReport> {
+    ensure_supported_ingress("", options.source_chain_id)?;
     if options.source_chain_id == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -512,6 +526,10 @@ pub fn vault_bridge_deposit_plan(
     let log = vault_bridge_deposit_plan_log_input(&options)?;
     let mut evidence = parse_vault_bridge_vault_deposit_log(&log)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    ensure_supported_ingress(
+        options.source_proof_kind.as_deref().unwrap_or_default(),
+        evidence.source_chain_id,
+    )?;
     validate_vault_bridge_deposit_filters(
         &evidence,
         options.vault_address.as_deref(),
@@ -550,88 +568,10 @@ pub fn vault_bridge_deposit_plan(
         }
         (String::new(), String::new())
     } else if source_proof_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16 {
-        if !source_proof_bytes.is_empty() || !source_public_values.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "legacy sp1-groth16 bridge route accepts commitments only, not proof files",
-            ));
-        }
-        let public_values_hash = if provided_source_public_values_hash.is_empty() {
-            computed_source_public_values_hash.clone()
-        } else if provided_source_public_values_hash != computed_source_public_values_hash {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--source-public-values-hash does not match the vault log evidence",
-            ));
-        } else {
-            provided_source_public_values_hash
-        };
-        (provided_source_proof_hash, public_values_hash)
-    } else if source_proof_kind == NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1 {
-        if source_proof_bytes.is_empty() || source_public_values.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "proof-native bridge route requires --source-proof-file and --source-public-values-file",
-            ));
-        }
-        let computed_proof_hash = postfiat_types::pfusdc_ingress_proof_hash_v1(&source_proof_bytes);
-        let computed_public_values_hash =
-            postfiat_types::pfusdc_ingress_public_values_hash_v1(&source_public_values);
-        if !provided_source_proof_hash.is_empty()
-            && provided_source_proof_hash != computed_proof_hash
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--source-proof-hash does not match --source-proof-file",
-            ));
-        }
-        if !provided_source_public_values_hash.is_empty()
-            && provided_source_public_values_hash != computed_public_values_hash
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--source-public-values-hash does not match --source-public-values-file",
-            ));
-        }
-        let public_values = postfiat_types::PfUsdcIngressPublicValuesV3::from_canonical_bytes(
-            &source_public_values,
-        )
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        if public_values.route_profile_hash != options.policy_hash
-            || public_values.arbitrum_chain_id != evidence.source_chain_id
-            || public_values.vault_address != evidence.vault_address
-            || public_values.token_address != evidence.token_address
-            || public_values.depositor != evidence.depositor
-            || public_values.pftl_recipient != evidence.pftl_recipient
-            || public_values.pftl_recipient_hash != evidence.pftl_recipient_hash
-            || public_values.amount_atoms != evidence.amount_atoms
-            || public_values.nonce != evidence.nonce
-            || public_values.route_binding != evidence.route_binding
-            || public_values.deposit_id != evidence.deposit_id
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "proof-native public values do not match the canonical vault deposit receipt",
-            ));
-        }
-        // Tier-4 execution consumes proof-authenticated Nitro assertion/outbox
-        // coordinates. The receipt coordinates above are host lookup inputs
-        // only and must not replace the coordinates committed by the guest.
-        evidence.block_hash = public_values.assertion_l2_block_hash;
-        evidence.tx_hash = public_values.output_item_hash;
-        evidence.log_index = public_values.output_index;
-        evidence
-            .validate()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        evidence_root = vault_bridge_deposit_evidence_root(&evidence)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if evidence_root != public_values.evidence_root {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "proof-native public values commit a different vault deposit evidence root",
-            ));
-        }
-        (computed_proof_hash, computed_public_values_hash)
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "commitment-only sp1-groth16 deposits are unsupported; use the route's finality proof kind",
+        ));
     } else if source_proof_kind == SOURCE_PROOF_KIND_SP1_ETHEREUM_FINALITY_V1 {
         if source_proof_bytes.is_empty() || source_public_values.is_empty() {
             return Err(io::Error::new(
@@ -674,62 +614,6 @@ pub fn vault_bridge_deposit_plan(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Ethereum-finality public values commit a different vault deposit evidence root",
-            ));
-        }
-        (computed_proof_hash, computed_public_values_hash)
-    } else if source_proof_kind == NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1 {
-        if source_proof_bytes.is_empty() || source_public_values.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bonded proof-native route requires proof and public-values files",
-            ));
-        }
-        let computed_proof_hash = postfiat_types::pfusdc_ingress_proof_hash_v1(&source_proof_bytes);
-        let computed_public_values_hash =
-            postfiat_types::pfusdc_ingress_public_values_hash_v1(&source_public_values);
-        if (!provided_source_proof_hash.is_empty()
-            && provided_source_proof_hash != computed_proof_hash)
-            || (!provided_source_public_values_hash.is_empty()
-                && provided_source_public_values_hash != computed_public_values_hash)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bonded proof/public-values file commitment mismatch",
-            ));
-        }
-        let public_values =
-            postfiat_types::PfUsdcBondedIngressPublicValuesV1::from_canonical_bytes(
-                &source_public_values,
-            )
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        if public_values.route_profile_hash != options.policy_hash
-            || public_values.arbitrum_chain_id != evidence.source_chain_id
-            || public_values.vault_address != evidence.vault_address
-            || public_values.token_address != evidence.token_address
-            || public_values.depositor != evidence.depositor
-            || public_values.pftl_recipient != evidence.pftl_recipient
-            || public_values.pftl_recipient_hash != evidence.pftl_recipient_hash
-            || public_values.amount_atoms != evidence.amount_atoms
-            || public_values.deposit_nonce != evidence.nonce
-            || public_values.route_binding != evidence.route_binding
-            || public_values.deposit_id != evidence.deposit_id
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bonded public values do not match the canonical vault deposit receipt",
-            ));
-        }
-        // The bonded proof authorizes the deposit from the unique storage
-        // record and exposes the authenticated assertion coordinates in its
-        // public values.  Keep the receipt coordinates solely as the original
-        // witness/debug metadata committed by `evidence_root`; replacing them
-        // with assertion coordinates would create a different root than the
-        // guest proved.  Replay protection is independently global on
-        // (chain, vault, deposit_id), never on these receipt coordinates.
-        if evidence_root != public_values.evidence_root {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bonded public values commit a different evidence root",
             ));
         }
         (computed_proof_hash, computed_public_values_hash)
@@ -1616,6 +1500,13 @@ pub fn vault_bridge_deposit_relay_rpc_bundle(
 pub fn vault_bridge_burn_to_redeem_bundle(
     options: VaultBridgeBurnToRedeemBundleOptions,
 ) -> io::Result<VaultBridgeBurnToRedeemBundleReport> {
+    vault_bridge_burn_to_redeem_bundle_with_venue(options, None)
+}
+
+pub fn vault_bridge_burn_to_redeem_bundle_with_venue(
+    options: VaultBridgeBurnToRedeemBundleOptions,
+    venue_file: Option<PathBuf>,
+) -> io::Result<VaultBridgeBurnToRedeemBundleReport> {
     if options.amount_atoms == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1713,6 +1604,10 @@ pub fn vault_bridge_burn_to_redeem_bundle(
         .unwrap_or_else(|| nav_asset.finalized_reserve_packet_hash.clone());
     let operation =
         AssetTransactionOperation::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: venue_file
+                .as_deref()
+                .map(|path| read_json_file(path, "venue admission"))
+                .transpose()?,
             owner: options.owner.clone(),
             issuer: issuer.clone(),
             asset_id: options.asset_id.clone(),
@@ -1722,6 +1617,13 @@ pub fn vault_bridge_burn_to_redeem_bundle(
             reserve_packet_hash: reserve_packet_hash.clone(),
             destination_ref: options.destination_ref.clone(),
         });
+    if let AssetTransactionOperation::VaultBridgeBurnToRedeem(ref burn) = operation {
+        let code = ledger
+            .asset_definition(&options.asset_id)
+            .map_or("", |asset| asset.code.as_str());
+        postfiat_execution::shielded_funding::check_burn(&genesis, code, burn, next_height)
+            .map_err(invalid_data)?;
+    }
     operation
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -3591,18 +3493,18 @@ fn replay_vault_bridge_reserve_bundle_data(
         .asset_definitions
         .push(bundle.asset_definition.clone());
     ledger.nav_assets.push(bundle.nav_asset.clone());
-    ledger.trustlines = bundle.trustlines.clone();
-    ledger.escrows = bundle.escrows.clone();
-    ledger.offers = bundle.offers.clone();
-    ledger.fast_lane_reserves = bundle.fast_lane_reserves.clone();
-    ledger.pftl_uniswap_routes = bundle.pftl_uniswap_routes.clone();
+    ledger.trustlines = postfiat_types::ledger_vec(bundle.trustlines.clone());
+    ledger.escrows = postfiat_types::ledger_vec(bundle.escrows.clone());
+    ledger.offers = bundle.offers.clone().into();
+    ledger.fast_lane_reserves = postfiat_types::ledger_vec(bundle.fast_lane_reserves.clone());
+    ledger.pftl_uniswap_routes = postfiat_types::ledger_vec(bundle.pftl_uniswap_routes.clone());
     ledger
         .nav_reserve_packets
         .push(bundle.reserve_packet.clone());
-    ledger.vault_bridge_bucket_states = bundle.buckets.clone();
-    ledger.vault_bridge_receipts = bundle.receipts.clone();
-    ledger.vault_bridge_allocations = bundle.allocations.clone();
-    ledger.vault_bridge_redemptions = bundle.redemptions.clone();
+    ledger.vault_bridge_bucket_states = postfiat_types::ledger_vec(bundle.buckets.clone());
+    ledger.vault_bridge_receipts = postfiat_types::ledger_vec(bundle.receipts.clone());
+    ledger.vault_bridge_allocations = postfiat_types::ledger_vec(bundle.allocations.clone());
+    ledger.vault_bridge_redemptions = postfiat_types::ledger_vec(bundle.redemptions.clone());
     ledger.validate_asset_state(&bundle.chain_id)?;
     let mut shielded = ShieldedState::empty();
     if !bundle.asset_orchard_balances.is_empty() {
@@ -4042,6 +3944,16 @@ mod tests {
             proposer: None,
             expires_at_height: Some(1776),
             bundle_dir: None,
+        }
+    }
+
+    #[test]
+    fn arbitrum_deposit_intents_are_retired() {
+        for chain_id in [42_161, 421_614] {
+            let mut options = fire_intent_options();
+            options.source_chain_id = chain_id;
+            let error = vault_bridge_deposit_intent(options).unwrap_err();
+            assert_eq!(error.to_string(), "Arbitrum bridge ingress is retired");
         }
     }
 

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createRequire } from 'node:module';
 
+import { legacyBlob } from '../../../wallet-extension/lib/vault-test-cases.mjs';
 import { chromium } from 'playwright';
 
 // Reuse the ws build already installed for wallet-proxy (no new dependency).
@@ -26,12 +27,13 @@ const DIST_ROOT = join(WALLET_ROOT, 'dist');
 // 'postfiat-wan-devnet-2'); the real browser signer refuses any quote whose
 // chain_id differs from the wallet backup, so the mock must speak that chain.
 const CHAIN_ID = 'postfiat-wan-devnet-2';
-const GENESIS_HASH = 'f6'.repeat(48);
+import { GENESIS_HASH } from './utils.js';
 const PFUSDC_ASSET_ID = '02c46a36eb0da3516b4d8affea8f4028ad3f36825a3e8f0e009ea9dbbbcfb3c233f6830bd5221fe2717fb6a1a7005d7b';
 const A666_ASSET_ID = '521c6c630bb48d4a37ab4a7bd4900dd2caa2d9e99499e452da3c7ce75b3d74b62d20e18555642bec32174498cbee5e2c';
 const PFUSDC_ISSUER = `pf${'22'.repeat(20)}`;
 const A666_ISSUER = `pf${'33'.repeat(20)}`;
-const TRUST_TX_ID = 'tx-trust-set-finalized-1';
+import * as wasm from '../wasm/postfiat_wallet_wasm.js';
+wasm.initSync({ module: await readFile(new URL('../wasm/postfiat_wallet_wasm_bg.wasm', import.meta.url)) });
 
 async function listen(server) {
   await new Promise((resolveListen, reject) => {
@@ -131,7 +133,9 @@ function rpcResult(method, params, captures) {
     return { schema: 'postfiat-pftl-uniswap-routes-status-v2', route_count: 0, routes: [] };
   }
   if (method === 'account') return { balance: 0, sequence: 0, public_key_hex: null };
-  if (method === 'account_assets') return { assets: [] };
+  if (method === 'account_assets') return { assets: [{
+    asset_id: 'ab'.repeat(48), issuer: PFUSDC_ISSUER, code: 'CENTS', precision: 2, balance: 12345,
+  }] };
   if (method === 'owned_objects') return { objects: [] };
   if (method === 'account_tx') return [];
   if (method === 'asset_info') {
@@ -146,6 +150,23 @@ function rpcResult(method, params, captures) {
       found: false,
       asset: null,
     };
+  }
+  if (method === 'transfer_fee_quote') {
+    return {
+      chain_id: CHAIN_ID, genesis_hash: GENESIS_HASH, protocol_version: 1,
+      from: params.from, to: params.to, amount: params.amount, minimum_fee: 7, sequence: 1,
+      sequence_source: 'account', sender_balance: 2_000_000, sender_sequence: 0,
+      mempool_pending_for_sender: 0, recipient_exists: true, will_create_recipient_account: false,
+      base_transfer_fee: 7, state_expansion_fee: 0, account_reserve: 10,
+      transfer_account_creation_fee: 10, transfer_fee_byte_quantum: 512,
+      transfer_fee_per_quantum: 1, transfer_weight_bytes: 256,
+      sender_meets_reserve_after_transfer: true, recipient_meets_reserve_after_transfer: true,
+    };
+  }
+  if (method === 'mempool_submit_signed_transfer_finality') {
+    captures.nativeSubmission = params.signed_transfer_json;
+    const tx_id = wasm.wallet_transaction_id('transfer', captures.nativeSubmission);
+    return { tx_id, finality: { receipt: { accepted: true, code: 'accepted', tx_id } } };
   }
   if (method === 'asset_fee_quote') {
     const operation = JSON.parse(String(params?.operation_json || '{}'));
@@ -164,7 +185,8 @@ function rpcResult(method, params, captures) {
   }
   if (method === 'mempool_submit_signed_asset_transaction_finality') {
     captures.submissions.push(String(params?.signed_asset_transaction_json || ''));
-    return { tx_id: TRUST_TX_ID, finality: { confirmed: true, tx_id: TRUST_TX_ID } };
+    const tx_id = wasm.wallet_transaction_id('asset', captures.submissions.at(-1));
+    return { tx_id, finality: { receipt: { accepted: true, code: 'accepted', tx_id } } };
   }
   return {};
 }
@@ -198,7 +220,7 @@ async function startRpcFixture(captures) {
   return { server, port };
 }
 
-function startProxy({ port, rpcPort, residentPort, token }) {
+function startProxy({ port, rpcPort, residentPort, token, outboxPath }) {
   const output = [];
   const child = spawn(process.execPath, ['server.js'], {
     cwd: PROXY_ROOT,
@@ -220,6 +242,7 @@ function startProxy({ port, rpcPort, residentPort, token }) {
       NAVSWAP_IDEMPOTENCY_STORE_PATH: 'off',
       PFTL_PRIVATE_SWAP_URL: `http://127.0.0.1:${residentPort}`,
       PFTL_PRIVATE_SWAP_TIMEOUT_MS: '5000',
+      FASTPAY_CERTIFICATE_OUTBOX_PATH: outboxPath,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -253,7 +276,7 @@ async function createWallet(page, passphrase) {
   await page.getByRole('button', { name: 'Create a new wallet', exact: true }).click();
   await page.locator('.pf-seed-display').waitFor();
   const seed = (await page.locator('.pf-seed-display').textContent() || '').trim();
-  assert.match(seed, /^[0-9a-f]{64}$/, 'production wallet generated a local seed');
+  assert.match(seed, /^pfseed1-[0-9a-f]{64}-[0-9a-f]{16}$/, 'production wallet generated a local seed');
   await page.locator('.pf-checkbox input').check();
   await page.locator('input[placeholder="Encryption passphrase (min 10 chars)"]').fill(passphrase);
   await page.locator('input[placeholder="Confirm passphrase"]').fill(passphrase);
@@ -261,7 +284,7 @@ async function createWallet(page, passphrase) {
   await page.locator('.pf-shell').waitFor();
   const address = await walletAddressFromIndexedDb(page);
   assert.match(address, /^pf[0-9a-f]{40}$/, 'production wallet persisted its browser-controlled address');
-  return { seed, address };
+  return { seed: seed.split("-")[1], address };
 }
 
 function assertNoSensitiveMaterial(label, content, values) {
@@ -270,8 +293,9 @@ function assertNoSensitiveMaterial(label, content, values) {
   }
 }
 
-async function assertSequencedQuoteThroughProxy(port, operation) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+async function assertSequencedQuoteThroughProxy(port, origin, operation) {
+  // Match the browser upgrade while keeping the public fee quote anonymous.
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin });
   try {
     await new Promise((resolveOpen, rejectOpen) => {
       ws.once('open', resolveOpen);
@@ -308,7 +332,7 @@ async function assertSequencedQuoteThroughProxy(port, operation) {
   }
 }
 
-test('fresh self-custody wallet adds pfUSDC with a holder-signed trust_set', {
+test('fresh self-custody wallet adds a trustline and sends a two-decimal issued asset', {
   timeout: 120_000,
 }, async () => {
   await readFile(join(DIST_ROOT, 'index.html'), 'utf8');
@@ -328,13 +352,19 @@ test('fresh self-custody wallet adds pfUSDC with a holder-signed trust_set', {
     const residentPort = await reservePort();
     const proxyPort = await reservePort();
     const origin = `http://127.0.0.1:${proxyPort}`;
-    proxy = startProxy({ port: proxyPort, rpcPort: rpcFixture.port, residentPort, token });
+    proxy = startProxy({
+      port: proxyPort,
+      rpcPort: rpcFixture.port,
+      residentPort,
+      token,
+      outboxPath: join(tempRoot, 'fastpay-certificate-outbox.json'),
+    });
     await waitForHttp(`${origin}/healthz`, proxy.child, proxy.output);
 
     // Fixture self-assertion through the proxy before any browser launch: the
     // sequenced quote contract must reach the wallet intact, and this fails
     // here instead of inside the browser flow if the proxy contract drifts.
-    await assertSequencedQuoteThroughProxy(proxyPort, {
+    await assertSequencedQuoteThroughProxy(proxyPort, origin, {
       operation: 'trust_set',
       account: `pf${'44'.repeat(20)}`,
       issuer: PFUSDC_ISSUER,
@@ -378,6 +408,11 @@ test('fresh self-custody wallet adds pfUSDC with a holder-signed trust_set', {
     await idInput.fill(PFUSDC_ASSET_ID);
     await limitInput.fill('1000000');
     assert.equal(await addButton.isDisabled(), false, 'valid id and limit enable the control');
+    page.once('dialog', async dialog => {
+      assert.match(dialog.message(), /trust_set/);
+      assert.match(dialog.message(), /Fee: [0-9]+ PFT atoms/);
+      await dialog.accept();
+    });
     await addButton.click();
     try {
       await page.locator('.pf-success').filter({ hasText: 'Trustline accepted' }).waitFor();
@@ -415,11 +450,128 @@ test('fresh self-custody wallet adds pfUSDC with a holder-signed trust_set', {
     await idInput.fill(A666_ASSET_ID);
     await limitInput.fill('5');
     assert.equal(await addButton.isDisabled(), false);
+    page.once('dialog', async dialog => {
+      assert.match(dialog.message(), /trust_set/);
+      assert.match(dialog.message(), /Fee: [0-9]+ PFT atoms/);
+      await dialog.accept();
+    });
     await addButton.click();
     await page.locator('.pf-error').filter({ hasText: 'Insufficient balance' }).waitFor();
     assert.equal(await page.locator('.pf-success').count(), 0, 'no finalized success is shown for the refused operation');
     assert.equal(captures.quotes.length, 2, 'reserve-insufficient quote still reached the boundary');
     assert.equal(captures.submissions.length, 1, 'reserve-insufficient operation was never submitted');
+
+    await page.getByRole('button', { name: 'Issued asset', exact: true }).click();
+    await page.locator('select').filter({ has: page.getByText('Select asset…') }).selectOption('ab'.repeat(48));
+    await page.getByPlaceholder('0', { exact: true }).fill('1.23');
+    await page.getByPlaceholder('pf…', { exact: true }).fill(A666_ISSUER);
+    await page.getByRole('button', { name: 'Review send' }).click();
+    await page.getByRole('button', { name: 'Confirm and Sign' }).waitFor();
+    const op = captures.quotes.at(-1).operation;
+    assert.equal(op.amount, 123, 'W4 quote uses the selected precision');
+    await page.getByRole('button', { name: 'Confirm and Sign' }).click();
+    await page.getByText(/Transaction accepted/).waitFor();
+    assert.equal(captures.quotes.length, 3, 'issued Confirm reuses the reviewed quote');
+    const payment = JSON.parse(captures.submissions.at(-1)).unsigned;
+    assert.equal(payment.operation, 'issued_payment');
+    assert.equal(payment.amount, 123);
+    assert.equal(payment.to, A666_ISSUER);
+
+    await page.getByRole('button', { name: 'PFT', exact: true }).click();
+    const amountInput = page.getByPlaceholder('0', { exact: true });
+    await amountInput.fill('1,23');
+    await page.getByPlaceholder('pf…', { exact: true }).fill(A666_ISSUER);
+    await page.getByRole('button', { name: 'Review send' }).click();
+    assert.equal(await amountInput.inputValue(), '1,23');
+    await page.getByText(/Use a period for decimals/).waitFor();
+    await amountInput.fill('01.000001');
+    await page.getByRole('button', { name: 'Review send' }).click();
+    await page.getByText('1.000001 PFT', { exact: true }).waitFor();
+    await page.getByText('0.000007 PFT', { exact: true }).waitFor();
+    // The production screen limits signing to one attempt per three seconds.
+    await page.waitForTimeout(3100);
+    await page.getByRole('button', { name: 'Confirm and Sign' }).click();
+    await page.getByText(/Transaction accepted/).waitFor();
+    assert.equal(captures.methods.filter(m => m === 'transfer_fee_quote').length, 1);
+    const native = JSON.parse(captures.nativeSubmission).unsigned;
+    assert.deepEqual([native.to, native.amount, native.fee], [A666_ISSUER, 1_000_001, 7]);
+
+    // Import into an occupied browser profile. Preserve its vault on a bad file.
+    const readVault = () => page.evaluate(async () => {
+      const db = await new Promise(resolve => {
+        const open = indexedDB.open('postfiat-wallet');
+        open.onsuccess = () => resolve(open.result);
+      });
+      const row = await new Promise(resolve => {
+        const read = db.transaction('vaults').objectStore('vaults').get('default');
+        read.onsuccess = () => resolve(read.result);
+      });
+      db.close();
+      return { vault: row.vault, metadata: row.metadata };
+    });
+    const file = await readVault();
+    assert.equal(file.vault.kdf, 'argon2id');
+    const original = file.metadata.address;
+    const importFile = async (metadata, vault = file.vault) => {
+      await page.locator('.pf-sidebar .pf-nav').filter({ hasText: 'Settings' }).click();
+      page.once('dialog', dialog => dialog.accept());
+      await page.locator('input[type=file]').setInputFiles({
+        name: 'fixture.json', mimeType: 'application/json',
+        buffer: Buffer.from(JSON.stringify({ vault, metadata })),
+      });
+      await page.getByRole('button', { name: 'Unlock', exact: true }).waitFor();
+      await page.getByPlaceholder('Passphrase', { exact: true }).fill(passphrase);
+      await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+    };
+    await importFile({ ...file.metadata, address: A666_ISSUER });
+    await page.getByText(/Address mismatch/).waitFor();
+    assert.equal(await walletAddressFromIndexedDb(page), original, 'invalid import preserves the vault');
+    await page.reload();
+    await page.getByPlaceholder('Passphrase', { exact: true }).fill(passphrase);
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+    const legacy = 'postfiat-wan-devnet';
+    const legacyAddress = wasm.wallet_address_from_seed(legacy, seed, 0);
+    await importFile({ ...file.metadata, chain_id: legacy, address: legacyAddress },
+      legacyBlob(seed, passphrase, 310000));
+    await page.locator('.pf-shell').waitFor();
+    const migrated = await readVault();
+    assert.equal(migrated.vault.kdf, 'argon2id');
+    assert.equal(migrated.vault.chain_id, legacy);
+    assert.equal(await walletAddressFromIndexedDb(page), legacyAddress, 'restore preserves the original domain');
+
+    // Exercise in-place v1 migration as well as staged file restore.
+    await page.evaluate(async row => {
+      const open = indexedDB.open('postfiat-wallet');
+      const db = await new Promise(resolve => { open.onsuccess = () => resolve(open.result); });
+      const tx = db.transaction('vaults', 'readwrite');
+      tx.objectStore('vaults').put({ accountId: 'default', ...row });
+      await new Promise((resolve, reject) => {
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
+      db.close();
+    }, { vault: legacyBlob(seed, passphrase, 310000), metadata: migrated.metadata });
+    async function reopen(password) {
+      await page.reload();
+      await page.getByPlaceholder('Passphrase', { exact: true }).fill(password);
+      await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+      await page.locator('.pf-shell').waitFor();
+    }
+    await reopen(passphrase);
+    const upgraded = await readVault();
+    assert.equal(upgraded.vault.kdf, 'argon2id');
+    assert.equal(upgraded.vault.address, legacyAddress);
+    const rotated = randomBytes(24).toString('hex');
+    await page.locator('.pf-sidebar .pf-nav').filter({ hasText: 'Settings' }).click();
+    await page.getByPlaceholder('New passphrase (min 10 chars)').fill(rotated);
+    await page.getByPlaceholder('Confirm new passphrase').fill(rotated);
+    await page.getByRole('button', { name: 'Change passphrase', exact: true }).click();
+    await page.getByText(/Wallet passphrase changed/).waitFor();
+    await reopen(rotated);
+    const updated = await readVault();
+    assert.equal(updated.vault.kdf, 'argon2id');
+    assert.notEqual(updated.vault.salt, upgraded.vault.salt);
+    assert.equal(updated.vault.address, legacyAddress);
   } finally {
     if (context) await context.close();
     if (proxy) await terminate(proxy.child);

@@ -3,8 +3,7 @@
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use postfiat_execution::{
-        minimum_asset_transaction_fee_for_ledger, minimum_escrow_transaction_fee_for_ledger,
-        minimum_nft_transaction_fee_for_ledger, minimum_offer_transaction_fee_for_ledger,
+        minimum_escrow_transaction_fee_for_ledger, minimum_nft_transaction_fee_for_ledger,
         ACCOUNT_RESERVE,
     };
     use postfiat_privacy_orchard::{
@@ -105,6 +104,18 @@
         );
     }
 
+    // Cleartext migration, the original ShieldedSwapAction wire format and
+    // zero-value Orchard outputs predate fee_schedule_v1. Keep the other
+    // chain rules intact and bind proofs to this pre-cutover genesis.
+    fn pre_cutover_shielded_store(prefix: &str, validators: u32) -> (PathBuf, Genesis) {
+        let data_dir = unique_test_dir(prefix);
+        let mut genesis = Genesis::for_new_chain("postfiat-local", validators);
+        genesis.fee_schedule_v1_activation_height = Some(10);
+        lifecycle_queries::init_with_genesis(data_dir.clone(), "validator-0".into(), genesis.clone())
+            .expect("init pre-cutover shielded store");
+        (data_dir, genesis)
+    }
+
     fn shielded_swap_test_dir(prefix: &str) -> (PathBuf, Genesis) {
         let data_dir = unique_test_dir(prefix);
         init(InitOptions {
@@ -199,6 +210,7 @@
         let batch = build_shielded_action_batch(
             genesis,
             vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json,
             })],
         )
@@ -229,6 +241,8 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -248,7 +262,16 @@
                 public_key_hex: public_key_hex.to_string(),
                 signature_hex: bytes_to_hex(&signature),
             };
-            let minimum_fee = minimum_asset_transaction_fee_for_ledger(ledger, &signed);
+            let minimum_fee =
+                postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                    ledger,
+                    &signed,
+                    1,
+                    asset_execution_compatibility_for_genesis_and_governance(
+                        genesis,
+                        &genesis.initial_governance(),
+                    ),
+                );
             if fee >= minimum_fee {
                 return signed;
             }
@@ -272,6 +295,8 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedEscrowTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -291,7 +316,20 @@
                 public_key_hex: public_key_hex.to_string(),
                 signature_hex: bytes_to_hex(&signature),
             };
-            let minimum_fee = minimum_escrow_transaction_fee_for_ledger(ledger, &signed);
+            let minimum_fee = if fee_schedule_v1::active(genesis, &genesis.initial_governance(), 1)
+            {
+                postfiat_execution::signed_fee_v1(
+                    serde_json::to_vec(&signed),
+                    postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+                    &signed.algorithm_id,
+                    false,
+                    escrow_transaction_state_expansion_fee(ledger, &signed),
+                    false,
+                )
+                .unwrap()
+            } else {
+                minimum_escrow_transaction_fee_for_ledger(ledger, &signed)
+            };
             if fee >= minimum_fee {
                 return signed;
             }
@@ -315,6 +353,8 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedNftTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -334,7 +374,20 @@
                 public_key_hex: public_key_hex.to_string(),
                 signature_hex: bytes_to_hex(&signature),
             };
-            let minimum_fee = minimum_nft_transaction_fee_for_ledger(ledger, &signed);
+            let minimum_fee = if fee_schedule_v1::active(genesis, &genesis.initial_governance(), 1)
+            {
+                postfiat_execution::signed_fee_v1(
+                    serde_json::to_vec(&signed),
+                    postfiat_execution::nft_fee_family_v1(&signed.unsigned.operation),
+                    &signed.algorithm_id,
+                    false,
+                    nft_transaction_state_expansion_fee(ledger, &signed),
+                    false,
+                )
+                .unwrap()
+            } else {
+                minimum_nft_transaction_fee_for_ledger(ledger, &signed)
+            };
             if fee >= minimum_fee {
                 return signed;
             }
@@ -383,6 +436,8 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedOfferTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -402,8 +457,17 @@
                 public_key_hex: public_key_hex.to_string(),
                 signature_hex: bytes_to_hex(&signature),
             };
-            let minimum_fee =
-                minimum_offer_transaction_fee_for_ledger(ledger, &signed, block_height);
+            let minimum_fee = postfiat_execution::offer_fee_estimate_with_compatibility(
+                genesis,
+                ledger,
+                &signed,
+                block_height,
+                asset_execution_compatibility_for_genesis_and_governance(
+                    genesis,
+                    &genesis.initial_governance(),
+                ),
+            )
+            .minimum_fee;
             if fee >= minimum_fee {
                 return signed;
             }
@@ -942,7 +1006,7 @@
             validators: (0..4)
                 .map(|index| FastSwapValidatorV1 {
                     validator_id: format!("validator-{index}"),
-                    public_key: vec![index as u8 + 1],
+                    public_key: ml_dsa_65_keygen_from_seed(&[index as u8 + 1; 32]).public_key,
                 })
                 .collect(),
         };
@@ -975,6 +1039,7 @@
         let rule_hash_0 = FastAssetRuleHashV1([12; 48]);
         let rule_hash_1 = FastAssetRuleHashV1([13; 48]);
         let mut permit = FastHolderPermitV1 {
+            recovery_address: None,
             permit_id: FastHolderPermitIdV1::ZERO,
             asset_id: asset_0,
             owner_pubkey: vec![14; 32],
@@ -1019,11 +1084,12 @@
             redeemed_exit_claim_root: FastSwapOpaqueHashV1([22; 48]),
             drain_ready: true,
             fenced_policy_epochs: vec![1],
+            handoff: None,
         };
 
         let mut cases = Vec::<(&str, LedgerState)>::new();
         let mut ledger = LedgerState::empty();
-        ledger.asset_definitions = vec![asset_definition_0.clone()];
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![asset_definition_0.clone()]);
         ledger.fast_lane_reserves.push(FastLaneReserveBalanceV1 {
             asset_id: asset_0,
             amount_atoms: 1,
@@ -1031,6 +1097,7 @@
         cases.push(("reserves", ledger));
         let mut ledger = LedgerState::empty();
         ledger.fast_lane_deposit_receipts.push(FastLaneDepositReceiptV1 {
+            owner_address: None,
             deposit_id: postfiat_types::FastSwapDepositIdV1([23; 48]),
             accepted: true,
             code: "fastlane_deposit_accepted".to_owned(),
@@ -1095,6 +1162,7 @@
         cases.push(("activation height", ledger));
 
         let recovery_policy = FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 90,
             max_validity_blocks: 20,
@@ -1140,6 +1208,7 @@
                     registry_id: "34".repeat(48),
                 },
                 recovery: FastPayOrderRecoveryV1 {
+                    owner_key_epoch: None,
                     schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                     committee_epoch: 1,
                     lock_id: lock_id.clone(),
@@ -1207,11 +1276,11 @@
             amount_atoms: 9,
         };
         let mut ordered = LedgerState::empty();
-        ordered.asset_definitions = vec![asset_definition_0.clone(), asset_definition_1.clone()];
-        ordered.fast_lane_reserves = vec![reserve_a.clone(), reserve_b.clone()];
+        ordered.asset_definitions = postfiat_types::ledger_vec(vec![asset_definition_0.clone(), asset_definition_1.clone()]);
+        ordered.fast_lane_reserves = postfiat_types::ledger_vec(vec![reserve_a.clone(), reserve_b.clone()]);
         let mut reversed = LedgerState::empty();
-        reversed.asset_definitions = vec![asset_definition_0, asset_definition_1];
-        reversed.fast_lane_reserves = vec![reserve_b, reserve_a];
+        reversed.asset_definitions = postfiat_types::ledger_vec(vec![asset_definition_0, asset_definition_1]);
+        reversed.fast_lane_reserves = postfiat_types::ledger_vec(vec![reserve_b, reserve_a]);
         assert_eq!(root(&ordered), root(&reversed));
         assert_eq!(
             root(&ordered),
@@ -1396,6 +1465,7 @@
             .expect("native offer"),
         );
         ledger.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: "owned-native".to_owned(),
             version: 1,
             owner_pubkey_hex: "owner-key".to_owned(),
@@ -1451,6 +1521,7 @@
 
         let mut non_native = LedgerState::new(vec![Account::new("pfaccount", 1, None)]);
         non_native.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: "issued-owned".to_string(),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -1477,6 +1548,7 @@
             let mut property_ledger =
                 LedgerState::new(vec![Account::new("property-account", account_value, None)]);
             property_ledger.owned_objects.push(OwnedObject {
+                owner_address: None,
                 id: format!("property-owned-{iteration}"),
                 version: 1,
                 owner_pubkey_hex: "owner-key".to_string(),
@@ -1806,9 +1878,9 @@
                 Some(bytes_to_hex(&subscriber_key.public_key)),
             ),
         ]);
-        ledger.asset_definitions = vec![settlement.clone(), native.clone()];
-        ledger.trustlines = vec![settlement_line, native_line];
-        ledger.nav_assets = vec![settlement_nav, native_nav];
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![settlement.clone(), native.clone()]);
+        ledger.trustlines = postfiat_types::ledger_vec(vec![settlement_line, native_line]);
+        ledger.nav_assets = postfiat_types::ledger_vec(vec![settlement_nav, native_nav]);
         ledger.pftl_uniswap_routes.push(route);
 
         verify_global_issued_asset_supply_caps(&ledger, &ShieldedState::empty())
@@ -1950,7 +2022,7 @@
         };
 
         let mut duplicate_definition = LedgerState::empty();
-        duplicate_definition.asset_definitions = vec![asset.clone(), asset.clone()];
+        duplicate_definition.asset_definitions = postfiat_types::ledger_vec(vec![asset.clone(), asset.clone()]);
         assert!(state_root_error(&duplicate_definition, &ShieldedState::empty())
             .to_string()
             .contains("duplicate issued asset definition"));
@@ -1960,7 +2032,7 @@
         line.authorized = true;
         let mut duplicate_trustline = LedgerState::empty();
         duplicate_trustline.asset_definitions.push(asset.clone());
-        duplicate_trustline.trustlines = vec![line.clone(), line];
+        duplicate_trustline.trustlines = postfiat_types::ledger_vec(vec![line.clone(), line]);
         assert!(state_root_error(&duplicate_trustline, &ShieldedState::empty())
             .to_string()
             .contains("duplicate issued trustline"));
@@ -1977,7 +2049,7 @@
             asset_id: issued_fast_id,
             amount_atoms: 1,
         };
-        duplicate_reserve.fast_lane_reserves = vec![reserve.clone(), reserve];
+        duplicate_reserve.fast_lane_reserves = postfiat_types::ledger_vec(vec![reserve.clone(), reserve]);
         assert!(state_root_error(&duplicate_reserve, &ShieldedState::empty())
             .to_string()
             .contains("duplicate FastLane reserve"));
@@ -1985,6 +2057,7 @@
         let mut unsupported_owned = LedgerState::empty();
         unsupported_owned.asset_definitions.push(asset.clone());
         unsupported_owned.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: "issued-owned-object".to_string(),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -2036,7 +2109,7 @@
                 Some(bytes_to_hex(&holder_key.public_key)),
             ),
         ]);
-        ledger.asset_definitions = vec![asset.clone(), settlement.clone()];
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![asset.clone(), settlement.clone()]);
         ledger.trustlines.push(holder_line);
         ledger.nav_assets.push(
             postfiat_types::NavTrackedAsset::new(
@@ -2889,6 +2962,7 @@
         assert_ne!(root_for(&with_profile), root_for(&with_successor_profile));
 
         let mut base_packet = NavReservePacket {
+            cutoff_snapshot_id: None,
             packet_id: "01".repeat(48),
             asset_id: "02".repeat(48),
             issuer: "pfissuer".to_string(),
@@ -3212,16 +3286,64 @@
         std::fs::remove_dir_all(data_dir).expect("cleanup pool report test");
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    fn profile_orchard_store(label: &str) -> (PathBuf, Genesis) {
+        let data_dir = unique_test_dir(label);
+        let mut genesis = Genesis::new("postfiat-local");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        fastpay_account_epoch::init_single_validator_profile(&data_dir, &mut genesis);
+        (data_dir, genesis)
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn appointed_profile_native_note_action_preserves_account_balances() {
+        let (data_dir, genesis) = profile_orchard_store("profile-native-note-action");
+        let store = NodeStore::new(&data_dir);
+        let action = test_orchard_action_for_genesis(&genesis);
+        let path = data_dir.join("note.json");
+        fs::write(&path, serde_json::to_vec(&action).unwrap()).unwrap();
+        let batch = create_orchard_action_batch(OrchardActionBatchOptions {
+            data_dir: data_dir.clone(),
+            action_file: path,
+            batch_file: data_dir.join("note.batch"),
+        })
+        .unwrap();
+        let mut accounts = store.read_ledger().unwrap();
+        let parent = accounts.clone();
+        let mut notes = store.read_shielded().unwrap();
+        let governance = store.read_governance().unwrap();
+        let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+        let mut apply = |notes: &mut ShieldedState| {
+            crate::execution_actions::execute_shielded_batch(
+                &genesis,
+                &mut accounts,
+                notes,
+                &batch,
+                1,
+                rules,
+                false,
+                None,
+                &governance,
+                false,
+            )
+            .remove(0)
+        };
+        let accepted = apply(&mut notes);
+        assert!(accepted.accepted, "{accepted:?}");
+        assert_eq!((accepted.fee_charged, accepted.fee_burned), (0, 0));
+        let settled = notes.clone();
+        let duplicate = apply(&mut notes);
+        assert!(!duplicate.accepted);
+        assert_eq!((duplicate.fee_charged, duplicate.fee_burned), (0, 0));
+        assert_eq!(notes, settled);
+        assert_eq!(accounts, parent);
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+
     #[test]
     fn orchard_action_gate_verifies_applies_and_rejects_duplicate_nullifiers() {
-        let data_dir = unique_test_dir("postfiat-orchard-action-test");
-        init(InitOptions {
-            data_dir: data_dir.clone(),
-            chain_id: "postfiat-local".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
-        .expect("init node");
+        let (data_dir, _) = pre_cutover_shielded_store("postfiat-orchard-action-test", 1);
 
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("read genesis");
@@ -4033,14 +4155,7 @@
         assert_eq!(shielded_report.orchard_withdraw_total, 1);
         assert_eq!(shielded_report.orchard_value_balance_total, -2);
 
-        let batch_data_dir = unique_test_dir("postfiat-orchard-action-batch-test");
-        init(InitOptions {
-            data_dir: batch_data_dir.clone(),
-            chain_id: "postfiat-local".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
-        .expect("init batch node");
+        let (batch_data_dir, _) = pre_cutover_shielded_store("postfiat-orchard-action-batch-test", 1);
         let batch_action_file = batch_data_dir.join("orchard-action.json");
         atomic_write(&batch_action_file, format!("{action_json}\n")).expect("write batch action");
         let batch_file = batch_data_dir.join("orchard-shielded-batch.json");
@@ -4139,7 +4254,16 @@
     #[test]
     fn shielded_swap_action_batch_fails_closed_without_consensus_conservation_proof() {
         let (data_dir, genesis) =
-            shielded_swap_test_dir("postfiat-shielded-swap-action-batch-test");
+            pre_cutover_shielded_store("postfiat-shielded-swap-action-batch-test", 1);
+        assert_shielded_swap_unavailable(data_dir, genesis);
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            let (dir, profile) = profile_orchard_store("profile-shielded-swap");
+            assert_shielded_swap_unavailable(dir, profile);
+        }
+    }
+
+    fn assert_shielded_swap_unavailable(data_dir: PathBuf, genesis: Genesis) {
         let action =
             valid_shielded_swap_action_for_genesis(&genesis, orchard_empty_anchor(), "swap-good");
         let action_file = write_shielded_swap_action_file(&data_dir, "swap-action.json", &action);
@@ -4161,20 +4285,31 @@
         let raw_batch = build_shielded_action_batch(
             &genesis,
             vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json: serde_json::to_string(&action).expect("swap json"),
             })],
         )
         .expect("build raw shielded swap batch");
         write_shielded_action_batch_file(&batch_file, &raw_batch)
             .expect("write raw shielded swap batch");
+        let certificate_file = genesis.validator_profile.as_ref().map(|_| {
+            genesis_external_lane_tests::release_path::signed_batch_certificate(
+                &data_dir,
+                &batch_file,
+                "shielded-swap",
+                BATCH_KIND_SHIELDED,
+                &data_dir.join(VALIDATOR_KEYS_FILE),
+            )
+        });
         let receipts = apply_shielded_batch(ApplyBatchOptions {
             data_dir: data_dir.clone(),
             batch_file,
-            certificate_file: None,
+            certificate_file,
         })
         .expect("apply fail-closed shielded swap batch");
         assert_eq!(receipts.len(), 1);
         assert!(!receipts[0].accepted, "{receipts:?}");
+        assert_eq!((receipts[0].fee_charged, receipts[0].fee_burned), (0, 0));
         assert_eq!(
             receipts[0].code,
             "shielded_swap_proof_verifier_unimplemented"
@@ -4203,7 +4338,7 @@
     #[test]
     fn shielded_swap_fails_closed_before_duplicate_state_checks() {
         let (data_dir, genesis) =
-            shielded_swap_test_dir("postfiat-shielded-swap-duplicate-test");
+            pre_cutover_shielded_store("postfiat-shielded-swap-duplicate-test", 1);
 
         let mut duplicate_nullifier =
             valid_shielded_swap_action_for_genesis(&genesis, orchard_empty_anchor(), "swap-dupe-nf");
@@ -4258,7 +4393,7 @@
     #[test]
     fn shielded_swap_rejects_wrong_anchor_wrong_domain_tampered_binding_and_oversized_payload() {
         let (data_dir, genesis) =
-            shielded_swap_test_dir("postfiat-shielded-swap-adversarial-test");
+            pre_cutover_shielded_store("postfiat-shielded-swap-adversarial-test", 1);
 
         let wrong_anchor = OrchardAnchor::parse_hex("22".repeat(32)).expect("wrong anchor");
         let wrong_anchor_action =
@@ -4326,6 +4461,7 @@
         let oversized_batch = build_shielded_action_batch(
             &genesis,
             vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json: "x".repeat((MAX_LOCAL_JSON_FILE_BYTES as usize) + 1),
             })],
         );
@@ -4405,6 +4541,7 @@
                     memo: String::new(),
                 }),
                 ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                    relayer: None,
                     swap_json: "not-a-proof".to_string(),
                 }),
             ],
@@ -4463,14 +4600,8 @@
 
     #[test]
     fn legacy_cleartext_shielded_actions_are_historical_replay_only() {
-        let local_dir = unique_test_dir("postfiat-legacy-cleartext-shielded-disabled-test");
-        init(InitOptions {
-            data_dir: local_dir.clone(),
-            chain_id: "postfiat-local".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
-        .expect("init local historical-replay chain");
+        let (local_dir, _) =
+            pre_cutover_shielded_store("postfiat-legacy-cleartext-shielded-disabled-test", 1);
         let store = NodeStore::new(&local_dir);
         let direct_state_before = store.read_shielded().expect("read pre-direct-mint state");
         let direct_error = shield_mint(ShieldMintOptions {
@@ -4587,7 +4718,7 @@
     #[test]
     fn atomic_shielded_batch_rolls_back_earlier_accepted_action() {
         let (data_dir, genesis) =
-            shielded_swap_test_dir("postfiat-atomic-shielded-batch-rollback");
+            pre_cutover_shielded_store("postfiat-atomic-shielded-batch-rollback", 1);
         let store = NodeStore::new(&data_dir);
         let mut ledger = store.read_ledger().expect("read atomic test ledger");
         let mut shielded = store
@@ -4903,7 +5034,7 @@
         assert_eq!(shielded_report.turnstile_event_count, 1);
 
         let scan = orchard_wallet_scan(OrchardWalletScanOptions {
-            data_dir,
+            data_dir: data_dir.clone(),
             spending_key_hex: None,
             key_file: None,
             view_key_file: Some(orchard_view_key_file),
@@ -4914,6 +5045,103 @@
             .outputs
             .iter()
             .any(|output| output.value == 25 && !output.spent));
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            let index = scan
+                .outputs
+                .iter()
+                .find(|o| o.value == 25 && !o.spent)
+                .unwrap()
+                .output_index;
+            let (profile_dir, genesis) = profile_orchard_store("profile-orchard-withdraw");
+            let profile = NodeStore::new(&profile_dir);
+            // Reuse the authenticated test note commitment. Build its spend proof
+            // afresh against the profile genesis and its fixed payout address.
+            profile
+                .write_shielded(&store.read_shielded().unwrap())
+                .unwrap();
+            let recipient = postfiat_types::root_accounts::RootAddress([7; 32]).to_string();
+            let mut ledger = profile.read_ledger().unwrap();
+            ledger
+                .accounts
+                .push(postfiat_types::Account::new(&recipient, 1, None));
+            profile.write_ledger(&ledger).unwrap();
+            let action_file = profile_dir.join("withdraw.json");
+            create_orchard_withdraw_action(OrchardWithdrawActionOptions {
+                data_dir: profile_dir.clone(),
+                spending_key_hex: None,
+                key_file: Some(data_dir.join("orchard-deposit-wallet.json")),
+                input_output_index: index,
+                to: recipient.clone(),
+                amount: 23,
+                fee: 2,
+                change_address_raw_hex: None,
+                change_key_file: None,
+                change_view_key_file: None,
+                memo_hex: None,
+                policy_id: None,
+                disclosure_hash: None,
+                action_file: action_file.clone(),
+                overwrite: false,
+            })
+            .unwrap();
+            let prepare = |to: String| {
+                create_orchard_withdraw_action_batch(OrchardWithdrawActionBatchOptions {
+                    data_dir: profile_dir.clone(),
+                    action_file: action_file.clone(),
+                    to,
+                    amount: 23,
+                    fee: 2,
+                    policy_id: None,
+                    disclosure_hash: None,
+                    batch_file: profile_dir.join("withdraw.batch"),
+                })
+            };
+            let other = postfiat_types::root_accounts::RootAddress([8; 32]).to_string();
+            assert!(prepare(other.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("external binding"));
+            let batch = prepare(recipient.clone()).unwrap();
+            let mut changed = batch.clone();
+            let ShieldedAction::OrchardWithdrawV1(payload) = &mut changed.actions[0] else {
+                unreachable!()
+            };
+            payload.to = other;
+            let governance = profile.read_governance().unwrap();
+            let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+            let apply = |batch, ledger: &mut LedgerState, notes: &mut ShieldedState| {
+                crate::execution_actions::execute_shielded_batch(
+                    &genesis,
+                    ledger,
+                    notes,
+                    batch,
+                    1,
+                    rules,
+                    false,
+                    None,
+                    &governance,
+                    false,
+                )
+                .remove(0)
+            };
+            let mut notes = profile.read_shielded().unwrap();
+            let before = (ledger.clone(), notes.clone());
+            let refused = apply(&changed, &mut ledger, &mut notes);
+            assert!(!refused.accepted);
+            assert_eq!(refused.fee_charged, 0);
+            assert_eq!((&ledger, &notes), (&before.0, &before.1));
+            let receipt = apply(&batch, &mut ledger, &mut notes);
+            assert!(receipt.accepted, "{receipt:?}");
+            assert_eq!((receipt.fee_charged, receipt.fee_burned), (2, 2));
+            assert_eq!(ledger.account(&recipient).unwrap().balance, 24);
+            let settled = (ledger.clone(), notes.clone());
+            let repeated = apply(&batch, &mut ledger, &mut notes);
+            assert!(!repeated.accepted);
+            assert_eq!(repeated.fee_charged, 0);
+            assert_eq!((ledger, notes), settled);
+            fs::remove_dir_all(profile_dir).unwrap();
+        }
     }
 
     #[test]
@@ -5090,7 +5318,8 @@
         let key = read_key_file(&key_file).expect("wallet key file");
         let backup = read_wallet_backup_file(&backup_file).expect("wallet backup file");
         assert_eq!(backup.schema, WALLET_BACKUP_FILE_SCHEMA);
-        assert_eq!(backup.master_seed_hex, master_seed_hex);
+        assert!(backup.master_seed_hex.is_empty());
+        assert!(!fs::read_to_string(&backup_file).unwrap().contains(master_seed_hex));
         assert_eq!(key.address, report.address);
         assert_eq!(key.public_key_hex, report.public_key_hex);
 
@@ -5474,6 +5703,7 @@
         );
 
         let unsigned = UnsignedPaymentV2 {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
@@ -5568,4 +5798,162 @@
         assert_eq!(row.accepted, Some(true));
 
         fs::remove_dir_all(data_dir).expect("cleanup payment v2 mempool data");
+    }
+
+    #[test]
+    fn fee_schedule_v1_native_orchard_cutover() {
+        let mut genesis = Genesis::new("fee-v1-orchard");
+        genesis.fee_schedule_v1_activation_height = Some(5);
+        let gov = genesis.initial_governance();
+        let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &gov);
+        let mut native = test_orchard_action_for_genesis(&genesis);
+        let wrap = |a: &OrchardShieldedAction| {
+            ShieldedAction::OrchardV1(OrchardActionPayload {
+                action_json: serde_json::to_string(a).unwrap(),
+            })
+        };
+        let batch = build_shielded_action_batch(&genesis, vec![wrap(&native)]).unwrap();
+        let run = |height| {
+            crate::execution_actions::execute_shielded_batch(
+                &genesis,
+                &mut LedgerState::empty(),
+                &mut ShieldedState::empty(),
+                &batch,
+                height,
+                rules,
+                false,
+                None,
+                &gov,
+                false,
+            )
+            .remove(0)
+        };
+        let legacy = run(4);
+        assert!(legacy.accepted && legacy.fee_burned == 0, "{legacy:?}");
+        assert_eq!(run(5).code, "rejectedFeeTooLow");
+        // Price the wire envelope up to the proof boundary. The original
+        // proof is for zero balance and cannot authorize a nonzero fee.
+        native.fee = 14_000;
+        native.value_balance = 14_000;
+        let bytes = serde_json::to_vec(&wrap(&native)).unwrap().len() as u64;
+        let actions = native.nullifiers.len() as u64;
+        let floor = (6_000 * actions).max(14_000) + 8 * actions + bytes.div_ceil(512);
+        for fee in [floor - 1, floor] {
+            native.fee = fee;
+            native.value_balance = fee as i64;
+            let result = crate::fee_schedule_v1::native_gate(
+                &wrap(&native),
+                &LedgerState::empty(),
+                &serde_json::to_string(&native).unwrap(),
+                bytes,
+            );
+            assert_eq!(result.is_ok(), fee == floor);
+        }
+    }
+
+    #[test]
+    fn fee_schedule_v1_paid_native_spend_end_to_end() {
+        let data_dir = unique_test_dir("fee-v1-native-spend");
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-local".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let key = data_dir.join("wallet.json");
+        orchard_wallet_keygen(OrchardWalletKeygenOptions {
+            master_seed_hex: bytes_to_hex(&[12; 32]),
+            account_index: 0,
+            key_file: key.clone(),
+            overwrite: false,
+        })
+        .unwrap();
+        let deposit_file = data_dir.join("deposit.json");
+        let deposit = create_orchard_deposit_action(OrchardDepositActionOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            recipient_address_raw_hex: None,
+            recipient_key_file: Some(key.clone()),
+            recipient_view_key_file: None,
+            memo_hex: None,
+            amount: 50_000,
+            fee: 15_000,
+            policy_id: None,
+            disclosure_hash: None,
+            deposit_file: deposit_file.clone(),
+            overwrite: false,
+        })
+        .unwrap();
+        let batch_file = data_dir.join("deposit.batch");
+        create_orchard_deposit_action_batch(OrchardDepositActionBatchOptions {
+            data_dir: data_dir.clone(),
+            deposit_file,
+            batch_file: batch_file.clone(),
+        })
+        .unwrap();
+        let receipt = apply_shielded_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .unwrap()
+        .remove(0);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(
+            receipt.minimum_fee,
+            deposit.minimum_fee + deposit.funding_transfer_fee
+        );
+        let scan = orchard_wallet_scan(OrchardWalletScanOptions {
+            data_dir: data_dir.clone(),
+            spending_key_hex: None,
+            key_file: Some(key.clone()),
+            view_key_file: None,
+        })
+        .unwrap();
+        let index = scan
+            .outputs
+            .iter()
+            .find(|o| o.value == 50_000)
+            .unwrap()
+            .output_index;
+        let action_file = data_dir.join("spend.json");
+        let spend = create_orchard_spend_action(OrchardSpendActionOptions {
+            data_dir: data_dir.clone(),
+            spending_key_hex: None,
+            key_file: Some(key.clone()),
+            input_output_index: index,
+            amount: None,
+            recipient_address_raw_hex: None,
+            recipient_key_file: Some(key),
+            recipient_view_key_file: None,
+            change_address_raw_hex: None,
+            change_key_file: None,
+            change_view_key_file: None,
+            memo_hex: None,
+            fee: 15_000,
+            action_file: action_file.clone(),
+            overwrite: false,
+        })
+        .unwrap();
+        let batch_file = data_dir.join("spend.batch");
+        let batch = create_orchard_action_batch(OrchardActionBatchOptions {
+            data_dir: data_dir.clone(),
+            action_file,
+            batch_file: batch_file.clone(),
+        })
+        .unwrap();
+        let bytes = serde_json::to_vec(&batch.actions[0]).unwrap().len() as u64;
+        let receipt = apply_shielded_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .unwrap()
+        .remove(0);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(spend.minimum_fee, 14_016 + bytes.div_ceil(512));
+        assert_eq!(receipt.minimum_fee, spend.minimum_fee);
+        assert_eq!((receipt.fee_burned, receipt.fee_charged), (15_000, 15_000));
+        fs::remove_dir_all(data_dir).unwrap();
     }

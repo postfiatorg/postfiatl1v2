@@ -75,6 +75,7 @@ theorem v1_fee_strictly_positive_all_paying_families (m : TxMetrics)
   | fastPayCert => simp only []; omega
   | fastPayUnwrap => simp only []; omega
   | fastPayDeposit => simp only []; omega
+  | fastLaneCertificate => simp only []; omega
   | fastSwapSettlement => simp only []; omega
   | sp1Groth16Asset =>
       simp only []

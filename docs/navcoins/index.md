@@ -1,19 +1,8 @@
 # NAVCoins
 
-> **Current product status (reviewed 2026-11-30):** NAVCoins run on the controlled
-> devnet `postfiat-wan-devnet-2`; none is generally available. B24, the
-> Schwab-backed NAVCoin, has been created and cashed in with real money since
-> mid-November; the 30 November status read records finalized epoch 12.
-> A666 v2 and BMNRC
-> are on the chain with older readings. pfUSDC comes from Ethereum and, since
-> November, Solana. Details and dates are in [Today](#today) below. The
-> 2026-07-30 status of A666 is in
-> [A666 Current State](../status/A666-PFUSDC-PRIVATE-SWAP-CURRENT-STATE-20260730.md).
->
-> **B24 (Schwab-backed), 2026-11-23:** epoch 9 finalized at NAV 1.006419. The TEE
-> Schwab reader and the reading pipeline are in this repository under
-> `tools/nav-reserve-proof/schwab-tee/` and `ops/b24-live/`; operating guide:
-> [B24 Schwab NAV Reading](../runbooks/b24-schwab-nav-reading.md).
+[Launch a NAV coin](../guides/launch-a-nav-coin.md) walks through a local
+launch with public reserve readings. For testnet-1 readings and price
+freshness, see [Today](#today).
 
 NAVCoins are floating-NAV issued assets whose supply, minting, redemption, and
 halt behavior are tied to machine-checkable reserve packets. They are not
@@ -41,16 +30,30 @@ in the proof profile and replayable from the packet.
 
 | Name | Meaning | Current status |
 |---|---|---|
-| NAVCoin | The asset class and protocol pattern: proof profile, reserve packet, supply discipline, mint/redeem controls, and market-operation limits. | Implemented on PFTL; A666 v2, BMNRC and B24 are on the controlled devnet, with release hardening still open. |
-| B24 | The Schwab-backed NAVCoin: a proven reading of a Schwab account's equity. | On the devnet with real money since mid-November; status on 30 November reports finalized epoch 12, NAV per unit 1.009359. See [Today](#today). |
+| NAVCoin | The asset class and protocol pattern: proof profile, reserve packet, supply discipline, mint/redeem controls, and market-operation limits. | B24 and BMNRC were restored on testnet-1 on 19 December. |
+| B24 | The Schwab-backed NAVCoin: a proven reading of a Schwab account's equity. | Initial testnet-1 reading reported at blocks 2,505–2,506. See the [reading runbook](../runbooks/b24-schwab-nav-reading.md). |
 | B23 | The earlier Schwab NAVCoin line that B24 replaced. | Replaced; its name remains in the proof profile and code (`b23-*`). |
-| BMNRC | The BMNR carry NAVCoin (stock long, perpetual short). | Created on the devnet on 2026-10-02; one reading (epoch 1, height 1099). |
+| BMNRC | The BMNR carry NAVCoin (stock long, perpetual short). | Service log reports an initial finalized reading on testnet-1 for 21 December. |
 | a651 | The first named NAVCoin instance for the proven six-leg reserve portfolio. | Legacy/deprecated product lineage. Its historical Ethereum pool had zero pool-specific liquidity at the last a651 inspection; a651 remains migration and research history. |
 | a652 | A second NAVCoin instance used to prove cross-NAVCoin swap mechanics. | WAN devnet evidence only, not a production public asset. |
-| a666 | The deployed NAVCoin lineage for large, low-slippage primary subscriptions, symmetric primary redemption, and proof-backed Ethereum representation. | PFTL A666 v2, wA666, and the wA666/USDC pool are deployed; public GA remains closed. Newest reading epoch 9 (height 1108), older than its 128-block gap at height 1900. |
-| pfUSDC | A PFTL-side, source-labeled vault-bridge receipt used as countable cash for NAVCoin settlement. | Ethereum-mainnet ingress/egress is deployed (a complete `20m12s` latency run was proved; no real Ethereum deposit or withdrawal is recorded since 2026-11-21). Solana deposits and, since 2026-11-23, withdrawals run with small caps. The older Arbitrum route is deprecated. |
+| a666 | The deployed NAVCoin lineage for large, low-slippage primary subscriptions, symmetric primary redemption, and proof-backed Ethereum representation. | Historical devnet-2 deployment. No testnet-1 deployment established here. |
+| pfUSDC | A PFTL-side, source-labeled vault-bridge receipt used as countable cash for NAVCoin settlement. | [Solana deposits and withdrawals](../status/network-status.md#usdc-bridges) work on testnet-1. Ethereum is unavailable. |
 
 ## Today
+
+The [21 December report](https://github.com/postfiatorg/postfiatl1v2/pull/841)
+records B24’s initial reading at blocks 2,505–2,506 and a later finalization
+at 3,995. The BMNRC service log reported finalization for 21 December.
+The report includes no independent chain read for BMNRC.
+
+Check price freshness before minting or redeeming. B24 has a **100-block**
+price-use window (`MAX_PRICE_USE_WINDOW` in `crates/nav_reserve_protocol/src/lib.rs`).
+A finalized daily reading can expire before the next reading arrives.
+
+### Devnet-2 history
+
+The November epochs and 128-block profile settings below belong to the old
+network. Do not apply them to the chain restarted on 16 December.
 
 **30 November 2026, height 2059:** `status.active_nav_profiles` on all six
 validators reports B24 finalized epoch 12, `nav_per_unit=1009359`
@@ -84,12 +87,6 @@ The later fleet report at 20:15 UTC recorded B24 epoch 10 finalized at height 19
 | BMNRC, validator-0 at 1900 | Unavailable, stale | Unavailable, stale | Unknown | Unknown |
 
 With the B24 128-block profile and no subsequent finalization, height 2030 is the last height inside the freshness window, and 2031 is the first stale height. Other checks, including halt and supply policy, still apply. No completed mint or redemption was observed in the 20:15 report. The B24 job selects its release from the fleet. See the [reading runbook](../runbooks/b24-schwab-nav-reading.md).
-
-- **pfUSDC.** Ethereum and Solana deposits mint separate pfUSDC series. Solana
-  pfUSDC can be withdrawn to Solana since 23 November, within small caps.
-  Since 26 November deposits and withdrawals are proved, and so open, only
-  during a daily proving session; see
-  [Network Status](../status/network-status.md#usdc-bridges).
 
 ## What the proof does and does not prove
 
@@ -140,10 +137,10 @@ Asset-Orchard notes. Local liquidity is market depth, not a separate backing
 pool.
 
 Privacy lives at the transfer and swap layer. Reserve packets, counted cash
-receipts, supply changes, and NAV epochs remain auditable. In the current
-Asset-Orchard path, internal shielded swaps hide raw asset ids, values, owners,
+receipts, supply changes, and NAV epochs remain auditable. In the Asset-Orchard design, internal shielded swaps hide raw asset ids, values, owners,
 recipients, and price. Boundary actions still disclose the public asset/value
-entering or leaving the shielded pool.
+entering or leaving the shielded pool. [Private swaps](../privacy/overview.md)
+remain unverified on testnet-1.
 
 ## Reading order
 

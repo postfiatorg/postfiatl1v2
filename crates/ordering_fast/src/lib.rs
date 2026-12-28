@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use postfiat_crypto_provider::{
-    hash_hex, hex_to_bytes, ml_dsa_65_verify_with_context, ADMISSION_RECEIPT_SIGNATURE_CONTEXT,
-};
+use postfiat_crypto_provider::{hash_hex, hex_to_bytes, ADMISSION_RECEIPT_SIGNATURE_CONTEXT};
 use postfiat_mempool_dag::BatchReference;
 use serde::{Deserialize, Serialize};
 
@@ -1862,12 +1860,26 @@ fn canonical_admission_receipts(
             receipt.observation_window,
             receipt.bucket,
         )?;
-        if !ml_dsa_65_verify_with_context(
+        // ValidatorAdmissionKey is the authenticated raw public key. The
+        // three permitted voting suites have distinct public key widths.
+        use postfiat_crypto_provider::signature::{self, SignatureScheme};
+        use postfiat_types::validator_profile::{signer_scheme, ACTIVE, EMERGENCY};
+        let scheme = [SignatureScheme::MlDsa65, ACTIVE, EMERGENCY]
+            .into_iter()
+            .find(|scheme| {
+                scheme.public_key_len() == public_key.len()
+                    && signer_scheme(scheme.algorithm_id()).is_ok()
+            })
+            .ok_or_else(|| OrderingError::new("unsupported admission public key"))?;
+        if signature::verify(
+            scheme,
             public_key,
+            ADMISSION_RECEIPT_SIGNATURE_CONTEXT,
             &signing_bytes,
             &signature,
-            ADMISSION_RECEIPT_SIGNATURE_CONTEXT,
-        ) {
+        )
+        .is_err()
+        {
             return Err(OrderingError::new(
                 "admission receipt signature verification failed",
             ));
@@ -2323,6 +2335,52 @@ mod tests {
             ValidatorSet::try_new(vec!["validator-0".to_string(), "validator-0".to_string()])
                 .is_err()
         );
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn admission_receipt_uses_registered_voting_scheme() {
+        use postfiat_crypto_provider::signature::{self, SignatureScheme};
+        use postfiat_types::validator_profile::{ACTIVE, EMERGENCY};
+        let domain = domain();
+        let members = ValidatorSet::try_new(vec!["validator-0".into()]).unwrap();
+        for scheme in [SignatureScheme::MlDsa65, ACTIVE, EMERGENCY] {
+            let key = signature::keygen(scheme).unwrap();
+            let registered = ValidatorAdmissionKey {
+                validator: "validator-0".into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+            };
+            let message =
+                admission_receipt_signing_bytes(&domain, &tx_hash(), "validator-0", 1, 1).unwrap();
+            let signed = signature::sign(
+                scheme,
+                &key.private_key,
+                ADMISSION_RECEIPT_SIGNATURE_CONTEXT,
+                &message,
+            )
+            .unwrap();
+            let receipt = build_admission_receipt(
+                &domain,
+                tx_hash(),
+                "validator-0",
+                1,
+                1,
+                bytes_to_hex(&signed),
+            )
+            .unwrap();
+            let aggregate = certify_admission_receipts(
+                &domain,
+                &members,
+                &[registered],
+                &tx_hash(),
+                1,
+                1,
+                1,
+                vec![receipt],
+            )
+            .unwrap();
+            assert_eq!(aggregate.receipts.len(), 1);
+        }
     }
 
     #[test]

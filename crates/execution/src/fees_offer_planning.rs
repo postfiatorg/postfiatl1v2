@@ -1,3 +1,139 @@
+use fee_schedule_v1::{minimum_fee_v1, SigScheme, TxFamily, TxMetrics};
+
+/// The NAV overlay verifier is a branch of NavReserveSubmit in this protocol.
+/// None rejects unlisted proof and quorum-certificate carriers at preflight.
+pub fn asset_fee_family_v1(operation: &AssetTransactionOperation) -> Option<TxFamily> {
+    use AssetTransactionOperation::*;
+    Some(match operation {
+        VaultBridgeFastIngressLifecycle(_) | ExternalLaneReleaseV1(_) => return None,
+        PftlUniswapDestinationConsume(op) if op.external_event_proof.is_some() => return None,
+        PftlUniswapRefundSource(op) if op.external_event_proof.is_some() => return None,
+        PftlUniswapReturnImport(op) if op.external_event_proof.is_some() => return None,
+        NavReserveSubmit(_)
+        | SolanaBridgeProof(_)
+        | YoloTargetSubmitV1(_)
+        | ArcHeaderSync(_)
+        | VaultBridgeDepositPropose(_)
+        | VaultBridgeDepositFinalize(_) => TxFamily::Sp1Groth16Asset,
+        NavMintAtNav(_) => TxFamily::NavCoinMint,
+        RootPayment(_)
+        | RecoverOwnedObject(_)
+        | FundProtection(_)
+        | AppointEverydayKey(_)
+        | SetFastPayGuard(_)
+        | ReplaceEverydayKey(_)
+        | YoloTargetRegisterV1(_)
+        | AssetCreate(_)
+        | TrustSet(_)
+        | IssuedPayment(_)
+        | IssuedPaymentV2(_)
+        | AccountSet(_)
+        | AssetBurn(_)
+        | AssetClawback(_)
+        | NavAssetRegister(_)
+        | NavReserveChallenge(_)
+        | NavEpochFinalize(_)
+        | MarketOpsPolicyRegister(_)
+        | MarketOpsFinalize(_)
+        | FxFixRegisterV1(_)
+        | FxFixPauseV1(_)
+        | FxFixReservationCreateV1(_)
+        | FxFixReservationReleaseV1(_)
+        | NavRedeemAtNav(_)
+        | NavHalt(_)
+        | NavProfileRegister(_)
+        | NavRedeemSettle(_)
+        | NavReserveAttest(_)
+        | NavAttestorRegister(_)
+        | VaultBridgeDepositChallenge(_)
+        | VaultBridgeDepositAttest(_)
+        | VaultBridgeDepositClaim(_)
+        | VaultBridgeReceiptSubmit(_)
+        | VaultBridgeReceiptCount(_)
+        | VaultBridgeMintFromReceipts(_)
+        | VaultBridgeBurnToRedeem(_)
+        | VaultBridgeRedeemSettle(_)
+        | VaultBridgeBucketImpair(_)
+        | VaultBridgeNavSubscriptionAllocate(_)
+        | PftlUniswapRouteInit(_)
+        | PftlUniswapPrimarySubscribe(_)
+        | PftlUniswapRouteInitV2(_)
+        | PftlUniswapOrderReserve(_)
+        | PftlUniswapOrderRelease(_)
+        | PftlUniswapPrimarySubscribeV2(_)
+        | PftlUniswapRedemptionFund(_)
+        | PftlUniswapPrimaryRedeem(_)
+        | PftlUniswapRouteEpochAdvance(_)
+        | PftlUniswapRoutePause(_)
+        | PftlUniswapExportDebit(_)
+        | PftlUniswapDestinationConsume(_)
+        | PftlUniswapRefundSource(_)
+        | PftlUniswapReturnImport(_)
+        | PftlUniswapRouteBridgePolicyUpdate(_)
+        | ExternalLaneExportV1(_)
+        | BridgeHoldClaim(_)
+        | BridgeHoldReturn(_)
+        | ArcDepositCancel(_) => TxFamily::TransparentTransfer,
+    })
+}
+
+pub fn signed_fee_v1(
+    payload: serde_json::Result<Vec<u8>>,
+    family: TxFamily,
+    algorithm: &str,
+    approval: bool,
+    creation_reserve: u64,
+    creates_new_account: bool,
+) -> Option<u64> {
+    minimum_fee_v1(&TxMetrics {
+        sig_scheme: SigScheme::for_algorithm(algorithm, approval),
+        creation_reserve,
+        creates_new_account,
+        proof_count: u64::from(family == TxFamily::Sp1Groth16Asset),
+        ..TxMetrics::new(family, payload.ok()?.len().try_into().ok()?)
+    })
+}
+
+fn asset_fee_v1(tx: &SignedAssetTransaction, reserve: u64) -> Option<u64> {
+    let op = &tx.unsigned.operation;
+    let root_payment = match op {
+        AssetTransactionOperation::RootPayment(op) => Some(op),
+        _ => None,
+    };
+    let approval = root_payment.is_some_and(|op| op.everyday_approval.is_some())
+        || tx
+            .unsigned
+            .root_business
+            .as_ref()
+            .is_some_and(|a| a.everyday_approval.is_some());
+    signed_fee_v1(
+        serde_json::to_vec(tx),
+        asset_fee_family_v1(op)?,
+        &tx.algorithm_id,
+        approval,
+        reserve,
+        root_payment.is_some() && reserve > 0,
+    )
+}
+
+pub fn nft_fee_family_v1(op: &NftTransactionOperation) -> TxFamily {
+    match op {
+        NftTransactionOperation::NftMint(_) => TxFamily::NftMint,
+        NftTransactionOperation::NftOffer(op)
+            if matches!(op.action, postfiat_types::NftOfferAction::Accept { .. }) =>
+        {
+            TxFamily::NftOfferAccept
+        }
+        NftTransactionOperation::NftOffer(_)
+        | NftTransactionOperation::NftTransfer(_)
+        | NftTransactionOperation::NftBurn(_) => TxFamily::TransparentTransfer,
+    }
+}
+
+fn successor_verification_fee(algorithm: &str) -> u64 {
+    if algorithm == postfiat_types::root_accounts::SUCCESSOR.algorithm_id() { postfiat_types::root_accounts::ROOT_VERIFY_FEE } else { 0 }
+}
+
 pub fn required_account_reserve(address: &str) -> u64 {
     if address == FEE_COLLECTOR_ADDRESS {
         0
@@ -16,12 +152,18 @@ pub fn transfer_weight_bytes(transfer: &SignedTransfer) -> usize {
         .saturating_add(transfer.signature_hex.len())
 }
 
-pub fn minimum_transfer_fee(transfer: &SignedTransfer) -> u64 {
-    let quanta = transfer_weight_bytes(transfer).div_ceil(TRANSFER_FEE_BYTE_QUANTUM);
+/// Consensus uses a fixed 1x congestion multiplier at every occupancy.
+/// Never consult a node's local queue or wall clock when replaying a block.
+pub fn transparent_fee_floor(weight_bytes: usize, algorithm: &str) -> u64 {
+    let quanta = weight_bytes.div_ceil(TRANSFER_FEE_BYTE_QUANTUM);
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(successor_verification_fee(algorithm))
+}
+
+pub fn minimum_transfer_fee(transfer: &SignedTransfer) -> u64 {
+    transparent_fee_floor(transfer_weight_bytes(transfer), &transfer.algorithm_id)
 }
 
 pub fn transfer_state_expansion_fee(ledger: &LedgerState, transfer: &SignedTransfer) -> u64 {
@@ -43,11 +185,7 @@ pub fn payment_v2_weight_bytes(payment: &SignedPaymentV2) -> usize {
 }
 
 pub fn minimum_payment_v2_fee(payment: &SignedPaymentV2) -> u64 {
-    let quanta = payment_v2_weight_bytes(payment).div_ceil(TRANSFER_FEE_BYTE_QUANTUM);
-    let byte_fee = u64::try_from(quanta)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    transparent_fee_floor(payment_v2_weight_bytes(payment), &payment.algorithm_id)
 }
 
 pub fn payment_v2_state_expansion_fee(ledger: &LedgerState, payment: &SignedPaymentV2) -> u64 {
@@ -73,7 +211,25 @@ pub fn minimum_asset_transaction_fee(transaction: &SignedAssetTransaction) -> u6
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_charge = if let Some(auth) = &transaction.unsigned.root_business {
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref())
+    } else { match transaction.unsigned.operation {
+        // First appointment also prepays a future protective edit.
+        AssetTransactionOperation::AppointEverydayKey(ref op) => {
+            2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE + op.everyday_scheme.as_deref().map_or(0, successor_verification_fee)
+        }
+        AssetTransactionOperation::RootPayment(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(op.everyday_approval.as_deref()),
+        AssetTransactionOperation::ReplaceEverydayKey(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + op.rotation_work() + op.everyday_scheme.as_deref().map_or(0, successor_verification_fee),
+        AssetTransactionOperation::SetFastPayGuard(_) => {
+            postfiat_types::root_accounts::ROOT_VERIFY_FEE
+        }
+        _ => successor_verification_fee(&transaction.algorithm_id),
+    }};
+    let observer_work = match &transaction.unsigned.operation {
+        AssetTransactionOperation::VaultBridgeRedeemSettle(op) if op.withdrawal_observations.iter().any(|a| a.account_grant.is_some()) => op.account_observer_work(),
+        _ => 0,
+    };
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_charge).saturating_add(observer_work)
 }
 
 pub fn asset_transaction_state_expansion_fee(
@@ -81,6 +237,7 @@ pub fn asset_transaction_state_expansion_fee(
     transaction: &SignedAssetTransaction,
 ) -> u64 {
     match &transaction.unsigned.operation {
+        AssetTransactionOperation::RootPayment(op) if ledger.account(&op.recipient).is_none() => TRANSFER_ACCOUNT_CREATION_FEE,
         AssetTransactionOperation::AssetCreate(operation) => {
             let asset_id = match postfiat_types::issued_asset_id(
                 &transaction.unsigned.chain_id,
@@ -123,6 +280,8 @@ pub fn asset_transaction_state_expansion_fee(
         }
         AssetTransactionOperation::NavRedeemAtNav(_) => TRUSTLINE_STATE_EXPANSION_FEE,
         AssetTransactionOperation::SolanaBridgeProof(op)
+            if op.proof_kind == postfiat_types::SOLANA_EXCLUSION_PROOF => TRUSTLINE_STATE_EXPANSION_FEE,
+        AssetTransactionOperation::SolanaBridgeProof(op)
             if op.proof_kind == postfiat_types::SOLANA_DEPOSIT_PROOF
                 && op.public_values.len() <= postfiat_types::DEFAULT_MAX_NAV_SP1_PUBLIC_VALUES_BYTES as usize => {
             let count = postfiat_types::SolanaDepositPublicValues::decode(&op.public_values)
@@ -155,10 +314,16 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
     ledger: &LedgerState,
     transaction: &SignedAssetTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> u64 {
+    let compatibility = compatibility.without_bridge_bindings();
     let base = asset_transaction_state_expansion_fee(ledger, transaction);
-    if !compatibility.asset_gate_v1_active(block_height) {
+    let v1 = compatibility.fee_schedule_v1_active(block_height);
+    let base = if v1 && matches!(transaction.unsigned.operation, AssetTransactionOperation::TrustSet(_)) {
+        base.min(TRUSTLINE_STATE_EXPANSION_FEE)
+    } else { base };
+    let gate = compatibility.asset_gate_v1_active(block_height);
+    if !gate && !v1 {
         return base;
     }
     let extra = match &transaction.unsigned.operation {
@@ -179,7 +344,7 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
             TRUSTLINE_STATE_EXPANSION_FEE
         }
         AssetTransactionOperation::NavMintAtNav(operation)
-            if operation.to != operation.issuer
+            if gate && operation.to != operation.issuer
                 && ledger
                     .trustline_for_account_asset(&operation.to, &operation.asset_id)
                     .is_none() =>
@@ -187,7 +352,7 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
             TRUSTLINE_STATE_EXPANSION_FEE
         }
         AssetTransactionOperation::BridgeHoldClaim(operation)
-            if ledger
+            if gate && ledger
                 .trustline_for_account_asset(&operation.recipient, &operation.asset_id)
                 .is_none() =>
         {
@@ -210,8 +375,16 @@ pub fn minimum_asset_transaction_fee_for_ledger_with_compatibility(
     ledger: &LedgerState,
     transaction: &SignedAssetTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> u64 {
+    let compatibility = compatibility.without_bridge_bindings();
+    if compatibility.fee_schedule_v1_active(block_height) {
+        let reserve = asset_transaction_state_expansion_fee_with_compatibility(
+            ledger, transaction, block_height, compatibility,
+        );
+        // Preserve the u64 quote API. Execution checks the fallible result directly.
+        return asset_fee_v1(transaction, reserve).unwrap_or(u64::MAX);
+    }
     minimum_asset_transaction_fee(transaction).saturating_add(
         asset_transaction_state_expansion_fee_with_compatibility(
             ledger,
@@ -220,6 +393,18 @@ pub fn minimum_asset_transaction_fee_for_ledger_with_compatibility(
             compatibility,
         ),
     )
+}
+
+pub fn effective_atomic_leg_fee(
+    ledger: &LedgerState, tx: &SignedAtomicSwapTransaction, leg: &AtomicSwapLeg, active: bool,
+) -> u64 {
+    if !active {
+        return minimum_atomic_swap_leg_fee_for_ledger(ledger, tx, leg);
+    }
+    let witness = if leg.owner == tx.unsigned.leg_0.owner { &tx.authorization_0 } else { &tx.authorization_1 };
+    signed_fee_v1(serde_json::to_vec(tx), TxFamily::TransparentTransfer, &witness.algorithm_id,
+        witness.everyday_approval.is_some(), atomic_swap_leg_state_expansion_fee(ledger, leg), false)
+        .unwrap_or(u64::MAX)
 }
 
 pub fn atomic_swap_transaction_weight_bytes(transaction: &SignedAtomicSwapTransaction) -> usize {
@@ -255,7 +440,13 @@ pub fn minimum_atomic_swap_leg_fee_for_ledger(
     transaction: &SignedAtomicSwapTransaction,
     leg: &AtomicSwapLeg,
 ) -> u64 {
-    minimum_atomic_swap_fee(transaction)
+    let witness = if leg.owner == transaction.unsigned.leg_0.owner { &transaction.authorization_0 } else { &transaction.authorization_1 };
+    let verification = match leg.root_authority {
+        Some(postfiat_types::SwapRootAuthority::Dual { .. }) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(witness.everyday_approval.as_deref()),
+        Some(postfiat_types::SwapRootAuthority::Recovery { .. }) => postfiat_types::root_accounts::ROOT_VERIFY_FEE,
+        None => successor_verification_fee(&witness.algorithm_id),
+    };
+    minimum_atomic_swap_fee(transaction).saturating_add(verification)
         .saturating_add(atomic_swap_leg_state_expansion_fee(ledger, leg))
 }
 
@@ -268,7 +459,9 @@ pub fn minimum_escrow_transaction_fee(transaction: &SignedEscrowTransaction) -> 
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_fee = transaction.unsigned.root_business.as_ref().map_or_else(|| successor_verification_fee(&transaction.algorithm_id), |auth|
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref()));
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
 pub fn escrow_transaction_state_expansion_fee(
@@ -277,14 +470,11 @@ pub fn escrow_transaction_state_expansion_fee(
 ) -> u64 {
     match &transaction.unsigned.operation {
         EscrowTransactionOperation::EscrowCreate(operation) => {
-            let escrow_id = match escrow_id(
-                &transaction.unsigned.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            ) {
-                Ok(escrow_id) => escrow_id,
-                Err(_) => return 0,
+            let object = match transaction.account_intent() {
+                Some(intent) => intent.object_id(b"postfiat.escrow.v2"),
+                None => escrow_id(&transaction.unsigned.chain_id, &operation.owner, transaction.unsigned.sequence),
             };
+            let Ok(escrow_id) = object else { return 0; };
             if ledger.escrow(&escrow_id).is_none() {
                 ESCROW_STATE_EXPANSION_FEE
             } else {
@@ -312,7 +502,9 @@ pub fn minimum_nft_transaction_fee(transaction: &SignedNftTransaction) -> u64 {
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_fee = transaction.unsigned.root_business.as_ref().map_or_else(|| successor_verification_fee(&transaction.algorithm_id), |auth|
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref()));
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
 pub fn nft_transaction_state_expansion_fee(
@@ -320,6 +512,7 @@ pub fn nft_transaction_state_expansion_fee(
     transaction: &SignedNftTransaction,
 ) -> u64 {
     match &transaction.unsigned.operation {
+        NftTransactionOperation::NftOffer(op) if matches!(op.action, postfiat_types::NftOfferAction::Create { .. }) => NFT_STATE_EXPANSION_FEE,
         NftTransactionOperation::NftMint(operation) => {
             let nft_id = match nft_id(
                 &transaction.unsigned.chain_id,
@@ -357,98 +550,188 @@ pub fn minimum_offer_transaction_fee(transaction: &SignedOfferTransaction) -> u6
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_fee = transaction.unsigned.root_business.as_ref().map_or_else(|| successor_verification_fee(&transaction.algorithm_id), |auth|
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref()));
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
+pub struct OfferFeeEstimate {
+    pub state_expansion_fee: u64,
+    pub estimated_cross_count: usize,
+    pub will_create_residual_offer: bool,
+    pub match_fee: u64,
+    pub minimum_fee: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DexMatchRules {
+    fill_budget: bool,
+    limit_price: bool,
+    grid: Option<postfiat_types::DexGrid>,
+}
+
+impl DexMatchRules {
+    fn at(genesis: &Genesis, compatibility: AssetExecutionRules<'_>, height: u64) -> Self {
+        let active = |activation: Option<u64>| activation.is_some_and(|h| h > 0 && height >= h);
+        Self {
+            fill_budget: active(compatibility.dex_fill_budget_v1_activation_height(genesis)),
+            limit_price: active(compatibility.dex_limit_price_v1_activation_height),
+            grid: None,
+        }
+    }
+}
+
+impl AssetExecutionRules<'_> {
+    fn offer_grid(&self, op: &OfferCreateOperation, height: u64) -> Option<postfiat_types::DexGrid> {
+        self.bridge_governance?.dex_grid(&op.taker_gets_asset_id, &op.taker_pays_asset_id, height)
+    }
+
+    pub fn validate_offer_grid(
+        &self,
+        operation: &OfferTransactionOperation,
+        height: u64,
+    ) -> Result<(), (&'static str, String)> {
+        if let OfferTransactionOperation::OfferCreate(op) = operation {
+            if let Some(grid) = self.offer_grid(op, height) {
+                signed_grid_units(grid, op)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn signed_grid_units(
+    grid: postfiat_types::DexGrid,
+    op: &OfferCreateOperation,
+) -> Result<(u64, u64), (&'static str, String)> {
+    grid.units(
+        op.taker_gets_asset_id < op.taker_pays_asset_id,
+        op.taker_gets_amount,
+        op.taker_pays_amount,
+    )
+    .map_err(|code| (code, "offer must use whole base lots and exact quote ticks per lot".into()))
+}
+
+fn offer_creation_id(
+    transaction: &SignedOfferTransaction,
+    operation: &OfferCreateOperation,
+    intent: Option<&postfiat_types::root_accounts::AccountIntent>,
+) -> Result<String, String> {
+    match intent {
+        Some(intent) => intent.object_id(b"postfiat.offer.v2"),
+        None => offer_id(&transaction.unsigned.chain_id, &operation.owner, transaction.unsigned.sequence),
+    }
+}
+
+pub fn offer_fee_estimate_with_compatibility(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    transaction: &SignedOfferTransaction,
+    block_height: u64,
+    compatibility: AssetExecutionRules<'_>,
+) -> OfferFeeEstimate {
+    let mut rules = DexMatchRules::at(genesis, compatibility, block_height);
+    if let OfferTransactionOperation::OfferCreate(op) = &transaction.unsigned.operation {
+        rules.grid = compatibility.offer_grid(op, block_height);
+    }
+    let v1 = compatibility.fee_schedule_v1_for_genesis(genesis, block_height);
+    let mut estimate = offer_fee_estimate(
+        ledger, transaction, block_height, rules, v1.then_some(&compatibility),
+    );
+    if v1 {
+        // Keep the planner’s cross-cost estimate. The v1 floor only prices creation.
+        estimate.minimum_fee = signed_fee_v1(serde_json::to_vec(transaction),
+            TxFamily::TransparentTransfer, &transaction.algorithm_id,
+            transaction.unsigned.root_business.as_ref().is_some_and(|a| a.everyday_approval.is_some()),
+            estimate.state_expansion_fee, false).unwrap_or(u64::MAX);
+    }
+    estimate
+}
+
+fn offer_fee_estimate(
+    ledger: &LedgerState,
+    transaction: &SignedOfferTransaction,
+    block_height: u64,
+    rules: DexMatchRules,
+    v1_rules: Option<&AssetExecutionRules<'_>>,
+) -> OfferFeeEstimate {
+    let (estimated_cross_count, will_create_residual_offer, state_expansion_fee) =
+        match &transaction.unsigned.operation {
+            OfferTransactionOperation::OfferCreate(operation) => {
+                // Historical quotes used every maker and the sequence-based offer ID.
+                let gate = v1_rules.is_some_and(|rules| rules.asset_gate_v1_active(block_height));
+                let (cross_count, residual) =
+                    plan_offer_matches(ledger, operation, block_height, gate, rules)
+                        .map(|(plan, _)| (plan.fills.len(), offer_create_has_residual(&plan)))
+                        .unwrap_or((0, true));
+                let intent = v1_rules.and_then(|_| transaction.account_intent());
+                let expansion_fee = if residual
+                    && offer_creation_id(transaction, operation, intent.as_ref())
+                        .is_ok_and(|id| ledger.offer(&id).is_none())
+                {
+                    OFFER_STATE_EXPANSION_FEE
+                } else {
+                    0
+                };
+                (cross_count, residual, expansion_fee)
+            }
+            _ => (0, false, 0),
+        };
+    let match_fee = (estimated_cross_count as u64).saturating_mul(OFFER_MATCH_CROSS_FEE);
+    OfferFeeEstimate {
+        estimated_cross_count,
+        will_create_residual_offer,
+        match_fee,
+        state_expansion_fee,
+        minimum_fee: minimum_offer_transaction_fee(transaction)
+            .saturating_add(state_expansion_fee)
+            .saturating_add(match_fee),
+    }
+}
+
+/// Legacy fee planning for callers without chain activation information.
 pub fn offer_transaction_state_expansion_fee(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    match &transaction.unsigned.operation {
-        OfferTransactionOperation::OfferCreate(operation) => {
-            let offer_id = match offer_id(
-                &transaction.unsigned.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            ) {
-                Ok(offer_id) => offer_id,
-                Err(_) => return 0,
-            };
-            if ledger.offer(&offer_id).is_none() {
-                match plan_offer_create_matches(ledger, operation, block_height) {
-                    Ok(plan) if offer_create_has_residual(&plan) => OFFER_STATE_EXPANSION_FEE,
-                    Ok(_) => 0,
-                    Err(_) => OFFER_STATE_EXPANSION_FEE,
-                }
-            } else {
-                0
-            }
-        }
-        _ => 0,
-    }
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).state_expansion_fee
 }
 
+/// Legacy fee planning for callers without chain activation information.
 pub fn offer_transaction_estimated_cross_count(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> usize {
-    match &transaction.unsigned.operation {
-        OfferTransactionOperation::OfferCreate(operation) => {
-            plan_offer_create_matches(ledger, operation, block_height)
-                .map(|plan| plan.fills.len())
-                .unwrap_or(0)
-        }
-        _ => 0,
-    }
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).estimated_cross_count
 }
 
+/// Legacy fee planning for callers without chain activation information.
 pub fn offer_transaction_will_create_residual_offer(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> bool {
-    match &transaction.unsigned.operation {
-        OfferTransactionOperation::OfferCreate(operation) => {
-            plan_offer_create_matches(ledger, operation, block_height)
-                .map(|plan| offer_create_has_residual(&plan))
-                .unwrap_or(true)
-        }
-        _ => false,
-    }
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).will_create_residual_offer
 }
 
+/// Legacy fee planning for callers without chain activation information.
 pub fn offer_transaction_match_fee(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    u64::try_from(offer_transaction_estimated_cross_count(
-        ledger,
-        transaction,
-        block_height,
-    ))
-    .unwrap_or(u64::MAX)
-    .saturating_mul(OFFER_MATCH_CROSS_FEE)
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).match_fee
 }
 
+/// Legacy fee planning for callers without chain activation information.
 pub fn minimum_offer_transaction_fee_for_ledger(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    minimum_offer_transaction_fee(transaction)
-        .saturating_add(offer_transaction_state_expansion_fee(
-            ledger,
-            transaction,
-            block_height,
-        ))
-        .saturating_add(offer_transaction_match_fee(
-            ledger,
-            transaction,
-            block_height,
-        ))
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).minimum_fee
 }
 
 fn offer_maker_is_eligible_at_height(
@@ -579,7 +862,7 @@ fn apply_offer_operation(
     ledger: &mut LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<OfferApplyOutcome, (&'static str, String)> {
     let gate_active = compatibility.asset_gate_v1_active(block_height);
     match &transaction.unsigned.operation {
@@ -596,12 +879,9 @@ fn apply_offer_operation(
                     "offer expiration_height must be greater than current block height".to_string(),
                 ));
             }
-            let offer_id = offer_id(
-                &genesis.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            )
-            .map_err(|error| ("bad_offer_id", error))?;
+            let intent = transaction.account_intent();
+            let offer_id = offer_creation_id(transaction, operation, intent.as_ref())
+                .map_err(|error| ("bad_offer_id", error))?;
             if ledger.offer(&offer_id).is_some() {
                 return Err((
                     "duplicate_offer",
@@ -707,17 +987,29 @@ fn apply_offer_operation(
                 operation.taker_gets_amount,
             )?;
 
-            let (plan, ineligible_to_cancel) = if gate_active {
-                plan_offer_create_matches_gated(ledger, operation, block_height)?
-            } else {
-                (plan_offer_create_matches(ledger, operation, block_height)?, Vec::new())
-            };
+            let (plan, ineligible_to_cancel) = plan_offer_matches(
+                ledger,
+                operation,
+                block_height,
+                gate_active,
+                DexMatchRules {
+                    grid: compatibility.offer_grid(operation, block_height),
+                    ..DexMatchRules::at(genesis, compatibility, block_height)
+                },
+            )?;
             // Inline DEX anti-poisoning: cancel & refund skipped ineligible makers inline so
             // cancellations persist even on partial fills or resting book!
             for maker_idx in ineligible_to_cancel {
                 cancel_offer_and_refund_gated(ledger, maker_idx, block_height)?;
             }
             let fills = apply_offer_fills(ledger, operation, &plan)?;
+            refund_offer_sell_side(
+                ledger,
+                &operation.owner,
+                &operation.taker_gets_asset_id,
+                plan.taker_sell_refund,
+                None,
+            )?;
             if offer_create_has_residual(&plan) {
                 lock_offer_reserve(ledger, &operation.owner, OFFER_OBJECT_RESERVE)?;
                 let mut offer = Offer::new(
@@ -732,6 +1024,8 @@ fn apply_offer_operation(
                     operation.expiration_height,
                 )
                 .map_err(|error| ("bad_offer", error))?;
+                offer.creation_intent = intent;
+                offer.offer_id.clone_from(&offer_id);
                 offer.original_taker_gets_amount = operation.taker_gets_amount;
                 offer.original_taker_pays_amount = operation.taker_pays_amount;
                 offer.reserve_paid = OFFER_OBJECT_RESERVE;
@@ -753,13 +1047,6 @@ fn apply_offer_operation(
                     fills,
                 })
             } else {
-                refund_offer_sell_side(
-                    ledger,
-                    &operation.owner,
-                    &operation.taker_gets_asset_id,
-                    plan.taker_gets_remaining,
-                    None,
-                )?;
                 if gate_active && operation.taker_gets_asset_id != NATIVE_PFT_ESCROW_ASSET_ID {
                     auto_prune_empty_implicit_trustline(
                         ledger,
@@ -885,62 +1172,71 @@ fn apply_offer_operation(
     }
 }
 
-fn plan_offer_create_matches_gated(
+fn plan_offer_matches(
     ledger: &LedgerState,
     operation: &OfferCreateOperation,
     block_height: u64,
+    gate_active: bool,
+    rules: DexMatchRules,
 ) -> Result<(OfferMatchPlan, Vec<usize>), (&'static str, String)> {
-    let mut candidate_indexes: Vec<usize> = ledger
+    use postfiat_types::MAX_DEX_OFFER_SCAN_PER_TRANSACTION as SCAN_LIMIT;
+
+    let signed_units = rules.grid.map(|grid| signed_grid_units(grid, operation)).transpose()?;
+    let protect_limit = rules.limit_price || rules.grid.is_some();
+    // Ascending exact prices make the first non-crossable quote a hard stop.
+    // Exclude unsafe legacy residuals before consuming the historical window.
+    let candidates = ledger
         .offers
-        .iter()
-        .enumerate()
-        .filter_map(|(index, offer)| {
-            if offer.state == OFFER_STATE_OPEN
-                && !offer_is_expired(offer, block_height)
-                && offer.taker_gets_asset_id == operation.taker_pays_asset_id
-                && offer.taker_pays_asset_id == operation.taker_gets_asset_id
-                && offer_is_crossable_at_taker_limit(offer, operation)
-            {
-                Some(index)
-            } else {
-                None
+        .book(&operation.taker_pays_asset_id, &operation.taker_gets_asset_id, block_height)
+        .take_while(|&slot| offer_is_crossable_at_taker_limit(&ledger.offers[slot], operation))
+        .filter_map(|slot| {
+            let maker = &ledger.offers[slot];
+            if protect_limit && !offer_respects_maker_limit(maker) {
+                return None;
             }
+            let units = match rules.grid {
+                Some(grid) => Some(grid.units(
+                    maker.taker_gets_asset_id < maker.taker_pays_asset_id,
+                    maker.taker_gets_amount_remaining,
+                    maker.taker_pays_amount_remaining,
+                ).ok()?),
+                None => None,
+            };
+            Some((slot, units))
         })
-        .collect();
-    candidate_indexes.sort_by(|left, right| {
-        let left_offer = &ledger.offers[*left];
-        let right_offer = &ledger.offers[*right];
-        compare_offer_price_for_taker(left_offer, right_offer)
-            .then_with(|| left_offer.created_height.cmp(&right_offer.created_height))
-            .then_with(|| left_offer.owner_sequence.cmp(&right_offer.owner_sequence))
-            .then_with(|| left_offer.offer_id.cmp(&right_offer.offer_id))
-    });
+        .take(SCAN_LIMIT);
 
     let mut taker_gets_remaining = operation.taker_gets_amount;
     let mut taker_pays_remaining = operation.taker_pays_amount;
     let mut fills = Vec::new();
     let mut ineligible_to_cancel = Vec::new();
-    let mut crossed = 0usize;
-    let mut skipped_ineligible = 0usize;
-    for offer_index in candidate_indexes {
+    // Before activation each eligible candidate consumes one cross, even on an integer skip.
+    let mut eligible_candidates = 0;
+    for (offer_index, units) in candidates {
+        let crosses = if rules.fill_budget {
+            fills.len()
+        } else {
+            eligible_candidates
+        };
         if taker_gets_remaining == 0
             || taker_pays_remaining == 0
-            || crossed >= MAX_DEX_CROSSES_PER_TRANSACTION
+            || crosses >= MAX_DEX_CROSSES_PER_TRANSACTION
         {
             break;
         }
         let offer = &ledger.offers[offer_index];
-        if !offer_maker_is_eligible_at_height(ledger, offer, block_height) {
-            if skipped_ineligible >= postfiat_types::MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION {
+        if gate_active && !offer_maker_is_eligible_at_height(ledger, offer, block_height) {
+            if ineligible_to_cancel.len()
+                >= postfiat_types::MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION
+            {
                 break;
             }
-            skipped_ineligible = skipped_ineligible.saturating_add(1);
             ineligible_to_cancel.push(offer_index);
             continue;
         }
-        crossed = crossed.saturating_add(1);
+        eligible_candidates += 1;
         let Some((maker_sends_amount, taker_sends_amount)) =
-            integer_offer_fill_amounts(offer, taker_gets_remaining, taker_pays_remaining)
+            integer_offer_fill_amounts(offer, taker_gets_remaining, taker_pays_remaining, units)
         else {
             continue;
         };
@@ -967,93 +1263,33 @@ fn plan_offer_create_matches_gated(
         });
     }
 
+    // Keep the full budget during crossing. Only the final standing inventory
+    // is capped, rounding down in the owner's favor. Both operands are u64
+    // and the unmet target never exceeds the submitted target.
+    let resting_sell = if let Some((sell, buy)) = signed_units {
+        // Rest only whole lots at the signed rate. Sub-lot inventory and
+        // price improvement go back to the owner, never into a worse quote.
+        let lots = (taker_gets_remaining / sell).min(taker_pays_remaining / buy);
+        taker_pays_remaining = lots * buy;
+        lots * sell
+    } else if taker_pays_remaining == 0 {
+        0
+    } else if rules.limit_price && !fills.is_empty() {
+        let cap = u128::from(taker_pays_remaining) * u128::from(operation.taker_gets_amount)
+            / u128::from(operation.taker_pays_amount);
+        taker_gets_remaining.min(cap as u64)
+    } else {
+        taker_gets_remaining
+    };
     Ok((
         OfferMatchPlan {
             fills,
-            taker_gets_remaining,
+            taker_gets_remaining: resting_sell,
             taker_pays_remaining,
+            taker_sell_refund: taker_gets_remaining - resting_sell,
         },
         ineligible_to_cancel,
     ))
-}
-
-fn plan_offer_create_matches(
-    ledger: &LedgerState,
-    operation: &OfferCreateOperation,
-    block_height: u64,
-) -> Result<OfferMatchPlan, (&'static str, String)> {
-    let mut candidate_indexes: Vec<usize> = ledger
-        .offers
-        .iter()
-        .enumerate()
-        .filter_map(|(index, offer)| {
-            if offer.state == OFFER_STATE_OPEN
-                && !offer_is_expired(offer, block_height)
-                && offer.taker_gets_asset_id == operation.taker_pays_asset_id
-                && offer.taker_pays_asset_id == operation.taker_gets_asset_id
-                && offer_is_crossable_at_taker_limit(offer, operation)
-            {
-                Some(index)
-            } else {
-                None
-            }
-        })
-        .collect();
-    candidate_indexes.sort_by(|left, right| {
-        let left_offer = &ledger.offers[*left];
-        let right_offer = &ledger.offers[*right];
-        compare_offer_price_for_taker(left_offer, right_offer)
-            .then_with(|| left_offer.created_height.cmp(&right_offer.created_height))
-            .then_with(|| left_offer.owner_sequence.cmp(&right_offer.owner_sequence))
-            .then_with(|| left_offer.offer_id.cmp(&right_offer.offer_id))
-    });
-
-    let mut taker_gets_remaining = operation.taker_gets_amount;
-    let mut taker_pays_remaining = operation.taker_pays_amount;
-    let mut fills = Vec::new();
-    let mut crossed = 0usize;
-    for offer_index in candidate_indexes {
-        if taker_gets_remaining == 0
-            || taker_pays_remaining == 0
-            || crossed >= MAX_DEX_CROSSES_PER_TRANSACTION
-        {
-            break;
-        }
-        crossed = crossed.saturating_add(1);
-        let offer = &ledger.offers[offer_index];
-        let Some((maker_sends_amount, taker_sends_amount)) =
-            integer_offer_fill_amounts(offer, taker_gets_remaining, taker_pays_remaining)
-        else {
-            continue;
-        };
-        taker_gets_remaining = taker_gets_remaining
-            .checked_sub(taker_sends_amount)
-            .ok_or_else(|| {
-                (
-                    "offer_fill_underflow",
-                    "taker send-side remaining underflowed".to_string(),
-                )
-            })?;
-        taker_pays_remaining = taker_pays_remaining
-            .checked_sub(maker_sends_amount)
-            .ok_or_else(|| {
-                (
-                    "offer_fill_underflow",
-                    "taker receive-side remaining underflowed".to_string(),
-                )
-            })?;
-        fills.push(OfferFillPlan {
-            maker_offer_index: offer_index,
-            maker_sends_amount,
-            taker_sends_amount,
-        });
-    }
-
-    Ok(OfferMatchPlan {
-        fills,
-        taker_gets_remaining,
-        taker_pays_remaining,
-    })
 }
 
 fn offer_create_has_residual(plan: &OfferMatchPlan) -> bool {
@@ -1191,6 +1427,11 @@ fn offer_is_expired(offer: &Offer, block_height: u64) -> bool {
     offer.expiration_height != 0 && offer.expiration_height <= block_height
 }
 
+fn offer_respects_maker_limit(offer: &Offer) -> bool {
+    u128::from(offer.taker_gets_amount_remaining) * u128::from(offer.original_taker_pays_amount)
+        <= u128::from(offer.taker_pays_amount_remaining) * u128::from(offer.original_taker_gets_amount)
+}
+
 fn offer_is_crossable_at_taker_limit(offer: &Offer, operation: &OfferCreateOperation) -> bool {
     u128::from(offer.taker_pays_amount_remaining)
         .saturating_mul(u128::from(operation.taker_pays_amount))
@@ -1198,29 +1439,20 @@ fn offer_is_crossable_at_taker_limit(offer: &Offer, operation: &OfferCreateOpera
             .saturating_mul(u128::from(offer.taker_gets_amount_remaining))
 }
 
-fn compare_offer_price_for_taker(left: &Offer, right: &Offer) -> std::cmp::Ordering {
-    u128::from(left.taker_pays_amount_remaining)
-        .saturating_mul(u128::from(right.taker_gets_amount_remaining))
-        .cmp(
-            &u128::from(right.taker_pays_amount_remaining)
-                .saturating_mul(u128::from(left.taker_gets_amount_remaining)),
-        )
-}
-
 fn integer_offer_fill_amounts(
     offer: &Offer,
     taker_gets_remaining: u64,
     taker_pays_remaining: u64,
+    grid_units: Option<(u64, u64)>,
 ) -> Option<(u64, u64)> {
-    let divisor = gcd_u64(
-        offer.taker_gets_amount_remaining,
-        offer.taker_pays_amount_remaining,
-    );
-    if divisor == 0 {
-        return None;
-    }
-    let unit_gets = offer.taker_gets_amount_remaining / divisor;
-    let unit_pays = offer.taker_pays_amount_remaining / divisor;
+    let (unit_gets, unit_pays) = if let Some(units) = grid_units {
+        units
+    } else {
+        let gets = offer.taker_gets_amount_remaining;
+        let pays = offer.taker_pays_amount_remaining;
+        let divisor = gcd_u64(gets, pays);
+        (gets.checked_div(divisor)?, pays.checked_div(divisor)?)
+    };
     if unit_gets == 0 || unit_pays == 0 {
         return None;
     }

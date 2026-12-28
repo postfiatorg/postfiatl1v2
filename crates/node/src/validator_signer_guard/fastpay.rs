@@ -237,8 +237,17 @@ impl FastPayLedger {
     }
 
     /// Appends one encoded record and syncs it. Only then may the caller sign.
-    pub(super) fn append(&mut self, line: &[u8], entries: Entries) -> io::Result<()> {
+    pub(super) fn append(
+        &mut self,
+        guard_dir: &Path,
+        line: &[u8],
+        entries: Entries,
+    ) -> io::Result<()> {
+        if crate::crash_injection::split_append_lanes_and_kill(guard_dir, &mut self.file, line)? {
+            return Ok(());
+        }
         self.file.write_all(line)?;
+        crate::crash_injection::maybe_inject_sync_error("C8l", guard_dir)?;
         sync_file(&self.file, true)?;
         for (key, value) in entries {
             self.entries.insert(key, value);
@@ -547,6 +556,12 @@ impl SignerGuard {
         message: &[u8],
         payload: Option<&str>,
     ) -> io::Result<()> {
+        if public.algorithm_id == postfiat_types::validator_profile::EMERGENCY.algorithm_id() {
+            return Err(refusal(
+                "validator_signer_scheme_refused",
+                "the emergency validator key cannot sign FastPay messages",
+            ));
+        }
         let payload = payload.ok_or_else(|| {
             refusal(
                 "validator_signer_payload_missing",
@@ -598,7 +613,12 @@ impl SignerGuard {
                 lock,
                 ..
             } => {
-                if inputs.is_empty() || inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+                if inputs.is_empty()
+                    || inputs.len()
+                        > postfiat_types::FastPayProfileRules::COMPACT.input_limit(
+                            public.algorithm_id
+                                == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
+                        )
                 {
                     return Err(malformed(
                         "an order needs between one and the protocol's maximum inputs",
@@ -724,7 +744,12 @@ impl SignerGuard {
                 if validator_id != public.node_id {
                     return Err(malformed("the cancel attestation names another validator"));
                 }
-                if inputs.is_empty() || inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+                if inputs.is_empty()
+                    || inputs.len()
+                        > postfiat_types::FastPayProfileRules::COMPACT.input_limit(
+                            public.algorithm_id
+                                == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
+                        )
                 {
                     return Err(malformed(
                         "a cancel attestation needs between one and the protocol's maximum inputs",

@@ -383,9 +383,7 @@ pub fn private_pool_market(
         });
     report.nav = snapshot
         .ledger
-        .nav_assets
-        .iter()
-        .find(|asset| asset.asset_id == options.base_asset_id)
+        .nav_asset(&options.base_asset_id)
         .map(|asset| PrivatePoolMarketNav {
             nav_epoch: asset.finalized_epoch,
             reserve_packet_hash: asset.finalized_reserve_packet_hash.clone(),

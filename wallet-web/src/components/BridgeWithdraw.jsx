@@ -1,3 +1,4 @@
+import { snapshotQuote } from '../lib/quote-review.js';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, Clock, Loader2, RefreshCw, Wallet } from 'lucide-react';
 import * as evm from '../lib/evm.js';
@@ -12,17 +13,10 @@ import {
   retryPfusdcWithdrawalJob,
   waitForPfusdcWithdrawalJob,
 } from '../lib/pfusdc-withdrawal.js';
-import { CHAIN_ID, formatAmountInput, formatBalance, GENESIS_HASH, PFUSDC_ASSET_ID, truncateMiddle } from '../lib/utils.js';
+import { assertWalletNetwork, CHAIN_ID, formatAmountInput, formatBalance, GENESIS_HASH, PFUSDC_ASSET_ID, truncateMiddle } from '../lib/utils.js';
 import { acquireAutoLockLease } from '../lib/vault.js';
 
 const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
-
-function atoms(value) {
-  const text = String(value || '').trim();
-  if (!/^\d+(\.\d{0,6})?$/.test(text)) return null;
-  const [whole, fraction = ''] = text.split('.');
-  return BigInt(whole) * 1_000_000n + BigInt(fraction.padEnd(6, '0'));
-}
 
 function units(value) {
   const n = BigInt(value || 0); const whole = n / 1_000_000n;
@@ -55,7 +49,7 @@ export default function BridgeWithdraw({ address, rpc, txBuilder, backupJson, pr
   const [error, setError] = useState('');
   const [failedJob, setFailedJob] = useState(null);
   const [jobsChecked, setJobsChecked] = useState(false);
-  const amountAtoms = useMemo(() => atoms(amount), [amount]);
+  const amountAtoms = useMemo(() => evm.parseUsdcAtoms(amount), [amount]);
 
   const connect = useCallback(async () => {
     setError('');
@@ -187,7 +181,7 @@ export default function BridgeWithdraw({ address, rpc, txBuilder, backupJson, pr
       const recipient = ethereumAddress || await connect();
       if (!recipient) return;
       if (!jobsChecked) throw new Error('Saved withdrawal progress is still being checked.');
-      if (!amountAtoms || amountAtoms <= 0n || amountAtoms > pfusdc) throw new Error(`Enter an amount up to ${units(pfusdc)} pfUSDC.`);
+      if (!amountAtoms || amountAtoms <= 0n || amountAtoms > pfusdc) throw new Error(`Enter an amount up to ${units(pfusdc)} pfUSDC. Use a period for decimals, up to six decimal places, and no grouping separators.`);
       if (!proxyAuthToken) throw new Error('Wallet transaction services are unavailable.');
       const [route, statusResponse, readiness] = await Promise.all([
         loadGovernedVaultBridgeRoute(rpc, { assetId: PFUSDC_ASSET_ID, chainId: CHAIN_ID, genesisHash: GENESIS_HASH, sourceChainId: 1, tokenAddress: USDC }),
@@ -200,7 +194,9 @@ export default function BridgeWithdraw({ address, rpc, txBuilder, backupJson, pr
       setCapacity(nextCapacity.amountAtoms); setServiceReady(readiness.ready === true);
       const quote = await rpc.assetFeeQuote(address, JSON.stringify(operation));
       if (quote?.ok !== true) throw new Error(quote?.error?.message || 'PFTL fee quote is unavailable.');
-      setReview({ operation, fee: BigInt(quote.result.minimum_fee || 0), quote: quote.result });
+      const reviewedQuote = snapshotQuote(quote.result);
+      assertWalletNetwork(reviewedQuote);
+      setReview({ operation, fee: BigInt(reviewedQuote.minimum_fee), quote: reviewedQuote });
       setPhase('review');
     } catch (failure) { setError(failure.message); setPhase('error'); }
   };
@@ -211,8 +207,8 @@ export default function BridgeWithdraw({ address, rpc, txBuilder, backupJson, pr
     const release = acquireAutoLockLease();
     try {
       if (review.fee > pft || review.quote.sender_meets_reserve_after_fee === false) throw new Error(`You need ${formatBalance(review.fee)} PFT for the network fee; this wallet has ${formatBalance(pft)} PFT.`);
-      const result = await txBuilder.sendAssetTransfer(backupJson, address, { operation: review.operation });
-      if (result.receipt?.accepted !== true || !result.txId) throw new Error(result.receipt?.message || 'The withdrawal burn was not accepted.');
+      const result = await txBuilder.sendAssetTransfer(backupJson, address, { operation: review.operation, reviewedQuote: review.quote });
+      if (!await txBuilder.hasAcceptedReceipt('asset', result)) throw new Error(result.receipt?.message || 'The withdrawal burn was not accepted.');
       setProgress('Preparing the Ethereum payout. You can leave and return; progress is saved.');
       const job = await createPfusdcWithdrawalJob({ burn_tx_id: result.txId, owner: address, ethereum_recipient: ethereumAddress, amount_atoms: String(review.operation.amount_atoms), asset_id: PFUSDC_ASSET_ID }, proxyAuthToken);
       await waitForPfusdcWithdrawalJob(job.job_id, proxyAuthToken, { onStatus: next => setProgress(next.stage || 'Withdrawal in progress') });
@@ -230,9 +226,9 @@ export default function BridgeWithdraw({ address, rpc, txBuilder, backupJson, pr
       {phase === 'complete' ? <><div className="pfb-card-head"><Check size={15}/> Complete</div><h2>USDC received on Ethereum</h2><p>{progress}</p><button className="pfb-secondary" onClick={() => { setReview(null); setPhase('ready'); }}>Make another withdrawal</button></> : phase === 'running' ? <><div className="pfb-card-head"><Loader2 size={15} className="pfb-spin"/> Withdrawal in progress</div><h2>Keep this page open or return later</h2><div className="pfb-progress-card"><strong><Clock size={14}/> {progress}</strong><span>The accepted PFTL burn and relay job are durable. Retrying the same job cannot withdraw twice.</span></div></> : <>
         <div className="pfb-card-head"><Wallet size={15}/> {review ? 'Review withdrawal' : 'Choose amount'}</div><h2>{review ? `${units(review.operation.amount_atoms)} pfUSDC → ${units(review.operation.amount_atoms)} USDC` : 'Withdraw to Ethereum mainnet'}</h2>
         {!ethereumAddress ? <button className="pfb-secondary" onClick={connect}>Connect MetaMask</button> : <p>Destination: {truncateMiddle(ethereumAddress, 9)} on Ethereum mainnet</p>}
-        <label className="pfb-field"><span>Amount to withdraw</span><div className="pfb-amount"><input inputMode="decimal" value={amount} disabled={!!review} onChange={event => setAmount(event.target.value.replace(/[^0-9.]/g, ''))}/><span>pfUSDC</span><button className="pfb-secondary small" disabled={!!review || maximum <= 0n} onClick={() => setAmount(formatAmountInput(maximum, 6))}>Max</button></div></label>
+        <label className="pfb-field"><span>Amount to withdraw</span><div className="pfb-amount"><input inputMode="decimal" value={amount} disabled={!!review} onChange={event => setAmount(event.target.value)}/><span>pfUSDC</span><button className="pfb-secondary small" disabled={!!review || maximum <= 0n} onClick={() => setAmount(formatAmountInput(maximum, 6))}>Max</button></div></label>
         <div className="pfb-progress-card"><strong>{availability}</strong><span>Your wallet has {units(pfusdc)} pfUSDC. The currently available amount is limited by USDC held in the active Ethereum reserve.</span></div>
-        {review && <div className="pfb-readout"><span>You receive</span><strong>{units(review.operation.amount_atoms)} USDC</strong><span>PFTL network fee</span><strong>{formatBalance(review.fee)} PFT</strong><span>Ethereum gas</span><strong>Included</strong><span>Timing</span><strong>Local verification usually takes 20–40 minutes, then Ethereum confirms; progress is saved</strong></div>}
+        {review && <div className="pfb-readout"><span>You receive</span><strong>{units(review.operation.amount_atoms)} USDC</strong><span>PFTL network</span><strong>{review.quote.chain_id} · protocol {review.quote.protocol_version}</strong><span>Genesis</span><strong style={{ overflowWrap: 'anywhere' }}>{review.quote.genesis_hash}</strong><span>PFTL network fee</span><strong>{formatBalance(review.fee)} PFT</strong><span>Ethereum gas</span><strong>Included</strong><span>Timing</span><strong>Local verification usually takes 20–40 minutes, then Ethereum confirms; progress is saved</strong></div>}
         <button className="pfb-primary" disabled={!ethereumAddress || phase === 'loading' || !jobsChecked || !serviceReady || maximum <= 0n} onClick={review ? execute : prepare}>{review ? 'Confirm and withdraw' : jobsChecked ? 'Review withdrawal' : 'Checking saved progress…'}</button>
         {review && <button className="pfb-secondary" onClick={() => { setReview(null); setPhase('ready'); }}>Back</button>}
       </>}

@@ -22,7 +22,7 @@ install -m755 $B/wd/proof-host $W/proof-host; install -m644 $B/wd/egress.elf $W/
 # Deposits (SDK 6.10.0), as on Vast 62235352, with a home of their own so the two server versions do not collide.
 D=/workspace/sol-ingress/speed-i2; H=/root/dep-home
 mkdir -p $D $H/.sp1/bin $B/dep/gs
-cp -a $B/dep/host-live $B/dep/elf $B/dep/prime.bin $B/dep/serve.py $D/
+cp -af --remove-destination $B/dep/host-live $B/dep/elf $B/dep/prime.bin $B/dep/serve.py $D/
 tar -C $B/dep/gs -xzf $B/dep/gpu-server.tar.gz
 wrap $B/dep/gs/sp1-gpu-server $H/.sp1/bin/sp1-gpu-server
 test "$(/root/.sp1/bin/sp1-gpu-server --version)" = 6.3.1

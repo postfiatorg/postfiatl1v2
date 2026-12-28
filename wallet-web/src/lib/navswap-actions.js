@@ -653,6 +653,7 @@ export async function submitNavswapPreparedAssetAction({
   walletAddress,
   backupJson,
   txBuilder,
+  reviewedQuote,
   intent = {},
 }) {
   if (!backupJson) throw new Error('Wallet must be unlocked to sign this NAVSwap action');
@@ -663,8 +664,9 @@ export async function submitNavswapPreparedAssetAction({
   const result = await txBuilder.sendAssetTransfer(
     backupJson,
     verified.source,
-    verified.fields,
+    { ...verified.fields, reviewedQuote },
   );
+  await txBuilder.requireAccepted('asset', result);
   return {
     ...result,
     navswap_action: {
@@ -678,7 +680,7 @@ export async function submitNavswapPreparedAssetAction({
   };
 }
 
-function normalizePreparedActionList(requests) {
+export function normalizePreparedActionList(requests) {
   if (Array.isArray(requests)) return requests;
   if (requests?.actions && Array.isArray(requests.actions)) return requests.actions;
   if (requests?.prepared_actions && Array.isArray(requests.prepared_actions)) return requests.prepared_actions;
@@ -691,6 +693,7 @@ export async function submitNavswapPreparedAssetActions({
   walletAddress,
   backupJson,
   txBuilder,
+  reviewedQuotes,
   intent = {},
   onProgress,
 }) {
@@ -716,8 +719,9 @@ export async function submitNavswapPreparedAssetActions({
       const result = await txBuilder.sendAssetTransfer(
         backupJson,
         item.verified.source,
-        item.verified.fields,
+        { ...item.verified.fields, reviewedQuote: reviewedQuotes?.[item.index] },
       );
+      await txBuilder.requireAccepted('asset', result);
       const submission = {
         ...result,
         navswap_action: {

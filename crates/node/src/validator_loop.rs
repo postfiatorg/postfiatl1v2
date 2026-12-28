@@ -22,7 +22,7 @@
 //!   for one (height, view) aggregates the timeout certificate, moves to view + 1
 //!   and sends the certificate on. The proposer of view + 1 proposes with it.
 //!   The view timeout doubles with each view: `view_timeout(v) =
-//!   min(base * 2^min(v, 16), max)`.
+//!   min(base * 2^v, optional operator cap)`.
 //!
 //! The consensus rules (prepare/precommit, durable locks, timeout
 //! certificates) are untouched: this module only decides when to call them.
@@ -34,6 +34,99 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::OnceLock;
 
+fn fast_forward_enabled() -> bool {
+    std::env::var("POSTFIAT_VALIDATOR_FAST_FORWARD").as_deref() == Ok("1")
+}
+
+/// Atomic replacements can come from this process or a sibling. Events
+/// only interrupt sleeps. The mempool and finality checks remain authoritative.
+#[cfg(target_os = "linux")]
+struct FileWake {
+    file: std::fs::File,
+    name: &'static [u8],
+}
+
+#[cfg(target_os = "linux")]
+impl FileWake {
+    fn replacement(dir: &Path, name: &'static str) -> io::Result<Self> {
+        Self::open(dir, libc::IN_MOVED_TO, name.as_bytes())
+    }
+
+    fn open(path: &Path, mask: u32, name: &'static [u8]) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: init returns a new owned descriptor on success.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the valid descriptor is transferred to exactly one File.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // SAFETY: path is NUL terminated and both arguments live through the call.
+        if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file, name })
+    }
+
+    fn wait(&mut self, interval: Duration) -> io::Result<()> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let start = Instant::now();
+        let mut poll = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while start.elapsed() < interval {
+            let ms = interval
+                .saturating_sub(start.elapsed())
+                .as_millis()
+                .clamp(1, i32::MAX as u128);
+            // SAFETY: poll points to one initialized, writable pollfd.
+            let ready = unsafe { libc::poll(&mut poll, 1, ms as i32) };
+            if ready < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if ready == 0 {
+                break;
+            }
+            let mut buf = [0u8; 4096];
+            let count = self.file.read(&mut buf)?;
+            let mut events = &buf[..count];
+            while events.len() >= size_of::<libc::inotify_event>() {
+                // SAFETY: the slice holds at least one full header, with
+                // no alignment assumption about the byte buffer.
+                let header = unsafe {
+                    events
+                        .as_ptr()
+                        .cast::<libc::inotify_event>()
+                        .read_unaligned()
+                };
+                let names = &events[size_of::<libc::inotify_event>()..];
+                let Some((name, rest)) = names.split_at_checked(header.len as usize) else {
+                    return Err(io::Error::other("short inotify event"));
+                };
+                if header.mask & libc::IN_IGNORED != 0 {
+                    return Err(io::Error::other("file watch removed"));
+                }
+                if header.mask & libc::IN_Q_OVERFLOW != 0
+                    || (header.mask & libc::IN_MOVED_TO != 0
+                        && name.split(|b| *b == 0).next() == Some(self.name))
+                    // Only the watched directory itself. Reading its children
+                    // (including the tip) must never wake this waiter.
+                    || (header.mask & libc::IN_CLOSE_NOWRITE != 0 && name.is_empty())
+                {
+                    return Ok(());
+                }
+                events = rest;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Folder under the data directory that holds the loop's artifacts, its
 /// heartbeat file and its event log.
 pub(crate) const VALIDATOR_LOOP_DIR: &str = "validator-loop";
@@ -44,12 +137,11 @@ pub(crate) const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 300_000;
 /// View-0 timeout. Must be well above one certified round (live rounds took
 /// 6.7 to 21.1 s on 28 November); it doubles with each further view.
 pub(crate) const DEFAULT_VIEW_TIMEOUT_MS: u64 = 30_000;
-pub(crate) const DEFAULT_MAX_VIEW_TIMEOUT_MS: u64 = 300_000;
+pub(crate) const DEFAULT_MAX_VIEW_TIMEOUT_MS: u64 = u64::MAX;
 const DEFAULT_LOOP_POLL_MS: u64 = 100;
 const DEFAULT_LOOP_ROUND_TIMEOUT_MS: u64 = 15_000;
 /// Connections one `transport-validator-serve` pass accepts before the node
-/// command starts the next pass (the serve keeps one join handle per
-/// connection).
+/// command starts the next pass on the same listener.
 const DEFAULT_NODE_SERVE_CONNECTIONS_PER_PASS: usize = 100_000;
 /// The heartbeat file is rewritten at least this often while the loop runs.
 const HEARTBEAT_FILE_REFRESH_MS: u64 = 1_000;
@@ -96,7 +188,7 @@ const MAX_RECEIVED_TX_IDS: usize = 16_384;
 pub(crate) const DEFAULT_MAX_BLOCK_BYTES: usize = 2_000_000;
 /// Maximum configurable `--max-block-bytes`, reserving over 1 MB of transport
 /// frame headroom for proposals, QCs, TCs, and envelope framing.
-pub(crate) const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
+pub(crate) use postfiat_node::MAX_VALIDATOR_LOOP_BLOCK_BYTES;
 /// Serialized byte cap per tx-share message (below the 4 MB transport frame limit).
 const MAX_SHARE_BODY_BYTES: usize = 2_000_000;
 /// How many past heights of timeout/round artifacts to keep on disk.
@@ -111,6 +203,16 @@ const MAX_SHARE_ENTRIES_PER_MESSAGE: usize = 256;
 const SHARE_QUEUE_DEPTH: usize = 64;
 const MAX_REPROPOSAL_REQUEST_FILES_SCANNED: usize = 512;
 
+pub(crate) mod batch_pull;
+pub(crate) mod send_path;
+const PULL_SCHEMA: &str = "postfiat-validator-loop-pull-v1";
+pub(crate) fn priority_lane(schema: &str) -> Option<usize> {
+    match schema {
+        VALIDATOR_LOOP_TIMEOUT_SCHEMA => Some(0),
+        PULL_SCHEMA => Some(1),
+        _ => None,
+    }
+}
 const VALIDATOR_LOOP_TX_SHARE_SCHEMA: &str = "postfiat-validator-loop-tx-share-v1";
 const VALIDATOR_LOOP_TIMEOUT_SCHEMA: &str = "postfiat-validator-loop-timeout-v1";
 const VALIDATOR_LOOP_ACK_SCHEMA: &str = "postfiat-validator-loop-ack-v1";
@@ -173,10 +275,10 @@ impl ValidatorLoopConfig {
     }
 }
 
-/// The view timeout rule: `base * 2^min(view, 16)`, capped at `max`.
+/// The view timeout rule: `base * 2^view`, saturating at the clock representation or explicit cap.
 pub(crate) fn validator_loop_view_timeout_ms(base: u64, max: u64, view: u64) -> u64 {
-    let shift = view.min(16) as u32;
-    base.saturating_mul(1u64 << shift).min(max.max(base))
+    let factor = 1u64.checked_shl(view.min(64) as u32).unwrap_or(u64::MAX);
+    base.saturating_mul(factor).min(max.max(base))
 }
 
 /// Scales the per-round transport timeout and vote-phase deadline with view,
@@ -223,7 +325,7 @@ pub(crate) fn heartbeat_prepare_min_interval_ms(heartbeat_interval_ms: u64) -> u
     heartbeat_interval_ms.saturating_sub(tolerance)
 }
 
-fn unix_ms() -> u64 {
+pub(crate) fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
@@ -276,7 +378,14 @@ impl HeartbeatVotePolicy {
     }
 }
 
+type LoopEventLog = Arc<Mutex<Option<std::fs::File>>>;
+
 struct ValidatorLoopInbox {
+    events: OnceLock<(LoopEventLog, String)>,
+    /// Send-path settings resolved when the loop started; never re-read.
+    send_path: OnceLock<send_path::SendPathSettings>,
+    /// Last fresh signed prepare refused for a missing, locally applied payment.
+    omitted_payment: Mutex<Option<(u64, u64)>>,
     /// Timeout votes received from peers, keyed by authenticated sender.
     timeout_votes: Mutex<BTreeMap<String, VecDeque<BlockTimeoutVoteFile>>>,
     /// Timeout certificates received from peers, keyed by authenticated sender.
@@ -294,6 +403,9 @@ struct ValidatorLoopInbox {
 impl ValidatorLoopInbox {
     fn new(heartbeat_interval_ms: u64, initial_tip_height: u64) -> Self {
         Self {
+            events: OnceLock::new(),
+            send_path: OnceLock::new(),
+            omitted_payment: Mutex::new(None),
             timeout_votes: Mutex::new(BTreeMap::new()),
             certificates: Mutex::new(BTreeMap::new()),
             received_tx_ids: Mutex::new(BoundedTxIdSet::default()),
@@ -342,6 +454,39 @@ fn lookup_inbox(data_dir: &Path) -> Option<Arc<ValidatorLoopInbox>> {
         .lock()
         .ok()
         .and_then(|registry| registry.get(&inbox_key(data_dir)).cloned())
+}
+
+pub(crate) fn note_omitted_payment(data_dir: &Path, height: u64, view: u64) {
+    if let Some(inbox) = lookup_inbox(data_dir) {
+        if let Ok(mut last) = inbox.omitted_payment.lock() {
+            *last = (*last).max(Some((height, view)));
+        }
+    }
+}
+
+// n - q + 1 distinct, verified timeouts are enough to leave fewer than
+// a quorum waiting. Only the usual full certificate can advance the view.
+fn blocking_timeouts(n: usize, quorum: usize, reports: usize) -> bool {
+    reports > n.saturating_sub(quorum)
+}
+
+/// Do not let selective delivery turn a sequence of fresh proposals into
+/// unbounded rapid retries. The first refusal is immediate. Subsequent
+/// views at this height get progressively more time before acceleration.
+/// The normal timer, timeout certificates and high-QC rules are unchanged.
+fn acceleration_ready(view: u64, elapsed: Duration) -> bool {
+    let delay = if view == 0 {
+        0
+    } else {
+        1u64 << (view - 1).min(3)
+    };
+    elapsed >= Duration::from_secs(delay)
+}
+
+fn early_timeout_relay(expected: Option<Duration>, extended: bool, timeout_ms: u64) -> bool {
+    // A blocking set of verified current-view timeouts is itself evidence
+    // of a round even if this node has not seen the transaction yet.
+    !extended && expected.is_none_or(|wait| wait < Duration::from_millis(timeout_ms / 2))
 }
 
 /// Records the first moment this validator observed chain tip `tip_height`,
@@ -425,18 +570,38 @@ struct ValidatorLoopAck {
 pub(crate) fn is_validator_loop_schema(schema: &str) -> bool {
     matches!(
         schema,
-        VALIDATOR_LOOP_TX_SHARE_SCHEMA | VALIDATOR_LOOP_TIMEOUT_SCHEMA
+        VALIDATOR_LOOP_TX_SHARE_SCHEMA | VALIDATOR_LOOP_TIMEOUT_SCHEMA | PULL_SCHEMA
     )
+}
+
+/// The one validator-loop message a validator session carries: a transaction
+/// copy. Timeout votes and batch pulls keep their link-key signature.
+#[cfg(any(test, feature = "new-devnet-accounts"))]
+pub(crate) fn session_carries(schema: &str) -> bool {
+    schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA
+}
+
+/// Whether this validator takes a transaction copy on a session: its loop
+/// runs and started with `POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT=session`, or
+/// sends copies on sessions itself. Unset, the answer is no, and the
+/// listener treats such a copy as it did before the setting existed.
+#[cfg(feature = "new-devnet-accounts")]
+pub(crate) fn session_copies_accepted(data_dir: &Path) -> bool {
+    lookup_inbox(data_dir)
+        .and_then(|inbox| inbox.send_path.get().copied())
+        .is_some_and(|settings| settings.tx_share_accept)
 }
 
 fn topic_for_schema(schema: &str) -> Option<&'static str> {
     match schema {
+        PULL_SCHEMA => Some("validator_loop_batch_pull"),
         VALIDATOR_LOOP_TX_SHARE_SCHEMA => Some(VALIDATOR_LOOP_TX_SHARE_TOPIC),
         VALIDATOR_LOOP_TIMEOUT_SCHEMA => Some(VALIDATOR_LOOP_TIMEOUT_TOPIC),
         _ => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_validator_loop_message(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -445,6 +610,8 @@ fn send_validator_loop_message(
     schema: &str,
     body_json: &str,
     timeout_ms: u64,
+    stopping: &std::sync::atomic::AtomicBool,
+    options: &mut send_path::SendOptions,
 ) -> Result<ValidatorLoopAck, String> {
     let topic = topic_for_schema(schema)
         .ok_or_else(|| format!("validator loop schema `{schema}` has no topic"))?;
@@ -460,54 +627,428 @@ fn send_validator_loop_message(
         body_json.as_bytes(),
     )
     .map_err(|error| format!("validator loop frame failed: {error}"))?;
-    let auth = sign_transport_envelope_auth(data_dir, topology, local_node_id, &frame)?;
+    options.note_message_id(&frame.message_id);
+    let auth = if options.skip_signature {
+        None
+    } else {
+        let sign = || sign_transport_envelope_auth(data_dir, topology, local_node_id, &frame);
+        Some(if schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA {
+            options.sign_copy(data_dir, sign)?
+        } else {
+            options.timed_sign(sign)?
+        })
+    };
     let envelope = ValidatorLoopEnvelope {
         schema: schema.to_string(),
         topology_id: topology.topology_id.clone(),
         frame,
-        auth: Some(auth),
+        auth,
         body_json: body_json.to_string(),
     };
     let envelope_json = serde_json::to_string(&envelope)
         .map_err(|error| format!("validator loop envelope serialization failed: {error}"))?;
-    let mut stream = connect_transport_stream(&address, timeout_ms, "validator loop dial")?;
-    set_stream_timeout(&stream, timeout_ms)?;
-    stream
-        .write_all(envelope_json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
-        .map_err(|error| format!("validator loop send to `{target}` failed: {error}"))?;
-    let line = read_transport_line(&stream, "validator loop ack read")?;
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    if let Ok(error) = serde_json::from_str::<serde_json::Value>(&line) {
-        if error.get("schema").and_then(serde_json::Value::as_str)
-            != Some(VALIDATOR_LOOP_ACK_SCHEMA)
-        {
-            return Err(format!(
-                "validator loop peer `{target}` refused: {}",
-                line.trim()
-            ));
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    if schema == VALIDATOR_LOOP_TIMEOUT_SCHEMA {
+        if let Ok(parsed) = serde_json::from_str::<ValidatorLoopTimeoutBody>(body_json) {
+            let (height, view) = parsed
+                .votes
+                .first()
+                .map(|v| (v.block_height, v.view))
+                .or_else(|| {
+                    parsed
+                        .certificate
+                        .as_ref()
+                        .map(|c| (c.block_height, c.view))
+                })
+                .unwrap_or((0, 0));
+            if postfiat_node::crash_timeout_barrier(!parsed.votes.is_empty(), height, view, target)
+                == postfiat_node::CrashBarrierOutcome::Drop
+            {
+                return Err("validator loop timeout send dropped by crash barrier".to_string());
+            }
         }
     }
-    let ack: ValidatorLoopAck = serde_json::from_str(&line)
-        .map_err(|error| format!("validator loop ack parse failed: {error}"))?;
-    if ack.from != target || ack.to != local_node_id {
-        return Err(format!(
-            "validator loop ack from `{}` is misaddressed",
-            ack.from
-        ));
+    // A copy with a deadline of its own gets what is left of it at each
+    // step; without one these are `timeout_ms`, as before.
+    let dial_ms = options.step_timeout_ms(timeout_ms)?;
+    let stream = options.timed(send_path::SendStep::Connect, || {
+        connect_transport_stream(&address, dial_ms, "validator loop dial")
+    })?;
+    set_stream_timeout(&stream, options.step_timeout_ms(timeout_ms)?)?;
+    options.timed(send_path::SendStep::Write, || {
+        write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)
+    })?;
+    if schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA {
+        trace_hop(
+            data_dir,
+            local_node_id,
+            "forward_sent",
+            serde_json::json!({
+                "to": target, "message_id": envelope.frame.message_id, "forward_sent_ms": unix_ms()
+            }),
+        );
     }
+    let read_deadline = options.deadline;
+    let line = options
+        .timed(send_path::SendStep::Answer, || {
+            read_transport_line_detailed(
+                &stream,
+                "validator loop ack read",
+                read_deadline,
+                Some(stopping),
+            )
+        })
+        .map_err(TransportLineReadError::into_message)?;
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    validator_loop_ack_from_line(&line, target, local_node_id, &envelope.frame.message_id)
+        .map_err(AckError::into_message)
+}
+
+/// Why a peer's answer is not an ack for the message it answers.
+enum AckError {
+    /// The service's typed refusal line. `busy` is read from the refusal's
+    /// own `error` field, in full: the peer's store had another writer.
+    Refused {
+        message: String,
+        #[cfg_attr(
+            all(not(test), not(feature = "new-devnet-accounts")),
+            expect(dead_code, reason = "only a session copy acts on a busy refusal")
+        )]
+        busy: bool,
+    },
+    /// Another JSON line that is not an ack.
+    NotAnAck(String),
+    /// Not JSON, not an ack, or an ack for another message or validator.
+    Malformed(String),
+}
+
+impl AckError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Refused { message, .. } | Self::NotAnAck(message) | Self::Malformed(message) => {
+                message
+            }
+        }
+    }
+}
+
+/// The peer's one-line answer to a validator-loop message: its ack, checked
+/// against the message it answers, or why it is not one.
+fn validator_loop_ack_from_line(
+    line: &str,
+    target: &str,
+    local_node_id: &str,
+    message_id: &str,
+) -> Result<ValidatorLoopAck, AckError> {
+    if let Ok(error) = serde_json::from_str::<serde_json::Value>(line) {
+        let schema = error.get("schema").and_then(serde_json::Value::as_str);
+        if schema != Some(VALIDATOR_LOOP_ACK_SCHEMA) {
+            let message = format!(
+                "validator loop peer `{target}` refused: {}",
+                transport_text(line.trim(), TRANSPORT_DETAIL_BYTES)
+            );
+            return Err(
+                if schema == Some("postfiat-transport-validator-serve-rejection-v1") {
+                    // The field itself, not the shortened text above: the
+                    // listener marks a busy store by this name in `error`
+                    // (`transport_store_busy`).
+                    let busy = error
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|reason| reason.contains("storage_writer_busy"));
+                    AckError::Refused { message, busy }
+                } else {
+                    AckError::NotAnAck(message)
+                },
+            );
+        }
+    }
+    let mut ack: ValidatorLoopAck = serde_json::from_str(line).map_err(|error| {
+        AckError::Malformed(format!("validator loop ack parse failed: {error}"))
+    })?;
+    if ack.from != target || ack.to != local_node_id || ack.message_id != message_id {
+        return Err(AckError::Malformed(format!(
+            "validator loop ack from `{}` is misaddressed",
+            transport_text(&ack.from, TRANSPORT_KIND_BYTES)
+        )));
+    }
+    ack.detail.truncate(4);
+    for detail in &mut ack.detail {
+        *detail = transport_text(detail, TRANSPORT_DETAIL_BYTES).to_owned();
+    }
+    ack.message_id = transport_text(&ack.message_id, TRANSPORT_KIND_BYTES).to_owned();
     Ok(ack)
 }
 
-/// Called by the transport service for the two validator-loop schemas. The
-/// envelope must be signed by a validator in the topology and addressed here.
+/// What a sealed answer to a session copy means for the sender: a typed
+/// refusal is terminal unless it says the peer's store is busy; anything
+/// else that is not an ack for this copy is a protocol error.
+#[cfg(any(test, feature = "new-devnet-accounts"))]
+fn session_copy_answer(
+    line: &str,
+    target: &str,
+    local_node_id: &str,
+    message_id: &str,
+) -> Result<ValidatorLoopAck, send_path::SessionSendError> {
+    use send_path::SessionSendError;
+    validator_loop_ack_from_line(line, target, local_node_id, message_id).map_err(|error| {
+        match error {
+            AckError::Refused {
+                message,
+                busy: true,
+            } => SessionSendError::Busy(message),
+            AckError::Refused { message, .. } => SessionSendError::Refused(message),
+            AckError::NotAnAck(message) | AckError::Malformed(message) => {
+                SessionSendError::Protocol(message)
+            }
+        }
+    })
+}
+
+/// Sends one transaction copy to `target` over the copies' validator session
+/// (`POSTFIAT_VALIDATOR_TX_SHARE=session`). The envelope is the one the
+/// signed path sends, without its signature: the session authenticates the
+/// sender (docs/specs/tx-share-over-session-v1.md). No link-key signature is
+/// made here. No connection is opened when a usable kept session to the
+/// peer exists; otherwise one is dialled and a session set up.
+/// `options.deadline` is the budget of the socket steps (dial, write,
+/// read). It is not a completion time: waiting for the session pool's lock
+/// and the computation of the handshake can run past it.
+#[cfg(feature = "new-devnet-accounts")]
+fn send_tx_share_on_session(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_node_id: &str,
+    target: &str,
+    body_json: &str,
+    options: &mut send_path::SendOptions,
+) -> Result<ValidatorLoopAck, send_path::SessionSendError> {
+    use send_path::SessionSendError;
+    let deadline = options
+        .deadline
+        .ok_or_else(|| SessionSendError::Failed("a session copy needs a deadline".to_string()))?;
+    let frame = frame_message(
+        &network_domain_from_topology(topology),
+        local_node_id.to_string(),
+        Some(target.to_string()),
+        VALIDATOR_LOOP_TX_SHARE_TOPIC,
+        body_json.as_bytes(),
+    )
+    .map_err(|error| SessionSendError::Failed(format!("validator loop frame failed: {error}")))?;
+    options.note_message_id(&frame.message_id);
+    let message_id = frame.message_id.clone();
+    let envelope = ValidatorLoopEnvelope {
+        schema: VALIDATOR_LOOP_TX_SHARE_SCHEMA.to_string(),
+        topology_id: topology.topology_id.clone(),
+        frame,
+        auth: None,
+        body_json: body_json.to_string(),
+    };
+    let envelope_json = serde_json::to_string(&envelope).map_err(|error| {
+        SessionSendError::Failed(format!(
+            "validator loop envelope serialization failed: {error}"
+        ))
+    })?;
+    trace_hop(
+        data_dir,
+        local_node_id,
+        "forward_sent",
+        serde_json::json!({
+            "to": target, "message_id": message_id, "forward_sent_ms": unix_ms()
+        }),
+    );
+    let (line, connect_ms, write_ms, read_ms) = crate::transport_runtime::tx_share_on_session(
+        data_dir,
+        topology,
+        local_node_id,
+        target,
+        &envelope_json,
+        deadline,
+    )
+    .map_err(|error| match error {
+        crate::transport_runtime::SessionExchangeError::Unreachable(message) => {
+            SessionSendError::Unreachable(message)
+        }
+        crate::transport_runtime::SessionExchangeError::NotTaken(message) => {
+            SessionSendError::NotTaken(message)
+        }
+        crate::transport_runtime::SessionExchangeError::Failed(message) => {
+            SessionSendError::Failed(message)
+        }
+    })?;
+    options.note_session_exchange(connect_ms, write_ms, read_ms);
+    session_copy_answer(&line, target, local_node_id, &message_id)
+}
+
+#[cfg(not(feature = "new-devnet-accounts"))]
+fn send_tx_share_on_session(
+    _: &Path,
+    _: &NetworkTopology,
+    _: &str,
+    _: &str,
+    _: &str,
+    _: &mut send_path::SendOptions,
+) -> Result<ValidatorLoopAck, send_path::SessionSendError> {
+    Err(send_path::SessionSendError::Failed(
+        "validator sessions need the new-devnet-accounts build".to_string(),
+    ))
+}
+
+/// What a sending thread needs for one copy.
+struct CopyTarget<'a> {
+    data_dir: &'a Path,
+    topology: &'a NetworkTopology,
+    local: &'a str,
+    target: &'a str,
+    timeout_ms: u64,
+    stopping: &'a AtomicBool,
+    events: &'a LoopEventLog,
+    settings: send_path::SendPathSettings,
+    /// When the job was put in the queue and when this thread took it.
+    queued: (Instant, Instant),
+}
+
+impl CopyTarget<'_> {
+    fn timing_event(&self, options: &send_path::SendOptions, ok: bool) {
+        if let Some(fields) = options.event_fields(self.target, ok) {
+            write_loop_event(
+                self.events,
+                self.local,
+                send_path::SEND_TIMINGS_EVENT,
+                fields,
+            );
+        }
+    }
+
+    /// Waits before the next try and asks to wait no longer than `deadline`
+    /// (the thread may be woken a little late); false when the workers are
+    /// stopping or the deadline has come.
+    fn pause(&self, delay: Duration, deadline: Instant) -> bool {
+        let until = (Instant::now() + delay).min(deadline);
+        while Instant::now() < until && !self.stopping.load(Ordering::Acquire) {
+            thread::park_timeout(until.saturating_duration_since(Instant::now()));
+        }
+        !self.stopping.load(Ordering::Acquire) && Instant::now() < deadline
+    }
+
+    /// One transaction copy under `POSTFIAT_VALIDATOR_TX_SHARE=session`.
+    ///
+    /// The copy has one deadline, `timeout_ms` from the moment its thread
+    /// takes it from the queue, before any pause left by an earlier failed
+    /// copy. That pause, every session exchange, every pause between tries
+    /// and the signed fallback get what is left of it.
+    ///
+    /// The copy goes on the session, up to `SESSION_SHARE_ATTEMPTS` times
+    /// while the failure is transient and the deadline has not been seen to
+    /// pass. A terminal refusal and a protocol error end it without another
+    /// try. While the peer's state is `Session`, a peer
+    /// that is down, slow, or refuses costs no link-key signature. A peer in
+    /// the `Signed` state of `SessionShareState` gets the signed copy of
+    /// today: it is signed before the peer is dialled, so a signature is
+    /// made even if that peer has since become unreachable. Those
+    /// signatures are made one at a time across all peers
+    /// (`SendOptions::sign_copy`).
+    fn send_share_session_first(
+        &self,
+        body: &str,
+        tx_ids: Option<Vec<String>>,
+        state: &mut send_path::SessionShareState,
+    ) -> Result<ValidatorLoopAck, String> {
+        use send_path::{SessionSendError, SharePath};
+        let schema = VALIDATOR_LOOP_TX_SHARE_SCHEMA;
+        let deadline = self.queued.1 + Duration::from_millis(self.timeout_ms);
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let mut options =
+                send_path::SendOptions::for_message(self.settings, schema, tx_ids.clone())
+                    .on_path(state.route(Instant::now()));
+            options.deadline = Some(deadline);
+            options.queued = Some(self.queued);
+            options.attempt = attempt;
+            if options.path == SharePath::SignedFallback {
+                let result = send_validator_loop_message(
+                    self.data_dir,
+                    self.topology,
+                    self.local,
+                    self.target,
+                    schema,
+                    body,
+                    self.timeout_ms,
+                    self.stopping,
+                    &mut options,
+                );
+                self.timing_event(&options, result.is_ok());
+                return result;
+            }
+            let sent = send_tx_share_on_session(
+                self.data_dir,
+                self.topology,
+                self.local,
+                self.target,
+                body,
+                &mut options,
+            );
+            self.timing_event(&options, sent.is_ok());
+            let error = match sent {
+                Ok(ack) => {
+                    state.record(send_path::ShareOutcome::Answered, Instant::now());
+                    return Ok(ack);
+                }
+                Err(error) => error,
+            };
+            let judged_old = state.record(error.outcome(), Instant::now());
+            if let SessionSendError::Protocol(message) = &error {
+                write_loop_event(
+                    self.events,
+                    self.local,
+                    "tx_share_protocol_error",
+                    serde_json::json!({ "to": self.target, "error": message }),
+                );
+            }
+            if !error.transient() {
+                return Err(error.message().to_string());
+            }
+            if judged_old {
+                write_loop_event(
+                    self.events,
+                    self.local,
+                    "tx_share_session_unsupported",
+                    serde_json::json!({ "to": self.target, "error": error.message() }),
+                );
+                // The next pass sends this copy the signed way.
+                continue;
+            }
+            if attempt >= send_path::SESSION_SHARE_ATTEMPTS
+                || !self.pause(reconnect_delay(attempt), deadline)
+            {
+                return Err(error.message().to_string());
+            }
+        }
+    }
+}
+
+/// Called by the transport service for the three validator-loop schemas:
+/// transaction copy, timeout message and batch pull. The envelope must be
+/// addressed here and name a peer of the topology as its sender.
+///
+/// Outside a session (`session_peer` is `None`) the envelope must carry that
+/// validator's signature; the one exception is the test-only unsigned copy
+/// switch on a test chain.
+///
+/// `session_peer` is the authenticated peer of the validator session that
+/// carried the line, if one did. Then only a transaction copy is taken, it
+/// must carry no envelope signature, its sender must be the session peer,
+/// this validator must accept session copies, and it must pass the size
+/// check (`send_path::check_session_copy`, `check_session_copy_size`). The
+/// queue and the admission after these checks are the same either way.
 pub(crate) fn handle_validator_loop_line(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
     line: &str,
+    session_peer: Option<&str>,
 ) -> Result<(), String> {
     let envelope: ValidatorLoopEnvelope = serde_json::from_str(line)
         .map_err(|error| format!("validator loop envelope parse failed: {error}"))?;
@@ -543,7 +1084,34 @@ pub(crate) fn handle_validator_loop_line(
     ) {
         return Err("validator loop envelope payload does not match its frame".to_string());
     }
-    validate_transport_envelope_auth(envelope.auth.as_ref(), data_dir, topology, &envelope.frame)?;
+    if let Some(session_peer) = session_peer {
+        send_path::check_session_copy(
+            &envelope.schema,
+            envelope.auth.is_some(),
+            &envelope.frame.from,
+            session_peer,
+            lookup_inbox(data_dir)
+                .and_then(|inbox| inbox.send_path.get().copied())
+                .is_some_and(|settings| settings.tx_share_accept),
+        )?;
+        send_path::check_session_copy_size(
+            line.len(),
+            &envelope.frame.from,
+            transport_frame_limit(data_dir),
+        )?;
+    } else if !send_path::unsigned_tx_share_accepted(
+        &envelope.schema,
+        envelope.auth.is_some(),
+        &topology.chain_id,
+        || lookup_inbox(data_dir).and_then(|inbox| inbox.send_path.get().copied()),
+    ) {
+        validate_transport_envelope_auth(
+            envelope.auth.as_ref(),
+            data_dir,
+            topology,
+            &envelope.frame,
+        )?;
+    }
     let mut ack = ValidatorLoopAck {
         schema: VALIDATOR_LOOP_ACK_SCHEMA.to_string(),
         from: local_status.node_id.clone(),
@@ -552,6 +1120,9 @@ pub(crate) fn handle_validator_loop_line(
         ..ValidatorLoopAck::default()
     };
     match envelope.schema.as_str() {
+        PULL_SCHEMA => {
+            return batch_pull::serve(stream, data_dir, topology, &local_status.node_id, &envelope)
+        }
         VALIDATOR_LOOP_TX_SHARE_SCHEMA => {
             let body: ValidatorLoopTxShareBody = serde_json::from_str(&envelope.body_json)
                 .map_err(|error| format!("validator loop tx share parse failed: {error}"))?;
@@ -565,6 +1136,23 @@ pub(crate) fn handle_validator_loop_line(
                 "validator loop is not running on this validator; transactions not held".to_string()
             })?;
             let entries = body.entries.len() as u64;
+            // Only trace bounded public transaction ids from the authenticated frame.
+            let ids: Vec<_> = body
+                .entries
+                .pending
+                .iter()
+                .map(|entry| entry.tx_id.as_str())
+                .filter(|id| id.len() <= 128 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .collect();
+            trace_hop(
+                data_dir,
+                &local_status.node_id,
+                "forward_received",
+                serde_json::json!({
+                    "from": envelope.frame.from, "message_id": envelope.frame.message_id,
+                    "tx_ids": ids, "forward_received_ms": unix_ms()
+                }),
+            );
             let mut queues = inbox
                 .shared_entries
                 .lock()
@@ -615,12 +1203,9 @@ pub(crate) fn handle_validator_loop_line(
         }
         other => return Err(format!("validator loop schema `{other}` is not supported")),
     }
-    let ack_json = serde_json::to_string(&ack)
-        .map_err(|error| format!("validator loop ack serialization failed: {error}"))?;
+    write_json_line(stream, &ack)?;
     stream
-        .write_all(ack_json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
+        .flush()
         .map_err(|error| format!("validator loop ack write failed: {error}"))
 }
 
@@ -863,7 +1448,16 @@ fn admit_one<T: serde::Serialize>(
 ) -> io::Result<()> {
     let json = serde_json::to_string(value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    admit_with_stale_retry(data_dir, || admit(json.clone()))
+    admit_with_stale_retry(data_dir, || {
+        // Match local RPC admission. Each attempt reads the ledger, tip and
+        // governance. Drop the lease before any stale retry sleep or peer I/O.
+        let _lease = if fast_forward_enabled() {
+            NodeStore::new(data_dir).transactional_store_lease()?
+        } else {
+            None
+        };
+        admit(json.clone())
+    })
 }
 
 /// Admits each entry in order. Refusals are counted, not fatal: the sender
@@ -901,6 +1495,7 @@ fn admit_shared_entries(
             ack.already_known += 1;
             continue;
         }
+        let started = Instant::now();
         let result = admit_one(data_dir, &entry.transfer, |json| {
             postfiat_node::submit_signed_transfer_json_to_mempool(
                 postfiat_node::SignedTransferJsonSubmitOptions {
@@ -911,6 +1506,19 @@ fn admit_shared_entries(
             .map(|_| ())
         });
         if result.is_ok() {
+            if let Some(inbox) = inbox.as_ref() {
+                if let Some((events, node)) = inbox.events.get() {
+                    write_loop_event(
+                        events,
+                        node,
+                        "forward_admitted",
+                        serde_json::json!({
+                            "tx_id": postfiat_execution::transfer_tx_id(&entry.transfer),
+                            "forward_admitted_ms": unix_ms(), "elapsed_ms": monotonic_elapsed_ms(started),
+                        }),
+                    );
+                }
+            }
             existing_ids.insert(entry.tx_id.clone());
         }
         record(&entry.tx_id, result, ack);
@@ -1101,18 +1709,33 @@ fn run_shared_entry_admission(data_dir: &Path, inbox: &ValidatorLoopInbox, stop:
 }
 
 // ---------------------------------------------------------------------------
-// Peer workers: one FIFO per peer, so transactions reach each peer in the
+// Separate FIFOs per peer and topic. Transactions reach each peer in the
 // order this validator admitted them.
 // ---------------------------------------------------------------------------
 
+fn reconnect_delay(failures: u32) -> Duration {
+    if failures == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis((100u64 << (failures - 1).min(9)).min(30_000))
+}
+
 enum PeerJob {
-    Share(postfiat_types::MempoolState),
+    /// The entries and the moment they were put in the queue.
+    Share(postfiat_types::MempoolState, Instant),
     Timeout(String),
 }
 
+#[derive(Default)]
 struct PeerWorkers {
+    #[cfg(test)]
+    in_process: Option<(String, Vec<PathBuf>)>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     senders: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
+    priority: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
     handles: Vec<thread::JoinHandle<()>>,
+    /// Test-only switch of `send_path`: transactions are not copied to peers.
+    tx_share_off: bool,
 }
 
 impl PeerWorkers {
@@ -1123,54 +1746,163 @@ impl PeerWorkers {
         peers: &[String],
         timeout_ms: u64,
         events: Arc<Mutex<Option<std::fs::File>>>,
+        settings: send_path::SendPathSettings,
     ) -> Self {
+        #[cfg(test)]
+        if data_dir.join("in-process-timeouts").is_file() {
+            let dirs = peers
+                .iter()
+                .map(|id| data_dir.parent().unwrap().join(id))
+                .collect();
+            return Self {
+                in_process: Some((local_node_id.to_owned(), dirs)),
+                ..Default::default()
+            };
+        }
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut senders = BTreeMap::new();
+        let mut priority = BTreeMap::new();
         let mut handles = Vec::new();
         for peer in peers {
-            let (sender, receiver) = mpsc::sync_channel::<PeerJob>(SHARE_QUEUE_DEPTH);
-            let data_dir = data_dir.to_path_buf();
-            let topology = topology.clone();
-            let local = local_node_id.to_string();
-            let target = peer.clone();
-            let events = Arc::clone(&events);
-            handles.push(thread::spawn(move || {
-                while let Ok(job) = receiver.recv() {
-                    let (schema, body, label) = match job {
-                        PeerJob::Share(entries) => {
-                            let count = entries.len();
-                            match serde_json::to_string(&ValidatorLoopTxShareBody { entries }) {
-                                Ok(body) => (
-                                    VALIDATOR_LOOP_TX_SHARE_SCHEMA,
-                                    body,
-                                    format!("tx_share entries={count}"),
-                                ),
-                                Err(_) => continue,
+            for queue in [&mut senders, &mut priority] {
+                let (sender, receiver) = mpsc::sync_channel::<PeerJob>(SHARE_QUEUE_DEPTH);
+                let data_dir = data_dir.to_path_buf();
+                let topology = topology.clone();
+                let local = local_node_id.to_string();
+                let target = peer.clone();
+                let events = Arc::clone(&events);
+                let stopping = Arc::clone(&stopping);
+                handles.push(thread::spawn(move || {
+                    let mut failures = 0u32;
+                    let mut retry_at = Instant::now();
+                    let mut session_state = send_path::SessionShareState::default();
+                    while let Ok(job) = receiver.recv() {
+                        // Taken now: the pause after an earlier failure
+                        // counts against this copy's deadline.
+                        let taken = Instant::now();
+                        // A copy on the session path has a deadline of its
+                        // own: it does not wait for the pause past it, and
+                        // one whose deadline has come is given up here,
+                        // before it is serialised. Every other message
+                        // waits out the pause, as before.
+                        let copy_deadline = (settings.tx_share_session
+                            && matches!(job, PeerJob::Share(..)))
+                        .then(|| taken + Duration::from_millis(timeout_ms));
+                        let wait_until = copy_deadline.map_or(retry_at, |deadline| retry_at.min(deadline));
+                        while Instant::now() < wait_until && !stopping.load(Ordering::Acquire) {
+                            thread::park_timeout(
+                                wait_until.saturating_duration_since(Instant::now()),
+                            );
+                        }
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if copy_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            write_loop_event(
+                                &events,
+                                &local,
+                                "peer_send_failed",
+                                serde_json::json!({
+                                    "to": target,
+                                    "message": "tx_share",
+                                    "error": "the copy's deadline passed before it was sent",
+                                }),
+                            );
+                            continue;
+                        }
+                        let queued = match &job {
+                            PeerJob::Share(_, queued) => *queued,
+                            PeerJob::Timeout(_) => taken,
+                        };
+                        let (schema, body, label, tx_ids) = match job {
+                            PeerJob::Share(entries, _) => {
+                                let count = entries.len();
+                                let tx_ids = settings.timers.then(|| mempool_tx_ids(&entries));
+                                match serde_json::to_string(&ValidatorLoopTxShareBody { entries }) {
+                                    Ok(body) => (
+                                        VALIDATOR_LOOP_TX_SHARE_SCHEMA,
+                                        body,
+                                        format!("tx_share entries={count}"),
+                                        tx_ids,
+                                    ),
+                                    Err(_) => continue,
+                                }
                             }
+                            PeerJob::Timeout(body) => (
+                                VALIDATOR_LOOP_TIMEOUT_SCHEMA,
+                                body,
+                                "timeout".to_string(),
+                                None,
+                            ),
+                        };
+                        let copy = CopyTarget {
+                            data_dir: &data_dir,
+                            topology: &topology,
+                            local: &local,
+                            target: &target,
+                            timeout_ms,
+                            stopping: &stopping,
+                            events: &events,
+                            settings,
+                            queued: (queued, taken),
+                        };
+                        let result = if settings.tx_share_session
+                            && schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA
+                        {
+                            copy.send_share_session_first(&body, tx_ids, &mut session_state)
+                        } else {
+                            let mut options =
+                                send_path::SendOptions::for_message(settings, schema, tx_ids);
+                            options.queued = Some((queued, taken));
+                            options.attempt = 1;
+                            let result = send_validator_loop_message(
+                                &data_dir,
+                                &topology,
+                                &local,
+                                &target,
+                                schema,
+                                &body,
+                                timeout_ms,
+                                &stopping,
+                                &mut options,
+                            );
+                            copy.timing_event(&options, result.is_ok());
+                            result
+                        };
+                        if let Err(error) = result {
+                            failures = failures.saturating_add(1);
+                            retry_at = Instant::now() + reconnect_delay(failures);
+                            write_loop_event(
+                                &events,
+                                &local,
+                                "peer_send_failed",
+                                serde_json::json!({ "to": target, "message": label, "error": error }),
+                            );
+                        } else {
+                            failures = 0;
                         }
-                        PeerJob::Timeout(body) => {
-                            (VALIDATOR_LOOP_TIMEOUT_SCHEMA, body, "timeout".to_string())
-                        }
-                    };
-                    let result = send_validator_loop_message(
-                        &data_dir, &topology, &local, &target, schema, &body, timeout_ms,
-                    );
-                    if let Err(error) = result {
-                        write_loop_event(
-                            &events,
-                            &local,
-                            "peer_send_failed",
-                            serde_json::json!({ "to": target, "message": label, "error": error }),
-                        );
                     }
-                }
-            }));
-            senders.insert(peer.clone(), sender);
+                }));
+                queue.insert(peer.clone(), sender);
+            }
         }
-        Self { senders, handles }
+        Self {
+            #[cfg(test)]
+            in_process: None,
+            stopping,
+            senders,
+            priority,
+            handles,
+            tx_share_off: settings.no_tx_share,
+        }
     }
 
     fn send(&self, peer: &str, job: PeerJob) {
-        if let Some(sender) = self.senders.get(peer) {
+        let queue = match &job {
+            PeerJob::Timeout(_) => &self.priority,
+            PeerJob::Share(..) => &self.senders,
+        };
+        if let Some(sender) = queue.get(peer) {
             // A full queue drops the job: the peer is slow or down, and the
             // timeout path resends what matters.
             let _ = sender.try_send(job);
@@ -1178,8 +1910,11 @@ impl PeerWorkers {
     }
 
     fn share(&self, peer: &str, entries: &postfiat_types::MempoolState) {
+        if self.tx_share_off {
+            return;
+        }
         for chunk in chunk_mempool(entries) {
-            self.send(peer, PeerJob::Share(chunk));
+            self.send(peer, PeerJob::Share(chunk, Instant::now()));
         }
     }
 
@@ -1193,6 +1928,11 @@ impl PeerWorkers {
     }
 
     fn broadcast_timeout(&self, body: &ValidatorLoopTimeoutBody) {
+        #[cfg(test)]
+        if let Some((sender, dirs)) = &self.in_process {
+            tests::race::broadcast(sender, dirs, body);
+            return;
+        }
         let Ok(json) = serde_json::to_string(body) else {
             return;
         };
@@ -1202,7 +1942,12 @@ impl PeerWorkers {
     }
 
     fn stop(self) {
+        self.stopping.store(true, Ordering::Release);
         drop(self.senders);
+        drop(self.priority);
+        for handle in &self.handles {
+            handle.thread().unpark();
+        }
         for handle in self.handles {
             let _ = handle.join();
         }
@@ -1215,6 +1960,24 @@ impl PeerWorkers {
 
 fn validator_loop_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(VALIDATOR_LOOP_DIR)
+}
+
+/// Unix milliseconds allow joining separate RPC and validator processes.
+/// Use monotonic round_ms for durations. Never subtract unsynchronised hosts.
+pub(crate) fn trace_hop(data_dir: &Path, node: &str, event: &str, fields: serde_json::Value) {
+    if let Some(inbox) = lookup_inbox(data_dir) {
+        if let Some((events, _)) = inbox.events.get() {
+            write_loop_event(events, node, event, fields);
+        }
+    } else if matches!(event, "tx_admitted" | "receipt_confirmed") {
+        // rpc-serve commonly runs in a separate process from the loop.
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .append(true)
+            .open(validator_loop_dir(data_dir).join(VALIDATOR_LOOP_EVENTS_FILE))
+        {
+            write_loop_event(&Arc::new(Mutex::new(Some(file))), node, event, fields);
+        }
+    }
 }
 
 fn write_loop_event(
@@ -1235,7 +1998,7 @@ fn write_loop_event(
     let line = record.to_string();
     if let Ok(mut file) = events.lock() {
         if let Some(file) = file.as_mut() {
-            let _ = writeln!(file, "{line}");
+            let _ = file.write_all(format!("{line}\n").as_bytes());
         }
     }
     if std::env::var_os("POSTFIAT_VALIDATOR_LOOP_QUIET").is_none() {
@@ -1298,6 +2061,7 @@ pub(crate) struct ValidatorLoopReport {
 }
 
 struct HeightContext {
+    validator_profile: bool,
     validator_ids: Vec<String>,
     quorum: usize,
     consensus_v2_active: bool,
@@ -1394,6 +2158,7 @@ fn height_context(data_dir: &Path, height: u64) -> Result<HeightContext, String>
         .is_some_and(|activation| height >= activation)
         && consensus_v2_active;
     Ok(HeightContext {
+        validator_profile: genesis.validator_profile.is_some(),
         validator_ids: validators.validator_ids(),
         quorum: validators.quorum,
         consensus_v2_active,
@@ -1442,15 +2207,23 @@ fn prune_old_loop_artifacts(loop_dir: &Path, current_height: u64) {
 }
 
 /// Removes old vote-request artifacts under `<vote-dir>/requests/` whose
-/// proposal height falls below the retention window.
+/// proposal height falls below the retention window, and stale staging
+/// directories under `<vote-dir>/proposal-requests/`.
 ///
 /// Serve workers write `.batch.json` before `.proposal.json`, so fresh
 /// orphan files and unparseable `.proposal.json` files are left untouched.
-fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64) {
+fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64, profile: bool) {
     #[derive(serde::Deserialize)]
     struct ProposalHeightOnly {
         block_height: u64,
     }
+
+    // Proposal staging directories are removed by their owner when the request
+    // ends; this only sweeps what a killed process left behind.
+    crate::transport_runtime::prune_stale_transport_proposal_request_dirs(
+        vote_dir,
+        crate::transport_runtime::STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    );
 
     let keep_from = current_height.saturating_sub(VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS);
     if keep_from == 0 {
@@ -1483,7 +2256,11 @@ fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64) {
             }
             let Ok(raw) = read_bounded_transport_text(
                 &entry.path(),
-                MAX_VOTE_REQUEST_PROPOSAL_BYTES,
+                if profile {
+                    postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES as u64
+                } else {
+                    MAX_VOTE_REQUEST_PROPOSAL_BYTES
+                },
                 "vote request proposal",
             ) else {
                 continue;
@@ -1620,11 +2397,29 @@ pub(crate) fn run_validator_loop(
         local_status.block_height.saturating_add(1),
         "validator loop",
     )?;
+    // The send-path settings are resolved once, here, and the sending code
+    // does not read them from the environment again. One setting is still
+    // read later: opening a session reads the hello setting each time
+    // (`HelloMode::from_env`), as it does for the rounds.
+    let send_path_settings = send_path::SendPathSettings::from_env(&topology.chain_id);
+    send_path_settings.announce();
+    if let Some(setting) = send_path_settings.session_setting() {
+        crate::transport_runtime::check_tx_share_session_fits_chain(
+            &setting,
+            &config.data_dir,
+            &topology,
+            &local_status.node_id,
+        )?;
+    }
     let inbox = register_inbox(
         &config.data_dir,
         config.heartbeat_interval_ms,
         local_status.block_height,
     )?;
+    let _ = inbox.send_path.set(send_path_settings);
+    let _ = inbox
+        .events
+        .set((Arc::clone(&events), local_status.node_id.clone()));
     let heartbeat_height = Arc::new(AtomicU64::new(local_status.block_height.saturating_add(1)));
     let heartbeat_view = Arc::new(AtomicU64::new(0));
     write_heartbeat(
@@ -1638,16 +2433,54 @@ pub(crate) fn run_validator_loop(
             view: 0,
         },
     );
+    // The large loopback test admits transactions locally and has no
+    // FastPay policy or RPC server. Retain the transport and catch-up
+    // threads, with no dedicated idle workers in that fixture.
+    let background = !(cfg!(test) && config.data_dir.join("compact-loopback").is_file());
     thread::scope(|scope| {
+        if background {
+            scope.spawn(|| {
+                crate::transport_runtime::fastpay_pull::run(
+                    &config.data_dir,
+                    &topology,
+                    &local_status.node_id,
+                    shutdown,
+                );
+            });
+            // A node may go many heights without proposing. Keep delivery
+            // maintenance off the vote and heartbeat threads, including startup.
+            scope.spawn(|| {
+                while !shutdown.load(Ordering::Acquire) {
+                    let more = read_tip_height(&config.data_dir)
+                        .and_then(|height| {
+                            drain_certified_send_pass(
+                                &config.data_dir,
+                                &config.topology_file,
+                                height,
+                            )
+                        })
+                        .unwrap_or_else(|error| {
+                            eprintln!("WARN certified send maintenance failed: {error}");
+                            false
+                        });
+                    for _ in 0..if more { 1 } else { 100 } {
+                        if shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            });
+        }
         let admission_stop = Arc::new(AtomicBool::new(false));
-        let admission = {
+        let admission = background.then(|| {
             let inbox = Arc::clone(&inbox);
             let stop = Arc::clone(&admission_stop);
             let data_dir = config.data_dir.clone();
             scope.spawn(move || run_shared_entry_admission(&data_dir, &inbox, &stop))
-        };
+        });
         let heartbeat_stop = Arc::new(AtomicBool::new(false));
-        let heartbeat_refresher = {
+        let heartbeat_refresher = background.then(|| {
             let data_dir = config.data_dir.clone();
             let node_id = local_status.node_id.clone();
             let height = Arc::clone(&heartbeat_height);
@@ -1656,14 +2489,14 @@ pub(crate) fn run_validator_loop(
             scope.spawn(move || {
                 run_heartbeat_refresher(&data_dir, &node_id, &height, &view, &stop, shutdown);
             })
-        };
+        });
         let lifecycle = LoopLifecycleGuard {
             data_dir: config.data_dir.clone(),
             inbox: Arc::clone(&inbox),
             heartbeat_stop,
-            heartbeat_refresher: Some(heartbeat_refresher),
+            heartbeat_refresher,
             admission_stop,
-            admission: Some(admission),
+            admission,
         };
         let workers = PeerWorkers::start(
             &config.data_dir,
@@ -1672,6 +2505,7 @@ pub(crate) fn run_validator_loop(
             &peers,
             config.round_timeout_ms,
             Arc::clone(&events),
+            send_path_settings,
         );
         let mut runtime = LoopRuntime {
             config: &config,
@@ -1698,6 +2532,27 @@ pub(crate) fn run_validator_loop(
                 "max_block_bytes": config.max_block_bytes,
             }),
         );
+        if send_path_settings.tx_share_session || send_path_settings.tx_share_accept {
+            runtime.event(
+                "send_path_settings",
+                serde_json::json!({
+                    "tx_share": if send_path_settings.tx_share_session { "session" } else { "signed" },
+                    "tx_share_accept": send_path_settings.tx_share_accept,
+                }),
+            );
+        }
+        // After a kill between commit and dispatch the mempool may already
+        // be empty. Resume owed sends even if this node has no next proposal.
+        // A zero wait starts the existing workers without waiting for quorum.
+        // Only the normal proposal gate decides whether a proposal may start.
+        if let Err(error) =
+            certified_delivery_quorum_check(&config.data_dir, &config.topology_file, 0)
+        {
+            runtime.event(
+                "delivery_recovery_error",
+                serde_json::json!({ "error": error }),
+            );
+        }
         let now = Instant::now();
         let mut state = LoopState {
             height: 0,
@@ -1717,12 +2572,38 @@ pub(crate) fn run_validator_loop(
             context: None,
         };
         let poll = Duration::from_millis(config.poll_ms);
+        #[cfg(target_os = "linux")]
+        let mut wake = if fast_forward_enabled() {
+            FileWake::replacement(&config.data_dir, postfiat_storage::MEMPOOL_FILE)
+                .map_err(|error| {
+                    runtime.event(
+                        "mempool_watch_failed",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
         let mut result = Ok(());
         while !shutdown.load(Ordering::Acquire) {
             if let Err(error) = loop_tick(&mut runtime, &mut state) {
                 runtime.event("tick_error", serde_json::json!({ "error": error }));
             }
             runtime.sync_heartbeat_position(state.height, state.view);
+            #[cfg(target_os = "linux")]
+            if let Some(watch) = &mut wake {
+                match watch.wait(poll) {
+                    Ok(()) => continue,
+                    Err(error) => {
+                        runtime.event(
+                            "mempool_watch_failed",
+                            serde_json::json!({"error": error.to_string()}),
+                        );
+                        wake = None;
+                    }
+                }
+            }
             thread::sleep(poll);
         }
         drop(lifecycle);
@@ -1768,16 +2649,89 @@ fn enter_height(
     state.timer_extended.retain(|(h, _)| *h >= height);
     state.verified_votes.retain(|(h, _), _| *h >= height);
     state.failed_aggregations.retain(|(h, _, _)| *h >= height);
-    state.context = Some(height_context(&runtime.config.data_dir, height)?);
+    let context = height_context(&runtime.config.data_dir, height)?;
+    let profile = context.validator_profile;
+    state.context = Some(context);
     prune_old_loop_artifacts(&runtime.loop_dir, height);
-    prune_old_vote_request_artifacts(&runtime.config.vote_dir, height);
+    prune_old_vote_request_artifacts(&runtime.config.vote_dir, height, profile);
     let pruned = postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir)
         .map_err(|error| format!("validator loop mempool prune failed: {error}"))?;
     runtime.event(
         "height",
         serde_json::json!({ "height": height, "pruned_unexecutable_entries": pruned }),
     );
+    adopt_saved_timeout_certificates(runtime, state);
     Ok(())
+}
+
+/// Moves a validator that starts in the middle of a height to the view its
+/// saved timeout certificates prove. A restart begins every height at view 0,
+/// but the signer keeps its round floor on disk and refuses anything below
+/// it: when all validators restart after the same view changes, none can sign
+/// at view 0 and none holds a certificate in memory to move the others. The
+/// certificates this loop formed or received are on disk under
+/// `timeouts/h<height>/v<view>/`; each is verified again before it is used,
+/// and `adopt_certificate` sends it to every peer.
+fn adopt_saved_timeout_certificates(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) {
+    let dir = runtime
+        .loop_dir
+        .join("timeouts")
+        .join(format!("h{}", state.height));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut saved = Vec::new();
+    for entry in entries.flatten() {
+        let Some(view) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix('v'))
+            .and_then(|view| view.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        for name in ["certificate.json", "received-certificate.json"] {
+            let path = entry.path().join(name);
+            if path.is_file() {
+                saved.push((view, path));
+            }
+        }
+    }
+    saved.sort();
+    // Highest view first: one verified certificate is enough, and a lower one
+    // is tried only when a higher file is unreadable or does not verify.
+    for (view, path) in saved.into_iter().rev() {
+        if view < state.view {
+            break;
+        }
+        let certificate = std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<BlockTimeoutCertificateFile>(&bytes)
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|certificate| {
+                if certificate.block_height != state.height || certificate.view != view {
+                    return Err("certificate is for another height or view".to_owned());
+                }
+                postfiat_node::verify_block_timeout_certificate(
+                    &runtime.config.data_dir,
+                    &certificate,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(certificate)
+            });
+        match certificate {
+            Ok(certificate) => {
+                adopt_certificate(runtime, state, certificate, path, "saved");
+                return;
+            }
+            Err(error) => runtime.event(
+                "saved_certificate_refused",
+                serde_json::json!({ "height": state.height, "view": view, "error": error }),
+            ),
+        }
+    }
 }
 
 fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(), String> {
@@ -1810,7 +2764,7 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
                     .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
             if leader != runtime.node_id {
                 let carryover = filter_mempool(&mempool, |tx_id| !fresh_ids.contains(tx_id));
-                if !carryover.is_empty() {
+                if !carryover.is_empty() && !runtime.workers.tx_share_off {
                     runtime.workers.share(&leader, &carryover);
                     runtime.event(
                         "leader_tx_refreshed",
@@ -1824,8 +2778,34 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
             }
         }
     }
-    if !fresh.is_empty() {
-        runtime.workers.share_all(&fresh);
+    if !fresh.is_empty() && !runtime.workers.tx_share_off {
+        if fast_forward_enabled() {
+            let context = state
+                .context
+                .as_ref()
+                .ok_or("missing validator loop context")?;
+            let leader = postfiat_ordering_fast::leader_for_view(
+                &context.validator_ids,
+                state.height,
+                state.view,
+            )
+            .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
+            // One enqueue per peer on its normal bounded FIFO. The leader
+            // does not wait for serialization of all the other peers' chunks.
+            if leader != runtime.node_id {
+                runtime.workers.share(&leader, &fresh);
+            }
+            for peer in runtime
+                .workers
+                .senders
+                .keys()
+                .filter(|peer| **peer != leader)
+            {
+                runtime.workers.share(peer, &fresh);
+            }
+        } else {
+            runtime.workers.share_all(&fresh);
+        }
         runtime.event(
             "tx_shared",
             serde_json::json!({ "height": state.height, "entries": fresh.len() }),
@@ -1852,6 +2832,30 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         .as_ref()
         .and_then(|(certificate, _)| certificate.consensus_v2_certificate.as_ref())
         .is_some_and(|tc| tc.high_qc.is_some());
+    let round = (state.height, state.view);
+    if context.consensus_v2_active
+        && !has_required_reproposal
+        && !state.timeout_sent_at.contains_key(&round)
+    {
+        let refused = runtime
+            .inbox
+            .omitted_payment
+            .lock()
+            .is_ok_and(|last| *last == Some(round));
+        let reports = state.verified_votes.get(&round).map_or(0, BTreeMap::len);
+        let relay = blocking_timeouts(context.validator_ids.len(), context.quorum, reports)
+            && early_timeout_relay(
+                state.expected_since.map(|since| since.elapsed()),
+                state.timer_extended.contains(&round),
+                runtime.timeout_ms(state.view),
+            );
+        if acceleration_ready(state.view, state.view_entered.elapsed())
+            && (relay || (refused && !prepared_in_round(&runtime.config.data_dir, round)))
+        {
+            send_timeout_vote(runtime, state)?;
+            return Ok(());
+        }
+    }
     let block_expected = has_required_reproposal || pending || heartbeat_due;
     if !block_expected {
         state.expected_since = None;
@@ -1862,8 +2866,10 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         postfiat_ordering_fast::leader_for_view(&context.validator_ids, state.height, state.view)
             .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
     let expected_since = *state.expected_since.get_or_insert_with(Instant::now);
-    let round = (state.height, state.view);
-    if leader == runtime.node_id && !state.proposed.contains(&round) {
+    if leader == runtime.node_id
+        && !state.proposed.contains(&round)
+        && !postfiat_node::crash_proposal_held(state.height, state.view)
+    {
         if propose(runtime, state, heartbeat_due)? {
             state.proposed.insert(round);
         }
@@ -1999,6 +3005,18 @@ fn absorb_inbox(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<
                 let json = serde_json::to_vec_pretty(&certificate).map_err(|error| {
                     format!("validator loop certificate serialization failed: {error}")
                 })?;
+                if postfiat_node::crash_received(
+                    &runtime.config.data_dir,
+                    certificate.block_height,
+                    certificate.view,
+                    &path,
+                    &json,
+                )
+                .map_err(|error| {
+                    format!("validator loop certificate split write failed: {error}")
+                })? {
+                    continue;
+                }
                 std::fs::write(&path, json)
                     .map_err(|error| format!("validator loop certificate write failed: {error}"))?;
                 adopt_certificate(runtime, state, certificate, path, "received");
@@ -2117,6 +3135,13 @@ fn try_form_timeout_certificate(
             certificate_file: certificate_file.clone(),
         }) {
             Ok(certificate) => {
+                postfiat_node::crash_cut("C4c", &runtime.config.data_dir, Some(height), Some(view));
+                postfiat_node::crash_cut(
+                    "C4c-all",
+                    &runtime.config.data_dir,
+                    Some(height),
+                    Some(view),
+                );
                 runtime.report.timeout_certificates_formed += 1;
                 adopt_certificate(runtime, state, certificate, certificate_file, "formed");
                 // The new proposer may have refused something out of order.
@@ -2198,6 +3223,12 @@ fn adopt_certificate(
     state.timeout_certificate = Some((certificate, path));
     state.view_entered = Instant::now();
     state.expected_since = Some(state.view_entered);
+    postfiat_node::crash_cut(
+        "C3b",
+        &runtime.config.data_dir,
+        Some(state.height),
+        Some(next_view),
+    );
 }
 
 fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(), String> {
@@ -2228,19 +3259,46 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
     }) {
         Ok(vote) => vote,
         Err(error) => {
+            let error_text = error.to_string();
             runtime.event(
                 "timeout_vote_failed",
                 serde_json::json!({
                     "height": state.height,
                     "view": state.view,
-                    "error": error.to_string(),
+                    "error": error_text,
                 }),
             );
+            // If the local tip moved ahead of a stale `chain_tip_generation.v1`
+            // sidecar (e.g., after a crash between commit and sidecar write),
+            // reconcile the sidecar immediately so the next tick advances height.
+            if error_text.contains("storage_vote_blocked_ambiguous_local_state") {
+                if let Err(reconcile_error) =
+                    read_tip_height_authoritative(&runtime.config.data_dir)
+                {
+                    runtime.event(
+                        "sidecar_reconcile_failed",
+                        serde_json::json!({
+                            "height": state.height,
+                            "view": state.view,
+                            "error": reconcile_error,
+                        }),
+                    );
+                }
+            }
             return Ok(());
         }
     };
     if first {
         runtime.report.timeout_votes_signed += 1;
+    } else if let Some(ctx) = state.context.as_ref() {
+        let reports = state.verified_votes.get(&round).map_or(0, BTreeMap::len);
+        if reports < ctx.quorum {
+            runtime.event("block_quorum_unavailable",serde_json::json!({
+                "height":state.height,"view":state.view,"timeout_reports":reports,"required":ctx.quorum,
+                "block_protocol":"consensus_v2","cobalt_can_finalize":false,
+                "action":"continue view recovery; if quorum permanently lost, require offline governance and a new chain domain"
+            }));
+        }
     }
     runtime.event(
         if first {
@@ -2260,6 +3318,12 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
         .entry(round)
         .or_default()
         .insert(runtime.node_id.clone(), vote.clone());
+    postfiat_node::crash_cut(
+        "C4a",
+        &runtime.config.data_dir,
+        Some(state.height),
+        Some(state.view),
+    );
     runtime
         .workers
         .broadcast_timeout(&ValidatorLoopTimeoutBody {
@@ -2323,12 +3387,21 @@ fn find_reproposal_batch(
     candidates
         .into_iter()
         .find_map(|(proposal_file, batch_file)| {
-            let proposal: BlockProposalFile =
-                serde_json::from_slice(&std::fs::read(&proposal_file).ok()?).ok()?;
-            (proposal.block_height == height
-                && proposal.payload_hash == payload_hash
-                && batch_file.is_file())
-            .then_some((batch_file, proposal.batch_kind))
+            let dir = &runtime.config.data_dir;
+            let limit = transport_frame_limit(dir);
+            let raw = read_bounded_transport_text(&proposal_file, limit, "saved proposal").ok()?;
+            let proposal: BlockProposalFile = serde_json::from_str(&raw).ok()?;
+            // Skip unrelated requests before reading the batch. A damaged local
+            // copy must not prevent recovery from the certified voters.
+            if proposal.block_height != height
+                || postfiat_node::proposal_payload_commitment(dir, &proposal).ok()? != payload_hash
+            {
+                return None;
+            }
+            let batch = read_bounded_transport_text(&batch_file, limit, "saved batch").ok()?;
+            let item = batch_pull::Retained { proposal, batch };
+            batch_pull::check(dir, height, payload_hash, &item).ok()?;
+            Some((batch_file, item.proposal.batch_kind))
         })
 }
 
@@ -2350,6 +3423,10 @@ fn write_heartbeat_batch(data_dir: &Path, height: u64, batch_file: &Path) -> Res
         chain_id: genesis.chain_id.clone(),
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
+        root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
+        fastpay_compact_filings: genesis.root_account_hash.is_some()
+            && genesis.fastpay_compact_recovery_activation_height.is_some(),
     };
     let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)
         .map_err(|error| format!("validator loop heartbeat batch failed: {error}"))?
@@ -2385,7 +3462,10 @@ fn propose(
         .map(|qc| qc.block.payload_hash.clone());
     let (batch_kind, transaction_count, kind) = if let Some(payload_hash) = required_payload {
         // The certificate's prepare QC fixes the block of this view.
-        match find_reproposal_batch(runtime, height, &payload_hash) {
+        match find_reproposal_batch(runtime, height, &payload_hash).or_else(|| {
+            let (tc, _) = state.timeout_certificate.as_ref()?;
+            batch_pull::recover(runtime, tc, &round_dir)
+        }) {
             Some((source, batch_kind)) => {
                 std::fs::copy(&source, &batch_file)
                     .map_err(|error| format!("validator loop re-proposal copy failed: {error}"))?;
@@ -2448,6 +3528,16 @@ fn propose(
         runtime.config.max_view_timeout_ms,
         view,
     );
+    // With the timers on, the round starts at one moment: both clocks are
+    // read here and the trace below carries this Unix time.
+    let receipt_path_on = receipt_path_timers::enabled();
+    let receipt_path_round_start = receipt_path_on.then(receipt_path_timers::Boundary::now);
+    runtime.event(
+        "round_start",
+        serde_json::json!({
+            "height": height, "view": view, "round_start_ms": receipt_path_round_start.map_or_else(unix_ms, |start| start.unix_ms())
+        }),
+    );
     let started = Instant::now();
     let result = transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
         data_dir: runtime.config.data_dir.clone(),
@@ -2477,13 +3567,17 @@ fn propose(
         required_parent: None,
     });
     let round_ms = started.elapsed().as_millis() as u64;
+    let tip_read_start = receipt_path_on.then(receipt_path_timers::now);
     let tip_after = read_tip_height_authoritative(&runtime.config.data_dir)?;
+    let post_round_tip_read_ms = tip_read_start.map(receipt_path_timers::ms_since);
+    let mut post_round_mempool_prune_ms = None;
     let finalized = tip_after >= height;
     if finalized {
         note_tip_height_observed(&runtime.config.data_dir, tip_after);
-        if let Err(error) =
-            postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir)
-        {
+        let prune_start = receipt_path_on.then(receipt_path_timers::now);
+        let pruned = postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir);
+        post_round_mempool_prune_ms = prune_start.map(receipt_path_timers::ms_since);
+        if let Err(error) = pruned {
             runtime.event(
                 "post_commit_mempool_prune_failed",
                 serde_json::json!({
@@ -2506,23 +3600,43 @@ fn propose(
         })
     });
     match result {
-        Ok(_) if finalized => {
+        Ok(report) if finalized => {
             state.consecutive_failures = 0;
             runtime.report.blocks_proposed += 1;
             if transaction_count == Some(0) {
                 runtime.report.heartbeat_blocks_proposed += 1;
             }
-            runtime.event(
-                "block",
-                serde_json::json!({
-                    "height": height,
-                    "view": view,
-                    "kind": kind,
-                    "transactions": transaction_count,
-                    "round_ms": round_ms,
-                    "round_timings_ms": timings,
-                }),
-            );
+            // The block is about to be logged: the last boundary of the round.
+            let block_logged = report
+                .timings
+                .receipt_path
+                .as_ref()
+                .map(|_| receipt_path_timers::Boundary::now());
+            let mut block_event = serde_json::json!({
+                "height": height,
+                "view": view,
+                "kind": kind,
+                "transactions": transaction_count,
+                "round_ms": round_ms,
+                "round_timings_ms": timings,
+            });
+            if let (Some(round), Some(round_start), Some(block_logged)) = (
+                report.timings.receipt_path.as_ref(),
+                receipt_path_round_start,
+                block_logged,
+            ) {
+                receipt_path_timers::extend_block_event(
+                    &mut block_event,
+                    round,
+                    receipt_path_timers::LoopRoundMarks {
+                        round_start,
+                        block_logged,
+                        post_round_tip_read_ms,
+                        post_round_mempool_prune_ms,
+                    },
+                );
+            }
+            runtime.event("block", block_event);
         }
         other => {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
@@ -2558,9 +3672,15 @@ struct LoopSubmit {
     schema: &'static str,
     event: &'static str,
     admit: LoopAdmit,
+    /// The refusal of a text filing whose form the next block no longer
+    /// accepts; answered only when the filing has no finality yet.
+    form_refusal: Option<(String, String)>,
 }
 
-fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String, String)>> {
+fn parse_loop_submit(
+    request: &RpcRequest,
+    data_dir: &std::path::Path,
+) -> Option<Result<LoopSubmit, (String, String)>> {
     fn param<'a>(request: &'a RpcRequest, key: &str) -> Result<&'a str, (String, String)> {
         request
             .params
@@ -2588,6 +3708,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_transfer_json")?.to_string();
                 let signed: postfiat_types::SignedTransfer = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::transfer_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-transfer-finality-v1",
                     event: "mempool_submit_signed_transfer_finality",
@@ -2606,6 +3727,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_payment_v2_json")?.to_string();
                 let signed: postfiat_types::SignedPaymentV2 = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::payment_v2_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-payment-v2-finality-v1",
                     event: "mempool_submit_signed_payment_v2_finality",
@@ -2624,6 +3746,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_asset_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedAssetTransaction = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::asset_transaction_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-asset-transaction-finality-v1",
                     event: "mempool_submit_signed_asset_transaction_finality",
@@ -2642,6 +3765,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_escrow_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedEscrowTransaction = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::escrow_transaction_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-escrow-transaction-finality-v1",
                     event: "mempool_submit_signed_escrow_transaction_finality",
@@ -2656,10 +3780,30 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                     }),
                 })
             }
+            NFT_FINALITY_METHOD => {
+                let json = param(request, "signed_nft_transaction_json")?.to_string();
+                let signed: postfiat_types::SignedNftTransaction = parsed(&json)?;
+                Ok(LoopSubmit {
+                    form_refusal: None,
+                    tx_id: postfiat_execution::nft_transaction_tx_id(&signed),
+                    schema: NFT_FINALITY_SCHEMA,
+                    event: NFT_FINALITY_METHOD,
+                    admit: Box::new(move |data_dir| {
+                        postfiat_node::submit_signed_nft_transaction_json_to_mempool(
+                            postfiat_node::SignedNftTransactionJsonSubmitOptions {
+                                data_dir: data_dir.to_path_buf(),
+                                signed_nft_transaction_json: json.clone(),
+                            },
+                        )
+                        .map(|_| ())
+                    }),
+                })
+            }
             "mempool_submit_signed_atomic_swap_transaction_finality" => {
                 let json = param(request, "signed_atomic_swap_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedAtomicSwapTransaction = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::atomic_swap_transaction_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-atomic-swap-finality-v1",
                     event: "mempool_submit_signed_atomic_swap_transaction_finality",
@@ -2677,6 +3821,32 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
             "mempool_submit_fastlane_primary_finality" => {
                 let json = param(request, "fastlane_primary_json")?.to_string();
                 let signed: postfiat_types::FastLanePrimaryTransactionV1 = parsed(&json)?;
+                // The form check before `tx_id`, which expands a compact filing.
+                // A text filing is refused only after its finality lookup: a
+                // retry of one committed before the switch gets its answer.
+                let form_refusal = match postfiat_node::fastlane_primary_filing_form_refusal(
+                    data_dir, &signed,
+                ) {
+                    Ok(None) => None,
+                    Ok(Some(message)) => {
+                        let refusal = ("rpc_protocol_error".to_string(), message);
+                        if !matches!(
+                                signed.operation,
+                                postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
+                                    | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+                            ) {
+                                return Err(refusal);
+                            }
+                        Some(refusal)
+                    }
+                    // A store error is no form refusal; the caller retries.
+                    Err(error) => {
+                        return Err((
+                            "rpc_finality_submit_failed".to_string(),
+                            format!("FastLane primary form check failed, retry: {error}"),
+                        ))
+                    }
+                };
                 let tx_id = postfiat_crypto_provider::bytes_to_hex(
                     &signed
                         .tx_id()
@@ -2689,6 +3859,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                         .0,
                 );
                 Ok(LoopSubmit {
+                    form_refusal,
                     tx_id,
                     schema: "postfiat-rpc-mempool-submit-fastlane-primary-finality-v1",
                     event: "mempool_submit_fastlane_primary_finality",
@@ -2701,6 +3872,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_offer_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedOfferTransaction = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::offer_transaction_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-offer-transaction-finality-v1",
                     event: "mempool_submit_signed_offer_transaction_finality",
@@ -2765,14 +3937,100 @@ fn probe_confirmed_finality(data_dir: &Path, tx_id: &str) -> FinalityProbe {
     }
 }
 
-fn sleep_until_deadline(wait_start: Instant, deadline: Duration, sleep_ms: u64) -> bool {
-    let elapsed = wait_start.elapsed();
-    if elapsed >= deadline {
-        return false;
+/// The finality probe of a submit, before admission and round preparation;
+/// a submit with a form refusal and no finality is refused here.
+fn committed_finality_or_form_refusal(
+    data_dir: &Path,
+    submit: &LoopSubmit,
+) -> Result<FinalityProbe, (String, String)> {
+    match (
+        probe_confirmed_finality(data_dir, &submit.tx_id),
+        &submit.form_refusal,
+    ) {
+        (FinalityProbe::Confirmed(finality), _) => Ok(FinalityProbe::Confirmed(finality)),
+        (FinalityProbe::NotFound, Some(refusal)) => Err(refusal.clone()),
+        // A failed lookup is no conclusive miss: retryable, not the refusal.
+        (FinalityProbe::TransientError, Some(_)) => Err((
+            "rpc_finality_submit_failed".to_string(),
+            format!(
+                "{} finality lookup for `{}` failed, retry",
+                submit.event, submit.tx_id
+            ),
+        )),
+        (probe, None) => Ok(probe),
     }
-    let remaining = deadline.saturating_sub(elapsed);
-    thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
-    true
+}
+
+/// One watch per waiting RPC. Arm before sampling the tip, so a rename
+/// between that read and poll is already queued. No writer lease spans a wait.
+#[derive(Default)]
+struct ReceiptWake {
+    #[cfg(target_os = "linux")]
+    tip: Option<FileWake>,
+}
+
+impl ReceiptWake {
+    fn open(data_dir: &Path) -> Self {
+        #[cfg(target_os = "linux")]
+        return Self {
+            tip: FileWake::open(
+                data_dir,
+                libc::IN_MOVED_TO | libc::IN_CLOSE_NOWRITE,
+                b"chain_tip_generation.v1",
+            )
+            .ok(),
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = data_dir;
+            Self::default()
+        }
+    }
+
+    fn wait(&mut self, interval: Duration) {
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = &mut self.tip {
+            if watch.wait(interval).is_ok() {
+                return;
+            }
+            self.tip = None;
+            return;
+        }
+        thread::sleep(interval);
+    }
+
+    /// A changed tip may precede the last writer releasing redb. Try the
+    /// ordinary shared handle first (also covers in-process commits), then
+    /// let the directory close wake us. Keep a bounded fallback for old
+    /// binaries, missed events and a different writer winning the race.
+    #[cfg(target_os = "linux")]
+    fn lease_after_tip(
+        &mut self,
+        data_dir: &Path,
+        remaining: impl Fn() -> Duration,
+    ) -> Option<Arc<postfiat_storage::TransactionalStore>> {
+        let store = NodeStore::new(data_dir);
+        // Bound both elapsed waits and spurious retries. A busy lease can
+        // span a full probe and backoff cycle (roughly 1.5 s).
+        for _ in 0..6 {
+            self.tip.as_ref()?;
+            if remaining().is_zero() {
+                return None;
+            }
+            let lease =
+                postfiat_storage::transactional::with_writer_lease_deadline(Duration::ZERO, || {
+                    store.transactional_store_lease()
+                });
+            match lease {
+                Ok(handle) => return handle,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.wait(remaining().min(Duration::from_millis(250)));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
 }
 
 /// When a validator loop runs on this node, mempool-backed transparent
@@ -2783,6 +4041,14 @@ fn sleep_until_deadline(wait_start: Instant, deadline: Duration, sleep_ms: u64) 
 pub(crate) fn rpc_submit_via_validator_loop(
     request: &RpcRequest,
     context: &RpcServeConnectionContext,
+) -> Option<RpcResponse> {
+    submit_with_receipt_wake(request, context, ReceiptWake::open)
+}
+
+fn submit_with_receipt_wake(
+    request: &RpcRequest,
+    context: &RpcServeConnectionContext,
+    open_wake: impl FnOnce(&Path) -> ReceiptWake,
 ) -> Option<RpcResponse> {
     if !validator_loop_is_live(&context.data_dir) {
         return None;
@@ -2809,7 +4075,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
             "proxy timeout votes and nonzero view parameters are disabled while the validator block loop is active",
         ));
     }
-    let submit = match parse_loop_submit(request) {
+    let submit = match parse_loop_submit(request, &context.data_dir) {
         Some(Ok(submit)) => submit,
         Some(Err((code, message))) => {
             return Some(rpc_serve_error_response(&request.id, &code, &message))
@@ -2846,7 +4112,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
             // Capture the sidecar before probing so a block commit racing with
             // this probe advances the sidecar past `last_checked_tip`.
             let sidecar_before = postfiat_node::read_transactional_tip_sidecar(&context.data_dir);
-            match probe_confirmed_finality(&context.data_dir, &submit.tx_id) {
+            match committed_finality_or_form_refusal(&context.data_dir, &submit)? {
                 FinalityProbe::Confirmed(finality) => {
                     replay = true;
                     immediate_finality = Some(*finality);
@@ -2866,9 +4132,22 @@ pub(crate) fn rpc_submit_via_validator_loop(
                     });
                 mempool_submit_ms = monotonic_elapsed_ms(admit_start);
                 match admitted {
-                    Ok(()) => {}
-                    // Already pending here (a retry, or a peer pushed it first).
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Ok(()) => {
+                        trace_hop(
+                            &context.data_dir,
+                            &context.node_id,
+                            "tx_admitted",
+                            serde_json::json!({
+                                "tx_id": submit.tx_id, "admission_ms": unix_ms(), "elapsed_ms": mempool_submit_ms
+                            }),
+                        );
+                    }
+                    // NFT admission also returns AlreadyExists for a different
+                    // transaction occupying the same sender sequence.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::AlreadyExists
+                            && (submit.event != NFT_FINALITY_METHOD
+                                || nft_is_pending(&context.data_dir, &submit.tx_id)) => {}
                     Err(error) => {
                         match probe_confirmed_finality(&context.data_dir, &submit.tx_id) {
                             FinalityProbe::Confirmed(finality) => {
@@ -2886,6 +4165,8 @@ pub(crate) fn rpc_submit_via_validator_loop(
             }
         }
         let wait_start = Instant::now();
+        let mut receipt_wait =
+            receipt_path_timers::ReceiptWaitTimers::start(|| immediate_finality.is_some());
         let wait_ms = validator_loop_rpc_finality_wait_ms();
         let deadline = Duration::from_millis(wait_ms);
         let fallback_probe_interval =
@@ -2897,104 +4178,84 @@ pub(crate) fn rpc_submit_via_validator_loop(
         let finality = if let Some(finality) = immediate_finality {
             finality
         } else {
+            let mut wake = open_wake(&context.data_dir);
+            let poll = Duration::from_millis(VALIDATOR_LOOP_RPC_FINALITY_POLL_MS);
+            let remaining = || deadline.saturating_sub(wait_start.elapsed());
             loop {
-                let timeout_err = || {
-                    (
+                if remaining().is_zero() {
+                    return Err((
                         "rpc_finality_timeout".to_string(),
                         format!(
                             "transaction `{}` was admitted but is not final after {} ms; it stays pending",
                             submit.tx_id, wait_ms
                         ),
+                    ));
+                }
+                if let Some(wait) = receipt_wait.as_mut() {
+                    wait.poll();
+                }
+                let tip = postfiat_node::read_transactional_tip_sidecar(&context.data_dir);
+                let redb = tip.is_some()
+                    || postfiat_node::transactional_database_present(&context.data_dir);
+                let advanced = tip.is_some() && tip != last_checked_tip;
+                let probe_interval = if tip.is_some() {
+                    fallback_probe_interval
+                } else {
+                    pre_sidecar_redb_interval
+                };
+                if redb && !advanced && last_probe.is_some_and(|at| at.elapsed() < probe_interval) {
+                    wake.wait(poll.min(remaining()));
+                    continue;
+                }
+
+                let probe_start = receipt_wait.as_ref().map(|_| receipt_path_timers::now());
+                let probe = {
+                    // Include acquisition in the probe timer. Drop the lease
+                    // before any retry sleep or response serialization.
+                    #[cfg(target_os = "linux")]
+                    let _lease = if advanced {
+                        wake.lease_after_tip(&context.data_dir, remaining)
+                    } else {
+                        None
+                    };
+                    postfiat_storage::transactional::with_writer_lease_deadline(
+                        probe_lease_deadline.min(remaining()),
+                        || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
                     )
                 };
-                if let Some(tip) = postfiat_node::read_transactional_tip_sidecar(&context.data_dir)
-                {
-                    let sidecar_unchanged = last_checked_tip.as_ref() == Some(&tip);
-                    let fallback_due =
-                        last_probe.is_none_or(|at| at.elapsed() >= fallback_probe_interval);
-                    if sidecar_unchanged && !fallback_due {
-                        if !sleep_until_deadline(
-                            wait_start,
-                            deadline,
-                            VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
-                        ) {
-                            return Err(timeout_err());
-                        }
-                        continue;
-                    }
-                    let probe = postfiat_storage::transactional::with_writer_lease_deadline(
-                        probe_lease_deadline,
-                        || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
-                    );
-                    last_probe = Some(Instant::now());
-                    match probe {
-                        FinalityProbe::Confirmed(finality) => break *finality,
-                        FinalityProbe::NotFound => {
-                            last_checked_tip = Some(tip);
-                            if !sleep_until_deadline(
-                                wait_start,
-                                deadline,
-                                VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
-                            ) {
-                                return Err(timeout_err());
-                            }
-                        }
-                        FinalityProbe::TransientError => {
-                            if !sleep_until_deadline(
-                                wait_start,
-                                deadline,
-                                VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS,
-                            ) {
-                                return Err(timeout_err());
-                            }
-                        }
-                    }
-                } else {
-                    let redb_present =
-                        postfiat_node::transactional_database_present(&context.data_dir);
-                    if redb_present
-                        && last_probe.is_some_and(|at| at.elapsed() < pre_sidecar_redb_interval)
-                    {
-                        if !sleep_until_deadline(
-                            wait_start,
-                            deadline,
-                            VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
-                        ) {
-                            return Err(timeout_err());
-                        }
-                        continue;
-                    }
-                    let probe = postfiat_storage::transactional::with_writer_lease_deadline(
-                        probe_lease_deadline,
-                        || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
-                    );
-                    last_probe = Some(Instant::now());
-                    match probe {
-                        FinalityProbe::Confirmed(finality) => break *finality,
-                        FinalityProbe::NotFound => {
-                            last_checked_tip = None;
-                            if !sleep_until_deadline(
-                                wait_start,
-                                deadline,
-                                VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
-                            ) {
-                                return Err(timeout_err());
-                            }
-                        }
-                        FinalityProbe::TransientError => {
-                            let backoff_ms = if redb_present {
-                                VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS
-                            } else {
-                                VALIDATOR_LOOP_RPC_FINALITY_POLL_MS
-                            };
-                            if !sleep_until_deadline(wait_start, deadline, backoff_ms) {
-                                return Err(timeout_err());
-                            }
-                        }
-                    }
+                let end = Instant::now();
+                // A failed probe did not check the unchanged tip. Retry after
+                // the busy backoff, without adding another five-second delay
+                // if the sidecar publication was lost. Keep the pre-sidecar
+                // throttle so a sibling committing block one is not starved.
+                if tip.is_none() || !matches!(probe, FinalityProbe::TransientError) {
+                    last_probe = Some(end);
                 }
+                if let (Some(wait), Some(start)) = (receipt_wait.as_mut(), probe_start) {
+                    wait.store_probe(start, end);
+                }
+                match probe {
+                    FinalityProbe::Confirmed(finality) => break *finality,
+                    FinalityProbe::NotFound => last_checked_tip = tip,
+                    FinalityProbe::TransientError if redb => {
+                        let start = receipt_wait.as_ref().map(|_| receipt_path_timers::now());
+                        let backoff =
+                            Duration::from_millis(VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS);
+                        wake.wait(backoff.min(remaining()));
+                        if let (Some(wait), Some(start)) = (receipt_wait.as_mut(), start) {
+                            wait.busy_sleep(start);
+                        }
+                        continue;
+                    }
+                    FinalityProbe::TransientError => {}
+                }
+                wake.wait(poll.min(remaining()));
             }
         };
+        // The wait ended here, when the receipt was confirmed.
+        let receipt_wait_ms = receipt_wait
+            .as_ref()
+            .map(|_| receipt_path_timers::ms_since(wait_start));
         if !finality.receipt.accepted {
             return Err((
                 "rpc_finality_submit_failed".to_string(),
@@ -3004,6 +4265,20 @@ pub(crate) fn rpc_submit_via_validator_loop(
                 ),
             ));
         }
+        let mut receipt_event = serde_json::json!({
+            "tx_id": submit.tx_id, "receipt_confirmed_ms": unix_ms(),
+            "height": finality.block.header.height, "view": finality.block.header.view,
+            "elapsed_ms": monotonic_elapsed_ms(total_start),
+        });
+        if let (Some(wait), Some(wait_ms)) = (receipt_wait.as_ref(), receipt_wait_ms) {
+            wait.extend_receipt_event(&mut receipt_event, wait_ms);
+        }
+        trace_hop(
+            &context.data_dir,
+            &context.node_id,
+            "receipt_confirmed",
+            receipt_event,
+        );
         let result = RpcMempoolSubmitSignedTransferFinalityReport {
             schema: submit.schema.to_string(),
             tx_id: submit.tx_id.clone(),
@@ -3038,6 +4313,11 @@ pub(crate) fn rpc_submit_via_validator_loop(
     })();
     Some(match result {
         Ok(response) => response,
+        Err((code, message))
+            if submit.event == NFT_FINALITY_METHOD && code == "rpc_finality_timeout" =>
+        {
+            nft_pending_response(&request.id, &submit.tx_id, &message)
+        }
         Err((code, message)) => rpc_serve_error_response(&request.id, &code, &message),
     })
 }
@@ -3121,11 +4401,14 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
         quorum_early_full_propagation: !flag_present(flags, "--no-quorum-early-full-propagation"),
     };
     config.validate()?;
+    transport_runtime::announce_validator_session_hello(event_log.as_deref())?;
+    transport_runtime::announce_attendance_relay_setting(event_log.as_deref())?;
     let guards = transport_runtime::prepare_transport_validator_serve_process(
         &data_dir,
         signer_socket.as_deref(),
     )?;
     let shutdown = transport_runtime::transport_validator_shutdown_flag();
+    let mut pass_listener = None;
     let coordinated = run_coordinated_loop_and_serve(
         shutdown,
         move |shutdown| run_validator_loop(config, shutdown),
@@ -3142,8 +4425,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
                 require_signed_proposal,
                 None,
                 catch_up_on_start,
-                #[cfg(test)]
-                None,
+                &mut pass_listener,
                 shutdown,
             )
             .map(|_| ())
@@ -3198,7 +4480,7 @@ where
 
 #[cfg(test)]
 #[path = "validator_loop_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod admission_route_tests {
@@ -3392,6 +4674,7 @@ mod admission_route_tests {
             ));
             let sign = |sequence| {
                 let unsigned = UnsignedTransfer {
+                    everyday_intent: None,
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: postfiat_execution::genesis_hash(&genesis),
                     protocol_version: genesis.protocol_version,
@@ -3403,6 +4686,7 @@ mod admission_route_tests {
                     amount: 1,
                     fee: 100,
                     sequence,
+                    orchard_deposit_binding: None,
                 };
                 SignedTransfer {
                     algorithm_id: unsigned.signature_algorithm_id.clone(),

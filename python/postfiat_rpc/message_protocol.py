@@ -16,9 +16,11 @@ import hmac
 import json
 import os
 import struct
+import time
 from dataclasses import dataclass, field, fields
 from enum import IntEnum
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Sequence
 
 try:
@@ -45,6 +47,8 @@ DEFAULT_MAX_SEALED_SCAN_WRAPS = 16
 # Normative post-quantum cryptographic byte sizes
 ML_DSA_65_PUBKEY_BYTES = 1952
 ML_DSA_65_SIGNATURE_BYTES = 3309
+ML_DSA_87_PUBKEY_BYTES = 2592
+ML_DSA_87_SIGNATURE_BYTES = 4627
 XWING_PUBKEY_BYTES = 1216  # 1184B ML-KEM-768 ek || 32B X25519 pk
 XWING_CIPHERTEXT_BYTES = 1120  # 1088B ML-KEM-768 ct || 32B X25519 epk
 AEAD_KEY_BYTES = 32
@@ -186,6 +190,7 @@ class CipherSuite(IntEnum):
 class SignatureAlgorithm(IntEnum):
     UNSPECIFIED = 0
     ML_DSA_65 = 1
+    ML_DSA_87 = 2
 
 
 class BodyEncoding(IntEnum):
@@ -479,6 +484,48 @@ def derive_message_kem_seed(wallet_master_entropy: bytes, chain_id: str) -> byte
     )
 
 
+MAX_MESSAGE_KEY_LIFETIME_MS = 90 * 86_400_000
+PRIVATE_WRAP_V2 = "postfiat-l1-v2/xwing-wrap/private/v2"
+
+
+def _check_polynomials(data: bytes) -> None:
+    for i in range(0, len(data), 3):
+        word = int.from_bytes(data[i:i + 3], "little")
+        if (word & 4095) >= 3329 or (word >> 12) >= 3329:
+            raise MessageProtocolError("non-canonical ML-KEM coefficient")
+
+
+def validate_mlkem768_public(key: bytes) -> None:
+    if len(key) != 1184:
+        raise MessageProtocolError("ML-KEM-768 encapsulation key must be 1184 bytes")
+    _check_polynomials(key[:1152])
+
+
+def validate_mlkem768_private(key: bytes) -> None:
+    """FIPS 203 §7.3 expanded key, distinct from an X-Wing seed."""
+    if len(key) != 2400:
+        raise MessageProtocolError("ML-KEM-768 decapsulation key must be 2400 bytes")
+    _check_polynomials(key[:1152])
+    public = key[1152:2336]
+    validate_mlkem768_public(public)
+    if not hmac.compare_digest(hashlib.sha3_256(public).digest(), key[2336:2368]):
+        raise MessageProtocolError("invalid embedded ML-KEM key hash")
+
+
+def _check_xwing(key: bytes) -> None:
+    if len(key) != XWING_PUBKEY_BYTES:
+        raise MessageProtocolError("X-Wing public key must be 1216 bytes")
+    validate_mlkem768_public(key[:1184])
+
+
+def _wrap_info(label: str, account: str) -> str:
+    if label == PRIVATE_WRAP_V2:
+        return label + "/" + sha256(account.encode("utf-8")).hex()
+    if label != DOMAIN_XWING_WRAP_INFO.decode("ascii"):
+        raise MessageProtocolError("unsupported wrap KDF")
+    return label
+
+
 def compute_recipient_key_id(xwing_public_key: bytes) -> bytes:
     if not xwing_public_key:
         raise MessageProtocolError("xwing_public_key must be non-empty")
@@ -511,10 +558,11 @@ def compute_key_binding_preimage(
     key_id: bytes,
     created_at_unix_ms: int,
     key_epoch: int,
+    sender_key_epoch: int = 0,
 ) -> bytes:
     chain_b = chain_id.encode("utf-8")
     acct_b = account.encode("utf-8")
-    return (
+    preimage = (
         DOMAIN_MESSAGE_KEY_BIND
         + b"\x00"
         + struct.pack(">I", len(chain_b))
@@ -525,6 +573,9 @@ def compute_key_binding_preimage(
         + key_id
         + struct.pack(">QI", created_at_unix_ms, key_epoch)
     )
+    if sender_key_epoch > 0:
+        preimage += struct.pack(">Q", sender_key_epoch)
+    return preimage
 
 
 def xchacha20_poly1305_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> bytes:
@@ -951,6 +1002,7 @@ class MessageKeyBinding:
     signature_algorithm: SignatureAlgorithm = SignatureAlgorithm.ML_DSA_65
     account_pubkey: bytes = b""
     signature: bytes = b""
+    sender_key_epoch: int = 0
 
     def __post_init__(self) -> None:
         _snapshot_bytes(self)
@@ -963,6 +1015,7 @@ class MessageKeyBinding:
             key_id=self.key_id,
             created_at_unix_ms=self.created_at_unix_ms,
             key_epoch=self.key_epoch,
+            sender_key_epoch=self.sender_key_epoch,
         )
 
     def encode(self) -> bytes:
@@ -977,6 +1030,7 @@ class MessageKeyBinding:
                 pb_varint(7, int(self.signature_algorithm)),
                 pb_bytes(8, self.account_pubkey),
                 pb_bytes(9, self.signature),
+                pb_varint(10, self.sender_key_epoch),
             ]
         )
 
@@ -992,6 +1046,7 @@ class MessageKeyBinding:
             "signature_algorithm": SignatureAlgorithm.UNSPECIFIED,
             "account_pubkey": b"",
             "signature": b"",
+            "sender_key_epoch": 0,
         }
         for fn, wt, val in decode_wire_fields(data, enforce_canonical_order=enforce_canonical_order):
             if fn == 1:
@@ -1021,6 +1076,9 @@ class MessageKeyBinding:
             elif fn == 9:
                 _expect_wt(fn, wt, 2)
                 vals["signature"] = val
+            elif fn == 10:
+                _expect_wt(fn, wt, 0)
+                vals["sender_key_epoch"] = val
             else:
                 raise MessageProtocolError(f"unknown MessageKeyBinding field {fn}")
         return cls(**vals)
@@ -1386,6 +1444,7 @@ class MessageHeader:
     reply_to_cid: IpfsCidRef | None = None
     payment_ref: FastPayPaymentRef | None = None
     x402_receipt: X402PaymentResponse | None = None
+    sender_key_epoch: int = 0
 
     def encode(self) -> bytes:
         return b"".join(
@@ -1406,6 +1465,7 @@ class MessageHeader:
                 pb_bytes(14, self.reply_to_cid.encode() if self.reply_to_cid else b""),
                 pb_bytes(15, self.payment_ref.encode() if self.payment_ref else b""),
                 pb_bytes(16, self.x402_receipt.encode() if self.x402_receipt else b""),
+                pb_varint(17, self.sender_key_epoch),
             ]
         )
 
@@ -1428,6 +1488,7 @@ class MessageHeader:
             "reply_to_cid": None,
             "payment_ref": None,
             "x402_receipt": None,
+            "sender_key_epoch": 0,
         }
         for fn, wt, val in decode_wire_fields(data, enforce_canonical_order=enforce_canonical_order):
             if fn == 1:
@@ -1480,6 +1541,9 @@ class MessageHeader:
                 vals["x402_receipt"] = X402PaymentResponse.decode(
                     val, enforce_canonical_order=enforce_canonical_order, _inside_signed_header=True
                 )
+            elif fn == 17:
+                _expect_wt(fn, wt, 0)
+                vals["sender_key_epoch"] = val
         return cls(**vals)
 
 
@@ -1897,6 +1961,9 @@ def create_message_key_binding(
         raise MessageProtocolError(f"xwing_public_key must be {XWING_PUBKEY_BYTES} bytes")
     if account != derive_account_address(account_pubkey):
         raise MessageProtocolError("account does not match derive_account_address(account_pubkey)")
+    _check_xwing(xwing_public_key)
+    if not 0 <= key_epoch <= 0xFFFFFFFF:
+        raise MessageProtocolError("invalid key_epoch")
     key_id = compute_recipient_key_id(xwing_public_key)
     preimage = compute_key_binding_preimage(
         chain_id=chain_id,
@@ -1931,11 +1998,11 @@ def rotate_message_key_binding(
     sign_fn: Callable[[bytes], bytes],
     new_key_epoch: int | None = None,
 ) -> MessageKeyBinding:
-    """Rotate to a strictly higher epoch (>= 1) non-seed-derived X-Wing key for epoch forward secrecy."""
+    """Rotate to the next epoch (>= 1) non-seed-derived X-Wing key for epoch forward secrecy."""
     target_epoch = (previous_key_epoch + 1) if new_key_epoch is None else new_key_epoch
-    if target_epoch < 1 or target_epoch <= previous_key_epoch:
+    if previous_key_epoch < 0 or target_epoch != previous_key_epoch + 1 or target_epoch > 0xFFFFFFFF:
         raise MessageProtocolError(
-            f"rotated key_epoch ({target_epoch}) must be >= 1 and strictly greater than previous_key_epoch ({previous_key_epoch})"
+            f"rotated key_epoch ({target_epoch}) must be the next epoch after previous_key_epoch ({previous_key_epoch})"
         )
     return create_message_key_binding(
         chain_id=chain_id,
@@ -1948,6 +2015,11 @@ def rotate_message_key_binding(
     )
 
 
+_BindingPins = dict[tuple[str, str], tuple[int, bytes] | tuple[int, bytes, bytes]]
+_default_binding_pins: _BindingPins = {}
+_binding_pins_lock = Lock()
+
+
 def verify_message_key_binding(
     binding_or_bytes: MessageKeyBinding | bytes,
     *,
@@ -1955,9 +2027,15 @@ def verify_message_key_binding(
     expected_chain_id: str | None = None,
     expected_account: str | None = None,
     min_known_epoch: int = 0,
+    now_ms: int | None = None,
+    binding_pins: _BindingPins | None = None,
     enforce_canonical_order: bool = False,
 ) -> MessageKeyBinding:
-    """Verify MessageKeyBinding signature, address derivation, chain_id, and monotonic key_epoch anti-downgrade."""
+    """Authenticate a binding and pin its highest epoch and canonical SHA-256 digest.
+
+    Pins are process-local by default. Supply a wallet's own mapping from
+    (chain_id, account) to (epoch, digest, key_id) to persist trust. Old two-field pins are readable.
+    """
     binding = (
         MessageKeyBinding.decode(binding_or_bytes, enforce_canonical_order=enforce_canonical_order)
         if isinstance(binding_or_bytes, (bytes, bytearray))
@@ -1967,6 +2045,9 @@ def verify_message_key_binding(
         raise MessageProtocolError("MessageKeyBinding requires ML-DSA-65")
     if len(binding.xwing_public_key) != XWING_PUBKEY_BYTES:
         raise MessageProtocolError(f"MessageKeyBinding xwing_public_key must be {XWING_PUBKEY_BYTES} bytes")
+    _check_xwing(binding.xwing_public_key)
+    if not 0 <= binding.key_epoch <= 0xFFFFFFFF:
+        raise MessageProtocolError("invalid key_epoch")
     expected_key_id = compute_recipient_key_id(binding.xwing_public_key)
     if len(binding.key_id) != 32 or not hmac.compare_digest(binding.key_id, expected_key_id):
         raise MessageProtocolError("MessageKeyBinding key_id does not match SHA-256(xwing_public_key)")
@@ -1989,6 +2070,23 @@ def verify_message_key_binding(
         )
     if not verify_signature_fn(binding.signing_preimage(), binding.signature, binding.account_pubkey):
         raise MessageProtocolError("MessageKeyBinding ML-DSA-65 signature invalid")
+    now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
+    if not 0 <= now - binding.created_at_unix_ms < MAX_MESSAGE_KEY_LIFETIME_MS:
+        raise MessageProtocolError("message key expired or not yet valid")
+    pins = _default_binding_pins if binding_pins is None else binding_pins
+    scope = (binding.chain_id, binding.account)
+    digest = sha256(binding.encode())
+    # Concurrent verifications must compare and advance the pin atomically.
+    with _binding_pins_lock:
+        known = pins.get(scope)
+        if known is not None and binding.key_epoch < known[0]:
+            raise MessageProtocolError("MessageKeyBinding key_epoch rollback rejected")
+        if known is not None and binding.key_epoch == known[0]:
+            if digest != known[1]:
+                raise MessageProtocolError("MessageKeyBinding key_epoch conflict")
+        elif known is not None and len(known) == 3 and known[2] == binding.key_id:
+            raise MessageProtocolError("rotation must replace the previous X-Wing key")
+        pins[scope] = (binding.key_epoch, digest, binding.key_id)
     return binding
 
 
@@ -2053,7 +2151,9 @@ def seal_envelope(
 
         wraps_with_id: list[tuple[bytes, RecipientWrap]] = []
         seen_static_ids: set[bytes] = set()
+        wrap_label = PRIVATE_WRAP_V2 if header.visibility == Visibility.PRIVATE else DOMAIN_XWING_WRAP_INFO.decode("ascii")
         for recipient in recipients:
+            _check_xwing(recipient.xwing_public_key)
             static_key_id = compute_recipient_key_id(recipient.xwing_public_key)
             if static_key_id in seen_static_ids:
                 raise MessageProtocolError("duplicate recipient_key_id in envelope")
@@ -2062,12 +2162,14 @@ def seal_envelope(
             # A later callback may reuse or mutate an earlier callback's buffers.
             xwing_ct = _immutable_bytes(xwing_ct, "xwing_ciphertext")
             shared_secret = _immutable_bytes(shared_secret, "shared_secret")
+            if len(xwing_ct) != XWING_CIPHERTEXT_BYTES:
+                raise MessageProtocolError("invalid X-Wing ciphertext length")
             wire_tag = (
                 compute_sealed_recipient_tag(shared_secret, aad_context)
                 if (header.visibility == Visibility.SEALED and blind_sealed_recipients)
                 else static_key_id
             )
-            kek = derive_xwing_wrap_kek(shared_secret, aad_context, wire_tag)
+            kek = derive_xwing_wrap_kek(shared_secret, aad_context, wire_tag, kdf_info=_wrap_info(wrap_label, recipient.account))
             w_nonce = wrap_nonce_fn() if wrap_nonce_fn is not None else os.urandom(AEAD_NONCE_BYTES)
             w_nonce = _immutable_bytes(w_nonce, "wrap_nonce")
             wrapped_cek = xchacha20_poly1305_encrypt(kek, w_nonce, content_key, aad_context)
@@ -2090,7 +2192,7 @@ def seal_envelope(
             aead_nonce=body_nonce,
             aad_context=aad_context,
             chunk_index=chunk_index,
-            kdf_info=DOMAIN_XWING_WRAP_INFO.decode("ascii"),
+            kdf_info=wrap_label,
             recipients=tuple(w for _, w in wraps_with_id),
             cek_commitment=cek_commitment,
         )
@@ -2146,9 +2248,10 @@ def open_envelope(
     expected_tx_sender: str | None = None,
     verify_sender_address: bool = True,
     recipient_key_id: bytes | None = None,
+    expected_recipient_account: str | None = None,
     xwing_decap_fn: Callable[[bytes], bytes] | None = None,
     enforce_canonical_order: bool = False,
-    require_cek_commitment: bool = False,
+    require_cek_commitment: bool = True,
     max_sealed_wraps: int | None = DEFAULT_MAX_SEALED_SCAN_WRAPS,
 ) -> OpenedEnvelopeResult:
     """Verify CID + raw-byte ML-DSA-65 signature BEFORE decoding nested fields, enforce anchor/sender bindings, then decrypt if private/sealed."""
@@ -2189,6 +2292,18 @@ def open_envelope(
             f"Foreign re-anchor rejected: header.sender_account {header.sender_account} != anchoring tx.from {expected_tx_sender}"
         )
 
+    # Spec section 2.4: readers must refuse VISIBILITY_UNSPECIFIED (0). Each other visibility
+    # has one cipher suite, and seal_envelope writes no other.
+    if header.visibility not in (Visibility.PUBLIC, Visibility.PRIVATE, Visibility.SEALED):
+        raise MessageProtocolError(f"unsupported MessageHeader.visibility: {int(header.visibility)}")
+    required_suite = (
+        CipherSuite.NONE if header.visibility == Visibility.PUBLIC else CipherSuite.XWING_XCHACHA20_POLY1305
+    )
+    if header.cipher_suite != required_suite:
+        raise MessageProtocolError(
+            f"MessageHeader.cipher_suite {int(header.cipher_suite)} does not match visibility {int(header.visibility)}"
+        )
+
     if header.visibility == Visibility.PUBLIC:
         if envelope.encryption_header_bytes:
             raise MessageProtocolError("VISIBILITY_PUBLIC envelope must have empty encryption_header_bytes")
@@ -2206,6 +2321,8 @@ def open_envelope(
         envelope.encryption_header_bytes,
         enforce_canonical_order=enforce_canonical_order,
     )
+    if enc_header.cipher_suite != required_suite:
+        raise MessageProtocolError(f"unsupported XWingEncryptionHeader.cipher_suite: {int(enc_header.cipher_suite)}")
     if header.visibility == Visibility.SEALED:
         for wrap in enc_header.recipients:
             if wrap.recipient_account:
@@ -2215,10 +2332,24 @@ def open_envelope(
     if not hmac.compare_digest(enc_header.aad_context, expected_aad):
         raise MessageProtocolError("XWingEncryptionHeader.aad_context mismatch")
 
+    # Only explicit legacy mode permits a missing commitment. Always verify
+    # a present commitment against the unwrapped CEK before body decryption.
+    commitment = enc_header.cek_commitment
+    if not commitment and require_cek_commitment is not False:
+        raise MessageProtocolError("XWingEncryptionHeader.cek_commitment missing")
+    if commitment and len(commitment) != 32:
+        raise MessageProtocolError("XWingEncryptionHeader.cek_commitment mismatch")
+
     if xwing_decap_fn is None:
         raise MessageProtocolError("xwing_decap_fn is required to decrypt PRIVATE/SEALED")
 
     kdf_info = enc_header.kdf_info or DOMAIN_XWING_WRAP_INFO.decode("ascii")
+    if any(len(w.xwing_ciphertext) != XWING_CIPHERTEXT_BYTES or len(w.recipient_key_id) != 32
+           or len(w.wrap_nonce) != AEAD_NONCE_BYTES or len(w.wrapped_cek) != WRAPPED_CEK_BYTES
+           for w in enc_header.recipients):
+        raise MessageProtocolError("invalid X-Wing ciphertext or tag length")
+    if header.visibility == Visibility.PRIVATE and kdf_info != PRIVATE_WRAP_V2 and require_cek_commitment:
+        raise MessageProtocolError("legacy unbound PRIVATE wrap")
     matching_wrap = None
     shared_secret: bytes | None = None
 
@@ -2257,19 +2388,17 @@ def open_envelope(
             raise MessageProtocolError("recipient_key_id and xwing_decap_fn are required to decrypt PRIVATE/SEALED")
         raise MessageProtocolError("no matching RecipientWrap for recipient_key_id")
 
+    if expected_recipient_account is not None and matching_wrap.recipient_account != expected_recipient_account:
+        raise MessageProtocolError("recipient account mismatch")
     kek = derive_xwing_wrap_kek(
         shared_secret,
         expected_aad,
         matching_wrap.recipient_key_id,
-        kdf_info=kdf_info,
+        kdf_info=_wrap_info(kdf_info, matching_wrap.recipient_account),
     )
     cek = xchacha20_poly1305_decrypt(kek, matching_wrap.wrap_nonce, matching_wrap.wrapped_cek, expected_aad)
-    if enc_header.cek_commitment:
-        expected_commit = compute_cek_commitment(cek, expected_aad)
-        if len(enc_header.cek_commitment) != 32 or not hmac.compare_digest(enc_header.cek_commitment, expected_commit):
-            raise MessageProtocolError("XWingEncryptionHeader.cek_commitment mismatch")
-    elif require_cek_commitment:
-        raise MessageProtocolError("XWingEncryptionHeader.cek_commitment missing")
+    if commitment and not hmac.compare_digest(commitment, compute_cek_commitment(cek, expected_aad)):
+        raise MessageProtocolError("XWingEncryptionHeader.cek_commitment mismatch")
     plaintext_body = xchacha20_poly1305_decrypt(cek, enc_header.aead_nonce, envelope.body_bytes, expected_aad)
     return OpenedEnvelopeResult(
         envelope=envelope,

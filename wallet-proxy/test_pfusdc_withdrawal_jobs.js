@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('assert');
 const fs = require('fs');
@@ -15,6 +16,39 @@ const request = normalizeRequest({
     asset_id: assetId,
 }, assetId);
 assert(/^[0-9a-f]{64}$/.test(jobId(request)));
+// Option D 66-char pf<64-hex> burn owners are accepted alongside legacy 42-char pf<40-hex> owners
+// and normalized to canonical lowercase hex (including checksummed mixed-case inputs).
+const optionDOwner = `pf${'ab'.repeat(32)}`;
+const optionDChecksummedOwner = `pf${'AbCd'.repeat(16)}`;
+const optionDRequest = normalizeRequest({
+    burn_tx_id: '23'.repeat(48),
+    owner: optionDChecksummedOwner,
+    ethereum_recipient: `0x${'44'.repeat(20)}`,
+    amount_atoms: '2500000',
+    asset_id: assetId,
+}, assetId);
+assert.strictEqual(optionDRequest.owner, optionDChecksummedOwner.toLowerCase());
+assert(/^[0-9a-f]{64}$/.test(jobId(optionDRequest)));
+assert.strictEqual(
+    normalizeRequest({ ...optionDRequest, owner: optionDOwner }, assetId).owner,
+    optionDOwner,
+);
+for (const badOwner of [
+    `pf${'33'.repeat(19)}`,
+    `pf${'33'.repeat(20)}a`,
+    `pf${'33'.repeat(21)}`,
+    `pf${'33'.repeat(31)}`,
+    `pf${'33'.repeat(32)}a`,
+    `pf${'zz'.repeat(32)}`,
+    '0x' + '33'.repeat(32),
+    '',
+]) {
+    assert.throws(
+        () => normalizeRequest({ ...request, owner: badOwner }, assetId),
+        /Invalid pfUSDC/,
+        `invalid owner ${JSON.stringify(badOwner)} must be refused`,
+    );
+}
 assert.throws(() => normalizeRequest({ ...request, burn_tx_id: '22'.repeat(32) }, assetId), /Invalid pfUSDC/);
 assert.throws(() => normalizeRequest({ ...request, seed: 'must never cross the relay boundary' }, assetId), /Invalid pfUSDC/);
 // amount_atoms must be canonical decimal: BigInt() also parses prefixes and
@@ -130,7 +164,36 @@ fs.writeFileSync(qualification, `${JSON.stringify({ schema: 'postfiat.pfusdc.egr
     PFUSDC_WITHDRAWAL_LOCAL_PROVER_BIN: prover, PFUSDC_WITHDRAWAL_EGRESS_ELF: elf,
     PFUSDC_WITHDRAWAL_QUALIFICATION_REPORT: qualification,
   } });
-  const retried = await retryEnabled.retryPfusdcWithdrawalJob(retryId);
+  // Retry persists queued, then pump persists running before launching the worker.
+  // Observe the real writes and check the directory being synced is the job's own.
+  const directory = fs.statSync(retryDir);
+  const writes = [];
+  const { fsyncSync, renameSync } = fs;
+  let retried;
+  try {
+    fs.fsyncSync = fd => {
+      const stat = fs.fstatSync(fd);
+      fsyncSync(fd);
+      if (stat.isDirectory()) {
+        assert.strictEqual(stat.dev, directory.dev);
+        assert.strictEqual(stat.ino, directory.ino);
+        writes.push('directory');
+      } else {
+        assert.strictEqual(stat.mode & 0o777, 0o600);
+        writes.push('file');
+      }
+    };
+    fs.renameSync = (from, to) => {
+      assert.strictEqual(to, path.join(retryDir, 'job.json'));
+      renameSync(from, to);
+      writes.push(JSON.parse(fs.readFileSync(to, 'utf8')).status);
+    };
+    retried = await retryEnabled.retryPfusdcWithdrawalJob(retryId);
+  } finally {
+    fs.fsyncSync = fsyncSync;
+    fs.renameSync = renameSync;
+  }
+  assert.deepStrictEqual(writes, ['file', 'queued', 'directory', 'file', 'running', 'directory']);
   assert.strictEqual(retried.status, 'queued');
   assert.strictEqual(retried.idempotent_replay, false);
   assert.match(retried.stage, /Resuming safely/);
@@ -280,6 +343,33 @@ fs.writeFileSync(qualification, `${JSON.stringify({ schema: 'postfiat.pfusdc.egr
   assert.strictEqual(refusing.pfusdcWithdrawalJobStatus(mismatchId), null);
   assert.deepStrictEqual(refusing.pfusdcWithdrawalJobsForOwner(request.owner), []);
   refusing.closePfusdcWithdrawalJobs();
+
+  // Option D pf<64-hex> durable job storage, status, owner listing (case-insensitive query),
+  // retry, and pre-#101 stored-request compatibility.
+  const optDRoot = path.join(root, 'option-d-owner');
+  const optDReq = normalizeRequest({
+    burn_tx_id: '99'.repeat(48),
+    owner: optionDChecksummedOwner,
+    ethereum_recipient: `0x${'44'.repeat(20)}`,
+    amount_atoms: '5000000',
+    asset_id: assetId,
+  }, assetId);
+  const optDId = jobId(optDReq);
+  seed(optDRoot, optDId, optDReq, 'failed', now);
+  // Stored uppercase Option D owner on disk must still be refused by storedRequest.
+  const badOptDStored = { ...optDReq, burn_tx_id: '9a'.repeat(48), owner: optDReq.owner.toUpperCase() };
+  seed(optDRoot, jobId(badOptDStored), badOptDStored, 'failed', now + 1);
+  const optDManager = create({}, legacyEnv(optDRoot));
+  assert.strictEqual(optDManager.pfusdcWithdrawalJobStatus(optDId)?.request?.owner, optionDChecksummedOwner.toLowerCase());
+  assert.strictEqual(optDManager.pfusdcWithdrawalJobStatus(jobId(badOptDStored)), null);
+  assert.deepStrictEqual(
+    optDManager.pfusdcWithdrawalJobsForOwner(optionDChecksummedOwner).map(job => job.job_id),
+    [optDId],
+  );
+  const optDRetried = await optDManager.retryPfusdcWithdrawalJob(optDId);
+  assert.strictEqual(optDRetried?.status, 'queued');
+  assert.strictEqual(optDRetried?.request?.owner, optionDChecksummedOwner.toLowerCase());
+  optDManager.closePfusdcWithdrawalJobs();
 
   fs.chmodSync(elf, 0o622);
   assert.throws(() => create({}, { env: {

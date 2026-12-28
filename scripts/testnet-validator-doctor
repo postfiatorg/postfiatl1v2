@@ -18,6 +18,9 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python"))
+from postfiat_rpc.compact_votes import compact_positions
+
 SECRET_FIELD_RE = re.compile(
     r'"(?:private_key_hex|privatekey|spending_key_hex|full_viewing_key_hex|'
     r'master_seed_hex|seed_phrase|mnemonic|rseed|secret|password|token)"\s*:\s*"[^"]*"',
@@ -84,6 +87,17 @@ def fingerprint(value: str | None) -> str | None:
 
 def load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_node_state_json(path: Path) -> Any:
+    # The node writes node_state.json with a final `pftmac1:<96 hex>` integrity
+    # line (split_mac_trailer in crates/storage). Drop it before parsing; the
+    # MAC is not checked here, only the node_id is read.
+    text = path.read_text(encoding="utf-8").rstrip("\r\n")
+    body, _, last_line = text.rpartition("\n")
+    if body and re.fullmatch(r"pftmac1:[0-9a-f]{96}", last_line):
+        text = body
+    return json.loads(text)
 
 
 def write_text(path: Path, text: str) -> None:
@@ -386,16 +400,29 @@ def registry_records(registry: dict[str, Any] | None) -> list[dict[str, Any]]:
     return [record for record in records if isinstance(record, dict)]
 
 
-def latest_block(data_dir: Path) -> dict[str, Any]:
-    path = data_dir / "blocks.json"
-    if not path.is_file():
-        return {"available": False, "reason": "missing"}
-    try:
-        parsed = load_json(path)
-    except Exception as error:
-        return {"available": False, "reason": f"invalid_json: {error}"}
-    blocks = parsed.get("blocks") if isinstance(parsed, dict) else parsed
-    if not isinstance(blocks, list) or not blocks:
+def latest_block(
+    node: str,
+    data_dir: Path,
+    *,
+    log_prefix: Path,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    # Ask the node rather than read blocks.json: that file ends with a
+    # `pftmac1:` integrity line, new blocks go to blocks.append.jsonl, and
+    # transactional storage keeps blocks in neither file.
+    run, reply = run_json_command(
+        [node, "rpc", "--data-dir", str(data_dir), "--method", "blocks", "--limit", "1"],
+        log_prefix=log_prefix,
+        timeout_seconds=timeout_seconds,
+    )
+    if reply is None:
+        return {"available": False, "reason": f"rpc_blocks_failed: {run.get('error')}"}
+    if reply.get("ok") is not True:
+        return {"available": False, "reason": f"rpc_blocks_error: {reply.get('error')}"}
+    blocks = reply.get("result")
+    if not isinstance(blocks, list):
+        return {"available": False, "reason": "rpc_blocks_result_not_a_list"}
+    if not blocks:
         return {
             "available": True,
             "height": 0,
@@ -411,11 +438,19 @@ def latest_block(data_dir: Path) -> dict[str, Any]:
     )
     certificate = certificate or header_certificate
     signatures = certificate.get("signatures") or certificate.get("votes") or []
+    if "vote_set" in certificate:
+        try:
+            signatures = compact_positions(certificate, 1, certificate["validators"], certificate["registry_root"])
+        except (KeyError, TypeError, ValueError) as error:
+            return {"available": False, "reason": f"invalid compact certificate: {error}"}
     return {
         "available": True,
         "height": header.get("height", block.get("height")),
-        "block_id": header.get("block_id", block.get("block_id", block.get("id"))),
-        "certificate_id": certificate.get("certificate_id", block.get("certificate_id")),
+        # A BlockRecord header names them block_hash and certificate_id.
+        "block_id": header.get("block_id", header.get("block_hash", block.get("block_id", block.get("id")))),
+        "certificate_id": certificate.get(
+            "certificate_id", header.get("certificate_id", block.get("certificate_id"))
+        ),
         "certificate_vote_count": len(signatures) if isinstance(signatures, list) else None,
     }
 
@@ -580,7 +615,7 @@ def collect_validator(
     )
     if not node_id:
         try:
-            node_id = load_json(data_dir / "node_state.json").get("node_id")
+            node_id = load_node_state_json(data_dir / "node_state.json").get("node_id")
         except Exception:
             node_id = None
     summary["node_id"] = node_id
@@ -681,7 +716,12 @@ def collect_validator(
     if account_index_subset["ready"] is not True:
         summary["warnings"].append("account_tx_index_not_ready")
     summary["account_tx_index"] = account_index_subset
-    summary["latest_committed_block"] = latest_block(data_dir)
+    summary["latest_committed_block"] = latest_block(
+        node,
+        data_dir,
+        log_prefix=validator_log_dir / "rpc-blocks",
+        timeout_seconds=command_timeout,
+    )
 
     registry = None
     registry_path = data_dir / "validator_registry.json"

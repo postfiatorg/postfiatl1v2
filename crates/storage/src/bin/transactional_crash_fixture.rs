@@ -57,7 +57,7 @@ fn block() -> BlockRecord {
                 validators: Vec::new(),
                 quorum: 0,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: None,
             block_hash: "block-1".to_owned(),

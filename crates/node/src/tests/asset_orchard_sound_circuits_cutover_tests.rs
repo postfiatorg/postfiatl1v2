@@ -21,6 +21,14 @@ use postfiat_privacy_orchard::{
 };
 
 fn cutover_swap_action(genesis: &Genesis, circuit_id: &str) -> AssetOrchardSwapAction {
+    cutover_swap_fixture(genesis, circuit_id, false)
+}
+
+fn cutover_swap_fixture(
+    genesis: &Genesis,
+    circuit_id: &str,
+    signed: bool,
+) -> AssetOrchardSwapAction {
     let genesis_bytes =
         asset_orchard_domain_genesis_hash(&genesis_hash(genesis)).expect("genesis hash");
     let pool_domain = AssetOrchardSwapAction::expected_pool_domain(
@@ -56,7 +64,16 @@ fn cutover_swap_action(genesis: &Genesis, circuit_id: &str) -> AssetOrchardSwapA
         asset_orchard_test_field(b"cutover-swap-out-0"),
         asset_orchard_test_field(b"cutover-swap-out-1"),
     ];
-    let rks = [note0.note.pk_d.clone(), note1.note.pk_d.clone()];
+    use orchard::primitives::redpallas::{SigningKey, SpendAuth, VerificationKey};
+    let keys = [7u8, 11].map(|seed| SigningKey::<SpendAuth>::try_from([seed; 32]).unwrap());
+    let rks = if signed {
+        keys.each_ref().map(|k| {
+            let bytes: [u8; 32] = (&VerificationKey::from(k)).into();
+            AssetOrchardPoint::parse_hex(bytes_to_hex(&bytes)).unwrap()
+        })
+    } else {
+        [note0.note.pk_d.clone(), note1.note.pk_d.clone()]
+    };
     let encrypted_outputs = vec![
         AssetOrchardBoundedBytes::from_bytes(b"eo0", ASSET_ORCHARD_ENCRYPTED_OUTPUT_MAX_BYTES)
             .expect("eo0"),
@@ -131,12 +148,25 @@ fn cutover_swap_action(genesis: &Genesis, circuit_id: &str) -> AssetOrchardSwapA
         proof: AssetOrchardProofBytes::from_bytes(&[1u8; 64]).expect("proof"),
         spend_authorization_signatures: vec![sig.clone(), sig],
     };
+    let mut action = action;
+    if signed {
+        let sighash = action
+            .sighash(&genesis.chain_id, genesis_bytes, genesis.protocol_version)
+            .unwrap();
+        action.spend_authorization_signatures = keys
+            .iter()
+            .map(|k| {
+                AssetOrchardSpendAuthSignature::from_orchard(&k.sign(rand::rngs::OsRng, &sighash))
+            })
+            .collect();
+    }
     action.validate().expect("swap test action validates");
     action
 }
 
 fn cutover_swap_payload(genesis: &Genesis, circuit_id: &str) -> ShieldedSwapActionPayload {
     ShieldedSwapActionPayload {
+        relayer: None,
         swap_json: serde_json::to_string(&cutover_swap_action(genesis, circuit_id))
             .expect("swap json"),
     }
@@ -166,6 +196,8 @@ fn cutover_private_egress_payload(
     .expect("note");
     let tag = AssetTag::derive(asset_id).expect("tag");
     AssetOrchardPrivateEgressActionPayload {
+        relayer: None,
+        association: None,
         version: ASSET_ORCHARD_ACTION_VERSION_V1,
         schema: ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1.to_string(),
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
@@ -249,6 +281,7 @@ fn cutover_private_primary_payload_with_inner(
             .expect("out sig"),
     };
     AssetOrchardPrivatePrimaryIssueActionPayload {
+        relayer: None,
         version: ASSET_ORCHARD_ACTION_VERSION_V1,
         schema: schema.to_string(),
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
@@ -391,14 +424,43 @@ fn atomic_assembly_checks_every_orchard_circuit_at_the_next_height() {
         let wrong =
             postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(!active);
         let other_swap = postfiat_privacy_orchard::active_asset_orchard_swap_circuit_id(!active);
-        let assemble = |action| {
+        let assemble = |action: ShieldedAction| {
+            // Exercise both legacy carriers and v1 signing for every circuit.
+            let key = ml_dsa_65_keygen_from_seed(&[31; 32]);
+            let mut v1 = genesis.clone();
+            v1.fee_schedule_v1_activation_height = Some(1);
+            assert!(assemble_shielded_atomic_batch_for_height(
+                &v1,
+                &store.read_governance().unwrap(),
+                tip + 1,
+                vec![action.clone()],
+            )
+            .is_err());
+            let mut sponsored = action.clone();
+            sign_orchard_relayer_fee(
+                &v1.chain_id,
+                &mut sponsored,
+                1,
+                &key.public_key,
+                &key.private_key,
+                None,
+            )
+            .unwrap();
+            let signed = assemble_shielded_atomic_batch_for_height(
+                &v1,
+                &store.read_governance().unwrap(),
+                tip + 1,
+                vec![sponsored],
+            );
             let batch = build_shielded_action_batch(&genesis, vec![action]).unwrap();
             write_shielded_action_batch_file(&source, &batch).unwrap();
-            create_shielded_atomic_batch(ShieldedAtomicBatchOptions {
+            let legacy = create_shielded_atomic_batch(ShieldedAtomicBatchOptions {
                 data_dir: fixture.data_dir.clone(),
                 source_batch_files: vec![source.clone()],
                 batch_file: fixture.data_dir.join("atomic.json"),
-            })
+            });
+            assert_eq!(signed.is_ok(), legacy.is_ok());
+            legacy
         };
         for (id, ok) in [(swap_id, true), (other_swap, false)] {
             assert_eq!(
@@ -615,6 +677,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
     ] {
         let payload = cutover_swap_payload(&genesis, circuit_id);
         let receipt = execute_shielded_swap_action(
+            &mut false,
             &genesis,
             &mut ledger.clone(),
             &mut shielded.clone(),
@@ -640,6 +703,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
     ] {
         let payload = cutover_swap_payload(&genesis, circuit_id);
         let live = execute_shielded_swap_action(
+            &mut false,
             &genesis,
             &mut ledger.clone(),
             &mut shielded.clone(),
@@ -651,6 +715,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
             governed,
         );
         let replay = execute_shielded_swap_action(
+            &mut false,
             &genesis,
             &mut ledger.clone(),
             &mut shielded.clone(),
@@ -786,6 +851,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
     ] {
         let payload = cutover_private_egress_payload(&genesis, &fixture.base_asset_id, circuit_id);
         let receipt = execute_asset_orchard_private_egress_action(
+            &mut false,
             &genesis,
             &mut ledger.clone(),
             &mut shielded.clone(),
@@ -812,6 +878,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
     ] {
         let payload = cutover_private_egress_payload(&genesis, &fixture.base_asset_id, circuit_id);
         let live = execute_asset_orchard_private_egress_action(
+            &mut false,
             &genesis,
             &mut ledger.clone(),
             &mut shielded.clone(),
@@ -824,6 +891,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
             governed,
         );
         let replay = execute_asset_orchard_private_egress_action(
+            &mut false,
             &genesis,
             &mut ledger.clone(),
             &mut shielded.clone(),
@@ -945,6 +1013,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
             );
             let receipt = if is_redeem {
                 execute_asset_orchard_private_primary_redeem_action(
+                    &mut false,
                     &genesis,
                     &mut ledger.clone(),
                     &mut shielded.clone(),
@@ -957,6 +1026,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
                 )
             } else {
                 execute_asset_orchard_private_primary_issue_action(
+                    &mut false,
                     &genesis,
                     &mut ledger.clone(),
                     &mut shielded.clone(),
@@ -995,6 +1065,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
             let exec = |archive_replay: bool| {
                 if is_redeem {
                     execute_asset_orchard_private_primary_redeem_action(
+                        &mut false,
                         &genesis,
                         &mut ledger.clone(),
                         &mut shielded.clone(),
@@ -1007,6 +1078,7 @@ fn asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_an
                     )
                 } else {
                     execute_asset_orchard_private_primary_issue_action(
+                        &mut false,
                         &genesis,
                         &mut ledger.clone(),
                         &mut shielded.clone(),
@@ -1135,11 +1207,13 @@ fn unset_activation_height_differential_table_matches_public_main_field_for_fiel
     malformed_new_swap_action.nullifiers[1] = malformed_new_swap_action.nullifiers[0].clone();
     malformed_new_swap_action.swap_binding_hash = AssetOrchardSwapBindingHash::from_bytes(&[0u8; 64]);
     let malformed_new_swap = ShieldedSwapActionPayload {
+        relayer: None,
         swap_json: serde_json::to_string(&malformed_new_swap_action).expect("malformed v5 swap"),
     };
     let mut bad_ps_new_swap_action = cutover_swap_action(&genesis, ASSET_ORCHARD_CIRCUIT_ID_V5);
     bad_ps_new_swap_action.proof_system_id = "bogus.proof.system".to_string();
     let bad_ps_new_swap = ShieldedSwapActionPayload {
+        relayer: None,
         swap_json: serde_json::to_string(&bad_ps_new_swap_action).expect("bad ps v5 swap"),
     };
     let oldest_swap = cutover_swap_payload(&genesis, ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY);
@@ -1683,7 +1757,84 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
 /// four Asset-Orchard action kinds: swap, private egress, private primary issue, private primary redeem.
 #[test]
 fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height() {
-    let fixture = pricing_read_fixture(700, |ledger, _| {
+    let holder = Account::new("rCutoverHolder0000000000000000001", 100_000_000, None);
+    exercise_real_orchard_cutover(holder, init_pricing_read_fixture);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+#[ignore = "builds the Orchard issue, redeem, exit and swap proofs under both circuit schedules"]
+fn private_primary_and_swap_proofs_with_a_guarded_root_account() {
+    use postfiat_crypto_provider::signature;
+    use postfiat_types::root_accounts::{
+        ChainHash, EverydayEpoch, GovernanceRoster, RootAddress, SpendingMeter, EVERYDAY,
+    };
+    let hash = ChainHash::Sha3_384;
+    let root = signature::root_key_from_seeds(&[19; 96]);
+    let day = signature::keygen_from_seed(EVERYDAY, &[51; 32]).unwrap();
+    let owner =
+        RootAddress::derive(hash, root.public_key.as_slice().try_into().unwrap()).to_string();
+    let key_hex = bytes_to_hex(&day.public_key);
+    let mut holder = Account::new(owner, 100_000_000, Some(key_hex.clone()));
+    holder.root_authority = Some(postfiat_types::RootAuthority {
+        root_public_key_hex: bytes_to_hex(&root.public_key),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 1,
+        root_sequence: None,
+        free_edit: true,
+        protection_fees: 0,
+        spending: SpendingMeter {
+            limit: Some(0),
+            ..Default::default()
+        },
+        epochs: vec![EverydayEpoch {
+            rotated_root: None,
+            epoch: 1,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            public_key_hex: key_hex,
+            guard: true,
+            active_from_height: 1,
+            superseded_at_height: None,
+        }],
+    });
+    exercise_real_orchard_cutover(holder, |data| {
+        let mut genesis =
+            Genesis::new_with_validator_count("postfiat-asset-orchard-pricing-read", 1);
+        genesis.root_account_hash = Some(hash);
+        let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+        genesis.account_governance = Some(GovernanceRoster {
+            threshold: 1,
+            members: vec![governor.member("test-governor".into())],
+        });
+        let public = signature::root_key_from_seeds(&[27; 96]).public_key;
+        let issuer = RootAddress::derive(hash, public.as_slice().try_into().unwrap()).to_string();
+        fs::create_dir_all(data).unwrap();
+        let path = data.join("public-faucet.json");
+        atomic_write(
+            &path,
+            serde_json::to_vec(
+                &serde_json::json!({"address":issuer,"public_key_hex":bytes_to_hex(&public)}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        crate::lifecycle_queries::init_with_genesis_and_faucet(
+            data.to_owned(),
+            "validator-0".into(),
+            genesis,
+            GenesisFaucetKeyTarget::PublicAccountFile(path),
+        )
+        .unwrap();
+        issuer
+    });
+}
+
+pub(super) fn primary_pricing_fixture(
+    holder_record: Account,
+    initialize: impl FnOnce(&Path) -> String,
+) -> PricingReadFixture {
+    let holder = holder_record.address.clone();
+    pricing_read_fixture_with(700, initialize, |ledger, _| {
         let base = ledger.nav_assets[0].asset_id.clone();
         let quote = ledger
             .asset_definitions
@@ -1693,14 +1844,12 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
             .asset_id
             .clone();
         let issuer = ledger.asset_definitions[0].issuer.clone();
-        let holder = "rCutoverHolder0000000000000000001".to_string();
-        ledger.accounts.push(Account {
-            address: holder.clone(),
-            balance: 100_000_000,
-            sequence: 0,
-            public_key_hex: None,
-            flags: 0,
-        });
+        if let Some(index) = ledger.everyday_key_owners.as_mut() {
+            let key = hex_to_bytes(holder_record.public_key_hex.as_ref().unwrap()).unwrap();
+            let fingerprint = postfiat_types::root_accounts::everyday_key_fingerprint(&key);
+            index.insert(fingerprint, postfiat_types::root_accounts::KeyAppointment { owner: holder.clone(), epoch: 1 });
+        }
+        ledger.accounts.push(holder_record);
         // Set 1:1 atom NAV per unit (precision = 8 => 10^8 == NAV_USD_E8_UNIT) finalized at
         // height 700 so 10 atoms of quote <-> 10 atoms of NAVCoin matches both swap NAV-band
         // pricing and PFTL-Uniswap primary pricing at both 701 and H=710.
@@ -1757,6 +1906,7 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
             .insert(holder.clone(), 100);
         route.settlement_reserve_atoms = 100;
         route.v2 = Some(postfiat_types::PftlUniswapRouteV2State {
+            locked_owner_atoms: None,
             funding_sequence: None,
             route_schema_version: postfiat_types::PFTL_UNISWAP_ROUTE_SCHEMA_V2,
             route_epoch: 2,
@@ -1781,9 +1931,12 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
             line.balance = 50;
             ledger.trustlines.push(line);
         }
-    });
-    let holder = "rCutoverHolder0000000000000000001".to_string();
+    })
+}
 
+fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce(&Path) -> String) {
+    let holder = holder_record.address.clone();
+    let fixture = primary_pricing_fixture(holder_record, initialize);
     let data_dir = &fixture.data_dir;
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis().expect("genesis");
@@ -2369,8 +2522,8 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
         &bridge,
     )
     .expect("baseline root");
-    let unset = AssetExecutionCompatibility::strict();
-    let governed = AssetExecutionCompatibility::strict()
+    let unset = AssetExecutionCompatibility::strict().with_account_profile(&genesis);
+    let governed = AssetExecutionCompatibility::strict().with_account_profile(&genesis)
         .with_asset_orchard_sound_circuits_v1_activation_height(Some(H));
     let domain = orchard_authorizing_domain(&genesis, ASSET_ORCHARD_POOL_ID_V1).expect("domain");
     let verified_v4_swap =
@@ -2474,6 +2627,10 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
             &live_receipts[0], expected_receipt,
             "UNSET REAL VALID OLD RECEIPT MISMATCH [{label}]"
         );
+        if genesis.root_account_hash.is_some() {
+            assert_eq!(live_ledger.account(&holder), ledger.account(&holder), "{label}");
+            assert_eq!(live_receipts[0].fee_charged, 0, "{label}");
+        }
         assert_eq!(live_receipts, replay_receipts, "live != replay [{label}]");
         assert_eq!(live_root, replay_root, "live root != replay root [{label}]");
         assert_ne!(live_root, baseline_root, "accepted action must advance state_root [{label}]");
@@ -2599,6 +2756,10 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
         )
         .expect("replay root");
         assert!(live_receipts[0].accepted, "{label}: {live_receipts:?}");
+        if genesis.root_account_hash.is_some() {
+            assert_eq!(live_ledger.account(&holder), ledger.account(&holder), "{label}");
+            assert_eq!(live_receipts[0].fee_charged, 0, "{label}");
+        }
         assert_eq!(live_receipts, replay_receipts, "{label} live != replay");
         assert_eq!(live_root, replay_root, "{label} live root != replay root");
         assert_ne!(live_root, baseline_root, "{label} must advance state_root");
@@ -2656,6 +2817,10 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
         )
         .expect("replay root");
         assert!(!live_receipts[0].accepted, "{label} must be refused at H");
+        if genesis.root_account_hash.is_some() {
+            assert_eq!(live_ledger.account(&holder), ledger.account(&holder), "{label}");
+            assert_eq!(live_receipts[0].fee_charged, 0, "{label}");
+        }
         assert_eq!(live_receipts, replay_receipts, "{label} live != replay");
         assert_eq!(live_root, baseline_root, "{label} must not mutate live state_root");
         assert_eq!(replay_root, baseline_root, "{label} must not mutate replay state_root");
@@ -2667,12 +2832,11 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
 #[test]
 fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_way() {
     let data_dir = unique_test_dir("postfiat-sound-circuits-v1-gov");
-    init(InitOptions {
-        data_dir: data_dir.clone(),
-        chain_id: "postfiat-sound-circuits-v1-gov".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 3,
-    })
+    lifecycle_queries::init_with_genesis(
+        data_dir.clone(),
+        "validator-0".to_string(),
+        pre_cutover_orchard_genesis("postfiat-sound-circuits-v1-gov", 3),
+    )
     .expect("init node");
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("genesis");
@@ -2904,6 +3068,7 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
         .expect("build two-amendment bad batch");
         let guard_err =
             crate::execution_actions::ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+                &genesis,
                 &gov_at_500,
                 &two_bad_batch,
             )
@@ -2951,6 +3116,7 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
     )
     .expect("build two-amendment earlier pair");
     crate::execution_actions::ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+        &genesis,
         &gov_at_500,
         &two_good_batch,
     )
@@ -3354,7 +3520,7 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
 
     // 1. Deriving prewarm from an already-read StatusReport adds zero DB opens.
     let before = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
-    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&report));
+    assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&report));
     let mut zero_activation = report.clone();
     zero_activation.asset_orchard_sound_circuits_v1_activation_height = Some(0);
     assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&zero_activation));
@@ -3379,9 +3545,9 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
         sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
             .expect("sound circuits state");
     let after_unleased = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
-    assert_eq!(activation_height, None);
+    assert_eq!(activation_height, Some(1));
     assert_eq!(next_height, 2);
-    assert!(!active);
+    assert!(active);
     assert_eq!(
         after_unleased.saturating_delta(before).database_opens,
         1,
@@ -3396,7 +3562,7 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
     let before = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
     let _ = sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
         .expect("leased sound circuits state");
-    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys(
+    assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys(
         &data_dir
     ));
     let after_leased = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
@@ -3408,4 +3574,557 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
     );
 
     fs::remove_dir_all(&data_dir).expect("cleanup");
+}
+
+#[test]
+#[ignore = "local release timing"]
+fn wave_c_orchard_block_budget() {
+    let genesis = Genesis::for_new_chain("postfiat-local", 1);
+    assert!(genesis.orchard_resource_limits_v1);
+    let native = ShieldedAction::OrchardV1(postfiat_types::OrchardActionPayload {
+        action_json: String::new(),
+    });
+    let swap = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        relayer: None,
+        swap_json: String::new(),
+    });
+    let mut actions = vec![native; 8];
+    actions.extend(vec![swap; 4]);
+    let batch = build_shielded_action_batch(&genesis, actions).unwrap();
+    let check = || consensus_artifacts::check_orchard_block_budget(
+        std::hint::black_box(&genesis), std::hint::black_box(&batch),
+    ).unwrap();
+    check();
+    let start = std::time::Instant::now();
+    for _ in 0..1_000_000 {
+        check();
+    }
+    eprintln!("orchard_budget n=1000000 total_ns={}", start.elapsed().as_nanos());
+}
+
+#[test]
+fn orchard_new_chain_enforces_cutovers_and_mixed_block_budget_before_verification() {
+    let genesis = Genesis::for_new_chain("postfiat-local", 1);
+    let governance = genesis.initial_governance();
+    let compat = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    assert!(compat.orchard_ingress_binding_v1_active(1));
+    assert!(compat.asset_orchard_sound_circuits_v1_active(1));
+    let native = ShieldedAction::OrchardV1(postfiat_types::OrchardActionPayload {
+        action_json: String::new(),
+    });
+    let swap = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        relayer: None,
+        swap_json: String::new(),
+    });
+    let mut actions = vec![native.clone(); 8];
+    actions.extend(vec![swap; 4]);
+    let mut batch = build_shielded_action_batch(&genesis, actions).unwrap();
+    assert!(!batch.atomic);
+    verify_shielded_action_batch_id(&genesis, &batch).unwrap();
+    batch.actions.push(native);
+    let error = verify_shielded_action_batch_id(&genesis, &batch).unwrap_err();
+    assert_eq!(error.to_string(), "orchard_block_verification_budget_exceeded");
+    batch.atomic = true;
+    assert!(consensus_artifacts::check_orchard_block_budget(&genesis, &batch).is_err());
+    let historical = Genesis::new("postfiat-local");
+    consensus_artifacts::check_orchard_block_budget(&historical, &batch).unwrap();
+}
+
+#[test]
+fn orchard_root_fifo_prunes_only_expired_anchors() {
+    let mut pool = OrchardPoolState::empty(ASSET_ORCHARD_POOL_ID_V1);
+    let cap = crate::lifecycle_queries::DEFAULT_ORCHARD_ROOT_RETENTION;
+    for i in 0..=cap {
+        pool.root_history.push(OrchardRootRecord { root: i.to_string(), output_count: i });
+    }
+    pool.accepted_anchors = vec!["0".to_owned(), "1".to_owned()];
+    retain_recent_orchard_roots(&mut pool, cap as usize);
+    assert_eq!(pool.root_history.len(), cap as usize);
+    assert_eq!(pool.root_history[0].output_count, 1);
+    assert_eq!(pool.root_history.last().unwrap().output_count, cap);
+    assert_eq!(pool.accepted_anchors, ["1"]);
+    assert!(!orchard_anchor_is_retained_for_apply(&pool, "0").unwrap());
+}
+
+#[test]
+fn orchard_native_output_ovk_survives_reopen() {
+    let dir = std::env::temp_dir().join(format!("orchard-ovk-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let first = native_output_ovk(&dir).unwrap();
+    let second = native_output_ovk(&dir).unwrap();
+    assert!(*first == *second);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn split_swap_fee_activation_replay() {
+    use crate::fee_schedule_v1::{execute, Budget};
+    let genesis = Genesis::for_new_chain("postfiat-local", 1);
+    let key = ml_dsa_65_keygen_from_seed(&[42; 32]);
+    let payer = address_from_public_key(&key.public_key);
+    let mut swap = cutover_swap_fixture(&genesis, ASSET_ORCHARD_CIRCUIT_ID_V5, true);
+    swap.circuit_id = postfiat_privacy_orchard::asset_orchard_circuit::SPLIT_ID.into();
+    let mut action = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        swap_json: serde_json::to_string(&swap).unwrap(),
+        relayer: None,
+    });
+    let amount = sign_orchard_relayer_fee(
+        &genesis.chain_id,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        None,
+    )
+    .unwrap();
+    let replay = |activation, height, action: &ShieldedAction| {
+        let mut governance = genesis.initial_governance();
+        set_governed_activation_height_for_test(
+            &genesis,
+            &mut governance,
+            postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
+            activation,
+        );
+        let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+        let mut ledger = LedgerState::new(vec![Account::new(&payer, 1_000_000, None)]);
+        let mut pool = OrchardPoolState::empty(&swap.pool_id);
+        pool.root_history.push(OrchardRootRecord {
+            root: swap.anchor.as_hex().into(),
+            output_count: 0,
+        });
+        let mut shielded = ShieldedState::empty();
+        shielded.orchard = Some(pool);
+        let mut budget = Budget::default();
+        let r = execute(
+            &genesis,
+            height,
+            rules,
+            &mut ledger,
+            &mut shielded,
+            action,
+            &mut budget,
+            false,
+            "split",
+            0,
+            |_, _, _| Ok(Receipt::rejected("split", "invalid_split_proof", "invalid")),
+        )
+        .unwrap();
+        (r, ledger, shielded, budget)
+    };
+    let (legacy, state, pool, _) = replay(None, 2, &action);
+    assert_eq!(legacy.fee_burned, amount);
+    let bytes = serde_json::to_vec(&(legacy, state, pool)).unwrap();
+    // Digest of the serialized replay on the pre-cutover implementation.
+    assert_eq!(
+        postfiat_crypto_provider::hash_hex("fee-replay", &bytes),
+        "7de1cc87c38029189dd2f3509afeb201a976a39ef8a6161a022fa97183a57cc7ecede630d6fb818a95ed4d5908f0a5ec"
+    );
+    let (before, state, pool, _) = replay(Some(3), 2, &action);
+    assert_eq!(bytes, serde_json::to_vec(&(before, state, pool)).unwrap());
+    let (r, state, _, budget) = replay(Some(2), 2, &action);
+    assert_eq!(state.account(&payer).unwrap().balance, 1_000_000);
+    assert_eq!(budget, Budget::default());
+    assert_eq!(r.code, "rejectedFeeTooLow");
+    assert_eq!(r.minimum_fee, amount + 42_000);
+    let paid = sign_orchard_relayer_fee_for_schedule(
+        &genesis.chain_id,
+        None,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(paid, amount + 42_000);
+    assert!(sign_orchard_relayer_fee_for_schedule(
+        &genesis.chain_id,
+        None,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        Some(paid - 1),
+        true,
+    )
+    .is_err());
+    let single_swap =
+        ShieldedAction::ShieldedSwapV1(cutover_swap_payload(&genesis, ASSET_ORCHARD_CIRCUIT_ID_V5));
+    let (metrics, _) =
+        crate::fee_schedule_v1::asset_metrics_for_schedule(&single_swap, true).unwrap();
+    assert_eq!(metrics.proof_count, 1);
+    let (charged, _, _, budget) = replay(Some(2), 2, &action);
+    assert_eq!(charged.code, "tec_invalid_proof");
+    assert_eq!(charged.fee_burned, paid);
+    let single = postfiat_execution::fee_schedule_v1::TxMetrics::new(
+        postfiat_execution::fee_schedule_v1::TxFamily::AssetOrchardSwap,
+        0,
+    );
+    assert_eq!(budget.next(&single), Err("rejectedDiscretionaryBudget"));
+    let mut governance = genesis.initial_governance();
+    set_governed_activation_height_for_test(
+        &genesis,
+        &mut governance,
+        postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
+        Some(2),
+    );
+    let err = assemble_shielded_atomic_batch_for_height(
+        &genesis,
+        &governance,
+        2,
+        vec![action.clone(), action],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("rejectedProofBudget"), "{err}");
+}
+
+#[test]
+fn fee_schedule_v1_relayer_authentication_burn_and_replay() {
+    use crate::fee_schedule_v1::{execute, Budget};
+    let genesis = Genesis::for_new_chain("postfiat-local", 1);
+    let key = ml_dsa_65_keygen_from_seed(&[42; 32]);
+    let payer = address_from_public_key(&key.public_key);
+    let governance = genesis.initial_governance();
+    let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    let mut ledger = LedgerState::new(vec![Account::new(&payer, 1_000_000, None)]);
+    let swap = cutover_swap_fixture(&genesis, ASSET_ORCHARD_CIRCUIT_ID_V5, true);
+    let mut pool = OrchardPoolState::empty(&swap.pool_id);
+    pool.root_history.push(OrchardRootRecord {
+        root: swap.anchor.as_hex().into(),
+        output_count: 0,
+    });
+    let mut shielded = ShieldedState::empty();
+    shielded.orchard = Some(pool);
+    let mut action = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        swap_json: serde_json::to_string(&swap).unwrap(),
+        relayer: None,
+    });
+    assert!(!serde_json::to_string(&action).unwrap().contains("relayer"));
+    let amount = sign_orchard_relayer_fee(
+        &genesis.chain_id,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        amount,
+        42_016 + (serde_json::to_vec(&action).unwrap().len() as u64).div_ceil(512)
+    );
+    assert!(sign_orchard_relayer_fee(
+        &genesis.chain_id,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        Some(amount - 1)
+    )
+    .is_err());
+    let mut altered = action.clone();
+    if let ShieldedAction::ShieldedSwapV1(p) = &mut altered {
+        let mut swap = swap.clone();
+        swap.proof = AssetOrchardProofBytes::from_bytes(&[2; 64]).unwrap();
+        p.swap_json = serde_json::to_string(&swap).unwrap();
+    }
+    let mut budget = Budget::default();
+    let r = execute(
+        &genesis,
+        1,
+        rules,
+        &mut ledger,
+        &mut shielded,
+        &altered,
+        &mut budget,
+        false,
+        "id",
+        0,
+        |_, _, _| panic!("proof substitution must fail before verification"),
+    )
+    .unwrap();
+    assert_eq!(r.code, "bad_signature");
+    assert_eq!(ledger.account(&payer).unwrap().balance, 1_000_000);
+    budget.charge_signatures(4093).unwrap();
+    assert!(budget.charge_signatures(1).is_err());
+    let mut budget = Budget::default();
+    let before = shielded.clone();
+    let invalid = |l: &mut LedgerState, s: &mut ShieldedState, _: &mut bool| {
+        assert_eq!(l.account(&payer).unwrap().balance, 1_000_000 - amount);
+        s.orchard = None;
+        Ok(Receipt::rejected(
+            "proof",
+            "asset_orchard_swap_proof_verification_failed",
+            "invalid",
+        ))
+    };
+    let r = execute(
+        &genesis,
+        1,
+        rules,
+        &mut ledger,
+        &mut shielded,
+        &action,
+        &mut budget,
+        true,
+        "id",
+        0,
+        invalid,
+    )
+    .unwrap();
+    assert!(!r.accepted);
+    assert_eq!(ledger.account(&payer).unwrap().sequence, 0);
+    assert!(execute(
+        &genesis,
+        1,
+        rules,
+        &mut ledger,
+        &mut shielded,
+        &action,
+        &mut budget,
+        true,
+        "id",
+        0,
+        |_, _, _| panic!("repeat invalid proof")
+    )
+    .is_err());
+    let gov = genesis.initial_governance();
+    // Two authenticated failures consume 2,100 units. Neither subsequent
+    // swap fits the remaining 900 units or consumes a fee or sequence.
+    let mut capped = ledger.clone();
+    let mut actions = Vec::new();
+    for sequence in 1..=4 {
+        let mut tx = action.clone();
+        sign_orchard_relayer_fee(
+            &genesis.chain_id,
+            &mut tx,
+            sequence,
+            &key.public_key,
+            &key.private_key,
+            Some(amount),
+        )
+        .unwrap();
+        actions.push(tx);
+    }
+    let capped_batch = build_shielded_action_batch(&genesis, actions).unwrap();
+    let rows = crate::execution_actions::execute_shielded_batch(
+        &genesis,
+        &mut capped,
+        &mut shielded,
+        &capped_batch,
+        1,
+        rules,
+        false,
+        None,
+        &gov,
+        false,
+    );
+    assert_eq!(rows.len(), 4);
+    assert!(rows[..2]
+        .iter()
+        .all(|row| row.code == "tec_invalid_proof" && row.fee_burned == amount));
+    for row in &rows[2..] {
+        assert_eq!(row.code, "rejectedDiscretionaryBudget");
+        assert_eq!(row.fee_burned, 0);
+    }
+    let charged = capped.account(&payer).unwrap();
+    assert_eq!(
+        (charged.balance, charged.sequence),
+        (1_000_000 - 2 * amount, 2)
+    );
+    assert_eq!(shielded, before);
+    let mut atomic_ledger = ledger.clone();
+    let atomic = ShieldedActionBatch::new_atomic("atomic", vec![action.clone()]);
+    let failed = crate::execution_actions::execute_shielded_batch(
+        &genesis,
+        &mut atomic_ledger,
+        &mut shielded,
+        &atomic,
+        1,
+        rules,
+        false,
+        Some(1),
+        &gov,
+        false,
+    )
+    .remove(0);
+    assert_eq!(failed.code, "tec_invalid_proof");
+    assert_eq!(atomic_ledger.account(&payer).unwrap().sequence, 1);
+    assert_eq!(
+        atomic_ledger.account(&payer).unwrap().balance,
+        1_000_000 - amount
+    );
+    assert_eq!(shielded, before);
+    let batch = build_shielded_action_batch(&genesis, vec![action.clone()]).unwrap();
+    let r = crate::execution_actions::execute_shielded_batch(
+        &genesis,
+        &mut ledger,
+        &mut shielded,
+        &batch,
+        1,
+        asset_execution_compatibility_for_genesis_and_governance(&genesis, &gov),
+        false,
+        None,
+        &gov,
+        false,
+    )
+    .remove(0);
+    assert_eq!(r.code, "tec_invalid_proof");
+    assert_eq!(
+        (r.fee_charged, r.fee_burned, r.minimum_fee),
+        (amount, amount, amount)
+    );
+    assert_eq!(shielded, before);
+    let replay = execute(
+        &genesis,
+        1,
+        rules,
+        &mut ledger,
+        &mut shielded,
+        &action,
+        &mut budget,
+        false,
+        "id",
+        0,
+        |_, _, _| panic!("replay"),
+    )
+    .unwrap();
+    assert_eq!(replay.code, "bad_sequence");
+    let account = ledger.account(&payer).unwrap();
+    assert_eq!((account.balance, account.sequence), (1_000_000 - amount, 1));
+    sign_orchard_relayer_fee(
+        &genesis.chain_id,
+        &mut action,
+        2,
+        &key.public_key,
+        &key.private_key,
+        Some(50_000),
+    )
+    .unwrap();
+    let ok = execute(
+        &genesis,
+        1,
+        rules,
+        &mut ledger,
+        &mut shielded,
+        &action,
+        &mut budget,
+        false,
+        "id",
+        0,
+        |_, _, _| Ok(Receipt::accepted("ok", "valid")),
+    )
+    .unwrap();
+    assert_eq!(
+        (ok.fee_burned, ledger.account(&payer).unwrap().sequence),
+        (50_000, 2)
+    );
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn fee_schedule_v1_root_transfer_funds_private_relayer() {
+    use crate::fee_schedule_v1::{active, asset_metrics, authorize, Budget};
+    use postfiat_rpc_sdk::root_accounts::{
+        sign_control, Domain, EverydayBackup, Operation, RootBackup,
+    };
+    use postfiat_types::root_accounts::{ChainHash, RootAddress};
+    let mut g = Genesis::new("postfiat-local");
+    g.root_account_hash = Some(ChainHash::Sha3_384);
+    g.fee_schedule_v1_activation_height = Some(1);
+    super::fastpay_account_epoch::registrations::register(&mut g).unwrap();
+    let governance = g.initial_governance();
+    assert!(active(&g, &governance, 2));
+    let domain = Domain {
+        chain_hash: g.root_account_hash.unwrap(),
+        chain_id: g.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&g)).unwrap().try_into().unwrap(),
+        protocol_version: g.protocol_version,
+    };
+    let root = RootBackup::generate(&domain).unwrap();
+    let day = EverydayBackup::generate().unwrap();
+    let mut ledger = LedgerState::new(vec![Account::new(
+        root.address.to_string(),
+        5_000_000,
+        None,
+    )]);
+    ledger.everyday_key_owners = Some(Default::default());
+    let rules = asset_execution_compatibility_for_genesis_and_governance(&g, &governance);
+    let appoint = sign_control(
+        &root,
+        &domain,
+        Operation::Appoint(day.consent(&domain, root.address, 0).unwrap()),
+        1,
+        0,
+        1500,
+    )
+    .unwrap();
+    let receipt = postfiat_execution::execute_asset_transaction_with_compatibility(
+        &g,
+        &mut ledger,
+        &serde_json::from_slice(&appoint).unwrap(),
+        1,
+        rules,
+    );
+    assert!(receipt.accepted, "{receipt:?}");
+    let key = ml_dsa_65_keygen_from_seed(&[43; 32]);
+    let payer = postfiat_types::fee_payer_address_v1(g.root_account_hash, &key.public_key);
+    assert!(RootAddress::is_canonical(&payer));
+    let transfer = postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
+        postfiat_rpc_sdk::WalletAccount::Appointed {
+            chain_hash: domain.chain_hash,
+            backup: &day,
+            owner: root.address,
+            epoch: 1,
+            chain_id: &g.chain_id,
+            genesis_hash: &genesis_hash(&g),
+            protocol_version: g.protocol_version,
+        },
+        postfiat_rpc_sdk::WalletSignTransferFields {
+            chain_id: g.chain_id.clone(),
+            genesis_hash: genesis_hash(&g),
+            protocol_version: g.protocol_version,
+            to: payer.clone(),
+            amount: 1_000_000,
+            fee: 1500,
+            sequence: 1,
+        },
+    )
+    .unwrap();
+    let receipt = postfiat_execution::execute_transfer_with_compatibility(
+        &g,
+        &mut ledger,
+        &transfer,
+        2,
+        rules,
+    );
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(ledger.account(&payer).unwrap().balance, 1_000_000);
+
+    let mut action =
+        ShieldedAction::ShieldedSwapV1(cutover_swap_payload(&g, ASSET_ORCHARD_CIRCUIT_ID_V5));
+    let amount = sign_orchard_relayer_fee_for_profile(
+        &g.chain_id,
+        g.root_account_hash,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        None,
+    )
+    .unwrap();
+    let (_, Some(fee)) = asset_metrics(&action).unwrap() else {
+        panic!("missing carrier")
+    };
+    assert_eq!(fee.fee_payer, payer);
+    let debited = authorize(&g, &ledger, &action, fee, &mut Budget::default()).unwrap();
+    assert_eq!((debited.balance, debited.sequence), (1_000_000 - amount, 1));
+    let mut unrelated = fee.clone();
+    unrelated.fee_payer = root.address.to_string();
+    unrelated.sequence = ledger.account(&unrelated.fee_payer).unwrap().sequence + 1;
+    assert_eq!(
+        authorize(&g, &ledger, &action, &unrelated, &mut Budget::default()),
+        Err("sender_mismatch")
+    );
 }

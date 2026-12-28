@@ -3,6 +3,13 @@ use super::*;
 const RPC_TX_NOT_FOUND_ERROR_PREFIX: &str = "postfiat-rpc-dispatch-error-v1:rpc_tx_not_found:";
 
 pub(super) fn rpc_dispatch_error_response_parts(error: &str) -> (&'static str, &str) {
+    if let Some(message) = error
+        .strip_prefix("rpc vault_bridge_route failed: ")
+        .and_then(|detail| detail.strip_prefix(postfiat_node::VAULT_BRIDGE_ROUTE_NOT_ACTIVATED))
+        .and_then(|detail| detail.strip_prefix(": "))
+    {
+        return (postfiat_node::VAULT_BRIDGE_ROUTE_NOT_ACTIVATED, message);
+    }
     if let Some(message) = error.strip_prefix(RPC_TX_NOT_FOUND_ERROR_PREFIX) {
         return ("rpc_tx_not_found", message);
     }
@@ -1615,7 +1622,8 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
                 .unwrap_or("0")
                 .parse::<usize>()
                 .map_err(|_| "--memo-bytes must be a usize".to_string())?;
-            let estimated_weight_bytes = flag_value(flags, "--estimated-weight-bytes")
+            let estimated_weight_bytes = flag_value(flags, "--certificate-bytes")
+                .or_else(|| flag_value(flags, "--estimated-weight-bytes"))
                 .map(|value| {
                     value
                         .parse::<usize>()
@@ -1852,7 +1860,11 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
             )
         }
         "validators" => {
-            let report = rpc_validators_alias(data_dir)?;
+            let report = match parse_optional_u64_flag(flags, "--height")? {
+                Some(height) => postfiat_node::compact_vote_registry_at(&data_dir, height)
+                    .map_err(|e| e.to_string())?,
+                None => rpc_validators_alias(data_dir)?,
+            };
             let target = report
                 .get("validator_count")
                 .and_then(serde_json::Value::as_u64)
@@ -2895,6 +2907,13 @@ pub(super) fn rpc_fee_alias(data_dir: PathBuf) -> Result<serde_json::Value, Stri
 }
 
 pub(super) fn rpc_validators_alias(data_dir: PathBuf) -> Result<serde_json::Value, String> {
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(registry) =
+        postfiat_node::next_profile_vote_registry(&data_dir).map_err(|e| e.to_string())?
+    {
+        return Ok(registry);
+    }
+
     let status_report = status(NodeOptions {
         data_dir: data_dir.clone(),
     })
@@ -2981,8 +3000,19 @@ pub(super) fn rpc_manifests_alias(data_dir: PathBuf) -> Result<serde_json::Value
 }
 
 fn run_rpc_request_file(flags: &[String], request_file: &str) -> Result<(), String> {
-    let request = read_request_file(request_file)
-        .map_err(|error| format!("rpc request read failed: {error}"))?;
+    let request = postfiat_rpc_sdk::read_request_file_for_profiles(request_file, |request| {
+        let dir = request
+            .params
+            .get("data_dir")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| flag_value(flags, "--data-dir"))
+            .unwrap_or(DEFAULT_DATA_DIR);
+        NodeStore::try_new_read_only(dir)
+            .and_then(|store| store.read_genesis())
+            .map(|g| (g.root_account_hash.is_some(), g.validator_profile.is_some()))
+            .unwrap_or_default()
+    })
+    .map_err(|error| format!("rpc request read failed: {error}"))?;
 
     let params = request
         .params
@@ -3841,6 +3871,36 @@ mod rpc_cli_tests {
         ));
     }
 
+    /// NFT transactions have a finality submit served under the finality
+    /// switch, like the other signed families. A validator started with
+    /// `--allow-mempool-submit-finality` alone (the live profile) had no way
+    /// to take an NFT transaction before it: the plain method stays behind
+    /// `--allow-mempool-submit`.
+    #[test]
+    fn nft_transaction_finality_is_served_under_the_finality_switch_only() {
+        const FINALITY: &str = "mempool_submit_signed_nft_transaction_finality";
+        const PLAIN: &str = "mempool_submit_signed_nft_transaction";
+        assert!(is_mempool_submit_signed_method(FINALITY));
+        assert!(is_mempool_submit_signed_transfer_finality_method(FINALITY));
+        assert!(!is_mempool_submit_signed_transfer_finality_method(PLAIN));
+        // (method, --allow-mempool-submit, --allow-mempool-submit-finality) -> served
+        for (method, submit, finality, served) in [
+            (FINALITY, false, true, true),
+            (FINALITY, true, true, true),
+            (FINALITY, false, false, false),
+            (FINALITY, true, false, false),
+            (PLAIN, false, true, false),
+            (PLAIN, true, false, true),
+            (PLAIN, false, false, false),
+        ] {
+            assert_eq!(
+                rpc_serve_method_allowed(method, submit, finality, false),
+                served,
+                "{method} with submit={submit} finality={finality}"
+            );
+        }
+    }
+
     #[test]
     fn atomic_swap_rpc_methods_have_exact_capability_gates_and_classifiers() {
         const QUOTE: &str = "atomic_swap_fee_quote";
@@ -3941,11 +4001,16 @@ mod rpc_cli_tests {
             block_height: 1,
             block_tip_hash: "c".repeat(96),
             block_tip_time_ms: None,
+            compact_vote_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
             clock_warning: None,
             late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
+            orchard_delivery_hash: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            orchard_deposit_binding_v1_active: None,
             orchard_ingress_binding_v1_activation_height: None,
             orchard_ingress_binding_v1_active: None,
             asset_orchard_sound_circuits_v1_activation_height: None,

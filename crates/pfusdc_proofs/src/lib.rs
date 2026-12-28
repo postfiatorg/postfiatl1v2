@@ -12,7 +12,7 @@ use postfiat_ordering_fast::{
 use postfiat_types::{
     pfusdc_egress_proof_nullifier_v1, vault_bridge_withdrawal_packet_evm_digest,
     vault_bridge_withdrawal_packet_hash, verify_bridge_exit_merkle_proof_v1, ConsensusV2BlockRef,
-    GovernanceActionBatch, PfUsdcCheckpointProofWitnessV1, PfUsdcCheckpointPublicValuesV1,
+    Genesis, GovernanceActionBatch, PfUsdcCheckpointProofWitnessV1, PfUsdcCheckpointPublicValuesV1,
     PfUsdcEgressFinalityStepV1, PfUsdcEgressProofWitnessV1, PfUsdcEgressPublicValuesV1,
     SignedGovernanceAuthorizationV2, ValidatorRegistryEntry, ValidatorRegistryUpdateRecord,
     BRIDGE_EXIT_ACCEPTED_RECEIPT_CODE, CONSENSUS_V2_COMMIT_SCHEMA,
@@ -40,16 +40,39 @@ pub fn verify_egress_witness_v1(
         .bridge_exit_root
         .as_ref()
         .ok_or_else(|| "withdrawal block has no bridge-exit root".to_string())?;
-    let segment = verify_pftl_finality_segment_v1(
+    let compact_vote_activation_height = authenticated_compact_vote_activation_height(
+        &witness.genesis,
         &witness.chain_id,
         &witness.genesis_hash,
         witness.protocol_version,
-        &witness.prior_checkpoint_block_id,
-        &witness.finality_ancestry,
-        &witness.block,
-        witness.committee_epoch,
-        &witness.committee,
     )?;
+    let segment = if witness.genesis.validator_profile.is_some() {
+        #[cfg(not(feature = "solana-testnet"))]
+        return Err("profile egress requires solana-testnet".into());
+        #[cfg(feature = "solana-testnet")]
+        verify_profile_segment(
+            &witness.genesis,
+            &witness.genesis_hash,
+            &witness.prior_checkpoint_block_id,
+            &witness.finality_ancestry,
+            &witness.block,
+            witness.committee_epoch,
+            &witness.committee,
+        )?
+    } else {
+        verify_pftl_finality_segment_at(
+            &witness.chain_id,
+            &witness.genesis_hash,
+            witness.protocol_version,
+            &witness.prior_checkpoint_block_id,
+            &witness.finality_ancestry,
+            &witness.block,
+            witness.committee_epoch,
+            &witness.committee,
+            RegistryAuthorizationEpoch::BlockDomainEpoch,
+            compact_vote_activation_height,
+        )?
+    };
     let committed_block = segment.committed_block;
     let committee_root = segment.committee_root;
 
@@ -172,6 +195,57 @@ pub fn verify_egress_witness_v1(
     Ok(public_values)
 }
 
+/// Prove the cancellation in the very block whose finality the checkpoint proves.
+pub fn verify_arc_refund_v1(
+    witness: &postfiat_types::ArcRefundWitnessV1,
+) -> Result<Vec<u8>, String> {
+    let checkpoint = verify_checkpoint_witness_v1(&witness.checkpoint)?;
+    let root = witness
+        .checkpoint
+        .block
+        .header
+        .bridge_exit_root
+        .as_deref()
+        .ok_or("missing voted bridge exit root")?;
+    postfiat_types::verify_bridge_rejection_proof_v1(root, &witness.rejection)?;
+    let mut out = witness.rejection.leaf.canonical_bytes()?;
+    out.extend(checkpoint.canonical_bytes_without_commitment()?);
+    Ok(out)
+}
+
+/// Check the voted root, its finality back to a trusted checkpoint, and the
+/// exact expired receipt. The caller derives the expected leaf from the
+/// original vault account and supplies independent light-client pins.
+pub fn verify_solana_refund_v1(
+    witness: &postfiat_types::SolanaRefundWitness,
+    expected: &postfiat_types::SolanaDepositExclusion,
+    genesis_hash: &str,
+    prior_block_id: &str,
+    prior_committee_root: &str,
+) -> Result<PfUsdcCheckpointPublicValuesV1, String> {
+    let checkpoint = verify_checkpoint_witness_v1(&witness.checkpoint)?;
+    let start = if checkpoint.committee_transition_commitment.is_empty() {
+        &checkpoint.committee_root
+    } else {
+        &checkpoint.committee_transition_commitment
+    };
+    if checkpoint.pftl_genesis_hash != genesis_hash
+        || checkpoint.prior_checkpoint_block_id != prior_block_id
+        || start != prior_committee_root
+    {
+        return Err("wrong Solana refund checkpoint anchor".into());
+    }
+    let root = witness
+        .checkpoint
+        .block
+        .header
+        .bridge_exit_root
+        .as_deref()
+        .ok_or("missing voted bridge exit root")?;
+    expected.verify_refund(checkpoint.finalized_block_height, root, &witness.exclusion)?;
+    Ok(checkpoint)
+}
+
 pub fn verify_checkpoint_witness_v1(
     witness: &PfUsdcCheckpointProofWitnessV1,
 ) -> Result<PfUsdcCheckpointPublicValuesV1, String> {
@@ -179,16 +253,39 @@ pub fn verify_checkpoint_witness_v1(
     if witness.schema != PFUSDC_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1 {
         return Err("wrong pfUSDC checkpoint witness schema".to_string());
     }
-    let segment = verify_pftl_finality_segment_v1(
+    let compact_vote_activation_height = authenticated_compact_vote_activation_height(
+        &witness.genesis,
         &witness.chain_id,
         &witness.genesis_hash,
         witness.protocol_version,
-        &witness.prior_checkpoint_block_id,
-        &witness.finality_ancestry,
-        &witness.block,
-        witness.committee_epoch,
-        &witness.committee,
     )?;
+    let segment = if witness.genesis.validator_profile.is_some() {
+        #[cfg(not(feature = "solana-testnet"))]
+        return Err("profile egress requires solana-testnet".into());
+        #[cfg(feature = "solana-testnet")]
+        verify_profile_segment(
+            &witness.genesis,
+            &witness.genesis_hash,
+            &witness.prior_checkpoint_block_id,
+            &witness.finality_ancestry,
+            &witness.block,
+            witness.committee_epoch,
+            &witness.committee,
+        )?
+    } else {
+        verify_pftl_finality_segment_at(
+            &witness.chain_id,
+            &witness.genesis_hash,
+            witness.protocol_version,
+            &witness.prior_checkpoint_block_id,
+            &witness.finality_ancestry,
+            &witness.block,
+            witness.committee_epoch,
+            &witness.committee,
+            RegistryAuthorizationEpoch::BlockDomainEpoch,
+            compact_vote_activation_height,
+        )?
+    };
     let committed = segment.committed_block;
     let mut values = PfUsdcCheckpointPublicValuesV1 {
         schema: PFUSDC_CHECKPOINT_PUBLIC_VALUES_SCHEMA_V1.to_string(),
@@ -211,6 +308,24 @@ pub fn verify_checkpoint_witness_v1(
     values.seal()?;
     values.validate()?;
     Ok(values)
+}
+
+/// The compact vote activation height of `genesis`, once its hash
+/// ([`Genesis::validated_hash`]), chain id and protocol version are the ones
+/// the finality domain signs. The bridge proofs take the height from here only.
+pub fn authenticated_compact_vote_activation_height(
+    genesis: &Genesis,
+    chain_id: &str,
+    genesis_hash: &str,
+    protocol_version: u32,
+) -> Result<Option<u64>, String> {
+    if genesis.validated_hash()? != genesis_hash
+        || genesis.chain_id != chain_id
+        || genesis.protocol_version != protocol_version
+    {
+        return Err("witness genesis is not the genesis the finality check proved".to_string());
+    }
+    Ok(genesis.compact_vote_activation_height)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +408,34 @@ pub fn verify_pftl_finality_segment(
     target_committee: &[ValidatorRegistryEntry],
     authorization_epoch: RegistryAuthorizationEpoch,
 ) -> Result<VerifiedPftlFinalityV1, String> {
+    verify_pftl_finality_segment_at(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        prior_checkpoint_block_id,
+        ancestry,
+        target_block,
+        target_committee_epoch,
+        target_committee,
+        authorization_epoch,
+        None,
+    )
+}
+
+/// The caller authenticates the compact activation height against the segment's genesis hash.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pftl_finality_segment_at(
+    chain_id: &str,
+    genesis_hash: &str,
+    protocol_version: u32,
+    prior_checkpoint_block_id: &str,
+    ancestry: &[PfUsdcEgressFinalityStepV1],
+    target_block: &postfiat_types::BlockRecord,
+    target_committee_epoch: u64,
+    target_committee: &[ValidatorRegistryEntry],
+    authorization_epoch: RegistryAuthorizationEpoch,
+    compact_vote_activation_height: Option<u64>,
+) -> Result<VerifiedPftlFinalityV1, String> {
     let mut cursor = prior_checkpoint_block_id.to_string();
     let mut expected_committee: Option<(
         u64,
@@ -301,29 +444,31 @@ pub fn verify_pftl_finality_segment(
     )> = None;
     let mut transition_start_root = String::new();
     for step in ancestry {
-        let step_committee =
-            if let Some((expected_epoch, expected_records, expected_set)) = &expected_committee {
-                if step.committee_epoch != *expected_epoch {
+        let step_committee = if let Some((expected_epoch, expected_records, expected_set)) =
+            &expected_committee
+        {
+            if step.committee_epoch != *expected_epoch {
+                return Err("finality ancestry changes committee without proof".to_string());
+            }
+            if step.committee == *expected_records {
+                expected_set.clone()
+            } else {
+                let candidate =
+                    consensus_committee(&step.committee, compact_vote_activation_height)?;
+                if candidate.committee_root != expected_set.committee_root {
                     return Err("finality ancestry changes committee without proof".to_string());
                 }
-                if step.committee == *expected_records {
-                    expected_set.clone()
-                } else {
-                    let candidate = consensus_committee(&step.committee)?;
-                    if candidate.committee_root != expected_set.committee_root {
-                        return Err("finality ancestry changes committee without proof".to_string());
-                    }
-                    candidate
-                }
-            } else {
-                let candidate = consensus_committee(&step.committee)?;
-                expected_committee = Some((
-                    step.committee_epoch,
-                    step.committee.clone(),
-                    candidate.clone(),
-                ));
                 candidate
-            };
+            }
+        } else {
+            let candidate = consensus_committee(&step.committee, compact_vote_activation_height)?;
+            expected_committee = Some((
+                step.committee_epoch,
+                step.committee.clone(),
+                candidate.clone(),
+            ));
+            candidate
+        };
         let committed = verify_finalized_ancestry_block(
             chain_id,
             genesis_hash,
@@ -337,7 +482,7 @@ pub fn verify_pftl_finality_segment(
         }
         cursor = committed.block_id;
         if !step.next_committee.is_empty() {
-            let next = consensus_committee(&step.next_committee)?;
+            let next = consensus_committee(&step.next_committee, compact_vote_activation_height)?;
             verify_committee_transition(
                 chain_id,
                 genesis_hash,
@@ -363,14 +508,14 @@ pub fn verify_pftl_finality_segment(
         if target_committee == expected_records.as_slice() {
             expected_set.clone()
         } else {
-            let candidate = consensus_committee(target_committee)?;
+            let candidate = consensus_committee(target_committee, compact_vote_activation_height)?;
             if candidate.committee_root != expected_set.committee_root {
                 return Err("target block committee does not follow proved ancestry".to_string());
             }
             candidate
         }
     } else {
-        consensus_committee(target_committee)?
+        consensus_committee(target_committee, compact_vote_activation_height)?
     };
     let committed_block = verify_finalized_block(
         chain_id,
@@ -387,6 +532,91 @@ pub fn verify_pftl_finality_segment(
         committed_block,
         committee_root: validator_set.committee_root,
         transition_start_root,
+    })
+}
+
+/// The genesis hash has already been checked. Only the original compact-vote
+/// roster is supported. Never take the roster digest from a witness or a QC.
+#[cfg(feature = "solana-testnet")]
+fn verify_profile_segment(
+    genesis: &Genesis,
+    genesis_hash: &str,
+    prior: &str,
+    ancestry: &[PfUsdcEgressFinalityStepV1],
+    block: &postfiat_types::BlockRecord,
+    number: u64,
+    committee: &[ValidatorRegistryEntry],
+) -> Result<VerifiedPftlFinalityV1, String> {
+    let epoch = genesis
+        .validator_profile
+        .as_ref()
+        .ok_or("missing profile")?
+        .epoch_at(&[], block.header.height)?;
+    if genesis.compact_vote_activation_height != Some(1)
+        || number != epoch.number
+        || committee.len() != epoch.members.len()
+        || !committee
+            .iter()
+            .zip(&epoch.members)
+            .all(|(record, member)| {
+                record.active
+                    && record.node_id == member.validator_id
+                    && record.algorithm_id == epoch.scheme.algorithm_id()
+                    && record.public_key_hex == *member.key(epoch.scheme)
+            })
+    {
+        return Err("egress requires the exact genesis vote roster".into());
+    }
+    let set = ConsensusV2ValidatorSet::for_profile(
+        committee
+            .iter()
+            .map(|v| ConsensusV2Validator {
+                validator_id: v.node_id.clone(),
+                public_key_hex: v.public_key_hex.clone(),
+            })
+            .collect(),
+        epoch.scheme,
+        epoch.digest(genesis.root_account_hash.ok_or("missing profile hash")?)?,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut cursor = prior.to_owned();
+    for step in ancestry {
+        if step.committee_epoch != number
+            || step.committee != committee
+            || !step.next_committee.is_empty()
+            || step.next_committee_epoch != 0
+            || !step.governance_payload_json.is_empty()
+        {
+            return Err("profile committee transitions are not supported".into());
+        }
+        let signed = verify_finalized_ancestry_block(
+            &genesis.chain_id,
+            genesis_hash,
+            genesis.protocol_version,
+            &step.block,
+            number,
+            &set,
+        )?;
+        if signed.parent_block_id != cursor {
+            return Err("profile ancestry is not contiguous".into());
+        }
+        cursor = signed.block_id;
+    }
+    let committed_block = verify_finalized_block(
+        &genesis.chain_id,
+        genesis_hash,
+        genesis.protocol_version,
+        block,
+        number,
+        &set,
+    )?;
+    if committed_block.parent_block_id != cursor {
+        return Err("profile segment does not start at the trusted checkpoint".into());
+    }
+    Ok(VerifiedPftlFinalityV1 {
+        committed_block,
+        committee_root: set.committee_root,
+        transition_start_root: String::new(),
     })
 }
 
@@ -435,6 +665,7 @@ fn verify_finalized_ancestry_block(
 
 fn consensus_committee(
     records: &[ValidatorRegistryEntry],
+    compact_vote_activation_height: Option<u64>,
 ) -> Result<ConsensusV2ValidatorSet, String> {
     let mut validator_ids = BTreeSet::new();
     let validators = records
@@ -454,8 +685,10 @@ fn consensus_committee(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    ConsensusV2ValidatorSet::try_new(validators)
-        .map_err(|error| format!("invalid egress witness committee: {error}"))
+    let mut set = ConsensusV2ValidatorSet::try_new(validators)
+        .map_err(|error| format!("invalid egress witness committee: {error}"))?;
+    set.compact_vote_activation_height = compact_vote_activation_height;
+    Ok(set)
 }
 
 fn verify_finalized_block(
@@ -509,6 +742,22 @@ fn verify_finalized_block(
     Ok(committed)
 }
 
+/// The payload keys a committee transition may carry: the batch id, the one
+/// registry update and the action lists the checks below require empty (or,
+/// under the first guests' rule, do not read).
+const COMMITTEE_TRANSITION_PAYLOAD_KEYS: &[&str] = &[
+    "batch_id",
+    "validator_registry_updates",
+    "amendments",
+    "cobalt_authority_transitions",
+    "governance_agent_dry_runs",
+    "fastswap_bootstraps",
+    "fastpay_recovery_bootstraps",
+    "vault_bridge_route_profile_activations",
+    "storage_commitment_activations",
+    "storage_commitment_cancellations",
+];
+
 fn verify_committee_transition(
     chain_id: &str,
     genesis_hash: &str,
@@ -526,6 +775,19 @@ fn verify_committee_transition(
         || step.next_committee_epoch != expected_next_epoch
     {
         return Err("committee transition is not an epoch-advancing governance block".to_string());
+    }
+    // Read the signed text itself: builds without `new-devnet-accounts` skip
+    // some batch fields, and the typed checks below cannot see what they skip.
+    let payload_keys: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&step.governance_payload_json)
+            .map_err(|error| format!("invalid committee transition governance payload: {error}"))?;
+    let only_known_keys = payload_keys
+        .keys()
+        .all(|key| COMMITTEE_TRANSITION_PAYLOAD_KEYS.contains(&key.as_str()));
+    if !only_known_keys {
+        return Err(
+            "committee transition block must contain exactly one registry update".to_string(),
+        );
     }
     let batch: GovernanceActionBatch = serde_json::from_str(&step.governance_payload_json)
         .map_err(|error| format!("invalid committee transition governance payload: {error}"))?;
@@ -755,5 +1017,7 @@ fn registry_update_authorization_signing_bytes(
     .map_err(|error| format!("encode committee transition authorization: {error}"))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;

@@ -991,6 +991,20 @@ def require_signer_shape(
     )
 
 
+def verify_release_candidate(runner: Runner, binary: Path) -> str:
+    """Authenticate the staged executable before running or promoting it."""
+    verifier = Path(__file__).resolve().parents[2] / "scripts/verify-release"
+    result = runner.run([
+        sys.executable, str(verifier), "--keyset-file", "/etc/postfiat/release-keyset.json",
+        "--manifest-file", str(binary.with_name("release-manifest.json")), "--binary-file", str(binary),
+    ])
+    digest = sha256_file(binary)
+    report = json.loads(result.stdout)
+    if report.get("verified") is not True or report.get("binary_sha256") != digest:
+        raise SafetyError("staged executable differs from verified release")
+    return digest
+
+
 def verify_local_stage(
     runner: Runner, stage_report: Path, validator_id: str
 ) -> None:
@@ -998,6 +1012,7 @@ def verify_local_stage(
     sources = {str(entry.target): entry.source for entry in entries}
     config = PurePosixPath("/etc/postfiat/releases") / release_id
     binary_target = PurePosixPath("/opt/postfiat/releases") / release_id / "postfiat-node"
+    verify_release_candidate(runner, sources[str(binary_target)])
     binding_target = config / f"{validator_id}.bindings.json"
     binding = json.loads(sources[str(binding_target)].read_text(encoding="utf-8"))
     for validator in binding.get("validators", []):
@@ -1185,7 +1200,7 @@ def create_backup(args: argparse.Namespace, runner: Runner) -> dict[str, Any]:
     row = _entry_by_id(inventory, canary)
     release_id, entries = copy_entries(Path(state["stage_report"]), canary)
     binary = next(entry.source for entry in entries if entry.target.name == "postfiat-node")
-    binary_sha256 = sha256_file(binary)
+    binary_sha256 = verify_release_candidate(runner, binary)
     snapshot_root = PurePosixPath("/var/lib/postfiat/pre-rollout-snapshots")
     remote_dir = snapshot_root / f"{release_id}-{canary}-finalized-checkpoint"
     remote_candidate = snapshot_root / f".{release_id}-{canary}.candidate-postfiat-node"
@@ -1299,7 +1314,7 @@ def resume_backup_verification(
         runner=runner,
         state=state,
         binary=binary,
-        binary_sha256=sha256_file(binary),
+        binary_sha256=verify_release_candidate(runner, binary),
         remote_dir=remote_dir,
     )
 
@@ -1311,6 +1326,8 @@ def _copy_release(
     release_id: str,
     entries: Sequence[CopyEntry],
 ) -> None:
+    binary = next(entry.source for entry in entries if entry.target.name == "postfiat-node")
+    verified = verify_release_candidate(runner, binary)
     target = _ssh_target(row, user)
     config_dir = f"/etc/postfiat/releases/{release_id}"
     binary_dir = f"/opt/postfiat/releases/{release_id}"
@@ -1321,7 +1338,7 @@ def _copy_release(
     for entry in entries:
         incoming = PurePosixPath(f"{entry.target}.incoming-safe-rollout")
         runner.run(["scp", "-q", str(entry.source), f"{target}:{incoming}"])
-        expected_hash = sha256_file(entry.source)
+        expected_hash = verified if entry.source == binary else sha256_file(entry.source)
         promotions.extend(
             [
                 f"test \"$(sha256sum {shlex.quote(str(incoming))} | cut -d' ' -f1)\" = {shlex.quote(expected_hash)}",

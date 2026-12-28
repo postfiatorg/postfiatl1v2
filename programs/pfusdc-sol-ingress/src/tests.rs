@@ -56,7 +56,7 @@ fn solana_account_hash(address: &[u8; 32], account: &Owned) -> Option<SolanaLtHa
 
 fn receipt_data(
     route: [u8; 32],
-    recipient: [u8; 20],
+    recipient: [u8; 32],
     amount: u64,
     nonce: [u8; 32],
     depositor: [u8; 32],
@@ -77,7 +77,7 @@ fn receipt(address: u8, amount: u64) -> Change {
             lamports: 1_809_600,
             executable: false,
             owner: VAULT,
-            data: receipt_data(ROUTE, [0x33; 20], amount, [address; 32], [0x44; 32]),
+            data: receipt_data(ROUTE, [0x33; 32], amount, [address; 32], [0x44; 32]),
         },
     }
 }
@@ -264,7 +264,7 @@ fn honest_block_yields_its_receipt() {
             found.pftl_recipient,
             found.depositor
         ),
-        ([3; 32], 5_000_000, [0x33; 20], [0x44; 32])
+        ([3; 32], 5_000_000, [0x33; 32], [0x44; 32])
     );
     assert_eq!(
         found.deposit_id,
@@ -275,7 +275,9 @@ fn honest_block_yields_its_receipt() {
         values.encode(),
         verify_state_witness(&world.witness()).unwrap().encode()
     );
-    assert_eq!(values.encode().len(), 136 + 156);
+    assert_eq!(values.encode().len(), 136 + PUBLIC_VALUES_ROW_LEN);
+    assert_eq!(PUBLIC_VALUES_ROW_LEN, 168);
+    assert_eq!(RECEIPT_LEN, 144);
 }
 
 #[test]

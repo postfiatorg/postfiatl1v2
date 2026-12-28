@@ -1,5 +1,7 @@
 # Improving FastPay Latency
 
+> **[FastPay v2](fastpay-v2.md) replaces this document.** It describes FastPay as it runs until version 2 starts.
+
 **Date:** 2026-11-28  
 **Status:** Historical 28 November design baseline (`Phase 0` at `b9b024327`; `W0`–`W4` were proposed at that baseline); source/deployment update below checked 2026-11-30
 

@@ -1,3 +1,7 @@
+import { parseDecimalAtoms } from '../../../wallet-extension/lib/units.js';
+import { assertNetwork, walletApi } from '../../../wallet-extension/lib/reviewed-signing.js';
+import { formatNavcoinUnits, parseNavcoinUnits } from './navcoin-primary-route.js';
+
 // Utility functions for address validation, formatting, etc.
 
 // Only the canonical lowercase form is accepted: callers use the value as-is
@@ -45,70 +49,35 @@ export function formatAmountInput(raw, decimals = 6) {
   return fraction ? `${sign}${abs / scale}.${fraction}` : `${sign}${abs / scale}`;
 }
 
-export function formatAssetBalance(assetId, raw) {
-  if (raw === null || raw === undefined) return '0';
-  return formatBalance(raw);
+export function validAssetPrecision(precision) {
+  return Number.isInteger(precision) && precision >= 0 && precision <= 18;
+}
+
+export function formatAssetBalance(precision, raw) {
+  if (!validAssetPrecision(precision)) return `${raw ?? 0} atoms`;
+  return formatNavcoinUnits(raw ?? 0, precision);
+}
+
+export function parseIssuedAssetAmount(input, precision) {
+  if (!validAssetPrecision(precision)) throw new Error('Asset precision is unavailable');
+  const decimal = input.trim().replace(/^0+(?=\d)/, '').replace(/^\./, '0.');
+  const atoms = parseNavcoinUnits(decimal, precision);
+  if (atoms === null || atoms > 0xffff_ffff_ffff_ffffn) {
+    throw new Error(`Enter a positive asset amount with at most ${precision} decimal places within the u64 range. Use a period for decimals and no grouping separators`);
+  }
+  return atoms;
 }
 
 // Parse a decimal PFT input (string, number, or bigint) into exact BigInt atoms
 // using pure base-10 string arithmetic (no parseFloat/Math.round precision loss
 // above Number.MAX_SAFE_INTEGER / 9.007B PFT). Returns null on invalid input.
 export function parsePftToAtomsBigInt(pftValue, { allowZero = false, allowNegative = false } = {}) {
-  if (pftValue === null || pftValue === undefined) return null;
-  if (typeof pftValue === 'bigint') {
-    if (pftValue < 0n && !allowNegative) return null;
-    if (pftValue === 0n && !allowZero) return null;
-    return pftValue * PFTL_PRECISION;
-  }
-  let rawText;
-  if (typeof pftValue === 'number') {
-    if (!Number.isFinite(pftValue)) return null;
-    rawText = String(pftValue);
-  } else if (typeof pftValue === 'string') {
-    rawText = pftValue.trim();
-  } else {
-    return null;
-  }
-  if (!rawText) return null;
-
-  let negative = false;
-  if (rawText.startsWith('-')) {
-    if (!allowNegative) return null;
-    negative = true;
-    rawText = rawText.slice(1);
-  } else if (rawText.startsWith('+')) {
-    rawText = rawText.slice(1);
-  }
-
-  const match = rawText.match(/^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/);
-  if (!match) return null;
-
-  const intPart = match[1] || '';
-  const fracPart = match[2] || match[3] || '';
-  const exp = match[4] ? Number.parseInt(match[4], 10) : 0;
-  if (!Number.isSafeInteger(exp)) return null;
-
-  const digits = intPart + fracPart;
-  if (!digits || /^0+$/.test(digits)) {
-    return allowZero ? 0n : null;
-  }
-
-  const atomPos = intPart.length + exp + PFTL_DECIMALS;
-  let atoms;
-  if (atomPos >= digits.length) {
-    if (atomPos - digits.length > 30) return null;
-    atoms = BigInt(digits + '0'.repeat(atomPos - digits.length));
-  } else if (atomPos >= 0) {
-    const wholeAtoms = digits.slice(0, atomPos) || '0';
-    const roundDigit = digits[atomPos];
-    atoms = BigInt(wholeAtoms) + (roundDigit >= '5' ? 1n : 0n);
-  } else {
-    atoms = 0n;
-  }
-
-  if (atoms === 0n) {
-    return allowZero ? 0n : null;
-  }
+  if (!['string', 'number', 'bigint'].includes(typeof pftValue)) return null;
+  let text = String(pftValue).trim();
+  const negative = text.startsWith('-') && allowNegative;
+  if (negative) text = text.slice(1);
+  const atoms = parseDecimalAtoms(text, PFTL_DECIMALS, 0xffff_ffff_ffff_ffffn);
+  if (atoms === null || (!allowZero && atoms === 0n)) return null;
   return negative ? -atoms : atoms;
 }
 
@@ -181,6 +150,10 @@ export const GENESIS_HASH = chainEnv('POSTFIAT_GENESIS_HASH') || 'ce22ca8c932da0
 export const LEGACY_CHAIN_IDS = Object.freeze(['postfiat-wan-devnet']);
 export const PROTOCOL_VERSION = 1;
 export const ACCOUNT_INDEX = 0;
+
+const walletNetwork = Object.freeze({ chain_id: CHAIN_ID, genesis_hash: GENESIS_HASH, protocol_version: PROTOCOL_VERSION });
+export const webWalletApi = wasm => walletApi(wasm, walletNetwork);
+export const assertWalletNetwork = quote => assertNetwork(quote, walletNetwork);
 
 // EVM chain constants for MetaMask bridge
 export const ETH_MAINNET_CHAIN_ID = 1;

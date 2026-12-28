@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".scratch-deposit"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ops" / "b23" / "helpers"))
 import pftl  # noqa: E402
 
 LOCK = Path("/home/postfiat/repos/b23-coord/chain.lock")

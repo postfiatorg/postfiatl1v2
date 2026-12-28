@@ -10,7 +10,7 @@ impl Drop for TestDirGuard {
     }
 }
 
-struct SignedGovernanceHarness {
+pub(super) struct SignedGovernanceHarness {
     _guard: TestDirGuard,
     data_dir: PathBuf,
     store: NodeStore,
@@ -41,9 +41,14 @@ impl SignedGovernanceHarness {
             })
             .expect("init node");
         }
+        Self::from_initialized_test_dir(data_dir)
+    }
+
+    /// Takes ownership of the temporary node directory and removes it on drop.
+    pub(super) fn from_initialized_test_dir(data_dir: PathBuf) -> Self {
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
-        let validators = local_validator_ids(3).expect("validators");
+        let validators = local_validator_ids(genesis.validator_count).expect("validators");
         let validator_keys =
             read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
         let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
@@ -111,7 +116,7 @@ impl SignedGovernanceHarness {
         Ok(batch_file)
     }
 
-    fn apply_signed_amendment(
+    pub(super) fn apply_signed_amendment(
         &self,
         name: &str,
         kind: &str,
@@ -193,6 +198,12 @@ const GROUP_B_KINDS: &[&str] = &[
     postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+    postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+    postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+    postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
+    postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+    postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+    postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
@@ -625,7 +636,11 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
         (GOVERNANCE_KIND_AUTHORITY_MODE, KindSemantics::LastWinsBinary),
         (GOVERNANCE_KIND_ORCHARD_POOL_PAUSE, KindSemantics::LastWinsBinary),
         (GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE, KindSemantics::LastWinsBinary),
-        // Amendment-log last-wins kinds (10 + PQ rehearsal family)
+        // Amendment-log last-wins kinds, including the most recent schedule for this grid.
+        (
+            "dex_tick_lot_v1:PFT:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:10:2",
+            KindSemantics::LastWins,
+        ),
         (
             GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT,
             KindSemantics::LastWins,
@@ -670,7 +685,15 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             postfiat_types::PQ_REHEARSAL_V1,
             KindSemantics::LastWinsPqFamily,
         ),
-        // Earliest-wins one-way activation kinds (17: 4 Group A + 11 Group B + orchard_ingress_binding_v1 + asset_orchard_sound_circuits_v1)
+        // Earliest-wins one-way activation kinds.
+        (
+            postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V2_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
         (
             postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,
@@ -684,7 +707,35 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             KindSemantics::EarliestWins,
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,
         ),
         (
@@ -705,6 +756,21 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
         ),
         (
             postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT, KindSemantics::EarliestWins),
+        (postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT, KindSemantics::EarliestWins),
+        (postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT, KindSemantics::EarliestWins),
+        (
+            postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,
         ),
         (
@@ -739,6 +805,18 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,
         ),
+        (
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
     ];
 
     // Pin the exact match arm count of `governance_amendment_current_value`: adding a new kind
@@ -760,7 +838,8 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
         classified.len()
     );
     let named_arm_count = match_body.matches("GOVERNANCE_KIND_").count()
-        + match_body.matches("is_pq_rehearsal_kind").count();
+        + match_body.matches("is_pq_rehearsal_kind").count()
+        + match_body.matches("DEX_GRID_PREFIX").count();
     assert_eq!(
         named_arm_count,
         classified.len(),
@@ -979,4 +1058,44 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             .expect_err("nonzero previous_value must fail for extension kind");
         assert!(err.to_string().contains("previous value mismatch"), "{kind}: {err}");
     }
+}
+
+#[test]
+#[ignore = "opt-in fee sizing"]
+fn empirical_fee_governance() {
+    let h = SignedGovernanceHarness::new("fee-sizing", None);
+    let path = h
+        .build_signed_batch("fee", GROUP_A_KINDS[0], 500, 0)
+        .unwrap();
+    let batch = read_governance_action_batch_file(&path).unwrap();
+    let registry = read_validator_registry_file(&h.data_dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    let parent = (
+        h.store.read_governance().unwrap(),
+        h.store.read_ledger().unwrap(),
+    );
+    assert!(batch.root_approval.is_none());
+    assert_eq!(batch.amendments.len(), 1);
+    super::fee_measure::measure(
+        "governance",
+        serde_json::to_vec(&batch).unwrap().len(),
+        0,
+        |_| parent.clone(),
+        |(gov, ledger)| {
+            verify_governance_action_batch_id(&h.genesis, &batch).unwrap();
+            crate::consensus_artifacts::verify_live_signed_governance_batch(
+                &h.genesis, gov, &registry, &batch, 1,
+            )
+            .unwrap();
+            let receipts = crate::execution_actions::execute_governance_batch(
+                gov,
+                Some(ledger),
+                Some(&h.genesis),
+                &batch,
+                1,
+            );
+            assert_eq!(receipts.len(), 1);
+            assert!(receipts[0].accepted, "{receipts:?}");
+        },
+        |state| serde_json::to_vec(state).unwrap().len(),
+    );
 }

@@ -56,8 +56,7 @@ const CERTIFIED_SEND_ERROR_MAX_CHARS: usize = 2_048;
 const CERTIFIED_SEND_STAGING_DIR_PREFIX: &str = ".certified-send-stage-v1-";
 const CERTIFIED_SEND_COMPLETED_RETENTION_DIR: &str = "completed-retention-v1";
 const CERTIFIED_SEND_DISPOSABLE_DIR_MAX_ENTRIES: usize = 16;
-const CERTIFIED_SEND_OUTBOX_MAX_DIRECTORY_ENTRIES: usize =
-    CERTIFIED_SEND_OUTBOX_MAX_JOBS * 2 + 3;
+const CERTIFIED_SEND_OUTBOX_MAX_DIRECTORY_ENTRIES: usize = CERTIFIED_SEND_OUTBOX_MAX_JOBS * 2 + 3;
 const CERTIFIED_SEND_COMPLETED_RETENTION_MAX_ENTRIES: usize = 1;
 static CERTIFIED_SEND_STAGING_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -116,7 +115,10 @@ struct TransportValidatorServeReadyReport<'a> {
     bind_address: &'a str,
     vote_dir: String,
     max_connections: usize,
+    /// Requests answered at once; an idle open connection holds none.
     max_in_flight: usize,
+    max_open_connections: usize,
+    idle_close_ms: u64,
     max_requests_per_connection: u64,
     retained_summary_limit: usize,
     timeout_ms: u64,
@@ -327,7 +329,9 @@ struct TransportLateVoteRelayEnvelope {
     schema: String,
     topology_id: String,
     frame: FramedMessage,
-    auth: TransportEnvelopeAuth,
+    /// Absent only inside a validator session, which authenticates the sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth: Option<TransportEnvelopeAuth>,
     late_votes: Vec<postfiat_types::LateBlockVote>,
 }
 
@@ -359,6 +363,8 @@ struct TransportLateVoteRelayAck {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct TransportConsensusV2VoteRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_qcs: Vec<postfiat_types::ConsensusV2QuorumCertificate>,
     phase: postfiat_types::ConsensusV2Phase,
     proposal: postfiat_types::ConsensusV2Proposal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,14 +417,47 @@ struct TransportBlockVoteResponse {
     payload_hash: String,
     block_height: u64,
     view: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     vote_file: String,
-    vote: BlockVoteFile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vote: Option<BlockVoteFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consensus_v2_vote: Option<postfiat_types::ConsensusV2Vote>,
     state: TransportHello,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timings: Option<TransportBlockVoteHandlingTimingReport>,
     verified: bool,
+}
+
+impl TransportBlockVoteResponse {
+    fn voter(&self) -> Option<&str> {
+        self.vote
+            .as_ref()
+            .map(|v| v.vote.validator.as_str())
+            .or_else(|| {
+                self.consensus_v2_vote
+                    .as_ref()
+                    .map(|v| v.validator.as_str())
+            })
+    }
+
+    fn observation_id(&self) -> Option<String> {
+        self.vote
+            .as_ref()
+            .map(|v| v.vote.vote_id.clone())
+            .or_else(|| {
+                self.consensus_v2_vote
+                    .as_ref()
+                    .map(profile_vote_observation_id)
+            })
+    }
+}
+
+fn profile_vote_observation_id(vote: &postfiat_types::ConsensusV2Vote) -> String {
+    postfiat_crypto_provider::hash_hex(
+        "postfiat.profile.vote-observation.v1",
+        vote.signature.signature_hex.as_bytes(),
+    )
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -649,6 +688,7 @@ struct TransportValidatorServeSharedState {
     accepted_health_count: u64,
     rejected_count: u64,
     retained_summary_count: usize,
+    retained_summary_bytes: usize,
     summaries_truncated: bool,
     batch_acks: Vec<TransportBatchAck>,
     block_vote_responses: Vec<TransportBlockVoteResponse>,
@@ -665,6 +705,7 @@ impl TransportValidatorServeSharedState {
         self.accepted_batch_count = self.accepted_batch_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.batch_acks,
             value,
@@ -675,6 +716,7 @@ impl TransportValidatorServeSharedState {
         self.accepted_block_vote_count = self.accepted_block_vote_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.block_vote_responses,
             value,
@@ -682,10 +724,10 @@ impl TransportValidatorServeSharedState {
     }
 
     fn record_block_proposal_response(&mut self, value: TransportBlockProposalResponseEnvelope) {
-        self.accepted_block_proposal_count =
-            self.accepted_block_proposal_count.saturating_add(1);
+        self.accepted_block_proposal_count = self.accepted_block_proposal_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.block_proposal_responses,
             value,
@@ -696,6 +738,7 @@ impl TransportValidatorServeSharedState {
         self.accepted_health_count = self.accepted_health_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.health_responses,
             value,
@@ -706,6 +749,7 @@ impl TransportValidatorServeSharedState {
         self.rejected_count = self.rejected_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.rejected,
             value,
@@ -713,8 +757,27 @@ impl TransportValidatorServeSharedState {
     }
 }
 
-fn retain_transport_validator_summary<T>(
+const TRANSPORT_SUMMARY_BYTE_LIMIT: usize = 1 << 20;
+
+struct SummaryByteBudget(usize);
+
+impl std::io::Write for SummaryByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn retain_transport_validator_summary<T: serde::Serialize>(
     retained_summary_count: &mut usize,
+    retained_bytes: &mut usize,
     summaries_truncated: &mut bool,
     target: &mut Vec<T>,
     value: T,
@@ -723,6 +786,12 @@ fn retain_transport_validator_summary<T>(
         *summaries_truncated = true;
         return;
     }
+    let mut budget = SummaryByteBudget(TRANSPORT_SUMMARY_BYTE_LIMIT - *retained_bytes);
+    if serde_json::to_writer(&mut budget, &value).is_err() {
+        *summaries_truncated = true;
+        return;
+    }
+    *retained_bytes = TRANSPORT_SUMMARY_BYTE_LIMIT - budget.0;
     target.push(value);
     *retained_summary_count = (*retained_summary_count).saturating_add(1);
 }
@@ -785,9 +854,8 @@ fn prewarm_shielded_verifier_cache_with_pre_cutover(
             .map_err(|error| format!("{context} {error}"))?;
         report.asset_orchard_private_egress_verifier_ms = Some(monotonic_elapsed_ms(stage_start));
         report.asset_orchard_private_egress_verifier_warm = true;
-        report.asset_orchard_private_egress_verifier_breakdown = Some(
-            postfiat_privacy_orchard::take_asset_orchard_private_egress_timings(),
-        );
+        report.asset_orchard_private_egress_verifier_breakdown =
+            Some(postfiat_privacy_orchard::take_asset_orchard_private_egress_timings());
     }
     report.total_ms = monotonic_elapsed_ms(total_start);
     eprintln!(
@@ -823,10 +891,19 @@ fn explicitly_disabled_verifier_prewarm_skips_both_keys() {
     const CHILD: &str = "POSTFIAT_TEST_PREWARM_CHILD";
     if let Ok(mode) = std::env::var(CHILD) {
         let requested = mode == "components";
-        assert_eq!(shielded_prewarm_enabled(PREWARM_SHIELDED_VERIFIER_ENV, false), requested);
+        assert_eq!(
+            shielded_prewarm_enabled(PREWARM_SHIELDED_VERIFIER_ENV, false),
+            requested
+        );
         if requested {
-            assert!(!shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, true));
-            assert!(!shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, true));
+            assert!(!shielded_prewarm_enabled(
+                PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV,
+                true
+            ));
+            assert!(!shielded_prewarm_enabled(
+                PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV,
+                true
+            ));
         }
         let report = prewarm_shielded_verifier_cache("disabled test").unwrap();
         assert_eq!(report.requested, requested);
@@ -898,10 +975,7 @@ fn write_transport_ready_file<T: serde::Serialize>(
         .map_err(|error| format!("{context} ready file atomic write failed: {error}"))
 }
 
-fn transport_ready_file_from_env(
-    env_name: &str,
-    context: &str,
-) -> Result<Option<PathBuf>, String> {
+fn transport_ready_file_from_env(env_name: &str, context: &str) -> Result<Option<PathBuf>, String> {
     let Some(value) = std::env::var_os(env_name) else {
         return Ok(None);
     };
@@ -1114,6 +1188,9 @@ struct TransportPeerCertifiedBatchRoundTimingsReport {
     local_apply_breakdown: Option<ApplyBatchTimingReport>,
     vote_request_targets: Vec<TransportPeerTargetTimingReport>,
     certified_send_targets: Vec<TransportPeerTargetTimingReport>,
+    /// Present only when `POSTFIAT_VALIDATOR_SEND_TIMERS` is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_path: Option<receipt_path_timers::ReceiptPathRoundTimers>,
 }
 
 fn monotonic_elapsed_ms(start: Instant) -> f64 {
@@ -1238,6 +1315,17 @@ fn transport_artifact_component(value: &str) -> String {
 
 fn certified_send_outbox_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(CERTIFIED_SEND_OUTBOX_DIR)
+}
+
+fn outbox_frame_limit(path: &Path) -> u64 {
+    path.ancestors()
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n == CERTIFIED_SEND_OUTBOX_DIR)
+        })
+        .and_then(Path::parent)
+        .map(transport_frame_limit)
+        .unwrap_or(MAX_TRANSPORT_FRAME_BYTES)
 }
 
 fn certified_send_completed_dir(data_dir: &Path) -> PathBuf {
@@ -1411,7 +1499,7 @@ fn validate_certified_send_disposable_job_dir(
         let size_limit = if name == "job.json" || name.starts_with(".job.json.") {
             CERTIFIED_SEND_JOB_MAX_BYTES
         } else {
-            MAX_TRANSPORT_FRAME_BYTES
+            outbox_frame_limit(directory)
         };
         if metadata.len() > size_limit {
             return Err(format!(
@@ -1460,6 +1548,91 @@ fn remove_certified_send_disposable_job_dir_unsynced(
     })
 }
 
+static ACTIVE_CERTIFIED_SEND_STAGING_DIRS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+struct CertifiedSendStagingDirGuard {
+    path: PathBuf,
+}
+
+impl CertifiedSendStagingDirGuard {
+    fn register(path: PathBuf) -> Self {
+        let mut active = ACTIVE_CERTIFIED_SEND_STAGING_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.insert(path.clone());
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for CertifiedSendStagingDirGuard {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for CertifiedSendStagingDirGuard {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CertifiedSendStagingDirGuard {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_CERTIFIED_SEND_STAGING_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.remove(&self.path);
+    }
+}
+
+fn is_active_certified_send_staging_dir(path: &Path) -> bool {
+    let active = ACTIVE_CERTIFIED_SEND_STAGING_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    active.contains(path)
+}
+
+fn remove_orphan_certified_send_staging_dir_if_present(
+    directory: &Path,
+    expected_job_id: &str,
+) -> Result<bool, String> {
+    if !require_certified_send_directory(directory, "disposable job directory")? {
+        return Ok(false);
+    }
+    let parent = directory.parent().ok_or_else(|| {
+        format!(
+            "certified send disposable job directory `{}` has no parent",
+            directory.display()
+        )
+    })?;
+    let parent = parent.to_path_buf();
+    if let Err(error) = validate_certified_send_disposable_job_dir(directory, expected_job_id) {
+        if !require_certified_send_directory(directory, "disposable job directory")? {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    match std::fs::remove_dir_all(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "certified send disposable job directory remove `{}` failed: {error}",
+                directory.display()
+            ));
+        }
+    }
+    sync_certified_send_directory(&parent, "disposable job parent")?;
+    Ok(true)
+}
+
 pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Result<usize, String> {
     let outbox_dir = certified_send_outbox_dir(data_dir);
     if !require_certified_send_directory(&outbox_dir, "outbox directory")? {
@@ -1486,7 +1659,11 @@ pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Res
             )
         })?;
         if let Some(job_id) = certified_send_staging_dir_job_id(name) {
-            staging_dirs.push((entry.path(), job_id.to_string()));
+            // Never delete a staging directory currently being populated or
+            // renamed by an in-flight batch enqueue in this process.
+            if !is_active_certified_send_staging_dir(&entry.path()) {
+                staging_dirs.push((entry.path(), job_id.to_string()));
+            }
         } else if name.starts_with(CERTIFIED_SEND_STAGING_DIR_PREFIX) {
             return Err(format!(
                 "certified send staging entry `{}` has a non-canonical name",
@@ -1495,12 +1672,11 @@ pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Res
         } else if matches!(name, "completed" | "quarantine" | "resolved-quarantine")
             || certified_send_job_id_is_canonical(name)
         {
-            if !require_certified_send_directory(&entry.path(), "recognized outbox entry")? {
-                return Err(format!(
-                    "certified send recognized outbox entry `{}` disappeared during staging cleanup",
-                    entry.path().display()
-                ));
-            }
+            // A concurrent background compaction or delivery worker may move a
+            // completed job directory between `read_dir` and `symlink_metadata`.
+            // Treat a vanished canonical entry as benign; still fail closed if
+            // the entry exists and is not a non-symlink directory.
+            let _ = require_certified_send_directory(&entry.path(), "recognized outbox entry")?;
         } else {
             return Err(format!(
                 "certified send outbox contains unknown entry `{}`",
@@ -1509,15 +1685,24 @@ pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Res
         }
     }
     staging_dirs.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut removed = 0usize;
     for (directory, job_id) in &staging_dirs {
-        remove_certified_send_disposable_job_dir(directory, job_id)?;
+        if is_active_certified_send_staging_dir(directory) {
+            continue;
+        }
+        if remove_orphan_certified_send_staging_dir_if_present(directory, job_id)? {
+            removed = removed.saturating_add(1);
+        }
     }
-    Ok(staging_dirs.len())
+    Ok(removed)
 }
 
 // A staging directory is never a delivery record. Only the rename below makes
 // the complete three-file bundle visible under its canonical job id.
-fn next_certified_send_staging_dir(outbox_dir: &Path, job_id: &str) -> Result<PathBuf, String> {
+fn next_certified_send_staging_dir(
+    outbox_dir: &Path,
+    job_id: &str,
+) -> Result<CertifiedSendStagingDirGuard, String> {
     for attempt in 0_u32..128 {
         let counter =
             CERTIFIED_SEND_STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1536,13 +1721,16 @@ fn next_certified_send_staging_dir(outbox_dir: &Path, job_id: &str) -> Result<Pa
         let directory = outbox_dir.join(format!(
             "{CERTIFIED_SEND_STAGING_DIR_PREFIX}{job_id}-{staging_id}"
         ));
-        match std::fs::create_dir(&directory) {
-            Ok(()) => return Ok(directory),
+        // Register BEFORE creating the directory so concurrent orphan cleanup
+        // can never observe and delete an in-flight staging directory.
+        let guard = CertifiedSendStagingDirGuard::register(directory);
+        match std::fs::create_dir(guard.path()) {
+            Ok(()) => return Ok(guard),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(format!(
                     "certified send staging directory create `{}` failed: {error}",
-                    directory.display()
+                    guard.path().display()
                 ));
             }
         }
@@ -1555,8 +1743,7 @@ fn certified_send_quarantine_job_dir(data_dir: &Path, job_id: &str) -> PathBuf {
 }
 
 fn certified_send_quarantine_record_file(data_dir: &Path, job_id: &str) -> PathBuf {
-    certified_send_quarantine_job_dir(data_dir, job_id)
-        .join("quarantine.json")
+    certified_send_quarantine_job_dir(data_dir, job_id).join("quarantine.json")
 }
 
 fn quarantine_durable_certified_send_job(
@@ -1638,10 +1825,7 @@ fn rotated_topology_ack_quarantine_is_recoverable(
         ))
 }
 
-fn resolve_rotated_topology_ack_quarantine(
-    data_dir: &Path,
-    job_id: &str,
-) -> Result<(), String> {
+fn resolve_rotated_topology_ack_quarantine(data_dir: &Path, job_id: &str) -> Result<(), String> {
     let source = certified_send_quarantine_job_dir(data_dir, job_id);
     if !source.exists() {
         return Ok(());
@@ -1674,9 +1858,7 @@ fn resolve_rotated_topology_ack_quarantine(
             .map_err(|error| format!("certified send quarantine resolve sync failed: {error}"))?;
         std::fs::File::open(&root)
             .and_then(|directory| directory.sync_all())
-            .map_err(|error| {
-                format!("certified send resolved-quarantine sync failed: {error}")
-            })?;
+            .map_err(|error| format!("certified send resolved-quarantine sync failed: {error}"))?;
     }
     Ok(())
 }
@@ -1702,14 +1884,13 @@ fn read_durable_certified_send_quarantine_record(
             path.display()
         )
     })?;
-    let record: DurableCertifiedSendQuarantineRecord = serde_json::from_slice(&bytes).map_err(
-        |error| {
+    let record: DurableCertifiedSendQuarantineRecord =
+        serde_json::from_slice(&bytes).map_err(|error| {
             format!(
                 "certified send quarantine parse `{}` failed: {error}",
                 path.display()
             )
-        },
-    )?;
+        })?;
     if record.schema != CERTIFIED_SEND_QUARANTINE_SCHEMA || record.job_id.trim().is_empty() {
         return Err("certified send quarantine schema or job id is invalid".to_string());
     }
@@ -1803,6 +1984,21 @@ fn durable_certified_send_job_matches_request(
         && job.certificate_hash == certificate_hash
 }
 
+fn write_synced_staging_file(path: &Path, contents: &[u8], label: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!("certified send durable staging {label} create failed: {error}")
+        })?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("certified send durable staging {label} write failed: {error}"))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn enqueue_durable_certified_send_job(
     data_dir: &Path,
@@ -1820,8 +2016,63 @@ fn enqueue_durable_certified_send_job(
     send_retries: usize,
     retry_backoff_ms: u64,
 ) -> Result<PathBuf, String> {
+    let targets = [target.to_string()];
+    let mut results = enqueue_durable_certified_send_jobs_batch(
+        data_dir,
+        topology,
+        source,
+        &targets,
+        batch_kind,
+        block_height,
+        certificate_id,
+        block_hash,
+        expected_state_root,
+        batch_file,
+        certificate_file,
+        timeout_ms,
+        send_retries,
+        retry_backoff_ms,
+    );
+    results
+        .pop()
+        .map(|(_, result)| result)
+        .unwrap_or_else(|| Err("certified send batch enqueue produced no result".to_string()))
+}
+
+/// Enqueue durable certified-send outbox jobs for multiple peer targets sharing
+/// the same certified block. Reads and hashes the batch/certificate once,
+/// stages and fsyncs each peer's private `.staging-*` bundle in parallel,
+/// publishes each via atomic directory rename, and performs a single
+/// `sync_certified_send_directory(outbox_dir)` barrier before returning so
+/// every job is 100% crash-durable before `local_apply` starts.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_durable_certified_send_jobs_batch(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    source: &str,
+    targets: &[String],
+    batch_kind: &str,
+    block_height: u64,
+    certificate_id: &str,
+    block_hash: &str,
+    expected_state_root: &str,
+    batch_file: &Path,
+    certificate_file: &Path,
+    timeout_ms: u64,
+    send_retries: usize,
+    retry_backoff_ms: u64,
+) -> Vec<(String, Result<PathBuf, String>)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let fail_all = |error: String| -> Vec<(String, Result<PathBuf, String>)> {
+        targets
+            .iter()
+            .map(|target| (target.clone(), Err(error.clone())))
+            .collect()
+    };
     if send_retries > MAX_TRANSPORT_SEND_RETRIES {
-        return Err(format!(
+        return fail_all(format!(
             "certified send retries must be <= {MAX_TRANSPORT_SEND_RETRIES}"
         ));
     }
@@ -1830,203 +2081,433 @@ fn enqueue_durable_certified_send_job(
         || block_hash.trim().is_empty()
         || expected_state_root.trim().is_empty()
     {
-        return Err("certified send job identity or expected state is incomplete".to_string());
+        return fail_all("certified send job identity or expected state is incomplete".to_string());
     }
-    if topology.peer(source).is_none() || topology.peer(target).is_none() || source == target {
-        return Err("certified send job source/target is not a distinct topology route".to_string());
+    if topology.peer(source).is_none() {
+        return fail_all(
+            "certified send job source/target is not a distinct topology route".to_string(),
+        );
     }
 
+    let mut results: Vec<Option<Result<PathBuf, String>>> = vec![None; targets.len()];
+    let mut valid_target_indices = Vec::with_capacity(targets.len());
+    for (index, target) in targets.iter().enumerate() {
+        if topology.peer(target).is_none() || source == target {
+            results[index] = Some(Err(
+                "certified send job source/target is not a distinct topology route".to_string(),
+            ));
+        } else {
+            valid_target_indices.push(index);
+        }
+    }
+    if valid_target_indices.is_empty() {
+        return targets
+            .iter()
+            .zip(results)
+            .map(|(target, result)| {
+                (
+                    target.clone(),
+                    result.unwrap_or_else(|| Err("missing certified send result".to_string())),
+                )
+            })
+            .collect();
+    }
+
+    let finish_with_shared_error = |error: String,
+                                    results: Vec<Option<Result<PathBuf, String>>>|
+     -> Vec<(String, Result<PathBuf, String>)> {
+        targets
+            .iter()
+            .zip(results)
+            .map(|(target, existing)| {
+                (
+                    target.clone(),
+                    existing.unwrap_or_else(|| Err(error.clone())),
+                )
+            })
+            .collect()
+    };
+
+    postfiat_node::crash_cut("A2-before", data_dir, Some(block_height), None);
     let outbox_dir = certified_send_outbox_dir(data_dir);
     let outbox_was_present = outbox_dir.exists();
-    std::fs::create_dir_all(&outbox_dir).map_err(|error| {
+    if let Err(error) = std::fs::create_dir_all(&outbox_dir).map_err(|error| {
         format!(
             "certified send outbox create `{}` failed: {error}",
             outbox_dir.display()
         )
-    })?;
-    if !outbox_was_present {
-        sync_certified_send_directory(data_dir, "data directory")?;
+    }) {
+        return finish_with_shared_error(error, results);
     }
-    cleanup_orphan_certified_send_staging_dirs(data_dir)?;
-    let job_id = durable_certified_send_job_id(
-        &topology.topology_id,
-        source,
-        target,
-        block_height,
-        certificate_id,
-        block_hash,
-    );
-    ensure_durable_certified_send_job_not_quarantined(data_dir, &job_id)?;
+    if !outbox_was_present {
+        if let Err(error) = sync_certified_send_directory(data_dir, "data directory") {
+            return finish_with_shared_error(error, results);
+        }
+    }
+    if let Err(error) = cleanup_orphan_certified_send_staging_dirs(data_dir) {
+        return finish_with_shared_error(error, results);
+    }
 
-    let batch_bytes = std::fs::read(batch_file).map_err(|error| {
+    let batch_bytes = match std::fs::read(batch_file).map_err(|error| {
         format!(
             "certified send batch read `{}` failed: {error}",
             batch_file.display()
         )
-    })?;
-    let certificate_bytes = std::fs::read(certificate_file).map_err(|error| {
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => return finish_with_shared_error(error, results),
+    };
+    let certificate_bytes = match std::fs::read(certificate_file).map_err(|error| {
         format!(
             "certified send certificate read `{}` failed: {error}",
             certificate_file.display()
         )
-    })?;
-    if batch_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
-        return Err(format!(
-            "certified send batch exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
-        ));
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => return finish_with_shared_error(error, results),
+    };
+    let limit = transport_frame_limit(data_dir);
+    if batch_bytes.len() as u64 > limit {
+        return finish_with_shared_error(
+            format!("certified send batch exceeded {limit} bytes"),
+            results,
+        );
     }
-    if certificate_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
-        return Err(format!(
-            "certified send certificate exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
-        ));
+    if certificate_bytes.len() as u64 > limit {
+        return finish_with_shared_error(
+            format!("certified send certificate exceeded {limit} bytes"),
+            results,
+        );
     }
-    let batch_hash = postfiat_crypto_provider::hash_hex(
-        "postfiat.certified_send_job.batch.v1",
-        &batch_bytes,
-    );
+    let batch_hash =
+        postfiat_crypto_provider::hash_hex("postfiat.certified_send_job.batch.v1", &batch_bytes);
     let certificate_hash = postfiat_crypto_provider::hash_hex(
         "postfiat.certified_send_job.certificate.v1",
         &certificate_bytes,
     );
 
-    let job_dir = outbox_dir.join(&job_id);
-    let job_file = job_dir.join("job.json");
-    if job_file.exists() {
-        let existing = read_durable_certified_send_job(&job_file)?;
-        if let Err(detail) = validate_durable_certified_send_payloads(&job_file, &existing) {
-            let error = format!("certified send active job `{job_id}` is corrupt: {detail}");
-            quarantine_durable_certified_send_job(data_dir, &job_id, &job_file, &error)?;
-            return Err(error);
-        }
-        if durable_certified_send_job_matches_request(
-            &existing,
-            topology,
-            source,
-            target,
-            batch_kind,
-            block_height,
-            certificate_id,
-            block_hash,
-            expected_state_root,
-            &batch_hash,
-            &certificate_hash,
-        ) {
-            return Ok(job_file);
-        }
-        let error = format!(
-            "certified send job `{job_id}` conflicts with its persisted active record"
-        );
-        quarantine_durable_certified_send_job(data_dir, &job_id, &job_file, &error)?;
-        return Err(error);
-    }
-
-    let completed_job_file = certified_send_completed_dir(data_dir)
-        .join(&job_id)
-        .join("job.json");
-    if completed_job_file.exists() {
-        let existing = read_durable_certified_send_job(&completed_job_file)?;
-        let valid_tombstone = validate_completed_durable_certified_send_job(
-            &completed_job_file,
-            &existing,
-        );
-        let matching_request = durable_certified_send_job_matches_request(
-            &existing,
-            topology,
-            source,
-            target,
-            batch_kind,
-            block_height,
-            certificate_id,
-            block_hash,
-            expected_state_root,
-            &batch_hash,
-            &certificate_hash,
-        );
-        if valid_tombstone.is_ok() && matching_request {
-            return Ok(completed_job_file);
-        }
-        let detail = valid_tombstone
-            .err()
-            .unwrap_or_else(|| "enqueue request does not match tombstone".to_string());
-        let error = format!("certified send tombstone `{job_id}` conflicts: {detail}");
-        quarantine_durable_certified_send_job(
-            data_dir,
-            &job_id,
-            &completed_job_file,
-            &error,
-        )?;
-        return Err(error);
-    }
-
     let outbox_max_jobs = certified_send_outbox_max_jobs();
-    let queued_jobs = std::fs::read_dir(&outbox_dir)
-        .map_err(|error| format!("certified send outbox read failed: {error}"))?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().join("job.json").is_file())
-        .take(outbox_max_jobs + 1)
-        .count();
-    if queued_jobs >= outbox_max_jobs {
-        return Err(format!(
-            "certified send outbox reached bounded capacity {outbox_max_jobs}"
-        ));
-    }
-
-    let durable_batch_file = job_dir.join("batch.json");
-    let durable_certificate_file = job_dir.join("certificate.json");
-    let job = DurableCertifiedSendJob {
-        schema: CERTIFIED_SEND_JOB_SCHEMA.to_string(),
-        job_id: job_id.clone(),
-        topology_id: topology.topology_id.clone(),
-        chain_id: topology.chain_id.clone(),
-        genesis_hash: topology.genesis_hash.clone(),
-        protocol_version: topology.protocol_version,
-        source: source.to_string(),
-        target: target.to_string(),
-        batch_kind: batch_kind.to_string(),
-        block_height,
-        certificate_id: certificate_id.to_string(),
-        block_hash: block_hash.to_string(),
-        expected_state_root: expected_state_root.to_string(),
-        batch_file: durable_batch_file.display().to_string(),
-        batch_hash,
-        certificate_file: durable_certificate_file.display().to_string(),
-        certificate_hash,
-        timeout_ms,
-        send_retries,
-        retry_backoff_ms,
-        attempt_count: 0,
-        completed: false,
-        last_error: None,
-        ack: None,
+    let count_jobs = || {
+        std::fs::read_dir(&outbox_dir)
+            .map_err(|error| format!("certified send outbox read failed: {error}"))?
+            .filter_map(|entry| match entry {
+                Ok(entry) if entry.path().join("job.json").is_file() => Some(Ok(())),
+                Ok(_) => None,
+                Err(error) => Some(Err(format!("certified send entry read failed: {error}"))),
+            })
+            .take(outbox_max_jobs + 1)
+            .try_fold(0usize, |n, entry| entry.map(|()| n + 1))
     };
-
-    let staging_dir = next_certified_send_staging_dir(&outbox_dir, &job_id)?;
-    let staging_batch_file = staging_dir.join("batch.json");
-    let staging_certificate_file = staging_dir.join("certificate.json");
-    let staging_job_file = staging_dir.join("job.json");
-    postfiat_storage::atomic_write(&staging_batch_file, &batch_bytes)
-        .map_err(|error| format!("certified send durable staging batch write failed: {error}"))?;
-    postfiat_storage::atomic_write(&staging_certificate_file, &certificate_bytes).map_err(
-        |error| format!("certified send durable staging certificate write failed: {error}"),
-    )?;
-    write_durable_certified_send_job(&staging_job_file, &job)?;
-    sync_certified_send_directory(&staging_dir, "staging directory")?;
-    if job_dir.exists() {
-        return Err(format!(
-            "certified send job `{job_id}` appeared while its complete staging directory was being published"
-        ));
+    let mut queued_jobs = match count_jobs() {
+        Ok(count) => count,
+        Err(error) => return finish_with_shared_error(error, results),
+    };
+    // A proposal can arrive before the background sweep. Recount after
+    // compaction since a concurrent pass can also have released slots.
+    if queued_jobs > 0 && queued_jobs.saturating_add(valid_target_indices.len()) > outbox_max_jobs {
+        match compact_delivery_batch(data_dir, DELIVERY_DRAIN_BATCH).and_then(|_| count_jobs()) {
+            Ok(count) => queued_jobs = count,
+            Err(error) => return finish_with_shared_error(error, results),
+        }
     }
-    std::fs::rename(&staging_dir, &job_dir).map_err(|error| {
-        format!(
-            "certified send staging publish `{}` -> `{}` failed: {error}",
-            staging_dir.display(),
-            job_dir.display()
-        )
-    })?;
-    sync_certified_send_directory(&outbox_dir, "outbox directory after job publish")?;
-    let published = read_durable_certified_send_job(&job_file)?;
-    validate_durable_certified_send_payloads(&job_file, &published)?;
-    Ok(job_file)
+
+    struct PendingOutboxJob {
+        result_indices: Vec<usize>,
+        job_id: String,
+        job_dir: PathBuf,
+        job_file: PathBuf,
+        job_json: Vec<u8>,
+    }
+
+    let mut pending_jobs = Vec::<PendingOutboxJob>::new();
+    let mut pending_by_job_id = BTreeMap::<String, usize>::new();
+    let mut planned_new_jobs = 0usize;
+
+    for index in valid_target_indices {
+        let target = &targets[index];
+        let job_id = durable_certified_send_job_id(
+            &topology.topology_id,
+            source,
+            target,
+            block_height,
+            certificate_id,
+            block_hash,
+        );
+        if let Some(&pending_slot) = pending_by_job_id.get(&job_id) {
+            pending_jobs[pending_slot].result_indices.push(index);
+            continue;
+        }
+        if let Err(error) = ensure_durable_certified_send_job_not_quarantined(data_dir, &job_id) {
+            results[index] = Some(Err(error));
+            continue;
+        }
+        let job_dir = outbox_dir.join(&job_id);
+        let job_file = job_dir.join("job.json");
+        if job_file.exists() {
+            let check = (|| -> Result<PathBuf, String> {
+                let existing = read_durable_certified_send_job(&job_file)?;
+                if let Err(detail) = validate_durable_certified_send_payloads(&job_file, &existing)
+                {
+                    let error =
+                        format!("certified send active job `{job_id}` is corrupt: {detail}");
+                    quarantine_durable_certified_send_job(data_dir, &job_id, &job_file, &error)?;
+                    return Err(error);
+                }
+                if durable_certified_send_job_matches_request(
+                    &existing,
+                    topology,
+                    source,
+                    target,
+                    batch_kind,
+                    block_height,
+                    certificate_id,
+                    block_hash,
+                    expected_state_root,
+                    &batch_hash,
+                    &certificate_hash,
+                ) {
+                    return Ok(job_file.clone());
+                }
+                let error = format!(
+                    "certified send job `{job_id}` conflicts with its persisted active record"
+                );
+                quarantine_durable_certified_send_job(data_dir, &job_id, &job_file, &error)?;
+                Err(error)
+            })();
+            results[index] = Some(check);
+            continue;
+        }
+
+        let completed_job_file = certified_send_completed_dir(data_dir)
+            .join(&job_id)
+            .join("job.json");
+        if completed_job_file.exists() {
+            let check = (|| -> Result<PathBuf, String> {
+                let existing = read_durable_certified_send_job(&completed_job_file)?;
+                let valid_tombstone =
+                    validate_completed_durable_certified_send_job(&completed_job_file, &existing);
+                let matching_request = durable_certified_send_job_matches_request(
+                    &existing,
+                    topology,
+                    source,
+                    target,
+                    batch_kind,
+                    block_height,
+                    certificate_id,
+                    block_hash,
+                    expected_state_root,
+                    &batch_hash,
+                    &certificate_hash,
+                );
+                if valid_tombstone.is_ok() && matching_request {
+                    return Ok(completed_job_file.clone());
+                }
+                let detail = valid_tombstone
+                    .err()
+                    .unwrap_or_else(|| "enqueue request does not match tombstone".to_string());
+                let error = format!("certified send tombstone `{job_id}` conflicts: {detail}");
+                quarantine_durable_certified_send_job(
+                    data_dir,
+                    &job_id,
+                    &completed_job_file,
+                    &error,
+                )?;
+                Err(error)
+            })();
+            results[index] = Some(check);
+            continue;
+        }
+
+        if queued_jobs.saturating_add(planned_new_jobs) >= outbox_max_jobs {
+            results[index] = Some(Err(format!(
+                "certified send outbox reached bounded capacity {outbox_max_jobs}"
+            )));
+            continue;
+        }
+
+        let durable_batch_file = job_dir.join("batch.json");
+        let durable_certificate_file = job_dir.join("certificate.json");
+        let job = DurableCertifiedSendJob {
+            schema: CERTIFIED_SEND_JOB_SCHEMA.to_string(),
+            job_id: job_id.clone(),
+            topology_id: topology.topology_id.clone(),
+            chain_id: topology.chain_id.clone(),
+            genesis_hash: topology.genesis_hash.clone(),
+            protocol_version: topology.protocol_version,
+            source: source.to_string(),
+            target: target.clone(),
+            batch_kind: batch_kind.to_string(),
+            block_height,
+            certificate_id: certificate_id.to_string(),
+            block_hash: block_hash.to_string(),
+            expected_state_root: expected_state_root.to_string(),
+            batch_file: durable_batch_file.display().to_string(),
+            batch_hash: batch_hash.clone(),
+            certificate_file: durable_certificate_file.display().to_string(),
+            certificate_hash: certificate_hash.clone(),
+            timeout_ms,
+            send_retries,
+            retry_backoff_ms,
+            attempt_count: 0,
+            completed: false,
+            last_error: None,
+            ack: None,
+        };
+        let job_json = match serde_json::to_vec_pretty(&job)
+            .map_err(|error| format!("certified send job serialization failed: {error}"))
+        {
+            Ok(json) if json.len() as u64 <= CERTIFIED_SEND_JOB_MAX_BYTES => json,
+            Ok(_) => {
+                results[index] = Some(Err(format!(
+                    "certified send job exceeded {CERTIFIED_SEND_JOB_MAX_BYTES} bytes"
+                )));
+                continue;
+            }
+            Err(error) => {
+                results[index] = Some(Err(error));
+                continue;
+            }
+        };
+        planned_new_jobs = planned_new_jobs.saturating_add(1);
+        let slot = pending_jobs.len();
+        pending_by_job_id.insert(job_id.clone(), slot);
+        pending_jobs.push(PendingOutboxJob {
+            result_indices: vec![index],
+            job_id,
+            job_dir,
+            job_file,
+            job_json,
+        });
+    }
+
+    if !pending_jobs.is_empty() {
+        let stage_and_rename = |pending: &PendingOutboxJob| -> Result<(), String> {
+            let staging_guard = next_certified_send_staging_dir(&outbox_dir, &pending.job_id)?;
+            let staging_dir = staging_guard.path();
+            let publish = (|| -> Result<(), String> {
+                write_synced_staging_file(&staging_dir.join("batch.json"), &batch_bytes, "batch")?;
+                postfiat_node::crash_cut("A2-staging", data_dir, Some(block_height), None);
+                write_synced_staging_file(
+                    &staging_dir.join("certificate.json"),
+                    &certificate_bytes,
+                    "certificate",
+                )?;
+                postfiat_node::crash_cut("A2-certificate", data_dir, Some(block_height), None);
+                // Orphan cleanup validates any job.json it finds. A kill while
+                // writing it must leave only a disposable temp file. This
+                // rename also syncs the staging directory before publication.
+                postfiat_storage::atomic_write_checked(
+                    staging_dir.join("job.json"),
+                    &pending.job_json,
+                    |_| {
+                        postfiat_node::crash_cut("A2-job", data_dir, Some(block_height), None);
+                        Ok(())
+                    },
+                )
+                .map_err(|error| format!("certified send staging job write failed: {error}"))?;
+                postfiat_node::crash_cut("A2-directory", data_dir, Some(block_height), None);
+                if pending.job_dir.exists() {
+                    return Err(format!(
+                        "certified send job `{}` appeared while its complete staging directory was being published",
+                        pending.job_id
+                    ));
+                }
+                std::fs::rename(staging_dir, &pending.job_dir).map_err(|error| {
+                    format!(
+                        "certified send staging publish `{}` -> `{}` failed: {error}",
+                        staging_dir.display(),
+                        pending.job_dir.display()
+                    )
+                })
+            })();
+            if publish.is_err() {
+                let _ = std::fs::remove_dir_all(staging_dir);
+            }
+            drop(staging_guard);
+            publish
+        };
+
+        let publish_outcomes: Vec<Result<(), String>> = if pending_jobs.len() == 1 {
+            vec![stage_and_rename(&pending_jobs[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles = pending_jobs
+                    .iter()
+                    .map(|pending| scope.spawn(|| stage_and_rename(pending)))
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err("certified send outbox staging thread panicked".to_string())
+                        })
+                    })
+                    .collect()
+            })
+        };
+
+        postfiat_node::crash_cut("A2-renamed", data_dir, Some(block_height), None);
+        let any_renamed = publish_outcomes.iter().any(Result::is_ok);
+        let outbox_sync_result = if any_renamed {
+            sync_certified_send_directory(&outbox_dir, "outbox directory after job publish")
+        } else {
+            Ok(())
+        };
+
+        if outbox_sync_result.is_ok() && any_renamed {
+            postfiat_node::crash_cut("A2-synced", data_dir, Some(block_height), None);
+        }
+
+        let verify_published =
+            |pending: &PendingOutboxJob, outcome: &Result<(), String>| -> Result<PathBuf, String> {
+                if let Err(error) = outcome {
+                    return Err(error.clone());
+                }
+                if let Err(error) = &outbox_sync_result {
+                    return Err(error.clone());
+                }
+                let published = read_durable_certified_send_job(&pending.job_file)?;
+                validate_durable_certified_send_payloads(&pending.job_file, &published)?;
+                Ok(pending.job_file.clone())
+            };
+
+        let verified_outcomes: Vec<Result<PathBuf, String>> = if pending_jobs.len() == 1 {
+            vec![verify_published(&pending_jobs[0], &publish_outcomes[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles = pending_jobs
+                    .iter()
+                    .zip(&publish_outcomes)
+                    .map(|(pending, outcome)| scope.spawn(|| verify_published(pending, outcome)))
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err("certified send outbox verification thread panicked".to_string())
+                        })
+                    })
+                    .collect()
+            })
+        };
+
+        for (pending, outcome) in pending_jobs.into_iter().zip(verified_outcomes) {
+            for result_index in pending.result_indices {
+                results[result_index] = Some(outcome.clone());
+            }
+        }
+    }
+
+    targets
+        .iter()
+        .zip(results)
+        .map(|(target, result)| {
+            (
+                target.clone(),
+                result.unwrap_or_else(|| Err("missing certified send result".to_string())),
+            )
+        })
+        .collect()
 }
 
 fn read_durable_certified_send_job_with_bytes(
@@ -2050,10 +2531,18 @@ fn read_durable_certified_send_job_with_bytes(
             path.display()
         ));
     }
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("certified send job read `{}` failed: {error}", path.display()))?;
-    let job: DurableCertifiedSendJob = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("certified send job parse `{}` failed: {error}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|error| {
+        format!(
+            "certified send job read `{}` failed: {error}",
+            path.display()
+        )
+    })?;
+    let job: DurableCertifiedSendJob = serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "certified send job parse `{}` failed: {error}",
+            path.display()
+        )
+    })?;
     if job.schema != CERTIFIED_SEND_JOB_SCHEMA {
         return Err(format!(
             "certified send job schema `{}` is not supported",
@@ -2160,7 +2649,9 @@ fn read_validated_durable_certified_send_payloads(
         .parent()
         .ok_or_else(|| "certified send job file has no parent directory".to_string())?;
     if job_dir.file_name().and_then(|value| value.to_str()) != Some(job.job_id.as_str()) {
-        return Err("certified send job directory does not match its canonical identity".to_string());
+        return Err(
+            "certified send job directory does not match its canonical identity".to_string(),
+        );
     }
     let batch_file = job_dir.join("batch.json");
     let certificate_file = job_dir.join("certificate.json");
@@ -2185,11 +2676,8 @@ fn read_validated_durable_certified_send_payloads(
     // its bound hash, so accept the same canonical outbox/job-id/file suffix
     // after a data-directory backup is restored at a different host path.
     let batch_path_valid = stored_path_is_job_local(&job.batch_file, &batch_file, "batch.json");
-    let certificate_path_valid = stored_path_is_job_local(
-        &job.certificate_file,
-        &certificate_file,
-        "certificate.json",
-    );
+    let certificate_path_valid =
+        stored_path_is_job_local(&job.certificate_file, &certificate_file, "certificate.json");
     if !batch_path_valid || !certificate_path_valid {
         return Err("certified send durable payload path is not canonical".to_string());
     }
@@ -2197,15 +2685,12 @@ fn read_validated_durable_certified_send_payloads(
         .map_err(|error| format!("certified send durable batch read failed: {error}"))?;
     let certificate_bytes = std::fs::read(&certificate_file)
         .map_err(|error| format!("certified send durable certificate read failed: {error}"))?;
-    if batch_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES
-        || certificate_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES
-    {
+    let limit = outbox_frame_limit(job_file);
+    if batch_bytes.len() as u64 > limit || certificate_bytes.len() as u64 > limit {
         return Err("certified send durable payload exceeded transport bound".to_string());
     }
-    let batch_hash = postfiat_crypto_provider::hash_hex(
-        "postfiat.certified_send_job.batch.v1",
-        &batch_bytes,
-    );
+    let batch_hash =
+        postfiat_crypto_provider::hash_hex("postfiat.certified_send_job.batch.v1", &batch_bytes);
     let certificate_hash = postfiat_crypto_provider::hash_hex(
         "postfiat.certified_send_job.certificate.v1",
         &certificate_bytes,
@@ -2238,8 +2723,7 @@ fn validate_completed_durable_certified_send_job_metadata(
         || ack.state_root != job.expected_state_root
     {
         return Err(
-            "certified send tombstone acknowledgement conflicts with height/hash/root"
-                .to_string(),
+            "certified send tombstone acknowledgement conflicts with height/hash/root".to_string(),
         );
     }
     Ok(())
@@ -2294,9 +2778,12 @@ fn completed_durable_certified_send_report(
     topology: &NetworkTopology,
 ) -> Result<TransportBatchSendReport, String> {
     validate_completed_durable_certified_send_job(job_file, job)?;
-    let peer = topology
-        .peer(&job.target)
-        .ok_or_else(|| format!("certified send tombstone target `{}` is not a peer", job.target))?;
+    let peer = topology.peer(&job.target).ok_or_else(|| {
+        format!(
+            "certified send tombstone target `{}` is not a peer",
+            job.target
+        )
+    })?;
     let ack = job
         .ack
         .as_ref()
@@ -2424,8 +2911,7 @@ fn ensure_durable_certified_send_local_block(
     }
 
     if current.block_height == job.block_height {
-        if current.block_tip_hash != job.block_hash
-            || current.state_root != job.expected_state_root
+        if current.block_tip_hash != job.block_hash || current.state_root != job.expected_state_root
         {
             return Err(format!(
                 "certified send source height {} conflicts with expected hash/root",
@@ -2472,8 +2958,7 @@ fn send_durable_certified_send_job(
 ) -> Result<TransportBatchSendReport, String> {
     let mut job = read_durable_certified_send_job(job_file)?;
     let topology_result = read_topology_file(&topology_file.to_path_buf());
-    let quarantine_record_file =
-        certified_send_quarantine_record_file(data_dir, &job.job_id);
+    let quarantine_record_file = certified_send_quarantine_record_file(data_dir, &job.job_id);
     if quarantine_record_file.is_file() {
         let record = read_durable_certified_send_quarantine_record(&quarantine_record_file)?;
         let recoverable = topology_result.as_ref().ok().is_some_and(|topology| {
@@ -2500,12 +2985,9 @@ fn send_durable_certified_send_job(
     if job.completed {
         return completed_durable_certified_send_report(job_file, &job, &topology);
     }
-    if let Err(error) = ensure_durable_certified_send_local_block(
-        data_dir,
-        job_file,
-        &job,
-        &local_status,
-    ) {
+    if let Err(error) =
+        ensure_durable_certified_send_local_block(data_dir, job_file, &job, &local_status)
+    {
         job.last_error = Some(truncate_certified_send_error(error.clone()));
         write_durable_certified_send_job(job_file, &job)?;
         return Err(error);
@@ -2580,9 +3062,7 @@ fn validate_durable_certified_send_current_deployment(
     Ok(())
 }
 
-fn sort_durable_certified_send_jobs_for_resume(
-    jobs: &mut [(PathBuf, DurableCertifiedSendJob)],
-) {
+fn sort_durable_certified_send_jobs_for_resume(jobs: &mut [(PathBuf, DurableCertifiedSendJob)]) {
     jobs.sort_by(|(_, left), (_, right)| {
         left.target
             .cmp(&right.target)
@@ -2649,26 +3129,12 @@ fn resume_durable_certified_send_outbox_with_maintenance(
             work,
         });
     }
-    let mut job_files = std::fs::read_dir(&outbox_dir)
-        .map_err(|error| format!("certified send outbox read failed: {error}"))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path().join("job.json"))
-        .filter(|path| path.is_file())
-        .take(CERTIFIED_SEND_OUTBOX_MAX_JOBS + 1)
-        .collect::<Vec<_>>();
-    job_files.sort();
-    let mut jobs = Vec::with_capacity(job_files.len());
-    for job_file in job_files {
-        let job = read_durable_certified_send_job(&job_file)?;
-        jobs.push((job_file, job));
-    }
-    sort_durable_certified_send_jobs_for_resume(&mut jobs);
-    if jobs.len() > CERTIFIED_SEND_OUTBOX_MAX_JOBS {
-        return Err(format!(
-            "certified send outbox contains {} active jobs, exceeding bound {CERTIFIED_SEND_OUTBOX_MAX_JOBS}",
-            jobs.len()
-        ));
-    }
+    let snapshot_jobs = || {
+        // Serialize enumeration with compaction, never with repair or dispatch.
+        let _guard = acquire_mutation_guard(data_dir)?;
+        read_published_certified_send_jobs(&outbox_dir)
+    };
+    let mut jobs = snapshot_jobs()?;
     let current_topology = read_topology_file(&topology_file.to_path_buf()).ok();
 
     let quarantine_dir = certified_send_quarantine_dir(data_dir);
@@ -2714,9 +3180,7 @@ fn resume_durable_certified_send_outbox_with_maintenance(
         discovered_job_ids.insert(job_id.clone());
         let record_file = quarantine_entry.join("quarantine.json");
         let record = read_durable_certified_send_quarantine_record(&record_file);
-        let active_job = jobs
-            .iter()
-            .find(|(_, job)| job.job_id == job_id);
+        let active_job = jobs.iter().find(|(_, job)| job.job_id == job_id);
         let recoverable = active_job
             .zip(record.as_ref().ok())
             .zip(current_topology.as_ref())
@@ -2763,6 +3227,27 @@ fn resume_durable_certified_send_outbox_with_maintenance(
             attempts: 0,
             error: Some(truncate_certified_send_error(error)),
         });
+    }
+
+    // Manual resume can apply a certified block too. Repair before
+    // dispatch so rebuilt jobs count toward the same max_jobs and report.
+    let pending_payment = |job: &DurableCertifiedSendJob| {
+        !job.completed
+            && job.batch_kind == "transparent"
+            && !quarantined_job_ids.contains(&job.job_id)
+    };
+    if current_topology.is_some() && jobs.iter().any(|(_, job)| pending_payment(job)) {
+        let local = status(NodeOptions {
+            data_dir: data_dir.to_path_buf(),
+        })
+        .map_err(|error| format!("certified send resume status failed: {error}"))?;
+        if let Some((file, job)) = jobs.iter().find(|(_, job)| {
+            pending_payment(job) && job.block_height == local.block_height.saturating_add(1)
+        }) {
+            repair_interrupted_enqueue(data_dir, topology_file, &local, file, job)?;
+            jobs = snapshot_jobs()?;
+            discovered_job_ids.extend(jobs.iter().map(|(_, job)| job.job_id.clone()));
+        }
     }
 
     for (job_file, job) in jobs {
@@ -2858,7 +3343,9 @@ fn spawn_deferred_certified_batch_send(
                     Err(error) => {
                         let _ = std::fs::write(
                             &stderr_file_for_thread,
-                            format!("deferred certified send report serialization failed: {error}\n"),
+                            format!(
+                                "deferred certified send report serialization failed: {error}\n"
+                            ),
                         );
                     }
                 },
@@ -2902,7 +3389,8 @@ struct TransportPeerCertifiedBatchRoundReport {
     certified_sends_deferred: bool,
     deferred_certified_send_jobs: Vec<TransportPeerDeferredSendJobReport>,
     /// SCT-08 item 4 vote record write: `written`, `already_recorded`,
-    /// `pending_late_votes`, `conflict_kept_existing:<hash>` or `failed:<error>`.
+    /// `pending_write`, `pending_late_votes`, `conflict_kept_existing:<hash>` or
+    /// `failed:<error>`.
     block_vote_record: String,
     certification: BatchCertificateRoundReport,
     local_vote_file: String,
@@ -3182,8 +3670,9 @@ fn tx_latency_certified_states(
         })
         .collect::<BTreeSet<_>>();
     if states.len() != validators || node_ids.len() != validators || identities.len() != 1 {
-        return Err("certified apply acknowledgements did not converge across every validator"
-            .to_string());
+        return Err(
+            "certified apply acknowledgements did not converge across every validator".to_string(),
+        );
     }
     Ok(states)
 }
@@ -3252,12 +3741,13 @@ fn tx_latency_read_signed_transfer_corpus(
             path.display()
         )
     })?;
-    let corpus: TxLatencySignedTransferCorpusV1 = serde_json::from_slice(&bytes).map_err(|error| {
-        format!(
-            "signed transfer corpus `{}` parse failed: {error}",
-            path.display()
-        )
-    })?;
+    let corpus: TxLatencySignedTransferCorpusV1 =
+        serde_json::from_slice(&bytes).map_err(|error| {
+            format!(
+                "signed transfer corpus `{}` parse failed: {error}",
+                path.display()
+            )
+        })?;
     if corpus.schema != TX_LATENCY_SIGNED_TRANSFER_CORPUS_SCHEMA {
         return Err(format!(
             "signed transfer corpus `{}` has unsupported schema `{}`",
@@ -3285,9 +3775,10 @@ fn tx_latency_read_signed_transfer_corpus(
     }
     let mut identities = BTreeSet::new();
     for (index, transfer) in corpus.transfers.iter().enumerate() {
-        transfer.unsigned.validate().map_err(|error| {
-            format!("signed transfer corpus entry {index} is invalid: {error}")
-        })?;
+        transfer
+            .unsigned
+            .validate()
+            .map_err(|error| format!("signed transfer corpus entry {index} is invalid: {error}"))?;
         if transfer.unsigned.from != wallet_address
             || transfer.unsigned.to != recipient
             || transfer.unsigned.amount != amount
@@ -3424,7 +3915,9 @@ fn tx_latency_create_signed_transfer_corpus(
     })
 }
 
-fn tx_latency_benchmark(options: TxLatencyBenchmarkOptions) -> Result<TxLatencyBenchmarkReport, String> {
+fn tx_latency_benchmark(
+    options: TxLatencyBenchmarkOptions,
+) -> Result<TxLatencyBenchmarkReport, String> {
     if options.validators < 4 {
         return Err("--validators must be at least 4".to_string());
     }
@@ -3504,20 +3997,16 @@ fn tx_latency_benchmark(options: TxLatencyBenchmarkOptions) -> Result<TxLatencyB
         }
         if options.rounds != 1 {
             return Err(
-                "--resident-transactional-store requires exactly one round per process"
-                    .to_string(),
+                "--resident-transactional-store requires exactly one round per process".to_string(),
             );
         }
     } else if options.expected_start_height.is_some() {
-        return Err(
-            "--expected-start-height requires --resident-transactional-store".to_string(),
-        );
+        return Err("--expected-start-height requires --resident-transactional-store".to_string());
     }
     let mut current_height = if let Some(expected) = options.expected_start_height {
         expected
     } else {
-        let initial_statuses =
-            tx_latency_collect_statuses(&options.base_dir, options.validators)?;
+        let initial_statuses = tx_latency_collect_statuses(&options.base_dir, options.validators)?;
         let height = initial_statuses
             .first()
             .map(|status| status.block_height)
@@ -3539,7 +4028,9 @@ fn tx_latency_benchmark(options: TxLatencyBenchmarkOptions) -> Result<TxLatencyB
             .ok_or_else(|| "block height overflow".to_string())?;
         let source_node = if options.resident_transactional_store {
             postfiat_ordering_fast::leader_for_view(&canonical_validator_ids, next_height, 0)
-                .map_err(|error| format!("block proposer for height {next_height} failed: {error}"))?
+                .map_err(|error| {
+                    format!("block proposer for height {next_height} failed: {error}")
+                })?
         } else {
             block_proposer(BlockProposerOptions {
                 data_dir: tx_latency_validator_data_dir(&options.base_dir, "validator-0"),
@@ -3553,63 +4044,62 @@ fn tx_latency_benchmark(options: TxLatencyBenchmarkOptions) -> Result<TxLatencyB
         let key_file = source_data_dir.join(VALIDATOR_KEYS_FILE);
         let artifact_dir = options.artifact_root.join(format!("round-{iteration:06}"));
 
-        let (signed, quote_ms, wallet_sign_ms, input_source, corpus_index) =
-            if let Some(corpus) = signed_transfer_corpus.as_ref() {
-                let index = options
-                    .signed_transfer_corpus_offset
-                    .checked_add(iteration.saturating_sub(1))
-                    .ok_or_else(|| "signed transfer corpus index overflow".to_string())?;
-                let signed = corpus
-                    .get(index)
-                    .cloned()
-                    .ok_or_else(|| format!("signed transfer corpus omitted index {index}"))?;
-                (signed, 0.0, 0.0, "signed-transfer-corpus", Some(index))
-            } else {
-                let quote_start = Instant::now();
-                let quote = transfer_fee_quote(TransferFeeQuoteOptions {
-                    data_dir: source_data_dir.clone(),
-                    from: options.wallet_address.clone(),
-                    to: options.recipient.clone(),
-                    amount: options.amount,
-                    sequence: None,
-                    memo_type: None,
-                    memo_format: None,
-                    memo_data: None,
-                })
-                .map_err(|error| {
-                    format!("transfer fee quote for round {iteration} failed: {error}")
-                })?;
-                let quote_ms = monotonic_elapsed_ms(quote_start);
+        let (signed, quote_ms, wallet_sign_ms, input_source, corpus_index) = if let Some(corpus) =
+            signed_transfer_corpus.as_ref()
+        {
+            let index = options
+                .signed_transfer_corpus_offset
+                .checked_add(iteration.saturating_sub(1))
+                .ok_or_else(|| "signed transfer corpus index overflow".to_string())?;
+            let signed = corpus
+                .get(index)
+                .cloned()
+                .ok_or_else(|| format!("signed transfer corpus omitted index {index}"))?;
+            (signed, 0.0, 0.0, "signed-transfer-corpus", Some(index))
+        } else {
+            let quote_start = Instant::now();
+            let quote = transfer_fee_quote(TransferFeeQuoteOptions {
+                data_dir: source_data_dir.clone(),
+                from: options.wallet_address.clone(),
+                to: options.recipient.clone(),
+                amount: options.amount,
+                sequence: None,
+                memo_type: None,
+                memo_format: None,
+                memo_data: None,
+            })
+            .map_err(|error| format!("transfer fee quote for round {iteration} failed: {error}"))?;
+            let quote_ms = monotonic_elapsed_ms(quote_start);
 
-                let sign_start = Instant::now();
-                let signed = wallet_sign_transfer(WalletSignTransferOptions {
-                    key_file: options.wallet_key_file.clone(),
-                    chain_id: quote.chain_id.clone(),
-                    genesis_hash: quote.genesis_hash.clone(),
-                    protocol_version: quote.protocol_version,
-                    to: quote.to.clone(),
-                    amount: quote.amount,
-                    fee: quote.minimum_fee,
-                    sequence: quote.sequence,
-                })
-                .map_err(|error| {
-                    format!("wallet sign transfer for round {iteration} failed: {error}")
-                })?;
-                (
-                    signed,
-                    quote_ms,
-                    monotonic_elapsed_ms(sign_start),
-                    "generated-per-round",
-                    None,
-                )
-            };
+            let sign_start = Instant::now();
+            let signed = wallet_sign_transfer(WalletSignTransferOptions {
+                key_file: options.wallet_key_file.clone(),
+                chain_id: quote.chain_id.clone(),
+                genesis_hash: quote.genesis_hash.clone(),
+                protocol_version: quote.protocol_version,
+                to: quote.to.clone(),
+                amount: quote.amount,
+                fee: quote.minimum_fee,
+                sequence: quote.sequence,
+            })
+            .map_err(|error| {
+                format!("wallet sign transfer for round {iteration} failed: {error}")
+            })?;
+            (
+                signed,
+                quote_ms,
+                monotonic_elapsed_ms(sign_start),
+                "generated-per-round",
+                None,
+            )
+        };
         let signed_transfer_json = serde_json::to_string(&signed)
             .map_err(|error| format!("signed transfer JSON serialization failed: {error}"))?;
         let signed_transfer_sha256 = tx_latency_sha256_hex(signed_transfer_json.as_bytes());
 
         let round_return_start = Instant::now();
-        let mempool_round = transport_peer_certified_mempool_round(
-            TransportPeerCertifiedMempoolRoundOptions {
+        let mempool_round =
+            transport_peer_certified_mempool_round(TransportPeerCertifiedMempoolRoundOptions {
                 data_dir: source_data_dir.clone(),
                 topology_file: options.topology_file.clone(),
                 key_file: key_file.clone(),
@@ -3636,8 +4126,7 @@ fn tx_latency_benchmark(options: TxLatencyBenchmarkOptions) -> Result<TxLatencyB
                 signed_atomic_swap_transaction_json: None,
                 signed_escrow_transaction_json: None,
                 required_parent: None,
-            },
-        )?;
+            })?;
         let round_function_return_ms = monotonic_elapsed_ms(round_return_start);
         let tx_id = mempool_round
             .submitted_tx_id
@@ -3654,18 +4143,14 @@ fn tx_latency_benchmark(options: TxLatencyBenchmarkOptions) -> Result<TxLatencyB
         let round_timings = serde_json::to_value(&mempool_round.round.timings)
             .map_err(|error| format!("round timings JSON serialization failed: {error}"))?;
         let consensus_round_ms = mempool_round.round.timings.client_visible_finality_ms;
-        let admitted_to_finality_ms =
-            mempool_round.mempool_batch_ms + consensus_round_ms;
+        let admitted_to_finality_ms = mempool_round.mempool_batch_ms + consensus_round_ms;
         let wallet_to_finality_ms =
             wallet_sign_ms + mempool_round.mempool_submit_ms + admitted_to_finality_ms;
         let local_apply_breakdown = round_timings
             .get("local_apply_breakdown")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
-        let write_commit_ms = tx_latency_nested_f64(
-            &local_apply_breakdown,
-            &["write_commit_ms"],
-        );
+        let write_commit_ms = tx_latency_nested_f64(&local_apply_breakdown, &["write_commit_ms"]);
         let refresh_account_tx_index_ms = tx_latency_nested_f64(
             &local_apply_breakdown,
             &["write_commit_breakdown", "refresh_account_tx_index_ms"],
@@ -3751,36 +4236,36 @@ fn tx_latency_benchmark(options: TxLatencyBenchmarkOptions) -> Result<TxLatencyB
     let no_duplicate_receipts = iterations
         .iter()
         .all(|iteration| tx_ids.insert(iteration.tx_id.clone()));
-    let (final_states, state_verified_after_run, state_verification_count) =
-        if options.resident_transactional_store {
-            let verified = resident_final_states.len() == options.validators
-                && iterations.iter().all(|iteration| {
-                    iteration.round_ok
-                        && iteration.all_sends_verified
-                        && iteration.all_vote_requests_verified
-                });
-            (resident_final_states, verified, options.validators)
-        } else {
-            let topology = read_topology_file(&options.topology_file)?;
-            let final_statuses =
-                tx_latency_collect_statuses(&options.base_dir, options.validators)?;
-            let final_states = final_statuses
-                .iter()
-                .map(|status| transport_hello(&topology, status))
-                .collect::<Vec<_>>();
-            let mut final_state_reports = Vec::with_capacity(options.validators);
-            for index in 0..options.validators {
-                let node_id = format!("validator-{index}");
-                let report = verify_state(NodeOptions {
-                    data_dir: tx_latency_validator_data_dir(&options.base_dir, &node_id),
-                })
-                .map_err(|error| format!("verify-state for `{node_id}` failed: {error}"))?;
-                final_state_reports.push(report);
-            }
-            let verified = final_state_reports.iter().all(|report| report.verified);
-            let count = final_state_reports.len();
-            (final_states, verified, count)
-        };
+    let (final_states, state_verified_after_run, state_verification_count) = if options
+        .resident_transactional_store
+    {
+        let verified = resident_final_states.len() == options.validators
+            && iterations.iter().all(|iteration| {
+                iteration.round_ok
+                    && iteration.all_sends_verified
+                    && iteration.all_vote_requests_verified
+            });
+        (resident_final_states, verified, options.validators)
+    } else {
+        let topology = read_topology_file(&options.topology_file)?;
+        let final_statuses = tx_latency_collect_statuses(&options.base_dir, options.validators)?;
+        let final_states = final_statuses
+            .iter()
+            .map(|status| transport_hello(&topology, status))
+            .collect::<Vec<_>>();
+        let mut final_state_reports = Vec::with_capacity(options.validators);
+        for index in 0..options.validators {
+            let node_id = format!("validator-{index}");
+            let report = verify_state(NodeOptions {
+                data_dir: tx_latency_validator_data_dir(&options.base_dir, &node_id),
+            })
+            .map_err(|error| format!("verify-state for `{node_id}` failed: {error}"))?;
+            final_state_reports.push(report);
+        }
+        let verified = final_state_reports.iter().all(|report| report.verified);
+        let count = final_state_reports.len();
+        (final_states, verified, count)
+    };
     let final_heights = final_states
         .iter()
         .map(|state| state.block_height)
@@ -3817,9 +4302,8 @@ fn tx_latency_benchmark(options: TxLatencyBenchmarkOptions) -> Result<TxLatencyB
                 && iteration.signed_transfer_corpus_index.is_none()
         }
     });
-    let account_history_index_not_in_synchronous_finality = refresh_index_values
-        .iter()
-        .all(|value| *value == 0.0);
+    let account_history_index_not_in_synchronous_finality =
+        refresh_index_values.iter().all(|value| *value == 0.0);
     let converged = final_heights.len() == 1 && final_tips.len() == 1 && final_roots.len() == 1;
     let benchmark_ok = iterations.len() == options.rounds
         && all_transactions_final
@@ -3835,7 +4319,9 @@ fn tx_latency_benchmark(options: TxLatencyBenchmarkOptions) -> Result<TxLatencyB
 
     let report = TxLatencyBenchmarkReport {
         schema: "postfiat-real-transaction-latency-benchmark-v1".to_string(),
-        generated_utc: options.generated_utc.unwrap_or_else(tx_latency_generated_utc),
+        generated_utc: options
+            .generated_utc
+            .unwrap_or_else(tx_latency_generated_utc),
         status: if benchmark_ok { "passed" } else { "failed" }.to_string(),
         config: serde_json::json!({
             "validators": options.validators,
@@ -4086,11 +4572,12 @@ struct TransportCertifiedBatchLoopReport {
     loop_ok: bool,
 }
 
-
 mod certified_delivery_quorum;
 mod certified_send_completed_index;
 mod transport_protocol;
 mod transport_runtime;
+#[cfg(feature = "new-devnet-accounts")]
+mod transport_session;
 mod validator_catch_up;
 use certified_delivery_quorum::*;
 use certified_send_completed_index::*;
@@ -4106,18 +4593,30 @@ mod validator_serving_summary_property_tests {
     fn validator_serving_summary_property_caps_retention_on_replayed_rejections() {
         for requested in [0, 1, 16, 1_023, 1_024, 1_025, 2_048] {
             let mut count = 0;
+            let mut bytes = 0;
             let mut truncated = false;
             let mut retained = Vec::new();
             for index in 0..requested {
                 retain_transport_validator_summary(
-                    &mut count, &mut truncated, &mut retained, index);
+                    &mut count,
+                    &mut bytes,
+                    &mut truncated,
+                    &mut retained,
+                    index,
+                );
             }
             let expected = requested.min(TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT);
             assert_eq!(count, expected);
             assert_eq!(retained.len(), expected);
-            assert_eq!(truncated, requested > TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT);
-            assert_eq!(retained, (0..expected).collect::<Vec<_>>(),
-                "the first summaries must remain ordered");
+            assert_eq!(
+                truncated,
+                requested > TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT
+            );
+            assert_eq!(
+                retained,
+                (0..expected).collect::<Vec<_>>(),
+                "the first summaries must remain ordered"
+            );
         }
     }
 
@@ -4128,8 +4627,11 @@ mod validator_serving_summary_property_tests {
             let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut permits = Vec::new();
             for _ in 0..capacity {
-                permits.push(acquire_transport_validator_in_flight_permit(&slots, &shutdown)
-                    .expect("acquire permit").expect("capacity available"));
+                permits.push(
+                    acquire_transport_validator_in_flight_permit(&slots, &shutdown)
+                        .expect("acquire permit")
+                        .expect("capacity available"),
+                );
             }
             assert_eq!(*slots.0.lock().expect("slots"), 0);
             drop(permits);
@@ -4140,13 +4642,19 @@ mod validator_serving_summary_property_tests {
     #[test]
     fn batch_serve_rejection_budget_property_stays_bounded_at_zero_and_overflow() {
         for max_batches in 0_usize..=1_024 {
-            let expected = max_batches.saturating_mul(4)
+            let expected = max_batches
+                .saturating_mul(4)
                 .clamp(16, TRANSPORT_BATCH_SERVE_MAX_REJECTIONS);
-            assert_eq!(transport_batch_serve_rejection_budget(max_batches), expected);
+            assert_eq!(
+                transport_batch_serve_rejection_budget(max_batches),
+                expected
+            );
         }
         for max_batches in [usize::MAX / 4, usize::MAX - 1, usize::MAX] {
-            assert_eq!(transport_batch_serve_rejection_budget(max_batches),
-                TRANSPORT_BATCH_SERVE_MAX_REJECTIONS);
+            assert_eq!(
+                transport_batch_serve_rejection_budget(max_batches),
+                TRANSPORT_BATCH_SERVE_MAX_REJECTIONS
+            );
         }
     }
 }
@@ -4286,6 +4794,8 @@ mod certified_send_durability_tests {
         std::fs::create_dir(&staging).expect("create canonical staging");
         std::fs::write(staging.join("batch.json"), b"partial but owned")
             .expect("write canonical staging payload");
+        std::fs::write(staging.join(".job.json.1.2.3.0.tmp"), b"{")
+            .expect("simulate interrupted job write");
 
         assert_eq!(
             cleanup_orphan_certified_send_staging_dirs(&data_dir).expect("clean canonical staging"),
@@ -4337,7 +4847,13 @@ mod certified_send_durability_tests {
         std::fs::create_dir(&unknown).expect("create unknown completed entry");
         let error = prune_completed_durable_certified_send_jobs(&data_dir, 2)
             .expect_err("unknown completed entry must fail closed");
-        assert!(error.contains("index/directory divergence"));
+        // The changed directory is listed again and the entry is refused by its name,
+        // before any comparison with the index.
+        assert!(
+            error.contains("operator-evidence") && error.contains("non-canonical name"),
+            "unexpected refusal: {error}"
+        );
+        assert!(unknown.is_dir(), "the unknown entry must be left in place");
         assert_eq!(
             std::fs::read_dir(&completed_dir)
                 .expect("read completed after fail closed")
@@ -4381,6 +4897,158 @@ mod certified_send_durability_tests {
 
         std::fs::remove_dir_all(root).expect("cleanup completed-retention test");
     }
+
+    #[test]
+    fn certified_send_batch_enqueue_handles_duplicates_partial_failures_and_concurrent_compaction()
+    {
+        let root = unique_certified_send_test_dir("batch-enqueue-concurrent");
+        let data_dir = root.join("node");
+        let mut topology = certified_send_test_topology();
+        for idx in 2..=4 {
+            topology.peers.push(postfiat_network::PeerInfo {
+                node_id: format!("validator-{idx}"),
+                host: "127.0.0.1".to_string(),
+                p2p_port: 26_650 + idx as u16,
+                rpc_port: 27_650 + idx as u16,
+                p2p_address: format!("127.0.0.1:{}", 26_650 + idx),
+            });
+        }
+        let (batch, certificate) = certified_send_test_payloads(&root);
+
+        // 1. Mixed valid targets, duplicate target, and invalid target in one batch.
+        let targets = vec![
+            "validator-1".to_string(),
+            "validator-2".to_string(),
+            "validator-1".to_string(),
+            "validator-99".to_string(),
+            "validator-3".to_string(),
+        ];
+        let results = enqueue_durable_certified_send_jobs_batch(
+            &data_dir,
+            &topology,
+            "validator-0",
+            &targets,
+            "transparent",
+            1,
+            "cert-1",
+            &format!("{:096x}", 1),
+            &format!("{:096x}", 101),
+            &batch,
+            &certificate,
+            1_000,
+            1,
+            10,
+        );
+        assert_eq!(results.len(), 5);
+        let v1_first = results[0].1.as_ref().expect("validator-1 ok").clone();
+        let v2 = results[1].1.as_ref().expect("validator-2 ok").clone();
+        let v1_dup = results[2].1.as_ref().expect("validator-1 dup ok").clone();
+        assert_eq!(
+            v1_first, v1_dup,
+            "duplicate target must resolve to the same job"
+        );
+        assert!(results[3].1.is_err(), "unknown peer must fail individually");
+        let v3 = results[4].1.as_ref().expect("validator-3 ok").clone();
+        for job_file in [&v1_first, &v2, &v3] {
+            let job = read_durable_certified_send_job(job_file).expect("read batch job");
+            validate_durable_certified_send_payloads(job_file, &job).expect("validate batch job");
+        }
+
+        // Mark height-1 jobs complete so compaction has active work to do concurrently.
+        for job_file in [&v1_first, &v2, &v3] {
+            complete_certified_send_test_job(job_file);
+        }
+
+        // 2. Concurrent compaction + parallel batch enqueues across multiple heights
+        //    must NEVER delete an in-flight staging directory or fail on moved jobs.
+        let batch_targets = vec![
+            "validator-1".to_string(),
+            "validator-2".to_string(),
+            "validator-3".to_string(),
+            "validator-4".to_string(),
+        ];
+        std::thread::scope(|scope| {
+            let compact_dir = data_dir.clone();
+            let compactor = scope.spawn(move || {
+                for _ in 0..8 {
+                    compact_completed_with_index(&compact_dir)
+                        .expect("concurrent compaction must succeed");
+                }
+            });
+            for height in 2..=6 {
+                let res = enqueue_durable_certified_send_jobs_batch(
+                    &data_dir,
+                    &topology,
+                    "validator-0",
+                    &batch_targets,
+                    "transparent",
+                    height,
+                    &format!("cert-{height}"),
+                    &format!("{:096x}", height),
+                    &format!("{:096x}", height + 100),
+                    &batch,
+                    &certificate,
+                    1_000,
+                    1,
+                    10,
+                );
+                for (target, outcome) in res {
+                    let job_file = outcome.unwrap_or_else(|err| {
+                        panic!("height {height} target {target} failed under concurrent compaction: {err}")
+                    });
+                    complete_certified_send_test_job(&job_file);
+                }
+            }
+            compactor.join().expect("compactor thread");
+        });
+        assert_eq!(
+            cleanup_orphan_certified_send_staging_dirs(&data_dir).expect("post-race cleanup"),
+            0
+        );
+
+        // 3. Outbox capacity bound enforced deterministically across multiple new
+        //    jobs in a single batch (first 2 targets succeed, remaining fail).
+        let cap_dir = root.join("node-cap");
+        set_certified_delivery_bounds_for_test(None, Some(2));
+        let cap_results = enqueue_durable_certified_send_jobs_batch(
+            &cap_dir,
+            &topology,
+            "validator-0",
+            &batch_targets,
+            "transparent",
+            10,
+            "cert-10",
+            &format!("{:096x}", 10),
+            &format!("{:096x}", 110),
+            &batch,
+            &certificate,
+            1_000,
+            1,
+            10,
+        );
+        set_certified_delivery_bounds_for_test(None, None);
+        assert_eq!(cap_results.len(), 4);
+        assert!(cap_results[0].1.is_ok(), "first job fits capacity");
+        assert!(cap_results[1].1.is_ok(), "second job fits capacity");
+        assert!(
+            cap_results[2]
+                .1
+                .as_ref()
+                .is_err_and(|err| err.contains("bounded capacity 2")),
+            "third job must hit capacity bound: {:?}",
+            cap_results[2]
+        );
+        assert!(
+            cap_results[3]
+                .1
+                .as_ref()
+                .is_err_and(|err| err.contains("bounded capacity 2")),
+            "fourth job must hit capacity bound: {:?}",
+            cap_results[3]
+        );
+
+        std::fs::remove_dir_all(root).expect("cleanup batch-enqueue-concurrent test");
+    }
 }
 
 #[cfg(test)]
@@ -4389,10 +5057,23 @@ mod certified_send_deferred_report_tests {
 
     #[test]
     fn deferred_send_reports_are_disposable_and_other_names_are_not() {
-        for name in ["batch.json", "certificate.json", "job.json", "validator-1.send.json", "validator-5.send.err"] {
+        for name in [
+            "batch.json",
+            "certificate.json",
+            "job.json",
+            "validator-1.send.json",
+            "validator-5.send.err",
+        ] {
             assert!(canonical(name), "{name}");
         }
-        for name in [".send.json", "../x.send.json", "a/b.send.err", "validator-1.send.json.bak", "notes.txt", "validator 1.send.json"] {
+        for name in [
+            ".send.json",
+            "../x.send.json",
+            "a/b.send.err",
+            "validator-1.send.json.bak",
+            "notes.txt",
+            "validator 1.send.json",
+        ] {
             assert!(!canonical(name), "{name}");
         }
     }

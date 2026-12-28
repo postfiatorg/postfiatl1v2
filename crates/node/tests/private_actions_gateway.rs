@@ -8,9 +8,12 @@
 //! finality, and the gateway's refusals. Skipped when Node.js or the proxy's
 //! npm dependencies are absent.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -82,23 +85,7 @@ fn proxy_available() -> bool {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local address")
-        .port()
-}
-
-fn free_base_port() -> u16 {
-    for base in (41_000u16..60_000).step_by(16) {
-        let listeners: Vec<_> = (0..4)
-            .map_while(|offset| TcpListener::bind(("127.0.0.1", base + offset)).ok())
-            .collect();
-        if listeners.len() == 4 {
-            return base;
-        }
-    }
-    panic!("no contiguous local port range available");
+    ports::free_base_port(1)
 }
 
 fn wait_for_file(path: &Path, timeout: Duration) {
@@ -171,6 +158,8 @@ fn asset_operation(
     })
     .unwrap_or_else(|error| panic!("quote {label}: {error}"));
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
         protocol_version: quote.protocol_version,
@@ -587,7 +576,7 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
             protocol_version: genesis.protocol_version,
         },
         VALIDATORS as u32,
-        free_base_port(),
+        ports::free_base_port(2 * VALIDATORS as u16),
     )
     .expect("two-validator topology");
     let rpc_ports: Vec<u16> = topology.peers.iter().map(|peer| peer.rpc_port).collect();
@@ -1027,16 +1016,32 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         ("note seed", byte_forms(&note_seed)),
         ("note seed", byte_forms(&tampered_seed)),
     ];
-    for note in ["note.json", "tampered-note.json"] {
+    assert_eq!(
+        genesis.orchard_ingress_binding_v1_activation_height,
+        Some(1)
+    );
+    for (note, action) in [
+        ("note.json", &action_json),
+        ("tampered-note.json", &tampered_json),
+    ] {
         let opening: Value =
             serde_json::from_slice(&fs::read(harness.root.join(note)).expect("note"))
                 .expect("note json");
-        for field in ["rho", "psi", "rcm"] {
-            let value = opening["note"][field]
-                .as_str()
-                .expect("opening field")
-                .to_string();
-            secrets.push(("note opening field", hex_forms(&value)));
+        // Verified ingress publishes exactly these inputs to recompute the
+        // commitment. The diversifier, seeds and wallet keys stay private.
+        let ingress: Value = serde_json::from_str(action).expect("ingress action");
+        assert_eq!(ingress["kind"], "asset_orchard_ingress_v2");
+        let public = ingress["commitment_opening"]
+            .as_object()
+            .expect("verified opening");
+        let fields = ["g_d", "pk_d", "rho", "psi", "rcm"];
+        assert_eq!(public.len(), fields.len());
+        for field in fields {
+            let expected = opening["note"][field].as_str().expect("opening field");
+            assert!(
+                !expected.is_empty() && public.get(field).and_then(Value::as_str) == Some(expected),
+                "incorrect public commitment field {field} (values redacted)"
+            );
         }
         for field in ["nk", "rivk", "spend_auth_signing_key", "rseed"] {
             let value = opening[field]
@@ -1109,16 +1114,21 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         "condition: scanner positive control; observed: {planted_classes:?}; expected: all three planted classes found"
     );
     let mut findings = Vec::new();
-    for file in &scanned {
-        let Ok(bytes) = fs::read(file) else { continue };
+    let mut scan = |source: &str, bytes: &[u8]| {
         for (class, forms) in &secrets {
             if forms
                 .iter()
-                .any(|form| !form.is_empty() && contains(&bytes, form))
+                .any(|form| !form.is_empty() && contains(bytes, form))
             {
-                findings.push(format!("{}: {class}", file.display()));
+                findings.push(format!("{source}: {class}"));
             }
         }
+    };
+    scan("submitted ingress", action_json.as_bytes());
+    scan("tampered ingress", tampered_json.as_bytes());
+    for file in &scanned {
+        let Ok(bytes) = fs::read(file) else { continue };
+        scan(&file.to_string_lossy(), &bytes);
     }
     findings.sort();
     findings.dedup();
@@ -1583,7 +1593,7 @@ fn pq_gateway_and_legacy_routes_follow_validator_activation() {
                 genesis_hash: genesis_hash(&genesis),
                 protocol_version: genesis.protocol_version,
             };
-            let topology = local_topology(net, 6, free_base_port()).unwrap();
+            let topology = local_topology(net, 6, ports::free_base_port(2 * 6)).unwrap();
             let path = dir.join("topology.json");
             fs::write(&path, serde_json::to_vec(&topology).unwrap()).unwrap();
             let port = free_port();

@@ -1,0 +1,481 @@
+# FastPay
+
+## 1. What it does
+
+**A payment is settled when five of six validators say they have carried it out. No block is needed for that.** Alice signs an order for one of her coins. Once five signed receipts are there, nobody can take the payment back, and Bob can spend the coin at once. A block takes the payment in afterwards, for the record and for every node that was not asked.
+
+**The way of a payment**
+
+| Step | What happens | Rules |
+| --- | --- | --- |
+| 1. Order | The owner signs which coins go to whom, and sends the order to all validators | FPAY-1 to 5 |
+| 2. Vote | Each validator checks the order, locks the coins for it and signs a vote | FPAY-6 to 8 |
+| 3. Certificate | Five votes make a certificate. Each validator that receives it carries the payment out and signs a receipt | FPAY-9 to 14 |
+| 4. Settled | Five receipts settle the payment | FPAY-15 to 18 |
+| 5. Block | A block takes the certificate in. Once a day an epoch ends, and all locks fall | FPAY-19 to 29 |
+
+**Words used throughout**
+
+| Word | Meaning |
+| --- | --- |
+| Committee | The validators that vote on orders and on blocks in one epoch |
+| Quorum, q | Enough members to decide: five of six |
+| Epoch | About one day with a fixed committee and fixed settings |
+| Coin | An amount of PFT with one owner. It is spent as a whole |
+| Certificate | An order with the votes of q members |
+| Receipt | The signed word of one validator that it has carried a certificate out |
+| Hand-in list | The certificates that a validator has carried out and that no block holds yet |
+| Ledger, working state | The ledger is what the blocks say. The working state is the ledger plus the validator's hand-in list |
+| Ready, End | The signed words with which members begin and finish the end of an epoch |
+
+This is the protocol of two papers, applied to coins that have one owner:
+
+- **FP**: [FastPay: High-Performance Byzantine Fault Tolerant Settlement](https://arxiv.org/abs/2003.11506). Votes, certificates, deposits and exits.
+- **SL**: [Sui Lutris: A Blockchain Combining Broadcast and Consensus](https://arxiv.org/abs/2310.18042v5), version 5. Coins with versions, receipts, the hand-in to consensus and the end of an epoch.
+
+What the papers leave open is done as Sui did it while it ran this protocol, at release `mainnet-v1.49.2`. Part 10 names the place for each rule. "SL 4.1" is a section of a paper, "part 5" a part of this document.
+
+**Speed.** Validators sign with ML-DSA-87, a signature kind that also resists quantum computers. Such signatures are large and cannot be combined into one, so the certificate of an ordinary payment has about 28,000 bytes. A block of 2,000,000 bytes holds at most 71 of them. Short peaks can be faster than the blocks. The lasting speed cannot.
+
+**Status.** Most of the code is still to be written. The rules take effect together at one block height (part 8).
+
+- *Proved in Lean, about the protocol and not about code:* no coin has two certificates in an epoch, no coin is spent twice, a settled payment survives the end of an epoch, a changed key makes no second certificate, and no money is made or lost. Part 10 has the names.
+- *Also proved:* every carried-out certificate gets into a block, and a closing epoch ends.
+- *Not proved:* that the Ready words come, how many blocks a closing takes, and the numbers for V and for the limits of a block.
+- *Assumed:* A1 to A4 below.
+
+| Question | Answer |
+| --- | --- |
+| Which money? | PFT only. An asset that its issuer can freeze or take back has two masters, and it moves in ordinary blocks. |
+| What does the user wait for? | Two round trips to the validators. |
+| What if a user signs two orders for one coin? | At most one of them can get a certificate. If neither does, the coin is free again in the next epoch. |
+| What if the network is slow or full? | Payments wait. They are never paid twice, and a settled one is never lost. |
+
+## 2. Model and assumptions
+
+There are n validators and at most f of them are faulty, with n ≥ 3f + 1. A faulty validator may lie, stay silent or vote twice. The quorum is `q = floor(2n/3) + 1`. This chain has n = 6, f = 1 and q = 5.
+
+Two groups of five out of six share at least four members, and at least three of those are honest. Every safety argument below uses this.
+
+- **A1, faults.** At most f members of a committee are faulty in one epoch. A validator that has lost part of its stored state counts as faulty until the next epoch begins. Honest members of past committees never give away their old keys (SL 5).
+- **A2, memory.** An honest validator writes a lock to disk before it votes, and a certificate before it answers.
+- **A3, cryptography.** Signatures cannot be forged, and digests do not collide.
+- **A4, consensus.** All honest validators see the same blocks. The right to propose a block passes around the validators, and blocks proposed by honest ones keep being committed. Messages between honest validators arrive in the end.
+
+Safety needs A1 to A3 and agreement on blocks. Progress needs all of A4 (SL 2.1, 2.2, 5).
+
+## 3. Orders and coins
+
+A **coin** has an ID, a version, an owning account and a value. It stores the address of the account, not a key, and the amount that was paid for its place in the ledger (FPAY-14). A **reference** is the pair of ID and version. The ledger holds each unspent coin once.
+
+**FPAY-1. The order.** An order names
+
+- the chain, the paying account, and the number of the account's key that signs,
+- the last epoch in which it may be voted,
+- 1 to 64 coin references without repeats,
+- for a payment, 1 to 8 outputs, each with an account and a value; for an exit, one account to credit and at most one output for the change,
+- the fee and up to 4 memos with together at most 512 bytes of content.
+
+The owner's signature covers all of it.
+
+**FPAY-2. Coin IDs.** The ID of a new coin is the first 32 bytes of `SHA3-384("postfiat.fastpay.coin.v2" || 00 || order digest || position)`. The position of the output is a big-endian u64, starting at 0. For a deposit the tag is `postfiat.fastpay.deposit-coin.v2`, the digest is that of the deposit, and the position is 0. A new coin always has version 1. The field stays because coins from before the start have other versions.
+
+*Why:* everybody can compute ID and version from the order alone. IDs never come back, because an order spends its coins and a deposit uses up a sequence number of its account.
+
+**FPAY-3. Sums.** Let `p` be the amount paid for the place of a coin and `give(p)` the part that comes back. Then an order must satisfy
+
+```text
+value of the coins spent + sum of give(p) over them
+  = outputs + amount credited + fee + sum of p over the new coins
+```
+
+All values are whole atoms, and the arithmetic is checked. Every output is above zero, and so is the amount credited by an exit. All coins are PFT. 1 PFT is 1,000,000 atoms.
+
+**FPAY-4. The fee.** The smallest fee is
+
+```text
+units = 25 + ceil(B / 512) + 16 × q + number of coins spent + 128 if the owner signs with SLH-DSA
+fee  ≥ units × reference price of the epoch
+```
+
+`B` is the size in bytes of the certificate for this order with exactly q votes (Appendix A). The kind of the owner's key fixes the length of the owner's signature, so everybody computes the same B before the first vote exists. The fee is burned.
+
+The **reference price** is an amount in atoms for each unit, fixed for an epoch. Each member quotes the lowest price at which it is willing to work, in its Ready word (FPAY-24). At the handover the quotes are sorted from high to low, and the one at place n − q + 1 becomes the price. For six members this is the second highest. Governance sets the price of epoch 1. Each member of the next committee counts with exactly one quote:
+
+| Member | Its quote |
+| --- | --- |
+| It has a Ready word for this very committee in the ledger | The one in that word |
+| It has none, but it is in the running committee and has named a quote in a Ready word that came into force at or since it last joined | The last such quote |
+| Everybody else, also one that was away and comes back | The running price |
+
+The ledger keeps each member's last quote from a Ready word that came into force, beside the committee. A running price that only stood in for a missing quote is never kept as one.
+
+*Why:* the fee pays for the work and for the room in blocks. The 128 units are what this chain already adds for an SLH-DSA signature in an ordinary transaction. The limit for signature work counts the same number (FPAY-20), so filling blocks with such orders costs nearly as much as filling them with ordinary ones. A quorum is willing to work at the price, and one member alone cannot push it up. Members earn nothing from it, because fees are burned. They still have a reason to quote well: they carry the cost of the load, and a price that is too low fills their blocks.
+
+**FPAY-5. Only a certificate spends a coin.** Within an epoch a coin leaves the ledger only through a certificate (SL 3.3).
+
+There is one operation of another kind. An account's root key can take back a coin that no present key of the account can spend, because its kind of key was retired. That operation may stand in any block, but it only records the wish. It takes effect at the next handover (FPAY-27), and only if the coin is then still unspent. The account is credited with the coin's value and `give(p)`, as after an exit.
+
+*Why:* an operation that took a coin directly in a block would pass by the locks. A certificate for the same coin could exist, and validators could already have answered with receipts.
+
+## 4. The life of a payment
+
+### 4.1 The vote
+
+**FPAY-6. Checks before a vote.** The wallet sends the signed order to all validators. A validator votes only when all checks hold:
+
+1. The chain fields are ours, and the running epoch is not later than the last epoch named in the order.
+2. The epoch is open (FPAY-19).
+3. Every coin is unspent at the named version in the validator's working state (FPAY-12). All of them belong to the paying account.
+4. The order names the account's present key, as the validator's ledger shows it. The kind of this key is accepted in this epoch, and the key signed.
+5. Sums and fee are right.
+
+If a coin or the key number is not known yet, the answer is "missing" with its name. That is no refusal for good (FPAY-11). An order that this validator has already carried out gets the receipt instead of a vote.
+
+**FPAY-7. One lock per coin.** For every coin the validator stores the entry `(epoch, coin ID, version) → order digest`. If an entry exists with another digest, the whole order is refused. The coins of an order are taken in the order of their IDs by one writer at a time, and their entries are written together or not at all. They are on disk before the vote leaves. The same order asked again gets the same vote.
+
+**FPAY-8. What a vote says.** The vote signs the order digest, the epoch and the root of the committee (Appendix A). The wallet of this chain sets the order's last epoch to the running one.
+
+*Why:* the epoch stands in the vote because the validator knows which epoch is running, and the owner may not. With the last epoch set, nobody can bring back an old half-voted order later.
+
+### 4.2 The certificate
+
+**FPAY-9. The certificate.** A certificate is the signed order with valid votes of **exactly q** different members of the committee, sorted by member, all for the same epoch and committee root. A wallet that has more votes leaves the rest out. Two certificates with different votes for one order are the same payment. Anybody may collect the votes and deliver the certificate.
+
+*Why no coin has two certificates in one epoch* (proved in Lean: `no_two_certificates`): suppose there were two, for different orders. Each has five votes, so at least four validators voted for both, and at most one of them is faulty. An honest validator would have voted for two orders on one coin, which FPAY-7 forbids (FP lemma A.1, SL lemma 3).
+
+### 4.3 Carrying it out
+
+**FPAY-10. Checks on a certificate.** The checks are always the same, for a certificate from a user and for one in a block. They cover the chain fields, that the certificate's epoch is the running one and not later than the last epoch in the order, that its committee root is that of the running committee, all votes, the owner's signature, the coins, the sums and the fee. Nothing is left out, also if the validator has carried out the same order before. Only the state differs in which coins and key are looked up: for a user the validator's working state, for a block the ledger and the certificates before it in the same block (FPAY-20). The owner's key is the one whose number stands in the order, and it must be allowed in this epoch, with its kind (FPAY-30).
+
+*Why:* a certificate with a wrong content is refused even if more than f members were faulty (SL 5.2). And all validators judge a block alike, whatever each has carried out itself (proved: `all_judge_alike`).
+
+**FPAY-11. What a user gets for a certificate.** The validator goes through these cases in this order:
+
+| Case | Answer |
+| --- | --- |
+| 1. It has carried out this order in the running epoch | Its receipt, also under load and while the epoch closes. It keeps its receipts until the epoch ends |
+| 2. A block holds this order | The height of that block |
+| 3. The certificate is from an earlier epoch and in no block | "epoch over" |
+| 4. Otherwise | It checks the certificate (FPAY-10) and carries it out (FPAY-12), or gives one of the answers below |
+
+A valid certificate stays good until the epoch closes. There are four answers with which a validator does not take it:
+
+| Answer | Reason | What the wallet does |
+| --- | --- | --- |
+| "missing" | A coin or key is not known yet. The validator keeps nothing | For a coin, it delivers the earlier certificate, then this one again. If a block already holds the earlier one, or for a key, it asks again once the validator has that block |
+| "try again later" | The validator holds too much that is in no block (FPAY-13) | Delivers it again |
+| "closing" | The epoch is ending (FPAY-25) | Waits for the next epoch and looks in the ledger |
+| "epoch over" | The certificate is from an earlier epoch (FPAY-28) | Signs a new order if the ledger does not show the payment |
+
+None of them touches a settled payment. A block may still hold the certificate while the epoch closes.
+
+**FPAY-12. Write, carry out, answer.** In this order, the validator
+
+1. writes the certificate to disk, on its **hand-in list**,
+2. spends the coins and creates the new ones in its **working state**,
+3. signs and returns the receipt.
+
+The **receipt** signs the order digest, the epoch, the committee root and the digest of the result, which lists the coins spent, the coins created, any amount to credit and the fee. An exit credits its account when a block holds it, not in the working state.
+
+*Why step 1 comes first:* a receipt is a promise that the validator will bring this certificate into a block, and part 5 rests on that promise (SL theorem 2).
+
+**FPAY-13. Load.** While a validator has V certificates or more on its hand-in list,
+
+- it checks a new order and writes the lock, but holds back the vote and answers "try again later",
+- it takes no new certificate from a user or another validator and answers "try again later". It has not carried it out and gives no receipt.
+
+After ten seconds the wallet asks again with the same order or certificate. V is the same for all validators and is fixed for an epoch. It is ten times the number of largest certificates that fit into one block (FPAY-20), which is 10 × 30 = 300. The factor ten is provisional until it is measured (part 11).
+
+*Why the lock is written all the same:* some validators may already have locked the coin for this order. A different order could otherwise take the lock at the others, and neither would get a certificate.
+
+*Why there is a limit:* somebody can collect certificates and deliver them all at once. No validator takes more than V. So at the end of an epoch the hand-in lists of the honest validators hold at most V each, and the closing takes a limited number of blocks. Whoever wants to keep the lists full has to pay for every place that a block frees.
+
+**FPAY-14. The storage price.** There is no limit on the number of coins. Whoever makes a coin pays for its place, and most of that comes back when the coin is spent.
+
+- The amount for a new coin is `p = 88 × storage price of the epoch`. A coin has 88 bytes: ID (32), version (8), account (32), value (8) and `p` (8). The coin remembers `p`.
+- When the coin is spent, the order gets back `give(p) = floor((9,900 × p + 5,000) / 10,000)`, which is 99 percent, rounded.
+- The ledger keeps a **storage fund**. Every `p` goes in and every `give(p)` comes out. The rest stays in the fund for good and is not burned.
+
+Governance sets the price from the measured cost of keeping a coin (part 11). Coins from before the start have `p = 0` and give nothing back.
+
+*Why:* `give(p)` is never more than `p`, so the fund always covers what it owes (proved: `fund_covers`).
+
+### 4.4 Settled
+
+**FPAY-15. When a payment is settled.** A payment is settled when q different members of the committee have signed receipts with the same order digest, epoch, root and result digest. It is also settled when a committed block holds its certificate, however many receipts the wallet has. From then on it is final (SL 2.3). The receiver's wallet may show it as paid.
+
+**FPAY-16. The wallet checks for itself.** The wallet verifies votes and receipts itself, and knows the committee without trusting the server that connects it. It is delivered with the committee of one epoch. Each handover block (FPAY-27) names the new committee and carries the signatures of a quorum of the old one, so the wallet follows the handovers one by one.
+
+*Why:* a server between wallet and validators can then delay a message, but it cannot make a payment look settled.
+
+**FPAY-17. A received coin can be spent at once.** A coin created by a carried-out certificate can be spent on the validators that hold it, before any block (FP proposition 5.4, SL 2.3). A wallet gives a validator that lags behind the earlier certificates it is missing. The receiver learns of the coin by asking the validators (FPAY-34), or the sender hands the certificate over directly.
+
+*Why this always works:* at least four honest voters of every certificate have carried out the certificates before it, so the wallet can find them (SL lemma 10).
+
+**FPAY-18. One order per coin.** The wallet saves the signed order before it sends it. After an interruption it sends the same order again. While the epoch of the first order runs, it never signs a second one for the same coin. A key needs **one list** of open orders. Devices that share a key share this list, and without it a wallet does not sign. A wallet that has lost its list gets its own signed orders back from the validators (FPAY-34). When the epoch has ended, it first looks whether the ledger shows the payment. If not, it signs a new order for the new epoch.
+
+*Why:* without one list, two devices can sign different orders for the same coin. Then perhaps neither gets a certificate, and the coin waits for the end of the epoch. Nothing is lost, and nobody else is harmed.
+
+## 5. From the certificate into a block
+
+A block is the lasting record. Every node can replay it without having seen a vote or a receipt.
+
+**FPAY-19. States of an epoch.** The ledger holds the number of the epoch, its state (**open** or **closing**), the block time at which it began, the running committee, the previous one and the next one with its settings.
+
+**FPAY-20. What a block may hold.** A block holds, in this order, Ready and End words (FPAY-24), certificates of the running epoch, and other transactions. It is applied in this order, also while the epoch closes. Every validator checks the block before it signs, and signs only if
+
+1. every certificate passes FPAY-10,
+2. every coin a certificate spends is unspent in the ledger or is made earlier in the same list, and is spent only once in the list,
+3. all entries together have at most **2,000,000 bytes**, and
+4. all entries together need at most **4,096 units of signature work**. An ML-DSA signature counts 1 and an SLH-DSA signature 128.
+
+Both limits are settings of the epoch and part of the committee root. They may never be so small that the largest certificate does not fit into an empty block. Certificates count with their bytes from Appendix A, and so do Ready and End words, with the place of the member and the signature. Every other transaction, also a deposit, counts with its bytes in the compact JSON form from which the block's batch ID is computed, never with the bytes in which it arrived. All checks use the block and the ledger, and none uses a validator's working state, its receipts or its hand-in list. An order that already stands in a block cannot come again, because its coins are gone.
+
+**What is kept for good.** The signatures on the block cover, for each certificate, one digest of the order with the owner's signature and one digest of the rest with the votes (Appendix A). Once the block is final, a validator may delete the votes. Order and owner's signature stay for good. Whoever replays an old block checks everything of FPAY-10 except the votes. For these it relies on the quorum that signed the block.
+
+*Why:* honest members sign a block only after they have checked the votes, so the block proves them. The votes are four fifths of a certificate, and nobody has to store them for ever.
+
+**FPAY-21. No block is refused for a missing payment.** A validator that holds a certificate the block does not contain votes for the block all the same. The certificate waits for a later block.
+
+*Why:* leaving something out cannot undo a payment, because a block cannot hold a contradicting certificate. There is none.
+
+**FPAY-22. Handing in.** Every validator keeps each certificate it has carried out on its hand-in list until a committed block holds it. After a restart it reads the list back from disk. When its turn to propose comes, it fills the block like this:
+
+1. **Ready and End words** that are valid now (FPAY-24).
+2. Then comes **one queue** for certificates and all other transactions, in the order in which they reached this validator. A new entry always goes to the end. The order survives a restart.
+3. **While the epoch is closing,** it takes all certificates in the queue before any other transaction.
+4. The proposer goes on until the next entry would pass a limit of FPAY-20. That entry stays at the front for its next block.
+5. An entry that cannot stand in this block yet is passed over and keeps its place. This is so for a transaction whose predecessor is missing, and for one of another kind than this block holds. The first other transaction that can stand fixes the kind. An entry leaves the queue when a committed block holds it or when it can never become valid. An entry that would not fit into an empty block is refused at the door.
+
+A higher fee does not move an entry forward. Validators also send each other the certificates on their lists. The receiver treats them like certificates from a user. When a committed block arrives, a validator applies it to the ledger, strikes its certificates from the list and rebuilds the working state on top.
+
+*Why every carried-out certificate gets in:* take a certificate c that one honest validator has carried out. A finite number of entries stand before it. Later, only Ready and End words can come before it. Each member has at most one of each for one root, and the root changes only by a governance decision or when a signature kind is retired. So their number is limited as long as only finitely many such changes fall into the wait. The certificates c depends on are before it or already in a block, because this validator carried them out first. So whenever a block of this validator is committed, either c is in it or at least one entry before c has gone. By A4 its turn keeps coming. One honest holder is enough. Other transactions get in by the same argument, if the validator's turns also keep coming while an epoch is open. Only a limited number of certificates can pass them during a closing. (Proved: `carried_out_gets_in`, `other_gets_in`.)
+
+## 6. The epoch and its end
+
+An epoch lasts one day. Its end frees coins that are stuck between two orders, lets the committee change and lets validators forget old locks. FP has no such end and leaves a doubly signed coin locked for ever. This chain follows SL.
+
+**FPAY-23. Fixed within an epoch.** The members of the committee and their keys, the fee rules, the storage price, the load limit, the limits of a block and the accepted signature kinds stay the same for the whole epoch. A governance decision about any of them is recorded when it is made and takes effect at a handover (SL 4.2). This also holds for removing a validator: until the handover it counts among the f faulty ones.
+
+**A signature kind that is retired at some height.** When a block reaches that height while the epoch is open, the kind goes from the settings of the next epoch. This counts at the end of the block, after its words, like a decision among its other transactions. So the root of the next committee changes, and Ready words for the old root no longer count. If the epoch is already closing, or the words of this very block close it, the change waits for the handover after the next. If the handover block itself reaches the height, the kind goes from the settings of the epoch after the one that it opens. From that height on, no decision can name settings that accept this kind. Accounts with a newer kind of key go on.
+
+**FPAY-24. Ready.** The day ends with the first block whose time is at least 86,400,000 ms after the beginning of the epoch.
+
+1. From then on each member of the next committee signs a **Ready** word once it holds the full ledger. The next committee may have the same members. The word names the root of the next committee and the member's price quote (FPAY-4).
+2. With Ready words from a quorum of the next committee in blocks, the ledger state becomes *closing*. If a new member is not ready, the running epoch simply goes on.
+3. Until then a later governance decision replaces the next committee or its settings. What counts is always the words in the ledger for the root that is the next one now, whenever they came. If a decision brings back an earlier root, its old words count again. After that nothing about the next epoch changes. Later decisions wait for the handover after it, also those among the other transactions of the same block.
+
+**How the two words get into a block.** Ready and End are transactions without a fee. A member signs its word and sends it to all running validators, also if it cannot propose yet itself. Each proposer puts the words it has at the front of its block (FPAY-22). Which words a block may hold depends only on the state at the **start** of the block:
+
+| Word | Valid if at the start of the block |
+| --- | --- |
+| Ready | the epoch is open, an earlier block has ended the day, and the word names the next epoch and the root of the next committee |
+| End | the epoch is closing, fewer than q End words of the running committee are in the ledger, and the word names the running epoch and the root of the running committee |
+
+In both cases a member of that committee must have signed the word, and neither the ledger nor this block may hold another word of the same kind from this member for the same root. A block with any other word is invalid. A proposer knows the state at the start and leaves such words out. So an early word never gets into the ledger and does not block a later one of the same member.
+
+**More words than needed do no harm.** All Ready words of the block that completes the quorum are valid, and their quotes count. The state is *closing* for every block after it. All End words of block H (FPAY-27) are valid too.
+
+*Why they come first:* payments wait while an epoch closes, so nobody may lengthen the closing by filling the queue. The words cannot fill blocks themselves, because each member has only one of each.
+
+**FPAY-25. Closing.** A validator that has committed the block with the last needed Ready gives no more votes and takes no more certificates, neither from users nor from other validators. It answers "closing". It still answers questions and gives receipts it has already signed, and it proposes and applies blocks. The certificates still open are on the lists of the validators that carried them out, and each hands in its own, before all other transactions (FPAY-22).
+
+**FPAY-26. "All mine are in."** This word is possible only while the epoch is closing and the validator has stopped under FPAY-25. When a committed block holds every certificate on a validator's hand-in list, the validator writes the word **End** to disk, signs it and sends it out. It says that everything this validator has carried out in this epoch is in the ledger. After that word it carries out certificates of this epoch only from blocks.
+
+**FPAY-27. Handover.** Let H be the block that brings the number of End words of the running committee to q. All certificates in H still count. Block H + 1 is the handover block. It records the next epoch number, the next committee and the state *open*, and it carries out the recorded wishes of FPAY-5. It holds no words, no certificates and no other transactions, so nobody has to ask which epoch they belong to. The old committee signs H + 1, the new one signs from H + 2 on. The first votes of the new epoch are given after H + 1 is committed.
+
+**FPAY-28. A clean start.** When a validator commits H + 1 it
+
+- takes back every carried-out certificate that is in no block, by dropping its working state and starting again from the ledger,
+- deletes the locks and the hand-in list of the old epoch.
+
+Both happen in one write to disk together with the block, before its first vote in the new epoch. A crash leaves either everything or nothing of it. A certificate of an earlier epoch has no effect from then on, at the vote, at delivery or in a block.
+
+**A settled payment survives the end** (proved: `settled_survives`). Five validators signed its receipts, so at least four honest ones had it on their hand-in lists. Five validators gave the End word. The two groups share at least three honest members, and each of them gave its End word only after a block held the payment. So the payment is in the ledger at H (SL theorem 2, lemma 15). What FPAY-28 takes back was never settled (`takes_back_only_unsettled`).
+
+**A stuck coin comes free** (`locks_fall`). After H + 1 no lock is left. The coin is still in the ledger, and its owner signs one new order for it (SL theorem 6).
+
+**The end does come, and soon.** Once a quorum has stopped voting, no new certificate can arise. Each honest validator has at most V certificates to hand in. If all have the same ones, 300 of the ordinary kind need 5 blocks. In the worst case the five honest lists have nothing in common. That makes 1,500 certificates, and each list needs 5 blocks of its own validator. That is 25 blocks, or 50 if all are of the largest kind. Turns of a faulty proposer come on top. Then five End words follow, at the front of the next blocks. A validator that lags and does not know yet that the epoch is closing does no harm: together with one faulty validator it is far from five votes or five receipts.
+
+**FPAY-29. A validator that lost its memory** gives no votes, receipts or End words before the next handover. It may have forgotten a lock. Meanwhile it follows the blocks. With six validators the chain can bear one such validator, and then no other fault.
+
+## 7. Keys, deposits and exits
+
+**FPAY-30. Changing the owner's key.** Accounts on this chain can change their key, in a block. The change gives the new key the next number. For each key the ledger notes the epoch in which it became the present one and the epoch in which it was replaced.
+
+- **At a vote** only the present key counts, as the validator's ledger shows it.
+- **In a certificate of epoch e** a key counts if it was the present key at some moment of epoch e, that is, if it began in e or before and was replaced in e or later, or not at all. An older key is refused by every check, also when a block is replayed.
+- **In both cases** the kind of the key must be on the list of accepted kinds in the settings of that epoch.
+
+*Why:* a certificate made under the old key stays valid until its epoch ends, so no settled payment is lost. A key from an earlier epoch can never authorise anything again, whatever the voters did. Validators may see the change at different moments. That is harmless for safety, because the lock is on the coin and not on the key (proved: `key_change_makes_no_second_certificate`, `replaced_key_is_dead`). The papers assume that an owner's key never changes.
+
+An order that had some votes under the old key when the change came may never reach five. Its coin is free after the epoch. A wallet that changes a key on purpose therefore finishes its open orders first. A thief can use a stolen key until enough validators have committed the change.
+
+**FPAY-31. Deposit.** A signed account transaction in a block takes the amount, the fee and the storage amount `p` from the account and creates one coin of that amount for the same account. The amount is above zero. The deposit names `p`, and the block refuses it if that is not the amount of the running epoch. It also names the last block height at which it may stand in a block. The account's present key signs the deposit, and its kind must be accepted in this epoch. If the guard of the account is switched on, its root key signs the same bytes as well, as today. A validator can vote on the coin once it has committed the block. The smallest fee, in atoms, is
+
+```text
+max(22, ceil(B / 512) + price of each signature + 10)
+```
+
+`B` is the size in bytes of the deposit with its signatures (Appendix A). An ML-DSA-87 signature costs 10 and an SLH-DSA signature 128. These are the numbers of the [fee schedule](fee-schedule-v1.md). It takes 129 for the two signatures of a guarded account. Here it is the sum, 138, so one rule fits all kinds of keys. For the limit of a block, a deposit counts like every other transaction (FPAY-20). In the compact JSON of the block, the signed deposit is **one string**: the base64 of its bytes from Appendix A with its signatures, in the standard alphabet with padding (RFC 4648, section 4). A reader refuses any other way to write the same bytes.
+
+**FPAY-32. Exit.** An exit is an order whose receiver is an account balance (FP 4.3). It gets votes, a certificate and receipts like any payment. The block that holds the certificate credits the account, in the same step that spends the coins. The money is settled with five receipts and can be used from the account after that block. The spent coin is the proof that the exit was used, so no list of redeemed numbers is needed.
+
+**Never more out than in** (proved: `never_more_out_than_in`). At every height the sum of all coins plus the storage fund equals what deposits brought in, storage amounts included, minus what exits and recoveries by the root key credited, minus the burned fees of orders (FP theorem 5.1).
+
+## 8. Start, and questions to validators
+
+**FPAY-33. Start.** Governance names a height C and the settings of epoch 1 (Appendix A) with its reference price. Block C opens epoch 1 with the committee in force and with these settings, but without every signature kind whose retirement height is C or lower. The root of epoch 1 is computed from that. From C on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect. The ledger holds no coin of an issued asset at C. A decision that names C is invalid if the ledger holds such a coin at that moment, and from the block that records C on a deposit of such an asset is refused. Blocks before C replay under the rules of their time.
+
+**FPAY-34. What a validator answers.** Every validator answers these questions without a fee and without a change of its state. It answers from a finished copy of its state, so that no question holds up a block. An answer has at most 1,000,000 bytes and says where to go on. Whoever asks too often gets no answers for a while.
+
+| Question | Answer |
+| --- | --- |
+| Which certificates pay this account and are in no block? | The certificates, each with this validator's receipt, oldest first |
+| Which certificate made this coin, or belongs to this order digest? | The certificate and the receipt, or the height of the block that holds it |
+| What is the lock of this coin at this version? | The signed order that holds the lock, or "free", or "spent" with the digest of the order that spent it |
+
+- **How many to ask.** The wallet asks all n validators at the same time and waits for q answers. A settled payment is held by at least four honest validators. Of any five answers at least three come from them, so it cannot stay hidden.
+- **Fewer than q receipts.** The wallet delivers a certificate it has found to every validator that did not show it, and collects the missing receipts. It does not wait for the sender.
+- **Missing earlier certificates.** The wallet goes back from coin to certificate until all coins are known, and then delivers them, the oldest first. It asks all validators at the same time, so one that stays silent or always says "missing" costs no time (FP section 5).
+- **After a crash.** The wallet asks for the locks on its coins. It checks its own signature on the orders it gets back and goes on with exactly these. For a spent coin it asks for the certificate with the digest.
+
+*Why it is safe:* the wallet checks all signatures itself (FPAY-16). A false "missing" or "free" can cost time but no money.
+
+## 9. Worked examples
+
+The certificate of a payment with one coin, two outputs and no memo has 28,075 bytes. The examples assume a reference price of 100 atoms and a storage price of 100 atoms, so `p` is 8,800 for each coin. Both prices are made up. The payment has 25 + 55 + 80 + 1 = 161 units and costs 16,100 atoms, and `give(8,800) = 8,712`. An exit of one coin has 28,035 bytes and also 161 units. All amounts are in atoms.
+
+**A payment and a payment on top of it.** Alice deposits 25 PFT. Her account pays 25,008,800 and the deposit fee. She has one coin of 25,000,000, and the fund holds 8,800.
+
+| Step | Coin spent + given back | Fee + storage of new coins | Result | Fund |
+| --- | ---: | ---: | --- | ---: |
+| Alice pays Bob 10 PFT | 25,000,000 + 8,712 | 16,100 + 17,600 | Bob 10,000,000, Alice 14,975,012 | 17,688 |
+| Bob pays Carol 4 PFT at once, no block in between | 10,000,000 + 8,712 | 16,100 + 17,600 | Carol 4,000,000, Bob 5,975,012 | 26,576 |
+| Carol takes her coin to her account | 4,000,000 + 8,712 | 16,100 + 0 | account credited 3,992,612 | 17,864 |
+
+Coins left: 14,975,012 + 5,975,012 = 20,950,024. Fund: 17,864, of which 17,424 come back when the two coins left are spent and 440 stay for good. Credited: 3,992,612. Burned: 48,300. Together 25,008,800, which is what came in.
+
+A validator that receives Bob's certificate before Alice's answers "missing" and names Bob's coin. The wallet sends Alice's certificate, then Bob's again. A proposer must put them into the block in that order.
+
+**Two orders for one coin.** Mallory sends order X to validators 1, 2, 3 and order Y to 4, 5, 6. Each gets three votes. Validator 6 is faulty and votes for X too, which makes four. X still has no certificate. With one more validator for X, X would have five votes, and Y could never have more than two.
+
+**The end of a day.** Epoch 7 is due. The last needed Ready stands in block 9,000. Payment P got its five receipts just before, from validators 1 to 5. Validator 5 is faulty and hides P. Validator 6 never saw it. The proposer of block 9,001 is validator 5, and P is not in it. Block 9,002 from validator 1 holds P. Now 1, 2, 3 and 4 see it in a committed block. Validators 5 and 6 may already have given their End words, which is only two. Three more are needed, and they can only come from 1 to 4. The fifth word is in block 9,004. Block 9,005 opens epoch 8 with P in the ledger.
+
+In the same minute validator 3 alone had carried out payment Q. It is on 3's list, so if 3 gives an End word, Q is in a block. If the other five end the epoch without 3, Q may be missing. Validator 3 then takes Q back. Q had one receipt out of five, and no wallet called it settled.
+
+**A burst of certificates.** Mallory has collected 3,000 ordinary certificates and delivers them within one second. Each validator takes up to V = 300 and answers "try again later" to the rest. To keep the lists full, Mallory has to pay for each place that comes free: at least 71 × 16,100 = 1,143,100 atoms, or 1.14 PFT, for each block. If that is too cheap, the members quote a higher price for the next epoch.
+
+## 10. Rule, paper, reference, code, test, proof
+
+`S/` stands for `crates/sui-core/src/` and `T/` for `crates/sui-types/src/` in Sui `mainnet-v1.49.2`, and `F/` for `fastpay_core/src/` in the FP authors' [own code](https://github.com/novifinancial/fastpay). Ours is under `crates/` at commit `d49f5f1b0`. All of it was read, not run. "Base" means an existing function that the new one is written from. "To build" means that no function does this yet. A test or theorem is named only if it exists. All tests of the new rules are to be written.
+
+The Lean theorems are in [`formal/lean/fastpay-epoch`](https://github.com/postfiatorg/postfiatl1v2/tree/main/formal/lean/fastpay-epoch).
+
+<!-- fastpay-rules v2 begin -->
+| Rule | Paper | Reference | Ours | Existing test | Lean |
+| --- | --- | --- | --- | --- | --- |
+| FPAY-1 order | SL 3.1, A.2. FP 4.1 | `T/transaction.rs` · `TransactionDataV1`, `TransactionExpiration` | Base: `types/src/fastpay_recovery_types.rs` · `OwnedTransferOrderV3`, `OwnedUnwrapOrderV3` | none | none |
+| FPAY-2 coin ID | SL lemma 7 | `T/base_types.rs` · `derive_id` | To build. Replaces `execution/src/owned_transfer.rs` · `owned_output_id`. Base for deposits: `owned_deposit_object_id` | none | to prove: IDs are unique |
+| FPAY-3 sums | FP A.2 | `F/authority.rs` · `handle_confirmation_order` | Base: `execution/src/owned_transfer.rs` · `prepare_fastpay_transfer`, `prepare_fastpay_unwrap` | `execution/src/owned_transfer.rs` · `applies_conserving_transfer`, `rejects_non_conserving_wrong_owner_and_version` | `conservation`, without "above zero" |
+| FPAY-4 fee | SL A.4 check 2. The price: left open | `T/gas.rs` · `SuiGasStatus`. `T/transaction.rs` · `GasData`. `crates/sui-framework/packages/sui-system/sources/validator_set.move` · `derive_reference_gas_price` | Base: `execution/src/fee_schedule_v1.rs` · `minimum_fee_v1`, without its storage parts | `node/src/tests/fastpay_payment_safety.rs` · `fastpay_votes_price_the_settlement_quorum` | `same_price` |
+| FPAY-5 certificates only | SL 3.3, 4.2 | `S/execution_cache/object_locks.rs` · `acquire_transaction_locks` | To build. The recovery to change: `types/src/transactions_mempool_receipts.rs` · `RecoverOwnedObject` | none | `coin_leaves_only_by_certificate` |
+| FPAY-6 checks | SL alg. 1. FP fig. 2 | `S/authority.rs` · `handle_transaction_impl` | Base: `node/src/fastpay_recovery_node.rs` · `owned_sign_v3_typed` | none | `honest_order_settles` |
+| FPAY-7 lock | SL A.3, alg. 1. FP 4.1 | `S/execution_cache/object_locks.rs` · `acquire_transaction_locks` | Base: `node/src/consensus_artifacts.rs` · `reserve_owned_input_locks` | `node/src/tests/fastpay_payment_safety.rs` · `concurrent_conflicting_owned_sign_calls_emit_at_most_one_vote` | `no_two_certificates` |
+| FPAY-8 vote | SL A.4 | `T/crypto.rs` · `AuthoritySignInfo` | To build | none | none |
+| FPAY-9 certificate | SL 3.3 step 3, lemma 3. FP lemma A.1 | `F/messages.rs` · `CertifiedTransferOrder` | Base: `execution/src/owned_transfer_recovery.rs` · `verify_fastpay_votes_v3` | `execution/src/owned_transfer_recovery.rs` · `v3_tampered_lock_duplicate_vote_and_foreign_epoch_do_not_mutate` | `no_two_certificates` |
+| FPAY-10 check again | SL 5.2 | `S/authority_server.rs` · `handle_certificates` | Base: `execution/src/owned_transfer_recovery.rs` · `verify_fastpay_certificate_v3_for_ledger` | as FPAY-9 | `voted_key_counts`, only for the rule about the key |
+| FPAY-11 answers | FP 5.2, 5.3. SL alg. 4, lemma 14 | `S/authority_server.rs` · `handle_certificates`: first the stored answer, then the load | To build | none | `certificate_stays_good` |
+| FPAY-12 write first | SL 4.1, theorem 2 | `S/authority_server.rs` · `handle_submit_to_consensus`. `S/authority.rs` · `sign_effects` | Base: `node/src/fastpay_recovery_node.rs` · `retain_fastpay_speculative_effect` | `node/src/tests/fastpay_payment_safety.rs` · `fastpay_v3_real_store_persists_certificate_effect_fence_before_signed_ack` | `working_state_exists` |
+| FPAY-13 load | left open | `S/authority_server.rs` · `handle_transaction` (lock first, then the answer), `handle_certificates`. Ten seconds: `S/authority.rs` · `check_system_overload`. The count: `S/execution_cache/writeback_cache.rs` · `approximate_pending_transaction_count` | To build | none | none |
+| FPAY-14 storage price | left open | `T/gas_model/gas_v2.rs` · `track_storage_mutation`, `sender_rebate`. 9,900: `crates/sui-protocol-config/src/lib.rs` · `storage_rebate_rate`. `T/object.rs` · `storage_rebate` | To build. Replaces `execution/src/owned_transfer.rs` · `ensure_owned_object_capacity` | none | `conservation`, `fund_covers` |
+| FPAY-15 settled | SL 2.3, 3.3 step 7, theorem 2 | `S/authority_aggregator.rs` · `process_certificate` | Base for the receipt: `execution/src/owned_transfer_recovery.rs` · `verify_fastpay_apply_ack_v1` | none | `settled_survives` |
+| FPAY-16 wallet checks | FP 4.5. SL 4.1 | `F/client.rs` · `communicate_with_quorum`. Handovers: `crates/sui-light-client/src/checkpoint.rs` | To build | none | none, a check in the wallet |
+| FPAY-17 spend at once | FP 5.4. SL 2.3, lemma 10 | `F/authority.rs` · `handle_confirmation_order`, `handle_account_info_request` | To build | none | `parents_come_first`, `received_coin_is_there` |
+| FPAY-18 one order | FP 4.5. SL 3.5, lemma 12 | `F/client.rs` · `pending_transfer` | To build for the epoch | none | `honest_order_settles` |
+| FPAY-19 epoch state | SL alg. 5 | `S/epoch/reconfiguration.rs` · `ReconfigCertStatus` | To build | none | with FPAY-27 |
+| FPAY-20 block list | SL 4.1 | Limits: `consensus/core/src/block_verifier.rs` · `check_transactions`. Kept for good: `T/messages_checkpoint.rs` · `CheckpointContentsV1`. The block as proof: `T/executable_transaction.rs` · `CertificateProof`. Order: `S/checkpoints/causal_order.rs` · `causal_sort` | To build. The limit of signature work exists: `node/src/account_block_budget.rs` · `check_v1` | none | `no_coin_spent_twice`, `same_payments_same_coins`, `block_proves_votes`, `replayed_has_no_rival`, `all_judge_alike`, `votes_in_block`, `shortcut_splits` |
+| FPAY-21 none refused | SL 4.1 | the same | To build | none | with FPAY-20 |
+| FPAY-22 hand-in | SL 4.1, lemma 15 | One queue: `consensus/core/src/transaction.rs` · `TransactionConsumer`, `next`. Words first: `S/post_consensus_tx_reorder.rs` · `order_by_gas_price`. After a restart: `S/consensus_adapter.rs` · `submit_recovered` | To build. Base for the exchange: `node/src/transport_runtime/fastpay_pull.rs` · `serve`, `pull` | none | `queue_never_grows_before`, `carried_out_gets_in`, `other_gets_in`, `queue_can_go_on`, `kind_turn_takes` |
+| FPAY-23 fixed rules | SL 4.2 | `S/authority.rs` · `reconfigure` | To build | none | assumed |
+| FPAY-24 ready | SL 4.2 step 2, alg. 5 | start: `S/checkpoints/checkpoint_output.rs` · `next_reconfiguration_timestamp_ms` | To build. Block time: `node/src/block_clock.rs` | none | `root_comes_back`, `closing_is_possible` |
+| FPAY-25 closing | SL 4.2 steps 2, 3 | `S/consensus_adapter.rs` · `close_epoch`. No new entries: `S/authority_server.rs` · `should_accept_user_certs` | To build | none | `closing_epoch_ends` |
+| FPAY-26 End word | SL 4.2 step 3 | `S/consensus_adapter.rs` · `submit_and_wait_inner`. `T/messages_consensus.rs` · `EndOfPublish` | To build | none | `settled_survives` |
+| FPAY-27 handover | SL 4.2 step 4, alg. 5 | `S/authority/authority_per_epoch_store.rs` · `process_end_of_publish_transactions_and_reconfig`. Nothing after it: `S/authority.rs` · `create_and_execute_advance_epoch_tx` | To build | none | `settled_survives`, `closing_epoch_ends`. `epochs_go_on` shows that such runs exist, without payments. H + 1 is empty: `only_handover` |
+| FPAY-28 clean start | SL 4.2 step 4, lemma 1, theorem 6 | `S/authority.rs` · `revert_uncommitted_epoch_transactions` | To build. Taking back, base: `node/src/fastpay_recovery_node.rs` · `rollback_unanchored_fastpay_effects_for_certified_block` | none | `takes_back_only_unsettled`, `locks_fall` |
+| FPAY-29 lost memory | left open | none found | To build | none | covered by A1 |
+| FPAY-30 owner's key | SL 3.1 for the signature. The change is ours | none in this release | Base: `execution/src/owned_transfer_recovery.rs` · `certificate_owner_from_account` | none | `key_change_makes_no_second_certificate`, `replaced_key_is_dead`, `voted_key_counts` |
+| FPAY-31 deposit | FP 4.3 | `F/fastpay_smart_contract.rs` · `handle_funding_transaction` | Base: `execution/src/owned_transfer.rs` · `apply_owned_deposit`. Fee: `execution/src/fee_schedule_v1.rs` · `minimum_fee_v1` | `execution/src/fastlane_primary.rs` · `signed_owned_deposit_failure_matrix_never_mutates` | `conservation` |
+| FPAY-32 exit | FP 4.3, 5.1, 5.2 | `F/fastpay_smart_contract.rs` · `handle_redeem_transaction` | Base: `execution/src/owned_transfer.rs` · `prepare_fastpay_unwrap` | none | `never_more_out_than_in` |
+| FPAY-33 start | ours | none | To build | none | none, a replay test over the height |
+| FPAY-34 questions | FP 4.4, 5. SL lemma 10 | `F/authority.rs` · `handle_account_info_request`. `S/authority.rs` · `handle_transaction_info_request`, `handle_object_info_request`. Too many questions: `S/traffic_controller/mod.rs` · `TrafficController` | To build | none | none |
+<!-- fastpay-rules v2 end -->
+
+Before the start, a shared test history has to run in the model and in Rust: two orders for one coin, a chain of three payments, a key change, the end of an epoch with one settled and one unsettled payment, and an old certificate afterwards. Six separate validators must show each promise of part 1 with one validator lying, with two restarting, with full blocks, and with an epoch that ends in the middle of payments.
+
+## 11. Limits
+
+**What is not promised**
+
+- With two or more faulty validators out of six, nothing here holds.
+- **The lasting speed is that of the blocks.** Every certificate enters a block with its votes, as in Sui. Sui's votes are short because they can be combined, and ours cannot.
+- **Whoever pays for the room can fill it.** While the blocks are full, others wait, and a higher fee does not help them. In Sui it does not help either: a higher price orders transactions within one round of consensus, and an overloaded validator turns orders away by chance and not by price.
+- The reference price changes only at a handover, so a price that is too low stays for up to a day.
+- While an epoch closes, new payments wait (FPAY-28 says how long). A payment without five receipts at that moment has to be signed again if no block took it.
+- If more than one validator stops, votes stop too, and the end of the epoch waits with them.
+- Settlement of an exit does not make the account balance usable. That takes a block.
+- An owner who signs two orders for one coin may wait until the next epoch. This includes several people who share a key.
+- Payments are public. FastPay hides neither accounts nor amounts.
+
+**To be measured before the start**
+
+- For the storage price: the bytes of one coin in the ledger with its index entries, the growth on disk, and the largest number of coins with which a validator still makes blocks in its normal time.
+- For V: how many certificates fit into a block in practice, and how long a validator needs to rebuild its working state with V certificates.
+- For the reference price: the cost of a certificate for a validator, as a starting point for the members' quotes.
+
+**Different from the papers**
+
+| Here | In the papers | Why the guarantee holds |
+| --- | --- | --- |
+| One proposer per block | Every validator feeds consensus | The turn of one honest holder comes again (A4) |
+| Owners can change keys | Keys are fixed | The lock is on the coin. The order names the key |
+| A limit on load | Not in the papers. In Sui's code | It delays votes and certificates and never touches a settled payment |
+| A fee for each payment, with a price for the bytes of the certificate | FP 8 would rather take a flat fee. SL has gas but no price for it. In Sui's code the bytes of a certificate cost nothing | It is known before the vote and fixed for the epoch |
+| The next committee comes from governance | It comes from stake | The handover counts words of members, whoever chose them |
+| Post-quantum signatures, listed one by one | FP lists them one by one too. SL combines them into one | The same count of different members. Certificates are larger |
+
+## Appendix A. Formats
+
+**How bytes are written.** Numbers are big-endian with a fixed width. A list starts with its length in one byte. There is no optional field and no second way to write the same content. A reader refuses bytes left over at the end. The fees of orders and deposits count these bytes, and a block carries certificates in this form. FPAY-20 says which bytes count for the limit of a block.
+
+**Digest and signature.** The digest of an object is `SHA3-384(tag || 00 || bytes)`. A signature covers `tag || 00 || bytes` itself, with the context `postfiat.fastpay.v2`. Validators sign with ML-DSA-87, owners with the kind of their key. The tag differs for each kind of object, so a signature for one can never pass as another.
+
+**Chain** is the start of every signed object: length of the chain ID in one byte, chain ID (at most 64 bytes of ASCII), genesis hash (48), protocol version (u32).
+
+| Object and tag | Fields in this order | Model |
+| --- | --- | --- |
+| **Order** `postfiat.fastpay.order.v2` | Chain. Paying account (32). Key number (u64). Last epoch (u64). Kind (u8: 0 payment, 1 exit). Coins: count (u8, 1 to 64), then ID (32) and version (u64) each. Outputs: count (u8, 0 to 8), then account (32) and value (u64) each. Only for an exit: credited account (32) and amount (u64). Fee (u64). Memos: count (u8, 0 to 4), then type, format and data, each with a length in two bytes. At most 64, 64 and 256 bytes, and 512 for the contents of all memos together, without the lengths | `TransactionDataV1`, authors' `Transfer` |
+| **Vote** `postfiat.fastpay.vote.v2` | Chain. Order digest (48). Epoch (u64). Committee root (48) | `AuthoritySignInfo` |
+| **Certificate**, not signed as a whole | Bytes of the order. Owner's signature: 4,627 for an ML-DSA-87 key, 29,792 for an SLH-DSA-SHAKE-256s key. The key number in the order fixes the kind and so the length. Epoch (u64). Committee root (48). Votes: count (u8, exactly q), then place of the member in the committee (u8) and signature (4,627) each, places rising | authors' `CertifiedTransferOrder` |
+| **Certificate in a block**, two digests | `postfiat.fastpay.paid.v2`: order and owner's signature. `postfiat.fastpay.votes.v2`: the rest of the certificate | `CheckpointContentsV1` |
+| **Result** `postfiat.fastpay.result.v2` | Order digest (48). Coins spent, in the order in which the order names them: count (u8), then ID (32), version (u64) and `give(p)` (u64) each. Coins created, in the order of the outputs: count (u8), then ID (32), version (u64), account (32), value (u64) and `p` (u64) each. Credited account (32) and amount (u64), zeros for a payment. Fee (u64) | `TransactionEffects` |
+| **Receipt** `postfiat.fastpay.receipt.v2` | Chain. Order digest (48). Epoch (u64). Committee root (48). Result digest (48) | `SignedTransactionEffects` |
+| **Deposit** `postfiat.fastpay.deposit.v2` | Chain. Account (32). Key number (u64). Sequence number of the account (u64). Amount (u64). Fee (u64). `p` (u64). Last height at which it may stand in a block (u64) | authors' `FundingTransaction` |
+| **Committee** `postfiat.fastpay.committee.v2`, its digest is the root | Chain. Epoch (u64). Members: count (u8), then member ID (32) and public key (2,592) each, sorted by member ID. Digest of the settings (48) | `Committee` |
+| **Settings** `postfiat.fastpay.settings.v2` | Storage price (u64). V (u32). Largest block in bytes (u32). Largest signature work of a block (u32). The numbers 25, 512, 16 and 128 of FPAY-4 and 22, 10, 10 and 128 of FPAY-31: smallest fee, new coin, ML-DSA-87, SLH-DSA (u32 each). The 512 holds for both. Accepted kinds of owner's signature: count (u8), then kind (u8: 1 ML-DSA-87, 2 SLH-DSA-SHAKE-256s) each, rising | `EpochStartConfiguration` |
+| **Ready** `postfiat.fastpay.ready.v2` | Chain. Next epoch (u64). Root of the next committee (48). Price quote (u64) | algorithm 5, `Ready` |
+| **End** `postfiat.fastpay.end.v2` | Chain. Epoch (u64). Committee root (48) | `EndOfPublish` |
+
+Vote, receipt, Ready and End travel with the place of the member (u8) and the signature (4,627). An order travels with the signature of the account's key. So does a deposit, and for a guarded account the signature of the root key follows (SLH-DSA-SHA2-256s, 29,792). The reference price is not part of the committee root, because it follows from the quotes in the ledger at the handover.
+
+**Sizes.** For the chain ID `postfiat-testnet-1` and q = 5:
+
+| Certificate | Order | Certificate | Units |
+| --- | ---: | ---: | ---: |
+| 1 coin, 2 outputs, no memo | 251 | 28,075 | 161 |
+| Exit of 1 coin, no change | 211 | 28,035 | 161 |
+| 64 coins, 8 outputs, full memos | 3,547 | 31,371 | 231 |
+| 1 coin, 2 outputs, no memo, SLH-DSA key | 251 | 53,240 | 338 |
+
+With the longest chain ID the largest certificate has 31,417 bytes. With an SLH-DSA key of the owner it has 56,582 bytes and needs 5 + 128 = 133 units of signature work. A block takes 2,000,000 / 56,582 = 35 of these by bytes but only 4,096 / 133 = 30 by signature work, so 30 is the number in FPAY-13. The [page with the checks](fastpay-v2-checks.md) has a program for these numbers.

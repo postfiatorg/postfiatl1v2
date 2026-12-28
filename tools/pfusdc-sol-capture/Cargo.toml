@@ -42,6 +42,7 @@ tempfile = "3"
 
 # The same patches Agave's workspace applies; without them its ledger crate does not compile.
 [patch.crates-io]
+imbl-sized-chunks = { path = "../../third_party/imbl-sized-chunks" }
 blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf4102425c43f00cdd815d4f145" }
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }
 librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }

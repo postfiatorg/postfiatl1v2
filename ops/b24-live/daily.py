@@ -27,7 +27,7 @@ SEED=DEPLOYMENT/'capture'
 BASE=COORD/'evidence/tee/phase5'
 DAILY=COORD/'evidence/tee/b24-daily'
 TOOLS=ROOT/'tools/b23-nav-canary'
-sys.path[:0] = [str(TOOLS), str(ROOT / '.scratch-deposit')]
+sys.path[:0] = [str(TOOLS), str(ROOT / 'ops' / 'b23' / 'helpers')]
 from pftl import PEERS
 from runtime_hashes import runtime
 STATUS=COORD/'status/now.md'

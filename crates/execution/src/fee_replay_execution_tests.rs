@@ -1,14 +1,14 @@
     #[test]
     fn offer_transactions_create_cancel_and_lock_pft() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
-        let owner = address_from_public_key(&key_pair.public_key);
+        let owner = fixture_address(&key_pair.public_key);
         let issuer = "pfissuer000000000000000000000000000000000";
         let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).expect("asset");
         let trustline =
             TrustLine::new(owner.clone(), issuer, asset.asset_id.clone(), 100, 10).expect("line");
         let mut ledger = LedgerState::new_with_assets(
-            vec![Account::new(
+            vec![fixture_account(
                 owner.clone(),
                 200,
                 Some(bytes_to_hex(&key_pair.public_key)),
@@ -48,6 +48,29 @@
         assert_eq!(OFFER_OBJECT_RESERVE, offer.reserve_paid);
         assert_eq!(40, offer.taker_gets_amount_remaining);
 
+        #[cfg(feature = "new-devnet-accounts")]
+        if root_fixture_enabled() {
+            let actor = appointed_fixture::by_address(&owner).unwrap();
+            // The root and everyday sequences can have the same number.
+            let mut quote = create.clone();
+            quote.algorithm_id = postfiat_types::root_accounts::ROOT.algorithm_id().into();
+            quote.unsigned.signature_algorithm_id.clone_from(&quote.algorithm_id);
+            quote.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {
+                epoch: 1,
+                everyday_approval: None,
+            });
+            quote.public_key_hex.clone_from(&actor.root_public);
+            let intent_id = quote.account_intent().unwrap().object_id(b"postfiat.offer.v2").unwrap();
+            assert_ne!(intent_id, created_offer_id);
+            let rules = AssetExecutionCompatibility::strict().with_fee_schedule_v1_activation_height(Some(2));
+            let expansion = |height| {
+                offer_fee_estimate_with_compatibility(&genesis, &ledger, &quote, height, rules)
+                    .state_expansion_fee
+            };
+            assert_eq!(expansion(1), 0);
+            assert_eq!(expansion(2), OFFER_STATE_EXPANSION_FEE);
+        }
+
         let replay = execute_offer_transaction(&genesis, &mut ledger.clone(), &create, 1);
         assert!(!replay.accepted);
         assert_eq!("bad_sequence", replay.code);
@@ -79,16 +102,16 @@
 
     #[test]
     fn offer_transactions_lock_and_refund_issued_sell_side_without_supply_drift() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
-        let owner = address_from_public_key(&key_pair.public_key);
+        let owner = fixture_address(&key_pair.public_key);
         let issuer = "pfissuer000000000000000000000000000000000";
         let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).expect("asset");
         let mut trustline =
             TrustLine::new(owner.clone(), issuer, asset.asset_id.clone(), 100, 10).expect("line");
         trustline.balance = 100;
         let mut ledger = LedgerState::new_with_assets(
-            vec![Account::new(
+            vec![fixture_account(
                 owner.clone(),
                 200,
                 Some(bytes_to_hex(&key_pair.public_key)),
@@ -161,11 +184,11 @@
 
     #[test]
     fn offer_create_fully_crosses_best_maker_and_emits_fill_receipt() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let maker_key = ml_dsa_65_keygen().expect("maker keygen");
         let taker_key = ml_dsa_65_keygen().expect("taker keygen");
-        let maker = address_from_public_key(&maker_key.public_key);
-        let taker = address_from_public_key(&taker_key.public_key);
+        let maker = fixture_address(&maker_key.public_key);
+        let taker = fixture_address(&taker_key.public_key);
         let issuer = "pfissuer000000000000000000000000000000000";
         let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).expect("asset");
         let mut maker_line =
@@ -175,12 +198,12 @@
             TrustLine::new(taker.clone(), issuer, asset.asset_id.clone(), 100, 10).expect("line");
         let mut ledger = LedgerState::new_with_assets(
             vec![
-                Account::new(
+                fixture_account(
                     maker.clone(),
                     200,
                     Some(bytes_to_hex(&maker_key.public_key)),
                 ),
-                Account::new(
+                fixture_account(
                     taker.clone(),
                     300,
                     Some(bytes_to_hex(&taker_key.public_key)),
@@ -235,6 +258,12 @@
         assert_eq!(taker_receipt.offer_fills[0].maker_offer_id, maker_offer_id);
         assert_eq!(taker_receipt.offer_fills[0].maker_sends_amount, 40);
         assert_eq!(taker_receipt.offer_fills[0].taker_sends_amount, 80);
+        if root_fixture_enabled() {
+            let maker_auth = ledger.account(&maker).unwrap().root_authority.as_ref().unwrap();
+            let taker_auth = ledger.account(&taker).unwrap().root_authority.as_ref().unwrap();
+            assert_eq!(maker_auth.spending.used, u128::from(maker_fee) + u128::from(OFFER_OBJECT_RESERVE));
+            assert_eq!(taker_auth.spending.used, u128::from(taker_fee) + 80);
+        }
         assert_eq!(
             taker_receipt.offer_fills[0].terminal_maker_state.as_deref(),
             Some(OFFER_STATE_FILLED)
@@ -273,13 +302,546 @@
         );
     }
 
+    // Unsigned planner fixtures. The ledger order is reversed so the assertions
+    // also require candidate selection by book priority rather than storage order.
+    fn offer_planner_fixture(
+        quotes: &[(u64, u64)],
+        taker_amount: u64,
+    ) -> (LedgerState, OfferCreateOperation) {
+        let asset = AssetDefinition::new("test", "issuer", "USD", 1, 0).unwrap();
+        let taker = OfferCreateOperation {
+            owner: "taker".into(),
+            taker_gets_asset_id: "PFT".into(),
+            taker_gets_amount: taker_amount,
+            taker_pays_asset_id: asset.asset_id.clone(),
+            taker_pays_amount: taker_amount,
+            expiration_height: 0,
+        };
+        let mut ledger = LedgerState::new_with_assets(vec![], vec![asset.clone()], vec![]);
+        for (index, &(gets, pays)) in quotes.iter().enumerate().rev() {
+            ledger.offers.push(
+                Offer::new(
+                    "test",
+                    "maker",
+                    index as u64 + 1,
+                    &asset.asset_id,
+                    gets,
+                    "PFT",
+                    pays,
+                    1,
+                    0,
+                )
+                .unwrap(),
+            );
+        }
+        (ledger, taker)
+    }
+
+    #[test]
+    #[ignore = "local release timing"]
+    fn wave_c_active_offer_rows() {
+        let (ledger, taker) = offer_planner_fixture(&[(1, 1); 4096], 64);
+        let rules = DexMatchRules { fill_budget: true, limit_price: true, grid: None };
+        let plan = || plan_offer_matches(std::hint::black_box(&ledger), &taker, 2, false, rules).unwrap();
+        let (expected, cancellations) = plan();
+        assert_eq!(expected.fills.len(), 64);
+        assert_eq!(expected.fills[0].maker_offer_index, 4095);
+        assert_eq!(expected.taker_pays_remaining, 0);
+        assert!(cancellations.is_empty());
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            std::hint::black_box(plan());
+        }
+        eprintln!("active_offer_rows n=10000 total_ns={}", start.elapsed().as_nanos());
+    }
+
+    #[test]
+    fn offer_fill_budget_replays_legacy_plan_until_activation() {
+        let legacy_json = "{\n  \"chain_id\": \"test\",\n  \"protocol_version\": 1,\n  \"validator_count\": 1\n}\n";
+        let legacy = Genesis::from_json(legacy_json).unwrap();
+        assert_eq!(legacy.to_json().unwrap(), legacy_json);
+        let strict = AssetExecutionCompatibility::strict();
+        let mut scheduled = legacy.clone();
+        scheduled.dex_fill_budget_v1_activation_height = Some(10);
+        let governed = strict.with_dex_fill_budget_v1_activation_height(Some(10));
+        let new_chain = Genesis::for_new_chain("test", 1);
+
+        let mut quotes = vec![(3, 2); 64];
+        quotes.push((1, 1));
+        let (ledger, mut taker) = offer_planner_fixture(&quotes, 1);
+        let key = ml_dsa_65_keygen().unwrap();
+        taker.owner = fixture_address(&key.public_key);
+        let resting = OfferMatchPlan {
+            fills: vec![],
+            taker_gets_remaining: 1,
+            taker_pays_remaining: 1,
+            taker_sell_refund: 0,
+        };
+        let filled = OfferMatchPlan {
+            fills: vec![OfferFillPlan {
+                maker_offer_index: 0,
+                maker_sends_amount: 1,
+                taker_sends_amount: 1,
+            }],
+            taker_gets_remaining: 0,
+            taker_pays_remaining: 0,
+            taker_sell_refund: 0,
+        };
+        for (genesis, rules, height, expected) in [
+            (&legacy, strict, 10, &resting),
+            (&scheduled, strict, 9, &resting),
+            (&scheduled, strict, 10, &filled),
+            (&legacy, governed, 9, &resting),
+            (&legacy, governed, 10, &filled),
+            (&new_chain, governed, 1, &filled),
+        ] {
+            let tx = signed_offer_transaction(
+                genesis,
+                &key,
+                OFFER_CREATE_TRANSACTION_KIND,
+                100,
+                1,
+                OfferTransactionOperation::OfferCreate(taker.clone()),
+            );
+            let estimate =
+                offer_fee_estimate_with_compatibility(genesis, &ledger, &tx, height, rules);
+            let residual = expected.taker_gets_remaining > 0;
+            assert_eq!(estimate.estimated_cross_count, expected.fills.len());
+            assert_eq!(estimate.will_create_residual_offer, residual);
+            assert_eq!(
+                estimate.state_expansion_fee,
+                if residual {
+                    OFFER_STATE_EXPANSION_FEE
+                } else {
+                    0
+                }
+            );
+            assert_eq!(
+                estimate.match_fee,
+                expected.fills.len() as u64 * OFFER_MATCH_CROSS_FEE
+            );
+
+            for gate_active in [false, true] {
+                let activation = DexMatchRules::at(genesis, rules, height);
+                let (plan, cancellations) =
+                    plan_offer_matches(&ledger, &taker, height, gate_active, activation).unwrap();
+                assert_eq!(
+                    &plan, expected,
+                    "height={height}, activation={activation:?}"
+                );
+                assert!(cancellations.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn offer_legacy_cross_budget_counts_the_integer_skip_once() {
+        // One better-priced maker cannot fill an integer lot. Exactly the next
+        // 63 makers filled before activation, leaving the final maker untouched.
+        let mut quotes = [(1, 1); 65];
+        quotes[0] = (65, 64);
+        let (ledger, taker) = offer_planner_fixture(&quotes, 64);
+        let expected = OfferMatchPlan {
+            fills: (1..=63)
+                .rev()
+                .map(|maker_offer_index| OfferFillPlan {
+                    maker_offer_index,
+                    maker_sends_amount: 1,
+                    taker_sends_amount: 1,
+                })
+                .collect(),
+            taker_gets_remaining: 1,
+            taker_pays_remaining: 1,
+            taker_sell_refund: 0,
+        };
+        for gate_active in [false, true] {
+            let (plan, cancellations) =
+                plan_offer_matches(&ledger, &taker, 9, gate_active, DexMatchRules::default())
+                    .unwrap();
+            assert_eq!(plan, expected);
+            assert!(cancellations.is_empty());
+        }
+    }
+
+    #[test]
+    fn offer_planner_integer_skips_preserve_fill_budget_within_scan_window() {
+        use postfiat_types::MAX_DEX_OFFER_SCAN_PER_TRANSACTION as SCAN_LIMIT;
+
+        for (skips, should_fill) in [
+            (SCAN_LIMIT - 1, true),
+            (SCAN_LIMIT, false),
+            (2 * SCAN_LIMIT, false),
+        ] {
+            let mut quotes = vec![(3, 2); skips];
+            quotes.push((1, 1));
+            let (ledger, taker) = offer_planner_fixture(&quotes, 1);
+            for gate_active in [false, true] {
+                let (plan, cancellations) = plan_offer_matches(
+                    &ledger,
+                    &taker,
+                    2,
+                    gate_active,
+                    DexMatchRules {
+                        fill_budget: true,
+                        limit_price: false,
+                        grid: None,
+                    },
+                )
+                .unwrap();
+                assert!(cancellations.is_empty());
+                let expected_fills = if should_fill {
+                    vec![OfferFillPlan {
+                        maker_offer_index: 0,
+                        maker_sends_amount: 1,
+                        taker_sends_amount: 1,
+                    }]
+                } else {
+                    vec![]
+                };
+                assert_eq!(
+                    plan.fills, expected_fills,
+                    "skips={skips}, gate={gate_active}"
+                );
+                assert_eq!(plan.taker_gets_remaining, u64::from(!should_fill));
+                assert_eq!(plan.taker_pays_remaining, u64::from(!should_fill));
+            }
+        }
+    }
+
+    #[test]
+    fn offer_planner_stops_after_64_filled_makers() {
+        let (ledger, taker) = offer_planner_fixture(&[(1, 1); 65], 65);
+        for gate_active in [false, true] {
+            let (plan, cancellations) = plan_offer_matches(
+                &ledger,
+                &taker,
+                2,
+                gate_active,
+                DexMatchRules {
+                    fill_budget: true,
+                    limit_price: false,
+                    grid: None,
+                },
+            )
+            .unwrap();
+            assert!(cancellations.is_empty());
+            assert_eq!(plan.fills.len(), 64);
+            assert_eq!(plan.fills.first().unwrap().maker_offer_index, 64);
+            assert_eq!(plan.fills.last().unwrap().maker_offer_index, 1);
+            assert_eq!(
+                (plan.taker_gets_remaining, plan.taker_pays_remaining),
+                (1, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn offer_improved_entry_preserves_submitted_limit() {
+        let (ledger, mut bid) = offer_planner_fixture(&[(22, 198)], 100);
+        bid.taker_gets_amount = 1_000;
+        let rules = AssetExecutionCompatibility::strict()
+            .with_dex_limit_price_v1_activation_height(Some(10));
+        let genesis = Genesis::new("test");
+        let plan_at = |height| {
+            plan_offer_matches(
+                &ledger,
+                &bid,
+                height,
+                false,
+                DexMatchRules::at(&genesis, rules, height),
+            )
+            .unwrap()
+            .0
+        };
+        let old = plan_at(9);
+        assert_eq!(
+            (old.taker_gets_remaining, old.taker_pays_remaining),
+            (802, 78)
+        );
+        assert_eq!(old.taker_sell_refund, 0);
+        let plan = plan_at(10);
+        assert_eq!(plan.taker_sell_refund, 22);
+        assert_eq!(plan.fills[0].maker_sends_amount, 22);
+        assert_eq!(plan.fills[0].taker_sends_amount, 198);
+        assert_eq!(
+            (plan.taker_gets_remaining, plan.taker_pays_remaining),
+            (780, 78)
+        );
+    }
+
+    #[test]
+    fn offer_limit_price_refunds_surplus_and_protects_later_fills() {
+        let genesis = fixture_genesis("postfiat-local");
+        let rules = AssetExecutionCompatibility::strict()
+            .with_dex_limit_price_v1_activation_height(Some(10));
+        let seller = ml_dsa_65_keygen().unwrap();
+        let buyer = ml_dsa_65_keygen().unwrap();
+        let seller_id = fixture_address(&seller.public_key);
+        let buyer_id = fixture_address(&buyer.public_key);
+        let issuer = "pfissuer000000000000000000000000000000000";
+        let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).unwrap();
+        let usd = asset.asset_id.as_str();
+        // Exercise both the native refund and the issued trustline refund.
+        for (x, y) in [(usd, "PFT"), ("PFT", usd)] {
+            let line = |owner: &str, balance| {
+                let mut line = TrustLine::new(owner, issuer, usd, 2_000, 10).unwrap();
+                line.balance = balance;
+                line
+            };
+            let mut ledger = LedgerState::new_with_assets(
+                vec![
+                    fixture_account(seller_id.clone(), 5_000, Some(fixture_public(&seller))),
+                    fixture_account(buyer_id.clone(), 5_000, Some(fixture_public(&buyer))),
+                ],
+                vec![asset.clone()],
+                vec![line(&seller_id, 100), line(&buyer_id, 1_000)],
+            );
+            let create = |key: &MlDsa65KeyPair, seq, sell: &str, gets, buy: &str, pays| {
+                signed_offer_transaction(
+                    &genesis,
+                    key,
+                    OFFER_CREATE_TRANSACTION_KIND,
+                    100,
+                    seq,
+                    OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+                        owner: fixture_address(&key.public_key),
+                        taker_gets_asset_id: sell.into(),
+                        taker_gets_amount: gets,
+                        taker_pays_asset_id: buy.into(),
+                        taker_pays_amount: pays,
+                        expiration_height: 0,
+                    }),
+                )
+            };
+            let execute = |state: &mut LedgerState, tx: &SignedOfferTransaction, height| {
+                let receipt = execute_offer_transaction_with_compatibility(
+                    &genesis, state, tx, height, rules,
+                );
+                assert!(receipt.accepted, "{receipt:?}");
+                receipt
+            };
+            // A partial entry whose residual cannot fund one atom releases all
+            // unspent inventory. No taker object, reserve or expansion charge.
+            let mut dust = ledger.clone();
+            execute(&mut dust, &create(&seller, 1, x, 2, y, 1), 9);
+            let receipt = execute(&mut dust, &create(&buyer, 1, y, 2, x, 3), 10);
+            assert_eq!(receipt.code, "filled");
+            assert_eq!(receipt.state_expansion_fee, 0);
+            assert!(receipt.offer_id.is_none());
+            assert!(dust
+                .offers
+                .iter()
+                .all(|o| !o.is_open() && o.reserve_paid == 0));
+            assert_offer_conservation(&genesis, &dust, usd, 1_100, 9_800);
+
+            execute(&mut ledger, &create(&seller, 1, x, 22, y, 198), 7);
+            let bid = create(&buyer, 1, y, 1_000, x, 100);
+            let mut legacy = ledger.clone();
+            let old_id = execute(&mut legacy, &bid, 8).offer_id.unwrap();
+            let old = legacy.offer(&old_id).unwrap().clone();
+            assert_eq!(
+                (
+                    old.taker_gets_amount_remaining,
+                    old.taker_pays_amount_remaining
+                ),
+                (802, 78)
+            );
+            let take = create(&seller, 2, x, 39, y, 401);
+            let old_fill = execute(&mut legacy.clone(), &take, 9).offer_fills.remove(0);
+            assert_eq!(
+                (old_fill.maker_sends_amount, old_fill.taker_sends_amount),
+                (401, 39)
+            );
+            assert!(401 * old.original_taker_pays_amount > 39 * old.original_taker_gets_amount);
+
+            // The very same signed take cannot consume the old bid at activation.
+            let estimate =
+                offer_fee_estimate_with_compatibility(&genesis, &legacy, &take, 10, rules);
+            assert_eq!(estimate.estimated_cross_count, 0);
+            assert!(execute(&mut legacy, &take, 10).offer_fills.is_empty());
+            assert_eq!(legacy.offer(&old_id), Some(&old));
+
+            let id = execute(&mut ledger, &bid, 10).offer_id.unwrap();
+            let standing = ledger.offer(&id).unwrap();
+            assert_eq!(
+                (
+                    standing.original_taker_gets_amount,
+                    standing.original_taker_pays_amount
+                ),
+                (1_000, 100)
+            );
+            assert_eq!(
+                (
+                    standing.taker_gets_amount_remaining,
+                    standing.taker_pays_amount_remaining
+                ),
+                (780, 78)
+            );
+            if y == "PFT" {
+                assert_eq!(
+                    ledger.account(&buyer_id).unwrap().balance,
+                    5_000 - 100 - 978 - OFFER_OBJECT_RESERVE
+                );
+            } else {
+                assert_eq!(
+                    ledger
+                        .trustline_for_account_asset(&buyer_id, usd)
+                        .unwrap()
+                        .balance,
+                    22
+                );
+            }
+            assert_offer_conservation(&genesis, &ledger, usd, 1_100, 9_800);
+            for (seq, remaining) in [(2, 39), (3, 0)] {
+                let tx = create(&seller, seq, x, 39, y, 390);
+                let receipt = execute(&mut ledger, &tx, 9 + seq);
+                let fill = &receipt.offer_fills[0];
+                assert_eq!(fill.maker_offer_id, id);
+                assert_eq!(
+                    (fill.maker_sends_amount, fill.taker_sends_amount),
+                    (390, 39)
+                );
+                assert_eq!(
+                    (
+                        fill.maker_taker_gets_remaining,
+                        fill.maker_taker_pays_remaining
+                    ),
+                    (10 * remaining, remaining)
+                );
+                assert_offer_conservation(&genesis, &ledger, usd, 1_100, 9_800 - 100 * (seq - 1));
+            }
+            assert_eq!(ledger.offer(&id).unwrap().reserve_paid, 0);
+        }
+    }
+
+    #[test]
+    fn offer_limit_price_dust_quote_matches_planner() {
+        // Buy 3 for 2. Spending 1 for 2 leaves a target of 1 worth <1 sell atom.
+        let genesis = fixture_genesis("test");
+        let (ledger, mut bid) = offer_planner_fixture(&[(2, 1)], 3);
+        let key = ml_dsa_65_keygen().unwrap();
+        bid.owner = fixture_address(&key.public_key);
+        bid.taker_gets_amount = 2;
+        let tx = signed_offer_transaction(
+            &genesis,
+            &key,
+            OFFER_CREATE_TRANSACTION_KIND,
+            100,
+            1,
+            OfferTransactionOperation::OfferCreate(bid.clone()),
+        );
+        let rules = AssetExecutionCompatibility::strict()
+            .with_dex_limit_price_v1_activation_height(Some(10));
+        for (height, residual) in [(9, true), (10, false)] {
+            let quote =
+                offer_fee_estimate_with_compatibility(&genesis, &ledger, &tx, height, rules);
+            assert_eq!(quote.estimated_cross_count, 1);
+            assert_eq!(quote.will_create_residual_offer, residual);
+            assert_eq!(
+                quote.state_expansion_fee,
+                if residual {
+                    OFFER_STATE_EXPANSION_FEE
+                } else {
+                    0
+                }
+            );
+            let (plan, _) = plan_offer_matches(
+                &ledger,
+                &bid,
+                height,
+                false,
+                DexMatchRules::at(&genesis, rules, height),
+            )
+            .unwrap();
+            assert_eq!(plan.taker_sell_refund, u64::from(!residual));
+            assert_eq!(offer_create_has_residual(&plan), residual);
+        }
+    }
+
+    #[test]
+    fn offer_limit_price_rounds_once_after_multiple_entry_fills() {
+        let rules = DexMatchRules {
+            fill_budget: true,
+            limit_price: true,
+            grid: None,
+        };
+        for (budget, target, quotes) in [
+            (7, 5, vec![(1, 1), (1, 1)]),
+            (u64::MAX, u64::MAX - 1, vec![(2, 1), (1, 1)]),
+            (u64::MAX - 1, u64::MAX, vec![(3, 1), (2, 1)]),
+        ] {
+            let (ledger, mut bid) = offer_planner_fixture(&quotes, target);
+            bid.taker_gets_amount = budget;
+            let (plan, _) = plan_offer_matches(&ledger, &bid, 2, false, rules).unwrap();
+            assert_eq!(plan.fills.len(), 2);
+            let sell = plan.taker_gets_remaining;
+            let buy = plan.taker_pays_remaining;
+            assert_eq!(sell + plan.taker_sell_refund, budget - 2);
+            let bound = u128::from(buy) * u128::from(budget);
+            assert!(u128::from(sell) * u128::from(target) <= bound);
+            assert!((u128::from(sell) + 1) * u128::from(target) > bound);
+        }
+    }
+
+    #[test]
+    fn offer_limit_price_small_atom_pairs_preserve_every_executable_lot() {
+        let rules = DexMatchRules {
+            fill_budget: true,
+            limit_price: true,
+            grid: None,
+        };
+        let (mut ledger, mut bid) = offer_planner_fixture(&[(1, 1)], 1);
+        for budget in 1..=12 {
+            for target in 2..=12 {
+                bid.taker_gets_amount = budget;
+                bid.taker_pays_amount = target;
+                for received in 1..target {
+                    for spent in 1..=budget {
+                        if spent * target > received * budget {
+                            continue;
+                        }
+                        let maker = &mut ledger.offers[0];
+                        maker.taker_gets_amount_remaining = received;
+                        maker.original_taker_gets_amount = received;
+                        maker.taker_pays_amount_remaining = spent;
+                        maker.original_taker_pays_amount = spent;
+                        let (plan, _) = plan_offer_matches(&ledger, &bid, 2, false, rules).unwrap();
+                        let sell = plan.taker_gets_remaining;
+                        let buy = plan.taker_pays_remaining;
+                        assert_eq!(sell + plan.taker_sell_refund + spent, budget);
+                        assert_eq!(buy + received, target);
+                        assert_eq!(sell, buy * budget / target);
+                        if sell == 0 {
+                            assert!(!offer_create_has_residual(&plan));
+                            continue;
+                        }
+                        let mut resting = ledger.offers[0].clone();
+                        resting.original_taker_gets_amount = budget;
+                        resting.original_taker_pays_amount = target;
+                        resting.taker_gets_amount_remaining = sell;
+                        resting.taker_pays_amount_remaining = buy;
+                        assert!(offer_respects_maker_limit(&resting));
+                        let divisor = gcd_u64(sell, buy);
+                        for lots in 1..=divisor {
+                            let size = lots * (sell / divisor);
+                            let (sent, paid) = integer_offer_fill_amounts(&resting, buy, size, None).unwrap();
+                            assert_eq!(sent, size);
+                            assert!(sent * target <= paid * budget);
+                            assert!((sell - sent) * target <= (buy - paid) * budget);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn offer_create_partial_cross_leaves_residual_offer() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let maker_key = ml_dsa_65_keygen().expect("maker keygen");
         let taker_key = ml_dsa_65_keygen().expect("taker keygen");
-        let maker = address_from_public_key(&maker_key.public_key);
-        let taker = address_from_public_key(&taker_key.public_key);
+        let maker = fixture_address(&maker_key.public_key);
+        let taker = fixture_address(&taker_key.public_key);
         let issuer = "pfissuer000000000000000000000000000000000";
         let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).expect("asset");
         let mut maker_line =
@@ -289,12 +851,12 @@
             TrustLine::new(taker.clone(), issuer, asset.asset_id.clone(), 100, 10).expect("line");
         let mut ledger = LedgerState::new_with_assets(
             vec![
-                Account::new(
+                fixture_account(
                     maker.clone(),
                     200,
                     Some(bytes_to_hex(&maker_key.public_key)),
                 ),
-                Account::new(
+                fixture_account(
                     taker.clone(),
                     300,
                     Some(bytes_to_hex(&taker_key.public_key)),
@@ -374,11 +936,11 @@
     #[test]
     fn offer_transactions_conserve_native_and_issued_assets_through_partial_fill_cancel_and_reject()
     {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let maker_key = ml_dsa_65_keygen().expect("maker keygen");
         let taker_key = ml_dsa_65_keygen().expect("taker keygen");
-        let maker = address_from_public_key(&maker_key.public_key);
-        let taker = address_from_public_key(&taker_key.public_key);
+        let maker = fixture_address(&maker_key.public_key);
+        let taker = fixture_address(&taker_key.public_key);
         let issuer = "pfissuer000000000000000000000000000000000";
         let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).expect("asset");
         let mut maker_line =
@@ -388,12 +950,12 @@
             TrustLine::new(taker.clone(), issuer, asset.asset_id.clone(), 200, 10).expect("line");
         let mut ledger = LedgerState::new_with_assets(
             vec![
-                Account::new(
+                fixture_account(
                     maker.clone(),
                     500,
                     Some(bytes_to_hex(&maker_key.public_key)),
                 ),
-                Account::new(
+                fixture_account(
                     taker.clone(),
                     600,
                     Some(bytes_to_hex(&taker_key.public_key)),
@@ -621,16 +1183,16 @@
 
     #[test]
     fn offer_create_rejects_issued_buy_capacity_over_limit() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
-        let owner = address_from_public_key(&key_pair.public_key);
+        let owner = fixture_address(&key_pair.public_key);
         let issuer = "pfissuer000000000000000000000000000000000";
         let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).expect("asset");
         let mut trustline =
             TrustLine::new(owner.clone(), issuer, asset.asset_id.clone(), 50, 10).expect("line");
         trustline.balance = 30;
         let mut ledger = LedgerState::new_with_assets(
-            vec![Account::new(
+            vec![fixture_account(
                 owner.clone(),
                 200,
                 Some(bytes_to_hex(&key_pair.public_key)),
@@ -661,15 +1223,15 @@
 
     #[test]
     fn offer_create_rejection_does_not_lock_partial_reserve() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
-        let owner = address_from_public_key(&key_pair.public_key);
+        let owner = fixture_address(&key_pair.public_key);
         let issuer = "pfissuer000000000000000000000000000000000";
         let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).expect("asset");
         let trustline =
             TrustLine::new(owner.clone(), issuer, asset.asset_id.clone(), 100, 10).expect("line");
         let mut ledger = LedgerState::new_with_assets(
-            vec![Account::new(
+            vec![fixture_account(
                 owner.clone(),
                 200,
                 Some(bytes_to_hex(&key_pair.public_key)),
@@ -706,15 +1268,15 @@
 
     #[test]
     fn transfer_charges_state_expansion_fee_only_for_new_recipient_accounts() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
-        let from = address_from_public_key(&key_pair.public_key);
-        let existing = "pfexistingrecipient000000000000000000000".to_string();
-        let new_recipient = "pfnewrecipient0000000000000000000000000".to_string();
+        let from = fixture_address(&key_pair.public_key);
+        let existing = fixture_destination("pfexistingrecipient000000000000000000000");
+        let new_recipient = fixture_destination("pfnewrecipient0000000000000000000000000");
         let mut ledger = LedgerState::new(vec![
-            Account::new(from.clone(), 200, Some(public_key_hex.clone())),
-            Account::new(existing.clone(), ACCOUNT_RESERVE, None),
+            fixture_account(from.clone(), 200, Some(public_key_hex.clone())),
+            fixture_account(existing.clone(), ACCOUNT_RESERVE, None),
         ]);
 
         let underpriced_new = signed_transfer(
@@ -778,15 +1340,15 @@
 
     #[test]
     fn first_spend_binds_funded_account_public_key() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let faucet_key_pair = ml_dsa_65_keygen().expect("faucet keygen");
         let faucet_public_key_hex = bytes_to_hex(&faucet_key_pair.public_key);
-        let faucet = address_from_public_key(&faucet_key_pair.public_key);
+        let faucet = fixture_address(&faucet_key_pair.public_key);
         let wallet_key_pair = ml_dsa_65_keygen().expect("wallet keygen");
         let wallet_public_key_hex = bytes_to_hex(&wallet_key_pair.public_key);
-        let wallet = address_from_public_key(&wallet_key_pair.public_key);
+        let wallet = fixture_address(&wallet_key_pair.public_key);
         let mut ledger =
-            LedgerState::new(vec![Account::new(faucet, 150, Some(faucet_public_key_hex))]);
+            LedgerState::new(vec![fixture_account(faucet, 150, Some(faucet_public_key_hex))]);
 
         let funding =
             signed_transfer_with_minimum_fee(&genesis, &faucet_key_pair, wallet.clone(), 70, 1);
@@ -798,12 +1360,17 @@
         let spend = signed_transfer_with_minimum_fee(
             &genesis,
             &wallet_key_pair,
-            "pfwalletrecipient0000000000000000000001".to_string(),
+            fixture_destination("pfwalletrecipient0000000000000000000001"),
             15,
             1,
         );
         let spend_receipt = execute_transfer(&genesis, &mut ledger, &spend);
 
+        if root_fixture_enabled() {
+            assert_eq!(spend_receipt.code, "sender_mismatch");
+            assert_eq!(ledger.account(&wallet).unwrap().sequence, 0);
+            return;
+        }
         assert!(spend_receipt.accepted, "{spend_receipt:?}");
         assert_eq!(
             ledger.account(&wallet).unwrap().public_key_hex.as_deref(),
@@ -814,11 +1381,11 @@
 
     #[test]
     fn transfer_rejects_missing_fee() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
-        let from = address_from_public_key(&key_pair.public_key);
-        let mut ledger = LedgerState::new(vec![Account::new(
+        let from = fixture_address(&key_pair.public_key);
+        let mut ledger = LedgerState::new(vec![fixture_account(
             from.clone(),
             100,
             Some(public_key_hex.clone()),
@@ -827,7 +1394,7 @@
         let transfer = signed_transfer(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             0,
             1,
@@ -841,12 +1408,12 @@
 
     #[test]
     fn transfer_rejects_sender_or_recipient_below_reserve() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
-        let from = address_from_public_key(&key_pair.public_key);
+        let from = fixture_address(&key_pair.public_key);
 
-        let mut sender_reserve_ledger = LedgerState::new(vec![Account::new(
+        let mut sender_reserve_ledger = LedgerState::new(vec![fixture_account(
             from.clone(),
             100,
             Some(public_key_hex.clone()),
@@ -854,7 +1421,7 @@
         let sender_reserve_transfer = signed_transfer_with_minimum_fee(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             1,
         );
@@ -869,11 +1436,11 @@
         assert_eq!(sender_receipt.code, "below_account_reserve");
 
         let mut recipient_reserve_ledger =
-            LedgerState::new(vec![Account::new(from, 100, Some(public_key_hex))]);
+            LedgerState::new(vec![fixture_account(from, 100, Some(public_key_hex))]);
         let recipient_reserve_transfer = signed_transfer_with_minimum_fee(
             &genesis,
             &key_pair,
-            "pfdustrecipient000000000000000000000000".to_string(),
+            fixture_destination("pfdustrecipient000000000000000000000000"),
             ACCOUNT_RESERVE - 1,
             1,
         );
@@ -888,11 +1455,11 @@
 
     #[test]
     fn transfer_to_fee_collector_keeps_amount_and_burns_fee() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
-        let from = address_from_public_key(&key_pair.public_key);
-        let mut ledger = LedgerState::new(vec![Account::new(
+        let from = fixture_address(&key_pair.public_key);
+        let mut ledger = LedgerState::new(vec![fixture_account(
             from.clone(),
             100,
             Some(public_key_hex.clone()),
@@ -908,6 +1475,11 @@
 
         let receipt = execute_transfer(&genesis, &mut ledger, &transfer);
 
+        if root_fixture_enabled() {
+            assert_eq!(receipt.code, "invalid_recipient_address");
+            assert!(ledger.account(FEE_COLLECTOR_ADDRESS).is_none());
+            return;
+        }
         assert!(receipt.accepted, "{receipt:?}");
         assert_eq!(ledger.account(FEE_COLLECTOR_ADDRESS).unwrap().balance, 25);
         assert_eq!(receipt.fee_burned, transfer.unsigned.fee);
@@ -915,11 +1487,11 @@
 
     #[test]
     fn transfer_rejects_wrong_signed_domain_fields() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
-        let from = address_from_public_key(&key_pair.public_key);
-        let ledger = LedgerState::new(vec![Account::new(
+        let from = fixture_address(&key_pair.public_key);
+        let ledger = LedgerState::new(vec![fixture_account(
             from.clone(),
             100,
             Some(public_key_hex.clone()),
@@ -927,7 +1499,7 @@
         let transfer = signed_transfer_with_minimum_fee(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             1,
         );
@@ -970,7 +1542,7 @@
         let mut malformed_domain = signed_transfer_with_minimum_fee(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             1,
         );
@@ -990,10 +1562,11 @@
     ) -> SignedTransfer {
         let algorithm_id = key_pair.scheme.algorithm_id().to_string();
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
-        let from = address_from_public_key(&key_pair.public_key);
+        let from = fixture_address(&key_pair.public_key);
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -1005,6 +1578,7 @@
                 amount,
                 fee,
                 sequence,
+                orchard_deposit_binding: None,
             };
             let signature = postfiat_crypto_provider::signature::sign_with_seed(
                 key_pair.scheme,
@@ -1040,15 +1614,16 @@
     #[test]
     fn slh_transfer_checks_scheme_context_lengths_and_fees() {
         use postfiat_crypto_provider::{signature, SignatureScheme, TX_SIGNATURE_CONTEXT};
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         for scheme in [
             SignatureScheme::SlhDsaSha2_256s,
             SignatureScheme::SlhDsaShake256s,
         ] {
             let pair = signature::keygen(scheme).unwrap();
-            let from = address_from_public_key(&pair.public_key);
-            let funded = LedgerState::new(vec![Account::new(from.clone(), 1_000, None)]);
+            let from = fixture_address(&pair.public_key);
+            let funded = LedgerState::new(vec![fixture_account(from.clone(), 1_000, None)]);
             let unsigned = UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(&genesis),
                 protocol_version: genesis.protocol_version,
@@ -1060,6 +1635,7 @@
                 amount: 25,
                 fee: 250,
                 sequence: 1,
+                orchard_deposit_binding: None,
             };
             let sig = signature::sign(
                 scheme,
@@ -1178,8 +1754,9 @@
 
     #[test]
     fn transfer_default_allowed_schemes_refuses_ml_dsa_87_and_unknown_algorithms() {
-        let genesis = Genesis::new("postfiat-local");
-        let recipient = "bridge-recipient-000000000000000000000000".to_string();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
+        let genesis = fixture_genesis("postfiat-local");
+        let recipient = fixture_destination("bridge-recipient-000000000000000000000000");
 
         // Envelope within default hex caps naming ML-DSA-87 reaches scheme parsing
         // and is refused with unsupported_signature_algorithm.
@@ -1188,8 +1765,8 @@
             &[0x41u8; 32],
         )
         .expect("65 keygen");
-        let from65 = address_from_public_key(&kp65.public_key);
-        let base_ledger = LedgerState::new(vec![Account::new(from65.clone(), 500, None)]);
+        let from65 = fixture_address(&kp65.public_key);
+        let base_ledger = LedgerState::new(vec![fixture_account(from65.clone(), 500, None)]);
         let valid_65 = signed_transfer_for_scheme(&genesis, &kp65, recipient.clone(), 25, 1);
 
         let mut claim_87 = valid_65.clone();
@@ -1214,8 +1791,8 @@
             &[0x42u8; 32],
         )
         .expect("87 keygen");
-        let from87 = address_from_public_key(&kp87.public_key);
-        let ledger87 = LedgerState::new(vec![Account::new(from87, 500, None)]);
+        let from87 = fixture_address(&kp87.public_key);
+        let ledger87 = LedgerState::new(vec![fixture_account(from87, 500, None)]);
         let real_87 = signed_transfer_for_scheme(&genesis, &kp87, recipient, 25, 1);
         let rejected_cap = execute_transfer(&genesis, &mut ledger87.clone(), &real_87);
         assert!(!rejected_cap.accepted);
@@ -1238,16 +1815,17 @@
 
     #[test]
     fn transfer_verifies_ml_dsa_87_when_allowed_and_rejects_cross_scheme_confusion() {
-        let genesis = Genesis::new("postfiat-local");
-        let recipient = "bridge-recipient-000000000000000000000000".to_string();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
+        let genesis = fixture_genesis("postfiat-local");
+        let recipient = fixture_destination("bridge-recipient-000000000000000000000000");
 
         let kp87 = postfiat_crypto_provider::signature::keygen_from_seed(
             postfiat_crypto_provider::SignatureScheme::MlDsa87,
             &[0x87u8; 32],
         )
         .expect("87 keygen");
-        let from87 = address_from_public_key(&kp87.public_key);
-        let base_ledger = LedgerState::new(vec![Account::new(from87.clone(), 500, None)]);
+        let from87 = fixture_address(&kp87.public_key);
+        let base_ledger = LedgerState::new(vec![fixture_account(from87.clone(), 500, None)]);
         let transfer_87 = signed_transfer_for_scheme(&genesis, &kp87, recipient.clone(), 25, 1);
 
         let allow_both = postfiat_crypto_provider::AllowedSchemes::new(
@@ -1310,8 +1888,8 @@
             &[0x65u8; 32],
         )
         .expect("65 keygen");
-        let from65 = address_from_public_key(&kp65.public_key);
-        let ledger65 = LedgerState::new(vec![Account::new(from65, 500, None)]);
+        let from65 = fixture_address(&kp65.public_key);
+        let ledger65 = LedgerState::new(vec![fixture_account(from65, 500, None)]);
         let transfer_65 = signed_transfer_for_scheme(&genesis, &kp65, recipient, 25, 1);
 
         // ML-DSA-65 transfer is refused when only ML-DSA-87 is allowed.
@@ -1356,10 +1934,10 @@
         assert_eq!(nav_per_unit, 591_217_335);
         assert!(verified_net_assets > circulating_supply * nav_per_unit);
 
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let mut ledger = LedgerState::new(vec![Account::new(
+        let issuer = fixture_address(&issuer_key.public_key);
+        let mut ledger = LedgerState::new(vec![fixture_account(
             issuer.clone(),
             10_000,
             Some(bytes_to_hex(&issuer_key.public_key)),
@@ -1446,6 +2024,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1473,6 +2052,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1627,6 +2207,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             7,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1654,6 +2235,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             7,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -2022,6 +2604,160 @@
         assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
     }
 
+    fn vault_bridge_propose_with_liveness_gate(
+        ledger: &mut LedgerState,
+        operation: &VaultBridgeDepositProposeOperation,
+        block_height: u64,
+        activation_height: Option<u64>,
+    ) -> Result<(), (&'static str, String)> {
+        apply_vault_bridge_deposit_propose_with_genesis(
+            &Genesis::new("postfiat-execution-test"),
+            ledger,
+            operation,
+            block_height,
+            AssetExecutionCompatibility::strict()
+                .with_vault_bridge_deposit_liveness_v1_activation_height(activation_height),
+        )
+    }
+
+    #[test]
+    fn vault_bridge_expired_unclaimed_deposit_is_renewed_in_place_from_the_liveness_gate() {
+        let evidence = vault_bridge_evidence(1_000_000, "b6");
+        let (mut ledger, asset_id, policy_hash) =
+            vault_bridge_stage1_fixture(evidence.source_domain(), "42".repeat(48));
+        let first =
+            vault_bridge_stage1_propose_operation(asset_id.clone(), policy_hash.clone(), evidence.clone());
+        apply_vault_bridge_deposit_propose(&mut ledger, &first, 1).expect("first propose");
+        let expired_height = first.expires_at_height + 1;
+        let mut renewal = first.clone();
+        renewal.proposer = "stage1-renewer".to_string();
+        renewal.expires_at_height = 2_000;
+
+        // Historical rule: unset, or scheduled for a later height.
+        for activation in [None, Some(0), Some(expired_height + 1)] {
+            let before = ledger.clone();
+            let err = vault_bridge_propose_with_liveness_gate(
+                &mut ledger,
+                &renewal,
+                expired_height,
+                activation,
+            )
+            .expect_err("expired record still blocks its deposit_id before the gate");
+            assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+            assert_eq!(ledger, before);
+        }
+
+        // A record that can still be claimed is an active duplicate.
+        let err = vault_bridge_propose_with_liveness_gate(&mut ledger, &renewal, 50, Some(2))
+            .expect_err("active duplicate");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+
+        // The renewal must carry the recorded evidence. The deposit_id already
+        // commits the recipient and amount; the rest may not change either.
+        let mut changed = renewal.clone();
+        changed.evidence.block_hash = "66".repeat(32);
+        changed.evidence_root =
+            vault_bridge_deposit_evidence_root(&changed.evidence).expect("changed evidence root");
+        let before = ledger.clone();
+        let err =
+            vault_bridge_propose_with_liveness_gate(&mut ledger, &changed, expired_height, Some(2))
+                .expect_err("changed evidence under a used deposit_id");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+        assert_eq!(ledger, before);
+
+        vault_bridge_propose_with_liveness_gate(&mut ledger, &renewal, expired_height, Some(2))
+            .expect("expired unclaimed deposit is renewed");
+        assert_eq!(ledger.vault_bridge_deposits.len(), 1, "replaced in place");
+        let record = ledger
+            .vault_bridge_deposit(&asset_id, &first.evidence_root)
+            .expect("renewed record keeps its identity");
+        assert_eq!(record.evidence, evidence);
+        assert_eq!(record.status, VAULT_BRIDGE_DEPOSIT_STATUS_PENDING);
+        assert_eq!(record.proposer, "stage1-renewer");
+        assert_eq!(record.submitted_at_height, expired_height);
+        assert_eq!(record.expires_at_height, 2_000);
+
+        // Renewed, it is an active record again.
+        let err = vault_bridge_propose_with_liveness_gate(
+            &mut ledger,
+            &renewal,
+            expired_height + 1,
+            Some(2),
+        )
+        .expect_err("renewed record blocks a second renewal");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    }
+
+    #[test]
+    fn vault_bridge_finalized_expired_or_snapshot_stale_deposit_is_renewable_but_challenged_is_not() {
+        let (mut ledger, asset_id, policy_hash, evidence, evidence_root) =
+            vault_bridge_stage2_fixture(1, 6);
+        let propose =
+            vault_bridge_stage1_propose_operation(asset_id.clone(), policy_hash, evidence.clone());
+        apply_vault_bridge_deposit_propose(&mut ledger, &propose, 1).expect("propose");
+        let observation = VaultBridgeDepositObservation::success_for_evidence(&evidence, 6);
+        let attest =
+            vault_bridge_stage2_attest_operation(asset_id.clone(), evidence_root.clone(), observation);
+        apply_vault_bridge_deposit_attest(&mut ledger, &attest, 2).expect("attest");
+        apply_vault_bridge_deposit_finalize(
+            &mut ledger,
+            &VaultBridgeDepositFinalizeOperation {
+                finalizer: "stage2-finalizer".to_string(),
+                asset_id: asset_id.clone(),
+                evidence_root: evidence_root.clone(),
+            },
+            3,
+        )
+        .expect("finalize");
+        assert_eq!(ledger.vault_bridge_deposits[0].status, VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED);
+        let max_snapshot_age = ledger.nav_proof_profiles[0].max_snapshot_age_blocks;
+        assert!(max_snapshot_age > 0 && 1 + max_snapshot_age < propose.expires_at_height);
+
+        // The claim path refuses a record older than the profile snapshot age
+        // even before `expires_at_height`, so that record is renewable too.
+        let snapshot_stale_height = 1 + max_snapshot_age + 1;
+        let mut renewal = propose.clone();
+        renewal.expires_at_height = 5_000;
+        let err = vault_bridge_propose_with_liveness_gate(
+            &mut ledger.clone(),
+            &renewal,
+            snapshot_stale_height - 1,
+            Some(2),
+        )
+        .expect_err("finalized record that is still claimable");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+        for height in [snapshot_stale_height, propose.expires_at_height + 1] {
+            let mut renewed = ledger.clone();
+            vault_bridge_propose_with_liveness_gate(&mut renewed, &renewal, height, Some(2))
+                .expect("finalized, unclaimed, no longer claimable");
+            assert_eq!(renewed.vault_bridge_deposits.len(), 1);
+            let record = &renewed.vault_bridge_deposits[0];
+            assert_eq!(record.status, VAULT_BRIDGE_DEPOSIT_STATUS_PENDING);
+            assert_eq!(record.finalized_at_height, 0);
+            assert!(record.attestations.is_empty(), "a renewal is verified again");
+            assert_eq!(record.evidence, evidence);
+            assert_eq!(record.submitted_at_height, height);
+        }
+
+        let mut challenged = ledger.clone();
+        {
+            let record = &mut challenged.vault_bridge_deposits[0];
+            record.status = VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED.to_string();
+            record.finalized_at_height = 0;
+            record.challenger = "stage2-challenger".to_string();
+            record.challenge_hash = "c7".repeat(48);
+            record.validate().expect("challenged record");
+        }
+        let err = vault_bridge_propose_with_liveness_gate(
+            &mut challenged,
+            &renewal,
+            propose.expires_at_height + 1,
+            Some(2),
+        )
+        .expect_err("a challenged record is not renewed");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    }
+
     #[test]
     fn vault_bridge_stage1_duplicate_receipt_rejected_without_mutation() {
         let (genesis, mut ledger, _, issuer, _, asset_id, _) =
@@ -2081,10 +2817,10 @@
         String,
         String,
     ) {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let holder = "stage1-holder".to_string();
+        let issuer = fixture_address(&issuer_key.public_key);
+        let holder = fixture_destination("stage1-holder");
         let evidence = vault_bridge_evidence(1_000_000, "c1");
         let policy_hash = "42".repeat(48);
         let profile = postfiat_types::NavProofProfile::new(
@@ -2132,12 +2868,12 @@
         nav_asset.validate().expect("vault bridge nav asset valid");
         let mut ledger = LedgerState::new_with_assets(
             vec![
-                Account::new(
+                fixture_account(
                     issuer.clone(),
                     10_000,
                     Some(bytes_to_hex(&issuer_key.public_key)),
                 ),
-                Account::new(holder.clone(), 10_000, None),
+                fixture_account(holder.clone(), 10_000, None),
             ],
             vec![asset],
             vec![holder_line],
@@ -2304,9 +3040,9 @@
 
     #[test]
     fn bridge_verification_activation_rejects_zero_confirmation_asset_profile() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
-        let issuer = address_from_public_key(&issuer_key.public_key);
+        let issuer = fixture_address(&issuer_key.public_key);
         let evidence = vault_bridge_evidence(1_000_000, "d2");
         let policy_hash = "43".repeat(48);
         let legacy_profile =
@@ -2352,7 +3088,7 @@
         let asset = AssetDefinition::new(&genesis.chain_id, issuer.clone(), "PFUSDC", 94, 6)
             .expect("vault bridge asset");
         let asset_id = asset.asset_id.clone();
-        let mut initial_ledger = LedgerState::new(vec![Account::new(
+        let mut initial_ledger = LedgerState::new(vec![fixture_account(
             issuer.clone(),
             10_000,
             Some(bytes_to_hex(&issuer_key.public_key)),
@@ -2457,14 +3193,15 @@
 
     #[test]
     fn h94_fabricated_block_admission_stage2_must_flip() {
+        let _historical_fixture = pin_historical_fixture();
         // Stage 2 flips the Stage 1 documentation vector: a structurally valid
         // but fabricated EVM source claim cannot collect an observer-confirmed
         // receipt quorum, so it must not mint.
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
         let holder_key = ml_dsa_65_keygen().expect("holder keygen");
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let holder = address_from_public_key(&holder_key.public_key);
+        let issuer = fixture_address(&issuer_key.public_key);
+        let holder = fixture_address(&holder_key.public_key);
         let evidence = h94_fabricated_evidence_for_stage2_flip();
         evidence
             .validate()
@@ -2476,17 +3213,17 @@
                 .to_string();
         let evidence_root = vault_bridge_deposit_evidence_root(&evidence).expect("h94 evidence root");
         let mut ledger = LedgerState::new(vec![
-            Account::new(
+            fixture_account(
                 issuer.clone(),
                 10_000,
                 Some(bytes_to_hex(&issuer_key.public_key)),
             ),
-            Account::new(
+            fixture_account(
                 holder.clone(),
                 10_000,
                 Some(bytes_to_hex(&holder_key.public_key)),
             ),
-            Account::new(recipient.clone(), 10_000, None),
+            fixture_account(recipient.clone(), 10_000, None),
         ]);
 
         let profile_register = signed_asset_transaction_with_minimum_fee(
@@ -2669,7 +3406,7 @@
 
     #[test]
     fn rotated_route_uses_pinned_profile_for_in_flight_deposit_challenge() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer = "rotation-issuer";
         let challenger = "rotation-challenger";
         let asset = AssetDefinition::new(&genesis.chain_id, issuer, "pfUSDC", 1, 6)
@@ -2726,11 +3463,11 @@
         )
         .expect("NAV asset");
         let mut ledger = LedgerState::new_with_assets(
-            vec![Account::new(challenger, ACCOUNT_RESERVE + 10, None)],
+            vec![fixture_account(challenger, ACCOUNT_RESERVE + 10, None)],
             vec![asset.clone()],
             Vec::new(),
         );
-        ledger.nav_proof_profiles = vec![old_profile, current_profile.clone()];
+        ledger.nav_proof_profiles = postfiat_types::ledger_vec(vec![old_profile, current_profile.clone()]);
         ledger.nav_assets.push(nav_asset);
         let evidence_root =
             vault_bridge_deposit_evidence_root(&evidence).expect("deposit root");
@@ -2770,7 +3507,7 @@
         missing_historical.vault_bridge_deposits[0].challenger.clear();
         missing_historical.vault_bridge_deposits[0].challenge_hash.clear();
         missing_historical.vault_bridge_deposits[0].challenge_bond = 0;
-        missing_historical.nav_proof_profiles = vec![current_profile];
+        missing_historical.nav_proof_profiles = postfiat_types::ledger_vec(vec![current_profile]);
         let before = missing_historical.clone();
         let error = apply_vault_bridge_deposit_challenge(&mut missing_historical, &operation, 2)
             .expect_err("unregistered current profile must fail closed");
@@ -2791,7 +3528,7 @@
         let mut asset = AssetDefinition::new(&g.chain_id, "issuer", "PFUSDC", 1, 6).unwrap();
         asset.asset_id = series.clone();
         let mut ledger =
-            LedgerState::new_with_assets(vec![Account::new("holder", 200, None)], vec![asset], vec![]);
+            LedgerState::new_with_assets(vec![fixture_account("holder", 200, None)], vec![asset], vec![]);
         let pay = IssuedPaymentOperation {
             from: "issuer".into(),
             to: "holder".into(),
@@ -2819,8 +3556,8 @@
         g.consensus_v2_activation_height = Some(1);
         let issuer_key = ml_dsa_65_keygen().unwrap();
         let holder_key = ml_dsa_65_keygen().unwrap();
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let holder = address_from_public_key(&holder_key.public_key);
+        let issuer = fixture_address(&issuer_key.public_key);
+        let holder = fixture_address(&holder_key.public_key);
         // A local issuer with clawback enabled exercises even the permissioned path.
         let mut family = AssetDefinition::new(&g.chain_id, &issuer, "PFUSDC", 1, 6).unwrap();
         family.clawback_enabled = true;
@@ -2836,8 +3573,8 @@
         line.authorized = true;
         let ledger = LedgerState::new_with_assets(
             vec![
-                Account::new(&issuer, 1_000_000, None),
-                Account::new(&holder, 1_000_000, None),
+                fixture_account(&issuer, 1_000_000, None),
+                fixture_account(&holder, 1_000_000, None),
             ],
             vec![family, series],
             vec![line],
@@ -2862,6 +3599,7 @@
             (
                 &holder_key,
                 AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+                    orchard_delivery: None,
                     owner: holder.clone(),
                     issuer: issuer.clone(),
                     asset_id: solana_exit::SERIES.into(),
@@ -2871,6 +3609,7 @@
             (
                 &issuer_key,
                 AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+                    owned_inputs: Vec::new(),
                     owner: holder.clone(),
                     issuer: issuer.clone(),
                     asset_id: solana_exit::SERIES.into(),
@@ -2909,5 +3648,418 @@
                 );
                 assert!(after_release == ledger, "{kind} mutated the ledger");
             }
+        }
+    }
+
+    #[test]
+    fn dex_grid_rejects_dust_before_lock_and_replays_identical_signed_offers_below_height() {
+        let genesis = fixture_genesis("postfiat-local");
+        let maker = ml_dsa_65_keygen().unwrap();
+        let taker = ml_dsa_65_keygen().unwrap();
+        let issuer = "pfissuer000000000000000000000000000000000";
+        let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).unwrap();
+        let mut ledger = LedgerState::new_with_assets(vec![], vec![asset.clone()], vec![]);
+        for key in [&maker, &taker] {
+            let owner = fixture_address(&key.public_key);
+            ledger.accounts.push(fixture_account(
+                owner.clone(),
+                5_000,
+                Some(fixture_public(key)),
+            ));
+            let mut line = TrustLine::new(owner, issuer, &asset.asset_id, 5_000, 10).unwrap();
+            line.balance = 1_000;
+            ledger.trustlines.push(line);
+        }
+        let mut pair = ["PFT", asset.asset_id.as_str()];
+        pair.sort();
+        let [base, quote] = pair;
+        let mut governance = genesis.initial_governance();
+        governance
+            .amendments
+            .push(postfiat_types::GovernanceAmendment {
+                kind: format!("dex_tick_lot_v1:{base}:{quote}:10:2"),
+                value: 10,
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                amendment_id: "grid".into(),
+                instance_id: "instance".into(),
+                proposal_id: "proposal".into(),
+                certificate_id: "certificate".into(),
+                proposer: "validator".into(),
+                validators: vec!["validator".into()],
+                quorum: 1,
+                support: vec!["validator".into()],
+                activation_height: 0,
+                veto_until_height: 0,
+                paused: false,
+                votes: vec![],
+                signed_authorizations: vec![],
+            });
+        let old = AssetExecutionCompatibility::strict();
+        let governed = old.with_governance_bindings(&governance);
+        let create = |key: &MlDsa65KeyPair, seq, sell: &str, gets, buy: &str, pays| {
+            signed_offer_transaction(
+                &genesis,
+                key,
+                OFFER_CREATE_TRANSACTION_KIND,
+                100,
+                seq,
+                OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+                    owner: fixture_address(&key.public_key),
+                    taker_gets_asset_id: sell.into(),
+                    taker_gets_amount: gets,
+                    taker_pays_asset_id: buy.into(),
+                    taker_pays_amount: pays,
+                    expiration_height: 0,
+                }),
+            )
+        };
+        for (b, q, code) in [
+            (1, 1, "offer_invalid_lot"),
+            (9, 10, "offer_invalid_lot"),
+            (11, 10, "offer_invalid_lot"),
+            (10, 1, "offer_invalid_tick"),
+            (10, 9, "offer_invalid_tick"),
+            (20, 17, "offer_invalid_tick"),
+        ] {
+            for tx in [
+                create(&maker, 1, base, b, quote, q),
+                create(&maker, 1, quote, q, base, b),
+            ] {
+                let mut legacy = ledger.clone();
+                let mut replay = ledger.clone();
+                let run = |l: &mut LedgerState, h, rules: AssetExecutionRules<'_>| {
+                    crate::execute_offer_transaction_with_compatibility(&genesis, l, &tx, h, rules)
+                };
+                let receipt = run(&mut legacy, 9, old);
+                assert!(receipt.accepted, "{receipt:?}");
+                assert_eq!(run(&mut replay, 9, governed), receipt);
+                assert_eq!(
+                    serde_json::to_vec(&legacy).unwrap(),
+                    serde_json::to_vec(&replay).unwrap()
+                );
+                let mut rejected = ledger.clone();
+                let receipt = run(&mut rejected, 10, governed);
+                assert!(!receipt.accepted);
+                assert_eq!(receipt.code, code);
+                assert_eq!(rejected, ledger);
+            }
+        }
+        let run = |l: &mut LedgerState, tx| {
+            let receipt =
+                crate::execute_offer_transaction_with_compatibility(&genesis, l, &tx, 10, governed);
+            assert!(receipt.accepted, "{receipt:?}");
+            receipt
+        };
+        run(&mut ledger, create(&maker, 1, base, 30, quote, 18));
+        let bid = create(&taker, 1, quote, 16, base, 20);
+        let fee = offer_fee_estimate_with_compatibility(&genesis, &ledger, &bid, 10, governed);
+        assert_eq!(fee.estimated_cross_count, 1);
+        assert!(!fee.will_create_residual_offer);
+        let fill = run(&mut ledger, bid).offer_fills.remove(0);
+        assert_eq!((fill.maker_sends_amount, fill.taker_sends_amount), (20, 12));
+        assert_eq!(ledger.offers.book(base, quote, 10).collect::<Vec<_>>(), [0]);
+        assert_eq!(ledger.offers[0].taker_gets_amount_remaining, 10);
+        let result = run(&mut ledger, create(&taker, 2, quote, 16, base, 20));
+        assert_eq!(result.code, "partially_filled");
+        assert_eq!(ledger.offers.book(base, quote, 10).count(), 0);
+        assert_eq!(ledger.offers.book(quote, base, 10).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            (
+                ledger.offers[1].taker_gets_amount_remaining,
+                ledger.offers[1].taker_pays_amount_remaining
+            ),
+            (8, 10)
+        );
+        assert_offer_conservation(&genesis, &ledger, &asset.asset_id, 2_000, 9_700);
+    }
+
+    #[test]
+    fn dex_grid_excludes_128_legacy_dust_quotes_before_window_and_refunds_sub_lot_residual() {
+        let mut quotes = vec![(1, 1); 128];
+        quotes.push((10, 20));
+        let (ledger, mut bid) = offer_planner_fixture(&quotes, 10);
+        bid.taker_gets_amount = 20;
+        let mut pair = [
+            bid.taker_gets_asset_id.as_str(),
+            bid.taker_pays_asset_id.as_str(),
+        ];
+        pair.sort();
+        let kind = format!("dex_tick_lot_v1:{}:{}:10:2", pair[0], pair[1]);
+        let grid = postfiat_types::DexGrid::parse(&kind).unwrap().2;
+        let rules = DexMatchRules {
+            grid: Some(grid),
+            ..Default::default()
+        };
+        let (plan, _) = plan_offer_matches(&ledger, &bid, 10, false, rules).unwrap();
+        assert_eq!(plan.fills.len(), 1);
+        assert_eq!(plan.fills[0].maker_offer_index, 0);
+        let (mut ledger, mut ask) = offer_planner_fixture(&[(20, 10)], 20);
+        // Sell two base lots for 12 quote each. A bid pays 20 for the first
+        // lot, leaving only four quote atoms of target, below one signed lot.
+        if ask.taker_gets_asset_id > ask.taker_pays_asset_id {
+            std::mem::swap(&mut ask.taker_gets_asset_id, &mut ask.taker_pays_asset_id);
+            let maker = &mut ledger.offers[0];
+            std::mem::swap(
+                &mut maker.taker_gets_asset_id,
+                &mut maker.taker_pays_asset_id,
+            );
+        }
+        ask.taker_pays_amount = 24;
+        let (plan, _) = plan_offer_matches(&ledger, &ask, 10, false, rules).unwrap();
+        assert_eq!(plan.fills[0].taker_sends_amount, 10);
+        assert_eq!(plan.taker_sell_refund, 10);
+        assert!(!offer_create_has_residual(&plan));
+    }
+
+    #[test]
+    fn fee_schedule_v1_sp1_cutover_rejects_before_signature_and_burns_exact_floor() {
+        let _pin = pin_historical_fixture();
+        let f = ar07_reserve_fixture();
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(5));
+        let sign = |fee| {
+            signed_asset_transaction(
+                &f.genesis,
+                &f.operator_key,
+                NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+                fee,
+                f.ledger.account(&f.operator).unwrap().sequence + 1,
+                AssetTransactionOperation::NavReserveSubmit(f.operation.clone()),
+            )
+        };
+        let run = |tx, height| {
+            crate::execute_asset_transaction_with_compatibility(
+                &f.genesis,
+                &mut f.ledger.clone(),
+                tx,
+                height,
+                rules,
+            )
+        };
+        let legacy = sign(37);
+        assert_eq!(
+            crate::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                &f.ledger, &legacy, 4, rules
+            ),
+            37
+        );
+        assert_eq!(run(&legacy, 4).minimum_fee, 37);
+        let mut cheap = sign(35_058);
+        cheap.signature_hex = "00".repeat(cheap.signature_hex.len() / 2);
+        crate::verification::CALLS.set(0);
+        let rejected = run(&cheap, 5);
+        assert_eq!(crate::verification::CALLS.get(), 0);
+        assert_eq!(rejected.code, "fee_too_low", "{rejected:?}");
+        assert_eq!(rejected.minimum_fee, 35_059);
+        assert_eq!(rejected.fee_burned, 0);
+        let accepted = run(&sign(35_059), 5);
+        assert!(accepted.accepted, "{accepted:?}");
+        assert_eq!(
+            (accepted.fee_charged, accepted.fee_burned),
+            (35_059, 35_059)
+        );
+    }
+
+    #[test]
+    fn fee_schedule_v1_tec_invalid_proof_requires_exact_signed_proof_and_consumes_sequence_once() {
+        let _pin = pin_historical_fixture();
+        let f = ar07_reserve_fixture();
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(5));
+        let sequence = f.ledger.account(&f.operator).unwrap().sequence + 1;
+        let sign = |op| {
+            signed_asset_transaction(
+                &f.genesis,
+                &f.operator_key,
+                NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+                40_000,
+                sequence,
+                AssetTransactionOperation::NavReserveSubmit(op),
+            )
+        };
+        let mut altered = sign(f.operation.clone());
+        let AssetTransactionOperation::NavReserveSubmit(op) = &mut altered.unsigned.operation else {
+            unreachable!()
+        };
+        op.sp1_proof_bytes[8] ^= 1;
+        let authorized = sign(op.clone());
+        let mut ledger = f.ledger.clone();
+        let run = |state: &mut LedgerState, tx: &SignedAssetTransaction| {
+            let rejected =
+                crate::execute_asset_transaction_with_compatibility(&f.genesis, state, tx, 5, rules);
+            assert!(!rejected.accepted);
+            crate::claim_rejected_asset_transaction_fee(&f.genesis, state, tx, rejected, 5, rules)
+        };
+        assert_eq!(run(&mut ledger, &altered).fee_burned, 0);
+        assert_eq!(ledger, f.ledger);
+        let receipt = run(&mut ledger, &authorized);
+        assert_eq!(receipt.code, "tec_invalid_proof", "{receipt:?}");
+        assert_eq!((receipt.fee_charged, receipt.fee_burned), (40_000, 40_000));
+        let mut expected = f.ledger.clone();
+        let payer = expected.account_mut(&f.operator).unwrap();
+        payer.balance -= 40_000;
+        payer.sequence = sequence;
+        assert_eq!(ledger, expected);
+        assert_eq!(run(&mut ledger, &authorized).fee_burned, 0);
+        assert_eq!(ledger, expected);
+    }
+
+    #[test]
+    fn fee_schedule_v1_transfer_reprices_against_pre_transaction_state() {
+        let _pin = pin_historical_fixture();
+        let g = Genesis::new("fee-schedule");
+        let key = ml_dsa_65_keygen_from_seed(&[9; 32]);
+        let payee = fixture_address(&ml_dsa_65_keygen_from_seed(&[10; 32]).public_key);
+        let mut ledger = LedgerState::new(vec![fixture_account(
+            fixture_address(&key.public_key),
+            1_000_000,
+            Some(fixture_public(&key)),
+        )]);
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(8));
+        let tx = signed_transfer(&g, &key, payee.clone(), 1_000, 100, 1);
+        let legacy = crate::execute_transfer_with_compatibility(&g, &mut ledger.clone(), &tx, 7, rules);
+        assert_eq!(
+            legacy.minimum_fee,
+            crate::minimum_transfer_fee_for_ledger(&ledger, &tx)
+        );
+        let first = crate::execute_transfer_with_compatibility(&g, &mut ledger, &tx, 8, rules);
+        assert!(first.accepted, "{first:?}");
+        let second = signed_transfer(&g, &key, payee, 1_000, 100, 2);
+        let next = crate::execute_transfer_with_compatibility(&g, &mut ledger, &second, 8, rules);
+        assert!(next.accepted, "{next:?}");
+        assert_eq!(first.minimum_fee, next.minimum_fee + 11);
+    }
+
+    #[test]
+    fn fee_schedule_v1_nft_mint_and_offer_work_before_authentication() {
+        let _pin = pin_historical_fixture();
+        let mut genesis = Genesis::new("fee-nft");
+        genesis.fee_schedule_v1_activation_height = Some(8);
+        let key = ml_dsa_65_keygen_from_seed(&[19; 32]);
+        let owner = fixture_address(&key.public_key);
+        let ledger = LedgerState::new(vec![fixture_account(
+            owner.clone(),
+            1_000_000,
+            Some(fixture_public(&key)),
+        )]);
+        let run = |tx, h| {
+            crate::execute_nft_transaction_with_compatibility(
+                &genesis,
+                &mut ledger.clone(),
+                tx,
+                h,
+                crate::AssetExecutionCompatibility::strict(),
+            )
+        };
+        let mint = signed_nft_transaction(
+            &genesis,
+            &key,
+            postfiat_types::NFT_MINT_TRANSACTION_KIND,
+            100,
+            1,
+            nft_mint_operation(owner.clone(), owner, 1, NFT_FLAG_TRANSFERABLE),
+        );
+        assert_eq!(
+            run(&mint, 7).minimum_fee,
+            crate::minimum_nft_transaction_fee_for_ledger(&ledger, &mint)
+        );
+        let receipt = run(&mint, 8);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(
+            receipt.minimum_fee,
+            54 + (serde_json::to_vec(&mint).unwrap().len() as u64).div_ceil(512)
+        );
+        let accept = signed_nft_transaction(
+            &genesis,
+            &key,
+            "nft_offer",
+            30,
+            1,
+            NftTransactionOperation::NftOffer(postfiat_types::NftOfferOperation {
+                nft_id: "11".repeat(48),
+                action: postfiat_types::NftOfferAction::Accept {
+                    id: "22".repeat(48),
+                },
+            }),
+        );
+        crate::verification::CALLS.set(0);
+        let rejected = run(&accept, 8);
+        assert_eq!(rejected.code, "fee_too_low", "{rejected:?}");
+        assert_eq!(crate::verification::CALLS.get(), 0);
+        assert_eq!(
+            rejected.minimum_fee,
+            20 + (serde_json::to_vec(&accept).unwrap().len() as u64).div_ceil(512)
+        );
+    }
+
+    #[test]
+    fn fee_schedule_v1_reserve_checks_terms_before_proof_and_meters_only_the_fee_due() {
+        let mut f = ar07_reserve_fixture();
+        let payer = f.ledger.account_mut(&f.operator).unwrap();
+        let mismatch = if let Some(auth) = &mut payer.root_authority {
+            auth.spending.used = 3;
+            auth.spending.limit = Some(40_003);
+            // The qualified proof is bound to the historical genesis.
+            "nav_reserve_genesis_mismatch"
+        } else {
+            payer.public_key_hex = None;
+            "nav_reserve_source_root_mismatch"
+        };
+        let sequence = payer.sequence + 1;
+        let sign = |op| signed_asset_transaction(
+            &f.genesis, &f.operator_key, NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+            40_000, sequence, AssetTransactionOperation::NavReserveSubmit(op),
+        );
+        let mut price = ar07_supply_nav_context_operation(&f);
+        price.nav_per_unit -= 1;
+        let mut context = ar07_supply_nav_context_operation(&f);
+        context.source_root = "11".repeat(48);
+        let mut invalid = ar07_supply_nav_context_operation(&f);
+        let mut values = postfiat_types::NavReservePublicValuesV1::decode(&invalid.sp1_public_values).unwrap();
+        values.pftl_genesis_hash = genesis_hash(&f.genesis);
+        values.nav_asset_id.clone_from(&invalid.asset_id);
+        values.proof_profile_id.clone_from(&invalid.proof_profile);
+        invalid.sp1_public_values = values.encode().unwrap();
+        invalid.sp1_proof_bytes[8] ^= 1;
+        let (price, context, invalid) = (sign(price), sign(context), sign(invalid));
+        for claims in [None, Some(1)] {
+            let rules = fee_claim_rules(claims).with_fee_schedule_v1_activation_height(Some(5));
+            let mut ledger = f.ledger.clone();
+            crate::SP1_VERIFY_CALLS.set(0);
+            for (tx, code) in [(&price, "nav_reserve_nav_floor_mismatch"), (&context, mismatch)] {
+                let skipped = asset_in_block(&f.genesis, &mut ledger, tx, 5, rules);
+                assert_eq!(skipped.code, code);
+                assert_eq!((skipped.fee_charged, skipped.fee_burned), (0, 0));
+                assert_eq!(skipped.minimum_fee, 0);
+                assert_eq!(crate::SP1_VERIFY_CALLS.get(), 0);
+                assert_eq!(ledger, f.ledger);
+            }
+            if !root_fixture_enabled() {
+                let stale = sign(f.operation.clone());
+                let skipped = asset_in_block(&f.genesis, &mut ledger, &stale, 10_005, rules);
+                assert_eq!(skipped.code, "nav_reserve_observation_stale");
+                assert_eq!((skipped.fee_burned, crate::SP1_VERIFY_CALLS.get()), (0, 0));
+                assert_eq!(ledger, f.ledger);
+            }
+            let receipt = asset_in_block(&f.genesis, &mut ledger, &invalid, 5, rules);
+            assert_eq!(receipt.code, "tec_invalid_proof");
+            assert_eq!((receipt.fee_charged, receipt.fee_burned), (40_000, 40_000));
+            let mut expected = f.ledger.clone();
+            let payer = expected.account_mut(&f.operator).unwrap();
+            payer.balance -= invalid.unsigned.fee;
+            payer.sequence = sequence;
+            if let Some(auth) = &mut payer.root_authority {
+                auth.spending.used += u128::from(invalid.unsigned.fee);
+                let actual = ledger.account(&f.operator).unwrap().root_authority.as_ref().unwrap();
+                assert_eq!(actual.spending, auth.spending);
+            }
+            assert_eq!(ledger, expected);
+            let replay = asset_in_block(&f.genesis, &mut ledger, &invalid, 5, rules);
+            assert_eq!(replay.fee_burned, 0);
+            assert_eq!(crate::SP1_VERIFY_CALLS.get(), 1);
+            assert_eq!(ledger, expected);
         }
     }

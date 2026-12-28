@@ -13,3 +13,6 @@ path = "src/lib.rs"
 [dependencies]
 postfiat-types = { path = "../types" }
 sha3 = { workspace = true }
+
+[lints]
+workspace = true

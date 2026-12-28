@@ -319,22 +319,43 @@ The checked decoders enforce subgroup membership. The dependency pinned at
 in [G1 compressed decoding](https://github.com/sp1-patches/bls12_381/blob/7726731d983f4fed29770fc5d328e8d9638768ed/src/g1.rs#L337-L342)
 and [G2 uncompressed decoding](https://github.com/sp1-patches/bls12_381/blob/7726731d983f4fed29770fc5d328e8d9638768ed/src/g2.rs#L320-L323).
 
-**Proof of possession (PoP).** The signed `solana.safety.ranked_pop_hex`
-contains lowercase hex rows in rank order, each a compressed G1 key (48),
-stake (8) and compressed G2 proof (96). At activation,
-`crates/execution/src/solana_bridge.rs::verify_solana_anchor` opens the set
-hash with the governed denominator and the known-table hash with the same
-keys sorted by bytes. For each key, `certificate::verify_possessions`
-checks subgroup membership, rejects identity points and verifies
-`e(pk, H(pk)) = e(G1, proof)` using the compressed key and the
-[IETF PoP domain](https://www.ietf.org/archive/id/draft-irtf-cfrg-bls-signature-06.html)
-`BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`. A vote signature cannot
-substitute. The recorder still reads vote state. Provers supply these
-proofs separately, including for non-signers.
+**Governed anchor witnesses.** The signed `solana.safety` contains exactly
+one nonempty witness, encoded as 1–2,000 lowercase hex rows in bitmap order.
+Both formats require the same cumulative, rolling and window limits (§8).
+At admission, `crates/execution/src/solana_bridge.rs::verify_solana_anchor`
+checks distinct keys, positive stakes and canonical rank order. It opens
+`validator_set_hash` with the ranked keys, stakes and governed denominator,
+and `known_key_table_hash` with the same keys sorted by compressed bytes.
+
+- **Explicit proof of possession (PoP).** Every genesis accepts
+  `ranked_pop_hex`. Each 152-byte row contains a compressed G1 key (48),
+  little-endian stake (8) and compressed G2 proof (96).
+  `certificate::verify_possessions` checks subgroup membership, rejects
+  identities and verifies `e(pk, H(pk)) = e(G1, proof)` for every key under
+  the [IETF PoP domain](https://www.ietf.org/archive/id/draft-irtf-cfrg-bls-signature-06.html)
+  `BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`. A failed proof rejects
+  the anchor even on Mainnet. Omitting the empty `ranked_keys_hex` field
+  preserves the existing signed profile bytes.
+- **Solana Mainnet registration.** Only source genesis
+  `45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0`
+  permits `ranked_keys_hex`. Each 56-byte row contains the compressed G1
+  key and little-endian stake. The stakes must sum exactly to `total_stake`.
+  `certificate::valid_pubkey` checks every key for prime-order subgroup
+  membership and rejects the identity. The canonical profile includes
+  `ranked_pop_hex` as an empty string in this mode.
+
+Solana's Vote program verifies a vote-account-bound PoP during registration
+([SIMD-0387](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0387-bls-pubkey-management-in-vote-account.md)).
+[VoteStateV4](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0185-vote-account-v4.md)
+retains the compressed key but omits the 96-byte proof. Governance must
+authenticate the registered keys and epoch stakes against Mainnet (§7.2).
+A subgroup check and two matching hashes alone cannot establish registration
+or possession. This alternative applies only to governed anchors. The
+key-table and handoff guests still require their own PoPs.
 
 **Why BLS inside SP1?** It binds the rank selection, signed block and
 state delta in one statement. Post Fiat checks a bounded Groth16 proof
-for each deposit. Native PoP pairings run on governed anchor admission.
+for each deposit. Explicit PoP pairings run once at governed anchor admission.
 This shifts work to the prover and makes guest provenance a governance
 responsibility (`crates/execution/src/solana_bridge.rs:55-95`,
 `crates/execution/src/nav_sp1_verifier.rs:113-151`).
@@ -674,7 +695,7 @@ See `crates/types/src/solana_exit.rs:193-224`, `crates/types/src/external_lane_t
 | #586 | Authenticated genesis binds the compact-vote activation height. Rejection of a forged height assumes collision resistance (`formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:109-119`, `formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:196-204`, `crates/pfusdc_proofs/src/lib.rs:253-266`). |
 | #608 | Extra transition fields are rejected. The single registry update theorem uses `activatedBelowProposal`. This concerns Post Fiat committee changes, separate from Solana handoffs (`formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:575-584`, `formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:612-635`, `crates/pfusdc_proofs/src/lib.rs:600-664`). |
 | Accounting and history | `OptionDSolanaAndGenesis.bridge_hold_conservation` covers holds. `SolanaBridge.solana_batch_cap_bound` bounds NAV cap growth. `solana_epoch_authenticated_validator_binding`, `stale_certificate_rejected`, `lag_boundary_preserves_credit` and `bounded_handoff_invariant` cover authenticated history and the 16-epoch boundary. |
-| Governed anchor (§5) | `GovernedIngress.anchor_authenticated` requires a valid PoP per key, both commitment openings, distinct keys, descending stake and ascending keys on ties. |
+| Governed anchor (§5) | `GovernedIngress.anchor_authenticated` requires the per-key verifier and both commitment openings, with distinct keys and canonical ranks. For explicit proofs the verifier models PoP verification. `registered_anchor_authenticated` requires Mainnet genesis, no explicit proofs, valid keys and exact stake coverage. It assumes governance authenticated registration. |
 | Gross credits (§§6, 8) | `GovernedIngress.credit_spec`, `no_duplicate_credit` and `no_overmint` cover the whole batch and historical gross credits in one source domain. The rolling window includes credits aged strictly fewer than `window_blocks`. |
 | Exclusion (§9) | `GovernedIngress.credit_before_expiry` requires credit strictly before the deadline. `safe_reachable` and `refund_excludes_credit` keep excluded IDs disjoint from credits and require the exact expired leaf and checkpoint height for refund verification. |
 
@@ -685,7 +706,7 @@ checkpoint finality and Merkle verification. The epoch model assumes
 numbers with an explicit gross issuance overflow guard.
 
 The [Rust trace](../../crates/execution/tests/lean_bridge_finality_conformance.rs)
-uses real BLS vectors, synthetic post-SP1 journals, two profile revisions
+uses real BLS vectors for explicit proofs and Mainnet key checks, synthetic post-SP1 journals, two profile revisions
 and settlement paths. `Conformance.accepted_trace_exact` checks equality of
 the modeled rows. It establishes no general Rust equivalence, capture
 availability, SPL payout or end-to-end solvency.
@@ -764,5 +785,5 @@ The catalog lists Kobi Sliwinski in entry 1. The July 22, 2025 v1.1 title page c
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | [1] Finality depends on the voting path, executed block and correct ancestry | Check stake-weighted fast or slow certificates and authenticate descendant links | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs` · `verify_finality`, `verify_aggregate` | Source execution and parent-switch equivalence remain assumptions |
-| [2] Fast aggregate verification requires a valid proof of possession for every public key (§3.3). | The safety profile checks a proof for each ranked key under a separate domain before accepting the table for vote aggregation. | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs` · `verify_possessions`, `verify_aggregate` | Possession alone establishes neither stake nor epoch membership. The caller must authenticate the validator set. |
+| [2] Fast aggregate verification requires a valid proof of possession for every public key (§3.3). | Explicit witnesses verify each PoP under a separate domain. Mainnet keys-only anchors rely on Vote program registration and governance authentication (§5.2). | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs` · `verify_possessions`, `verify_aggregate` | Possession alone establishes neither stake nor epoch membership. The caller must authenticate the validator set. |
 | [3] An authenticated cross-ledger message still needs a trust root, availability and replay control | Bind the epoch client, route and unique receipt to a source series | `apply_proof`, `credit_verified`, `SolanaRouteState::client_at` | Governed bootstrap, stalled-client exposure and source payout integration |

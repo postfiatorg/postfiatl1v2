@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 pragma solidity ^0.8.24;
 
+import {CancellationLogs} from "./P0SupplyControlledDeployment.t.sol";
+
 import {
     ControlledPFTLReceiptVerifier,
     IExactInputRouter,
@@ -14,6 +16,8 @@ import {
 } from "../src/PFTLUniswapHandoffController.sol";
 
 interface HandoffVm {
+    function expectRevert(bytes calldata data) external;
+    function roll(uint256 height) external;
     function warp(uint256 timestamp) external;
     function chainId(uint256 chain_id) external;
     function prank(address sender) external;
@@ -65,16 +69,75 @@ contract PFTLUniswapHandoffControllerTest {
         uint256 mint_amount_atoms,
         uint256 settlement_amount_atoms
     );
-    event PacketCancelled(
-        bytes32 indexed packet_digest,
-        bytes32 indexed source_packet_commitment,
-        bytes32 indexed source_receipt_commitment,
+    event PacketCancelledV2(
+        bytes32 indexed packetDigest,
+        bytes32 indexed sourcePacketCommitment,
+        bytes32 indexed routeIdCommitment,
+        bytes32 sourceReceiptCommitment,
+        bytes32 senderCommitment,
+        address ethereumRecipient,
+        bytes32 assetCommitment,
+        bytes32 settlementAssetCommitment,
+        uint64 refundAmountAtoms,
+        uint64 settlementValueAtoms,
         uint64 deadline,
-        uint64 cancelled_at
+        uint64 cancelledAt,
+        uint64 cancelledBlockHeight
     );
     event PausedSet(bool paused);
 
     receive() external payable {}
+
+
+    function runtimePin() external view returns (address, bytes32) {
+        return (address(controller), address(controller).codehash);
+    }
+
+    function _invalidField(PFTLUniswapHandoffController.MintAndSwapPacket memory p, bytes32 field) private {
+        verifier.setReceiptAcceptance(p.source_receipt_root, p.source_receipt_hash,
+            p.route_config_digest, controller.packetDigest(p), true);
+        bytes memory reason = abi.encodeWithSelector(PFTLUniswapHandoffController.CancelFieldInvalid.selector, field);
+        vm.expectRevert(reason);
+        controller.cancelExpiredPacket(p);
+        vm.expectRevert(reason);
+        controller.consumeMintOnly(p);
+    }
+
+    function testFirstUint64Overflow() public {
+        testFuzzCancellationFieldOrder(0);
+    }
+
+    function testFuzzCancellationFieldOrder(uint64 excess) public {
+        PFTLUniswapHandoffController.MintAndSwapPacket memory p = _packet(100, 10, 1500, bytes32(0));
+        uint256 bad = (uint256(1) << 64) + excess;
+        p.deadline = 0;
+        p.settlement_amount_atoms = bad;
+        p.mint_amount_atoms = bad;
+        vm.roll(bad);
+        vm.warp(bad);
+        _invalidField(p, "timestamp");
+        vm.warp(1000);
+        _invalidField(p, "block_number");
+        vm.roll(0);
+        _invalidField(p, "block_number");
+        vm.roll(type(uint64).max);
+        _invalidField(p, "mint_amount");
+        p.mint_amount_atoms = 0;
+        _invalidField(p, "mint_amount");
+        p.mint_amount_atoms = 10;
+        _invalidField(p, "settlement_value");
+        p.settlement_amount_atoms = 0;
+        _invalidField(p, "settlement_value");
+        p.settlement_amount_atoms = 100;
+        _invalidField(p, "deadline");
+        p.deadline = 1500;
+        p.mint_amount_atoms = type(uint64).max;
+        verifier.setReceiptAcceptance(p.source_receipt_root, p.source_receipt_hash,
+            p.route_config_digest, controller.packetDigest(p), true);
+        vm.warp(type(uint64).max);
+        try controller.cancelExpiredPacket(p) { revert("cap bypass"); }
+        catch (bytes memory reason) { require(bytes4(reason) == PFTLUniswapHandoffController.RouteSupplyCapExceeded.selector); }
+    }
 
     function setUp() public {
         wrapped = new WrappedVenueNAVCoin("Wrapped A666", "wA666", 6, address(this));
@@ -95,6 +158,7 @@ contract PFTLUniswapHandoffControllerTest {
         ControlledPFTLReceiptVerifier vector_verifier =
             new ControlledPFTLReceiptVerifier(address(this), TRUST_CLASS_CONTROLLED);
         PFTLUniswapHandoffController.RouteConfig memory config;
+        config.routeIdCommitment = keccak256("route");
         config.initial_owner = address(this);
         config.destination_chain_id = block.chainid;
         config.route_config_digest =
@@ -177,24 +241,76 @@ contract PFTLUniswapHandoffControllerTest {
         _expectMintOnlyRevert(packet);
     }
 
+    function testUpgradedHandoffMatchesRustVector() public view {
+        PFTLUniswapHandoffController.MintAndSwapPacket memory p = _packetWithoutReceiptAcceptance(
+            500_000, 50_000, 1_924_992_000, bytes32(type(uint256).max / 0xff * 0x99));
+        p.route_config_digest = hex"2b7c9e4ff093219998ce15e9d40163e7c42968165474fa35e418813482785a2aba2fe3c94d4e489e1cffb6dfd09c60d6";
+        p.source_packet_hash = _pftlBytes(0xdd);
+        p.destination_chain_id = 1;
+        p.destination_bridge = 0x2222222222222222222222222222222222222222;
+        p.wrapped_navcoin_token = 0x1111111111111111111111111111111111111111;
+        p.source_wallet_hash = keccak256("pf124071fd53a12ca4556b7aa1f5ec98b585e73468");
+        p.settlement_asset_id = _pftlBytes(0x88);
+        p.native_nav_asset_id = _pftlBytes(0xaa);
+        p.pricing_reserve_packet_hash = _pftlBytes(0xee);
+        p.uniswap_pool_id = bytes32(type(uint256).max / 0xff * 0x44);
+        p.ethereum_recipient = 0x6666666666666666666666666666666666666666;
+        p.token_out = 0x7777777777777777777777777777777777777777;
+        p.minimum_output_atoms = 490_000;
+        p.nonce = bytes32(type(uint256).max);
+        require(controller.packetDigest(p) == 0x0b5fe726406ebf96fa896efecd66ccf4365f407b9157790beb3b0a85f448d626);
+    }
+
+    function testHandoffDebitDigestAndOriginalReceiptAreIndependentlyBound() public {
+        require(controller.route_id_commitment() == keccak256("route"));
+        PFTLUniswapHandoffController.MintAndSwapPacket memory p = _packet(100, 10, 1500, bytes32(0));
+        bytes32 digest = controller.packetDigest(p);
+        p.source_receipt_root = _pftlBytes(0x51);
+        require(controller.packetDigest(p) == digest);
+        vm.warp(1501);
+        try controller.cancelExpiredPacket(p) { revert("wrong root"); }
+        catch (bytes memory reason) { require(bytes4(reason) == PFTLUniswapHandoffController.ReceiptNotAccepted.selector); }
+        p.source_receipt_hash = bytes("");
+        p.source_receipt_root = bytes("");
+        require(keccak256(abi.encode("postfiat.pftl_uniswap.mint_and_swap_packet.v2", p)) == digest);
+        p = _packet(100, 10, 1500, bytes32(0));
+        p.source_wallet_hash = 0;
+        require(controller.packetDigest(p) != digest);
+        vm.expectRevert(abi.encodeWithSelector(PFTLUniswapHandoffController.PacketConfigMismatch.selector,
+            bytes32("source_wallet_hash")));
+        controller.cancelExpiredPacket(p);
+        PFTLUniswapHandoffController.RouteConfig memory config = _routeConfig(TRUST_CLASS_CONTROLLED);
+        config.routeIdCommitment = 0;
+        vm.expectRevert(abi.encodeWithSelector(PFTLUniswapHandoffController.PacketConfigMismatch.selector, bytes32("route_id")));
+        new PFTLUniswapHandoffController(IVenueMintableToken(address(wrapped)), IExactInputRouter(address(router)), verifier, config);
+    }
+
     function testExpiredCancellationAndConsumeAreMutuallyExclusive() public {
         PFTLUniswapHandoffController.MintAndSwapPacket memory cancelled = _packet(100, 10, 1_500, bytes32(0));
         bytes32 cancelled_digest = controller.packetDigest(cancelled);
         bytes32 source_packet_commitment = keccak256(cancelled.source_packet_hash);
         bytes32 source_receipt_commitment = _sourceReceiptReplayCommitment(cancelled);
 
-        try controller.cancelExpiredPacket(cancelled) {
-            revert("expected cancellation before deadline to revert");
-        } catch {}
+        vm.warp(cancelled.deadline);
+        vm.expectRevert(abi.encodeWithSelector(PFTLUniswapHandoffController.CancellationBeforeDeadline.selector,
+            cancelled.deadline, cancelled.deadline));
+        controller.cancelExpiredPacket(cancelled);
         _assertTrue(!controller.cancelled_packet(cancelled_digest), "premature cancellation absent");
         _assertTrue(!controller.consumed_packet(cancelled_digest), "premature consume absent");
 
         vm.warp(1_501);
         vm.expectEmit(true, true, true, true);
-        emit PacketCancelled(
-            cancelled_digest, source_packet_commitment, source_receipt_commitment, cancelled.deadline, 1_501
+        emit PacketCancelledV2(
+            cancelled_digest, source_packet_commitment, keccak256("route"), source_receipt_commitment,
+            WALLET_HASH, RECIPIENT, keccak256(cancelled.native_nav_asset_id), keccak256(cancelled.settlement_asset_id),
+            10, 100, cancelled.deadline, 1_501, uint64(block.number)
         );
+        CancellationLogs.start();
         bytes32 cancellation = controller.cancelExpiredPacket(cancelled);
+        CancellationLogs.check(address(controller), cancelled_digest, keccak256("route"), source_receipt_commitment);
+        require(replay_registry.consumed_source_packet(source_packet_commitment)
+            && replay_registry.consumed_source_receipt(source_receipt_commitment), "shared registry");
+        require(controller.total_minted_atoms() == 0 && controller.total_settlement_atoms() == 0, "movement");
 
         _assertEq(cancellation, cancelled_digest, "cancelled digest");
         _assertTrue(controller.cancelled_packet(cancelled_digest), "cancelled status");
@@ -211,9 +327,8 @@ contract PFTLUniswapHandoffControllerTest {
         vm.warp(1_600);
         controller.consumeMintOnly(consumed);
         vm.warp(1_601);
-        try controller.cancelExpiredPacket(consumed) {
-            revert("expected cancellation after consumption to revert");
-        } catch {}
+        vm.expectRevert(abi.encodeWithSelector(PFTLUniswapHandoffController.PacketReplay.selector, consumed_digest));
+        controller.cancelExpiredPacket(consumed);
         _assertTrue(controller.consumed_packet(consumed_digest), "consumed status");
         _assertTrue(!controller.cancelled_packet(consumed_digest), "consumed is not cancelled");
         _assertEq(wrapped.balanceOf(RECIPIENT), 11, "consume mints exactly once");
@@ -1108,6 +1223,7 @@ contract PFTLUniswapHandoffControllerTest {
         view
         returns (PFTLUniswapHandoffController.RouteConfig memory config)
     {
+        config.routeIdCommitment = keccak256("route");
         config.initial_owner = address(this);
         config.destination_chain_id = block.chainid;
         config.route_config_digest = _pftlBytes(0x11);

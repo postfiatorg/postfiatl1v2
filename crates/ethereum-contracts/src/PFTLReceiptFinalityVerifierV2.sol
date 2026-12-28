@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 pragma solidity ^0.8.24;
 
-import {PFTLUniswapPrimaryMarketV2} from "./PFTLUniswapPrimaryMarketV2.sol";
+import {PFTLUniswapPrimaryMarketV2, IPFTLReceiptCancellationContext} from "./PFTLUniswapPrimaryMarketV2.sol";
 
 interface IPFTLReceiptSP1VerifierV2 {
     function VERIFIER_HASH() external view returns (bytes32);
@@ -13,7 +13,7 @@ interface IPFTLReceiptSP1VerifierV2 {
 /// The SP1 guest authenticates finality and receipt inclusion. Each segment
 /// starts with the committee and epoch stored for its parent checkpoint.
 /// Receipt consumption and the controller mint or cancellation share one transaction.
-contract PFTLReceiptFinalityVerifierV2 {
+contract PFTLReceiptFinalityVerifierV2 is IPFTLReceiptCancellationContext {
     struct Config {
         IPFTLReceiptSP1VerifierV2 sp1Verifier;
         bytes32 sp1VerifierRuntimeCodeHash;
@@ -136,6 +136,8 @@ contract PFTLReceiptFinalityVerifierV2 {
     bytes32 public immutable baseRouteConfigCommitment;
     mapping(bytes32 => bytes32) public checkpointAuthority;
     bytes32 private activeReceipt;
+    bytes32 private activeSenderCommitment;
+    bool private activeCancellation;
     bytes32 public immutable pftlChainIdHash;
     bytes32 public immutable pftlGenesisHashCommitment;
     uint32 public immutable pftlProtocolVersion;
@@ -280,9 +282,15 @@ contract PFTLReceiptFinalityVerifierV2 {
             )
         );
         PFTLUniswapPrimaryMarketV2 market = PFTLUniswapPrimaryMarketV2(controller);
+        if (cancel) {
+            activeSenderCommitment = decoded.sourceWalletCommitment;
+            activeCancellation = true;
+        }
         bytes32 digest = cancel ? market.cancelExpiredPacket(packet) : market.consumeMintOnly(packet);
         if (digest != decoded.packetDigest) revert WrongBinding("packet_digest");
         delete activeReceipt;
+        delete activeSenderCommitment;
+        delete activeCancellation;
         receiptIdentifier = decoded.receiptIdentifier;
         if (cancel) {
             emit ReceiptCancelled(receiptIdentifier, decoded.packetDigest, decoded.proofNullifier);
@@ -296,6 +304,14 @@ contract PFTLReceiptFinalityVerifierV2 {
             decoded.mintAmountAtoms,
             decoded.finalizedHeight
         );
+    }
+
+    function activeCancellationContext(bytes32 receiptKey) external view returns (bytes32 routeId, bytes32 sender) {
+        if (msg.sender != controller || !activeCancellation || activeReceipt == bytes32(0)
+            || activeReceipt != receiptKey || activeSenderCommitment == bytes32(0)) {
+            revert WrongBinding("cancel_context");
+        }
+        return (routeIdCommitment, activeSenderCommitment);
     }
 
     function isReceiptAccepted(

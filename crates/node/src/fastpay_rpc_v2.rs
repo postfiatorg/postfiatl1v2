@@ -1,7 +1,7 @@
 //! Compact Protobuf v3 FastPay RPC v2 (`postfiat-fastpay-rpc-v2`) over direct TLS 1.3 TCP.
 //!
 //! Framing: `[u8 version = 2][u32be frame_len][protobuf payload]`
-//! - Hard pre-allocation cap: `64 KiB` (`MAX_FASTPAY_V2_FRAME_BYTES`)
+//! - Profile-specific request size limits before allocation.
 //! - `owned_sign_v3` (~7.5 KB with `owner_is_change_recipient` flag) fits inside 14.6 KB initcwnd
 //! - `owned_apply_v3_fast` (~16.7 KB votes-only via 256-entry order LRU, transparent `OrderNotCached` fallback)
 //! - Direct TLS 1.3 (`rustls` + `ring`), optional mTLS client CA verification, `TCP_NODELAY = 1`,
@@ -22,16 +22,30 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpListener};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const FASTPAY_RPC_V2_VERSION: u8 = 2;
 pub const MAX_FASTPAY_V2_FRAME_BYTES: usize = 65_536;
+
+fn frame_limit(scheme: postfiat_crypto_provider::SignatureScheme) -> usize {
+    if scheme == postfiat_types::root_accounts::EVERYDAY {
+        postfiat_types::FASTSWAP_MAX_INTENT_BYTES
+    } else {
+        MAX_FASTPAY_V2_FRAME_BYTES
+    }
+}
 pub const MAX_FASTPAY_V2_CONCURRENT_CONNECTIONS: usize = 128;
 pub const FASTPAY_V2_IDLE_READ_TIMEOUT_SECS: u64 = 300;
+/// Concurrent connections one peer IP may hold, so a single address cannot
+/// occupy every global slot.
+pub const MAX_FASTPAY_V2_CONNS_PER_IP: usize = 16;
+/// Total time a peer gets to finish the TLS handshake before the long idle
+/// read timeout applies.
+pub const FASTPAY_V2_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_FASTPAY_V2_RATE_LIMIT_PER_SEC: f64 = 200.0;
 pub const DEFAULT_FASTPAY_V2_RATE_BURST: f64 = 400.0;
 
@@ -45,15 +59,22 @@ pub const STATUS_UNSUPPORTED_PROTOCOL_VERSION: u32 = 2;
 pub const STATUS_ORDER_NOT_CACHED: u32 = 3;
 pub const STATUS_RATE_LIMITED: u32 = 4;
 pub const STATUS_INTERNAL_ERROR: u32 = 5;
+/// The chain tip could not be read to choose the frame rules; the frame was
+/// not judged and the client may resend it.
+pub const STATUS_TIP_UNAVAILABLE: u32 = 6;
 
-const ML_DSA_65_PUBKEY_BYTES: usize = 1952;
-const ML_DSA_65_SIG_BYTES: usize = 3309;
 const HASH_48_BYTES: usize = 48;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameSizeError {
+    pub len: usize,
+    pub limit: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FastPayRpcV2DecodeError {
     UnsupportedProtocolVersion(u8),
-    FrameTooLarge(usize),
+    FrameTooLarge(FrameSizeError),
     Malformed(String),
 }
 
@@ -66,11 +87,8 @@ impl std::fmt::Display for FastPayRpcV2DecodeError {
                     "UnsupportedProtocolVersion: got {v}, expected {FASTPAY_RPC_V2_VERSION}"
                 )
             }
-            Self::FrameTooLarge(len) => {
-                write!(
-                    f,
-                    "frame length {len} exceeds cap {MAX_FASTPAY_V2_FRAME_BYTES}"
-                )
+            Self::FrameTooLarge(FrameSizeError { len, limit }) => {
+                write!(f, "frame length {len} exceeds cap {limit}")
             }
             Self::Malformed(msg) => write!(f, "malformed protobuf v2 frame: {msg}"),
         }
@@ -328,11 +346,15 @@ fn encode_recovery(rec: &FastPayOrderRecoveryV1) -> Result<Vec<u8>, String> {
     pb_varint(4, rec.expires_at_height, &mut out);
     pb_varint(5, rec.recovery_closes_at_height, &mut out);
     pb_bytes(6, &hex_to_raw(&rec.lock_id)?, &mut out);
+    if let Some(epoch) = rec.owner_key_epoch {
+        pb_varint(7, epoch, &mut out);
+    }
     Ok(out)
 }
 
 fn decode_recovery(buf: &[u8]) -> Result<FastPayOrderRecoveryV1, String> {
     let mut schema = String::new();
+    let mut owner_key_epoch = None;
     let mut committee_epoch = 0u64;
     let mut valid_from_height = 0u64;
     let mut expires_at_height = 0u64;
@@ -352,10 +374,14 @@ fn decode_recovery(buf: &[u8]) -> Result<FastPayOrderRecoveryV1, String> {
                 }
                 lock_id = bytes_to_lower_hex(raw);
             }
+            7 if cfg!(feature = "new-devnet-accounts") => {
+                owner_key_epoch = Some(wire_u64(&val, "recovery.owner_key_epoch")?)
+            }
             _ => {}
         }
     }
     Ok(FastPayOrderRecoveryV1 {
+        owner_key_epoch,
         schema,
         committee_epoch,
         valid_from_height,
@@ -407,7 +433,48 @@ fn encode_signed_order(signed: &SignedOwnedTransferOrderV3) -> Result<Vec<u8>, S
     Ok(out)
 }
 
-fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String> {
+fn valid_fastpay_v2_owner_key(
+    raw: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+) -> bool {
+    if raw.len() == scheme.public_key_len() {
+        return true;
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    if scheme == postfiat_types::root_accounts::EVERYDAY {
+        return postfiat_types::root_accounts::object_key::ObjectKey::decode(raw).is_some_and(
+            |descriptor| descriptor.scheme == postfiat_types::root_accounts::EVERYDAY,
+        );
+    }
+    false
+}
+
+fn is_root_profile_owner_key_hex(owner_pubkey_hex: &str) -> bool {
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let everyday = postfiat_types::root_accounts::EVERYDAY;
+        if owner_pubkey_hex.len() == everyday.public_key_len() * 2 {
+            return true;
+        }
+        postfiat_crypto_provider::hex_to_bytes(owner_pubkey_hex)
+            .ok()
+            .and_then(|raw| {
+                postfiat_types::root_accounts::object_key::ObjectKey::decode(&raw)
+                    .map(|descriptor| descriptor.scheme == everyday)
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    {
+        let _ = owner_pubkey_hex;
+        false
+    }
+}
+
+fn decode_signed_order(
+    buf: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+) -> Result<SignedOwnedTransferOrderV3, String> {
     let mut owner_pubkey_raw: Option<Vec<u8>> = None;
     let mut owner_sig_raw: Option<Vec<u8>> = None;
     let mut domain: Option<OwnedCertificateDomain> = None;
@@ -422,9 +489,9 @@ fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String>
         match num {
             1 => {
                 let raw = wire_bytes(&val, "order.owner_pubkey")?;
-                if raw.len() != ML_DSA_65_PUBKEY_BYTES {
+                if !valid_fastpay_v2_owner_key(raw, scheme) {
                     return Err(format!(
-                        "owner_pubkey must be {ML_DSA_65_PUBKEY_BYTES} bytes, got {}",
+                        "owner_pubkey size does not match {scheme:?}, got {}",
                         raw.len()
                     ));
                 }
@@ -432,9 +499,9 @@ fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String>
             }
             2 => {
                 let raw = wire_bytes(&val, "order.owner_signature")?;
-                if raw.len() != ML_DSA_65_SIG_BYTES {
+                if raw.len() != scheme.signature_len() {
                     return Err(format!(
-                        "owner_signature must be {ML_DSA_65_SIG_BYTES} bytes, got {}",
+                        "owner_signature size does not match {scheme:?}, got {}",
                         raw.len()
                     ));
                 }
@@ -469,9 +536,9 @@ fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String>
                     match f {
                         1 => {
                             let raw = wire_bytes(&v, "output.owner_pubkey")?;
-                            if raw.len() != ML_DSA_65_PUBKEY_BYTES {
+                            if !valid_fastpay_v2_owner_key(raw, scheme) {
                                 return Err(format!(
-                                    "output.owner_pubkey must be {ML_DSA_65_PUBKEY_BYTES} bytes"
+                                    "output.owner_pubkey size does not match {scheme:?}"
                                 ));
                             }
                             pk = Some(raw.to_vec());
@@ -550,7 +617,7 @@ fn encode_vote(vote: &OwnedTransferVote) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn decode_vote(buf: &[u8]) -> Result<OwnedTransferVote, String> {
+fn decode_vote(buf: &[u8], signature_bytes: usize) -> Result<OwnedTransferVote, String> {
     let mut validator_id = String::new();
     let mut sig_raw: Option<Vec<u8>> = None;
     for (num, val) in decode_wire_fields(buf)? {
@@ -558,9 +625,9 @@ fn decode_vote(buf: &[u8]) -> Result<OwnedTransferVote, String> {
             1 => validator_id = wire_str(&val, "vote.validator_id")?.to_string(),
             2 => {
                 let raw = wire_bytes(&val, "vote.signature")?;
-                if raw.len() != ML_DSA_65_SIG_BYTES {
+                if raw.len() != signature_bytes {
                     return Err(format!(
-                        "vote.signature must be {ML_DSA_65_SIG_BYTES} bytes, got {}",
+                        "vote.signature must be {signature_bytes} bytes, got {}",
                         raw.len()
                     ));
                 }
@@ -609,6 +676,32 @@ fn encode_held_effect(
 }
 
 pub fn encode_fastpay_rpc_v2_request_frame(req: &FastPayRpcV2Request) -> Result<Vec<u8>, String> {
+    let everyday = postfiat_types::root_accounts::EVERYDAY;
+    let root_profile = cfg!(feature = "new-devnet-accounts")
+        && match &req.payload {
+            FastPayRpcV2MethodPayload::OwnedSignV3(order) => {
+                is_root_profile_owner_key_hex(&order.owner_pubkey_hex)
+            }
+            FastPayRpcV2MethodPayload::OwnedApplyV3Full(cert) => {
+                is_root_profile_owner_key_hex(&cert.owner_pubkey_hex)
+            }
+            FastPayRpcV2MethodPayload::OwnedApplyV3Fast { votes, .. } => votes
+                .first()
+                .is_some_and(|vote| vote.signature_hex.len() == everyday.signature_len() * 2),
+        };
+    let scheme = if root_profile {
+        everyday
+    } else {
+        postfiat_crypto_provider::SignatureScheme::MlDsa65
+    };
+    encode_fastpay_rpc_v2_request_frame_for_scheme(req, scheme)
+}
+
+pub fn encode_fastpay_rpc_v2_request_frame_for_scheme(
+    req: &FastPayRpcV2Request,
+    scheme: postfiat_crypto_provider::SignatureScheme,
+) -> Result<Vec<u8>, String> {
+    let limit = frame_limit(scheme);
     let mut body = Vec::with_capacity(8192);
     pb_varint(1, req.request_id, &mut body);
     match &req.payload {
@@ -643,9 +736,9 @@ pub fn encode_fastpay_rpc_v2_request_frame(req: &FastPayRpcV2Request) -> Result<
             pb_bytes(6, &inner, &mut body);
         }
     }
-    if body.len() > MAX_FASTPAY_V2_FRAME_BYTES {
+    if body.len() > limit {
         return Err(format!(
-            "encoded request length {} exceeds cap {MAX_FASTPAY_V2_FRAME_BYTES}",
+            "encoded request length {} exceeds cap {limit}",
             body.len()
         ));
     }
@@ -661,6 +754,31 @@ pub fn encode_fastpay_rpc_v2_request_frame(req: &FastPayRpcV2Request) -> Result<
 pub fn decode_fastpay_rpc_v2_frame(
     frame: &[u8],
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
+    decode_fastpay_rpc_v2_frame_for_scheme(
+        frame,
+        postfiat_crypto_provider::SignatureScheme::MlDsa65,
+    )
+}
+
+/// The frame under the legacy rules (those of every height without the
+/// compact recovery activation).
+pub fn decode_fastpay_rpc_v2_frame_for_scheme(
+    frame: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
+    decode_fastpay_rpc_v2_frame_with_rules(
+        frame,
+        scheme,
+        postfiat_types::FastPayProfileRules::LEGACY,
+    )
+}
+
+/// The frame under the FastPay rules of the height it is handled at.
+pub fn decode_fastpay_rpc_v2_frame_with_rules(
+    frame: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+    rules: postfiat_types::FastPayProfileRules,
+) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
     if frame.len() < 5 {
         return Err(FastPayRpcV2DecodeError::Malformed(
             "frame shorter than 5-byte header".to_string(),
@@ -671,8 +789,12 @@ pub fn decode_fastpay_rpc_v2_frame(
         return Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(version));
     }
     let len = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
-    if len == 0 || len > MAX_FASTPAY_V2_FRAME_BYTES {
-        return Err(FastPayRpcV2DecodeError::FrameTooLarge(len));
+    let limit = frame_limit(scheme);
+    if len == 0 || len > limit {
+        return Err(FastPayRpcV2DecodeError::FrameTooLarge(FrameSizeError {
+            len,
+            limit,
+        }));
     }
     if frame.len() != 5 + len {
         return Err(FastPayRpcV2DecodeError::Malformed(format!(
@@ -680,14 +802,31 @@ pub fn decode_fastpay_rpc_v2_frame(
             frame.len() - 5
         )));
     }
-    decode_fastpay_rpc_v2_body(&frame[5..])
+    decode_fastpay_rpc_v2_body_for_scheme(&frame[5..], scheme, rules)
 }
 
 pub fn decode_fastpay_rpc_v2_body(
     body: &[u8],
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
-    if body.is_empty() || body.len() > MAX_FASTPAY_V2_FRAME_BYTES {
-        return Err(FastPayRpcV2DecodeError::FrameTooLarge(body.len()));
+    decode_fastpay_rpc_v2_body_for_scheme(
+        body,
+        postfiat_crypto_provider::SignatureScheme::MlDsa65,
+        postfiat_types::FastPayProfileRules::LEGACY,
+    )
+}
+
+fn decode_fastpay_rpc_v2_body_for_scheme(
+    body: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+    rules: postfiat_types::FastPayProfileRules,
+) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
+    let len = body.len();
+    let limit = frame_limit(scheme);
+    if len == 0 || len > limit {
+        return Err(FastPayRpcV2DecodeError::FrameTooLarge(FrameSizeError {
+            len,
+            limit,
+        }));
     }
     let fields = decode_wire_fields(body).map_err(FastPayRpcV2DecodeError::Malformed)?;
     let mut request_id = 0u64;
@@ -734,18 +873,34 @@ pub fn decode_fastpay_rpc_v2_body(
         }
     }
 
-    if validator_id.is_empty() || validator_id.len() > 128 {
+    // The registry's 255-byte id bound on the root-key profile from the
+    // compact recovery activation; 128 bytes otherwise.
+    let root_profile = scheme == postfiat_types::root_accounts::EVERYDAY;
+    let max_id = if root_profile && rules.compact_filings() {
+        postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES
+    } else {
+        128
+    };
+    if validator_id.is_empty() || validator_id.len() > max_id {
         return Err(FastPayRpcV2DecodeError::Malformed(
             "invalid validator_id".to_string(),
         ));
     }
 
+    // The root-profile committee cap of the rules the listener holds: 7
+    // before the compact recovery activation, 25 from it.
+    let max_votes = if root_profile {
+        rules.committee_cap()
+    } else {
+        16
+    };
     let payload = match method {
         METHOD_OWNED_SIGN_V3 => {
             let raw = sign_bytes.ok_or_else(|| {
                 FastPayRpcV2DecodeError::Malformed("missing sign_req payload".to_string())
             })?;
-            let signed = decode_signed_order(raw).map_err(FastPayRpcV2DecodeError::Malformed)?;
+            let signed =
+                decode_signed_order(raw, scheme).map_err(FastPayRpcV2DecodeError::Malformed)?;
             FastPayRpcV2MethodPayload::OwnedSignV3(signed)
         }
         METHOD_OWNED_APPLY_V3_FAST => {
@@ -767,7 +922,7 @@ pub fn decode_fastpay_rpc_v2_body(
                         lock_id = bytes_to_lower_hex(b);
                     }
                     2 => {
-                        if votes.len() >= 16 {
+                        if votes.len() >= max_votes {
                             return Err(FastPayRpcV2DecodeError::Malformed(
                                 "too many votes in apply_fast_req".to_string(),
                             ));
@@ -776,6 +931,7 @@ pub fn decode_fastpay_rpc_v2_body(
                             decode_vote(
                                 wire_bytes(&v, "apply_fast.vote")
                                     .map_err(FastPayRpcV2DecodeError::Malformed)?,
+                                scheme.signature_len(),
                             )
                             .map_err(FastPayRpcV2DecodeError::Malformed)?,
                         );
@@ -803,12 +959,13 @@ pub fn decode_fastpay_rpc_v2_body(
                             decode_signed_order(
                                 wire_bytes(&v, "apply_full.signed_order")
                                     .map_err(FastPayRpcV2DecodeError::Malformed)?,
+                                scheme,
                             )
                             .map_err(FastPayRpcV2DecodeError::Malformed)?,
                         );
                     }
                     2 => {
-                        if votes.len() >= 16 {
+                        if votes.len() >= max_votes {
                             return Err(FastPayRpcV2DecodeError::Malformed(
                                 "too many votes in apply_full_req".to_string(),
                             ));
@@ -817,6 +974,7 @@ pub fn decode_fastpay_rpc_v2_body(
                             decode_vote(
                                 wire_bytes(&v, "apply_full.vote")
                                     .map_err(FastPayRpcV2DecodeError::Malformed)?,
+                                scheme.signature_len(),
                             )
                             .map_err(FastPayRpcV2DecodeError::Malformed)?,
                         );
@@ -925,6 +1083,140 @@ impl PerIpRateLimiter {
             false
         }
     }
+}
+
+/// Bounds concurrent FastPay v2 connections globally and per peer IP.
+struct ConnLimiter {
+    max_total: usize,
+    max_per_ip: usize,
+    state: Mutex<ConnLimiterState>,
+}
+
+#[derive(Default)]
+struct ConnLimiterState {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl ConnLimiter {
+    fn new(max_total: usize, max_per_ip: usize) -> Self {
+        Self {
+            max_total,
+            max_per_ip,
+            state: Mutex::new(ConnLimiterState::default()),
+        }
+    }
+
+    /// Takes one slot for `ip`, or returns `None` when the global or the
+    /// per-IP cap is reached. The slot is held until the guard is dropped.
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.total >= self.max_total {
+            return None;
+        }
+        let held = state.per_ip.entry(ip).or_insert(0);
+        if *held >= self.max_per_ip {
+            if *held == 0 {
+                state.per_ip.remove(&ip);
+            }
+            return None;
+        }
+        *held += 1;
+        state.total += 1;
+        Some(ConnGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+
+    #[cfg(test)]
+    fn counts(&self, ip: IpAddr) -> (usize, usize) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.total, state.per_ip.get(&ip).copied().unwrap_or(0))
+    }
+}
+
+/// One held connection slot; dropping it releases the slot, including when
+/// the connection thread fails to spawn or panics.
+struct ConnGuard {
+    limiter: Arc<ConnLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .limiter
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.total = state.total.saturating_sub(1);
+        if let Some(held) = state.per_ip.get_mut(&self.ip) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                state.per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Drives the TLS handshake to completion within `timeout` overall. The
+/// deadline covers the whole handshake, so a peer that trickles bytes cannot
+/// extend it one read at a time.
+fn complete_tls_handshake_within(
+    conn: &mut ServerConnection,
+    tcp: &mut TcpStream,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let arm = |tcp: &TcpStream| -> io::Result<()> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))?;
+        tcp.set_read_timeout(Some(remaining))?;
+        tcp.set_write_timeout(Some(remaining))
+    };
+    loop {
+        while conn.wants_write() {
+            arm(tcp)?;
+            conn.write_tls(tcp)?;
+        }
+        if !conn.is_handshaking() {
+            return Ok(());
+        }
+        arm(tcp)?;
+        if conn.read_tls(tcp)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Err(error) = conn.process_new_packets() {
+            // Best effort: let the peer see the alert before the close.
+            let _ = arm(tcp).and_then(|()| conn.write_tls(tcp).map(|_| ()));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+        }
+    }
+}
+
+/// Starts the thread serving one accepted connection. The slot guard moves
+/// into the thread closure, so a failed spawn drops it (and the socket) and
+/// frees the slot instead of leaking it or panicking the accept loop.
+fn spawn_conn_thread<F>(guard: ConnGuard, serve: F) -> io::Result<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("fastpay-rpc-v2-conn".to_string())
+        .spawn(move || {
+            let _guard = guard;
+            serve();
+        })
+        .map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,6 +1361,73 @@ pub fn dispatch_fastpay_rpc_v2_request(
     }
 }
 
+/// Why the profile rules of a frame could not be chosen.
+#[derive(Debug)]
+pub(crate) enum FrameRulesError {
+    /// The stored tip cannot be read; the client may retry.
+    TipUnavailable(io::Error),
+    /// The stored tip is not of this chain or cannot advance; permanent.
+    TipInvalid(io::Error),
+}
+
+impl FrameRulesError {
+    fn response(&self) -> FastPayRpcV2Response {
+        let (status, error_message) = match self {
+            Self::TipUnavailable(error) => (
+                STATUS_TIP_UNAVAILABLE,
+                format!("chain tip unavailable, retry: {error}"),
+            ),
+            Self::TipInvalid(error) => {
+                (STATUS_INTERNAL_ERROR, format!("chain tip invalid: {error}"))
+            }
+        };
+        FastPayRpcV2Response {
+            request_id: 0,
+            status,
+            error_message,
+            vote: None,
+            apply_outcome: None,
+        }
+    }
+}
+
+/// The FastPay profile rules of the next block height for one frame. A chain
+/// that cannot switch keeps the legacy rules without a store read; on one
+/// that can, the stored tip alone is read (no reconstruction from history),
+/// and once the next height reaches the activation height the connection
+/// keeps the compact rules, since the tip never goes down. A tip that cannot
+/// be read is retryable; a tip of another domain, or at the last height, is not.
+pub(crate) fn frame_profile_rules(
+    store: &crate::NodeStore,
+    genesis: &postfiat_types::Genesis,
+    compact_latched: &mut bool,
+) -> Result<postfiat_types::FastPayProfileRules, FrameRulesError> {
+    if genesis
+        .root_account_hash
+        .and(genesis.fastpay_compact_recovery_activation_height)
+        .is_none()
+    {
+        return Ok(postfiat_types::FastPayProfileRules::LEGACY);
+    }
+    if *compact_latched {
+        return Ok(postfiat_types::FastPayProfileRules::COMPACT);
+    }
+    let tip = store
+        .read_chain_tip()
+        .map_err(FrameRulesError::TipUnavailable)?;
+    crate::storage_commit::validate_chain_tip_domain(&tip, genesis)
+        .map_err(FrameRulesError::TipInvalid)?;
+    let next = tip.height.checked_add(1).ok_or_else(|| {
+        FrameRulesError::TipInvalid(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "block height overflow",
+        ))
+    })?;
+    let rules = genesis.fastpay_profile_rules_at(next);
+    *compact_latched = rules.compact_filings();
+    Ok(rules)
+}
+
 fn handle_framed_stream<S: Read + Write>(
     stream: &mut S,
     peer_ip: IpAddr,
@@ -1077,6 +1436,17 @@ fn handle_framed_stream<S: Read + Write>(
     event_log: Option<&Mutex<std::fs::File>>,
     limiter: &PerIpRateLimiter,
 ) {
+    // One store per connection; one that cannot be opened closes it, as an
+    // unreadable genesis does.
+    let Ok(store) = crate::NodeStore::try_new(data_dir) else {
+        return;
+    };
+    let Ok(genesis) = store.read_genesis() else {
+        return;
+    };
+    let scheme = genesis.account_signature_scheme(false);
+    let limit = frame_limit(scheme);
+    let mut compact_latched = false;
     let mut header = [0u8; 5];
     loop {
         match stream.read_exact(&mut header) {
@@ -1103,13 +1473,11 @@ fn handle_framed_stream<S: Read + Write>(
             }
             break;
         }
-        if frame_len == 0 || frame_len > MAX_FASTPAY_V2_FRAME_BYTES {
+        if frame_len == 0 || frame_len > limit {
             let err_resp = FastPayRpcV2Response {
                 request_id: 0,
                 status: STATUS_INVALID_INPUT,
-                error_message: format!(
-                    "frame length {frame_len} exceeds cap {MAX_FASTPAY_V2_FRAME_BYTES}"
-                ),
+                error_message: format!("frame length {frame_len} exceeds cap {limit}"),
                 vote: None,
                 apply_outcome: None,
             };
@@ -1138,36 +1506,49 @@ fn handle_framed_stream<S: Read + Write>(
             continue;
         }
 
-        let (method_label, response) = match decode_fastpay_rpc_v2_body(&body) {
-            Ok(req) => {
-                let label = match &req.payload {
-                    FastPayRpcV2MethodPayload::OwnedSignV3(_) => "owned_sign_v3_v2",
-                    FastPayRpcV2MethodPayload::OwnedApplyV3Fast { .. } => "owned_apply_v3_fast_v2",
-                    FastPayRpcV2MethodPayload::OwnedApplyV3Full(_) => "owned_apply_v3_full_v2",
-                };
-                (label, dispatch_fastpay_rpc_v2_request(data_dir, req))
+        let rules = match frame_profile_rules(&store, &genesis, &mut compact_latched) {
+            Ok(rules) => rules,
+            Err(error) => {
+                if let Ok(bytes) = encode_fastpay_rpc_v2_response_frame(&error.response()) {
+                    let _ = stream.write_all(&bytes);
+                    let _ = stream.flush();
+                }
+                continue;
             }
-            Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(v)) => (
-                "invalid_v2",
-                FastPayRpcV2Response {
-                    request_id: 0,
-                    status: STATUS_UNSUPPORTED_PROTOCOL_VERSION,
-                    error_message: format!("UnsupportedProtocolVersion: {v}"),
-                    vote: None,
-                    apply_outcome: None,
-                },
-            ),
-            Err(error) => (
-                "invalid_v2",
-                FastPayRpcV2Response {
-                    request_id: 0,
-                    status: STATUS_INVALID_INPUT,
-                    error_message: error.to_string(),
-                    vote: None,
-                    apply_outcome: None,
-                },
-            ),
         };
+        let (method_label, response) =
+            match decode_fastpay_rpc_v2_body_for_scheme(&body, scheme, rules) {
+                Ok(req) => {
+                    let label = match &req.payload {
+                        FastPayRpcV2MethodPayload::OwnedSignV3(_) => "owned_sign_v3_v2",
+                        FastPayRpcV2MethodPayload::OwnedApplyV3Fast { .. } => {
+                            "owned_apply_v3_fast_v2"
+                        }
+                        FastPayRpcV2MethodPayload::OwnedApplyV3Full(_) => "owned_apply_v3_full_v2",
+                    };
+                    (label, dispatch_fastpay_rpc_v2_request(data_dir, req))
+                }
+                Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(v)) => (
+                    "invalid_v2",
+                    FastPayRpcV2Response {
+                        request_id: 0,
+                        status: STATUS_UNSUPPORTED_PROTOCOL_VERSION,
+                        error_message: format!("UnsupportedProtocolVersion: {v}"),
+                        vote: None,
+                        apply_outcome: None,
+                    },
+                ),
+                Err(error) => (
+                    "invalid_v2",
+                    FastPayRpcV2Response {
+                        request_id: 0,
+                        status: STATUS_INVALID_INPUT,
+                        error_message: error.to_string(),
+                        vote: None,
+                        apply_outcome: None,
+                    },
+                ),
+            };
         let fp_metrics = take_fastpay_rpc_metrics();
         let handler_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let Some(log_lock) = event_log {
@@ -1181,6 +1562,7 @@ fn handle_framed_stream<S: Read + Write>(
                     "ok": response.status == STATUS_OK,
                     "handler_mode": "fastpay_rpc_v2_tls13",
                     "handler_ms": (handler_ms * 1000.0).round() / 1000.0,
+                    "fastpay_phases": fp_metrics.as_ref().map(|m| &m.phases),
                     "fastpay_redb_lease_wait_ms": fp_metrics.as_ref().and_then(|m| m.redb_lease_wait_ms),
                     "fastpay_wal_fdatasync_ms": fp_metrics.as_ref().and_then(|m| m.wal_fdatasync_ms),
                     "fastpay_ledger_cache_hit": fp_metrics.as_ref().and_then(|m| m.ledger_cache_hit),
@@ -1256,7 +1638,10 @@ pub fn spawn_fastpay_rpc_v2_tls_listener(
                 let _ = prewarm_fastpay_ledger_cache_from_sidecar(&prewarmer_data_dir);
             }
         });
-    let active_conns = Arc::new(AtomicUsize::new(0));
+    let conn_limiter = Arc::new(ConnLimiter::new(
+        MAX_FASTPAY_V2_CONCURRENT_CONNECTIONS,
+        MAX_FASTPAY_V2_CONNS_PER_IP,
+    ));
     let limiter = Arc::new(PerIpRateLimiter::new(
         DEFAULT_FASTPAY_V2_RATE_LIMIT_PER_SEC,
         DEFAULT_FASTPAY_V2_RATE_BURST,
@@ -1267,47 +1652,58 @@ pub fn spawn_fastpay_rpc_v2_tls_listener(
         .spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((tcp_stream, peer_addr)) => {
-                        if active_conns.load(Ordering::Relaxed)
-                            >= MAX_FASTPAY_V2_CONCURRENT_CONNECTIONS
-                        {
+                    Ok((mut tcp_stream, peer_addr)) => {
+                        // Take the slot before any per-connection work; the
+                        // guard releases it on every path out of here.
+                        let Some(guard) = conn_limiter.try_acquire(peer_addr.ip()) else {
                             drop(tcp_stream);
                             continue;
-                        }
+                        };
+                        let _ = tcp_stream.set_nonblocking(false);
                         let _ = tcp_stream.set_nodelay(true);
+                        let handshake_timeout =
+                            Duration::from_secs(FASTPAY_V2_TLS_HANDSHAKE_TIMEOUT_SECS);
                         let idle_read_timeout = Some(Duration::from_millis(
                             cfg.timeout_ms.max(FASTPAY_V2_IDLE_READ_TIMEOUT_SECS * 1000),
                         ));
                         let write_timeout = Some(Duration::from_millis(cfg.timeout_ms.max(1000)));
-                        let _ = tcp_stream.set_read_timeout(idle_read_timeout);
-                        let _ = tcp_stream.set_write_timeout(write_timeout);
 
                         let tls_cfg = Arc::clone(&tls_config);
                         let data_dir = cfg.data_dir.clone();
                         let node_id = cfg.node_id.clone();
                         let event_log = event_log.clone();
                         let limiter = Arc::clone(&limiter);
-                        let active = Arc::clone(&active_conns);
-                        active.fetch_add(1, Ordering::Relaxed);
-                        let _ = std::thread::spawn(move || {
-                            struct ConnGuard(Arc<AtomicUsize>);
-                            impl Drop for ConnGuard {
-                                fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::Relaxed);
-                                }
+                        // A failed spawn (thread exhaustion) drops the guard
+                        // and the socket; the accept loop keeps running.
+                        let _ = spawn_conn_thread(guard, move || {
+                            let Ok(mut conn) = ServerConnection::new(tls_cfg) else {
+                                return;
+                            };
+                            if complete_tls_handshake_within(
+                                &mut conn,
+                                &mut tcp_stream,
+                                handshake_timeout,
+                            )
+                            .is_err()
+                            {
+                                return;
                             }
-                            let _guard = ConnGuard(active);
-                            if let Ok(conn) = ServerConnection::new(tls_cfg) {
-                                let mut tls_stream = StreamOwned::new(conn, tcp_stream);
-                                handle_framed_stream(
-                                    &mut tls_stream,
-                                    peer_addr.ip(),
-                                    &data_dir,
-                                    &node_id,
-                                    event_log.as_deref(),
-                                    &limiter,
-                                );
+                            // Only an authenticated-handshake peer earns the
+                            // long idle timeout.
+                            if tcp_stream.set_read_timeout(idle_read_timeout).is_err()
+                                || tcp_stream.set_write_timeout(write_timeout).is_err()
+                            {
+                                return;
                             }
+                            let mut tls_stream = StreamOwned::new(conn, tcp_stream);
+                            handle_framed_stream(
+                                &mut tls_stream,
+                                peer_addr.ip(),
+                                &data_dir,
+                                &node_id,
+                                event_log.as_deref(),
+                                &limiter,
+                            );
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1324,8 +1720,481 @@ pub fn spawn_fastpay_rpc_v2_tls_listener(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn switchable_genesis(activation: u64) -> postfiat_types::Genesis {
+        let mut genesis = postfiat_types::Genesis::new("frame-rules");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        genesis.fastpay_compact_recovery_activation_height = Some(activation);
+        genesis
+    }
+
+    fn frame_rules_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "postfiat-frame-rules-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn frame_rules_take_no_store_read_on_a_chain_that_cannot_switch() {
+        // The integrity key lives outside the missing directory, so opening
+        // the store does not create it.
+        let missing_dir = frame_rules_dir("missing").join("data-dir");
+        let missing = crate::NodeStore::try_new_with_integrity_key(
+            &missing_dir,
+            missing_dir.with_extension("key"),
+        )
+        .unwrap();
+        let mut latched = false;
+        let mut genesis = postfiat_types::Genesis::new("frame-rules");
+        genesis.fastpay_compact_recovery_activation_height = Some(5);
+        assert_eq!(
+            frame_profile_rules(&missing, &genesis, &mut latched).unwrap(),
+            postfiat_types::FastPayProfileRules::LEGACY
+        );
+        // The same missing store is read, and refused, once the chain can switch.
+        assert!(matches!(
+            frame_profile_rules(&missing, &switchable_genesis(5), &mut latched),
+            Err(FrameRulesError::TipUnavailable(_))
+        ));
+        assert!(!missing_dir.exists());
+        std::fs::remove_dir_all(missing_dir.parent().unwrap()).unwrap();
+    }
+
+    /// A store holding a tip of the switchable genesis, edited by `edit`.
+    fn frame_rules_tip(
+        label: &str,
+        genesis: &postfiat_types::Genesis,
+        edit: impl FnOnce(&mut postfiat_types::ChainTipState),
+    ) -> (PathBuf, crate::NodeStore) {
+        let dir = frame_rules_dir(label);
+        let store = crate::NodeStore::new(&dir);
+        let mut tip = postfiat_types::ChainTipState {
+            schema: crate::storage_commit::CHAIN_TIP_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: crate::genesis_hash(genesis),
+            protocol_version: genesis.protocol_version,
+            height: 3,
+            block_hash: String::new(),
+            state_root: String::new(),
+            ordered_batch_count: 0,
+            receipt_count: 0,
+            history_base_height: 0,
+        };
+        edit(&mut tip);
+        store.write_chain_tip(&tip).unwrap();
+        (dir, store)
+    }
+
+    /// One minimal frame: version, length 4, four zero bytes.
+    fn one_frame() -> Vec<u8> {
+        let mut input = vec![FASTPAY_RPC_V2_VERSION];
+        input.extend_from_slice(&4u32.to_be_bytes());
+        input.extend_from_slice(&[0; 4]);
+        input
+    }
+
+    #[test]
+    fn a_tip_of_another_chain_or_at_the_last_height_is_a_permanent_error() {
+        let genesis = switchable_genesis(5);
+        type TipEdit = fn(&mut postfiat_types::ChainTipState);
+        let edits: [(&str, TipEdit, &str); 4] = [
+            (
+                "schema",
+                |tip| tip.schema = "other".into(),
+                "unsupported chain tip schema",
+            ),
+            (
+                "chain-id",
+                |tip| tip.chain_id = "other".into(),
+                "chain_id does not match",
+            ),
+            (
+                "genesis-hash",
+                |tip| tip.genesis_hash = "00".into(),
+                "genesis_hash does not match",
+            ),
+            (
+                "last-height",
+                |tip| tip.height = u64::MAX,
+                "block height overflow",
+            ),
+        ];
+        for (label, edit, reason) in edits {
+            let (dir, store) = frame_rules_tip(label, &genesis, edit);
+            let response = frame_profile_rules(&store, &genesis, &mut false)
+                .unwrap_err()
+                .response();
+            assert_eq!(response.status, STATUS_INTERNAL_ERROR, "{label}");
+            assert!(response.error_message.contains(reason), "{response:?}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // A tip that cannot be read stays retryable.
+        let dir = frame_rules_dir("unreadable-tip");
+        let response = frame_profile_rules(&crate::NodeStore::new(&dir), &genesis, &mut false)
+            .unwrap_err()
+            .response();
+        assert_eq!(response.status, STATUS_TIP_UNAVAILABLE);
+        assert!(response
+            .error_message
+            .contains("chain tip unavailable, retry"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_that_cannot_open_closes_the_connection_without_a_panic() {
+        // A regular file where the data directory should be: the integrity
+        // key cannot be created under it.
+        let parent = frame_rules_dir("store-unopenable");
+        let not_a_dir = parent.join("data-dir");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        assert!(crate::NodeStore::try_new(&not_a_dir).is_err());
+        assert!(serve_frames_for_test(&not_a_dir, one_frame()).is_empty());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn frame_rules_latch_compact_once_the_next_height_reaches_activation() {
+        let dir = frame_rules_dir("latch");
+        let store = crate::NodeStore::new(&dir);
+        let genesis = switchable_genesis(5);
+        let mut tip = postfiat_types::ChainTipState {
+            schema: crate::storage_commit::CHAIN_TIP_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: crate::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            height: 3,
+            block_hash: String::new(),
+            state_root: String::new(),
+            ordered_batch_count: 0,
+            receipt_count: 0,
+            history_base_height: 0,
+        };
+        store.write_chain_tip(&tip).unwrap();
+        let mut latched = false;
+        let legacy = postfiat_types::FastPayProfileRules::LEGACY;
+        let compact = postfiat_types::FastPayProfileRules::COMPACT;
+        assert_eq!(
+            frame_profile_rules(&store, &genesis, &mut latched).unwrap(),
+            legacy
+        );
+        assert!(!latched);
+        tip.height = 4;
+        store.write_chain_tip(&tip).unwrap();
+        assert_eq!(
+            frame_profile_rules(&store, &genesis, &mut latched).unwrap(),
+            compact
+        );
+        assert!(latched);
+        // Latched: the tip is not read again.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            frame_profile_rules(&store, &genesis, &mut latched).unwrap(),
+            compact
+        );
+    }
+
+    /// The frame handler with an in-memory connection; returns what it wrote.
+    pub(crate) fn serve_frames_for_test(data_dir: &std::path::Path, input: Vec<u8>) -> Vec<u8> {
+        struct Duplex(io::Cursor<Vec<u8>>, Vec<u8>);
+        impl Read for Duplex {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for Duplex {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.1.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = Duplex(io::Cursor::new(input), Vec::new());
+        let limiter = PerIpRateLimiter::new(100.0, 100.0);
+        handle_framed_stream(
+            &mut stream,
+            "127.0.0.1".parse().unwrap(),
+            data_dir,
+            "validator-0",
+            None,
+            &limiter,
+        );
+        stream.1
+    }
+
+    #[test]
+    fn conn_limiter_caps_one_ip_without_starving_others() {
+        let limiter = Arc::new(ConnLimiter::new(
+            MAX_FASTPAY_V2_CONCURRENT_CONNECTIONS,
+            MAX_FASTPAY_V2_CONNS_PER_IP,
+        ));
+        let hog: IpAddr = "203.0.113.7".parse().unwrap();
+        let other: IpAddr = "203.0.113.8".parse().unwrap();
+        let mut held: Vec<ConnGuard> = (0..MAX_FASTPAY_V2_CONNS_PER_IP)
+            .map(|_| limiter.try_acquire(hog).expect("slot under per-IP cap"))
+            .collect();
+        assert!(limiter.try_acquire(hog).is_none(), "per-IP cap must refuse");
+        assert_eq!(
+            limiter.counts(hog),
+            (MAX_FASTPAY_V2_CONNS_PER_IP, MAX_FASTPAY_V2_CONNS_PER_IP),
+            "a refused acquire must not consume a slot"
+        );
+        let other_guard = limiter.try_acquire(other).expect("other IP is unaffected");
+        assert_eq!(limiter.counts(other), (MAX_FASTPAY_V2_CONNS_PER_IP + 1, 1));
+
+        // Releasing one slot lets the same IP connect again.
+        held.pop();
+        held.push(limiter.try_acquire(hog).expect("slot after release"));
+        assert!(limiter.try_acquire(hog).is_none());
+
+        drop(held);
+        drop(other_guard);
+        assert_eq!(limiter.counts(hog), (0, 0));
+        let state = limiter.state.lock().unwrap();
+        assert!(
+            state.per_ip.is_empty(),
+            "released IPs must not stay tracked"
+        );
+    }
+
+    #[test]
+    fn conn_limiter_enforces_global_cap_across_ips() {
+        let limiter = Arc::new(ConnLimiter::new(3, 2));
+        let ip = |last: u8| IpAddr::from([198, 51, 100, last]);
+        let _a = limiter.try_acquire(ip(1)).unwrap();
+        let _b = limiter.try_acquire(ip(1)).unwrap();
+        let c = limiter.try_acquire(ip(2)).unwrap();
+        assert!(
+            limiter.try_acquire(ip(3)).is_none(),
+            "global cap must refuse"
+        );
+        assert_eq!(limiter.counts(ip(3)), (3, 0));
+        assert!(!limiter.state.lock().unwrap().per_ip.contains_key(&ip(3)));
+        drop(c);
+        assert!(limiter.try_acquire(ip(3)).is_some());
+    }
+
+    #[test]
+    fn conn_guard_releases_slot_when_thread_exits_panics_or_never_runs() {
+        let limiter = Arc::new(ConnLimiter::new(4, 4));
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+
+        // Normal exit.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = limiter.try_acquire(ip).unwrap();
+        assert_eq!(limiter.counts(ip), (1, 1));
+        spawn_conn_thread(guard, move || tx.send(()).unwrap()).expect("spawn");
+        rx.recv().unwrap();
+        wait_for_idle(&limiter, ip);
+
+        // Panic inside the connection thread.
+        let guard = limiter.try_acquire(ip).unwrap();
+        spawn_conn_thread(guard, || panic!("connection handler panic")).expect("spawn");
+        wait_for_idle(&limiter, ip);
+
+        // A spawn that fails drops the un-run closure, which owns the guard.
+        // Dropping an un-run closure is exactly that path.
+        let guard = limiter.try_acquire(ip).unwrap();
+        let never_run = move || {
+            let _guard = guard;
+        };
+        assert_eq!(limiter.counts(ip), (1, 1));
+        drop(never_run);
+        assert_eq!(limiter.counts(ip), (0, 0));
+    }
+
+    fn wait_for_idle(limiter: &ConnLimiter, ip: IpAddr) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while limiter.counts(ip) != (0, 0) {
+            assert!(Instant::now() < deadline, "connection slot leaked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn tls_handshake_times_out_for_silent_and_trickling_peers() {
+        #[derive(Debug)]
+        struct NoCert;
+        impl rustls::server::ResolvesServerCert for NoCert {
+            fn resolve(
+                &self,
+                _hello: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                None
+            }
+        }
+        let tls_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(NoCert)),
+        );
+        let timeout = Duration::from_millis(300);
+        for trickle in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_client = Arc::clone(&stop);
+            let trickler = std::thread::spawn(move || {
+                // A TLS record header announcing a body that never completes,
+                // then one byte at a time: each read succeeds, the handshake
+                // never does.
+                if trickle {
+                    let _ = client.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+                }
+                while !stop_client.load(Ordering::Relaxed) {
+                    if trickle && client.write_all(&[0]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let mut conn = ServerConnection::new(Arc::clone(&tls_cfg)).unwrap();
+            let started = Instant::now();
+            let error = complete_tls_handshake_within(&mut conn, &mut server, timeout)
+                .expect_err("handshake must not complete");
+            let elapsed = started.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            trickler.join().unwrap();
+            assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "trickle={trickle}: unexpected error {error:?}"
+            );
+            assert!(
+                elapsed >= timeout - Duration::from_millis(50)
+                    && elapsed < timeout + Duration::from_secs(2),
+                "trickle={trickle}: handshake deadline not enforced, took {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_fastpay_v2_round_trips_large_committees() {
+        let scheme = postfiat_types::validator_profile::ACTIVE;
+        let request_with_votes = |signers| {
+            let votes = (0..signers)
+                .map(|i| OwnedTransferVote {
+                    validator_id: format!("validator-{i}"),
+                    signature_hex: "00".repeat(scheme.signature_len()),
+                })
+                .collect();
+            FastPayRpcV2Request {
+                request_id: 1,
+                validator_id: "validator-0".into(),
+                payload: FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
+                    lock_id: "00".repeat(48),
+                    votes,
+                },
+            }
+        };
+        // Root-key genesis without the activation field, and with it at 10.
+        let mut genesis = postfiat_types::Genesis::new("rpc-v2-votes");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let legacy = genesis.fastpay_profile_rules_at(20);
+        genesis.fastpay_compact_recovery_activation_height = Some(10);
+        let below = genesis.fastpay_profile_rules_at(9);
+        let compact = genesis.fastpay_profile_rules_at(10);
+        for (rules, cap) in [(legacy, 7), (below, 7), (compact, 25)] {
+            for signers in [5, cap] {
+                let request = request_with_votes(signers);
+                let frame =
+                    encode_fastpay_rpc_v2_request_frame_for_scheme(&request, scheme).unwrap();
+                assert_eq!(
+                    decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                    Ok(request)
+                );
+            }
+            let frame = encode_fastpay_rpc_v2_request_frame_for_scheme(
+                &request_with_votes(cap + 1),
+                scheme,
+            )
+            .unwrap();
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                Err(FastPayRpcV2DecodeError::Malformed(
+                    "too many votes in apply_fast_req".into()
+                ))
+            );
+        }
+    }
+
+    /// R6: the requesting validator id takes the registry's 255-byte bound
+    /// on the root-key profile from the compact recovery activation; 128
+    /// bytes, main's bound, otherwise.
+    #[test]
+    fn requester_id_takes_the_registry_bound() {
+        let request =
+            |scheme: postfiat_crypto_provider::SignatureScheme, length| FastPayRpcV2Request {
+                request_id: 1,
+                validator_id: "v".repeat(length),
+                payload: FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
+                    lock_id: "00".repeat(48),
+                    votes: vec![OwnedTransferVote {
+                        validator_id: "validator-0".into(),
+                        signature_hex: "00".repeat(scheme.signature_len()),
+                    }],
+                },
+            };
+        use postfiat_types::FastPayProfileRules as Rules;
+        let root = postfiat_types::root_accounts::EVERYDAY;
+        let default = postfiat_crypto_provider::SignatureScheme::MlDsa65;
+        assert_eq!(
+            postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES,
+            255
+        );
+        for (scheme, rules, bound) in [
+            (default, Rules::LEGACY, 128),
+            (default, Rules::COMPACT, 128),
+            (root, Rules::LEGACY, 128),
+            (root, Rules::COMPACT, 255),
+        ] {
+            let frame =
+                encode_fastpay_rpc_v2_request_frame_for_scheme(&request(scheme, bound), scheme)
+                    .unwrap();
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                Ok(request(scheme, bound))
+            );
+            let frame =
+                encode_fastpay_rpc_v2_request_frame_for_scheme(&request(scheme, bound + 1), scheme)
+                    .unwrap();
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                Err(FastPayRpcV2DecodeError::Malformed(
+                    "invalid validator_id".into()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn frame_error_reports_profile_limit() {
+        let limit = postfiat_types::FASTSWAP_MAX_INTENT_BYTES;
+        let len = limit + 1;
+        let mut header = vec![FASTPAY_RPC_V2_VERSION];
+        header.extend_from_slice(&(len as u32).to_be_bytes());
+        let error = decode_fastpay_rpc_v2_frame_for_scheme(
+            &header,
+            postfiat_types::root_accounts::EVERYDAY,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("frame length {len} exceeds cap {limit}")
+        );
+    }
 
     #[test]
     fn fastpay_v2_decoder_rejects_bad_version_oversized_and_fuzz_inputs() {
@@ -1335,7 +2204,10 @@ mod tests {
         );
         assert_eq!(
             decode_fastpay_rpc_v2_frame(&[2, 0x00, 0x01, 0x00, 0x01]),
-            Err(FastPayRpcV2DecodeError::FrameTooLarge(65_537))
+            Err(FastPayRpcV2DecodeError::FrameTooLarge(FrameSizeError {
+                len: 65_537,
+                limit: MAX_FASTPAY_V2_FRAME_BYTES
+            }))
         );
         // Deterministic pseudo-random fuzz corpus: decoder must NEVER panic on arbitrary bytes.
         let mut seed: u64 = 0x5046_5632_CAFE_BABE;
@@ -1352,5 +2224,125 @@ mod tests {
             }
             let _ = decode_fastpay_rpc_v2_frame(&buf);
         }
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn fastpay_v2_accepts_canonical_everyday_object_key_and_rejects_successor_or_root_tail() {
+        use postfiat_types::root_accounts::{
+            object_key::ObjectKey, RootAddress, EVERYDAY, ROOT, SUCCESSOR,
+        };
+        use postfiat_types::{
+            FastPayOrderRecoveryV1, OwnedCertificateDomain, OwnedObjectRef, OwnedOutputSpec,
+            OwnedTransferCertificateV3, OwnedTransferOrderV3, SignedOwnedTransferOrderV3,
+            FASTPAY_ORDER_RECOVERY_SCHEMA_V1, OWNED_CERTIFICATE_DOMAIN_SCHEMA_V2,
+        };
+
+        let everyday_descriptor = ObjectKey::encode(
+            RootAddress([7; 32]),
+            EVERYDAY,
+            &vec![0x42; EVERYDAY.public_key_len()],
+        )
+        .unwrap();
+        let everyday_descriptor_hex = postfiat_crypto_provider::bytes_to_hex(&everyday_descriptor);
+
+        let make_order = |owner_pubkey_hex: String| OwnedTransferOrderV3 {
+            domain: OwnedCertificateDomain {
+                schema: OWNED_CERTIFICATE_DOMAIN_SCHEMA_V2.into(),
+                chain_id: "postfiat-devnet".into(),
+                genesis_hash: "11".repeat(48),
+                protocol_version: 1,
+                registry_id: "44".repeat(48),
+            },
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(1),
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 1,
+                lock_id: "22".repeat(48),
+                valid_from_height: 10,
+                expires_at_height: 15,
+                recovery_closes_at_height: 20,
+            },
+            inputs: vec![OwnedObjectRef {
+                id: "obj-1".into(),
+                version: 0,
+            }],
+            outputs: vec![OwnedOutputSpec {
+                asset: "PFT".into(),
+                owner_pubkey_hex,
+                value: 100,
+            }],
+            fee: 1,
+            nonce: 1,
+            memos: Vec::new(),
+        };
+
+        let bare_sig_hex = "ab".repeat(EVERYDAY.signature_len());
+        let sign_req = FastPayRpcV2Request {
+            request_id: 42,
+            validator_id: "validator-0".into(),
+            payload: FastPayRpcV2MethodPayload::OwnedSignV3(SignedOwnedTransferOrderV3 {
+                order: make_order(everyday_descriptor_hex.clone()),
+                owner_pubkey_hex: everyday_descriptor_hex.clone(),
+                owner_signature_hex: bare_sig_hex.clone(),
+            }),
+        };
+        let frame = encode_fastpay_rpc_v2_request_frame(&sign_req).unwrap();
+        assert_eq!(
+            decode_fastpay_rpc_v2_frame_for_scheme(&frame, EVERYDAY),
+            Ok(sign_req)
+        );
+
+        let full_req = FastPayRpcV2Request {
+            request_id: 43,
+            validator_id: "validator-0".into(),
+            payload: FastPayRpcV2MethodPayload::OwnedApplyV3Full(OwnedTransferCertificateV3 {
+                order: make_order(everyday_descriptor_hex.clone()),
+                owner_pubkey_hex: everyday_descriptor_hex.clone(),
+                owner_signature_hex: bare_sig_hex.clone(),
+                votes: vec![OwnedTransferVote {
+                    validator_id: "validator-0".into(),
+                    signature_hex: "cd".repeat(EVERYDAY.signature_len()),
+                }],
+            }),
+        };
+        let full_frame = encode_fastpay_rpc_v2_request_frame(&full_req).unwrap();
+        assert_eq!(
+            decode_fastpay_rpc_v2_frame_for_scheme(&full_frame, EVERYDAY),
+            Ok(full_req)
+        );
+
+        // A SUCCESSOR ObjectKey descriptor must be refused on the EVERYDAY FastPay v2 surface.
+        let successor_descriptor = ObjectKey::encode(
+            RootAddress([7; 32]),
+            SUCCESSOR,
+            &vec![0x55; SUCCESSOR.public_key_len()],
+        )
+        .unwrap();
+        let successor_hex = postfiat_crypto_provider::bytes_to_hex(&successor_descriptor);
+        let successor_req = FastPayRpcV2Request {
+            request_id: 44,
+            validator_id: "validator-0".into(),
+            payload: FastPayRpcV2MethodPayload::OwnedSignV3(SignedOwnedTransferOrderV3 {
+                order: make_order(successor_hex.clone()),
+                owner_pubkey_hex: successor_hex,
+                owner_signature_hex: bare_sig_hex,
+            }),
+        };
+        let successor_frame = encode_fastpay_rpc_v2_request_frame(&successor_req).unwrap();
+        assert!(decode_fastpay_rpc_v2_frame_for_scheme(&successor_frame, EVERYDAY).is_err());
+
+        // Appending an SLH-DSA root co-sign tail to an in-lane FastPay v2 order must be refused.
+        let tail_req = FastPayRpcV2Request {
+            request_id: 45,
+            validator_id: "validator-0".into(),
+            payload: FastPayRpcV2MethodPayload::OwnedSignV3(SignedOwnedTransferOrderV3 {
+                order: make_order(everyday_descriptor_hex.clone()),
+                owner_pubkey_hex: everyday_descriptor_hex,
+                owner_signature_hex: "ab".repeat(EVERYDAY.signature_len() + ROOT.signature_len()),
+            }),
+        };
+        let tail_frame = encode_fastpay_rpc_v2_request_frame(&tail_req).unwrap();
+        assert!(decode_fastpay_rpc_v2_frame_for_scheme(&tail_frame, EVERYDAY).is_err());
     }
 }

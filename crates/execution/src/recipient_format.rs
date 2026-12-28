@@ -93,7 +93,7 @@ pub fn nft_transaction_destination_addresses(
         NftTransactionOperation::NftTransfer(operation) => {
             vec![("nft_transfer.to", operation.to.as_str())]
         }
-        NftTransactionOperation::NftBurn(_) => Vec::new(),
+        NftTransactionOperation::NftOffer(_) | NftTransactionOperation::NftBurn(_) => Vec::new(),
     }
 }
 
@@ -114,6 +114,25 @@ pub fn destination_address_rejection(
                     ),
                 )
             })
+    })
+}
+
+/// Validate recipients against the address profile pinned in genesis.
+pub fn destination_address_rejection_for_genesis(
+    genesis: &Genesis,
+    fields: &[(&'static str, &str)],
+) -> Option<(&'static str, String)> {
+    if genesis.root_account_hash.is_none() {
+        return destination_address_rejection(fields);
+    }
+    fields.iter().find_map(|&(name, value)| {
+        if postfiat_types::root_accounts::RootAddress::is_canonical(value) {
+            None
+        } else {
+            Some(("invalid_recipient_address", format!(
+                "{name} requires a canonical 32-byte root account address"
+            )))
+        }
     })
 }
 
@@ -143,11 +162,12 @@ pub fn execute_escrow_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &SignedEscrowTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
-    if compatibility.recipient_format_active(block_height) && transaction.validate().is_ok() {
+    let compatibility = compatibility.without_bridge_bindings();
+    if compatibility.recipient_format_active(block_height) && transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
         if let Some((code, message)) =
-            destination_address_rejection(&escrow_transaction_destination_addresses(transaction))
+            destination_address_rejection_for_genesis(genesis, &escrow_transaction_destination_addresses(transaction))
         {
             return Receipt::rejected(escrow_transaction_tx_id(transaction), code, message);
         }
@@ -161,11 +181,12 @@ pub fn execute_nft_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &SignedNftTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
-    if compatibility.recipient_format_active(block_height) && transaction.validate().is_ok() {
+    let compatibility = compatibility.without_bridge_bindings();
+    if compatibility.recipient_format_active(block_height) && transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
         if let Some((code, message)) =
-            destination_address_rejection(&nft_transaction_destination_addresses(transaction))
+            destination_address_rejection_for_genesis(genesis, &nft_transaction_destination_addresses(transaction))
         {
             return Receipt::rejected(nft_transaction_tx_id(transaction), code, message);
         }

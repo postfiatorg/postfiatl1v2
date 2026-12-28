@@ -2245,6 +2245,8 @@ pub struct AssetOrchardScanReport {
     pub pool_id: String,
     pub chain_output_count: usize,
     pub encrypted_output_v1_count: usize,
+    #[serde(default)]
+    pub encrypted_output_v2_count: usize,
     pub legacy_output_count: usize,
     pub nonmatching_output_count: usize,
     pub output_commitment: String,
@@ -2567,6 +2569,12 @@ pub struct BridgeMetrics {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transaction_kind: Option<String>,
@@ -2923,6 +2931,20 @@ pub struct FastPayFeeQuoteOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastPayFeeQuoteReport {
+    #[serde(default)]
+    pub quorum_votes: u64,
+    #[serde(default)]
+    pub vote_fee: u64,
+    #[serde(default)]
+    pub state_fee: u64,
+    #[serde(default)]
+    pub estimated: bool,
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub chain_id: String,
     pub block_height: u64,
@@ -3000,6 +3022,12 @@ pub struct AssetBridgeHoldsReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub chain_id: String,
@@ -3044,6 +3072,12 @@ pub struct AssetOperationRefusal {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscrowFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub chain_id: String,
@@ -3109,6 +3143,12 @@ pub struct BookOffersOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NftFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub chain_id: String,
@@ -3139,6 +3179,12 @@ pub struct NftFeeQuoteReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub chain_id: String,
@@ -3523,6 +3569,8 @@ pub struct OwnedObjectsInventoryRevision {
 /// the caller asked to omit the per-object owner key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedObjectsRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_address: Option<String>,
     pub id: String,
     pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3534,6 +3582,7 @@ pub struct OwnedObjectsRow {
 impl OwnedObjectsRow {
     pub fn from_object(object: OwnedObject, omit_owner_key: bool) -> Self {
         Self {
+            owner_address: object.owner_address,
             id: object.id,
             version: object.version,
             owner_pubkey_hex: (!omit_owner_key).then_some(object.owner_pubkey_hex),
@@ -3545,6 +3594,7 @@ impl OwnedObjectsRow {
     /// The full object; an omitted owner key is the report's owner.
     pub fn as_object(&self, report: &OwnedObjectsReport) -> OwnedObject {
         OwnedObject {
+            owner_address: self.owner_address.clone(),
             id: self.id.clone(),
             version: self.version,
             owner_pubkey_hex: self
@@ -4418,6 +4468,7 @@ pub struct BlockTimeoutCertificate {
     #[serde(default)]
     pub registry_root: String,
     pub high_qc_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub votes: Vec<BlockTimeoutVote>,
 }
 

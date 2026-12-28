@@ -54,7 +54,11 @@ sequenceDiagram
 
 ## Releases
 
-**Reviewed 2026-11-30.** All six observed validators run the binary published
+On [21 December 2026](../status/chain-state-current.md) all six testnet-1
+validators ran `r15`. Check both [read replicas](../rpc/overview.md#testnet-1-read-replicas)
+and their account history indexes after a release change.
+
+**Devnet-2 history, 30 November 2026.** All six validators ran the binary published
 as [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2),
 built from `main` at `9f04bf2a2` (release sequence 3), fleet label
 `train-a-r9`. [Master State](../status/master-state.md) records the
@@ -96,7 +100,7 @@ explicit key file outside the data directory
 `postfiat-node transport-validator-node` runs the transport service with a
 block loop, so validators propose blocks and change view on their own timers
 ([Public Operator Runbook](../runbooks/public-operator-runbook.md)); the
-recorded fleet's release predates it. Use the
+November devnet-2 release predates it. Use the
 [signer policy](../runbooks/public-rpc-operator-policy.md#validator-signer-process)
 and [readiness milestone](../plans/active/user-proven-shielded-actions-milestone.md)
 for the remaining checks.

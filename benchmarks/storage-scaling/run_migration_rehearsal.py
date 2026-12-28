@@ -18,9 +18,13 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
+from postfiat_rpc.compact_votes import compact_at, compact_positions
 
 VALIDATORS = 6
 CONTROLLED_CHAIN_ID = "postfiat-wan-devnet-2"
@@ -728,6 +732,11 @@ def certify_and_apply(
         raise RuntimeError(f"{label} certificate omitted its quorum body")
     validators = certificate_body.get("validators")
     votes = certificate_body.get("votes")
+    if "vote_set" in certificate_body:
+        genesis = read_authenticated_json(nodes[0] / "genesis.json")
+        if not compact_at(genesis, height):
+            raise RuntimeError(f"{label} unexpected compact certificate")
+        votes = compact_positions(certificate_body, 1, validators, certificate_body["registry_root"])
     quorum = certificate_body.get("quorum")
     if (
         not isinstance(validators, list)

@@ -1,3 +1,7 @@
+> **Historical assessment, 23 November 2026.** These blockers describe
+> devnet-2. Testnet-1 has since processed a withdrawal with a new vault
+> and verifier. See [Network Status](network-status.md#usdc-bridges).
+
 STOPPED AT HARD STOP
 
 **Both hard stops apply.** The live Post Fiat build cannot encode a Solana redemption. Its pfUSDC route lookup selects Ethereum, and Solana mainnet has no initialized withdrawal light client. Completing an exit requires a validator release, an independently governed Solana exit descriptor and a privileged Solana bootstrap. No burn was signed, no funds moved and no service was changed. Work stopped before the payout service, unit and Task Node HTTP contract.

@@ -130,10 +130,10 @@
         String,
         MarketOpsFinalizeOperation,
     ) {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let mut ledger = LedgerState::new(vec![Account::new(
+        let issuer = fixture_address(&issuer_key.public_key);
+        let mut ledger = LedgerState::new(vec![fixture_account(
             issuer.clone(),
             10_000,
             Some(bytes_to_hex(&issuer_key.public_key)),
@@ -185,6 +185,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             3,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -337,7 +338,7 @@
             "{}",
             register_receipt.message
         );
-        assert_eq!(vec![policy_register.policy.clone()], ledger.market_ops_policies);
+        assert_eq!(vec![policy_register.policy.clone()], ledger.market_ops_policies.as_slice());
 
         let duplicate_tx = signed_asset_transaction_with_minimum_fee(
             &genesis,
@@ -421,16 +422,16 @@
 
     #[test]
     fn nav_profile_ledger_transparent_gates_enforce_window_staleness_and_deadman() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
         let ap_key = ml_dsa_65_keygen().expect("ap keygen");
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let ap = address_from_public_key(&ap_key.public_key);
+        let issuer = fixture_address(&issuer_key.public_key);
+        let ap = fixture_address(&ap_key.public_key);
         let reserve_wallet = format!("pf{}", "7".repeat(40));
         let mut ledger = LedgerState::new(vec![
-            Account::new(issuer.clone(), 2_000, Some(bytes_to_hex(&issuer_key.public_key))),
-            Account::new(ap.clone(), 1_000, Some(bytes_to_hex(&ap_key.public_key))),
-            Account::new(reserve_wallet.clone(), 300, None),
+            fixture_account(issuer.clone(), 2_000, Some(bytes_to_hex(&issuer_key.public_key))),
+            fixture_account(ap.clone(), 1_000, Some(bytes_to_hex(&ap_key.public_key))),
+            fixture_account(reserve_wallet.clone(), 300, None),
         ]);
 
         let register_profile = signed_asset_transaction_with_minimum_fee(
@@ -592,6 +593,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -619,6 +621,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -646,6 +649,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -725,6 +729,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             6,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -807,16 +812,16 @@
 
     #[test]
     fn nav_redeem_settlement_deadline_blocks_mint_until_settled() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
         let ap_key = ml_dsa_65_keygen().expect("ap keygen");
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let ap = address_from_public_key(&ap_key.public_key);
+        let issuer = fixture_address(&issuer_key.public_key);
+        let ap = fixture_address(&ap_key.public_key);
         let reserve_wallet = format!("pf{}", "8".repeat(40));
         let mut ledger = LedgerState::new(vec![
-            Account::new(issuer.clone(), 2_000, Some(bytes_to_hex(&issuer_key.public_key))),
-            Account::new(ap.clone(), 1_000, Some(bytes_to_hex(&ap_key.public_key))),
-            Account::new(reserve_wallet.clone(), 300, None),
+            fixture_account(issuer.clone(), 2_000, Some(bytes_to_hex(&issuer_key.public_key))),
+            fixture_account(ap.clone(), 1_000, Some(bytes_to_hex(&ap_key.public_key))),
+            fixture_account(reserve_wallet.clone(), 300, None),
         ]);
 
         let register_profile = signed_asset_transaction_with_minimum_fee(
@@ -917,6 +922,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1057,14 +1063,14 @@
 
     #[test]
     fn nav_bonded_challenge_resolves_refund_and_forfeit_paths() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
         let challenger_key = ml_dsa_65_keygen().expect("challenger keygen");
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let challenger = address_from_public_key(&challenger_key.public_key);
+        let issuer = fixture_address(&issuer_key.public_key);
+        let challenger = fixture_address(&challenger_key.public_key);
         let mut ledger = LedgerState::new(vec![
-            Account::new(issuer.clone(), 2_000, Some(bytes_to_hex(&issuer_key.public_key))),
-            Account::new(
+            fixture_account(issuer.clone(), 2_000, Some(bytes_to_hex(&issuer_key.public_key))),
+            fixture_account(
                 challenger.clone(),
                 1_000,
                 Some(bytes_to_hex(&challenger_key.public_key)),
@@ -1151,6 +1157,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1207,6 +1214,10 @@
         );
         let challenge_fee = challenge.unsigned.fee;
         assert!(execute_asset_transaction(&genesis, &mut ledger, &challenge, 3).accepted);
+        if root_fixture_enabled() {
+            let auth = ledger.account(&challenger).unwrap().root_authority.as_ref().unwrap();
+            assert_eq!(auth.spending.used, u128::from(challenge_fee) + 60);
+        }
         assert_eq!(
             ledger.account(&challenger).expect("challenger").balance,
             challenger_balance_before - 60 - challenge_fee
@@ -1221,6 +1232,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             5,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1269,6 +1281,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             7,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1312,6 +1325,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             8,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1356,20 +1370,20 @@
 
     #[test]
     fn nav_multi_fetch_quorum_gates_finalize_on_attestations() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
         let obs1_key = ml_dsa_65_keygen().expect("obs1 keygen");
         let obs2_key = ml_dsa_65_keygen().expect("obs2 keygen");
         let obs3_key = ml_dsa_65_keygen().expect("obs3 keygen");
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let obs1 = address_from_public_key(&obs1_key.public_key);
-        let obs2 = address_from_public_key(&obs2_key.public_key);
-        let obs3 = address_from_public_key(&obs3_key.public_key);
+        let issuer = fixture_address(&issuer_key.public_key);
+        let obs1 = fixture_address(&obs1_key.public_key);
+        let obs2 = fixture_address(&obs2_key.public_key);
+        let obs3 = fixture_address(&obs3_key.public_key);
         let mut ledger = LedgerState::new(vec![
-            Account::new(issuer.clone(), 2_000, Some(bytes_to_hex(&issuer_key.public_key))),
-            Account::new(obs1.clone(), 500, Some(bytes_to_hex(&obs1_key.public_key))),
-            Account::new(obs2.clone(), 500, Some(bytes_to_hex(&obs2_key.public_key))),
-            Account::new(obs3.clone(), 500, Some(bytes_to_hex(&obs3_key.public_key))),
+            fixture_account(issuer.clone(), 2_000, Some(bytes_to_hex(&issuer_key.public_key))),
+            fixture_account(obs1.clone(), 500, Some(bytes_to_hex(&obs1_key.public_key))),
+            fixture_account(obs2.clone(), 500, Some(bytes_to_hex(&obs2_key.public_key))),
+            fixture_account(obs3.clone(), 500, Some(bytes_to_hex(&obs3_key.public_key))),
         ]);
 
         let register_profile = signed_asset_transaction_with_minimum_fee(
@@ -1475,6 +1489,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1503,6 +1518,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1616,6 +1632,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             5,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -1674,18 +1691,18 @@
 
     #[test]
     fn escrow_transactions_lock_finish_cancel_and_reject_replay() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let owner_key = ml_dsa_65_keygen().expect("owner keygen");
         let recipient_key = ml_dsa_65_keygen().expect("recipient keygen");
-        let owner = address_from_public_key(&owner_key.public_key);
-        let recipient = address_from_public_key(&recipient_key.public_key);
+        let owner = fixture_address(&owner_key.public_key);
+        let recipient = fixture_address(&recipient_key.public_key);
         let mut ledger = LedgerState::new(vec![
-            Account::new(
+            fixture_account(
                 owner.clone(),
                 300,
                 Some(bytes_to_hex(&owner_key.public_key)),
             ),
-            Account::new(
+            fixture_account(
                 recipient.clone(),
                 100,
                 Some(bytes_to_hex(&recipient_key.public_key)),
@@ -1881,12 +1898,12 @@
 
     #[test]
     fn payment_v2_fee_policy_counts_memo_weight_and_state_expansion() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
-        let from = address_from_public_key(&key_pair.public_key);
-        let to = "pfnewrecipient0000000000000000000000000".to_string();
-        let ledger = LedgerState::new(vec![Account::new(from, 200, Some(public_key_hex))]);
+        let from = fixture_address(&key_pair.public_key);
+        let to = fixture_destination("pfnewrecipient0000000000000000000000000");
+        let ledger = LedgerState::new(vec![fixture_account(from, 200, Some(public_key_hex))]);
         let no_memo = signed_payment_v2(&genesis, &key_pair, to.clone(), 10, 1, 1, Vec::new());
         let with_memo = signed_payment_v2(
             &genesis,
@@ -1925,9 +1942,9 @@
 
     #[test]
     fn payment_v2_tx_id_is_domain_separated_from_legacy_transfer() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
-        let to = "bridge-recipient-000000000000000000000000".to_string();
+        let to = fixture_destination("bridge-recipient-000000000000000000000000");
         let transfer = signed_transfer(&genesis, &key_pair, to.clone(), 25, 3, 1);
         let payment = signed_payment_v2(&genesis, &key_pair, to, 25, 3, 1, Vec::new());
 
@@ -1938,18 +1955,20 @@
 
     #[test]
     fn offer_transaction_tx_id_is_domain_separated() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let transfer = signed_transfer(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             3,
             11,
         );
         let offer = SignedOfferTransaction {
             unsigned: UnsignedOfferTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(&genesis),
                 protocol_version: genesis.protocol_version,

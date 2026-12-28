@@ -53,19 +53,39 @@ class ValidatorEntryProfileMirrorTest(unittest.TestCase):
         self.assertEqual(vep.run_case(_case("flagged_entrant_withheld_before_the_strict_profile"))["seat"], "new_seat_withheld")
         self.assertEqual(vep.run_case(_case("flagged_incumbent_keeps_its_seat"))["seat"], "keeps_seat")
 
-    def test_missing_or_invalid_flag_input_is_no_flag(self) -> None:
+    def test_missing_or_invalid_flag_input_is_pending(self) -> None:
         for name in (
-            "model_outage_no_artifact_resolves_to_no_flag",
-            "resolve_pin_mismatch_gives_none",
-            "resolve_wrong_schema_gives_none",
-            "resolve_non_shadow_artifact_gives_none",
-            "resolve_absent_operator_gives_none",
-            "resolve_duplicate_operator_gives_none",
-            "resolve_unknown_flag_value_gives_none",
+            "model_outage_resolves_to_pending",
+            "resolve_pin_mismatch_gives_pending",
+            "resolve_wrong_schema_gives_pending",
+            "resolve_non_shadow_artifact_gives_pending",
+            "resolve_absent_operator_gives_pending",
+            "resolve_duplicate_operator_gives_pending",
+            "resolve_unknown_flag_value_gives_pending",
         ):
-            self.assertEqual(vep.run_case(_case(name)), {"flag": "none"}, name)
-        out = vep.run_case(_case("no_flag_input_selects_the_standard_profile"))
-        self.assertEqual((out["profile"], out["seat"]), ("standard", "may_take_new_seat"))
+            self.assertEqual(vep.run_case(_case(name)), {"flag": "unverified_pending"}, name)
+        out = vep.run_case(_case("missing_input_withholds_new_seat"))
+        self.assertEqual((out["profile"], out["seat"]), ("pending", "new_seat_withheld"))
+
+    def test_incomplete_or_inconsistent_clear_is_pending(self) -> None:
+        for field, value in (("model_classification", None), ("strict_profile_unmet", True),
+                             ("evidence_status", "pending_evidence"), ("admissibility", "outage"),
+                             ("packet_sha256", None), ("reason_codes", ["institution_domain_contradiction"]),
+                             ("cited_fields", ["invented"])):
+            case = _case("resolve_valid_clear")
+            case["artifact"]["operators"][1][field] = value
+            self.assertEqual(vep.run_case(case), {"flag": vep.PENDING}, field)
+        case = _case("resolve_valid_clear")
+        for pins in [case["artifact"]["pins"], case["expected_pins"]]:
+            del pins["requests_sha256"]
+        self.assertEqual(vep.run_case(case), {"flag": vep.PENDING})
+
+    def test_pending_cannot_pass_even_with_verified_domain(self) -> None:
+        case = _case("interim_rule_verified_domain_meets_without_history")
+        for flag in (None, "none", vep.PENDING):
+            case["operator"]["flag"] = flag
+            decision = vep.run_case(case)
+            self.assertEqual((decision["profile"], decision["seat"]), ("pending", "new_seat_withheld"))
 
     def test_strict_profile_never_reads_the_flag(self) -> None:
         operator = _case("flagged_real_operator_eligible_after_four_clean_rounds")["operator"]
@@ -82,8 +102,8 @@ class ValidatorEntryProfileMirrorTest(unittest.TestCase):
                 flags[case["name"].split(":")[0]] += out["identity_flag"] == "flag"
             elif case["group"] == "round_28":
                 seats[(case["name"].split(":")[0], out["seat"])] += 1
-        self.assertEqual(flags["legitimacy_score_zero"], 13)
-        self.assertEqual(flags["packet_not_established"], 0)
+        self.assertEqual(flags["legitimacy_score_zero"], 33)
+        self.assertEqual(flags["packet_not_established"], 10)
         self.assertEqual(seats[("entry_profile_v1", "keeps_seat")], 25)
         self.assertEqual(seats[("entry_profile_v1", "new_seat_withheld")], 36)
         self.assertEqual(seats[("interim_domain_only", "keeps_seat")], 25)

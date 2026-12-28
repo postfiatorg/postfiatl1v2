@@ -7,9 +7,9 @@
     "crates/ordering_fast/src/consensus_v2.rs": "650b2292c43e471b555bfbe403c95c5a3af8c620e294401869931394fda5063b",
     "crates/privacy_orchard/src/asset_orchard.rs": "b64d8cb54cf31f453e81ebbce6e439c068acaf088694f96abc5bc90e9e807fc8",
     "crates/privacy_orchard/src/asset_orchard_circuit.rs": "bbbf37a4f84102597f36270fe226c4163585b62eea92719988f92b7b7cda14ba",
-    "crates/privacy_orchard/src/split_swap.rs": "ede1673bc1859f87ef345cc2ea928529aa145bd084ac18ed866d16b6b90cdd0b",
-    "crates/privacy_orchard/src/verify.rs": "8ed219d75bcb5115cabb688ccd97aba13847c42ee972f5a6081dd5a23a4f1d26",
-    "crates/execution/src/nav_sp1_verifier.rs": "f5aca4879928eb9b83bef8acc08bbd0a008b16fd4a7fc59f6288dbfc8da2abac",
+    "crates/privacy_orchard/src/split_swap.rs": "4f5eabbaacd131ab8c640eb3c0157174ecc1c3ecd9f96977c7cdbe6e435d27d9",
+    "crates/privacy_orchard/src/verify.rs": "218e886184cba7910c0f42f3a2764e5531276808fdbf47fb58888bd458fbc889",
+    "crates/execution/src/nav_sp1_verifier.rs": "800f2f46119f5ca811a9ae454ba634d39ad7b1e4baf8ac5875620dbebf21ae0f",
     "crates/nav_reserve_protocol/src/lib.rs": "4eca2cc2c6bb8986f919bc1a2e3b25b95da9c83c1b684281b21aa228e0319cf2",
     "crates/proofs/src/lib.rs": "6ad08dd265fc25958daf6e0ae3d55bbecaa13cdebdcafc9739c2d682d0eb4527",
     "crates/types/src/nav_reserve_public_values.rs": "ffe01da1eefffa33d1f283ba0248e5e7f572e0537b88a794435aa43e2a3c5cf6",
@@ -105,7 +105,7 @@
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
     "crates/types/src/pfusdc_tier4_types.rs": "67d3df0572745a9818470666f3202c15d497ee53bcfdf4d9381e1189981f1500",
-    "crates/execution/src/nav_vault_asset_execution.rs": "e1535de47ee7b9f0da32c5cd96328edefaa300f131e132cb66b0fdb3d8c3a2da",
+    "crates/execution/src/nav_vault_asset_execution.rs": "b83c1867688a50018d64c79d0fdc61a7fa13a59e0308d79c2bd9009a6894f15c",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "d62ce57101d9e792d5d55c7cc2bf2c1f06bb8e20595566173555ac694e0b5c52",
@@ -119,10 +119,10 @@
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
     "crates/types/src/account_owned_asset_types.rs": "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144",
-    "crates/types/src/market_nav_asset_types.rs": "60de81227b550149b7193bd98b67ea87ed9f19ac18f60e07bf11f1be1251bb95",
+    "crates/types/src/market_nav_asset_types.rs": "1c22798cb8ae3a06a059e4a732122b8e2449919ecc9f48e653bfe4c76f9e7da5",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
-    "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "abb66d9242b25ae0c73aa25a1a829de45b0f765f2f25df294e439008e5abd930",
+    "crates/execution/src/vault_bridge_profile_resolution.rs": "8116f6be97d14ad162f4a260b80a40c36a22a22416aec0f8887579f7635c6028",
+    "crates/node/src/execution_actions.rs": "83458b981a05fef574e0c74547b843979a46d875f44039b04aa047eee85f4799",
     "programs/ethereum-beacon-header/Cargo.toml": "275050329d04cb18ba5b3884600e8ba3e97a70b0ee10ee5088847fa00387f304",
     "programs/ethereum-beacon-header/Cargo.lock": "a811538bba8a9aa69afbafd3e1c8005fb7b540a3b65ee9300d5b1a864be3e9a1",
     "programs/ethereum-beacon-header/src/lib.rs": "740745e65225e9140dd12c3abd4ee50e35837201c853226302ffaf40a9ec30a7",
@@ -1014,7 +1014,7 @@
         "prior_sync_committee_root",
         "current_sync_committee_root"
       ],
-      "legacy_acceptance": "The old 26-field layout (the fields above without route_epoch and the two committee roots) is accepted only on a route profile with no beacon anchor, as main did; a profile with an anchor refuses it (ethereum_ingress_legacy_public_values_on_anchored_route).",
+      "legacy_acceptance": "Execution rejects the 26-field layout. Ethereum ingress requires the 29-field journal and a governance-pinned beacon anchor for the exact route and epoch.",
       "private_witnesses": [
         "governance-pinned beacon anchor for the route epoch",
         "bounded Helios bootstrap, sync-committee updates and finality update",
@@ -1333,8 +1333,8 @@
       "name": "PFT lane export egress",
       "status": "Committed guest identity comes from two matching builds of the withdrawal source that selects the vote format from the authenticated genesis. No proof or verifier with that identity is recorded here.",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x00e658aaf4a1db675bbb4a50acd8c42dba32f645a49e1b451f0f6541fbf0b8d7",
-      "elf_sha256": "1e661b09ed325e28dda1ab1fe777ac1962b9916e07bb1c8f73cf0275623a91d7",
+      "program_vkey": "0x00609aa2b5b6f974acd647727789f35d27070fd7c1c891becdb689a296200ea1",
+      "elf_sha256": "c4101db5b814f54c54d17a8b5875e557f3a540e3372437aeb00ee7707f9bc044",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1858,6 +1858,38 @@
       "crates/types/src/market_nav_asset_types.rs": "Recognize both exclusion statuses. Neither contributes finalized backing.",
       "crates/execution/src/nav_vault_asset_execution.rs": "Admission supersedes a notice only after full verification. A sealed exclusion blocks admission across assets. Any admitted deposit blocks exclusion.",
       "crates/node/src/execution_actions.rs": "Resolve notices against the authorized route and require deposit liveness for new era bootstraps."
+    }
+  },
+  "private_swap_and_ingress_source_refresh": {
+    "date": "2026-12-21",
+    "scope": "Host consensus checks only. No guest, proof layout or verifying key changed.",
+    "sources": {
+      "crates/execution/src/nav_vault_asset_execution.rs": "Reject commitment-only deposits and unsupported generic SP1 routes. Require the Ethereum finality proof, current journal and governed beacon anchor.",
+      "crates/node/src/execution_actions.rs": "Derive at-NAV swap ratios from the valuation scale and asset precisions. Enforce governed route pauses."
+    }
+  },
+  "arbitrum_bridge_retirement_source_refresh": {
+    "date": "2026-12-28",
+    "scope": "Retire the Nitro and bonded ingress guests. The remaining guest identities and public inputs are unchanged.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "PR #898 closes Arbitrum route changes, deposit proposals, direct receipts and receipt-based mints at activation. Ratification permits outstanding supply. Pinned claims, burns and settlement remain available without changing proof public inputs."
+    }
+  },
+  "vault_bridge_proof_lock_source_refresh": {
+    "date": "2026-12-28",
+    "branch": "fix/pfusdc-issuer-bridge-downgrade",
+    "scope": "PR #896 changes host profile selection and governance checks. The lock is unset by default. No guest, proof encoding, public input layout or verifying key changed.",
+    "sources": {
+      "crates/execution/src/vault_bridge_profile_resolution.rs": "Scope duplicate checks to the issuer and reserve operator. Match approved verifier contracts regardless of registrant. Trace EVM receipts to finalized deposits by asset, evidence and bucket policy. Recognize verified Solana evidence and resolve its governed subscription route.",
+      "crates/execution/src/nav_vault_asset_execution.rs": "Apply the approved route's proof requirement at finalization, claim, receipt counting, minting and NAV subscription allocation. Skip ineligible receipts when funding redemption top-ups.",
+      "crates/node/src/execution_actions.rs": "Before scheduling the lock, check the latest NAV binding and the approved contract for every live NAV bucket, including older routes. At activation, check Solana subscriptions against their own governed route."
+    }
+  },
+  "fastpay_strict_votes_v1_source_refresh": {
+    "date": "2026-12-28",
+    "scope": "FastPay host consensus only. Proof inputs, guest programs and verifying keys are unchanged.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Schedule and resolve the governed strict vote height for certificate verification and replay."
     }
   }
 }

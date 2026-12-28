@@ -786,7 +786,9 @@ fn start_slot(batch_id: &str) -> u64 {
         b"postfiat.ordered-history.index-key.v1",
         batch_id.as_bytes(),
     );
-    u64::from_be_bytes(digest[..8].try_into().expect("digest prefix")) % SLOT_COUNT
+    let mut prefix = [0_u8; 8];
+    prefix.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(prefix) % SLOT_COUNT
 }
 
 fn validate_batch_id(batch_id: &str) -> io::Result<()> {

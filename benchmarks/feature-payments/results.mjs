@@ -90,6 +90,30 @@ function substeps(rows) {
   return steps.length ? steps : undefined;
 }
 
+function clockSummary(rows) {
+  const result = {};
+  for (const clock of ['CERT', 'APPLY', 'L1']) {
+    const values = rows.map(row => row.clocks_ms?.[clock]).filter(Number.isFinite).sort((a, b) => a - b);
+    const samples = values.length;
+    if (!samples) continue;
+    result[clock] = { samples, ...percentiles(values), p95: values[Math.ceil(samples * 0.95) - 1],
+      ...(samples === 200 && { p99: values[197] }),
+      ...(clock === 'APPLY' && { over_1s: values.filter(v => v > 1000).length }) };
+  }
+  return Object.keys(result).length ? result : undefined;
+}
+
+function trafficSummary(rows) {
+  const measured = rows.map(row => row.client_proxy).filter(Boolean);
+  if (!measured.length) return;
+  const result = { samples: measured.length };
+  for (const field of ['upload_bytes', 'download_bytes', 'exchanges']) {
+    const values = measured.map(row => row[field]).sort((a, b) => a - b);
+    result[field] = { p50: values[Math.ceil(values.length / 2) - 1], p95: values[Math.ceil(values.length * 0.95) - 1] };
+  }
+  return result;
+}
+
 export function summary(samples, meta) {
   const output = [];
   for (const [step, label] of Object.entries(labels)) {
@@ -106,7 +130,7 @@ export function summary(samples, meta) {
       schema: 'feature-measurement-v1', feature: step === 'normal-payment' ? 'execution-and-state' : 'fastpay',
       step, label, ...meta, measured_at: rows[0].measured_at, tries: rows.length, confirmed: good.length,
       refused: rows.length - good.length, wait_ms: percentiles(timed.map(r => r.wait_ms)),
-      substeps: substeps(timed),
+      clocks_ms: clockSummary(timed), substeps: substeps(timed), client_proxy: trafficSummary(good),
       fee_atoms: fees.size === 1 ? good[0].fee_atoms : null, note: notes.length ? notes.join('. ') + '.' : '',
     });
   }

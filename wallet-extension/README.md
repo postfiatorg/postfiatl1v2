@@ -46,6 +46,22 @@ Browser Extension (Chrome MV3)
    - **SAVE YOUR SEED** — it's your only recovery method
    - Check "I have saved my seed" and click Create again
 
+## Wallet network and backup restore
+
+New wallets and raw seed imports use `postfiat-wan-devnet-2`, including offline.
+Import Backup File restores an encrypted wallet with its original passphrase.
+On unlock, the extension verifies the stored address against the decrypted seed
+and shows the signing network. A wallet created on `postfiat-wan-devnet` keeps
+its original address and signs only on that network. Importing the same raw
+seed into a separate profile derives its current-network address. Balances
+stay with their original network and address.
+
+The popup displays the chain ID and full genesis hash. It compares both with
+the reviewed quote before signing. A legacy or custom-domain wallet with no
+trusted genesis pin can unlock immediately. Enter the genesis hash from its
+independent network configuration once to enable signing. A restored file is
+staged until its passphrase decrypts it and its derived address matches.
+
 ## Cryptographic Parameters
 
 | Parameter | Value |
@@ -55,7 +71,7 @@ Browser Extension (Chrome MV3)
 | Signature | 3309 bytes (6618 hex chars) |
 | Address | 42 chars (`pf` + 40 hex chars) |
 | Key derivation | SHA3-384 domain-separated, truncate to 32 bytes |
-| Encryption at rest | AES-256-GCM via PBKDF2-SHA256 (310k iterations for new vaults; legacy vaults remain readable) |
+| Encryption at rest | AES-256-GCM with Argon2id (64 MiB, three passes, four lanes) |
 
 ## RPC Methods Used
 
@@ -74,7 +90,7 @@ Browser Extension (Chrome MV3)
 
 - **CSP:** `script-src 'self' 'wasm-unsafe-eval'; object-src 'none'` — no inline scripts, no remote scripts
 - **Permissions:** Only `storage` — no tabs, cookies, or webRequest
-- **Seed encryption:** AES-256-GCM with PBKDF2-SHA256 (310k iterations for new vaults; legacy 100k vaults remain readable)
+- **Seed encryption:** Argon2id v19 and AES-256-GCM. Legacy PBKDF2 vaults upgrade on verified unlock. Export a new backup to protect the file with Argon2id.
 - **Auto-lock:** Configurable 5/15/30/60 minute timeout, clears decrypted seed from memory
 - **No plaintext seed** stored in chrome.storage at any point
 - **No eval()** in any JavaScript file

@@ -136,8 +136,14 @@ fn tx_finality_from_store(
         };
 
     let proof_id = tx_finality_proof_id(&genesis, &receipt, receipt_index, &block)?;
-    let transaction_rows =
-        tx_finality_transaction_rows(&store, &block, &tx_id, |block| history.receipts_of(block));
+    let transaction_rows = tx_finality_transaction_rows(
+        &store,
+        genesis.root_account_hash.is_some(),
+        &block,
+        &tx_id,
+        |block| history.receipts_of(block),
+    )
+    .unwrap_or_default();
     Ok(TxFinalityReport {
         schema: "postfiat-tx-finality-v1".to_string(),
         proof_id,
@@ -237,7 +243,7 @@ pub fn verify_payment_finality_with_pins(
             "payment verification requires complete history from genesis",
         ));
     }
-    let validators = active_validator_ids(&GovernanceState::new(genesis.validator_count))?;
+    let validators = active_validator_ids(&genesis.initial_governance())?;
     let registry = read_validator_registry_replay_base(&store)?;
     if registry.validators.len() != validators.len()
         || validator_registry_root(&registry, &validators)? != genesis_registry_root
@@ -455,32 +461,31 @@ fn keyed_finality_history(store: &NodeStore, tx_id: &str) -> io::Result<Option<F
     }))
 }
 
-/// The `account_tx` rows of `tx_id`, decoded from the archived batch of the
-/// block that finalized it. This is a read-only decoration of the finality
-/// report: any failure to read or decode the archived batch (for example a
-/// pruned payload) leaves the list empty instead of failing the lookup.
+/// FastPay orders are self-contained in the block. Only batch transactions
+/// need the archive and receipt map. Decoration of a receipt remains best effort.
 fn tx_finality_transaction_rows(
     store: &NodeStore,
+    account_profile: bool,
     block: &BlockRecord,
     tx_id: &str,
     receipts_of: impl FnOnce(&BlockRecord) -> io::Result<HashMap<String, Receipt>>,
-) -> Vec<AccountTxRow> {
-    if !account_tx_indexes_batch_kind(&block.header.batch_kind) {
-        return Vec::new();
-    }
-    let Ok(Some(archive_entry)) = read_archived_batch_for_block(store, block) else {
-        return Vec::new();
-    };
-    let Ok(receipts) = receipts_of(block) else {
-        return Vec::new();
-    };
-    let receipt_by_tx = receipts
-        .iter()
-        .map(|(tx_id, receipt)| (tx_id.as_str(), receipt))
-        .collect::<HashMap<_, _>>();
-    account_tx_rows_for_archived_block(block, &archive_entry, &receipt_by_tx)
-        .map(|rows| rows.into_iter().filter(|row| row.tx_id == tx_id).collect())
-        .unwrap_or_default()
+) -> io::Result<Vec<AccountTxRow>> {
+    collect_account_tx_rows(
+        fastpay_index_ledger(store, block)?.as_ref(),
+        block,
+        Some(tx_id),
+        || {
+            let Some(entry) = read_archived_batch_for_block(store, block)? else {
+                return Ok(Vec::new());
+            };
+            let receipts = receipts_of(block)?;
+            let receipt_by_tx = receipts
+                .iter()
+                .map(|(tx_id, receipt)| (tx_id.as_str(), receipt))
+                .collect::<HashMap<_, _>>();
+            account_tx_batch_rows(account_profile, block, &entry, &receipt_by_tx)
+        },
+    )
 }
 
 fn read_archived_batch_for_block(
@@ -736,14 +741,21 @@ fn account_tx_scan(
     }
     for block_index in scan_order {
         let block = &block_log.blocks[block_index];
-        if !account_tx_indexes_batch_kind(&block.header.batch_kind) {
-            continue;
+        match account_tx_source(block) {
+            AccountTxSource::None => continue,
+            AccountTxSource::ArchivedBatch => archive_lookup_count += 1,
+            AccountTxSource::FastPayOnly => {}
         }
-        archive_lookup_count = archive_lookup_count.saturating_add(1);
-        let matching = account_tx_rows_for_block(block, &archive, &receipt_by_tx)?
-            .into_iter()
-            .filter(|row| row.from_address == options.address || row.to_address == options.address)
-            .collect::<Vec<_>>();
+        let matching = account_tx_rows_for_block(
+            genesis.root_account_hash.is_some(),
+            fastpay_index_ledger(store, block)?.as_ref(),
+            block,
+            &archive,
+            &receipt_by_tx,
+        )?
+        .into_iter()
+        .filter(|row| row.from_address == options.address || row.to_address == options.address)
+        .collect::<Vec<_>>();
         row_count += matching.len();
         block_rows.push(matching);
         if row_count > scan_limit {
@@ -836,8 +848,8 @@ fn account_tx_from_rows(
 /// governance block (postfiat-wan-devnet-2: heights 64/66 and 940/941/945).
 /// Such a repeat is accepted only when every block linking the id is a
 /// governance block and the receipt count equals the link count; the map then
-/// holds the latest receipt, which no `account_tx` row reads (governance
-/// blocks have no rows). Every other repeat is refused as before.
+/// holds the latest receipt. Amendment receipts produce no account rows.
+/// FastPay rows come from the block's effects. Every other repeat is refused.
 fn receipt_by_tx_id<'a>(
     receipts: &'a [Receipt],
     block_log: &BlockLog,
@@ -881,22 +893,56 @@ fn receipt_by_tx_id<'a>(
     Ok(receipt_by_tx)
 }
 
-/// Block kinds whose archived batches contribute `account_tx` rows: every
-/// transparent transaction, and the transparent credits of shielded
-/// withdrawals.
-fn account_tx_indexes_batch_kind(batch_kind: &str) -> bool {
-    matches!(batch_kind, BATCH_KIND_TRANSPARENT | BATCH_KIND_SHIELDED)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountTxSource {
+    None,
+    FastPayOnly,
+    ArchivedBatch,
 }
 
-/// The `account_tx` rows of one block. The disk index, the index rebuild, the
-/// archive scan and `tx` all build rows through this function.
+/// FastPay effects can accompany any batch, including governance and bridge.
+/// Only transparent and shielded batches also contribute rows from the archive.
+fn account_tx_source(block: &BlockRecord) -> AccountTxSource {
+    match block.header.batch_kind.as_str() {
+        BATCH_KIND_TRANSPARENT | BATCH_KIND_SHIELDED => AccountTxSource::ArchivedBatch,
+        _ if !block.fastpay_pre_state_effects.is_empty() => AccountTxSource::FastPayOnly,
+        _ => AccountTxSource::None,
+    }
+}
+
+/// Shared by live commits, catch-up, rebuild, archive scans and both `tx` paths.
+/// A single order lookup needs neither the batch nor unrelated certificates.
+fn collect_account_tx_rows(
+    ledger: Option<&LedgerState>,
+    block: &BlockRecord,
+    tx_id: Option<&str>,
+    batch_rows: impl FnOnce() -> io::Result<Vec<AccountTxRow>>,
+) -> io::Result<Vec<AccountTxRow>> {
+    let source = account_tx_source(block);
+    if source == AccountTxSource::None {
+        return Ok(Vec::new());
+    }
+    let effects = account_tx_rows_for_fastpay_effects(ledger, block, tx_id)?;
+    if source == AccountTxSource::FastPayOnly || (tx_id.is_some() && !effects.is_empty()) {
+        return Ok(effects);
+    }
+    let mut rows = batch_rows()?;
+    if let Some(id) = tx_id {
+        rows.retain(|row| row.tx_id == id);
+    }
+    rows.extend(effects);
+    Ok(rows)
+}
+
 fn account_tx_rows_for_block(
+    account_profile: bool,
+    ledger: Option<&LedgerState>,
     block: &BlockRecord,
     archive: &BatchArchive,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
-    let mut rows = if account_tx_indexes_batch_kind(&block.header.batch_kind) {
-        let archive_entry = archive
+    collect_account_tx_rows(ledger, block, None, || {
+        let entry = archive
             .find(&block.header.batch_kind, &block.header.batch_id)
             .ok_or_else(|| {
                 io::Error::new(
@@ -907,30 +953,28 @@ fn account_tx_rows_for_block(
                     ),
                 )
             })?;
-        account_tx_rows_for_archived_block(block, archive_entry, receipt_by_tx)?
-    } else {
-        account_tx_rows_for_fastpay_effects(block)?
-    };
-    let _ = &mut rows;
-    Ok(rows)
+        account_tx_batch_rows(account_profile, block, entry, receipt_by_tx)
+    })
 }
 
-fn account_tx_rows_for_archived_block(
+fn account_tx_batch_rows(
+    account_profile: bool,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
-    let mut rows = match block.header.batch_kind.as_str() {
-        BATCH_KIND_TRANSPARENT => {
-            account_tx_rows_for_transparent_batch(block, archive_entry, receipt_by_tx)?
-        }
+    match block.header.batch_kind.as_str() {
+        BATCH_KIND_TRANSPARENT => account_tx_rows_for_transparent_batch(
+            account_profile,
+            block,
+            archive_entry,
+            receipt_by_tx,
+        ),
         BATCH_KIND_SHIELDED => {
-            account_tx_rows_for_shielded_batch(block, archive_entry, receipt_by_tx)?
+            account_tx_rows_for_shielded_batch(account_profile, block, archive_entry, receipt_by_tx)
         }
-        _ => Vec::new(),
-    };
-    rows.extend(account_tx_rows_for_fastpay_effects(block)?);
-    Ok(rows)
+        _ => Ok(Vec::new()),
+    }
 }
 
 fn fastpay_order_tx_finality_from_store(
@@ -974,7 +1018,13 @@ fn fastpay_order_tx_finality_from_store(
     let Some((block, effect, effect_index)) = found else {
         return Ok(None);
     };
-    let transaction_rows = account_tx_rows_for_fastpay_effect(&block, &effect, effect_index)?;
+    let transaction_rows = tx_finality_transaction_rows(
+        store,
+        genesis.root_account_hash.is_some(),
+        &block,
+        order_hash,
+        |block| history.receipts_of(block),
+    )?;
     let fee = match effect.certificate.as_ref() {
         Some(postfiat_types::FastPayCertificateV1::Transfer(cert)) => cert.order.fee,
         Some(postfiat_types::FastPayCertificateV1::Unwrap(cert)) => cert.order.fee,
@@ -1004,6 +1054,18 @@ fn fastpay_order_tx_finality_from_store(
     }))
 }
 
+fn fastpay_index_ledger(store: &NodeStore, block: &BlockRecord) -> io::Result<Option<LedgerState>> {
+    if block
+        .fastpay_pre_state_effects
+        .iter()
+        .filter_map(|f| f.certificate.as_ref())
+        .any(|c| c.recovery().owner_key_epoch.is_some())
+    {
+        return store.read_ledger().map(Some);
+    }
+    Ok(None)
+}
+
 fn fastpay_address_from_pubkey_hex(pubkey_hex: &str) -> io::Result<String> {
     let bytes = hex_to_bytes(pubkey_hex).map_err(|error| {
         io::Error::new(
@@ -1014,10 +1076,36 @@ fn fastpay_address_from_pubkey_hex(pubkey_hex: &str) -> io::Result<String> {
     Ok(address_from_public_key(&bytes))
 }
 
-fn account_tx_rows_for_fastpay_effects(block: &BlockRecord) -> io::Result<Vec<AccountTxRow>> {
+fn account_tx_rows_for_fastpay_effects(
+    ledger: Option<&LedgerState>,
+    block: &BlockRecord,
+    tx_id: Option<&str>,
+) -> io::Result<Vec<AccountTxRow>> {
     let mut rows = Vec::new();
     for (effect_index, effect) in block.fastpay_pre_state_effects.iter().enumerate() {
+        let postfiat_types::FastPayRecoveryDecisionV1::Confirmed { order_digest, .. } =
+            &effect.decision
+        else {
+            continue;
+        };
+        if tx_id.is_some_and(|id| id != order_digest) {
+            continue;
+        }
+        let effect_index = if effect
+            .certificate
+            .as_ref()
+            .is_some_and(|c| c.recovery().owner_key_epoch.is_some())
+        {
+            block
+                .receipt_ids
+                .iter()
+                .position(|id| id == order_digest)
+                .unwrap_or(effect_index)
+        } else {
+            effect_index
+        };
         rows.extend(account_tx_rows_for_fastpay_effect(
+            ledger,
             block,
             effect,
             effect_index as u64,
@@ -1027,6 +1115,7 @@ fn account_tx_rows_for_fastpay_effects(block: &BlockRecord) -> io::Result<Vec<Ac
 }
 
 fn account_tx_rows_for_fastpay_effect(
+    ledger: Option<&LedgerState>,
     block: &BlockRecord,
     effect: &postfiat_types::FastPayVersionFenceV1,
     effect_index: u64,
@@ -1041,10 +1130,43 @@ fn account_tx_rows_for_fastpay_effect(
     let Some(certificate) = effect.certificate.as_ref() else {
         return Ok(Vec::new());
     };
+    let address_for = |hex: &str| -> io::Result<String> {
+        if certificate.recovery().owner_key_epoch.is_some() {
+            let ledger = ledger.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing FastPay account ledger")
+            })?;
+            let key = hex_to_bytes(hex).map_err(invalid_data)?;
+            // Certified object descriptors carry their owner. Ordinary keys
+            // use the historical appointment index, even after rotation.
+            if let Some(descriptor) =
+                postfiat_types::root_accounts::object_key::ObjectKey::decode(&key)
+            {
+                postfiat_crypto_provider::signature::validate_public_key(
+                    descriptor.scheme,
+                    descriptor.public_key,
+                )
+                .map_err(invalid_data)?;
+                return Ok(descriptor.owner.to_string());
+            }
+            let fingerprint = postfiat_types::root_accounts::everyday_key_fingerprint(&key);
+            return ledger
+                .everyday_key_owners
+                .as_ref()
+                .and_then(|owners| owners.get(&fingerprint))
+                .map(|binding| binding.owner.clone())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing FastPay account binding",
+                    )
+                });
+        }
+        fastpay_address_from_pubkey_hex(hex)
+    };
     let mut rows = Vec::new();
     match certificate {
         postfiat_types::FastPayCertificateV1::Transfer(cert) => {
-            let from_address = fastpay_address_from_pubkey_hex(&cert.owner_pubkey_hex)?;
+            let from_address = address_for(&cert.owner_pubkey_hex)?;
             let memo_hash = payment_memos_hash(&cert.order.memos);
             let memo_count = Some(cert.order.memos.len() as u64);
             let memo_bytes = Some(
@@ -1058,7 +1180,7 @@ fn account_tx_rows_for_fastpay_effect(
             );
             let memos = Some(payment_memo_views(&cert.order.memos));
             for (output_index, output) in cert.order.outputs.iter().enumerate() {
-                let to_address = fastpay_address_from_pubkey_hex(&output.owner_pubkey_hex)?;
+                let to_address = address_for(&output.owner_pubkey_hex)?;
                 let tx_role = if from_address == to_address {
                     "fastpay_self_transfer"
                 } else {
@@ -1080,7 +1202,8 @@ fn account_tx_rows_for_fastpay_effect(
                     memo_count,
                     memo_bytes,
                     memos: memos.clone(),
-                    asset_id: None,
+                    asset_id: (output.asset != postfiat_types::NATIVE_PFT_ASSET)
+                        .then(|| output.asset.clone()),
                     issuer: None,
                     trustline_authorized: None,
                     trustline_frozen: None,
@@ -1102,7 +1225,7 @@ fn account_tx_rows_for_fastpay_effect(
             }
         }
         postfiat_types::FastPayCertificateV1::Unwrap(cert) => {
-            let from_address = fastpay_address_from_pubkey_hex(&cert.owner_pubkey_hex)?;
+            let from_address = address_for(&cert.owner_pubkey_hex)?;
             let memo_hash = payment_memos_hash(&cert.order.memos);
             let memo_count = Some(cert.order.memos.len() as u64);
             let memo_bytes = Some(
@@ -1131,7 +1254,8 @@ fn account_tx_rows_for_fastpay_effect(
                 memo_count,
                 memo_bytes,
                 memos,
-                asset_id: None,
+                asset_id: (cert.order.asset != postfiat_types::NATIVE_PFT_ASSET)
+                    .then(|| cert.order.asset.clone()),
                 issuer: None,
                 trustline_authorized: None,
                 trustline_frozen: None,
@@ -1182,11 +1306,16 @@ struct ShieldedWithdrawalCredit {
 /// `asset_orchard_private_egress_v1`. `transaction_index` is the action index,
 /// which is also the action's receipt index in the block.
 fn account_tx_rows_for_shielded_batch(
+    account_profile: bool,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
     let batch: ShieldedBatchActionsView = parse_archived_payload(block, archive_entry)?;
+    let direct: BTreeSet<&str> = block.fastpay_pre_state_effects.iter().filter_map(|effect| match &effect.decision {
+        postfiat_types::FastPayRecoveryDecisionV1::Confirmed {order_digest,..} if account_profile => Some(order_digest.as_str()), _=>None
+    }).collect();
+    let positions = block.receipt_ids.iter().enumerate().filter(|(_,id)|!direct.contains(id.as_str())).collect::<Vec<_>>();
     let mut rows = Vec::new();
     for (action_index, action) in batch.actions.iter().enumerate() {
         let pq = action.get("kind").and_then(|k| k.as_str()) == Some("pq_payment_v1");
@@ -1194,7 +1323,7 @@ fn account_tx_rows_for_shielded_batch(
         if withdrawal.is_none() && !pq {
             continue;
         }
-        let tx_id = block.receipt_ids.get(action_index).ok_or_else(|| {
+        let (receipt_index, tx_id) = positions.get(action_index).copied().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1210,7 +1339,7 @@ fn account_tx_rows_for_shielded_batch(
                 block_height: block.header.height,
                 batch_kind: block.header.batch_kind.clone(),
                 batch_id: block.header.batch_id.clone(),
-                transaction_index: action_index as u64,
+                transaction_index: receipt_index as u64,
                 transaction_kind: kind.to_owned(),
                 from_address: from,
                 to_address: to,
@@ -1389,19 +1518,74 @@ fn account_tx_key_is_clean(value: &str) -> bool {
 }
 
 fn is_lower_hex_of_len(value: &str, len: usize) -> bool {
-    value.len() == len && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// The submitter pays once for the proof. Each settled receipt credits its
+// own recipient, including when one proof contains several deposits for them.
+// Use the journal ordinal even if an earlier receipt went to a bridge hold.
+fn solana_deposit_rows(
+    proof: &AccountTxRow,
+    receipt: &Receipt,
+    public_values: &[u8],
+) -> io::Result<Vec<AccountTxRow>> {
+    let journal = postfiat_types::SolanaDepositPublicValues::decode(public_values)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut rows = Vec::new();
+    for (index, deposit) in journal.receipts.into_iter().enumerate() {
+        let reference = format!("solana_deposit:{}", deposit.deposit_id);
+        if receipt.bridge_hold_events.iter().any(|event| event.source_reference == reference) {
+            continue;
+        }
+        rows.push(AccountTxRow {
+            transaction_kind: "solana_deposit".into(),
+            tx_role: Some("bridge_credit".into()),
+            fill_index: Some(index as u64),
+            from_address: "solana".into(),
+            to_address: deposit.recipient,
+            amount: deposit.amount_atoms,
+            fee: 0,
+            sequence: 0,
+            ..proof.clone()
+        });
+    }
+    Ok(rows)
 }
 
 fn account_tx_rows_for_transparent_batch(
+    account_profile: bool,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
     let batch: TransactionBatch = parse_archived_payload(block, archive_entry)?;
+    let positions = account_profile.then(|| {
+        block
+            .receipt_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect::<HashMap<_, _>>()
+    });
+    let receipt_position = |payload_index: usize, id: &str| -> io::Result<usize> {
+        match &positions {
+            None => Ok(payload_index),
+            Some(index) => index.get(id).copied().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing ordered receipt for {id}"),
+                )
+            }),
+        }
+    };
     let mut rows = Vec::new();
     for (transaction_index, transfer) in batch.transactions.iter().enumerate() {
         let unsigned = &transfer.unsigned;
         let expected_tx_id = transfer_tx_id(transfer);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1461,6 +1645,7 @@ fn account_tx_rows_for_transparent_batch(
         let transaction_index = batch.transactions.len().saturating_add(payment_index);
         let unsigned = &payment.unsigned;
         let expected_tx_id = payment_v2_tx_id(payment);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1524,6 +1709,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(asset_index);
         let unsigned = &transaction.unsigned;
         let expected_tx_id = asset_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1593,6 +1779,38 @@ fn account_tx_rows_for_transparent_batch(
                 operation.amount,
                 Some(operation.asset_id.clone()),
                 Some(operation.issuer.clone()),
+                None,
+                None,
+            ),
+            AssetTransactionOperation::RecoverOwnedObject(op) => (op.account.clone(), op.account.clone(), op.amount, None, None, None, None),
+            AssetTransactionOperation::RootPayment(op) => (
+                op.account.clone(), op.recipient.clone(), op.amount, None, None, None, None,
+            ),
+            AssetTransactionOperation::SetFastPayGuard(op) => (
+                unsigned.source.clone(),
+                op.account.clone(),
+                0,
+                None,
+                None,
+                None,
+                None,
+            ),
+            AssetTransactionOperation::FundProtection(op) => (
+                op.funder.clone(),
+                op.recipient.clone(),
+                op.amount,
+                None,
+                None,
+                None,
+                None,
+            ),
+            AssetTransactionOperation::AppointEverydayKey(op)
+            | AssetTransactionOperation::ReplaceEverydayKey(op) => (
+                unsigned.source.clone(),
+                op.account.clone(),
+                0,
+                None,
+                None,
                 None,
                 None,
             ),
@@ -1782,6 +2000,10 @@ fn account_tx_rows_for_transparent_batch(
                 None,
                 None,
             ),
+            AssetTransactionOperation::ArcHeaderSync(op) =>
+                (op.submitter.clone(), op.policy_hash.clone(), 0, None, None, None, None),
+            AssetTransactionOperation::ArcDepositCancel(op) =>
+                (op.submitter.clone(), op.evidence_root.clone(), 0, Some(op.asset_id.clone()), None, None, None),
             AssetTransactionOperation::VaultBridgeDepositPropose(operation) => (
                 operation.proposer.clone(),
                 operation.evidence.vault_id(),
@@ -2088,7 +2310,7 @@ fn account_tx_rows_for_transparent_batch(
             _ => (None, None, None),
         };
         let receipt = receipt_by_tx.get(tx_id.as_str()).copied();
-        rows.push(AccountTxRow {
+        let mut row = AccountTxRow {
             tx_id: tx_id.clone(),
             block_height: block.header.height,
             batch_kind: block.header.batch_kind.clone(),
@@ -2125,7 +2347,28 @@ fn account_tx_rows_for_transparent_batch(
             fastpay_lock_id: None,
             accepted: receipt.map(|receipt| receipt.accepted),
             receipt_code: receipt.map(|receipt| receipt.code.clone()),
-        });
+        };
+        if account_profile {
+            match &unsigned.operation {
+                AssetTransactionOperation::SolanaBridgeProof(op)
+                    if op.proof_kind == postfiat_types::SOLANA_DEPOSIT_PROOF =>
+                {
+                    if let Some(receipt) = receipt.filter(|r| r.accepted) {
+                        let credits = solana_deposit_rows(&row, receipt, &op.public_values)?;
+                        rows.push(row);
+                        rows.extend(credits);
+                        continue;
+                    }
+                }
+                AssetTransactionOperation::VaultBridgeBurnToRedeem(op)
+                    if op.destination_ref.starts_with("solana-spl:") =>
+                {
+                    row.tx_role = Some("solana_withdrawal".into());
+                }
+                _ => {}
+            }
+        }
+        rows.push(row);
     }
     for (swap_index, transaction) in batch.atomic_swap_transactions.iter().enumerate() {
         let transaction_index = batch
@@ -2135,6 +2378,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(batch.asset_transactions.len())
             .saturating_add(swap_index);
         let expected_tx_id = atomic_swap_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2206,6 +2450,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(escrow_index);
         let unsigned = &transaction.unsigned;
         let expected_tx_id = escrow_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2227,11 +2472,12 @@ fn account_tx_rows_for_transparent_batch(
         let (from_address, to_address, amount, asset_id, escrow_id, condition_hash) =
             match &unsigned.operation {
                 EscrowTransactionOperation::EscrowCreate(operation) => {
-                    let escrow_id = postfiat_types::escrow_id(
-                        &unsigned.chain_id,
-                        &operation.owner,
-                        unsigned.sequence,
-                    )
+                    let escrow_id = match transaction.account_intent() {
+                        Some(intent) => intent.object_id(b"postfiat.escrow.v2"),
+                        None => postfiat_types::escrow_id(
+                            &unsigned.chain_id, &operation.owner, unsigned.sequence,
+                        ),
+                    }
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                     let condition_hash = if operation.condition.is_empty() {
                         None
@@ -2325,6 +2571,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(nft_index);
         let unsigned = &transaction.unsigned;
         let expected_tx_id = nft_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2381,6 +2628,7 @@ fn account_tx_rows_for_transparent_batch(
                 (operation.issuer_transfer_fee != 0).then_some(operation.issuer_transfer_fee),
                 None,
             ),
+            NftTransactionOperation::NftOffer(op) => (unsigned.source.clone(), unsigned.source.clone(), op.nft_id.clone(), None, None, None),
             NftTransactionOperation::NftBurn(operation) => (
                 operation.owner.clone(),
                 operation.owner.clone(),
@@ -2440,6 +2688,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(offer_index);
         let unsigned = &transaction.unsigned;
         let expected_tx_id = offer_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2460,9 +2709,13 @@ fn account_tx_rows_for_transparent_batch(
         }
         let (from_address, to_address, amount, asset_id, offer_id, tx_role) = match &unsigned.operation {
             OfferTransactionOperation::OfferCreate(operation) => {
-                let offer_id =
-                    postfiat_types::offer_id(&unsigned.chain_id, &operation.owner, unsigned.sequence)
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let offer_id = match transaction.account_intent() {
+                    Some(intent) => intent.object_id(b"postfiat.offer.v2"),
+                    None => postfiat_types::offer_id(
+                        &unsigned.chain_id, &operation.owner, unsigned.sequence,
+                    ),
+                }
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 let asset_id =
                     if operation.taker_gets_asset_id != postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID
                     {
@@ -2683,6 +2936,32 @@ pub fn create_block_vote(options: BlockVoteOptions) -> io::Result<BlockVoteFile>
     Ok(create_block_vote_with_timings(options)?.vote)
 }
 
+/// Re-execute a profile proposal and reserve its local vote lock before a V2 signature.
+pub fn validate_profile_vote_target(
+    data_dir: &Path,
+    validator: &str,
+    batch: &Path,
+    proposal: &Path,
+    timeout: Option<&Path>,
+    height: u64,
+) -> io::Result<BlockVoteTargetTimingReport> {
+    let store = NodeStore::try_new(data_dir)?;
+    let genesis = store.read_genesis()?;
+    if genesis.validator_profile.is_none() {
+        return Err(invalid_data("expected a validator profile"));
+    }
+    let checked = block_vote_target_with_timings(
+        &store,
+        &genesis,
+        Some(batch),
+        Some(proposal),
+        timeout,
+        Some(height),
+    )?;
+    reserve_profile_vote_target(&store, &genesis, &checked.target, validator)?;
+    Ok(checked.timings)
+}
+
 pub fn create_block_vote_with_timings(
     options: BlockVoteOptions,
 ) -> io::Result<BlockVoteWithTimingsReport> {
@@ -2762,10 +3041,26 @@ pub fn create_block_vote_for_verified_proposal(
     }
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let proposal = options.proposal;
-    validate_block_proposal_file(&proposal, &genesis)?;
-    verify_block_proposal_signature_if_present(&store, &proposal)?;
-    if let Some(block_height) = options.block_height {
+    let target =
+        verified_proposal_vote_target(&store, &genesis, &options.proposal, options.block_height)?;
+    create_block_vote_for_target(
+        &store,
+        &genesis,
+        target,
+        &options.key_file,
+        options.validator_id.as_deref(),
+        &options.vote_file,
+    )
+}
+fn verified_proposal_vote_target(
+    store: &NodeStore,
+    genesis: &Genesis,
+    proposal: &BlockProposalFile,
+    height: Option<u64>,
+) -> io::Result<BlockVoteTarget> {
+    validate_block_proposal_file(proposal, genesis)?;
+    verify_block_proposal_signature_if_present(store, proposal)?;
+    if let Some(block_height) = height {
         if proposal.block_height != block_height {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2777,31 +3072,59 @@ pub fn create_block_vote_for_verified_proposal(
         }
     }
     let governance =
-        governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
-    validate_bridge_exit_root_activation(&proposal, &genesis, &governance)?;
-    validate_external_lane_export_root_activation(&proposal, &genesis, &governance)?;
+        governance_with_due_validator_registry_activations(store, genesis, proposal.block_height)?;
+    validate_bridge_exit_root_activation(proposal, genesis, &governance)?;
+    validate_external_lane_export_root_activation(proposal, genesis, &governance)?;
     crate::block_clock::validate_proposal_block_clock(
-        &store,
-        &genesis,
-        &proposal,
+        store,
+        genesis,
+        proposal,
         Some(crate::block_clock::unix_now_ms()),
     )?;
     let validators = active_validator_ids(&governance)?;
-    let proposal_hash = block_proposal_hash(&proposal)?;
-    let target = BlockVoteTarget {
-        evidence: OwnedBlockEvidence::from_proposal(&proposal),
+    let proposal_hash = block_proposal_hash(proposal)?;
+    Ok(BlockVoteTarget {
+        evidence: OwnedBlockEvidence::from_proposal(proposal),
         validators,
         block_hash: None,
         proposal_hash: Some(proposal_hash),
-    };
-    create_block_vote_for_target(
-        &store,
-        &genesis,
-        target,
-        &options.key_file,
-        options.validator_id.as_deref(),
-        &options.vote_file,
-    )
+    })
+}
+
+pub fn reserve_profile_proposal_vote(
+    dir: &Path,
+    validator: &str,
+    proposal: &BlockProposalFile,
+    height: u64,
+) -> io::Result<()> {
+    let store = NodeStore::try_new(dir)?;
+    let genesis = store.read_genesis()?;
+    if genesis.validator_profile.is_none() {
+        return Err(invalid_data("expected a validator profile"));
+    }
+    let target = verified_proposal_vote_target(&store, &genesis, proposal, Some(height))?;
+    reserve_profile_vote_target(&store, &genesis, &target, validator)
+}
+
+fn reserve_profile_vote_target(
+    store: &NodeStore,
+    genesis: &Genesis,
+    target: &BlockVoteTarget,
+    validator: &str,
+) -> io::Result<()> {
+    let height = target.evidence.height;
+    let (validators, _) = consensus_artifacts::committee_for_vote_height(store, genesis, height)?;
+    if validators != target.validators || !validators.iter().any(|member| member == validator) {
+        return Err(invalid_data(
+            "validator or proposal committee differs from the governing epoch",
+        ));
+    }
+    storage_vote_guard::require_unambiguous_storage_for_vote(
+        store.data_dir(),
+        height,
+        Some(&target.evidence.parent_hash),
+    )?;
+    reserve_block_proposal_vote_lock(store, genesis, target, validator).map(|_| ())
 }
 
 pub fn read_block_vote_for_verified_proposal(
@@ -2813,8 +3136,8 @@ pub fn read_block_vote_for_verified_proposal(
     let genesis = store.read_genesis()?;
     validate_block_proposal_file(proposal, &genesis)?;
     verify_block_proposal_signature_if_present(&store, proposal)?;
-    let governance =
-        governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
+    let (governance, registry) =
+        proposal_signing_registry(&store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
     crate::block_clock::validate_block_clock_presence(
@@ -2840,7 +3163,6 @@ pub fn read_block_vote_for_verified_proposal(
         target.block_hash.as_deref(),
         target.proposal_hash.as_deref(),
     )?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let registry_root = validator_registry_root(&registry, &target.validators)?;
     verify_block_certificate_vote_for_evidence(
         &genesis,
@@ -2922,7 +3244,19 @@ fn create_block_vote_for_target_with_timings(
     timings.validator_membership_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    let registry = if genesis.compact_vote_activation_height.is_some() {
+        let (validators, registry) =
+            consensus_artifacts::committee_for_vote_height(store, genesis, target.evidence.height)?;
+        if validators != target.validators {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "block vote committee differs from committee at height",
+            ));
+        }
+        registry
+    } else {
+        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?
+    };
     timings.registry_read_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -3135,7 +3469,19 @@ fn aggregate_block_certificate_for_target(
     target: BlockVoteTarget,
     options: &BlockCertificateOptions,
 ) -> io::Result<BlockCertificateFile> {
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    let registry = if genesis.compact_vote_activation_height.is_some() {
+        let (validators, registry) =
+            consensus_artifacts::committee_for_vote_height(store, genesis, target.evidence.height)?;
+        if validators != target.validators {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "block vote committee differs from committee at height",
+            ));
+        }
+        registry
+    } else {
+        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?
+    };
 
     let mut votes_by_validator = HashMap::<String, BlockCertificateVote>::new();
     for vote_file in &options.vote_files {
@@ -3192,10 +3538,16 @@ fn aggregate_block_certificate_for_target(
     }
 
     let certificate = BlockCertificate {
+        votes: consensus_artifacts::block_votes_for_height(
+            genesis,
+            target.evidence.height,
+            &registry_root,
+            &target.validators,
+            votes,
+        )?,
         validators: target.validators,
         quorum,
         registry_root,
-        votes,
     };
     let evidence_ref = target.evidence.as_evidence();
     let certificate_id = block_certificate_id(genesis, &evidence_ref, &certificate)?;
@@ -3244,8 +3596,15 @@ pub fn reconstruct_block_certificate_from_archive(
 ) -> io::Result<BlockCertificateFile> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    let block: BlockRecord = read_json_file(&options.block_file, "block record")?;
+    let block = read_block_record_file(&options.block_file, "block record", genesis.large_block_files())?;
+    let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(&store, &genesis, block.header.height)?
+    } else {
+        (
+            block.header.certificate.validators.clone(),
+            read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
+        )
+    };
     let payload_json = read_bounded_json_text_file(&options.batch_file, "archived batch payload")?;
     serde_json::from_str::<serde_json::Value>(&payload_json).map_err(|error| {
         io::Error::new(
@@ -3262,6 +3621,18 @@ pub fn reconstruct_block_certificate_from_archive(
         &block.header.batch_id,
         &payload_json,
     )?;
+    if genesis.validator_profile.is_some() {
+        let commit = block.header.consensus_v2_commit.as_ref().ok_or_else(|| invalid_data("profile archive requires finality commit"))?;
+        let expected = crate::consensus_v2_finality::finality_payload_commitment(&genesis, &payload_hash, &block.receipt_ids, &block.fastpay_pre_state_effects)?;
+        if commit.proposal.block.payload_hash != expected
+            || commit.proposal.block.bridge_exit_root != block.header.bridge_exit_root
+            || commit.proposal.block.pftl_uniswap_receipt_root != block.header.pftl_uniswap_receipt_root
+            || commit.proposal.block.external_lane_export_root != block.header.external_lane_export_root
+            || commit.proposal.block.time_and_late_votes_root != optional_time_and_late_votes_root(block.header.block_time_ms, &block.header.late_votes)
+        {
+            return Err(invalid_data("profile archive differs from signed block contents"));
+        }
+    }
     let evidence = BlockEvidence::from_block(&block);
     let proposal_hash = block_proposal_hash_from_evidence(&genesis, &evidence, &payload_hash)?;
     let certificate_file = BlockCertificateFile {
@@ -3287,8 +3658,15 @@ pub fn reconstruct_block_certificate_from_archive(
         &certificate_file,
         Some(&proposal_hash),
         &registry,
-        &block.header.certificate.validators,
+        &validators,
     )?;
+    if genesis.compact_votes_at(block.header.height) {
+        consensus_artifacts::check_transport_certificate_file(
+            &options.data_dir,
+            &genesis,
+            &certificate_file,
+        )?;
+    }
     write_block_certificate_file(&options.certificate_file, &certificate_file)?;
     Ok(certificate_file)
 }
@@ -3320,9 +3698,13 @@ pub fn create_block_timeout_vote(
     )?;
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, options.block_height)?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(&store, &genesis, options.block_height)?
+    } else {
+        let (governance, registry) =
+            validator_set_state_for_block(&store, &genesis, options.block_height)?;
+        (active_validator_ids(&governance)?, registry)
+    };
     let signer = validator_signer_for(&options.key_file)?;
     let key_record =
         signer.validator_key(BLOCK_TIMEOUT_SIGNATURE_CONTEXT, options.validator_id.as_deref())?;
@@ -3423,6 +3805,39 @@ pub fn create_block_timeout_vote(
     Ok(vote)
 }
 
+impl BlockTimeoutCertificateFile {
+    /// Rebuild the local file header solely from the signed profile timeout.
+    /// The normal timeout verifier checks its domain, votes and carried QCs.
+    pub fn from_profile_timeout(
+        timeout: postfiat_types::ConsensusV2TimeoutCertificate,
+        prior_qcs: Vec<postfiat_types::ConsensusV2QuorumCertificate>,
+    ) -> Self {
+        Self {
+            schema: BLOCK_TIMEOUT_CERTIFICATE_FILE_SCHEMA.into(),
+            chain_id: timeout.domain.chain_id.clone(),
+            genesis_hash: timeout.domain.genesis_hash.clone(),
+            protocol_version: timeout.domain.protocol_version,
+            block_height: timeout.round.height,
+            view: timeout.round.view,
+            hotstuff_certificate_id: String::new(),
+            certificate_id: timeout.certificate_id.clone(),
+            certificate: BlockTimeoutCertificate {
+                validators: timeout.validators.clone(),
+                quorum: timeout.quorum,
+                registry_root: timeout.domain.committee_root.clone(),
+                high_qc_id: timeout
+                    .high_qc
+                    .as_ref()
+                    .map(|qc| qc.certificate_id.clone())
+                    .unwrap_or_default(),
+                votes: Vec::new(),
+            },
+            consensus_v2_certificate: Some(timeout),
+            consensus_v2_high_qcs: prior_qcs,
+        }
+    }
+}
+
 pub fn aggregate_block_timeout_certificate(
     options: BlockTimeoutCertificateOptions,
 ) -> io::Result<BlockTimeoutCertificateFile> {
@@ -3445,9 +3860,13 @@ pub fn aggregate_block_timeout_certificate(
     }
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, options.block_height)?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(&store, &genesis, options.block_height)?
+    } else {
+        let (governance, registry) =
+            validator_set_state_for_block(&store, &genesis, options.block_height)?;
+        (active_validator_ids(&governance)?, registry)
+    };
     let mut votes_by_validator = HashMap::<String, BlockTimeoutVote>::new();
     let mut consensus_v2_votes_by_validator =
         HashMap::<String, postfiat_types::ConsensusV2TimeoutVote>::new();
@@ -3576,8 +3995,11 @@ pub fn aggregate_block_timeout_certificate(
     )?;
     let mut consensus_v2_high_qcs = Vec::new();
     let consensus_v2_certificate = if consensus_v2_active_at(&genesis, options.block_height) {
-        let (domain, consensus_v2_validators) =
-            live_consensus_v2_context(&options.data_dir)?;
+        let (domain, consensus_v2_validators) = consensus_artifacts::vote_context_at(
+            &options.data_dir,
+            &genesis,
+            options.block_height,
+        )?;
         let mut graph = read_consensus_v2_qc_graph_for_refs(
             &options.data_dir,
             &domain,
@@ -3620,10 +4042,7 @@ pub fn aggregate_block_timeout_certificate(
             postfiat_types::ConsensusV2Phase::Precommit,
             ordered_votes,
             &graph,
-            postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
-                &genesis,
-                &governance,
-            ),
+            live_consensus_v2_timeout_qc_merge_activation_height(&options.data_dir)?,
         )
         .map_err(invalid_data)?;
         persist_carried_consensus_v2_qcs(&options.data_dir, &added)?;
@@ -3638,7 +4057,14 @@ pub fn aggregate_block_timeout_certificate(
     } else {
         None
     };
-    let certificate_file = BlockTimeoutCertificateFile {
+    let certificate_file = if genesis.validator_profile.is_some() {
+        BlockTimeoutCertificateFile::from_profile_timeout(
+            consensus_v2_certificate
+                .ok_or_else(|| invalid_data("missing profile timeout certificate"))?,
+            consensus_v2_high_qcs,
+        )
+    } else {
+        BlockTimeoutCertificateFile {
         schema: BLOCK_TIMEOUT_CERTIFICATE_FILE_SCHEMA.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
@@ -3650,6 +4076,7 @@ pub fn aggregate_block_timeout_certificate(
         certificate,
         consensus_v2_certificate,
         consensus_v2_high_qcs,
+        }
     };
     verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate_file)?;
     verify_consensus_v2_timeout_extension(&options.data_dir, &genesis, &certificate_file)?;
@@ -3669,9 +4096,13 @@ pub fn verify_block_timeout_vote_file(
 ) -> io::Result<()> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, vote.block_height)?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(&store, &genesis, vote.block_height)?
+    } else {
+        let (governance, registry) =
+            validator_set_state_for_block(&store, &genesis, vote.block_height)?;
+        (active_validator_ids(&governance)?, registry)
+    };
     validate_block_timeout_vote_file_for_target(
         vote,
         &genesis,
@@ -3713,7 +4144,8 @@ pub fn verify_block_timeout_vote_file(
             "consensus v2 timeout vote does not match its legacy envelope",
         ));
     }
-    let (domain, consensus_v2_validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, consensus_v2_validators) =
+        consensus_artifacts::vote_context_at(data_dir, &genesis, vote.block_height)?;
     let mut graph = read_consensus_v2_qc_graph_for_refs(
         data_dir,
         &domain,
@@ -3746,9 +4178,13 @@ pub fn verify_block_timeout_certificate(
 ) -> io::Result<()> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(&store, &genesis, certificate.block_height)?
+    } else {
+        let (governance, registry) =
+            validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
+        (active_validator_ids(&governance)?, registry)
+    };
     verify_block_timeout_certificate_material(&genesis, &registry, &validators, certificate)?;
     verify_consensus_v2_timeout_extension(data_dir, &genesis, certificate)?;
     Ok(())
@@ -3804,9 +4240,17 @@ pub fn verify_consensus_v2_already_applied_certificate(
             "incoming consensus v2 certificate block clock fields differ from stored block",
         ));
     }
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, stored_block.header.height)?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(
+            &store,
+            &genesis,
+            stored_block.header.height,
+        )?
+    } else {
+        let (governance, registry) =
+            validator_set_state_for_block(&store, &genesis, stored_block.header.height)?;
+        (active_validator_ids(&governance)?, registry)
+    };
     let mut candidate_block = stored_block.clone();
     candidate_block.header.view = certificate.view;
     candidate_block.header.proposer = certificate.proposer.clone();
@@ -3814,7 +4258,8 @@ pub fn verify_consensus_v2_already_applied_certificate(
     candidate_block.header.certificate = certificate.certificate.clone();
     candidate_block.header.consensus_v2_commit = Some(incoming_commit.clone());
     verify_block_certificate_evidence(&genesis, &candidate_block, &registry, &validators)?;
-    let (domain, consensus_v2_validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, consensus_v2_validators) =
+        consensus_artifacts::vote_context_at(data_dir, &genesis, stored_block.header.height)?;
     if domain != incoming_commit.proposal.domain {
         return Err(err(
             "incoming consensus v2 commit domain does not match active committee",
@@ -3879,7 +4324,34 @@ fn verify_consensus_v2_timeout_extension(
                         "activated timeout certificate omitted consensus v2 evidence",
                     )
                 })?;
-        let (domain, validators) = live_consensus_v2_context(data_dir)?;
+        let (domain, validators) =
+            consensus_artifacts::vote_context_at(data_dir, genesis, certificate.block_height)?;
+        if !consensus_v2_certificate.permits_ancestry(&certificate.consensus_v2_high_qcs) {
+            return Err(invalid_data("excessive or unrelated timeout QC ancestry"));
+        }
+        if genesis.validator_profile.is_some() {
+            let mut ids = std::collections::HashSet::new();
+            if certificate.consensus_v2_high_qcs.len() > validators.validators.len()
+                || certificate
+                    .consensus_v2_high_qcs
+                    .iter()
+                    .any(|qc| !ids.insert(&qc.certificate_id))
+            {
+                return Err(invalid_data("too many or repeated profile timeout QCs"));
+            }
+        }
+        if genesis.compact_votes_at(certificate.block_height) {
+            for qc in &certificate.consensus_v2_high_qcs {
+                if qc.round.height != certificate.block_height {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "timeout evidence crosses heights",
+                    ));
+                }
+                postfiat_ordering_fast::verify_consensus_v2_qc(&domain, &validators, qc)
+                    .map_err(invalid_data)?;
+            }
+        }
         let mut graph = read_consensus_v2_qc_graph_for_timeout_certificate(
             data_dir,
             &domain,
@@ -3895,9 +4367,7 @@ fn verify_consensus_v2_timeout_extension(
             &validators,
             consensus_v2_certificate.round,
             &consensus_v2_certificate
-                .votes
-                .iter()
-                .filter_map(|vote| vote.high_qc.as_ref())
+                .required_qcs()
                 .collect::<Vec<_>>(),
             &certificate.consensus_v2_high_qcs,
             &format!(
@@ -3962,8 +4432,8 @@ fn build_block_vote_equivocation_evidence(
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
 
-    let first_proposal = read_block_proposal_file(&options.first_proposal_file)?;
-    let second_proposal = read_block_proposal_file(&options.second_proposal_file)?;
+    let first_proposal = read_block_proposal_file(&options.first_proposal_file, genesis.large_block_files())?;
+    let second_proposal = read_block_proposal_file(&options.second_proposal_file, genesis.large_block_files())?;
     let (governance, registry) =
         validator_set_state_for_block(&store, &genesis, first_proposal.block_height)?;
     let validators = active_validator_ids(&governance)?;
@@ -4127,8 +4597,8 @@ fn build_block_proposal_equivocation_evidence(
     let governance = store.read_governance()?;
     let validators = active_validator_ids(&governance)?;
 
-    let first_proposal = read_block_proposal_file(&options.first_proposal_file)?;
-    let second_proposal = read_block_proposal_file(&options.second_proposal_file)?;
+    let first_proposal = read_block_proposal_file(&options.first_proposal_file, genesis.large_block_files())?;
+    let second_proposal = read_block_proposal_file(&options.second_proposal_file, genesis.large_block_files())?;
     validate_block_vote_equivocation_proposal(&first_proposal, &genesis, &validators)?;
     validate_block_vote_equivocation_proposal(&second_proposal, &genesis, &validators)?;
     require_signed_block_proposal(&first_proposal)?;
@@ -4463,7 +4933,7 @@ fn block_vote_target_with_timings(
             )
         })?;
         let stage_start = std::time::Instant::now();
-        let proposal = read_block_proposal_file(proposal_file)?;
+        let proposal = read_block_proposal_file(proposal_file, genesis.large_block_files())?;
         timings.proposal_read_ms = node_timing_elapsed_ms(stage_start);
 
         let stage_start = std::time::Instant::now();
@@ -5202,9 +5672,25 @@ mod external_lane_export_root_entry_point_tests {
                 aggregate_prevalidated_verified_block_certificate(options, &wrong, &wrong),
                 expected,
             );
-            assert!(!certificate_file.exists(), "a certificate was written for height {height}");
+            assert!(
+                !certificate_file.exists(),
+                "a certificate was written for height {height}"
+            );
         }
     }
+}
+
+fn proposal_signing_registry(
+    store: &NodeStore,
+    genesis: &Genesis,
+    height: u64,
+) -> io::Result<(GovernanceState, ValidatorRegistry)> {
+    if genesis.compact_votes_at(height) {
+        return validator_set_state_for_block(store, genesis, height);
+    }
+    let governance = governance_with_due_validator_registry_activations(store, genesis, height)?;
+    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    Ok((governance, registry))
 }
 
 fn sign_block_proposal_file(
@@ -5236,8 +5722,7 @@ fn sign_block_proposal_file(
         ));
     }
     let genesis = store.read_genesis()?;
-    let governance =
-        governance_with_due_validator_registry_activations(store, &genesis, proposal.block_height)?;
+    let (governance, registry) = proposal_signing_registry(store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
     let validators = active_validator_ids(&governance)?;
@@ -5253,7 +5738,6 @@ fn sign_block_proposal_file(
             ),
         ));
     }
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let registry_record = validator_registry_record(&registry, &key_record.node_id)?;
     if key_record.algorithm_id != registry_record.algorithm_id
         || key_record.public_key_hex != registry_record.public_key_hex
@@ -5425,8 +5909,7 @@ fn verify_block_proposal_signature_if_present(
         ));
     }
     let genesis = store.read_genesis()?;
-    let governance =
-        governance_with_due_validator_registry_activations(store, &genesis, proposal.block_height)?;
+    let (governance, registry) = proposal_signing_registry(store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
     let validators = active_validator_ids(&governance)?;
@@ -5442,7 +5925,6 @@ fn verify_block_proposal_signature_if_present(
             ),
         ));
     }
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let registry_record = validator_registry_record(&registry, &signature.signer)?;
     if signature.algorithm_id != registry_record.algorithm_id {
         return Err(io::Error::new(
@@ -5459,12 +5941,8 @@ fn verify_block_proposal_signature_if_present(
     let message = block_proposal_signature_message(proposal)?;
     let public_key = hex_to_bytes(&signature.public_key_hex).map_err(invalid_data)?;
     let signature_bytes = hex_to_bytes(&signature.signature_hex).map_err(invalid_data)?;
-    if !ml_dsa_65_verify_with_context(
-        &public_key,
-        &message,
-        &signature_bytes,
-        BLOCK_PROPOSAL_SIGNATURE_CONTEXT,
-    ) {
+    let scheme = genesis.validator_scheme(&registry_record.algorithm_id).map_err(invalid_data)?;
+    if postfiat_crypto_provider::signature::verify(scheme, &public_key, BLOCK_PROPOSAL_SIGNATURE_CONTEXT, &message, &signature_bytes).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "block proposal signature mismatch",
@@ -5538,11 +6016,16 @@ fn validate_block_proposal_timeout_evidence(
         )
     })?;
     let certificate = read_block_timeout_certificate_file(timeout_certificate_file)?;
-    let governance = store.read_governance()?;
-    let validators = active_validator_ids(&governance)?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate)?;
-    verify_consensus_v2_timeout_extension(store.data_dir(), &genesis, &certificate)?;
+    if genesis.compact_votes_at(certificate.block_height) {
+        verify_block_timeout_certificate(store.data_dir(), &certificate)?;
+    } else {
+        let governance = store.read_governance()?;
+        let validators = active_validator_ids(&governance)?;
+        let registry =
+            read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+        verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate)?;
+        verify_consensus_v2_timeout_extension(store.data_dir(), &genesis, &certificate)?;
+    }
     if certificate.block_height != proposal.block_height
         || certificate
             .view

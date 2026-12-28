@@ -625,7 +625,7 @@ arithmetic. Reject halted policies or differing epochs, packets, bands or tag pa
 
 | Pricing branch | Ledger evidence required | Source |
 | --- | --- | --- |
-| NAV | Resolve the NAV base, quote and profile. Use finalized NAV per unit over 1,000,000 below height 608 and 100,000,000 thereafter. Governed enforcement additionally requires a settlement route, `at_nav_with_band` and freshness under the governed or profile age bound when present. | `crates/node/src/execution_actions.rs:7073-7081`, `crates/types/src/core_chain.rs:136-141`, `crates/node/src/execution_actions.rs:7251-7256`, `crates/node/src/execution_actions.rs:7296-7358`, `crates/node/src/execution_actions.rs:7363-7430`, `crates/node/src/asset_orchard_pricing_reads.rs:18` |
+| NAV | Below height 608 use finalized NAV per unit over 1,000,000. From height 608, quote atoms per base atom equal `nav_per_unit × 10^quote_precision / (valuation_scale × 10^base_precision)` for a USD settlement unit. Unknown scales fail closed. Governed enforcement requires an unpaused settlement route, `at_nav_with_band` and freshness under the governed or profile age bound when present. | `crates/node/src/execution_actions.rs` (`asset_orchard_nav_ratio`, `enforce_asset_orchard_at_nav_pricing_rules`) |
 | `negotiated` | Exactly one active matching FX fix, zero fee, matching pair and policy, one active reservation for packet and action binding, and remaining fill capacity. | `crates/node/src/execution_actions.rs:7141-7249` |
 
 After pricing, check pool, anchor and uniqueness. Append two nullifiers, two commitments and

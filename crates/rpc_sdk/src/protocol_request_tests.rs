@@ -42,6 +42,8 @@
                 expires_at_height: 99,
                 swap_nonce: "dd".repeat(48),
                 leg_0: postfiat_types::AtomicSwapLeg {
+                    everyday_intent: None,
+                    root_authority: None,
                     owner: owner_0.clone(),
                     recipient: owner_1.clone(),
                     issuer: format!("pf{}", "03".repeat(20)),
@@ -51,6 +53,8 @@
                     fee: 22,
                 },
                 leg_1: postfiat_types::AtomicSwapLeg {
+                    everyday_intent: None,
+                    root_authority: None,
                     owner: owner_1.clone(),
                     recipient: owner_0.clone(),
                     issuer: format!("pf{}", "04".repeat(20)),
@@ -61,12 +65,14 @@
                 },
             },
             authorization_0: postfiat_types::AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_0,
                 algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
                 public_key_hex: "aa".to_string(),
                 signature_hex: "bb".to_string(),
             },
             authorization_1: postfiat_types::AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_1,
                 algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
                 public_key_hex: "cc".to_string(),
@@ -124,6 +130,7 @@
             redeemed_exit_claim_root: postfiat_types::FastSwapOpaqueHashV1([11; 48]),
             drain_ready: true,
             fenced_policy_epochs: vec![1],
+            handoff: None,
         }
     }
 
@@ -315,7 +322,7 @@
         };
         let anchor: FastLanePrimaryTransactionV1 =
             serde_json::from_str(EPOCH1_ANCHOR_JSON).expect("anchor fixture parses");
-        let FastLanePrimaryOperationV1::AnchorCheckpoint { certificate } = anchor.operation else {
+        let FastLanePrimaryOperationV1::AnchorCheckpoint { certificate, .. } = anchor.operation else {
             panic!("fixture is an AnchorCheckpoint");
         };
         let current = certificate.votes[0].checkpoint.committee.clone();
@@ -334,6 +341,7 @@
         committee.domain.committee_root = committee.computed_root().expect("committee root");
         let transaction = FastLanePrimaryTransactionV1 {
             operation: FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
                 certificate: FastLaneControlCertificateV1 {
                     action: FastLaneControlActionV1::ActivateCommittee {
                         committee,
@@ -365,7 +373,7 @@
     fn fastlane_primary_json_cap_admits_signer_rotation_control_transactions() {
         const MEMPOOL_CANONICAL_BYTES: usize = 128 * 1024;
         let cap = MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES;
-        assert_eq!(cap, 256 * 1024);
+        assert_eq!(cap, 8 * 1024 * 1024);
         let activate = synthetic_activate_committee_json();
         assert_eq!(EPOCH1_ANCHOR_JSON.len(), 70_944);
         assert!((170_000..=185_000).contains(&activate.len()), "{}", activate.len());
@@ -474,6 +482,70 @@
             Some(RpcRequestKind::MempoolSubmitSignedAtomicSwapTransactionFinality),
         )
         .expect("valid pinned atomic swap finality request");
+    }
+
+    #[test]
+    fn committee_rpc_payloads_use_bounded_selected_profile_frames() {
+        let intent = "a".repeat(MAX_RPC_SIGNED_TRANSFER_JSON_BYTES + 1);
+        let rpc = fastswap_preview_request("profile-size", &intent);
+        assert!(rpc.validate_protocol().is_err());
+        assert_eq!(rpc.validate_with_validator_profile(true).is_ok(), cfg!(feature = "new-devnet-accounts"));
+        assert!(fastswap_preview_request("cap", "a".repeat(MAX_PROFILE_COMMITTEE_PARAM_BYTES + 1))
+            .validate_with_validator_profile(true).is_err());
+        assert!(RpcRequest::empty("ordinary", "status").with_param("signed_intent_json", intent)
+            .unwrap().validate_with_validator_profile(true).is_err());
+    }
+
+    #[test]
+    fn private_submission_keeps_its_action_bound_on_both_profiles() {
+        assert!(is_large_profile_submission("private_action_submit"));
+        assert!(!is_large_profile_submission("private_action_receipt"));
+        for size in [150_000, postfiat_types::pq_payment::REQUEST_LIMIT + 1] {
+            let request = RpcRequest::new(
+                "private",
+                "private_action_submit",
+                serde_json::json!({"action_json": "x".repeat(size)}),
+            );
+            for profile in [false, true] {
+                assert_eq!(
+                    request.validate_with_validator_profile(profile).is_ok(),
+                    size == 150_000
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn profile_submission_limits_cover_checkpoint_and_proof_payloads() {
+        for bytes in [112_000, 232_000, 2 * 1024 * 1024 + 1024] {
+            let rpc = mempool_submit_signed_asset_transaction_json_request("profile", "x".repeat(bytes));
+            assert!(is_large_profile_submission(&rpc.method));
+            rpc.validate_with_validator_profile(true).unwrap();
+        }
+        assert!(!is_large_profile_submission("mempool_submit_signed_payment_v2"));
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn profile_quote_and_orchard_bounds_include_the_encoded_payload() {
+        let quote = asset_fee_quote_request("quote", "fixture", "x".repeat(600_000), None);
+        quote.validate_with_validator_profile(true).unwrap();
+        assert!(quote.validate_protocol().is_err());
+        let path = std::env::temp_dir().join(format!("postfiat-profile-quote-{}.json", std::process::id()));
+        fs::write(&path, serde_json::to_vec(&quote).unwrap()).unwrap();
+        assert!(read_request_file(&path).is_err());
+        assert_eq!(read_request_file_for_profiles(&path, |_| (false, true)).unwrap(), quote);
+        fs::remove_file(path).unwrap();
+
+        let mut action: Value = serde_json::from_str(&valid_asset_orchard_swap_json()).unwrap();
+        action["proof"] = json!("ab".repeat(MAX_RPC_ASSET_ORCHARD_PROOF_BYTES));
+        let request = shield_batch_swap_json_request("proof", action.to_string());
+        request.validate_with_validator_profile(true).unwrap();
+        validate_request(&request, None, Some(RpcRequestKind::ShieldBatchSwap)).unwrap();
+        action["proof"] = json!("ab".repeat(MAX_RPC_ASSET_ORCHARD_PROOF_BYTES + 1));
+        let request = shield_batch_swap_json_request("proof", action.to_string());
+        assert!(validate_request(&request, None, Some(RpcRequestKind::ShieldBatchSwap)).is_err());
     }
 
     #[test]
@@ -4209,6 +4281,30 @@
         validate_response_kind(&archive_window, RpcResponseKind::ArchiveWindow)
             .expect("valid archive window");
 
+        let names = vec!["validator-0".to_owned()];
+        let ctx = FinalityCommitteeAtHeight {
+            height: 1, genesis_hash: hex96, activation_height: Some(1),
+            validators: &names, registry_root: hex96,
+        };
+        let signature = "ab".repeat(3309);
+        let set = postfiat_types::compact_vote::CompactVoteSet::from_signatures(
+            postfiat_types::compact_vote::CompactVoteSetKind::BlockCertificate, hex96, &names,
+            [("validator-0", ML_DSA_65_ALGORITHM, signature.as_str())].into_iter(),
+        ).unwrap();
+        let check_range = |mut response: RpcResponse, validate: fn(&RpcResponse, &[FinalityCommitteeAtHeight]) -> Result<(), RpcResponseValidationError>| {
+            let cert = response.result.as_mut().unwrap()["blocks"][0]["header"]["certificate"].as_object_mut().unwrap();
+            cert.remove("votes");
+            cert.insert("vote_set".into(), json!(set.to_base64().unwrap()));
+            validate(&response, std::slice::from_ref(&ctx)).expect("compact block range");
+            assert!(validate(&response, &[]).is_err());
+            let wrong_height = FinalityCommitteeAtHeight { height: 2, ..ctx };
+            assert!(validate(&response, &[wrong_height]).is_err());
+            let wrong_genesis = FinalityCommitteeAtHeight { genesis_hash: "unknown", ..ctx };
+            assert!(validate(&response, &[wrong_genesis]).is_err());
+        };
+        check_range(ledger.clone(), validate_ledger_response_at);
+        check_range(archive_window.clone(), validate_archive_window_response_at);
+
         let archive_context = BatchArchiveValidationContext {
             chain_id: "postfiat-local".to_string(),
             genesis_hash: hex96.to_string(),
@@ -5404,12 +5500,44 @@
         let resp = success_response("status-stale-inactive", &stale_inactive, vec![]).unwrap();
         assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
 
-        // Matching cross-field checks for orchard_ingress_binding_v1_* fields:
+        // Matching cross-field checks for orchard_ingress_binding_v1_* and orchard_deposit_binding_v1_* fields:
         let mut bad_ingress = base_status.clone();
         bad_ingress["block_height"] = json!(11);
         bad_ingress["orchard_ingress_binding_v1_activation_height"] = json!(12);
         bad_ingress["orchard_ingress_binding_v1_active"] = json!(true);
         let resp = success_response("status-bad-ingress", &bad_ingress, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut good_deposit = base_status.clone();
+        good_deposit["block_height"] = json!(12);
+        good_deposit["orchard_deposit_binding_v1_activation_height"] = json!(12);
+        good_deposit["orchard_deposit_binding_v1_active"] = json!(true);
+        let resp = success_response("status-good-deposit", &good_deposit, vec![]).unwrap();
+        validate_response_kind(&resp, RpcResponseKind::Status)
+            .expect("status with consistent orchard_deposit_binding_v1_* passes");
+
+        let mut bad_deposit = base_status.clone();
+        bad_deposit["block_height"] = json!(11);
+        bad_deposit["orchard_deposit_binding_v1_activation_height"] = json!(12);
+        bad_deposit["orchard_deposit_binding_v1_active"] = json!(true);
+        let resp = success_response("status-bad-deposit", &bad_deposit, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut zero_deposit = base_status.clone();
+        zero_deposit["orchard_deposit_binding_v1_activation_height"] = json!(0);
+        let resp = success_response("status-zero-deposit", &zero_deposit, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        for valid_hash in ["SHA3-384", "SHA-384"] {
+            let mut root_status = base_status.clone();
+            root_status["orchard_delivery_hash"] = json!(valid_hash);
+            let resp = success_response("status-root-hash", &root_status, vec![]).unwrap();
+            validate_response_kind(&resp, RpcResponseKind::Status)
+                .expect("status with valid orchard_delivery_hash passes");
+        }
+        let mut bad_hash = base_status.clone();
+        bad_hash["orchard_delivery_hash"] = json!("SHA-256");
+        let resp = success_response("status-bad-root-hash", &bad_hash, vec![]).unwrap();
         assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
 
         let mut bad_height = base_status.clone();
@@ -5507,4 +5635,112 @@
             }]
         });
         assert!(validate_shielded_archive_payload(&bogus_archive_payload).is_err());
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn everyday_public_key_request_files() {
+        let width = postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2;
+        let limit = postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("request.json");
+        for (method, field, kind) in [
+            (
+                METHOD_OWNED_OBJECTS,
+                "owner_public_key_hex",
+                Some(RpcRequestKind::OwnedObjects),
+            ),
+            (
+                METHOD_FASTSWAP_OBJECTS,
+                "owner_pubkey",
+                Some(RpcRequestKind::FastSwapObjects),
+            ),
+            ("fastpay_fee_quote", "owner_pubkey_hex", None),
+        ] {
+            let mut request = RpcRequest::empty("read", method)
+                .with_param(field, "a".repeat(width))
+                .unwrap();
+            if method == METHOD_FASTSWAP_OBJECTS {
+                request = request.with_param("limit", 1).unwrap();
+            }
+            write_request_file_for_profile(&path, &request, true).unwrap();
+            let read = |root| validate_request_file_for_profile(&path, Some("read"), kind, root);
+            assert_eq!(read(true).unwrap(), request);
+
+            let err = validate_request_file(&path, Some("read"), kind).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let err = write_request_file(&path, &request).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            // rpc-serve selects root accounts independently of the validator profile.
+            for selected in [false, true] {
+                assert_eq!(
+                    request.validate_for_profiles(false, selected),
+                    Err(RpcProtocolError::ParamStringTooLong {
+                        key: field.into(),
+                        max_bytes: MAX_RPC_PARAM_STRING_BYTES,
+                    })
+                );
+                request.validate_for_profiles(true, selected).unwrap();
+            }
+
+            // Wallets also send receive descriptors with a header. That puts
+            // width + 1 below the root envelope cap, though an odd width is
+            // still invalid for a typed inventory request.
+            let odd = request
+                .clone()
+                .with_param(field, "a".repeat(width + 1))
+                .unwrap();
+            write_request_file_for_profile(&path, &odd, true).unwrap();
+            assert_eq!(read(false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            if method == METHOD_OWNED_OBJECTS {
+                assert_eq!(read(true).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert!(matches!(
+                    validate_request_for_profile(&odd, Some("read"), kind, true),
+                    Err(RpcRequestValidationError::InvalidParams { field: invalid, .. }) if invalid == field
+                ));
+            }
+
+            let largest = request.with_param(field, "a".repeat(limit)).unwrap();
+            largest.validate_protocol_for_profile(true).unwrap();
+            assert_eq!(
+                largest.validate_protocol(),
+                Err(RpcProtocolError::ParamStringTooLong {
+                    key: field.into(),
+                    max_bytes: MAX_RPC_PARAM_STRING_BYTES,
+                })
+            );
+            let oversized = largest.with_param(field, "a".repeat(limit + 1)).unwrap();
+            assert_eq!(
+                oversized.validate_protocol_for_profile(true),
+                Err(RpcProtocolError::ParamStringTooLong {
+                    key: field.into(),
+                    max_bytes: limit
+                })
+            );
+            let err = write_request_file(&path, &oversized).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn root_object_envelope_limits_only_credit_complete_signed_witnesses() {
+        let root = postfiat_types::root_accounts::ROOT;
+        let signature = "a5".repeat(root.signature_len());
+        for (method, key, kind) in [
+            (METHOD_MEMPOOL_SUBMIT_SIGNED_ESCROW_TRANSACTION, "signed_escrow_transaction_json", RpcRequestKind::MempoolSubmitSignedEscrowTransaction),
+            (METHOD_MEMPOOL_SUBMIT_SIGNED_OFFER_TRANSACTION, "signed_offer_transaction_json", RpcRequestKind::MempoolSubmitSignedOfferTransaction),
+            (METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION, "signed_nft_transaction_json", RpcRequestKind::MempoolSubmitSignedNftTransaction),
+        ] {
+            let mut body = json!({"unsigned": {"root_business": {"epoch": 1, "everyday_approval": signature}},
+                                  "algorithm_id": root.algorithm_id(), "signature_hex": signature});
+            let request = |tx: &Value| RpcRequest::new("object", method, json!({key: tx.to_string()}));
+            assert!(validate_request_for_profile(&request(&body), None, Some(kind), true).is_ok());
+            assert!(validate_request(&request(&body), None, Some(kind)).is_err());
+            body["algorithm_id"] = json!("ML-DSA-87");
+            assert!(validate_request_for_profile(&request(&body), None, Some(kind), true).is_err());
+            body["algorithm_id"] = json!(root.algorithm_id());
+            body["padding"] = json!("0".repeat(MAX_RPC_SIGNED_TRANSFER_JSON_BYTES));
+            assert!(validate_request_for_profile(&request(&body), None, Some(kind), true).is_err());
+        }
     }

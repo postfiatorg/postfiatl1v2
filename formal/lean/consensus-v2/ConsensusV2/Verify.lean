@@ -4,15 +4,33 @@ import ConsensusV2.StateMachine
 import ConsensusV2.TimeoutQc
 import ConsensusV2.Invariants
 import ConsensusV2.Safety
+import ConsensusV2.CompactVotes
+import ConsensusV2.Conformance
 import ConsensusV2.ViewChangeLiveness
 import ConsensusV2.BugHunt
 
 /-!
-# Axiom audit (`#print axioms`)
+# Consensus v2 agreement and recovery audit
 
-One line per public theorem in the package, for reading the result by hand. The gate is
-`scripts/check-lean-formal-proofs`: it audits every declaration in the package and checks the
-theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Classical.choice`.
+docs/architecture/finality.md “One Consensus v2 height” and “Safety argument
+and verification boundary”, docs/specs/mempool-and-ordering-v1.md §§4.3–4.7, 6–7.
+
+* Fresh Prepare, Precommit and Timeout must all exceed the timeout mark.
+  A verified TC at or above a lone lock with no elected QC or a lower one
+  can justify the exact next proposal. It does not erase the durable lock.
+* At one height, authentic traces and 2q > n + f make every later TC
+  intersect a committed quorum honestly. See timeout_covers_precommit and
+  cross_view_no_conflicting_prepare_qc. This excludes the lone-lock case
+  for a commit. The proof assumes neither Cobalt handoff nor network progress.
+* Strict applies without a merge height or below it. From that height,
+  MergeSameBlock chooses the least certificate ID at the maximum rank
+  and rejects competing blocks there. Both rules agree whenever Strict succeeds.
+  Compact agreement uses aligned targets. The V2 results below check the
+  profile byte and decoder caps separately from V1 activation equivalence.
+
+The entries below audit public results. The repository checker also
+fingerprints private lemmas and restricts all declarations to the standard
+axioms `propext`, `Classical.choice` and `Quot.sound`.
 -/
 
 -- Types.lean: Round and rank order basics
@@ -95,6 +113,8 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.highestTimeoutQcFixed_perm
 #print axioms ConsensusV2.strictGo_ok_spec
 #print axioms ConsensusV2.highestTimeoutQcFixed_extends_strict
+#print axioms ConsensusV2.highestTimeoutQcAtHeight_extends_strict
+#print axioms ConsensusV2.highestTimeoutQcAtHeight_repairs_iff
 #print axioms ConsensusV2.verifyTimeoutCertificate_highQc
 #print axioms ConsensusV2.tc_high_qc_dominates_reported
 #print axioms ConsensusV2.tc_high_qc_none_iff
@@ -133,6 +153,7 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.verifyQC_spec
 #print axioms ConsensusV2.same_view_prepare_qc_unique
 #print axioms ConsensusV2.same_view_precommit_qc_unique
+#print axioms ConsensusV2.timeout_covers_precommit
 #print axioms ConsensusV2.cross_view_no_conflicting_prepare_qc
 #print axioms ConsensusV2.precommit_qc_implies_prepare_qc
 #print axioms ConsensusV2.bft_precommit_qc_agreement
@@ -155,11 +176,50 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.highestTimeoutQcFixed_ok_of_authentic_prepare_qcs
 #print axioms ConsensusV2.verifyTimeoutCertificate_ok_of_authentic_votes
 
+-- CompactVotes.lean: Compact vote codec, pre-verification refusals, activation equivalence, and BFT safety
+#print axioms ConsensusV2.CompactVoteSetKind.fromTag_tag
+#print axioms ConsensusV2.CompactVoteSetKind.tag_of_fromTag_eq_some
+#print axioms ConsensusV2.SignatureScheme.fromTag_tag
+#print axioms ConsensusV2.SignatureScheme.tag_of_fromTag_eq_some
+#print axioms ConsensusV2.SignatureScheme.signatureLen_lt_u16
+#print axioms ConsensusV2.u16FromBeBytes_toBeBytes
+#print axioms ConsensusV2.u16ToBeBytes_fromBeBytes
+#print axioms ConsensusV2.CompactVoteSet.encodedLen_eq
+#print axioms ConsensusV2.CompactVoteSet.decode_encode_eq
+#print axioms ConsensusV2.CompactVoteSet.encode_decode_eq
+#print axioms ConsensusV2.CompactVoteSet.validate_spec
+#print axioms ConsensusV2.CompactCommittee.checkCompact_spec
+#print axioms ConsensusV2.compact_rejects_wrong_committee_root
+#print axioms ConsensusV2.compact_rejects_duplicate_or_oob_position
+#print axioms ConsensusV2.compact_rejects_duplicate_position
+#print axioms ConsensusV2.compact_rejects_mismatched_scheme
+#print axioms ConsensusV2.compact_rejects_wrong_kind
+#print axioms ConsensusV2.compact_rejects_wrong_committee_size
+#print axioms ConsensusV2.compact_rejects_below_quorum
+#print axioms ConsensusV2.compact_rejects_wrong_signature_len
+#print axioms ConsensusV2.compact_rejects_proposal_wrong_count
+#print axioms ConsensusV2.compact_roundtrip_eq
+#print axioms ConsensusV2.compact_activation_equivalence
+#print axioms ConsensusV2.compact_activation_pre_gate
+#print axioms ConsensusV2.compact_activation_rejects_legacy_after_gate
+#print axioms ConsensusV2.verifyCompactCommit_implies_commitFromHeightGatedPrecommitQC
+#print axioms ConsensusV2.bft_precommit_agreement_compact
+#print axioms ConsensusV2.bft_commit_agreement_compact
+
 -- BugHunt.lean: Findings 1 and 2 (examples on fixed inputs)
 #print axioms ConsensusV2.bug1_both_prepare_qcs_valid
 #print axioms ConsensusV2.bug1_every_quorum_deadlocks_highestTimeoutQc
 #print axioms ConsensusV2.bug1_fixed_succeeds_every_quorum
 #print axioms ConsensusV2.bug1_highestTimeoutQc_order_dependent
-#print axioms ConsensusV2.bug2_timeout_then_precommit_same_view_allowed
-#print axioms ConsensusV2.bug2_timeout_then_precommit_stalls_next_view
-#print axioms ConsensusV2.bug2_strict_timeout_blocks_post_timeout_precommit
+#print axioms ConsensusV2.timeout_blocks_signing
+#print axioms ConsensusV2.bug2_timeout_blocks_precommit_and_allows_next_view
+#print axioms ConsensusV2.restored_lone_lock_accepts_verified_timeout
+
+-- Conformance.lean
+#print axioms ConsensusV2.Conformance.guard_never_replaces_conflict
+#print axioms ConsensusV2.Conformance.mark_without_file_refuses_retry
+#print axioms ConsensusV2.Conformance.accepted_trace_exact
+
+-- CompactVotes
+#print axioms ConsensusV2.CompactVoteSet.decodeV2_encodeV2
+#print axioms ConsensusV2.CompactVoteSet.decodeV2_cap

@@ -1,0 +1,561 @@
+{
+  "ratios": [
+    [
+      "mixed",
+      "ms",
+      0.9318446907431821,
+      0.9882631021273126,
+      0.9209077247747234
+    ],
+    [
+      "mixed",
+      "physical_read",
+      0.9971590909090909,
+      1.0047483380816715,
+      1.0018939393939394
+    ],
+    [
+      "exact",
+      "ms",
+      1.0041188868240947,
+      0.9630312981363305,
+      0.966997915061415
+    ],
+    [
+      "exact",
+      "physical_read",
+      1.0,
+      1.0,
+      1.0
+    ],
+    [
+      "small",
+      "ms",
+      1.0979213930958365,
+      0.8701552552217134,
+      0.9553620700226868
+    ],
+    [
+      "small",
+      "physical_read",
+      1.0,
+      1.0,
+      1.0
+    ]
+  ],
+  "failures": [
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "0",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "1",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "2",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "3",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "4",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "7",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "8",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "11",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "12",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "13",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "14",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "15",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "16",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "18",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "20",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "21",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "22",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "23",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "26",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "27",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "28",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "29",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      11000000,
+      "cold",
+      "mixed",
+      "5",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      11000000,
+      "cold",
+      "mixed",
+      "6",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      11000000,
+      "cold",
+      "mixed",
+      "14",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      11000000,
+      "cold",
+      "mixed",
+      "16",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "mixed",
+      "26",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "0",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "1",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "2",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "3",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "4",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "5",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "6",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "7",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "8",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "9",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "10",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "11",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "12",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "13",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "14",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "15",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "16",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "17",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "18",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "19",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "20",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "21",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "22",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "23",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "24",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "25",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "26",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "27",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "28",
+      [
+        "250 ms"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "distinct",
+      "29",
+      [
+        "250 ms"
+      ]
+    ]
+  ]
+}

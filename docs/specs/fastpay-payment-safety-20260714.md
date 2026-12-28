@@ -1,5 +1,7 @@
 # FastPay single-owner payment safety tightening
 
+> **[FastPay v2](fastpay-v2.md) replaces this document.** It describes FastPay as it runs until version 2 starts.
+
 **Status:** implemented locally for review; not deployed  
 **Scope:** owned transfer/unwrap payments only; this does not make the lane safe
 for W6 or any multi-owner atomic swap.

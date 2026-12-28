@@ -1,5 +1,133 @@
+pub(super) const LEDGER_ENGINE_STATE_DOMAIN: &str = "postfiat.replicated_state.v3";
+
 pub(super) use super::state_commitment_governance::*;
 use super::*;
+use sha3::{Digest, Sha3_384};
+
+pub(super) trait CanonicalSink {
+    fn write_bytes(&mut self, bytes: &[u8]);
+
+    fn decimal(&mut self, mut value: u128) {
+        let mut digits = [0; 39];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.write_bytes(&digits[start..]);
+    }
+}
+
+impl CanonicalSink for Vec<u8> {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+// Sha3_384 already buffers partial rate blocks inline.
+struct StreamingCanonicalHasher(Sha3_384);
+
+impl StreamingCanonicalHasher {
+    fn new(domain: &str) -> Self {
+        let mut hash = Sha3_384::new();
+        hash.update(domain.as_bytes());
+        hash.update([0]);
+        Self(hash)
+    }
+
+    fn finish(self) -> String {
+        postfiat_crypto_provider::bytes_to_hex(&self.0.finalize())
+    }
+}
+
+impl CanonicalSink for StreamingCanonicalHasher {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+}
+
+// Preserve stable ordering for ties. Already ordered collections need no scratch space.
+fn for_each_sorted<'a, T: 'a>(
+    values: impl IntoIterator<Item = &'a T> + Copy,
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+    mut visit: impl FnMut(&T),
+) {
+    if values.into_iter().is_sorted_by(|a, b| !cmp(a, b).is_gt()) {
+        values.into_iter().for_each(visit);
+    } else {
+        let mut refs: Vec<_> = values.into_iter().collect();
+        refs.sort_by(|a, b| cmp(a, b));
+        for value in refs {
+            visit(value);
+        }
+    }
+}
+
+fn append_sorted_strings(bytes: &mut impl CanonicalSink, label: &str, values: &[String]) {
+    append_canonical_usize(bytes, &format!("{label}_count"), values.len());
+    if values.is_sorted() {
+        for value in values {
+            append_canonical_str(bytes, label, value);
+        }
+    } else {
+        let mut refs: Vec<_> = values.iter().map(String::as_str).collect();
+        refs.sort_unstable();
+        for value in refs {
+            append_canonical_str(bytes, label, value);
+        }
+    }
+}
+
+/// Project the authenticated parent before speculative or ordered writes.
+/// Its header root is committed for the first time in the child.
+pub(crate) fn checkpoint_nav_parent(
+    store: &NodeStore,
+    tip: &ChainTipState,
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<()> {
+    let Some(gate) =
+        postfiat_types::navcoin_overlay_guardrails_v1_activation_height(genesis, governance)
+            .filter(|&g| g != 0 && !ledger.nav_assets.is_empty())
+    else {
+        return Ok(());
+    };
+    if tip.height >= gate {
+        // Admission and block construction share a finalized parent. Cache
+        // only its projection, keyed by the authenticated root and gate.
+        // A speculative FastPay ledger must never populate this cache.
+        static LAST: std::sync::Mutex<Option<(u64, postfiat_types::NavCutoffAncestorV1)>> =
+            std::sync::Mutex::new(None);
+        let cached = LAST.lock().unwrap().as_ref().and_then(|(g, a)| {
+            (*g == gate && a.height == tip.height && a.ancestor_ledger_root == tip.state_root)
+                .then(|| a.clone())
+        });
+        let ancestor = if let Some(a) = cached {
+            a
+        } else {
+            // Release the cache lock before taking any store locks.
+            let parent = store.read_block_ledger()?;
+            let a = postfiat_execution::project_nav_parent_with_governance(
+                &parent,
+                shielded.asset_orchard_balances(),
+                tip.height,
+                &tip.state_root,
+                gate,
+                Some(governance),
+            );
+            *LAST.lock().unwrap() = Some((gate, a.clone()));
+            a
+        };
+        postfiat_execution::install_nav_parent(ledger, ancestor);
+    }
+    Ok(())
+}
 
 pub(super) fn effective_storage_commitment_activation_height(
     genesis: &Genesis,
@@ -10,6 +138,24 @@ pub(super) fn effective_storage_commitment_activation_height(
         .or_else(|| governance.storage_commitment_activation_height())
 }
 
+pub(crate) fn require_validator_ledger_profile(genesis: &Genesis) -> io::Result<()> {
+    if genesis.ledger_engine_activation_height.is_some() {
+        #[cfg(feature = "keyed-ledger")]
+        crate::keyed_ledger::install_ledger_reader();
+        #[cfg(not(feature = "keyed-ledger"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "genesis requires a keyed-ledger node",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BLOCK_ROOT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn replicated_state_root(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -18,6 +164,8 @@ pub(super) fn replicated_state_root(
     shielded: &ShieldedState,
     bridge: &BridgeState,
 ) -> io::Result<String> {
+    #[cfg(test)]
+    BLOCK_ROOT_HASHES.with(|count| count.set(count.get() + 1));
     replicated_state_root_with_nav_completeness(
         genesis,
         governance,
@@ -40,7 +188,80 @@ pub(super) fn replicated_state_root_v2(
     shielded: &ShieldedState,
     bridge: &BridgeState,
 ) -> io::Result<String> {
+    // Standalone history verification has a typed state and no writable engine.
+    #[cfg(feature = "keyed-ledger")]
+    if genesis.ledger_engine_activation_height.is_some() {
+        let wrapped = crate::keyed_ledger::wrapped_ledger_root(genesis, ledger)?;
+        return ordered_history_state_root(
+            genesis,
+            governance,
+            ledger,
+            ordered_history,
+            shielded,
+            bridge,
+            Some(&wrapped),
+        );
+    }
+    ordered_history_state_root(
+        genesis,
+        governance,
+        ledger,
+        ordered_history,
+        shielded,
+        bridge,
+        None,
+    )
+}
+
+/// Shared v2/v3 envelope. A caller selecting v3 supplies the wrapped component
+/// from its authenticated engine or the unsigned preview of locally executed changes.
+pub(crate) fn ordered_history_state_root(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered_history: &postfiat_storage::OrderedHistoryCommitment,
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+    ledger_engine_root: Option<&[u8; 48]>,
+) -> io::Result<String> {
+    let inner = ordered_history_inner_root(
+        genesis,
+        governance,
+        ledger,
+        ordered_history,
+        shielded,
+        bridge,
+        ledger_engine_root,
+    )?;
+    pq_post_root(
+        genesis,
+        &genesis_hash(genesis),
+        governance,
+        shielded,
+        ordered_history.count,
+        inner,
+    )
+}
+
+fn ordered_history_inner_root(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered_history: &postfiat_storage::OrderedHistoryCommitment,
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+    ledger_engine_root: Option<&[u8; 48]>,
+) -> io::Result<String> {
+    #[cfg(test)]
+    BLOCK_ROOT_HASHES.with(|count| count.set(count.get() + 1));
     assert_genesis_commitment_inventory_complete(genesis);
+    #[cfg(feature = "keyed-ledger")]
+    if ledger_engine_root.is_some() {
+        crate::keyed_ledger::validation::check_issued_caps(ledger, shielded)?;
+    } else {
+        verify_global_issued_asset_supply_caps_with_non_nav_spread(ledger, shielded, true)?;
+    }
+    #[cfg(not(feature = "keyed-ledger"))]
     verify_global_issued_asset_supply_caps_with_non_nav_spread(ledger, shielded, true)?;
     let genesis_hash_hex = genesis_hash(genesis);
     ordered_history.validate_domain(
@@ -65,7 +286,23 @@ pub(super) fn replicated_state_root_v2(
         .replicated_state_v2_activation_height
         .or_else(|| governance.replicated_state_v2_activation_height())
         .is_some_and(|height| ordered_history.count >= height);
-    let mut state_bytes = Vec::new();
+    let domain = match (
+        genesis.ledger_engine_activation_height,
+        genesis.ledger_engine_row_version,
+        ledger_engine_root,
+    ) {
+        (None, None, None) => "postfiat.replicated_state.v2",
+        (Some(1), Some(1), Some(_)) if commit_fastlane_state && ordered_history.count >= 1 => {
+            LEDGER_ENGINE_STATE_DOMAIN
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ledger engine component does not match the genesis profile",
+            ))
+        }
+    };
+    let mut state_bytes = StreamingCanonicalHasher::new(domain);
     append_canonical_str(&mut state_bytes, "chain_id", &genesis.chain_id);
     append_canonical_str(&mut state_bytes, "genesis_hash", &genesis_hash_hex);
     append_canonical_u32(
@@ -74,17 +311,22 @@ pub(super) fn replicated_state_root_v2(
         genesis.protocol_version,
     );
     append_governance_state(&mut state_bytes, governance);
-    append_ledger_state(
-        &mut state_bytes,
-        ledger,
-        true,
-        true,
-        false,
-        false,
-        commit_fastlane_state,
-        false,
-        false,
-    )?;
+    if let Some(root) = ledger_engine_root {
+        validate_engine_ledger_commitments(ledger)?;
+        append_canonical_bytes_commitment(&mut state_bytes, "ledger_engine_root", root);
+    } else {
+        append_ledger_state(
+            &mut state_bytes,
+            ledger,
+            true,
+            true,
+            false,
+            false,
+            commit_fastlane_state,
+            false,
+            false,
+        )?;
+    }
     append_canonical_str(
         &mut state_bytes,
         "ordered_history_schema",
@@ -103,7 +345,122 @@ pub(super) fn replicated_state_root_v2(
     pq_payment_fixture::check_state_domain(&genesis_hash_hex, shielded)?;
     append_shielded_state(&mut state_bytes, shielded);
     append_bridge_state(&mut state_bytes, bridge);
-    Ok(hash_hex("postfiat.replicated_state.v2", &state_bytes))
+    Ok(state_bytes.finish())
+}
+
+/// Fallible encodings in the activated v2 ledger commitment. Keep validation
+/// separate from the v3 hash so it cannot change the envelope preimage.
+fn validate_engine_ledger_commitments(ledger: &LedgerState) -> io::Result<()> {
+    assert_ledger_state_commitment_inventory_complete(ledger);
+    let scan_beacons = || {
+        let mut beacons = std::collections::BTreeSet::new();
+        ledger
+            .beacon_finality_states
+            .iter()
+            .all(|s| beacons.insert((&s.route_profile_hash, s.route_epoch)))
+    };
+    #[cfg(feature = "keyed-ledger")]
+    let unique_beacons = ledger
+        .beacon_finality_states
+        .indexed_identities_unique()
+        .unwrap_or_else(scan_beacons);
+    #[cfg(not(feature = "keyed-ledger"))]
+    let unique_beacons = scan_beacons();
+    if !unique_beacons {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duplicate beacon anchor key",
+        ));
+    }
+    macro_rules! check_records {
+        ($field:ident, $encoder:ident $(, $arg:expr)*) => {{
+            #[cfg(feature = "keyed-ledger")]
+            {
+                use crate::keyed_ledger::validation::{check_rows, CheckedRows};
+                static CHECKED: CheckedRows = std::sync::Mutex::new(Vec::new());
+                check_rows(&CHECKED, &ledger.$field, encoding_key!($($arg),*), |record| {
+                    record.$encoder($($arg),*).map(|_| ()).map_err(|error|
+                        io::Error::new(io::ErrorKind::InvalidData, format!("{}: {error:?}", stringify!($field))))
+                })?;
+            }
+            #[cfg(not(feature = "keyed-ledger"))]
+            for record in ledger.$field.iter() {
+                record.$encoder($($arg),*).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{}: {error:?}", stringify!($field)))
+                })?;
+            }
+        }};
+    }
+    #[cfg(feature = "keyed-ledger")]
+    macro_rules! encoding_key {
+        () => {
+            None
+        };
+        ($version:expr) => {
+            Some($version)
+        };
+    }
+    check_records!(ethereum_arbitrum_finality_states, state_commitment_bytes);
+    check_records!(fast_ingress_campaigns, state_commitment_bytes);
+    check_records!(arc_finality_states, state_commitment_bytes);
+    check_records!(external_lanes, state_commitment_bytes);
+    check_records!(beacon_finality_states, state_commitment_bytes);
+    check_records!(fast_lane_reserves, state_commitment_bytes);
+    check_records!(fast_lane_deposit_receipts, state_commitment_bytes);
+    check_records!(fast_lane_asset_rules, canonical_bytes);
+    check_records!(fast_lane_holder_permits, state_commitment_bytes);
+    check_records!(fastswap_policy_snapshots, state_commitment_bytes);
+    check_records!(fastswap_committees, state_commitment_bytes);
+    check_records!(fast_lane_prepare_fences, state_commitment_bytes);
+    check_records!(fast_lane_checkpoint_anchors, state_commitment_bytes);
+    let version = postfiat_types::FastPayRecoveryCommitmentVersion::for_committees(
+        &ledger.fastpay_recovery_committees,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Some(policy) = &ledger.fastpay_recovery_policy {
+        policy
+            .state_commitment_bytes()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    }
+    check_records!(fastpay_recovery_committees, state_commitment_bytes);
+    check_records!(
+        fastpay_recovery_reveals,
+        state_commitment_bytes_for_version,
+        version
+    );
+    check_records!(
+        fastpay_version_fences,
+        state_commitment_bytes_for_version,
+        version
+    );
+    for route in ledger.solana_route.iter() {
+        serde_json::to_writer(io::sink(), route)?;
+    }
+    serde_json::to_writer(io::sink(), &ledger.additional_solana_routes)?;
+    macro_rules! check_serialized_rows {
+        ($field:ident, $check:expr) => {{
+            #[cfg(feature = "keyed-ledger")]
+            {
+                use crate::keyed_ledger::validation::{check_rows, CheckedRows};
+                static CHECKED: CheckedRows = std::sync::Mutex::new(Vec::new());
+                check_rows(&CHECKED, &ledger.$field, None, $check)?;
+            }
+            #[cfg(not(feature = "keyed-ledger"))]
+            ledger.$field.iter().try_for_each($check)?;
+        }};
+    }
+    fn json_row<T: serde::Serialize>(row: &T) -> io::Result<()> {
+        serde_json::to_writer(io::sink(), row).map_err(Into::into)
+    }
+    check_serialized_rows!(yolo_target_registrations, json_row);
+    check_serialized_rows!(yolo_target_receipts, json_row);
+    check_serialized_rows!(pftl_uniswap_source_custody, json_row);
+    check_serialized_rows!(vault_bridge_receipts, |row| {
+        row.solana_deposit_evidence
+            .as_ref()
+            .map_or(Ok(()), json_row)
+    });
+    Ok(())
 }
 
 pub(super) fn legacy_nav_incomplete_replicated_state_root(
@@ -481,7 +838,7 @@ pub(super) fn archived_wan_devnet_legacy_nav_asset_commitment_allowed(
     genesis: &Genesis,
     block: &BlockRecord,
 ) -> bool {
-    genesis.chain_id == "postfiat-wan-devnet" && block.header.height <= 9
+    crate::block_replay_wallet::is_historical_wan_devnet(genesis) && block.header.height <= 9
 }
 
 pub(super) fn replicated_state_root_with_nav_completeness(
@@ -530,6 +887,48 @@ fn replicated_state_root_with_options(
     include_non_nav_spread_in_supply_check: bool,
     enforce_issued_asset_supply_caps: bool,
 ) -> io::Result<String> {
+    let inner = replicated_inner_root_with_options(
+        genesis,
+        governance,
+        ledger,
+        ordered_batches,
+        shielded,
+        bridge,
+        commit_complete_nav_state,
+        commit_nav_profile_sp1_fields,
+        legacy_vault_bridge_domainless_withdrawal_packets,
+        legacy_vault_bridge_deposit_attestation_fields,
+        pre_age_release_finality_commitments,
+        pre_age_release_campaign_commitments,
+        include_non_nav_spread_in_supply_check,
+        enforce_issued_asset_supply_caps,
+    )?;
+    pq_post_root(
+        genesis,
+        &genesis_hash(genesis),
+        governance,
+        shielded,
+        ordered_batches.len() as u64,
+        inner,
+    )
+}
+
+fn replicated_inner_root_with_options(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered_batches: &[String],
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+    commit_complete_nav_state: bool,
+    commit_nav_profile_sp1_fields: bool,
+    legacy_vault_bridge_domainless_withdrawal_packets: bool,
+    legacy_vault_bridge_deposit_attestation_fields: bool,
+    pre_age_release_finality_commitments: bool,
+    pre_age_release_campaign_commitments: bool,
+    include_non_nav_spread_in_supply_check: bool,
+    enforce_issued_asset_supply_caps: bool,
+) -> io::Result<String> {
     assert_genesis_commitment_inventory_complete(genesis);
     if enforce_issued_asset_supply_caps {
         verify_global_issued_asset_supply_caps_with_non_nav_spread(
@@ -550,7 +949,7 @@ fn replicated_state_root_with_options(
         .or_else(|| governance.replicated_state_v2_activation_height())
         .is_some_and(|activation_height| state_height >= activation_height);
     let genesis_hash_hex = genesis_hash(genesis);
-    let mut state_bytes = Vec::new();
+    let mut state_bytes = StreamingCanonicalHasher::new("postfiat.replicated_state.v1");
     append_canonical_str(&mut state_bytes, "chain_id", &genesis.chain_id);
     append_canonical_str(&mut state_bytes, "genesis_hash", &genesis_hash_hex);
     append_canonical_u32(
@@ -574,7 +973,79 @@ fn replicated_state_root_with_options(
     pq_payment_fixture::check_state_domain(&genesis_hash_hex, shielded)?;
     append_shielded_state(&mut state_bytes, shielded);
     append_bridge_state(&mut state_bytes, bridge);
-    Ok(hash_hex("postfiat.replicated_state.v1", &state_bytes))
+    Ok(state_bytes.finish())
+}
+
+/// Recompute the unwrapped commitment independently for checkpoint checks
+/// and for diagnosing an omitted pricing wrapper during replay.
+pub(super) fn replicated_inner_root(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered: &[String],
+    history: Option<&postfiat_storage::OrderedHistoryCommitment>,
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+) -> io::Result<String> {
+    if let Some(history) = history {
+        #[cfg(feature = "keyed-ledger")]
+        if genesis.ledger_engine_activation_height.is_some() {
+            let root = crate::keyed_ledger::wrapped_ledger_root(genesis, ledger)?;
+            return ordered_history_inner_root(
+                genesis,
+                governance,
+                ledger,
+                history,
+                shielded,
+                bridge,
+                Some(&root),
+            );
+        }
+        return ordered_history_inner_root(
+            genesis, governance, ledger, history, shielded, bridge, None,
+        );
+    }
+    replicated_inner_root_with_options(
+        genesis, governance, ledger, ordered, shielded, bridge, true, true, false, false, false,
+        false, true, true,
+    )
+}
+
+fn pq_post_root(
+    genesis: &Genesis,
+    hash: &str,
+    governance: &GovernanceState,
+    shielded: &ShieldedState,
+    height: u64,
+    inner: String,
+) -> io::Result<String> {
+    use postfiat_execution::pq_proof_quota::{
+        advance_pq_pricing_for_accepted_block, recover_pq_pricing,
+    };
+    use postfiat_types::pq_proof_quota::PqBlockMeter;
+    if !governance.pq_pricing_active_at(&genesis.chain_id, hash, genesis.protocol_version, height) {
+        return Ok(inner);
+    }
+    let parent =
+        recover_pq_pricing(genesis, hash, governance, shielded, height).map_err(invalid_data)?;
+    let meter = PqBlockMeter {
+        pq_verify_units: shielded
+            .pq_pool_v1
+            .as_ref()
+            .map_or(0, |p| p.indexes.accepted_units(height)),
+        ..Default::default()
+    };
+    advance_pq_pricing_for_accepted_block(
+        parent.as_ref(),
+        genesis,
+        hash,
+        governance,
+        height,
+        &meter,
+        &inner,
+    )
+    .map(|(_, root)| root)
+    .map_err(invalid_data)
 }
 
 pub(super) fn verify_global_issued_asset_supply_caps(
@@ -764,6 +1235,10 @@ fn validate_issued_supply_custody_inventory(
     // Deliberately exhaustive. Any new replicated field must be classified as
     // live issued custody or explicit non-custody before this code compiles.
     let LedgerState {
+        everyday_retirement_height: _,
+        account_parameters: _,
+        everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions,
         trustlines,
@@ -776,6 +1251,9 @@ fn validate_issued_supply_custody_inventory(
         revoked_fast_lane_holder_permits: _,
         offers,
         nav_assets: _,
+        nav_cutoff: _,
+        nav_flow: _,
+        nav_ancestors: _,
         nav_reserve_packets: _,
         nav_redemptions: _,
         nav_proof_profiles: _,
@@ -800,6 +1278,7 @@ fn validate_issued_supply_custody_inventory(
         fastpay_recovery_committees: _,
         fastpay_recovery_reveals: _,
         fastpay_version_fences: _,
+        fastpay_mint_version: _,
         fast_lane_reserves,
         fast_lane_deposit_receipts: _,
         redeemed_fast_lane_exit_claims: _,
@@ -856,7 +1335,7 @@ fn validate_issued_supply_custody_inventory(
         }
     }
 
-    let mut trustline_keys = BTreeSet::new();
+    let mut trustline_keys = std::collections::BTreeSet::new();
     for line in trustlines {
         if !known(&line.asset_id) {
             return Err(io::Error::new(
@@ -934,7 +1413,17 @@ fn validate_issued_supply_custody_inventory(
                 ),
             ));
         }
-        if object.asset != postfiat_execution::OWNED_NATIVE_ASSET {
+        if object.asset != postfiat_execution::OWNED_NATIVE_ASSET
+            && !(cfg!(feature = "new-devnet-accounts")
+                && ledger.everyday_key_owners.is_some()
+                && known(&object.asset)
+                && object.value != 0
+                && object.version != 0
+                && object
+                    .owner_address
+                    .as_deref()
+                    .is_some_and(postfiat_types::root_accounts::RootAddress::is_canonical))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1119,7 +1608,96 @@ pub(super) struct LegacyJsonShieldedState<'a> {
     pub(super) turnstile_events: &'a [TurnstileEvent],
 }
 
-pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &GovernanceState) {
+pub(super) fn append_governance_state(
+    bytes: &mut impl CanonicalSink,
+    governance: &GovernanceState,
+) {
+    if let Some(schedule) = &governance.scheduled_lane_control {
+        append_canonical_str(
+            bytes,
+            "governance.fastlane_control_schedule",
+            &serde_json::to_string(schedule).expect("typed lane schedule"),
+        );
+    }
+    if let Some(p) = &governance.account_parameters {
+        append_canonical_u64(bytes, "governance.successor.nonce", p.nonce);
+        append_canonical_u64(
+            bytes,
+            "governance.successor.effective_height",
+            p.successor.effective_height,
+        );
+        append_canonical_str(bytes, "governance.successor.scheme", &p.successor.scheme);
+    }
+    if let Some(height) = governance.everyday_retirement_height {
+        append_canonical_u64(bytes, "governance.everyday.retirement", height);
+    }
+    if governance.account_governance_nonce != 0 {
+        append_canonical_u64(
+            bytes,
+            "governance.account.nonce",
+            governance.account_governance_nonce,
+        );
+    }
+    if let Some(roster) = &governance.account_governance_roster {
+        append_canonical_u32(
+            bytes,
+            "governance.account.threshold",
+            u32::from(roster.threshold),
+        );
+        append_canonical_usize(bytes, "governance.account.members", roster.members.len());
+        for member in &roster.members {
+            append_canonical_str(bytes, "governance.account.member", &member.id);
+            append_canonical_str(bytes, "governance.account.key", &member.public_key_hex);
+        }
+    }
+    if let Some(row) = &governance.scheduled_account_roster {
+        append_canonical_u64(bytes, "governance.account.pending.nonce", row.nonce);
+        append_canonical_u64(bytes, "governance.account.pending.height", row.height);
+        append_canonical_u32(
+            bytes,
+            "governance.account.pending.threshold",
+            u32::from(row.roster.threshold),
+        );
+        append_canonical_usize(
+            bytes,
+            "governance.account.pending.members",
+            row.roster.members.len(),
+        );
+        for member in &row.roster.members {
+            append_canonical_str(bytes, "governance.account.pending.member", &member.id);
+            append_canonical_str(
+                bytes,
+                "governance.account.pending.key",
+                &member.public_key_hex,
+            );
+        }
+    }
+    if let Some(c) = &governance.policy_cutover {
+        append_canonical_bytes_commitment(
+            bytes,
+            "policy_cutover.v2",
+            &serde_json::to_vec(c).expect("cutover serializes"),
+        );
+    }
+    if let Some(history) = &governance.decision_history_v1 {
+        append_canonical_bytes_commitment(
+            bytes,
+            "validator_decisions.v1",
+            &serde_json::to_vec(history).expect("validator decisions serialize"),
+        );
+    }
+    if governance.profile_governance_nonce != 0 {
+        append_canonical_bytes_commitment(
+            bytes,
+            "profile_governance_nonce.v2",
+            &governance.profile_governance_nonce.to_be_bytes(),
+        );
+    }
+    if !governance.validator_changes.is_empty() {
+        let history =
+            serde_json::to_vec(&governance.validator_changes).expect("validator changes serialize");
+        append_canonical_bytes_commitment(bytes, "validator_changes.v2", &history);
+    }
     assert_governance_state_commitment_inventory_complete(governance);
     append_canonical_u32(
         bytes,
@@ -1282,7 +1860,7 @@ pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &Governan
 }
 
 pub(super) fn append_ledger_state(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     ledger: &LedgerState,
     commit_complete_nav_state: bool,
     commit_nav_profile_sp1_fields: bool,
@@ -1293,54 +1871,94 @@ pub(super) fn append_ledger_state(
     pre_age_release_campaign_commitments: bool,
 ) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
-    let mut accounts = ledger.accounts.iter().collect::<Vec<_>>();
-    accounts.sort_by(|left, right| left.address.cmp(&right.address));
-    append_canonical_usize(bytes, "ledger.account_count", accounts.len());
-    for account in accounts {
-        append_account(bytes, "ledger.account", account);
+    if let Some(version) = ledger.fastpay_mint_version {
+        append_canonical_u64(bytes, "ledger.fastpay_mint_version", version);
     }
+    if let Some(schedule) = &ledger.scheduled_lane_control {
+        append_canonical_str(
+            bytes,
+            "ledger.fastlane_control_schedule",
+            &serde_json::to_string(schedule).map_err(invalid_data)?,
+        );
+    }
+    if let Some(p) = &ledger.account_parameters {
+        append_canonical_u64(bytes, "ledger.successor.nonce", p.nonce);
+        append_canonical_u64(
+            bytes,
+            "ledger.successor.effective_height",
+            p.successor.effective_height,
+        );
+        append_canonical_str(bytes, "ledger.successor.scheme", &p.successor.scheme);
+    }
+    if let Some(height) = ledger.everyday_retirement_height {
+        append_canonical_u64(bytes, "ledger.everyday.retirement", height);
+    }
+    if let Some(owners) = &ledger.everyday_key_owners {
+        append_canonical_usize(bytes, "ledger.everyday_key_count", owners.len());
+        for (fingerprint, owner) in owners {
+            append_canonical_str(bytes, "ledger.everyday_key", fingerprint);
+            append_canonical_str(bytes, "ledger.everyday_owner", &owner.owner);
+            append_canonical_u64(bytes, "ledger.everyday_epoch", owner.epoch);
+        }
+    }
+    append_canonical_usize(bytes, "ledger.account_count", ledger.accounts.len());
+    for_each_sorted(
+        &ledger.accounts,
+        |left, right| left.address.cmp(&right.address),
+        |account| append_account(bytes, "ledger.account", account),
+    );
 
-    let mut assets = ledger.asset_definitions.iter().collect::<Vec<_>>();
-    assets.sort_by(|left, right| left.asset_id.cmp(&right.asset_id));
-    append_canonical_usize(bytes, "ledger.asset_count", assets.len());
-    for asset in assets {
-        append_asset_definition(bytes, "ledger.asset", asset);
-    }
+    append_canonical_usize(bytes, "ledger.asset_count", ledger.asset_definitions.len());
+    for_each_sorted(
+        &ledger.asset_definitions,
+        |left, right| left.asset_id.cmp(&right.asset_id),
+        |asset| append_asset_definition(bytes, "ledger.asset", asset),
+    );
 
-    let mut trustlines = ledger.trustlines.iter().collect::<Vec<_>>();
-    trustlines.sort_by(|left, right| left.trustline_id.cmp(&right.trustline_id));
-    append_canonical_usize(bytes, "ledger.trustline_count", trustlines.len());
-    for trustline in trustlines {
-        append_trustline(bytes, "ledger.trustline", trustline);
-    }
+    append_canonical_usize(bytes, "ledger.trustline_count", ledger.trustlines.len());
+    for_each_sorted(
+        &ledger.trustlines,
+        |left, right| left.trustline_id.cmp(&right.trustline_id),
+        |trustline| append_trustline(bytes, "ledger.trustline", trustline),
+    );
 
-    let mut escrows = ledger.escrows.iter().collect::<Vec<_>>();
-    escrows.sort_by(|left, right| left.escrow_id.cmp(&right.escrow_id));
-    append_canonical_usize(bytes, "ledger.escrow_count", escrows.len());
-    for escrow in escrows {
-        append_escrow(bytes, "ledger.escrow", escrow);
-    }
+    append_canonical_usize(bytes, "ledger.escrow_count", ledger.escrows.len());
+    for_each_sorted(
+        &ledger.escrows,
+        |left, right| left.escrow_id.cmp(&right.escrow_id),
+        |escrow| append_escrow(bytes, "ledger.escrow", escrow),
+    );
 
-    let mut nfts = ledger.nfts.iter().collect::<Vec<_>>();
-    nfts.sort_by(|left, right| left.nft_id.cmp(&right.nft_id));
-    append_canonical_usize(bytes, "ledger.nft_count", nfts.len());
-    for nft in nfts {
-        append_nft(bytes, "ledger.nft", nft);
-    }
+    append_canonical_usize(bytes, "ledger.nft_count", ledger.nfts.len());
+    for_each_sorted(
+        &ledger.nfts,
+        |left, right| left.nft_id.cmp(&right.nft_id),
+        |nft| append_nft(bytes, "ledger.nft", nft),
+    );
 
-    let mut offers = ledger.offers.iter().collect::<Vec<_>>();
-    offers.sort_by(|left, right| left.offer_id.cmp(&right.offer_id));
-    append_canonical_usize(bytes, "ledger.offer_count", offers.len());
-    for offer in offers {
-        append_offer(bytes, "ledger.offer", offer);
-    }
+    append_canonical_usize(bytes, "ledger.offer_count", ledger.offers.len());
+    for_each_sorted(
+        &ledger.offers,
+        |left, right| left.offer_id.cmp(&right.offer_id),
+        |offer| append_offer(bytes, "ledger.offer", offer),
+    );
 
-    let mut nav_assets = ledger.nav_assets.iter().collect::<Vec<_>>();
-    nav_assets.sort_by(|left, right| left.asset_id.cmp(&right.asset_id));
-    append_canonical_usize(bytes, "ledger.nav_asset_count", nav_assets.len());
-    for nav_asset in nav_assets {
-        append_nav_tracked_asset(bytes, "ledger.nav_asset", nav_asset);
-    }
+    append_canonical_usize(bytes, "ledger.nav_asset_count", ledger.nav_assets.len());
+    for_each_sorted(
+        &ledger.nav_assets,
+        |left, right| left.asset_id.cmp(&right.asset_id),
+        |nav_asset| {
+            append_nav_tracked_asset(bytes, "ledger.nav_asset", nav_asset);
+            if let Some(id) = &nav_asset.active_cutoff_snapshot_id {
+                append_canonical_str(bytes, "ledger.nav_asset.active_cutoff_snapshot_id", id);
+                append_canonical_u64(
+                    bytes,
+                    "ledger.nav_asset.finalized_at_height",
+                    nav_asset.finalized_at_height,
+                );
+            }
+        },
+    );
 
     let mut nav_reserve_packets = ledger.nav_reserve_packets.iter().collect::<Vec<_>>();
     nav_reserve_packets.sort_by(|left, right| left.packet_id.cmp(&right.packet_id));
@@ -1356,8 +1974,35 @@ pub(super) fn append_ledger_state(
             packet,
             commit_complete_nav_state,
         );
+        if let Some(id) = &packet.cutoff_snapshot_id {
+            append_canonical_str(bytes, "ledger.nav_reserve_packet.cutoff_snapshot_id", id);
+        }
     }
 
+    for (id, record) in ledger.nav_cutoff.iter() {
+        append_canonical_str(bytes, "ledger.nav_cutoff.packet_id", id);
+        append_canonical_bytes_commitment(
+            bytes,
+            "ledger.nav_cutoff",
+            &serde_json::to_vec(record).expect("NAV snapshot"),
+        );
+    }
+    for (height, view) in ledger.nav_ancestors.iter() {
+        append_canonical_str(bytes, "ledger.nav_cutoff.height", height);
+        append_canonical_bytes_commitment(
+            bytes,
+            "ledger.nav_cutoff.ancestor",
+            &serde_json::to_vec(view).expect("NAV ancestor"),
+        );
+    }
+    for (asset, state) in ledger.nav_flow.iter() {
+        append_canonical_str(bytes, "ledger.nav_flow.asset_id", asset);
+        append_canonical_bytes_commitment(
+            bytes,
+            "ledger.nav_flow",
+            &serde_json::to_vec(state).expect("NAV counters"),
+        );
+    }
     let mut nav_redemptions = ledger.nav_redemptions.iter().collect::<Vec<_>>();
     nav_redemptions.sort_by(|left, right| left.redemption_id.cmp(&right.redemption_id));
     append_canonical_usize(bytes, "ledger.nav_redemption_count", nav_redemptions.len());
@@ -1590,6 +2235,8 @@ pub(super) fn append_ledger_state(
         }
     }
 
+    // Commit only the historical rows. The refund indexes and block-end
+    // change points are derived from these and never enter the preimage.
     if commit_complete_nav_state && !ledger.pftl_uniswap_receipts.is_empty() {
         let mut pftl_uniswap_receipts = ledger.pftl_uniswap_receipts.iter().collect::<Vec<_>>();
         pftl_uniswap_receipts.sort_by(|left, right| left.receipt_hash.cmp(&right.receipt_hash));
@@ -1672,7 +2319,7 @@ pub(super) fn append_ledger_state(
         )?;
     }
 
-    if let Some(route) = &ledger.solana_route {
+    if let Some(route) = ledger.solana_route.as_ref() {
         append_canonical_bytes_commitment(
             bytes,
             "ledger.solana_route.v1",
@@ -1963,6 +2610,10 @@ pub(super) fn append_ledger_state(
 // build until its state-root commitment and regression are added here.
 fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
     let LedgerState {
+        everyday_retirement_height: _,
+        account_parameters: _,
+        everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions: _,
         trustlines: _,
@@ -1975,6 +2626,9 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
         revoked_fast_lane_holder_permits: _,
         offers: _,
         nav_assets: _,
+        nav_cutoff: _,
+        nav_flow: _,
+        nav_ancestors: _,
         nav_reserve_packets: _,
         nav_redemptions: _,
         nav_proof_profiles: _,
@@ -1999,6 +2653,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
         fastpay_recovery_committees: _,
         fastpay_recovery_reveals: _,
         fastpay_version_fences: _,
+        fastpay_mint_version: _,
         fast_lane_reserves: _,
         fast_lane_deposit_receipts: _,
         redeemed_fast_lane_exit_claims: _,
@@ -2024,17 +2679,26 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 // reviewed. Nested canonical encoders retain their own field-level tests.
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
+        shielded_funding: _, // Pinned by genesis_hash.
+        account_window_blocks: _,
+        account_verification_units: _,
+        account_governance: _,
+        root_account_hash: _, // Committed by genesis_hash.
+        validator_profile: _, // Keys and registration witnesses are committed by genesis_hash.
         chain_id: _,
         protocol_version: _,
         validator_count: _,
         native_supply_atoms: _,
         replicated_state_v2_activation_height: _,
         ordered_history_v2_activation_height: _,
+        ledger_engine_activation_height: _,
+        ledger_engine_row_version: _,
         bridge_verification_activation_height: _,
         orchard_aware_bridge_claim_activation_height: _,
         pfusdc_source_series_activation_height: _,
         atomic_swap_activation_height: _,
         consensus_v2_activation_height: _,
+        compact_vote_activation_height: _,
         // Committed through the genesis hash; the live records are ledger state.
         external_lanes: _,
         external_lane_export_root_activation_height: _,
@@ -2045,8 +2709,28 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         governance_bft_quorum_v1_activation_height: _,
         // Committed through the genesis hash; an execution gate only.
         fastpay_recovery_v2_activation_height: _,
+        fee_schedule_v1_activation_height: _,
+        fastpay_pruning_v1_activation_height: _,
+        escrow_security_v2_activation_height: _,
+        solana_epoch_history_bounds_v1_activation_height: _,
+        navcoin_valuation_scale_v1_activation_height: _,
+        bridge_quorum_policy_v2_activation_height: _,
+        bridge_cancel_v2_activation_height: _,
+        navcoin_overlay_guardrails_v1_activation_height: _,
+        inbound_proof_height: _,
+        inbound_bootstrap: _,
+        nav_authentication_height: _,
+        nav_reserve_routes: _, // Committed by genesis_hash.
+        // Committed through the genesis hash; an execution gate only.
+        fastpay_compact_recovery_activation_height: _,
+        fastpay_require_input_commitment: _,
         // Committed through the genesis hash; an execution gate only.
         orchard_ingress_binding_v1_activation_height: _,
+        asset_orchard_sound_circuits_v1_activation_height: _,
+        orchard_resource_limits_v1: _,
+        dex_fill_budget_v1_activation_height: _,
+        // Committed through the genesis hash; an execution gate only.
+        orchard_deposit_binding_v1_activation_height: _,
         // Committed through the genesis hash.
         heartbeat_block_activation_height: _,
         // Committed through the genesis hash; it changes block headers only.
@@ -2057,6 +2741,12 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
 
 fn assert_governance_state_commitment_inventory_complete(governance: &GovernanceState) {
     let GovernanceState {
+        everyday_retirement_height: _,
+        account_parameters: _,
+        scheduled_lane_control: _,
+        account_governance_nonce: _,
+        account_governance_roster: _,
+        scheduled_account_roster: _,
         active_validator_count: _,
         active_validators: _,
         crypto_policy_version: _,
@@ -2065,6 +2755,10 @@ fn assert_governance_state_commitment_inventory_complete(governance: &Governance
         orchard_pool_paused: _,
         atomic_swap_paused: _,
         validator_registry_updates: _,
+        validator_changes: _,
+        profile_governance_nonce: _,
+        policy_cutover: _,
+        decision_history_v1: _,
         cobalt_authority_transitions: _,
         amendment_activation_records: _,
         amendment_supersession_records: _,
@@ -2098,7 +2792,7 @@ fn assert_bridge_state_commitment_inventory_complete(bridge: &BridgeState) {
 }
 
 fn append_sorted_canonical_commitments<E: std::fmt::Debug>(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     label: &str,
     values: impl IntoIterator<Item = Result<Vec<u8>, E>>,
 ) -> io::Result<()> {
@@ -2110,7 +2804,7 @@ fn append_sorted_canonical_commitments<E: std::fmt::Debug>(
 }
 
 fn append_sorted_raw_commitments(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     label: &str,
     values: impl IntoIterator<Item = Vec<u8>>,
 ) -> io::Result<()> {
@@ -2123,7 +2817,7 @@ fn append_sorted_raw_commitments(
     Ok(())
 }
 
-pub(super) fn append_shielded_state(bytes: &mut Vec<u8>, shielded: &ShieldedState) {
+pub(super) fn append_shielded_state(bytes: &mut impl CanonicalSink, shielded: &ShieldedState) {
     assert_shielded_state_commitment_inventory_complete(shielded);
     if let Some(pool) = &shielded.pq_pool_v1 {
         use postfiat_types::pq_payment::{PqAsset, PqEpoch, PqHead};
@@ -2187,25 +2881,27 @@ pub(super) fn append_shielded_state(bytes: &mut Vec<u8>, shielded: &ShieldedStat
         "shielded.next_note_position",
         shielded.next_note_position,
     );
-    let mut notes = shielded.notes.iter().collect::<Vec<_>>();
-    notes.sort_by(|left, right| {
-        left.position
-            .cmp(&right.position)
-            .then(left.note_id.cmp(&right.note_id))
-    });
-    append_canonical_usize(bytes, "shielded.note_count", notes.len());
-    for note in notes {
-        append_shielded_note(bytes, "shielded.note", note);
-    }
-    let mut nullifiers = shielded.nullifiers.clone();
-    nullifiers.sort();
-    append_string_list(bytes, "shielded.nullifier", &nullifiers);
-    let mut events = shielded.turnstile_events.iter().collect::<Vec<_>>();
-    events.sort_by(|left, right| left.event_id.cmp(&right.event_id));
-    append_canonical_usize(bytes, "shielded.turnstile_event_count", events.len());
-    for event in events {
-        append_turnstile_event(bytes, "shielded.turnstile_event", event);
-    }
+    append_canonical_usize(bytes, "shielded.note_count", shielded.notes.len());
+    for_each_sorted(
+        &shielded.notes,
+        |a, b| {
+            a.position
+                .cmp(&b.position)
+                .then_with(|| a.note_id.cmp(&b.note_id))
+        },
+        |note| append_shielded_note(bytes, "shielded.note", note),
+    );
+    append_sorted_strings(bytes, "shielded.nullifier", &shielded.nullifiers);
+    append_canonical_usize(
+        bytes,
+        "shielded.turnstile_event_count",
+        shielded.turnstile_events.len(),
+    );
+    for_each_sorted(
+        &shielded.turnstile_events,
+        |a, b| a.event_id.cmp(&b.event_id),
+        |event| append_turnstile_event(bytes, "shielded.turnstile_event", event),
+    );
     append_canonical_bool(
         bytes,
         "shielded.orchard.present",
@@ -2216,24 +2912,22 @@ pub(super) fn append_shielded_state(bytes: &mut Vec<u8>, shielded: &ShieldedStat
     }
 }
 
-pub(super) fn append_bridge_state(bytes: &mut Vec<u8>, bridge: &BridgeState) {
+pub(super) fn append_bridge_state(bytes: &mut impl CanonicalSink, bridge: &BridgeState) {
     assert_bridge_state_commitment_inventory_complete(bridge);
-    let mut domains = bridge.domains.iter().collect::<Vec<_>>();
-    domains.sort_by(|left, right| left.domain_id.cmp(&right.domain_id));
-    append_canonical_usize(bytes, "bridge.domain_count", domains.len());
-    for domain in domains {
-        append_bridge_domain(bytes, "bridge.domain", domain);
-    }
+    append_canonical_usize(bytes, "bridge.domain_count", bridge.domains.len());
+    for_each_sorted(
+        &bridge.domains,
+        |left, right| left.domain_id.cmp(&right.domain_id),
+        |domain| append_bridge_domain(bytes, "bridge.domain", domain),
+    );
     append_canonical_usize(bytes, "bridge.transfer_count", bridge.transfers.len());
     for transfer in &bridge.transfers {
         append_bridge_transfer(bytes, "bridge.transfer", transfer);
     }
-    let mut replay_cache = bridge.replay_cache.clone();
-    replay_cache.sort();
-    append_string_list(bytes, "bridge.replay_cache", &replay_cache);
+    append_sorted_strings(bytes, "bridge.replay_cache", &bridge.replay_cache);
 }
 
-pub(super) fn append_account(bytes: &mut Vec<u8>, prefix: &str, account: &Account) {
+pub(super) fn append_account(bytes: &mut impl CanonicalSink, prefix: &str, account: &Account) {
     append_canonical_str(bytes, &format!("{prefix}.address"), &account.address);
     append_canonical_u64(bytes, &format!("{prefix}.balance"), account.balance);
     append_canonical_u64(bytes, &format!("{prefix}.sequence"), account.sequence);
@@ -2245,12 +2939,64 @@ pub(super) fn append_account(bytes: &mut Vec<u8>, prefix: &str, account: &Accoun
     // Flags are committed only when nonzero, so every account that never ran
     // `account_set` (all accounts before require-memo activation) encodes
     // byte-for-byte as before and historical state roots are unchanged.
+    if let Some(authority) = &account.root_authority {
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.root_public_key_hex"),
+            &authority.root_public_key_hex,
+        );
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.everyday_scheme"),
+            &authority.everyday_scheme,
+        );
+        append_canonical_u64(bytes, &format!("{prefix}.key_epoch"), authority.epoch);
+        if let Some(seq) = authority.root_sequence {
+            append_canonical_u64(bytes, "account.root_sequence", seq);
+        }
+        if let Some(limit) = authority.spending.limit {
+            append_canonical_u64(bytes, "account.spending.limit", limit);
+        }
+        if authority.spending.window != 0 || authority.spending.used != 0 {
+            append_canonical_u64(bytes, "account.spending.window", authority.spending.window);
+            append_canonical_u128(bytes, "account.spending.used", authority.spending.used);
+        }
+        append_canonical_usize(bytes, "account.epoch_count", authority.epochs.len());
+        for row in &authority.epochs {
+            append_canonical_u64(bytes, "account.epoch", row.epoch);
+            append_canonical_str(bytes, "account.epoch.scheme", &row.everyday_scheme);
+            append_canonical_str(bytes, "account.epoch.key", &row.public_key_hex);
+            if let Some(root) = &row.rotated_root {
+                append_canonical_str(bytes, "account.epoch.rotated_root", root);
+            }
+            append_canonical_bool(bytes, "account.epoch.guard", row.guard);
+            append_canonical_u64(bytes, "account.epoch.from", row.active_from_height);
+            append_canonical_bool(
+                bytes,
+                "account.epoch.closed",
+                row.superseded_at_height.is_some(),
+            );
+            if let Some(end) = row.superseded_at_height {
+                append_canonical_u64(bytes, "account.epoch.end", end);
+            }
+        }
+        append_canonical_bool(bytes, &format!("{prefix}.free_edit"), authority.free_edit);
+        append_canonical_u64(
+            bytes,
+            &format!("{prefix}.protection_fees"),
+            authority.protection_fees,
+        );
+    }
     if account.flags != 0 {
         append_canonical_u32(bytes, &format!("{prefix}.flags"), account.flags);
     }
 }
 
-pub(super) fn append_asset_definition(bytes: &mut Vec<u8>, prefix: &str, asset: &AssetDefinition) {
+pub(super) fn append_asset_definition(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    asset: &AssetDefinition,
+) {
     append_canonical_str(bytes, &format!("{prefix}.asset_id"), &asset.asset_id);
     // Historical ordinary assets retain byte-identical commitment preimages.
     // Source-series assets add both immutable identity links.
@@ -2298,7 +3044,11 @@ pub(super) fn append_asset_definition(bytes: &mut Vec<u8>, prefix: &str, asset: 
     );
 }
 
-pub(super) fn append_trustline(bytes: &mut Vec<u8>, prefix: &str, trustline: &TrustLine) {
+pub(super) fn append_trustline(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    trustline: &TrustLine,
+) {
     append_canonical_str(
         bytes,
         &format!("{prefix}.trustline_id"),
@@ -2318,7 +3068,26 @@ pub(super) fn append_trustline(bytes: &mut Vec<u8>, prefix: &str, trustline: &Tr
     );
 }
 
-pub(super) fn append_escrow(bytes: &mut Vec<u8>, prefix: &str, escrow: &Escrow) {
+fn append_creation_intent(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    intent: Option<&postfiat_types::root_accounts::AccountIntent>,
+) {
+    if let Some(intent) = intent {
+        append_canonical_u8(
+            bytes,
+            &format!("{prefix}.creation_hash"),
+            match intent.chain_hash {
+                postfiat_types::root_accounts::ChainHash::Sha3_384 => 1,
+                postfiat_types::root_accounts::ChainHash::Sha384 => 2,
+            },
+        );
+        append_canonical_str(bytes, &format!("{prefix}.creation_intent"), &intent.id);
+    }
+}
+
+pub(super) fn append_escrow(bytes: &mut impl CanonicalSink, prefix: &str, escrow: &Escrow) {
+    append_creation_intent(bytes, prefix, escrow.creation_intent.as_ref());
     append_canonical_str(bytes, &format!("{prefix}.escrow_id"), &escrow.escrow_id);
     append_canonical_str(bytes, &format!("{prefix}.owner"), &escrow.owner);
     append_canonical_u64(
@@ -2349,7 +3118,7 @@ pub(super) fn append_escrow(bytes: &mut Vec<u8>, prefix: &str, escrow: &Escrow) 
     );
 }
 
-pub(super) fn append_nft(bytes: &mut Vec<u8>, prefix: &str, nft: &NftDefinition) {
+pub(super) fn append_nft(bytes: &mut impl CanonicalSink, prefix: &str, nft: &NftDefinition) {
     append_canonical_str(bytes, &format!("{prefix}.nft_id"), &nft.nft_id);
     append_canonical_str(bytes, &format!("{prefix}.issuer"), &nft.issuer);
     append_canonical_str(
@@ -2377,9 +3146,47 @@ pub(super) fn append_nft(bytes: &mut Vec<u8>, prefix: &str, nft: &NftDefinition)
         nft.issuer_transfer_fee,
     );
     append_canonical_bool(bytes, &format!("{prefix}.burned"), nft.burned);
+    if !nft.offers.is_empty() {
+        append_canonical_usize(bytes, &format!("{prefix}.offer_count"), nft.offers.len());
+        for offer in &nft.offers {
+            append_canonical_str(bytes, &format!("{prefix}.offer.id"), &offer.id);
+            append_canonical_str(bytes, &format!("{prefix}.offer.maker"), &offer.maker);
+            append_canonical_bool(bytes, &format!("{prefix}.offer.sell"), offer.sell);
+            append_canonical_u64(bytes, &format!("{prefix}.offer.price"), offer.price);
+            append_canonical_u64(bytes, &format!("{prefix}.offer.expires"), offer.expires);
+        }
+    }
 }
 
-pub(super) fn append_offer(bytes: &mut Vec<u8>, prefix: &str, offer: &Offer) {
+#[test]
+fn nft_offer_commitment_binds_price_and_removal() {
+    let mut nft: NftDefinition = serde_json::from_value(serde_json::json!({
+        "nft_id":"a","issuer":"b","owner":"b","collection_id":"c","serial":1,"metadata_hash":"d"
+    }))
+    .unwrap();
+    let digest = |n: &NftDefinition| {
+        let mut sink = StreamingCanonicalHasher::new("test");
+        append_nft(&mut sink, "nft", n);
+        sink.finish()
+    };
+    let empty = digest(&nft);
+    nft.offers.push(postfiat_types::NftOffer {
+        id: "id".into(),
+        maker: "b".into(),
+        sell: true,
+        price: 3,
+        expires: 20,
+    });
+    let listed = digest(&nft);
+    assert_ne!(empty, listed);
+    nft.offers[0].price += 1;
+    assert_ne!(digest(&nft), listed);
+    nft.offers.clear();
+    assert_eq!(digest(&nft), empty);
+}
+
+pub(super) fn append_offer(bytes: &mut impl CanonicalSink, prefix: &str, offer: &Offer) {
+    append_creation_intent(bytes, prefix, offer.creation_intent.as_ref());
     append_canonical_str(bytes, &format!("{prefix}.offer_id"), &offer.offer_id);
     append_canonical_str(bytes, &format!("{prefix}.owner"), &offer.owner);
     append_canonical_u64(
@@ -2432,7 +3239,7 @@ pub(super) fn append_offer(bytes: &mut Vec<u8>, prefix: &str, offer: &Offer) {
 }
 
 pub(super) fn append_nav_tracked_asset(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     nav_asset: &NavTrackedAsset,
 ) {
@@ -2487,7 +3294,7 @@ pub(super) fn append_nav_tracked_asset(
 }
 
 pub(super) fn append_nav_reserve_packet(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     packet: &NavReservePacket,
     commit_complete_nav_state: bool,
@@ -2545,12 +3352,10 @@ pub(super) fn append_nav_reserve_packet(
         );
     }
     if !packet.reserve_accounts.is_empty() {
-        let mut reserve_accounts = packet.reserve_accounts.clone();
-        reserve_accounts.sort();
-        append_string_list(
+        append_sorted_strings(
             bytes,
             &format!("{prefix}.reserve_account"),
-            &reserve_accounts,
+            &packet.reserve_accounts,
         );
     }
     if !packet.challenger.is_empty() {
@@ -2673,7 +3478,7 @@ pub(super) fn append_nav_reserve_packet(
 }
 
 pub(super) fn append_nav_reserve_attestation(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     attestation: &NavReserveAttestation,
 ) {
@@ -2694,7 +3499,7 @@ pub(super) fn append_nav_reserve_attestation(
 }
 
 pub(super) fn append_nav_proof_profile(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     profile: &NavProofProfile,
     commit_sp1_fields: bool,
@@ -2821,7 +3626,11 @@ pub(super) fn append_nav_proof_profile(
     }
 }
 
-pub(super) fn append_nav_attestor(bytes: &mut Vec<u8>, prefix: &str, attestor: &NavAttestor) {
+pub(super) fn append_nav_attestor(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    attestor: &NavAttestor,
+) {
     append_canonical_str(bytes, &format!("{prefix}.address"), &attestor.address);
     append_canonical_str(bytes, &format!("{prefix}.domain"), &attestor.domain);
     append_canonical_u64(bytes, &format!("{prefix}.bond"), attestor.bond);
@@ -2833,7 +3642,7 @@ pub(super) fn append_nav_attestor(bytes: &mut Vec<u8>, prefix: &str, attestor: &
 }
 
 pub(super) fn append_market_ops_policy(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     policy: &MarketOpsPolicyRegistration,
 ) {
@@ -2879,7 +3688,11 @@ pub(super) fn append_market_ops_policy(
     );
 }
 
-pub(super) fn append_fx_fix_packet(bytes: &mut Vec<u8>, prefix: &str, packet: &FxFixPacketV1) {
+pub(super) fn append_fx_fix_packet(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    packet: &FxFixPacketV1,
+) {
     append_canonical_u32(
         bytes,
         &format!("{prefix}.version"),
@@ -2967,7 +3780,11 @@ pub(super) fn append_fx_fix_packet(bytes: &mut Vec<u8>, prefix: &str, packet: &F
     append_canonical_str(bytes, &format!("{prefix}.packet_hash"), &packet.packet_hash);
 }
 
-pub(super) fn append_fx_fix_state(bytes: &mut Vec<u8>, prefix: &str, state: &FxFixStateV1) {
+pub(super) fn append_fx_fix_state(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    state: &FxFixStateV1,
+) {
     append_fx_fix_packet(bytes, &format!("{prefix}.packet"), &state.packet);
     append_canonical_bool(bytes, &format!("{prefix}.paused"), state.paused);
     append_canonical_u32(bytes, &format!("{prefix}.fill_count"), state.fill_count);
@@ -2984,7 +3801,7 @@ pub(super) fn append_fx_fix_state(bytes: &mut Vec<u8>, prefix: &str, state: &FxF
 }
 
 pub(super) fn append_fx_fix_reservation(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     reservation: &FxFixReservationV1,
 ) {
@@ -3043,7 +3860,7 @@ pub(super) fn append_fx_fix_reservation(
 }
 
 pub(super) fn append_finalized_market_ops_envelope(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &FinalizedMarketOpsEnvelope,
 ) {
@@ -3071,7 +3888,7 @@ pub(super) fn append_finalized_market_ops_envelope(
 }
 
 pub(super) fn append_vault_bridge_receipt(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     receipt: &VaultBridgeReceipt,
 ) {
@@ -3164,7 +3981,7 @@ pub(super) fn append_vault_bridge_receipt(
 }
 
 pub(super) fn append_vault_bridge_deposit_evidence(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     evidence: &VaultBridgeDepositEvidence,
 ) {
@@ -3207,7 +4024,7 @@ pub(super) fn append_vault_bridge_deposit_evidence(
 }
 
 pub(super) fn append_vault_bridge_deposit_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &VaultBridgeDepositRecord,
     legacy_vault_bridge_deposit_attestation_fields: bool,
@@ -3294,7 +4111,7 @@ pub(super) fn append_vault_bridge_deposit_record(
 }
 
 pub(super) fn append_vault_bridge_deposit_attestation(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     attestation: &VaultBridgeDepositAttestation,
     legacy_vault_bridge_deposit_attestation_fields: bool,
@@ -3328,7 +4145,7 @@ pub(super) fn append_vault_bridge_deposit_attestation(
 }
 
 pub(super) fn append_vault_bridge_deposit_observation(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     observation: &VaultBridgeDepositObservation,
 ) {
@@ -3383,7 +4200,7 @@ pub(super) fn append_vault_bridge_deposit_observation(
 }
 
 pub(super) fn append_vault_bridge_bucket(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     bucket: &VaultBridgeBucketState,
 ) {
@@ -3444,7 +4261,7 @@ pub(super) fn append_vault_bridge_bucket(
 }
 
 pub(super) fn append_vault_bridge_allocation(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     allocation: &VaultBridgeAllocation,
 ) {
@@ -3481,14 +4298,27 @@ pub(super) fn append_vault_bridge_allocation(
         &format!("{prefix}.retired_at_height"),
         allocation.retired_at_height,
     );
+    if allocation.last_release_height != 0 {
+        append_canonical_u64(
+            bytes,
+            &format!("{prefix}.released_atoms"),
+            allocation.released_atoms,
+        );
+        append_canonical_u64(
+            bytes,
+            &format!("{prefix}.last_release_height"),
+            allocation.last_release_height,
+        );
+    }
 }
 
 pub(super) fn append_vault_bridge_redemption(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     redemption: &VaultBridgeRedemption,
     legacy_domainless_withdrawal_packet: bool,
 ) {
+    append_creation_intent(bytes, prefix, redemption.creation_intent.as_ref());
     append_canonical_str(
         bytes,
         &format!("{prefix}.redemption_id"),
@@ -3593,7 +4423,7 @@ pub(super) fn append_vault_bridge_redemption(
 }
 
 pub(super) fn append_vault_bridge_withdrawal_execution_attestation(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     attestation: &VaultBridgeWithdrawalExecutionAttestation,
 ) {
@@ -3616,7 +4446,7 @@ pub(super) fn append_vault_bridge_withdrawal_execution_attestation(
 }
 
 pub(super) fn append_vault_bridge_withdrawal_execution_observation(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     observation: &VaultBridgeWithdrawalExecutionObservation,
 ) {
@@ -3676,7 +4506,7 @@ pub(super) fn append_vault_bridge_withdrawal_execution_observation(
 }
 
 pub(super) fn append_vault_bridge_withdrawal_packet(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     packet: &VaultBridgeWithdrawalPacket,
     legacy_domainless: bool,
@@ -3747,7 +4577,7 @@ pub(super) fn append_vault_bridge_withdrawal_packet(
 mod b23_facility_commitment_tests;
 
 pub(super) fn append_pftl_uniswap_route(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     route: &PftlUniswapConsensusRouteState,
 ) {
@@ -4122,7 +4952,7 @@ pub(super) fn append_pftl_uniswap_route(
 }
 
 pub(super) fn append_pftl_uniswap_export_packet(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     packet: &PftlUniswapConsensusExportPacket,
 ) {
@@ -4188,7 +5018,7 @@ pub(super) fn append_pftl_uniswap_export_packet(
 }
 
 pub(super) fn append_pftl_uniswap_return_import(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     import: &PftlUniswapConsensusReturnImport,
 ) {
@@ -4247,7 +5077,7 @@ pub(super) fn append_pftl_uniswap_return_import(
 }
 
 pub(super) fn append_pftl_uniswap_receipt(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     receipt: &PftlUniswapConsensusReceipt,
 ) {
@@ -4417,7 +5247,7 @@ pub(super) fn legacy_domainless_vault_bridge_withdrawal_packet_evm_digest(
 }
 
 pub(super) fn append_market_ops_envelope(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     envelope: &MarketOpsEnvelope,
 ) {
@@ -4572,7 +5402,7 @@ pub(super) fn append_market_ops_envelope(
 }
 
 pub(super) fn append_market_ops_policy_inputs(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     inputs: &MarketOpsPolicyInputs,
 ) {
@@ -4674,7 +5504,7 @@ pub(super) fn append_market_ops_policy_inputs(
     );
 }
 
-pub(super) fn append_u128_list(bytes: &mut Vec<u8>, prefix: &str, values: &[u128]) {
+pub(super) fn append_u128_list(bytes: &mut impl CanonicalSink, prefix: &str, values: &[u128]) {
     append_canonical_usize(bytes, &format!("{prefix}.count"), values.len());
     for (index, value) in values.iter().enumerate() {
         append_canonical_u128(bytes, &format!("{prefix}.{index}"), *value);
@@ -4682,7 +5512,7 @@ pub(super) fn append_u128_list(bytes: &mut Vec<u8>, prefix: &str, values: &[u128
 }
 
 pub(super) fn append_market_ops_observations(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     observations: &[MarketOpsVenueObservation],
 ) {
@@ -4706,7 +5536,11 @@ pub(super) fn append_market_ops_observations(
     }
 }
 
-pub(super) fn append_owned_object(bytes: &mut Vec<u8>, prefix: &str, object: &OwnedObject) {
+pub(super) fn append_owned_object(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    object: &OwnedObject,
+) {
     append_canonical_str(bytes, &format!("{prefix}.id"), &object.id);
     append_canonical_u64(bytes, &format!("{prefix}.version"), object.version);
     append_canonical_str(
@@ -4714,11 +5548,19 @@ pub(super) fn append_owned_object(bytes: &mut Vec<u8>, prefix: &str, object: &Ow
         &format!("{prefix}.owner_pubkey_hex"),
         &object.owner_pubkey_hex,
     );
+    if let Some(address) = &object.owner_address {
+        append_canonical_str(bytes, &format!("{prefix}.owner_address"), address);
+    }
     append_canonical_u64(bytes, &format!("{prefix}.value"), object.value);
     append_canonical_str(bytes, &format!("{prefix}.asset"), &object.asset);
 }
 
-pub(super) fn append_nav_redemption(bytes: &mut Vec<u8>, prefix: &str, redemption: &NavRedemption) {
+pub(super) fn append_nav_redemption(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    redemption: &NavRedemption,
+) {
+    append_creation_intent(bytes, prefix, redemption.creation_intent.as_ref());
     append_canonical_str(
         bytes,
         &format!("{prefix}.redemption_id"),
@@ -4752,7 +5594,11 @@ pub(super) fn append_nav_redemption(bytes: &mut Vec<u8>, prefix: &str, redemptio
     append_canonical_str(bytes, &format!("{prefix}.state"), &redemption.state);
 }
 
-pub(super) fn append_shielded_note(bytes: &mut Vec<u8>, prefix: &str, note: &ShieldedNote) {
+pub(super) fn append_shielded_note(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    note: &ShieldedNote,
+) {
     append_canonical_str(bytes, &format!("{prefix}.note_id"), &note.note_id);
     append_canonical_str(bytes, &format!("{prefix}.commitment"), &note.commitment);
     append_canonical_u64(bytes, &format!("{prefix}.position"), note.position);
@@ -4764,7 +5610,11 @@ pub(super) fn append_shielded_note(bytes: &mut Vec<u8>, prefix: &str, note: &Shi
     append_canonical_str(bytes, &format!("{prefix}.created_by"), &note.created_by);
 }
 
-pub(super) fn append_turnstile_event(bytes: &mut Vec<u8>, prefix: &str, event: &TurnstileEvent) {
+pub(super) fn append_turnstile_event(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    event: &TurnstileEvent,
+) {
     append_canonical_str(bytes, &format!("{prefix}.event_id"), &event.event_id);
     append_canonical_str(bytes, &format!("{prefix}.kind"), &event.kind);
     append_canonical_str(bytes, &format!("{prefix}.owner"), &event.owner);
@@ -4776,14 +5626,12 @@ pub(super) fn append_turnstile_event(bytes: &mut Vec<u8>, prefix: &str, event: &
 }
 
 pub(super) fn append_orchard_pool_state(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     orchard: &OrchardPoolState,
 ) {
     append_canonical_str(bytes, &format!("{prefix}.pool_id"), &orchard.pool_id);
-    let mut nullifiers = orchard.nullifiers.clone();
-    nullifiers.sort();
-    append_string_list(bytes, &format!("{prefix}.nullifier"), &nullifiers);
+    append_sorted_strings(bytes, &format!("{prefix}.nullifier"), &orchard.nullifiers);
     append_string_list(
         bytes,
         &format!("{prefix}.output_commitment"),
@@ -4876,7 +5724,7 @@ pub(super) fn append_orchard_pool_state(
 }
 
 pub(super) fn append_orchard_root_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &OrchardRootRecord,
 ) {
@@ -4889,7 +5737,7 @@ pub(super) fn append_orchard_root_record(
 }
 
 pub(super) fn append_orchard_encrypted_output(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     output: &OrchardEncryptedOutputRecord,
 ) {
@@ -4913,7 +5761,7 @@ pub(super) fn append_orchard_encrypted_output(
 }
 
 pub(super) fn append_orchard_asset_commitment_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &OrchardAssetCommitmentRecord,
 ) {
@@ -4935,7 +5783,7 @@ pub(super) fn append_orchard_asset_commitment_record(
 }
 
 pub(super) fn append_asset_orchard_encrypted_output_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &AssetOrchardEncryptedOutputRecord,
 ) {
@@ -4952,7 +5800,7 @@ pub(super) fn append_asset_orchard_encrypted_output_record(
 }
 
 pub(super) fn append_asset_orchard_asset_balance(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     balance: &AssetOrchardAssetBalance,
 ) {
@@ -4970,7 +5818,11 @@ pub(super) fn append_asset_orchard_asset_balance(
     append_canonical_u64(bytes, &format!("{prefix}.live_total"), balance.live_total);
 }
 
-pub(super) fn append_bridge_domain(bytes: &mut Vec<u8>, prefix: &str, domain: &BridgeDomain) {
+pub(super) fn append_bridge_domain(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    domain: &BridgeDomain,
+) {
     append_canonical_str(bytes, &format!("{prefix}.domain_id"), &domain.domain_id);
     append_canonical_str(bytes, &format!("{prefix}.name"), &domain.name);
     append_canonical_str(
@@ -5008,7 +5860,11 @@ pub(super) fn append_bridge_domain(bytes: &mut Vec<u8>, prefix: &str, domain: &B
     append_canonical_bool(bytes, &format!("{prefix}.paused"), domain.paused);
 }
 
-pub(super) fn append_bridge_transfer(bytes: &mut Vec<u8>, prefix: &str, transfer: &BridgeTransfer) {
+pub(super) fn append_bridge_transfer(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    transfer: &BridgeTransfer,
+) {
     append_canonical_str(
         bytes,
         &format!("{prefix}.transfer_id"),
@@ -5058,7 +5914,7 @@ pub(super) fn append_bridge_transfer(bytes: &mut Vec<u8>, prefix: &str, transfer
 }
 
 pub(super) fn append_bridge_witness_attestation(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     attestation: &BridgeWitnessAttestation,
 ) {
@@ -5096,14 +5952,18 @@ pub(super) fn append_bridge_witness_attestation(
     );
 }
 
-pub(super) fn append_string_list(bytes: &mut Vec<u8>, label: &str, values: &[String]) {
+pub(super) fn append_string_list(bytes: &mut impl CanonicalSink, label: &str, values: &[String]) {
     append_canonical_usize(bytes, &format!("{label}_count"), values.len());
     for value in values {
         append_canonical_str(bytes, label, value);
     }
 }
 
-pub(super) fn append_canonical_bytes_commitment(bytes: &mut Vec<u8>, label: &str, value: &[u8]) {
+pub(super) fn append_canonical_bytes_commitment(
+    bytes: &mut impl CanonicalSink,
+    label: &str,
+    value: &[u8],
+) {
     append_canonical_usize(bytes, &format!("{label}.len"), value.len());
     append_canonical_str(
         bytes,
@@ -5112,67 +5972,74 @@ pub(super) fn append_canonical_bytes_commitment(bytes: &mut Vec<u8>, label: &str
     );
 }
 
-pub(super) fn append_option_str(bytes: &mut Vec<u8>, label: &str, value: &Option<String>) {
+pub(super) fn append_option_str(
+    bytes: &mut impl CanonicalSink,
+    label: &str,
+    value: &Option<String>,
+) {
     append_canonical_bool(bytes, &format!("{label}.present"), value.is_some());
     if let Some(value) = value {
         append_canonical_str(bytes, label, value);
     }
 }
 
-pub(super) fn append_option_u64(bytes: &mut Vec<u8>, label: &str, value: Option<u64>) {
+pub(super) fn append_option_u64(bytes: &mut impl CanonicalSink, label: &str, value: Option<u64>) {
     append_canonical_bool(bytes, &format!("{label}.present"), value.is_some());
     if let Some(value) = value {
         append_canonical_u64(bytes, label, value);
     }
 }
 
-pub(super) fn append_canonical_str(bytes: &mut Vec<u8>, label: &str, value: &str) {
-    bytes.extend_from_slice(label.as_bytes());
-    bytes.push(b'=');
-    bytes.extend_from_slice(value.len().to_string().as_bytes());
-    bytes.push(b':');
-    bytes.extend_from_slice(value.as_bytes());
-    bytes.push(b'\n');
+pub(super) fn append_canonical_str(bytes: &mut impl CanonicalSink, label: &str, value: &str) {
+    bytes.write_bytes(label.as_bytes());
+    bytes.write_bytes(b"=");
+    bytes.decimal(value.len() as u128);
+    bytes.write_bytes(b":");
+    bytes.write_bytes(value.as_bytes());
+    bytes.write_bytes(b"\n");
 }
 
-pub(super) fn append_canonical_bool(bytes: &mut Vec<u8>, label: &str, value: bool) {
-    bytes.extend_from_slice(label.as_bytes());
-    bytes.push(b'=');
-    bytes.extend_from_slice(if value { b"true" } else { b"false" });
-    bytes.push(b'\n');
+pub(super) fn append_canonical_bool(bytes: &mut impl CanonicalSink, label: &str, value: bool) {
+    bytes.write_bytes(label.as_bytes());
+    bytes.write_bytes(b"=");
+    bytes.write_bytes(if value { b"true" } else { b"false" });
+    bytes.write_bytes(b"\n");
 }
 
-pub(super) fn append_canonical_u64(bytes: &mut Vec<u8>, label: &str, value: u64) {
-    bytes.extend_from_slice(label.as_bytes());
-    bytes.push(b'=');
-    bytes.extend_from_slice(value.to_string().as_bytes());
-    bytes.push(b'\n');
+pub(super) fn append_canonical_u64(bytes: &mut impl CanonicalSink, label: &str, value: u64) {
+    bytes.write_bytes(label.as_bytes());
+    bytes.write_bytes(b"=");
+    bytes.decimal(value as u128);
+    bytes.write_bytes(b"\n");
 }
 
-pub(super) fn append_canonical_u128(bytes: &mut Vec<u8>, label: &str, value: u128) {
-    bytes.extend_from_slice(label.as_bytes());
-    bytes.push(b'=');
-    bytes.extend_from_slice(value.to_string().as_bytes());
-    bytes.push(b'\n');
+pub(super) fn append_canonical_u128(bytes: &mut impl CanonicalSink, label: &str, value: u128) {
+    bytes.write_bytes(label.as_bytes());
+    bytes.write_bytes(b"=");
+    bytes.decimal(value);
+    bytes.write_bytes(b"\n");
 }
 
-pub(super) fn append_canonical_u32(bytes: &mut Vec<u8>, label: &str, value: u32) {
+pub(super) fn append_canonical_u32(bytes: &mut impl CanonicalSink, label: &str, value: u32) {
     append_canonical_u64(bytes, label, value as u64);
 }
 
-pub(super) fn append_canonical_u8(bytes: &mut Vec<u8>, label: &str, value: u8) {
+pub(super) fn append_canonical_u8(bytes: &mut impl CanonicalSink, label: &str, value: u8) {
     append_canonical_u64(bytes, label, value as u64);
 }
 
-pub(super) fn append_canonical_usize(bytes: &mut Vec<u8>, label: &str, value: usize) {
+pub(super) fn append_canonical_usize(bytes: &mut impl CanonicalSink, label: &str, value: usize) {
     append_canonical_u64(bytes, label, value as u64);
 }
 
-pub(super) fn append_canonical_i64(bytes: &mut Vec<u8>, label: &str, value: i64) {
-    bytes.extend_from_slice(label.as_bytes());
-    bytes.push(b'=');
-    bytes.extend_from_slice(value.to_string().as_bytes());
-    bytes.push(b'\n');
+pub(super) fn append_canonical_i64(bytes: &mut impl CanonicalSink, label: &str, value: i64) {
+    bytes.write_bytes(label.as_bytes());
+    bytes.write_bytes(b"=");
+    if value < 0 {
+        bytes.write_bytes(b"-");
+    }
+    bytes.decimal(value.unsigned_abs() as u128);
+    bytes.write_bytes(b"\n");
 }
 
 #[cfg(test)]
@@ -5196,6 +6063,8 @@ mod source_settlement_commitment_tests {
             .unwrap()
             .contains_key("pftl_uniswap_source_custody"));
         let row = postfiat_types::PftlUniswapSourceCustody {
+            principal_by_height: Default::default(),
+            last_principal_update_height: 0,
             route_id: "route".to_string(),
             asset_id: "11".repeat(48),
             enabled_for_issue: true,
@@ -5206,6 +6075,23 @@ mod source_settlement_commitment_tests {
         ledger.pftl_uniswap_source_custody.push(row.clone());
         let approved = encoded(&ledger);
         assert_ne!(approved, legacy);
+        let old = format!(
+            r#"{{"route_id":"route","asset_id":"{}","enabled_for_issue":true,"principal_atoms":100,"spread_atoms":2}}"#,
+            row.asset_id
+        );
+        assert_eq!(
+            serde_json::from_str::<postfiat_types::PftlUniswapSourceCustody>(&old).unwrap(),
+            row
+        );
+        assert_eq!(serde_json::to_string(&row).unwrap(), old);
+        ledger.pftl_uniswap_source_custody[0].last_principal_update_height = 960;
+        ledger.pftl_uniswap_source_custody[0]
+            .principal_by_height
+            .insert(950, 1);
+        let at_950 = encoded(&ledger);
+        ledger.pftl_uniswap_source_custody[0].principal_by_height = [(951, 1)].into();
+        assert_ne!(encoded(&ledger), at_950);
+        ledger.pftl_uniswap_source_custody[0] = row.clone();
         ledger.pftl_uniswap_source_custody[0].enabled_for_issue = false;
         assert_ne!(encoded(&ledger), approved);
         ledger.pftl_uniswap_source_custody[0] = row.clone();
@@ -5221,6 +6107,38 @@ mod source_settlement_commitment_tests {
         assert_ne!(encoded(&ledger), approved);
         ledger.pftl_uniswap_source_custody.clear();
         assert_eq!(encoded(&ledger), legacy);
+        let key = "11".repeat(48);
+        ledger.nav_flow.insert(key.clone(), Default::default());
+        let opening = encoded(&ledger);
+        assert_ne!(opening, legacy);
+        ledger.nav_flow.get_mut(&key).unwrap().counters.debit = 1u128 << 64;
+        assert_ne!(opening, encoded(&ledger));
+        ledger.nav_flow.clear();
+        ledger.nav_cutoff.insert(key.clone(), Default::default());
+        assert_ne!(legacy, encoded(&ledger));
+        ledger.nav_cutoff.clear();
+        assert_eq!(encoded(&ledger), legacy);
+        let mut allocation = VaultBridgeAllocation::new(
+            "chain",
+            &key,
+            &key,
+            &key,
+            10,
+            postfiat_types::VAULT_BRIDGE_ALLOCATION_PURPOSE_NAV_SUBSCRIPTION,
+            "consumer",
+            900,
+        )
+        .unwrap();
+        allocation.retired_at_height = 910;
+        ledger.vault_bridge_allocations.push(allocation);
+        let undated = encoded(&ledger);
+        ledger.vault_bridge_allocations[0].released_atoms = 2;
+        assert_eq!(encoded(&ledger), undated);
+        ledger.vault_bridge_allocations[0].last_release_height = 960;
+        let dated = encoded(&ledger);
+        assert_ne!(dated, undated);
+        ledger.vault_bridge_allocations[0].released_atoms = 3;
+        assert_ne!(dated, encoded(&ledger));
     }
 }
 
@@ -5256,5 +6174,158 @@ mod account_flags_commitment_tests {
 
         ledger.accounts[0].flags = 0;
         assert_eq!(encoded(&ledger), legacy);
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use postfiat_storage::OrderedHistoryCommitment;
+
+    #[test]
+    fn streaming_roots_match_buffered_canonical_order() -> io::Result<()> {
+        let governance = GovernanceState::new(4);
+        let ledger = LedgerState::new(vec![
+            Account::new("pf-b", 10, None),
+            Account::new("pf-a", u64::MAX, None),
+        ]);
+        let mut shielded = ShieldedState::empty();
+        shielded.next_note_position = 3;
+        let mut bridge = BridgeState::empty();
+        for (position, id) in [(0, "b"), (0, "c"), (2, "a")] {
+            shielded.notes.push(ShieldedNote {
+                note_id: id.into(),
+                position,
+                commitment: "commit".into(),
+                owner: "owner".into(),
+                asset_id: "PFT".into(),
+                value: 9,
+                rho: "rho".into(),
+                memo: "test\nλ".into(),
+                created_by: "sender".into(),
+            });
+        }
+        for id in ["a", "b", "c"] {
+            shielded.nullifiers.push(id.repeat(96));
+            shielded.turnstile_events.push(TurnstileEvent {
+                event_id: id.into(),
+                kind: "deposit".into(),
+                owner: "owner".into(),
+                asset_id: "PFT".into(),
+                amount: 9,
+                note_id: id.into(),
+                source_pool: "source".into(),
+                target_pool: "target".into(),
+            });
+            bridge.replay_cache.push(id.into());
+        }
+
+        // Construct the former buffered suffix explicitly from canonical rows.
+        let mut suffix = Vec::new();
+        append_canonical_u64(&mut suffix, "shielded.next_note_position", 3);
+        append_canonical_usize(&mut suffix, "shielded.note_count", 3);
+        for row in &shielded.notes {
+            append_shielded_note(&mut suffix, "shielded.note", row);
+        }
+        append_string_list(&mut suffix, "shielded.nullifier", &shielded.nullifiers);
+        append_canonical_usize(&mut suffix, "shielded.turnstile_event_count", 3);
+        for row in &shielded.turnstile_events {
+            append_turnstile_event(&mut suffix, "shielded.turnstile_event", row);
+        }
+        append_canonical_bool(&mut suffix, "shielded.orchard.present", false);
+        append_bridge_state(&mut suffix, &bridge);
+        let batches = vec!["ab".repeat(48)];
+        for version in [1, 2, 3] {
+            let mut genesis = Genesis::new_with_validator_count("streaming-root", 4);
+            genesis.replicated_state_v2_activation_height = Some(1);
+            genesis.ordered_history_v2_activation_height = Some(1);
+            if version == 3 {
+                genesis.root_account_hash =
+                    Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+                genesis.replicated_state_v2_activation_height = Some(0);
+                genesis.ledger_engine_activation_height = Some(1);
+                genesis.ledger_engine_row_version = Some(1);
+            }
+            let hash = genesis_hash(&genesis);
+            let history = OrderedHistoryCommitment::genesis(
+                &genesis.chain_id,
+                &hash,
+                genesis.protocol_version,
+            )?
+            .append(&batches[0])?;
+            let wrapped = (version == 3).then_some([0x5a; 48]);
+            let mut reference = Vec::new();
+            append_canonical_str(&mut reference, "chain_id", &genesis.chain_id);
+            append_canonical_str(&mut reference, "genesis_hash", &hash);
+            append_canonical_u32(&mut reference, "protocol_version", genesis.protocol_version);
+            append_governance_state(&mut reference, &governance);
+            if let Some(root) = &wrapped {
+                append_canonical_bytes_commitment(&mut reference, "ledger_engine_root", root);
+            } else {
+                append_ledger_state(
+                    &mut reference,
+                    &ledger,
+                    true,
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                )?;
+            }
+            if version == 1 {
+                append_string_list(&mut reference, "ordered_batch", &batches);
+            } else {
+                append_canonical_str(&mut reference, "ordered_history_schema", &history.schema);
+                append_canonical_u64(&mut reference, "ordered_history_count", history.count);
+                append_canonical_str(
+                    &mut reference,
+                    "ordered_history_accumulator",
+                    &history.accumulator,
+                );
+            }
+            reference.extend_from_slice(&suffix);
+            let expected = hash_hex(&format!("postfiat.replicated_state.v{version}"), &reference);
+            for _ in 0..2 {
+                let actual = if version == 1 {
+                    replicated_state_root(
+                        &genesis,
+                        &governance,
+                        &ledger,
+                        &batches,
+                        &shielded,
+                        &bridge,
+                    )?
+                } else {
+                    ordered_history_state_root(
+                        &genesis,
+                        &governance,
+                        &ledger,
+                        &history,
+                        &shielded,
+                        &bridge,
+                        wrapped.as_ref(),
+                    )?
+                };
+                assert_eq!(actual, expected, "v{version}");
+                shielded.notes.reverse();
+                shielded.turnstile_events.reverse();
+                shielded.nullifiers.reverse();
+                bridge.replay_cache.reverse();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_encoding_matches_text_at_integer_limits() {
+        let mut bytes = Vec::new();
+        append_canonical_i64(&mut bytes, "lo", i64::MIN);
+        append_canonical_u128(&mut bytes, "hi", u128::MAX);
+        assert_eq!(
+            bytes,
+            format!("lo={}\nhi={}\n", i64::MIN, u128::MAX).as_bytes()
+        );
     }
 }

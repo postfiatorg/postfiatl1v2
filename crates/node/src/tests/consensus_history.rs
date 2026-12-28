@@ -24,7 +24,7 @@ pub(super) fn dummy_block_record(height: u64) -> BlockRecord {
                 validators: vec!["validator-0".to_string()],
                 quorum: 1,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: None,
             block_hash: format!("block-{height}"),
@@ -105,7 +105,13 @@ fn payment_finality_requires_pinned_history_and_replayed_receipt() {
     store.write_receipts(&receipts).unwrap();
     let original_blocks = store.read_blocks().unwrap();
     let mut blocks = original_blocks.clone();
-    blocks.blocks[0].header.certificate.votes.clear();
+    blocks.blocks[0]
+        .header
+        .certificate
+        .votes
+        .legacy_mut()
+        .unwrap()
+        .clear();
     store.write_blocks(&blocks).unwrap();
     assert!(verify(id).is_err(), "missing quorum evidence");
     store.write_blocks(&original_blocks).unwrap();
@@ -195,11 +201,36 @@ fn tx_finality_hot_path_rejects_duplicate_receipts_and_block_links() {
     fs::remove_dir_all(data_dir).expect("cleanup");
 }
 
+fn historical_wan_genesis() -> Genesis {
+    serde_json::from_str(include_str!(
+        "../../testdata/wan-devnet-height-2-seed/genesis.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn wan_devnet_legacy_replay_requires_the_historical_genesis() {
+    let historical = historical_wan_genesis();
+    let mut other = historical.clone();
+    other.validator_count = 1;
+    let mut block = dummy_block_record(119);
+    assert!(archived_wan_devnet_legacy_nav_profile_id_allowed(
+        &historical,
+        &block
+    ));
+    assert!(!archived_wan_devnet_legacy_nav_profile_id_allowed(
+        &other, &block
+    ));
+    block.header.height = 120;
+    assert!(!archived_wan_devnet_legacy_nav_profile_id_allowed(
+        &historical,
+        &block
+    ));
+}
+
 #[test]
 fn archived_transparent_replay_accepts_wan_devnet_legacy_batch_id_only() {
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
-            .expect("wan genesis");
+    let genesis = historical_wan_genesis();
     let mut block = dummy_block_record(9);
     block.header.batch_id = "ff".repeat(48);
     block.header.receipt_count = 0;
@@ -219,6 +250,11 @@ fn archived_transparent_replay_accepts_wan_devnet_legacy_batch_id_only() {
     };
     verify_archived_payload(&genesis, &block, &archive_entry)
         .expect("WAN devnet legacy transparent self-id verifies");
+
+    let mut other = genesis.clone();
+    other.validator_count = 2;
+    verify_archived_payload(&other, &block, &archive_entry)
+        .expect_err("a chain name alone must not enable legacy transparent ids");
 
     let non_wan_genesis =
         Genesis::try_new_with_validator_count("postfiat-local".to_string(), 1)
@@ -331,9 +367,7 @@ fn wan_devnet_legacy_nav_profile_id_replays_optional_field_schema() {
         "75c10ab4aaa8ed3b2fb6400e4d525a1ae443d1762e779d938dc743e478bbe3d83168f7825b1cb290803d07125f6d3b22"
     );
 
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
-            .expect("wan genesis");
+    let genesis = historical_wan_genesis();
     let mut block = dummy_block_record(3);
     let mut ledger = LedgerState::new(Vec::new());
     ledger.nav_proof_profiles.push(current_profile.clone());
@@ -390,9 +424,7 @@ fn wan_devnet_legacy_receipt_replay_accepts_tx_id_drift_only() {
         "historical WAN reserve-submit fixture should not verify under the current preimage"
     );
 
-    let genesis =
-        Genesis::try_new_with_validator_count("postfiat-wan-devnet".to_string(), 1)
-            .expect("wan genesis");
+    let genesis = historical_wan_genesis();
     let block = dummy_block_record(6);
     let replayed = Receipt::accepted(
         asset_transaction_tx_id(transaction),
@@ -1197,6 +1229,7 @@ fn private_material_reads_reject_group_readable_files() {
 fn dummy_mempool_entry(from: &str, sequence: u64) -> MempoolEntry {
     let transfer = SignedTransfer {
         unsigned: UnsignedTransfer {
+            everyday_intent: None,
             chain_id: "postfiat-local".to_string(),
             genesis_hash: "a".repeat(96),
             protocol_version: 1,
@@ -1208,6 +1241,7 @@ fn dummy_mempool_entry(from: &str, sequence: u64) -> MempoolEntry {
             amount: ACCOUNT_RESERVE,
             fee: 1,
             sequence,
+            orchard_deposit_binding: None,
         },
         algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
         public_key_hex: "00".to_string(),
@@ -1372,25 +1406,30 @@ fn split_block_votes_reconstruct_certificate() {
         proposal_certificate.certificate.registry_root,
         expected_registry_root
     );
-    assert!(proposal_certificate.certificate.votes.iter().all(|vote| {
-        vote.registry_root == expected_registry_root && vote.public_key_hex.is_empty()
-    }));
-    let prevalidated_certificate =
-        aggregate_prevalidated_verified_block_certificate(
-            BlockCertificateOptions {
-                data_dir: data_dir.clone(),
-                verify_block_log: true,
-                batch_file: Some(batch_file.clone()),
-                proposal_file: Some(proposal_file.clone()),
-                timeout_certificate_file: None,
-                block_height: Some(proposal.block_height),
-                vote_files: vote_paths.clone(),
-                certificate_file: data_dir.join("prevalidated-proposal-certificate.json"),
-            },
-            &proposal,
-            &proposal,
-        )
-        .expect("aggregate certificate from locally prevalidated proposal");
+    assert!(proposal_certificate
+        .certificate
+        .votes
+        .legacy()
+        .unwrap()
+        .iter()
+        .all(|vote| {
+            vote.registry_root == expected_registry_root && vote.public_key_hex.is_empty()
+        }));
+    let prevalidated_certificate = aggregate_prevalidated_verified_block_certificate(
+        BlockCertificateOptions {
+            data_dir: data_dir.clone(),
+            verify_block_log: true,
+            batch_file: Some(batch_file.clone()),
+            proposal_file: Some(proposal_file.clone()),
+            timeout_certificate_file: None,
+            block_height: Some(proposal.block_height),
+            vote_files: vote_paths.clone(),
+            certificate_file: data_dir.join("prevalidated-proposal-certificate.json"),
+        },
+        &proposal,
+        &proposal,
+    )
+    .expect("aggregate certificate from locally prevalidated proposal");
     assert_eq!(
         prevalidated_certificate
             .as_block_certificate_file()
@@ -1990,7 +2029,7 @@ pub(super) fn write_split_validator_key_files(
         .collect()
 }
 
-fn copy_test_dir_recursive(from: &Path, to: &Path) {
+pub(super) fn copy_test_dir_recursive(from: &Path, to: &Path) {
     fs::create_dir_all(to).expect("create cloned test dir");
     for entry in fs::read_dir(from).expect("read source test dir") {
         let entry = entry.expect("read source test entry");
@@ -2213,7 +2252,7 @@ fn certify_batch_round_uses_split_keys_without_combined_file() {
     assert!(certificate_file.exists());
     assert!(vote_dir.join("validator-0.block_vote.json").exists());
     let signed_proposal =
-        read_block_proposal_file(&proposal_file).expect("read signed certified proposal");
+        read_block_proposal_file(&proposal_file, false).expect("read signed certified proposal");
     assert_eq!(
         signed_proposal
             .signature
@@ -2425,7 +2464,12 @@ fn proposal_certificate_accepts_three_of_four_bft_quorum() {
     assert_eq!(certificate.certificate.votes.len(), 3);
 
     let mut noncanonical_certificate = certificate.clone();
-    noncanonical_certificate.certificate.votes.swap(0, 1);
+    noncanonical_certificate
+        .certificate
+        .votes
+        .legacy_mut()
+        .unwrap()
+        .swap(0, 1);
     let noncanonical_certificate_file = data_dir.join("noncanonical.block_certificate.json");
     write_block_certificate_file(&noncanonical_certificate_file, &noncanonical_certificate)
         .expect("write noncanonical block certificate");
@@ -2501,7 +2545,7 @@ fn block_vote_equivocation_evidence_detects_conflicting_signed_votes() {
         data_dir: data_dir.clone(),
         chain_id: "postfiat-local".to_string(),
         node_id: "validator-0".to_string(),
-        validator_count: 2,
+        validator_count: 6,
     })
     .expect("init block vote equivocation test");
     let first_batch_file = data_dir.join("first-transparent-batch.json");
@@ -2646,6 +2690,59 @@ fn block_vote_equivocation_evidence_detects_conflicting_signed_votes() {
     })
     .expect("verify block vote equivocation evidence");
     assert_eq!(verified, evidence);
+
+    // A signed vote for a different target cannot count toward this certificate.
+    let honest = &split_key_paths[1..];
+    let (_, certificate_file, certificate) = aggregate_proposal_certificate_from_split_keys(
+        &data_dir,
+        honest,
+        BATCH_KIND_TRANSPARENT,
+        &first_batch_file,
+        "honest",
+    );
+    let mut mixed: Vec<_> = honest[..3]
+        .iter()
+        .map(|(id, _)| data_dir.join(format!("honest.{id}.block_vote.json")))
+        .collect();
+    mixed.extend([first_vote_file.clone(), second_vote_file]);
+    let refused = data_dir.join("mixed.json");
+    let error = aggregate_block_certificate(BlockCertificateOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: true,
+        batch_file: Some(first_batch_file.clone()),
+        proposal_file: Some(first_proposal_file.clone()),
+        timeout_certificate_file: None,
+        block_height: Some(1),
+        vote_files: mixed,
+        certificate_file: refused.clone(),
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "block vote proposal hash mismatch");
+    assert!(!refused.exists());
+    assert_eq!(certificate.certificate.quorum, 5);
+    assert_eq!(certificate.certificate.votes.len(), 5);
+    assert!(certificate
+        .certificate
+        .votes
+        .legacy()
+        .unwrap()
+        .iter()
+        .all(|v| v.validator != evidence.validator));
+    apply_batch(ApplyBatchOptions {
+        data_dir: data_dir.clone(),
+        batch_file: first_batch_file,
+        certificate_file: Some(certificate_file),
+    })
+    .unwrap();
+    let committed = blocks(BlockQueryOptions {
+        data_dir: data_dir.clone(),
+        from_height: None,
+        limit: None,
+    })
+    .unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].header.batch_id, first_proposal.batch_id);
+    assert_eq!(committed[0].header.certificate, certificate.certificate);
 
     let nonconflicting_error = detect_block_vote_equivocation(BlockVoteEquivocationOptions {
         data_dir: data_dir.clone(),
@@ -3031,7 +3128,7 @@ fn block_proposal_equivocation_evidence_requires_signed_conflicts() {
     std::fs::remove_dir_all(data_dir).expect("cleanup block proposal equivocation data");
 }
 
-fn aggregate_proposal_certificate_from_split_keys(
+pub(super) fn aggregate_proposal_certificate_from_split_keys(
     data_dir: &Path,
     split_key_paths: &[(String, PathBuf)],
     batch_kind: &str,
@@ -3953,6 +4050,372 @@ fn under_quorum_partition_votes_cannot_form_certificate() {
 
 #[test]
 fn verify_blocks_replays_historical_registry_after_live_key_rotation() {
+    verify_registry_rotation();
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn live_and_replay_execution_parity_at_registry_activation() -> io::Result<()> {
+    use super::fastpay_account_epoch::{certify, init_engine_profile_with_keys};
+    use postfiat_crypto_provider::signature::{keygen, sign};
+    use postfiat_types::validator_profile::*;
+
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let mut genesis = Genesis::new_with_validator_count("registry-execution-parity", 2);
+    let (council, members) = init_engine_profile_with_keys(dir, &mut genesis)?;
+    let store = NodeStore::new(dir);
+    let registry_path = dir.join(VALIDATOR_REGISTRY_FILE);
+    let initial = read_validator_registry_file(&registry_path)?;
+    let key_path = dir.join(VALIDATOR_KEYS_FILE);
+    let mut keys = read_validator_key_file(&key_path)?;
+    let chain = genesis_hash(&genesis);
+    let commit = || -> io::Result<String> {
+        let batch = super::replicated_state_activation::engine_transfer_batch(
+            &store,
+            &genesis,
+            &store.read_ledger()?,
+        );
+        let batch_file = dir.join("payment.json");
+        write_batch_file(&batch_file, &batch)?;
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: dir.into(),
+            certificate_file: Some(certify(dir, &batch_file, BATCH_KIND_TRANSPARENT)),
+            batch_file,
+        })?;
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        Ok(receipts[0].tx_id.clone())
+    };
+    commit()?; // Appoint the faucet's everyday key.
+    let profile = genesis.validator_profile.as_ref().unwrap();
+    let epoch = profile.epoch_at(&[], 2).unwrap();
+    let next = keygen(ACTIVE).unwrap();
+    let mut change = ValidatorChange {
+        nonce: 1,
+        first_effective: 3,
+        previous_roster: bytes_to_hex(&epoch.digest(genesis.root_account_hash.unwrap()).unwrap()),
+        change: Change::Rotate {
+            validator_id: "validator-1".into(),
+            new_vote_key: bytes_to_hex(&next.public_key),
+        },
+        replacement_proof: None,
+        fallback_approval: None,
+        governance: vec![],
+    };
+    let body = change.signing_body(&chain).unwrap();
+    let proof = |key: &postfiat_crypto_provider::signature::SignatureKeyPair, slot| {
+        bytes_to_hex(
+            &sign(
+                key.scheme,
+                &key.private_key,
+                REGISTRATION_CONTEXT,
+                &[body.as_slice(), &[slot]].concat(),
+            )
+            .unwrap(),
+        )
+    };
+    change.replacement_proof = Some(proof(&next, 0));
+    change.fallback_approval = Some(proof(&members[1].1, 2));
+    change.governance.push(Approval {
+        position: 0,
+        signature: bytes_to_hex(
+            &sign(
+                council.scheme,
+                &council.private_key,
+                GOVERNANCE_CONTEXT,
+                &change.approval_message(&chain, "council-0").unwrap(),
+            )
+            .unwrap(),
+        ),
+    });
+    let mut batch = GovernanceActionBatch::new("", vec![]);
+    batch.validator_change = Some(change);
+    batch.batch_id = consensus_artifacts::validator_change_batch_id(&genesis, &batch)?;
+    let batch_file = dir.join("rotation.json");
+    atomic_write(&batch_file, serde_json::to_vec(&batch)?)?;
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: dir.into(),
+        certificate_file: Some(certify(dir, &batch_file, BATCH_KIND_GOVERNANCE)),
+        batch_file,
+    })?;
+    assert_eq!(receipts.len(), 1);
+    assert!(receipts[0].accepted, "{receipts:?}");
+    let mut rotated = initial.clone();
+    rotated.validators[1].public_key_hex = bytes_to_hex(&next.public_key);
+    let check_epochs = || -> io::Result<()> {
+        let governance = store.read_governance()?;
+        for (height, expected) in [(2, &initial), (3, &rotated)] {
+            let (_, registry) =
+                consensus_artifacts::vote_registry_at(&genesis, &governance, &initial, height)?;
+            assert_eq!(&registry, expected);
+        }
+        Ok(())
+    };
+    check_epochs()?;
+    keys.validators[1].public_key_hex = bytes_to_hex(&next.public_key);
+    keys.validators[1].private_key_hex = bytes_to_hex(&next.private_key);
+    write_validator_key_file(&key_path, &keys)?;
+    let validators = local_validator_ids(genesis.validator_count)?;
+    let original_pin = validator_registry_root(&initial, &validators)?;
+    let rotated_root = validator_registry_root(&rotated, &validators)?;
+    assert_ne!(original_pin, rotated_root);
+    for height in 3..=4 {
+        let tx_id = commit()?;
+        let live = store.read_chain_tip()?;
+        let replay = verify_blocks(NodeOptions {
+            data_dir: dir.into(),
+        })?;
+        assert!(replay.verified);
+        assert_eq!(replay.block_count, height);
+        assert_eq!(replay.state_root, live.state_root);
+        let evidence =
+            verify_payment_finality(dir, &genesis.chain_id, &chain, &original_pin, tx_id)?;
+        assert_eq!(
+            evidence.confirmation,
+            PaymentConfirmation::IndependentlyVerified
+        );
+        assert_eq!(
+            evidence
+                .report
+                .unwrap()
+                .block
+                .header
+                .certificate
+                .registry_root,
+            rotated_root
+        );
+    }
+    assert_rotation_block_receipt_count(dir, true);
+    assert_eq!(
+        read_validator_registry_file(&dir.join(VALIDATOR_REGISTRY_GENESIS_FILE))?,
+        initial
+    );
+    crate::keyed_ledger::forget_test_parent(dir)?;
+    // Simulate a crash after the engine committed the rotation but before
+    // the registry file was refreshed. Startup must repair the stale file.
+    write_validator_registry_file(&registry_path, &initial)?;
+    assert_eq!(read_validator_registry_file(&registry_path)?, initial);
+    crate::keyed_ledger::recover_before_service(dir)?;
+    check_epochs()?;
+    assert_eq!(read_validator_registry_file(&registry_path)?, rotated);
+    Ok(())
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn storage_commitment_governance_receipt_count_on_root_key_engine_chain() {
+    use super::fastpay_account_epoch::{approve_profile_batch, certify, init_engine_profile};
+    let data_dir = unique_test_dir("postfiat-engine-storage-gov");
+    let mut genesis = Genesis::new_with_validator_count("engine-storage-gov", 2);
+    let council = init_engine_profile(&data_dir, &mut genesis).unwrap();
+
+    let store = NodeStore::new(&data_dir);
+    let genesis = store.read_genesis().expect("genesis");
+    let genesis_id = genesis_hash(&genesis);
+    let validators = vec!["validator-0".to_string(), "validator-1".to_string()];
+    let amendment = |tag: &str, kind: String, value: u32| {
+        let amendment_file = data_dir.join(format!("{tag}.amendment.json"));
+        ratify_governance(RatifyGovernanceOptions {
+            data_dir: data_dir.clone(),
+            validators: validators.clone(),
+            support: validators.clone(),
+            kind,
+            value,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            amendment_file: amendment_file.clone(),
+        })
+        .unwrap()
+    };
+
+    // One authorization amendment and one cancellation yield one receipt.
+    let mut cancellation = postfiat_types::StorageCommitmentCancellationRecordV1 {
+        schema: postfiat_types::STORAGE_COMMITMENT_CANCELLATION_SCHEMA_V1.to_string(),
+        cancellation_id: String::new(),
+        activation_id: "ab".repeat(48),
+        authorization_amendment_id: "0".repeat(96),
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_id.clone(),
+        protocol_version: genesis.protocol_version,
+        cancellation_height: 1,
+        reason: "cancel test activation".to_string(),
+    };
+    cancellation.cancellation_id = cancellation.expected_cancellation_id().unwrap();
+    let cancel_amendment = amendment("storage-cancel", cancellation.authorization_kind(), 1);
+    cancellation.authorization_amendment_id = cancel_amendment.amendment_id.clone();
+    let mut cancel_batch =
+        build_storage_commitment_cancellation_batch(&genesis, cancel_amendment, cancellation)
+            .unwrap();
+    approve_profile_batch(&genesis, &council, &mut cancel_batch, 1, 1);
+    let cancel_batch_file = data_dir.join("storage-cancel.batch.json");
+    atomic_write(
+        &cancel_batch_file,
+        serde_json::to_vec(&cancel_batch).unwrap(),
+    )
+    .unwrap();
+    let cancel_receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: data_dir.clone(),
+        certificate_file: Some(certify(
+            &data_dir,
+            &cancel_batch_file,
+            BATCH_KIND_GOVERNANCE,
+        )),
+        batch_file: cancel_batch_file,
+    })
+    .expect("apply storage commitment cancellation governance batch");
+    assert_eq!(cancel_receipts.len(), 1);
+    assert_eq!(
+        cancel_receipts[0].code,
+        "storage_commitment_cancellation_rejected"
+    );
+
+    // Archived cancellation block verifies with receipt_count=1 and refuses double-counted 2.
+    let blocks = store.read_blocks().expect("blocks");
+    let archive = store.read_batch_archive().expect("batch archive");
+    assert_eq!(blocks.blocks.len(), 1);
+    let block = &blocks.blocks[0];
+    assert_eq!(block.header.batch_kind, BATCH_KIND_GOVERNANCE);
+    assert_eq!(block.header.receipt_count, 1);
+    let entry = archive
+        .find(&block.header.batch_kind, &block.header.batch_id)
+        .expect("archived governance batch");
+    verify_archived_payload(&genesis, block, entry)
+        .expect("storage-commitment cancellation governance block verifies");
+    let mut tampered = block.clone();
+    tampered.header.receipt_count = 2;
+    let error = verify_archived_payload(&genesis, &tampered, entry)
+        .expect_err("double-counted receipt_count=2 must be refused");
+    assert!(
+        error.to_string().contains("does not match receipt count"),
+        "{error}"
+    );
+
+    // Full block replay succeeds across the storage-commitment governance block.
+    let verified = verify_blocks(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("verify_blocks on root-key engine chain");
+    assert!(verified.verified);
+    assert_eq!(verified.block_count, 1);
+
+    // Genesis already sets ordered history v2 at height 1. Replay must reject
+    // another activation even when the binding and receipt count are correct.
+    let mut activation = postfiat_types::StorageCommitmentActivationRecordV1 {
+        schema: postfiat_types::STORAGE_COMMITMENT_ACTIVATION_SCHEMA_V1.to_string(),
+        feature_id: postfiat_types::STORAGE_COMMITMENT_FEATURE_ID_V1.to_string(),
+        activation_id: String::new(),
+        authorization_amendment_id: "0".repeat(96),
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_id,
+        protocol_version: genesis.protocol_version,
+        scheduling_block_height: 2,
+        activation_height: 5,
+        legacy_commitment_version: postfiat_types::STORAGE_COMMITMENT_LEGACY_VERSION_V1.to_string(),
+        new_commitment_version: postfiat_types::STORAGE_COMMITMENT_NEW_VERSION_V1.to_string(),
+        pre_activation_finalized_height: 1,
+        pre_activation_block_hash: "11".repeat(48),
+        pre_activation_state_root: "22".repeat(48),
+        pre_activation_ordered_count: 1,
+        pre_activation_ordered_accumulator: "33".repeat(48),
+        migration_packet_root: "44".repeat(48),
+        required_verifier_version: postfiat_types::STORAGE_COMMITMENT_VERIFIER_VERSION_V2
+            .to_string(),
+    };
+    activation.activation_id = activation.expected_activation_id().unwrap();
+    let act_amendment = amendment("storage-act", activation.authorization_kind(), 5);
+    activation.authorization_amendment_id = act_amendment.amendment_id.clone();
+    let mut act_batch = GovernanceActionBatch::with_storage_commitment_activation(
+        String::new(),
+        act_amendment,
+        activation,
+    );
+    act_batch.batch_id =
+        consensus_artifacts::storage_commitment_action_batch_id(&genesis, &act_batch).unwrap();
+    for result in [
+        verify_governance_action_batch_id(&genesis, &act_batch),
+        verify_archived_governance_action_batch_id(&genesis, &act_batch),
+    ] {
+        let error = result.expect_err("activation conflicts with genesis");
+        assert!(
+            error
+                .to_string()
+                .contains("storage_activation_genesis_conflict"),
+            "{error}"
+        );
+    }
+    let act_payload_json = serde_json::to_string(&act_batch).unwrap();
+    let act_entry = BatchArchiveEntry {
+        batch_kind: BATCH_KIND_GOVERNANCE.to_string(),
+        batch_id: act_batch.batch_id.clone(),
+        payload_hash: batch_archive_payload_hash(
+            &genesis,
+            BATCH_KIND_GOVERNANCE,
+            &act_batch.batch_id,
+            &act_payload_json,
+        )
+        .unwrap(),
+        payload_json: act_payload_json,
+    };
+    let mut act_block = dummy_block_record(2);
+    act_block.header.batch_kind = BATCH_KIND_GOVERNANCE.to_string();
+    act_block.header.batch_id = act_batch.batch_id.clone();
+    act_block.header.receipt_count = 1;
+    let error = verify_archived_payload(&genesis, &act_block, &act_entry)
+        .expect_err("archive must enforce the genesis activation");
+    assert!(
+        error
+            .to_string()
+            .contains("storage_activation_genesis_conflict"),
+        "{error}"
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+fn assert_rotation_block_receipt_count(data_dir: &Path, engine: bool) {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis().expect("genesis");
+    assert_eq!(genesis.root_account_hash.is_some(), engine);
+    assert_eq!(genesis.validator_profile.is_some(), engine);
+    assert_eq!(genesis.ledger_engine_activation_height, engine.then_some(1));
+    assert_eq!(genesis.ledger_engine_row_version, engine.then_some(1));
+    if engine {
+        assert_eq!(genesis.replicated_state_v2_activation_height, Some(0));
+        assert_eq!(genesis.ordered_history_v2_activation_height, Some(1));
+    }
+    let blocks = store.read_blocks().expect("blocks");
+    let block = blocks
+        .blocks
+        .iter()
+        .find(|block| block.header.batch_kind == BATCH_KIND_GOVERNANCE)
+        .expect("rotation governance block");
+    assert_eq!(block.header.batch_kind, "governance");
+    assert_eq!(block.header.receipt_count, 1);
+    assert_eq!(block.receipt_ids.len(), 1);
+    let archive = store.read_batch_archive().expect("batch archive");
+    let entry = archive
+        .find(&block.header.batch_kind, &block.header.batch_id)
+        .expect("archived rotation batch");
+    verify_archived_payload(&genesis, block, entry).expect("stored governance block verifies");
+    for delta in [1i64, -1] {
+        let mut tampered = block.clone();
+        tampered.header.receipt_count = tampered
+            .header
+            .receipt_count
+            .checked_add_signed(delta)
+            .unwrap();
+        let error = verify_archived_payload(&genesis, &tampered, entry)
+            .expect_err("changed receipt count is refused");
+        assert!(
+            error.to_string().contains("does not match receipt count"),
+            "{error}"
+        );
+    }
+}
+
+fn verify_registry_rotation() {
     let data_dir = std::env::temp_dir().join(format!(
         "postfiat-registry-history-replay-test-{}",
         SystemTime::now()
@@ -4154,6 +4617,7 @@ fn verify_blocks_replays_historical_registry_after_live_key_rotation() {
     .expect("verify blocks after live key rotation");
     assert_eq!(verified.block_count, 3);
     assert!(verified.verified);
+    assert_rotation_block_receipt_count(&data_dir, false);
     // The activation block installs the new registry. Its successor uses
     // the rotated signer, while the custodian retains its original pin.
     let mut rotated_keys = old_validator_keys;
@@ -4490,7 +4954,7 @@ fn governance_suspend_activates_non_contiguous_validator_list_for_next_block() {
         validators: previous_validators.clone(),
         support: previous_validators.clone(),
         activation_height: 1,
-        previous_registry_root: previous_root,
+        previous_registry_root: previous_root.clone(),
         new_registry_root: new_root.clone(),
         previous_validators: previous_validators.clone(),
         new_validators: new_validators.clone(),
@@ -4548,6 +5012,11 @@ fn governance_suspend_activates_non_contiguous_validator_list_for_next_block() {
     assert_eq!(governance.active_validator_count, 2);
     assert_eq!(governance.active_validators, new_validators);
     let blocks = store.read_blocks().expect("blocks");
+    let transition = &blocks.blocks[0].header;
+    assert_eq!(transition.height, 1);
+    assert_eq!(transition.certificate.validators, previous_validators);
+    assert_eq!(transition.certificate.registry_root, previous_root);
+    assert_eq!(blocks.blocks[1].header.height, 2);
     let latest = blocks.blocks.last().expect("latest block");
     assert_eq!(latest.header.certificate.validators, new_validators);
     assert_eq!(latest.header.certificate.registry_root, new_root);
@@ -4563,21 +5032,8 @@ fn governance_suspend_activates_non_contiguous_validator_list_for_next_block() {
 
 #[test]
 fn external_proposal_certificates_apply_non_transparent_batches() {
-    let data_dir = std::env::temp_dir().join(format!(
-        "postfiat-external-certificate-apply-test-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-
-    init(InitOptions {
-        data_dir: data_dir.clone(),
-        chain_id: "postfiat-local".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 2,
-    })
-    .expect("init external certificate apply test");
+    // The first certified batch is a historical cleartext migration.
+    let (data_dir, _) = pre_cutover_shielded_store("postfiat-external-certificate-apply-test", 2);
     let validator_keys =
         read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
     let split_key_paths = write_split_validator_key_files(&data_dir, &validator_keys);
@@ -4829,7 +5285,7 @@ fn status_recovers_pending_ordered_commit_delta_journal() {
                 validators: Vec::new(),
                 quorum: 0,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: None,
             block_hash: "delta-block-hash".to_string(),
@@ -5189,13 +5645,8 @@ fn corrupt_chain_tip_fails_closed_for_commit() {
     })
     .expect("apply first batch");
 
-    let store = NodeStore::new(&data_dir);
-    let mut corrupt_tip = store.read_chain_tip().expect("chain tip");
-    corrupt_tip.schema = "postfiat-chain-tip-corrupt-test".to_string();
-    store
-        .write_chain_tip(&corrupt_tip)
-        .expect("write corrupt chain tip");
-
+    // Fee quoting reads the tip. Corrupt it only after building a valid batch
+    // so this exercises the commit path.
     let second_batch_file = data_dir.join("second-batch.json");
     create_transfer_batch(BatchTransferOptions {
         data_dir: data_dir.clone(),
@@ -5205,6 +5656,13 @@ fn corrupt_chain_tip_fails_closed_for_commit() {
         batch_file: second_batch_file.clone(),
     })
     .expect("second batch");
+
+    let store = NodeStore::new(&data_dir);
+    let mut corrupt_tip = store.read_chain_tip().expect("chain tip");
+    corrupt_tip.schema = "postfiat-chain-tip-corrupt-test".to_string();
+    store
+        .write_chain_tip(&corrupt_tip)
+        .expect("write corrupt chain tip");
     let error = apply_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
         batch_file: second_batch_file,
@@ -5284,4 +5742,209 @@ fn status_reports_complete_active_nav_profile_configuration() {
     assert_eq!(active.nav_per_unit, 8_201_021);
     assert_eq!(active.finalized_reserve_packet_hash, "55".repeat(48));
     fs::remove_dir_all(data_dir).expect("cleanup");
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn profile_timeout_file_round_trips_committee_sized_qcs() {
+    use postfiat_types::compact_vote::{CompactVote, CompactVoteSet, CompactVoteSetKind};
+    use postfiat_types::{
+        validator_profile, CertificateVotes, ConsensusV2Domain, ConsensusV2Phase,
+        ConsensusV2QuorumCertificate, ConsensusV2Round, ConsensusV2TimeoutCertificate,
+        TimeoutVotes,
+    };
+    let dir = unique_test_dir("profile-timeout-wire");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("timeout.json");
+    for n in [16u16, 35] {
+        let names = local_validator_ids(n.into()).unwrap();
+        let quorum = usize::from(n) * 2 / 3 + 1;
+        for k in [quorum, usize::from(n)] {
+            for scheme in [validator_profile::ACTIVE, validator_profile::EMERGENCY] {
+                let domain = ConsensusV2Domain {
+                    schema: "test".into(),
+                    chain_id: "test".into(),
+                    genesis_hash: "01".repeat(48),
+                    protocol_version: 1,
+                    committee_epoch: 0,
+                    committee_root: "00".repeat(48),
+                };
+                let set = |kind| CompactVoteSet {
+                    kind,
+                    committee_root: [0; 48],
+                    committee_size: n,
+                    votes: (0..k as u16)
+                        .map(|signer_position| CompactVote {
+                            signer_position,
+                            scheme,
+                            signature: vec![0; scheme.signature_len()],
+                        })
+                        .collect(),
+                };
+                let round = ConsensusV2Round {
+                    height: 1,
+                    view: u64::from(n),
+                };
+                let timeout = ConsensusV2TimeoutCertificate {
+                    schema: "test".into(),
+                    domain: domain.clone(),
+                    round,
+                    phase: ConsensusV2Phase::Precommit,
+                    high_qc: None,
+                    validators: names.clone(),
+                    quorum,
+                    votes: TimeoutVotes::Compact {
+                        vote_set: set(CompactVoteSetKind::TimeoutCertificate),
+                        vote_high_qcs: vec![None; k],
+                    },
+                    certificate_id: "02".repeat(48),
+                };
+                // This is a serialization fixture. Consensus signature checks run in the local network.
+                let qc = ConsensusV2QuorumCertificate {
+                    schema: "test".into(),
+                    domain,
+                    round,
+                    phase: ConsensusV2Phase::Prepare,
+                    block: None,
+                    validators: names.clone(),
+                    quorum,
+                    votes: CertificateVotes::Compact {
+                        vote_set: set(CompactVoteSetKind::Prepare),
+                    },
+                    certificate_id: "03".repeat(48),
+                };
+                let qcs = (0..k)
+                    .map(|i| {
+                        let mut prior = qc.clone();
+                        prior.round.view = i as u64;
+                        prior.certificate_id = format!("{i:096x}");
+                        prior
+                    })
+                    .collect();
+                let file = BlockTimeoutCertificateFile::from_profile_timeout(timeout, qcs);
+                assert!(serde_json::to_value(&file.certificate)
+                    .unwrap()
+                    .get("votes")
+                    .is_none());
+                write_block_timeout_certificate_file(&path, &file).unwrap();
+                assert_eq!(read_block_timeout_certificate_file(&path).unwrap(), file);
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn finalized_checkpoint_binds_profile_header_roots() {
+    use postfiat_types::{ConsensusV2BlockRef, LateBlockVote};
+    let mut h = dummy_block_record(1).header;
+    h.block_time_ms = Some(1200);
+    let reference = ConsensusV2BlockRef {
+        height: h.height,
+        block_id: h.block_hash.clone(),
+        parent_block_id: h.parent_hash.clone(),
+        payload_hash: String::new(),
+        state_root: h.state_root.clone(),
+        bridge_exit_root: None,
+        pftl_uniswap_receipt_root: None,
+        external_lane_export_root: None,
+        time_and_late_votes_root: optional_time_and_late_votes_root(h.block_time_ms, &h.late_votes),
+    };
+    let matches = |header: &BlockHeader| {
+        crate::batch_snapshot::checkpoint_header_roots_match(true, &reference, header)
+    };
+    assert!(matches(&h));
+    let mut receipt = h.clone();
+    receipt.pftl_uniswap_receipt_root = Some("a".repeat(96));
+    let mut exports = h.clone();
+    exports.external_lane_export_root = Some("b".repeat(96));
+    let mut later = h.clone();
+    later.block_time_ms = Some(1201);
+    let mut attendance = h.clone();
+    attendance.late_votes.push(LateBlockVote {
+        block_height: 1,
+        block_id: "c".repeat(96),
+        validator: "validator-1".into(),
+        algorithm_id: postfiat_types::validator_profile::ACTIVE
+            .algorithm_id()
+            .into(),
+        signature_hex: String::new(),
+    });
+    let mut pre_clock = attendance.clone();
+    pre_clock.block_time_ms = None;
+    for (which, header) in [
+        ("receipt", receipt),
+        ("exports", exports),
+        ("clock", later),
+        ("attendance", attendance),
+    ] {
+        assert!(
+            !matches(&header),
+            "checkpoint accepted a different {which} commitment"
+        );
+    }
+    let before = ConsensusV2BlockRef {
+        time_and_late_votes_root: None,
+        ..reference
+    };
+    assert!(!crate::batch_snapshot::checkpoint_header_roots_match(
+        true, &before, &pre_clock
+    ));
+}
+
+/// With a history checkpoint at the tip and an empty retained block log, the
+/// FastPay height (no recorded chain tip) and the tip-effect replay height are
+/// the checkpoint height and the one after it, not 0 and 1.
+#[test]
+fn fastpay_height_after_full_prune_is_the_checkpoint_height() {
+    let data_dir = unique_test_dir("postfiat-fastpay-logical-tip");
+    init(InitOptions {
+        data_dir: data_dir.clone(),
+        chain_id: "postfiat-local".to_string(),
+        node_id: "validator-0".to_string(),
+        validator_count: 1,
+    })
+    .expect("init");
+    for amount in [25, 26] {
+        let batch_file = data_dir.join(format!("batch-{amount}.json"));
+        create_transfer_batch(BatchTransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            to: "pfrecipient000000000000000000000000000001".into(),
+            amount,
+            batch_file: batch_file.clone(),
+        })
+        .unwrap();
+        apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .unwrap();
+    }
+    let store = NodeStore::new(&data_dir);
+    assert_eq!(store.read_chain_tip().unwrap().height, 2);
+    let handoff_file = data_dir.join("archive-handoff.json");
+    create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+        data_dir: data_dir.clone(),
+        from_height: 1,
+        to_height: 2,
+        archive_uri: Some("archive://unit/logical-tip".into()),
+        output_file: handoff_file.clone(),
+        overwrite: false,
+    })
+    .unwrap();
+    let mut options = HistoryOptions::with_defaults(data_dir.clone());
+    options.prune_up_to_height = Some(2);
+    options.retain_recent_blocks = 0;
+    options.minimum_replay_window_blocks = 0;
+    options.archive_handoff_file = Some(handoff_file);
+    assert!(history_prune(options).unwrap().pruned);
+    let blocks = store.read_blocks().unwrap();
+    assert!(blocks.blocks.is_empty());
+    assert_eq!(crate::lifecycle_queries::logical_next_height(&store, &blocks).unwrap(), 3);
+    fs::remove_file(data_dir.join("chain_tip.json")).unwrap();
+    assert_eq!(crate::fastpay_recovery_node::fastpay_height(&store).unwrap(), 2);
+    fs::remove_dir_all(data_dir).unwrap();
 }

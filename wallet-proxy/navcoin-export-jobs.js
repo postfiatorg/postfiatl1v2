@@ -1,5 +1,7 @@
 'use strict';
 
+const { canAccess, requireAccess } = require('./authorization');
+
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -395,7 +397,7 @@ function createRoute(runtime = {}, options = {}) {
         return { ...readiness, checked_at_unix: Math.floor(readinessCheckedAt / 1000) };
     }
 
-    async function submitUnlocked(body) {
+    async function submitUnlocked(body, scope) {
         const request = normalizeRequest(body, config);
         const jobId = canonicalJobId(request.route_id, request.packet_hash);
         const directory = directoryFor(jobId);
@@ -403,6 +405,7 @@ function createRoute(runtime = {}, options = {}) {
         const fingerprint = crypto.createHash('sha256').update(stableJson(request)).digest('hex');
         if (fs.existsSync(file)) {
             const existing = JSON.parse(fs.readFileSync(file, 'utf8'));
+            requireAccess(existing, scope);
             if (existing.request_fingerprint !== fingerprint) {
                 throw Object.assign(new Error('NAVCoin export job binding conflict'), { code: 'navcoin_export_job_binding_conflict' });
             }
@@ -414,6 +417,7 @@ function createRoute(runtime = {}, options = {}) {
         fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
         if (fs.existsSync(file)) {
             const existing = JSON.parse(fs.readFileSync(file, 'utf8'));
+            requireAccess(existing, scope);
             if (existing.request_fingerprint !== fingerprint) {
                 throw Object.assign(new Error('NAVCoin export job binding conflict'), { code: 'navcoin_export_job_binding_conflict' });
             }
@@ -421,7 +425,7 @@ function createRoute(runtime = {}, options = {}) {
             return { ...readJob(jobId), idempotent_replay: true };
         }
         const timestamp = Math.floor(now() / 1000);
-        atomicWrite(file, { schema: JOB_SCHEMA, ok: true, job_id: jobId, status: 'awaiting_source_debit',
+        atomicWrite(file, { schema: JOB_SCHEMA, ok: true, proxy_principal: scope?.principal, job_id: jobId, status: 'awaiting_source_debit',
             request, request_fingerprint: fingerprint, source_height: null,
             source_status_at_creation: 'AwaitingSourceDebit',
             retry_count: 0, next_retry_at_ms: 0, worker_pid: null,
@@ -435,34 +439,35 @@ function createRoute(runtime = {}, options = {}) {
         return { ...readJob(jobId), idempotent_replay: false };
     }
 
-    async function submit(body) {
+    async function submit(body, scope) {
         const packetHash = String(body?.packet_hash || '').trim().toLowerCase();
         const key = HASH48_RE.test(packetHash) ? packetHash : crypto.randomUUID();
         while (submissions.has(key)) await submissions.get(key);
         let release;
         const lock = new Promise((resolve) => { release = resolve; });
         submissions.set(key, lock);
-        try { return await submitUnlocked(body); } finally {
+        try { return await submitUnlocked(body, scope); } finally {
             submissions.delete(key);
             release();
         }
     }
 
-    function status(routeId, jobId) {
+    function status(routeId, jobId, scope) {
         if (routeId !== config.route_id) return null;
         const normalized = String(jobId || '').trim().toLowerCase();
         if (!JOB_ID_RE.test(normalized)) return null;
+        requireAccess(readJob(normalized), scope);
         pump();
         return readJob(normalized);
     }
 
-    function jobsForRecipient(routeId, recipient, limit = 20) {
+    function jobsForRecipient(routeId, recipient, limit = 20, scope) {
         const normalized = String(recipient || '').trim().toLowerCase();
         if (routeId !== config.route_id || !EVM_RE.test(normalized)) return [];
         const boundedLimit = Math.min(100, Math.max(1, Number(limit) || 20));
         return fs.readdirSync(jobsRoot).filter(name => /^[0-9a-f]{64}$/.test(name)).flatMap(name => {
             try { return [readJob(`0x${name}`)]; } catch (_) { return []; }
-        }).filter(job => job?.request?.ethereum_recipient === normalized)
+        }).filter(job => canAccess(job, scope) && job.request?.ethereum_recipient === normalized)
             .sort((a, b) => Number(b.created_at_unix || 0) - Number(a.created_at_unix || 0))
             .slice(0, boundedLimit);
     }
@@ -550,16 +555,16 @@ function create(runtime = {}, options = {}) {
                 message: 'NAVCoin export relay is not configured for this route.',
             });
         },
-        submitNavcoinExportRelayJob: (body) => {
+        submitNavcoinExportRelayJob: (body, scope) => {
             const route = routes.get(String(body?.route_id || ''));
             if (!route) throw Object.assign(new Error('NAVCoin export route is not configured.'),
                 { code: 'navcoin_export_route_not_configured' });
-            return route.submitNavcoinExportRelayJob(body);
+            return route.submitNavcoinExportRelayJob(body, scope);
         },
-        navcoinExportRelayJobStatus: (routeId, jobId) =>
-            routes.get(routeId)?.navcoinExportRelayJobStatus(routeId, jobId) || null,
-        navcoinExportRelayJobsForRecipient: (routeId, recipient, limit) =>
-            routes.get(routeId)?.navcoinExportRelayJobsForRecipient(routeId, recipient, limit) || [],
+        navcoinExportRelayJobStatus: (routeId, jobId, scope) =>
+            routes.get(routeId)?.navcoinExportRelayJobStatus(routeId, jobId, scope) || null,
+        navcoinExportRelayJobsForRecipient: (routeId, recipient, limit, scope) =>
+            routes.get(routeId)?.navcoinExportRelayJobsForRecipient(routeId, recipient, limit, scope) || [],
         closeNavcoinExportRelayJobs: () => {
             for (const route of routes.values()) route.closeNavcoinExportRelayJobs();
         },

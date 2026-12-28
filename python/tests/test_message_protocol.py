@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import importlib.util
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from postfiat_rpc import message_protocol as mp
@@ -46,6 +48,7 @@ _SDK_TYPES = {
     "postfiat.message.v1.X402PaymentRequired": mp.X402PaymentRequired,
     "postfiat.message.v1.X402PaymentSignature": mp.X402PaymentSignature,
     "postfiat.message.v1.X402PaymentResponse": mp.X402PaymentResponse,
+    "postfiat.message.v1.MessageKeyBinding": mp.MessageKeyBinding,
 }
 
 
@@ -62,7 +65,8 @@ def _hmac_test_signer(key: bytes):
 
 def _toy_xwing_kem(seed_secret: bytes):
     """Deterministic full-size (1216B pk / 1120B ct) KEM adapter for unit tests."""
-    pk = hashlib.shake_256(b"xwing-pk:" + seed_secret).digest(mp.XWING_PUBKEY_BYTES)
+    # Keep deterministic toy keys inside the FIPS 203 coefficient range.
+    pk = bytes(b & 0x77 for b in hashlib.shake_256(b"xwing-pk:" + seed_secret).digest(mp.XWING_PUBKEY_BYTES))
 
     def encap(peer_pk: bytes) -> tuple[bytes, bytes]:
         assert peer_pk == pk
@@ -141,6 +145,8 @@ class MessageProtocolVectorTests(unittest.TestCase):
                 ("postfiat.message.v1.X402PaymentRequired", bytes.fromhex(C1_VECTORS["V7_X402_HEADERS"]["required_hex"])),
                 ("postfiat.message.v1.X402PaymentSignature", bytes.fromhex(C1_VECTORS["V7_X402_HEADERS"]["signature_hex"])),
                 ("postfiat.message.v1.X402PaymentResponse", bytes.fromhex(C1_VECTORS["V7_X402_HEADERS"]["response_hex"])),
+                ("postfiat.message.v1.Envelope", bytes.fromhex(C1_VECTORS["V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING"]["envelope_hex"])),
+                ("postfiat.message.v1.MessageKeyBinding", bytes.fromhex(C1_VECTORS["V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING"]["key_binding_hex"])),
             ]
             for msg_type, raw in checks:
                 dec = subprocess.run(
@@ -169,7 +175,7 @@ class MessageProtocolVectorTests(unittest.TestCase):
             decoded = cls.decode(raw, **strict)
             self.assertEqual(decoded.encode(), raw, f"{label} {msg_type} does not re-encode byte for byte")
             checked += 1
-        self.assertEqual(checked, 17)
+        self.assertEqual(checked, 21)
 
     def test_payment_ref_hashes_are_48_bytes(self) -> None:
         h48, h32 = b"\x11" * mp.CHAIN_HASH_BYTES, b"\x11" * 32
@@ -568,6 +574,71 @@ class MessageProtocolVectorTests(unittest.TestCase):
         self.assertEqual(parsed["memo_data"], C1_VECTORS["V1_POINTER_V5_PUBLIC_TEXT"]["memo_data_hex"])
         self.assertEqual(parsed["aad"], C1_VECTORS["V5_ENVELOPE_PRIVATE_XWING_REWARD"]["aad_context_hex"])
 
+    def test_equal_epoch_binding_conflict(self) -> None:
+        sign_fn, verify_fn = _hmac_test_signer(b"binding test")
+        sender = b"s" * mp.ML_DSA_65_PUBKEY_BYTES
+        first = b"a" * mp.XWING_PUBKEY_BYTES
+        second = b"b" * mp.XWING_PUBKEY_BYTES
+
+        def sign(key=first, epoch=0, created=123, chain="chain-a"):
+            return mp.create_message_key_binding(
+                chain_id=chain, account=mp.derive_account_address(sender), account_pubkey=sender,
+                key_epoch=epoch, created_at_unix_ms=created, xwing_public_key=key, sign_fn=sign_fn,
+            )
+
+        def verify(binding):
+            return mp.verify_message_key_binding(binding, now_ms=125, verify_signature_fn=verify_fn)
+
+        original = sign()
+        verify(original.encode())
+        with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch conflict"):
+            verify(sign(second).encode())
+        with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch conflict"):
+            verify(sign(created=124))
+        self.assertEqual(verify(original), original)
+        verify(sign(chain="chain-b"))
+        with self.assertRaisesRegex(mp.MessageProtocolError, "signature invalid"):
+            verify(replace(original, key_epoch=1))
+        with self.assertRaisesRegex(mp.MessageProtocolError, "replace the previous"):
+            verify(sign(first, epoch=1))
+        verify(sign(second, epoch=1))
+        with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch rollback"):
+            verify(original)
+
+        # A separate wallet can restore its own pins independently of the process default.
+        pins = {}
+        mp.verify_message_key_binding(original, verify_signature_fn=verify_fn, now_ms=125, binding_pins=pins)
+        legacy = (0, mp.sha256(original.encode()))
+        self.assertEqual(pins[("chain-a", original.account)], (*legacy, original.key_id))
+        restored = {("chain-a", original.account): legacy}
+        mp.verify_message_key_binding(original, verify_signature_fn=verify_fn, now_ms=125, binding_pins=restored)
+        self.assertEqual(restored, pins)
+        with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch conflict"):
+            mp.verify_message_key_binding(sign(second), verify_signature_fn=verify_fn, now_ms=125, binding_pins=pins.copy())
+
+    def test_missing_commitment_requires_explicit_legacy_mode(self) -> None:
+        sign_fn, verify_fn = _hmac_test_signer(b"legacy test")
+        sender = b"s" * mp.ML_DSA_65_PUBKEY_BYTES
+        key, encap, decap = _toy_xwing_kem(b"legacy")
+        for visibility in (mp.Visibility.PRIVATE, mp.Visibility.SEALED):
+            header = mp.MessageHeader(
+                protocol_version=1, chain_id="test", sender_account=mp.derive_account_address(sender),
+                visibility=visibility, cipher_suite=mp.CipherSuite.XWING_XCHACHA20_POLY1305,
+                kind=mp.ContentKind.CHAT, schema_id=mp.SCHEMA_ID_TEXT_V1,
+            )
+            legacy = mp.seal_envelope(
+                header=header, body_plaintext=b"legacy", sender_pubkey=sender, sign_fn=sign_fn,
+                recipients=[mp.RecipientSpec(xwing_public_key=key, account="bob")],
+                xwing_encap_fn=encap, emit_cek_commitment=False,
+            )
+            options = dict(
+                verify_signature_fn=verify_fn, recipient_key_id=mp.compute_recipient_key_id(key), xwing_decap_fn=decap,
+            )
+            with self.assertRaisesRegex(mp.MessageProtocolError, "cek_commitment missing"):
+                mp.open_envelope(legacy.envelope_bytes, **options)
+            archived = mp.open_envelope(legacy.envelope_bytes, require_cek_commitment=False, **options)
+            self.assertEqual(archived.plaintext_body, b"legacy")
+
     def test_cek_commitment_blinded_sealed_and_epoch_rotation(self) -> None:
         sender_pk = b"\x31" * mp.ML_DSA_65_PUBKEY_BYTES
         sender_addr = mp.derive_account_address(sender_pk)
@@ -680,14 +751,15 @@ class MessageProtocolVectorTests(unittest.TestCase):
             sender_pubkey=sender_pk,
             signature=sig_fn(preimage),
         ).encode()
-        with self.assertRaisesRegex(mp.MessageProtocolError, "cek_commitment mismatch"):
-            mp.open_envelope(
-                forged_env,
-                verify_signature_fn=ver_fn,
-                recipient_key_id=bob_static_id,
-                xwing_decap_fn=decap_for(bob_pk),
-                require_cek_commitment=True,
-            )
+        for require_commitment in (True, False):
+            with self.assertRaisesRegex(mp.MessageProtocolError, "cek_commitment mismatch"):
+                mp.open_envelope(
+                    forged_env,
+                    verify_signature_fn=ver_fn,
+                    recipient_key_id=bob_static_id,
+                    xwing_decap_fn=decap_for(bob_pk),
+                    require_cek_commitment=require_commitment,
+                )
 
         # 3) Forward-secrecy epoch rotation & monotonic anti-downgrade check
         b0 = mp.create_message_key_binding(
@@ -710,7 +782,7 @@ class MessageProtocolVectorTests(unittest.TestCase):
         )
         self.assertEqual(b1.key_epoch, 1)
         verified_b1 = mp.verify_message_key_binding(
-            b1.encode(),
+            b1.encode(), now_ms=1764201700001,
             verify_signature_fn=ver_fn,
             expected_chain_id="postfiat-devnet-2",
             expected_account=sender_addr,
@@ -725,6 +797,105 @@ class MessageProtocolVectorTests(unittest.TestCase):
                 expected_account=sender_addr,
                 min_known_epoch=1,
             )
+
+    def test_reader_refuses_unset_visibility_and_wrong_cipher_suite(self) -> None:
+        """Spec section 2.4: visibility must be set, and each one has one cipher suite, in both headers.
+
+        ``seal_envelope`` refuses any other, so these envelopes are framed, encrypted and signed by hand:
+        only the label is wrong.
+        """
+        sign_fn, verify_fn = _hmac_test_signer(b"labels")
+        sender = b"s" * mp.ML_DSA_65_PUBKEY_BYTES
+        key, encap, decap = _toy_xwing_kem(b"labels")
+        key_id = mp.compute_recipient_key_id(key)
+        unset, public, private, sealed = mp.Visibility
+        old_label = mp.DOMAIN_XWING_WRAP_INFO.decode("ascii")
+
+        def envelope(visibility, header_suite, encryption_suite, label=None) -> bytes:
+            header = mp.MessageHeader(
+                protocol_version=1, chain_id="test", sender_account=mp.derive_account_address(sender),
+                visibility=visibility, cipher_suite=header_suite,
+                kind=mp.ContentKind.CHAT, schema_id=mp.SCHEMA_ID_TEXT_V1,
+            ).encode()
+            encryption_header, body = b"", b"hello"
+            if visibility != public:
+                label = label or (mp.PRIVATE_WRAP_V2 if visibility == private else old_label)
+                aad = mp.compute_aad_context("test", header, 0)
+                cek, nonce = b"\x01" * 32, b"\x02" * mp.AEAD_NONCE_BYTES
+                ciphertext, shared_secret = encap(key)
+                kek = mp.derive_xwing_wrap_kek(shared_secret, aad, key_id, kdf_info=mp._wrap_info(label, ""))
+                encryption_header = mp.XWingEncryptionHeader(
+                    cipher_suite=encryption_suite, aead_nonce=nonce, aad_context=aad, kdf_info=label,
+                    recipients=(mp.RecipientWrap(
+                        recipient_key_id=key_id, xwing_ciphertext=ciphertext, wrap_nonce=nonce,
+                        wrapped_cek=mp.xchacha20_poly1305_encrypt(kek, nonce, cek, aad),
+                    ),),
+                    cek_commitment=mp.compute_cek_commitment(cek, aad),
+                ).encode()
+                body = mp.xchacha20_poly1305_encrypt(cek, nonce, body, aad)
+            unsigned = mp.Envelope(
+                version=1, header_bytes=header, encryption_header_bytes=encryption_header, body_bytes=body,
+                signature_algorithm=mp.SignatureAlgorithm.ML_DSA_65, sender_pubkey=sender,
+            )
+            return replace(unsigned, signature=sign_fn(unsigned.signing_preimage())).encode()
+
+        def read(*labels) -> bytes:
+            return mp.open_envelope(
+                envelope(*labels), verify_signature_fn=verify_fn, recipient_key_id=key_id, xwing_decap_fn=decap,
+            ).plaintext_body
+
+        none, xwing = mp.CipherSuite.NONE, mp.CipherSuite.XWING_XCHACHA20_POLY1305
+        for visibility, suite in ((public, none), (private, xwing), (sealed, xwing)):
+            self.assertEqual(read(visibility, suite, suite), b"hello")
+            for wrong in set(mp.CipherSuite) - {suite}:
+                with self.subTest(visibility=visibility, wrong=wrong):
+                    with self.assertRaisesRegex(mp.MessageProtocolError, r"MessageHeader\.cipher_suite \d does not match"):
+                        read(visibility, wrong, suite)
+                    if visibility != public:
+                        with self.assertRaisesRegex(mp.MessageProtocolError, r"XWingEncryptionHeader\.cipher_suite"):
+                            read(visibility, suite, wrong)
+
+        # A wrap that does not bind the account is refused as PRIVATE. Leaving visibility unset must not change that.
+        with self.assertRaisesRegex(mp.MessageProtocolError, "legacy unbound PRIVATE wrap"):
+            read(private, xwing, xwing, old_label)
+        for label in (old_label, mp.PRIVATE_WRAP_V2):
+            with self.assertRaisesRegex(mp.MessageProtocolError, r"unsupported MessageHeader\.visibility: 0"):
+                read(unset, xwing, xwing, label)
+
+        # A number outside the enum is refused while the signed header is decoded.
+        with self.assertRaisesRegex(ValueError, "7 is not a valid Visibility"):
+            read(7, xwing, xwing)
+        with self.assertRaisesRegex(ValueError, "9 is not a valid CipherSuite"):
+            read(private, 9, xwing)
+
+    def test_shared_reader_labels(self) -> None:
+        """The same signed bytes as wallet-proxy/test_message_protocol.js, so the two readers can't drift apart."""
+        from dilithium_py.ml_dsa import ML_DSA_65
+
+        path = REPO_ROOT / "docs" / "fixtures" / "message-protocol" / "reader-labels-v1.json"
+        fixture = json.loads(path.read_text(encoding="utf-8"))
+        refusals = {
+            "header suite": r"MessageHeader\.cipher_suite \d does not match visibility",
+            "encryption suite": r"unsupported XWingEncryptionHeader\.cipher_suite",
+            "visibility": r"unsupported MessageHeader\.visibility: 0",
+            "unbound wrap": "legacy unbound PRIVATE wrap",
+        }
+        self.assertEqual(len(fixture["messages"]), 11)
+        for message in fixture["messages"]:
+            def read() -> bytes:
+                return mp.open_envelope(
+                    base64.b64decode(message["envelope_base64"]),
+                    verify_signature_fn=lambda preimage, sig, pubkey: ML_DSA_65.verify(pubkey, preimage, sig),
+                    recipient_key_id=bytes.fromhex(fixture["recipient_key_id_hex"]),
+                    xwing_decap_fn=lambda _: bytes.fromhex(message["kem_shared_hex"]),
+                ).plaintext_body
+
+            with self.subTest(visibility=message["visibility"], expect=message["expect"]):
+                if message["expect"] == "opens":
+                    self.assertEqual(read(), b"hello")
+                else:
+                    with self.assertRaisesRegex(mp.MessageProtocolError, refusals[message["expect"]]):
+                        read()
 
     def test_recipient_caps_and_chain_id_nul_guard(self) -> None:
         # 1) NUL byte in chain_id rejected

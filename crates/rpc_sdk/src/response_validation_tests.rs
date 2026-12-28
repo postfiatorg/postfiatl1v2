@@ -998,6 +998,22 @@
         assert_eq!(finality_summary.validator_count, 1);
         assert_eq!(finality_summary.vote_count, 1);
 
+        let names = vec![String::from("validator-0")];
+        let mut ctx = FinalityCommitteeAtHeight { height: 1, genesis_hash: hex96, activation_height: Some(1), validators: &names, registry_root: hex96 };
+        assert!(decode_tx_finality_summary_at(&tx, &ctx).is_err());
+        let mut compact = tx.clone();
+        let cert = compact.result.as_mut().unwrap()["block"]["header"]["certificate"].as_object_mut().unwrap();
+        cert.remove("votes");
+        let sig = "aa".repeat(3309);
+        let set = postfiat_types::compact_vote::CompactVoteSet::from_signatures(
+            postfiat_types::compact_vote::CompactVoteSetKind::BlockCertificate, hex96, &names,
+            [("validator-0", ML_DSA_65_ALGORITHM, sig.as_str())].into_iter()).unwrap();
+        cert.insert("vote_set".into(), json!(set.to_base64().unwrap()));
+        assert_eq!(decode_tx_finality_summary_at(&compact, &ctx).unwrap().vote_count, 1);
+        assert!(decode_tx_finality_summary(&compact).is_err());
+        ctx.registry_root = other_hex96;
+        assert!(decode_tx_finality_summary_at(&compact, &ctx).is_err());
+
         let mut bad_tx = tx;
         bad_tx.result.as_mut().expect("result")["receipt"]["tx_id"] = json!(other_hex96);
         assert!(matches!(
@@ -1152,6 +1168,7 @@
             registry_id: "cd".repeat(48),
         };
         let capabilities = postfiat_types::FastPayRecoveryCapabilitiesV1 {
+            mint_version: None,
             schema: postfiat_types::FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
             domain: domain.clone(),
             committee_epoch: 7,
@@ -1159,6 +1176,7 @@
             validator_count: 4,
             quorum: 3,
             policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                retired_schemes: Default::default(),
                 schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
                 activation_height: 90,
                 max_validity_blocks: 20,
@@ -1166,6 +1184,7 @@
             },
         };
         let recovery = postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: 7,
             lock_id: "00".repeat(48),
@@ -1375,10 +1394,8 @@
         let master_seed_hex = "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F";
         let backup = wallet_backup_from_master_seed("postfiat-wallet-sdk", master_seed_hex, 2)
             .expect("wallet backup");
-        assert_eq!(
-            backup.master_seed_hex,
-            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-        );
+        assert!(backup.master_seed_hex.is_empty());
+        assert!(!serde_json::to_string(&backup).unwrap().contains(&master_seed_hex.to_lowercase()));
 
         let identity = wallet_identity_from_backup(&backup).expect("wallet identity");
         assert_eq!(identity.algorithm_id, ML_DSA_65_ALGORITHM);
@@ -5437,6 +5454,53 @@
     }
 
     #[test]
+    fn account_tx_rows_validate_fastpay_transfers_and_unwraps() {
+        let id = "ab".repeat(48);
+        let address = "pf-exchange";
+        let validate = |row| {
+            validate_response_kind(
+                &exchange_account_tx_response(address, &id, vec![row]),
+                RpcResponseKind::AccountTx,
+            )
+        };
+        let mut transfer = exchange_account_tx_rows(address, &id).remove(0);
+        transfer["batch_kind"] = json!("fastpay");
+        transfer["transaction_kind"] = json!("owned_transfer_v3");
+        transfer["tx_role"] = json!("fastpay_transfer");
+        transfer["fill_index"] = json!(0);
+        transfer["order_hash"] = json!(id);
+        transfer["certificate_digest"] = json!("bc".repeat(48));
+        transfer["fastpay_lock_id"] = json!(id);
+        validate(transfer.clone()).expect("native transfer");
+        for field in ["order_hash", "fastpay_lock_id", "certificate_digest"] {
+            let mut malformed = transfer.clone();
+            malformed[field] = json!("bad");
+            assert!(validate(malformed).is_err(), "invalid {field}");
+        }
+        transfer["asset_id"] = json!("cd".repeat(48));
+        transfer["from"] = json!(address);
+        transfer["tx_role"] = json!("fastpay_self_transfer");
+        validate(transfer.clone()).expect("issued self transfer");
+
+        let mut unwrap = transfer.clone();
+        unwrap["transaction_kind"] = json!("owned_unwrap_v3");
+        unwrap["tx_role"] = json!("fastpay_unwrap");
+        assert!(
+            validate(unwrap.clone()).is_err(),
+            "unwrap with output index"
+        );
+        unwrap.as_object_mut().unwrap().remove("fill_index");
+        validate(unwrap.clone()).expect("issued unwrap");
+        unwrap["tx_role"] = json!("fastpay_transfer");
+        assert!(validate(unwrap).is_err());
+        transfer["batch_kind"] = json!("transparent");
+        assert!(validate(transfer).is_err());
+        let mut wrong_kind = exchange_account_tx_rows(address, &id).remove(0);
+        wrong_kind["batch_kind"] = json!("fastpay");
+        assert!(validate(wrong_kind).is_err());
+    }
+
+    #[test]
     fn account_tx_rows_accept_memo_contents_and_shielded_withdrawal_credits() {
         let hex96 = "ab".repeat(48);
         let address = "pf-exchange";
@@ -5568,6 +5632,17 @@
     }
 
     #[test]
+    fn native_wallet_default_fee_limit() {
+        let backup = wallet_backup_from_master_seed("fixture", "51".repeat(32), 0).unwrap();
+        let fields = WalletSignTransferFields {
+            chain_id: "fixture".into(), genesis_hash: "ab".repeat(48), protocol_version: 1,
+            to: format!("pf{}", "12".repeat(20)), amount: 1, fee: 100_001, sequence: 1,
+        };
+        assert!(wallet_sign_transfer_from_fields(&backup, fields).err()
+            .is_some_and(|e| e.to_string().contains("Fee exceeds wallet limit")));
+    }
+
+    #[test]
     fn r2_r5_r22_wallet_restores_v1_backup_and_round_trips_both_transfer_scheme_fields() {
         let backup = wallet_backup_from_master_seed("postfiat-local", "51".repeat(32), 2).unwrap();
         let encoded = serde_json::to_vec(&backup).unwrap();
@@ -5661,9 +5736,42 @@
             &payment.signature_hex,
             &payment.unsigned.signing_bytes(),
         );
+        // The current constructor exports a checksummed child. Recreate
+        // the original master-seed backup and verify the same identity.
+        let mut child = backup.clone();
+        backup.schema = "postfiat-wallet-backup-v1".into();
+        backup.master_seed_hex = "51".repeat(32);
+        backup.child_seed.clear();
+        backup.checksum.clear();
+        assert_eq!(
+            wallet_identity_from_backup(&backup).unwrap().address,
+            identity.address
+        );
+        let legacy = wallet_sign_payment_v2_from_fields(&backup, fields.clone()).unwrap();
+        assert_eq!(legacy.public_key_hex, identity.public_key_hex);
+        assert_wallet_context_binding(
+            &legacy.public_key_hex,
+            &legacy.signature_hex,
+            &legacy.unsigned.signing_bytes(),
+        );
         for foreign in ["ML-DSA-87", "SLH-DSA-SHA2-256s", "unknown"] {
+            child.algorithm_id = foreign.into();
+            assert_eq!(
+                wallet_identity_from_backup(&child).unwrap_err().to_string(),
+                "invalid wallet child or backup checksum"
+            );
+            assert_eq!(
+                wallet_sign_payment_v2_from_fields(&child, fields.clone())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid wallet child or backup checksum"
+            );
             backup.algorithm_id = foreign.into();
             let expected = format!("wallet backup uses unsupported algorithm `{foreign}`");
+            assert_eq!(
+                derive_wallet_key_pair(&child).unwrap_err().to_string(),
+                expected
+            );
             assert_eq!(
                 derive_wallet_key_pair(&backup).unwrap_err().to_string(),
                 expected
@@ -5690,6 +5798,29 @@
         fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
         wipes_on_drop(&backup);
         wipes_on_drop(&key);
-        assert!(!format!("{backup:?}").contains(&backup.master_seed_hex));
+        assert!(!format!("{backup:?}").contains(&backup.child_seed));
         assert!(!format!("{key:?}").contains(&format!("{:?}", &key.private_key[..])));
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn validators_v2_binds_the_public_record_to_its_voting_slot() {
+        use postfiat_types::validator_profile::{ACTIVE, EMERGENCY};
+        for scheme in [ACTIVE, EMERGENCY] {
+            let active = "ab".repeat(ACTIVE.public_key_len());
+            let emergency = "cd".repeat(EMERGENCY.public_key_len());
+            let public = if scheme == ACTIVE { &active } else { &emergency };
+            let mut result = json!({
+                "schema": "postfiat-validators-v2", "epoch": 1, "vote_scheme": scheme.algorithm_id(),
+                "chain_id": "local", "genesis_hash": "a".repeat(96), "protocol_version": 1,
+                "validator_count": 1, "registry_root": "b".repeat(96), "committee_root": "c".repeat(96),
+                "source_file": "validator_registry.json",
+                "validators": [{"node_id": "validator-0", "algorithm_id": scheme.algorithm_id(), "public_key_hex": public}],
+                "bindings": [{"validator_id": "validator-0", "vote_key": active, "emergency_key": emergency,
+                    "link_key": "ef".repeat(EMERGENCY.public_key_len())}]
+            });
+            validate_validators_result(&result).unwrap();
+            result["schema"] = "postfiat-validators-v1".into();
+            assert!(validate_validators_result(&result).is_err());
+        }
     }

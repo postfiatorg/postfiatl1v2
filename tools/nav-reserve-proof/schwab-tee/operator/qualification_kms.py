@@ -11,12 +11,12 @@ def context(plan):
     return {"Project": "yolo-nitro-qualification", "QualificationRun": plan["runId"]}
 
 
-def key_policy(plan, pcrs, *, release=True):
+def key_policy(plan, pcrs, *, release=True, operator_arn=None):
     if set(pcrs) != {"0", "1", "2"} or any(len(v) != 96 or v == "0" * 96 or
             any(c not in "0123456789abcdef" for c in v) for v in pcrs.values()):
         raise ValueError("three explicit non-debug PCRs are required")
     account = plan["accountId"]
-    operator = f"arn:aws:iam::{account}:user/boxpft"
+    operator = operator_arn or plan.get("operatorArn") or f"arn:aws:iam::{account}:user/boxpft"
     role = f"arn:aws:iam::{account}:role/yolo-nitro-parent-v1"
     ctx = context(plan)
     conditions = {"StringEquals": {"kms:EncryptionContext:" + k: v for k, v in ctx.items()},
@@ -45,7 +45,8 @@ def create_key(aws, plan, pcrs, directory, name):
     kms = client(aws, "kms", plan)
     if len(owned_keys(kms, plan)) >= plan["kmsKeyLimit"]:
         raise ValueError("approved key count already reached")
-    policy = key_policy(plan, pcrs)
+    operator_arn = client(aws, "sts", plan).get_caller_identity()["Arn"]
+    policy = key_policy(plan, pcrs, operator_arn=operator_arn)
     write_json(directory / (name + "-policy.json"), policy)
     result = kms.create_key(Policy=json.dumps(policy), Description=plan["runId"] + " " + name + " SYNTHETIC ONLY",
         KeyUsage="ENCRYPT_DECRYPT", KeySpec="SYMMETRIC_DEFAULT", MultiRegion=False,

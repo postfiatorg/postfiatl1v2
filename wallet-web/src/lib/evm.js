@@ -1,3 +1,5 @@
+import { parseDecimalAtoms } from '../../../wallet-extension/lib/units.js';
+import { hasAcceptedReceipt } from '../../../wallet-extension/lib/reviewed-signing.js';
 // EVM integration via MetaMask (window.ethereum).
 // Handles governed USDC approval and bridge vault deposits on Ethereum.
 // The wallet proxy relays confirmed vault deposits into PFTL.
@@ -249,7 +251,7 @@ function keccak256Utf8(value) {
 
 export function sha3_384DomainHex(domain, payload) {
   const domainBytes = utf8Bytes(domain);
-  const payloadBytes = utf8Bytes(payload);
+  const payloadBytes = payload instanceof Uint8Array ? payload : utf8Bytes(payload);
   const preimage = new Uint8Array(domainBytes.length + 1 + payloadBytes.length);
   preimage.set(domainBytes, 0);
   preimage[domainBytes.length] = 0;
@@ -453,6 +455,12 @@ export async function depositToEthereumBridge(
   });
 }
 
+function acceptedEthereumReceipt(receipt, txHash) {
+  return hasAcceptedReceipt('ethereum', {
+    tx_id: receipt?.transactionHash?.toLowerCase(), code: receipt?.status, accepted: Boolean(receipt?.blockNumber),
+  }, txHash?.toLowerCase());
+}
+
 export async function waitForReceipt(txHash, timeoutMs = 120000, pollIntervalMs = 3000) {
   if (!hasMetaMask()) throw new Error('MetaMask not found');
   const deadline = Date.now() + timeoutMs;
@@ -463,8 +471,7 @@ export async function waitForReceipt(txHash, timeoutMs = 120000, pollIntervalMs 
         params: [txHash],
       });
       if (receipt && receipt.blockNumber) {
-        const status = Number.parseInt(receipt.status || '0x0', 16);
-        if (status === 1) return receipt;
+        if (acceptedEthereumReceipt(receipt, txHash)) return receipt;
         throw new Error(`Transaction ${txHash} failed (status ${receipt.status})`);
       }
     } catch (e) {
@@ -484,7 +491,7 @@ export async function watchDepositEvent(vaultContract, txHash, expectedRouteBind
     method: 'eth_getTransactionReceipt',
     params: [txHash],
   });
-  if (!receipt || !Array.isArray(receipt.logs)) return null;
+  if (!acceptedEthereumReceipt(receipt, txHash) || !Array.isArray(receipt.logs)) return null;
 
   const eventTopic = keccak256Utf8(DEPOSIT_EVENT_SIGNATURE);
   const vaultAddress = vaultContract.toLowerCase();
@@ -531,13 +538,14 @@ function parseDepositEventLog(log) {
   };
 }
 
-export function usdcToAtoms(usdcAmount) {
-  // USDC has 6 decimals
-  const parts = String(usdcAmount).split('.');
-  const whole = BigInt(parts[0] || '0');
-  let frac = parts[1] || '';
-  frac = frac.padEnd(USDC_DECIMALS, '0').slice(0, USDC_DECIMALS);
-  return whole * BigInt(10 ** USDC_DECIMALS) + BigInt(frac || '0');
+export function parseUsdcAtoms(amount) {
+  return parseDecimalAtoms(amount, USDC_DECIMALS, (1n << 256n) - 1n);
+}
+
+export function usdcToAtoms(amount) {
+  const atoms = parseUsdcAtoms(amount);
+  if (atoms === null) throw new Error('USDC amount requires an exact decimal with at most six fractional digits');
+  return atoms;
 }
 
 export function atomsToUsdc(atoms) {

@@ -19,6 +19,7 @@ fn v2_installation_binds_certificates_retained_under_v1() {
     let mut order = OwnedTransferOrderV3 {
         domain: old.certificate_domain(),
         recovery: FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(), committee_epoch: 1,
             lock_id: String::new(), valid_from_height: 10, expires_at_height: 20,
             recovery_closes_at_height: 30,
@@ -49,6 +50,7 @@ fn v2_installation_binds_certificates_retained_under_v1() {
         revealed_at_height: 21, certificate,
     };
     let policy = FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(), activation_height: 10,
         max_validity_blocks: 20, max_recovery_blocks: 20,
     };

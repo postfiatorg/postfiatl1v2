@@ -42,6 +42,8 @@ fn signed_offer_prune(
     let address = address_from_public_key(&key.public_key);
     let public_key_hex = bytes_to_hex(&key.public_key);
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -60,6 +62,7 @@ fn signed_offer_prune(
     };
     let signature = ml_dsa_65_sign(&key.private_key, &unsigned.signing_bytes()).expect("sign");
     let account = Account {
+        root_authority: None,
         address,
         balance: 10_000_000,
         sequence: 0,
@@ -83,13 +86,11 @@ fn signed_offer_prune(
 #[test]
 fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
     let dir = review_test_dir("ratify");
-    init(InitOptions {
-        data_dir: dir.clone(),
-        chain_id: "postfiat-train-a-ratify".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 1,
-    })
-    .expect("initialize store");
+    let mut genesis = Genesis::for_new_chain("postfiat-train-a-ratify", 1);
+    // Let governance activate sound circuits at height 10 on this pre-cutover chain.
+    genesis.asset_orchard_sound_circuits_v1_activation_height = None;
+    init_with_genesis(dir.clone(), "validator-0".to_string(), genesis)
+        .expect("initialize store");
     let store = NodeStore::new(&dir);
     let genesis = store.read_genesis().expect("read genesis");
     let ratify = |kind: &str, value: u32, file: &str| {
@@ -112,6 +113,12 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
     ] {
         assert!(
             ratify(kind, 0, "zero.json").is_err(),
@@ -149,11 +156,29 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => {
                 compatibility.navcoin_vault_safety_v1_active(height)
             }
+            postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT => {
+                compatibility.arbitrum_bridge_retirement_v1_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT => {
+                compatibility.pfusdc_arc_recovery_v1_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT => {
+                compatibility.vault_bridge_proof_lock_v1_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT => {
+                compatibility.vault_bridge_deposit_liveness_v1_active(height)
+            }
             postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT => {
                 compatibility.asset_orchard_sound_circuits_v1_active(height)
             }
             postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT => {
                 compatibility.fastpay_recovery_v2_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT => {
+                compatibility.fastpay_redemption_v1_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT => {
+                compatibility.fastpay_strict_votes_v1_active_at(height)
             }
             _ => compatibility.asset_gate_v1_active(height),
         };
@@ -215,6 +240,7 @@ fn review_key(seed: u8) -> ReviewKey {
 
 fn review_account(key: &ReviewKey) -> Account {
     Account {
+        root_authority: None,
         address: key.address.clone(),
         balance: 10_000_000,
         sequence: 0,
@@ -231,6 +257,8 @@ fn review_nft_tx(
     operation: NftTransactionOperation,
 ) -> SignedNftTransaction {
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -367,7 +395,7 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         &issuer,
         1,
         NFT_MINT_TRANSACTION_KIND,
-        review_mint(&issuer, &owner.address, 1, NFT_FLAG_TRANSFERABLE | NFT_FLAG_ISSUER_BURNABLE, 0),
+        review_mint(&issuer, &issuer.address, 1, NFT_FLAG_TRANSFERABLE | NFT_FLAG_ISSUER_BURNABLE, 0),
     );
     let minted =
         execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &mint, 6, compatibility);
@@ -389,7 +417,7 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         NFT_BURN_TRANSACTION_KIND,
         NftTransactionOperation::NftBurn(NftBurnOperation {
             nft_id: nft_id(&genesis.chain_id, &issuer.address, "COL", 1).expect("nft id"),
-            owner: owner.address.clone(),
+            owner: issuer.address.clone(),
             issuer: issuer.address.clone(),
         }),
     );
@@ -491,6 +519,8 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         )
         .expect("escrow");
         let unsigned = postfiat_types::UnsignedEscrowTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,

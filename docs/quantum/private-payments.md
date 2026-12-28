@@ -1,5 +1,9 @@
 # Quantum-Safe Private Payments
 
+**Testnet-1 status.** Private payments remain unverified after the
+[16 December restart](../status/network-status.md#privacy-and-nft-minting).
+The November activation below belongs to devnet-2.
+
 Peel-Binius-Shielded is Post Fiat L1's quantum-safe private payment system.
 Its current version, **PFSH03**, adds an ML-DSA-65 spend authorization for each
 input note. It has been on `main` since #280 (`b121df606`). By the handoff of 27
@@ -106,10 +110,10 @@ sha256sum -c SHA256SUMS
 
 ## What is missing
 
-PFSH03 runs on the controlled devnet only; no public network runs it. On local test chains validators verify and
+On local test chains validators verify and
 settle payments, the pool keeps its own ledger, and a command-line wallet and the browser wallet shield, pay and exit
 for PFT and pfUSDC. The six-validator upgrade rehearsal is done. No external review of the cryptography and the code
-is recorded (the package for reviewers is ready). The activation at block 1910 is on the controlled devnet, not on a public network. The build plan
+is recorded (the package for reviewers is ready). The build plan
 is [Integrating PFSH02 private payments into Post Fiat L1](../specs/pq-private-payments-integration.md).
 The historical M1–M8 results below cover the standalone fixture and the original L1 profile 1, which charged a public PFT payer on issued spends.
 
@@ -142,8 +146,7 @@ zero-knowledge argument that privacy depends on (Appendix B). The PFSH02 argumen
 The PFSH03 authorization argument uses per-input signatures and extraction. The Lean declaration
 for Theorem 4 assumes the bound and records its terms. Privacy and authorization also rely on assumptions about
 SHAKE256 and ML-KEM-1024 that the specification marks as non-standard and gives no numbers for. M8 names an external
-review of the verifier and these proofs as a condition of activation. None is recorded. PFSH03 is active on the
-controlled devnet from block 1910, which is not a public network.
+review of the verifier and these proofs as a condition of activation. None is recorded.
 
 Privacy here covers the contents of payments. It does not hide network-level information such as the IP address or
 timing of a submission, and a small pool hides less than a large one.

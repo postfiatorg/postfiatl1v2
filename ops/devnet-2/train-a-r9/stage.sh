@@ -7,6 +7,10 @@
 set -euo pipefail
 source /home/postfiat/var/train-a-r9/env
 test -x "$B" && test -s "$EVID/source-revision"
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+candidate="$B"
+python3 "$REPO_ROOT/scripts/verify-release" --keyset-file /etc/postfiat/release-keyset.json \
+  --manifest-file "$(dirname "$candidate")/release-manifest.json" --binary-file "$candidate"
 sha256sum "$B" | cut -d" " -f1 > "$EVID/binary.sha256.tmp"; echo "$(cat $EVID/binary.sha256.tmp)  postfiat-node" > "$EVID/binary.sha256"; rm "$EVID/binary.sha256.tmp"
 SHA=$(cut -d" " -f1 "$EVID/binary.sha256")
 rev=$(cat "$EVID/source-revision")

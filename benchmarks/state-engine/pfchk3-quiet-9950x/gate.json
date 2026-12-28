@@ -1,0 +1,307 @@
+{
+  "ratios": [
+    [
+      "mixed",
+      "ms",
+      1.0158459288152122,
+      1.019966402687785,
+      1.0361287176986838
+    ],
+    [
+      "mixed",
+      "physical_read",
+      0.9948039678790742,
+      1.0047483380816715,
+      0.9995276334435522
+    ],
+    [
+      "exact",
+      "ms",
+      1.1075464819540648,
+      1.0133076271983448,
+      1.1222852976407478
+    ],
+    [
+      "exact",
+      "physical_read",
+      1.0,
+      1.0,
+      1.0
+    ],
+    [
+      "small",
+      "ms",
+      1.0183129855715871,
+      1.033242506811989,
+      1.0521642619311875
+    ],
+    [
+      "small",
+      "physical_read",
+      1.0,
+      1.0,
+      1.0
+    ]
+  ],
+  "failures": [
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "0",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "1",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "2",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "3",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "4",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "7",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "8",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "11",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "12",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "13",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "14",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "15",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "16",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "18",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "20",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "21",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "22",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "23",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "26",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "27",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "28",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      1000000,
+      "cold",
+      "mixed",
+      "29",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      11000000,
+      "cold",
+      "mixed",
+      "5",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      11000000,
+      "cold",
+      "mixed",
+      "6",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      11000000,
+      "cold",
+      "mixed",
+      "14",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      11000000,
+      "cold",
+      "mixed",
+      "16",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      21000000,
+      "cold",
+      "mixed",
+      "26",
+      [
+        "overlapping cold old-value pages"
+      ]
+    ],
+    [
+      "exact",
+      "hashes",
+      1000000,
+      11000000,
+      "work exceeds added path depth",
+      26556.5
+    ],
+    [
+      "small",
+      "hashes",
+      1000000,
+      11000000,
+      "work exceeds added path depth",
+      336.0
+    ]
+  ]
+}

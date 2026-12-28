@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """B23 OPS lane: submit ONE ordinary asset transaction, only while chain.lock says "ops".
 
-Mirrors .scratch-deposit/pftl.py (quote -> offline sign -> finality submit ->
+Mirrors ops/b23/helpers/pftl.py (quote -> offline sign -> finality submit ->
 literal receipt check -> six-node convergence) but carries the OPS lock check
 instead of the MINT one. Keys are passed to the signer by PATH only; nothing
 key-bearing is printed or written here.
@@ -18,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".scratch-deposit"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ops" / "b23" / "helpers"))
 import pftl  # noqa: E402  (read helpers only: rpc, ssh_rpc, accepted_codes, wait_converged)
 
 LOCK = Path("/home/postfiat/repos/b23-coord/chain.lock")

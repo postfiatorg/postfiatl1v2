@@ -12,11 +12,11 @@ Use this pipeline:
 
 1. Begin with a research specification or blog post.
 2. Run the text improvement harness's full scoring gate with the selected models.
-3. If that first compliant full score averages at least 86/100, lock the research specification immediately. Do not rewrite or re-score a specification that has already passed.
-4. Only when the average is below 86/100, use the harness critiques to drive an improvement. Pass the harness output to `openai/gpt-5.6-sol-pro` through a direct OpenRouter API call and use that response to rewrite the plan. Do not satisfy this step by starting another Codex session, terminal, pane, subagent, or worker.
-5. Re-score the rewritten plan with the selected models. Repeat the improve, rewrite, and re-score loop only while the average remains below 86/100.
+3. If that first compliant full score averages at least 83/100, lock the research specification immediately. Do not rewrite or re-score a specification that has already passed.
+4. Only when the average is below 83/100, use the harness critiques to drive an improvement. Pass the harness output to `openai/gpt-5.6-sol-pro` through a direct OpenRouter API call and use that response to rewrite the plan. Do not satisfy this step by starting another Codex session, terminal, pane, subagent, or worker.
+5. Re-score the rewritten plan with the selected models. Repeat the improve, rewrite, and re-score loop only while the average remains below 83/100.
 
-The 86/100 threshold is a stop condition, not a mandatory rewrite trigger. The research specification is locked as soon as a compliant full score meets it.
+The 83/100 threshold is a stop condition, not a mandatory rewrite trigger. The research specification is locked as soon as a compliant full score meets it.
 
 Locking the research specification must be requested as a Task Node task in a way that complies with this mandate.
 

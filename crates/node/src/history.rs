@@ -929,9 +929,21 @@ pub fn history_prune(options: HistoryOptions) -> io::Result<HistoryPruneReport> 
     let checkpoint = build_history_checkpoint_state(&store, prune_up_to_height, &proof)?;
     let artifacts = build_history_prune_artifacts(&plan, checkpoint, blocks, archive, receipts)?;
 
+    commit_history_prune(&store, plan, artifacts)
+}
+
+fn commit_history_prune(
+    store: &NodeStore,
+    plan: HistoryPrunePlanReport,
+    artifacts: HistoryPruneArtifacts,
+) -> io::Result<HistoryPruneReport> {
+    // Run the same checks as restart and recovery before either storage
+    // backend publishes a checkpoint or removes any history.
+    validate_history_prune_pending(store, &artifacts.pending)?;
+    let prune_up_to_height = artifacts.pending.checkpoint.pruned_up_to_height;
     if store.transactional_storage_active()? {
         let genesis = store.read_genesis()?;
-        let expected_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
+        let expected_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
         let checkpoint_bytes =
             serde_json::to_vec(&artifacts.pending.checkpoint).map_err(invalid_data)?;
         // The read summary carries the meta the prune changes.
@@ -955,9 +967,9 @@ pub fn history_prune(options: HistoryOptions) -> io::Result<HistoryPruneReport> 
             ));
         }
         let verify_after_prune = verify_blocks(NodeOptions {
-            data_dir: options.data_dir.clone(),
+            data_dir: store.data_dir().to_path_buf(),
         })?;
-        append_history_prune_journal_record(&store, artifacts.pending.journal_record.clone())?;
+        append_history_prune_journal_record(store, artifacts.pending.journal_record.clone())?;
         let remaining_batch_count = artifacts.remaining_archive.batches.len();
         let pruned_block_count = artifacts.pending.journal_record.pruned_block_count;
         let pruned_batch_count = artifacts.pending.journal_record.pruned_batch_count;
@@ -979,7 +991,7 @@ pub fn history_prune(options: HistoryOptions) -> io::Result<HistoryPruneReport> 
         });
     }
 
-    write_history_prune_pending_file(&store, &artifacts.pending)?;
+    write_history_prune_pending_file(store, &artifacts.pending)?;
     write_history_checkpoint_state_file(
         &store.data_dir().join(HISTORY_CHECKPOINT_FILE),
         &artifacts.pending.checkpoint,
@@ -989,9 +1001,9 @@ pub fn history_prune(options: HistoryOptions) -> io::Result<HistoryPruneReport> 
     store.write_receipts(&artifacts.remaining_receipts)?;
 
     let verify_after_prune = verify_blocks(NodeOptions {
-        data_dir: options.data_dir.clone(),
+        data_dir: store.data_dir().to_path_buf(),
     })?;
-    append_history_prune_journal_record(&store, artifacts.pending.journal_record.clone())?;
+    append_history_prune_journal_record(store, artifacts.pending.journal_record.clone())?;
     remove_history_prune_pending_file(&store)?;
     let remaining_receipt_count = artifacts.remaining_receipts.len();
     let remaining_batch_count = artifacts.remaining_archive.batches.len();
@@ -1310,6 +1322,44 @@ pub(super) fn read_history_checkpoint_state_optional(
     Ok(checkpoint)
 }
 
+// Each ordered batch represents one height. A reader starts with no cached
+// prefix, while the builder extends its verified prefix one block at a time.
+fn history_checkpoint_state_root(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered_batches: &[String],
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+    prefix: &mut Option<postfiat_storage::OrderedHistoryCommitment>,
+) -> io::Result<String> {
+    let height = ordered_batches.len() as u64;
+    if effective_storage_commitment_activation_height(genesis, governance)
+        .is_none_or(|activation| height < activation)
+    {
+        return replicated_state_root(
+            genesis,
+            governance,
+            ledger,
+            ordered_batches,
+            shielded,
+            bridge,
+        );
+    }
+    let commitment = match prefix {
+        Some(commitment) => commitment,
+        None => prefix.insert(postfiat_storage::OrderedHistoryCommitment::genesis(
+            &genesis.chain_id,
+            &genesis_hash(genesis),
+            genesis.protocol_version,
+        )?),
+    };
+    for batch_id in &ordered_batches[commitment.count as usize..] {
+        *commitment = commitment.append(batch_id)?;
+    }
+    replicated_state_root_v2(genesis, governance, ledger, commitment, shielded, bridge)
+}
+
 fn validate_history_checkpoint_state(
     store: &NodeStore,
     checkpoint: &HistoryCheckpointState,
@@ -1353,13 +1403,14 @@ fn validate_history_checkpoint_state(
             "history checkpoint ordered batch prefix length does not match pruned height",
         ));
     }
-    let expected_state_root = replicated_state_root(
+    let expected_state_root = history_checkpoint_state_root(
         &genesis,
         &checkpoint.governance,
         &checkpoint.ledger,
         &checkpoint.ordered_batches,
         &checkpoint.shielded,
         &checkpoint.bridge,
+        &mut None,
     )?;
     if checkpoint.checkpoint_state_root != expected_state_root {
         return Err(io::Error::new(
@@ -1398,6 +1449,13 @@ fn validate_history_checkpoint_state(
         &checkpoint.governance,
         "history checkpoint",
     )?;
+    if genesis.validator_profile.is_some() {
+        let (names, registry) = consensus_artifacts::vote_registry_at(&genesis, &checkpoint.governance, &checkpoint.validator_registry, checkpoint.pruned_up_to_height)?;
+        if registry != checkpoint.validator_registry || names != active_validator_ids(&checkpoint.governance)? {
+            return Err(invalid_data("checkpoint registry differs from its effective profile roster"));
+        }
+        return validate_validator_registry_for_validators(&registry, &names);
+    }
     let checkpoint_registry = validator_registry_for_committed_block(
         &checkpoint.validator_registry,
         &checkpoint.governance,
@@ -1623,6 +1681,22 @@ pub(super) fn logical_tip_hash(store: &NodeStore, blocks: &BlockLog) -> io::Resu
         .unwrap_or_else(|| "genesis".to_string()))
 }
 
+/// The logical tip height: the last retained block, or the history
+/// checkpoint height when the retained block log is empty, or 0.
+pub(super) fn logical_tip_height(store: &NodeStore, blocks: &BlockLog) -> io::Result<u64> {
+    match blocks.blocks.last() {
+        Some(tip) => Ok(tip.header.height),
+        None => history_base_height(store),
+    }
+}
+
+/// The height of the block after the logical tip, with checked addition.
+pub(super) fn logical_next_height(store: &NodeStore, blocks: &BlockLog) -> io::Result<u64> {
+    logical_tip_height(store, blocks)?
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chain tip height overflow"))
+}
+
 pub(super) fn build_history_checkpoint_state(
     store: &NodeStore,
     prune_up_to_height: u64,
@@ -1695,6 +1769,10 @@ fn build_history_checkpoint_state_from_sources(
     let base_height;
     let mut registry_update_ids;
     let mut native_fee_burn_total;
+    let mut nav_parent_root = existing_checkpoint
+        .as_ref()
+        .map(|c| c.checkpoint_state_root.clone())
+        .unwrap_or_default();
     if let Some(checkpoint) = existing_checkpoint {
         base_height = checkpoint.pruned_up_to_height;
         native_fee_burn_total = checkpoint.native_fee_burn_total.ok_or_else(|| {
@@ -1719,28 +1797,14 @@ fn build_history_checkpoint_state_from_sources(
         base_height = 0;
         native_fee_burn_total = 0;
         validator_registry = read_validator_registry_replay_base(store)?;
-        governance = GovernanceState::new(genesis.validator_count);
+        governance = genesis.initial_governance();
         ledger = genesis_ledger_state(&genesis, faucet_account)?;
         ordered_batches = Vec::new();
         shielded = pq_payment_fixture::genesis_shielded_state(&genesis)?;
         bridge = BridgeState::empty();
         registry_update_ids = HashSet::new();
     }
-    let mut ordered_history = if effective_storage_commitment_activation_height(&genesis, &governance)
-        .is_some()
-    {
-        let mut commitment = postfiat_storage::OrderedHistoryCommitment::genesis(
-            &genesis.chain_id,
-            &genesis_hash_hex,
-            genesis.protocol_version,
-        )?;
-        for batch_id in &ordered_batches {
-            commitment = commitment.append(batch_id)?;
-        }
-        Some(commitment)
-    } else {
-        None
-    };
+    let mut ordered_history = None;
     let replay_base_native_supply = native_pft_live_total(&ledger, &shielded)?;
     if !has_existing_checkpoint
         && replay_base_native_supply != u128::from(genesis.expected_native_supply_atoms())
@@ -1773,6 +1837,28 @@ fn build_history_checkpoint_state_from_sources(
     }
 
     for block in selected_blocks {
+        crate::policy_cutover::project(&genesis,&mut governance,&mut ledger,block.header.height,&block.header.parent_hash);
+        // Seal the parent once before cloning any transaction trials, even
+        // when a legacy-only prefix has no header field.
+        ledger.block_pftl_receipt_root().map_err(invalid_data)?;
+        if let Some(gate) =
+            postfiat_types::navcoin_overlay_guardrails_v1_activation_height(&genesis, &governance)
+        {
+            let parent_height = block
+                .header
+                .height
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("invalid block height"))?;
+            postfiat_execution::checkpoint_nav_cutoff_with_governance(
+                &mut ledger,
+                shielded.asset_orchard_balances(),
+                parent_height,
+                &nav_parent_root,
+                gate,
+                Some(&governance),
+            );
+        }
+        nav_parent_root.clone_from(&block.header.state_root);
         let native_supply_before = native_pft_live_total(&ledger, &shielded)?;
         let Some(archive_entry) = archive.find(&block.header.batch_kind, &block.header.batch_id)
         else {
@@ -1843,50 +1929,20 @@ fn build_history_checkpoint_state_from_sources(
             ));
         }
         ordered_batches.push(block.header.batch_id.clone());
-        if ordered_history.is_none()
-            && effective_storage_commitment_activation_height(&genesis, &governance).is_some()
-        {
-            let mut commitment = postfiat_storage::OrderedHistoryCommitment::genesis(
-                &genesis.chain_id,
-                &genesis_hash_hex,
-                genesis.protocol_version,
-            )?;
-            for batch_id in &ordered_batches {
-                commitment = commitment.append(batch_id)?;
-            }
-            ordered_history = Some(commitment);
-        } else if let Some(commitment) = ordered_history.as_mut() {
-            *commitment = commitment.append(&block.header.batch_id)?;
+        if ordered_batches.len() as u64 != block.header.height {
+            return Err(invalid_data(
+                "checkpoint block height does not match ordered prefix",
+            ));
         }
-        let replay_state_root = if effective_storage_commitment_activation_height(
+        let replay_state_root = history_checkpoint_state_root(
             &genesis,
             &governance,
-        )
-            .is_some_and(|activation_height| block.header.height >= activation_height)
-        {
-            replicated_state_root_v2(
-                &genesis,
-                &governance,
-                &ledger,
-                ordered_history.as_ref().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "ordered-history checkpoint commitment is missing after activation",
-                    )
-                })?,
-                &shielded,
-                &bridge,
-            )?
-        } else {
-            replicated_state_root(
-                &genesis,
-                &governance,
-                &ledger,
-                &ordered_batches,
-                &shielded,
-                &bridge,
-            )?
-        };
+            &ledger,
+            &ordered_batches,
+            &shielded,
+            &bridge,
+            &mut ordered_history,
+        )?;
         if replay_state_root != block.header.state_root {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2480,6 +2536,83 @@ mod history_tests {
     use super::*;
 
     #[test]
+    fn history_prune_ordered_from_height_one_validates_before_deletion() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let data_dir = tmp.path().join("node");
+        let mut genesis = Genesis::new_with_validator_count("ordered-prune", 1);
+        genesis.replicated_state_v2_activation_height = Some(1);
+        genesis.ordered_history_v2_activation_height = Some(1);
+        init_with_genesis(data_dir.clone(), "validator-0".into(), genesis)?;
+        let store = NodeStore::new(&data_dir);
+        for height in 1..=2 {
+            let batch_file = data_dir.join(format!("transfer-{height}.json"));
+            create_transfer_batch(BatchTransferOptions {
+                data_dir: data_dir.clone(),
+                key_file: None,
+                to: "pfhistoryprune1000000000000000000000".into(),
+                amount: ACCOUNT_RESERVE + height,
+                batch_file: batch_file.clone(),
+            })?;
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file,
+                certificate_file: None,
+            })?;
+            assert!(receipts[0].accepted);
+        }
+        assert!(store.transactional_storage_active()?);
+        let handoff = data_dir.join("handoff.json");
+        let proof = create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+            data_dir: data_dir.clone(),
+            from_height: 1,
+            to_height: 1,
+            archive_uri: Some("archive://unit/ordered-prune".into()),
+            output_file: handoff.clone(),
+            overwrite: false,
+        })?;
+        let mut options = HistoryOptions::with_defaults(data_dir.clone());
+        options.retain_recent_blocks = 1;
+        options.minimum_replay_window_blocks = 1;
+        options.archive_handoff_file = Some(handoff);
+        let blocks = store.read_blocks()?;
+        let archive = store.read_batch_archive()?;
+        let receipts = store.read_receipts()?;
+        let plan = history_prune_plan(options.clone())?;
+        assert!(plan.prune_allowed, "{plan:?}");
+        let mut checkpoint = build_history_checkpoint_state(&store, 1, &proof)?;
+        checkpoint.checkpoint_state_root = "00".repeat(48);
+        checkpoint.checkpoint_hash = history_checkpoint_hash(&checkpoint)?;
+        let bad = build_history_prune_artifacts(
+            &plan,
+            checkpoint,
+            blocks.clone(),
+            archive.clone(),
+            receipts.clone(),
+        )?;
+        let err = commit_history_prune(&store, plan, bad).unwrap_err();
+        assert!(
+            err.to_string().contains("checkpoint state root mismatch"),
+            "{err}"
+        );
+        assert_eq!(store.read_blocks()?, blocks);
+        assert_eq!(store.read_batch_archive()?, archive);
+        assert_eq!(store.read_receipts()?, receipts);
+        assert!(read_history_checkpoint_state_optional(&store)?.is_none());
+        assert!(read_history_prune_journal(&store)?.records.is_empty());
+
+        let report = history_prune(options)?;
+        assert_eq!(report.pruned_block_count, 1);
+        assert_eq!(report.verify_after_prune.block_count, 1);
+        let saved = read_history_checkpoint_state_optional(&store)?.unwrap();
+        assert_eq!(
+            saved.checkpoint_state_root,
+            blocks.blocks[0].header.state_root
+        );
+        assert!(verify_blocks(NodeOptions { data_dir })?.verified);
+        Ok(())
+    }
+
+    #[test]
     fn verified_archive_window_helper_returns_the_verified_bundle() {
         let block = BlockRecord {
             header: BlockHeader {
@@ -2501,7 +2634,7 @@ mod history_tests {
                     validators: vec!["validator-0".to_string()],
                     quorum: 1,
                     registry_root: String::new(),
-                    votes: Vec::new(),
+                    votes: Vec::new().into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: "block-1".to_string(),
@@ -2578,7 +2711,7 @@ mod history_tests {
                     validators: vec!["validator-0".to_string()],
                     quorum: 1,
                     registry_root: String::new(),
-                    votes: Vec::new(),
+                    votes: Vec::new().into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: format!("block-{height}"),

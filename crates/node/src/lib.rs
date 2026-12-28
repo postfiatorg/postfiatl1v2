@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use postfiat_bridge::{
-    apply_simulated_transfer, bridge_witness_attestation_id, bridge_witness_attestation_message,
+    bridge_witness_attestation_id, bridge_witness_attestation_message,
     pftl_uniswap_apply_primary_subscription_with_receipt, pftl_uniswap_bridge_claims_status,
     pftl_uniswap_bridge_ledger_from_config, pftl_uniswap_bridge_ledger_hash,
     pftl_uniswap_bridge_packet_status, pftl_uniswap_bridge_routes_status,
@@ -46,12 +46,14 @@ use postfiat_consensus_cobalt::{
     certify_validator_registry_update, ratify_governance_amendment_with_lifecycle,
     ratify_validator_set_amendment_with_lifecycle,
     verify_governance_amendment as verify_cobalt_governance_amendment,
-    verify_governance_amendment_for_mode,
     verify_validator_registry_update as verify_cobalt_validator_registry_update, CobaltDomain,
     CobaltGovernanceMode, EssentialSubsetConfig, GovernanceAmendmentLifecycle,
     ValidatorRegistryUpdateRequest, VALIDATOR_REGISTRY_OP_ADMIT, VALIDATOR_REGISTRY_OP_REACTIVATE,
     VALIDATOR_REGISTRY_OP_REMOVE, VALIDATOR_REGISTRY_OP_ROTATE_KEY, VALIDATOR_REGISTRY_OP_SUSPEND,
 };
+// Lets lib tests include the integration-test fixtures written against the crate name.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+extern crate self as postfiat_node;
 #[cfg(test)]
 use postfiat_crypto_provider::MlDsa65KeyPair;
 use postfiat_crypto_provider::{
@@ -62,12 +64,14 @@ use postfiat_crypto_provider::{
     BRIDGE_WITNESS_SIGNATURE_CONTEXT, ML_DSA_65_ALGORITHM, ML_DSA_65_PUBLIC_KEY_BYTES,
     ML_DSA_65_SIGNATURE_BYTES, TX_SIGNATURE_CONTEXT,
 };
-#[cfg(test)]
-use postfiat_execution::execute_asset_transaction_with_compatibility;
 use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility;
+#[cfg(test)]
 use postfiat_execution::{
     apply_asset_orchard_private_primary_issue_route_transition,
-    apply_asset_orchard_private_primary_redeem_route_transition,
+    apply_asset_orchard_private_primary_redeem_route_transition, destination_address_rejection,
+    execute_asset_transaction_with_compatibility,
+};
+use postfiat_execution::{
     asset_transaction_destination_addresses, asset_transaction_state_expansion_fee,
     asset_transaction_state_expansion_fee_with_compatibility, asset_transaction_tx_id,
     asset_transaction_weight_bytes, atomic_swap_leg_state_expansion_fee,
@@ -76,32 +80,30 @@ use postfiat_execution::{
     claim_rejected_escrow_transaction_fee, claim_rejected_nft_transaction_fee,
     claim_rejected_offer_transaction_fee, claim_rejected_payment_v2_fee,
     claim_rejected_transfer_fee, credit_issued_asset_from_shielded_pool_with_compatibility,
-    destination_address_rejection, ensure_shielded_entry_allowed_with_compatibility,
-    escrow_transaction_destination_addresses, escrow_transaction_state_expansion_fee,
-    escrow_transaction_tx_id, escrow_transaction_weight_bytes,
-    execute_asset_transaction_with_compatibility_and_orchard,
+    ensure_shielded_entry_allowed_with_compatibility, escrow_transaction_destination_addresses,
+    escrow_transaction_state_expansion_fee, escrow_transaction_tx_id,
+    escrow_transaction_weight_bytes, execute_asset_transaction_with_compatibility_and_orchard,
     execute_asset_transaction_with_replay_compatibility,
     execute_asset_transaction_with_replay_preimage_and_compatibility,
     execute_atomic_swap_transaction_with_compatibility,
     execute_escrow_transaction_with_compatibility, execute_nft_transaction_with_compatibility,
-    execute_offer_transaction, execute_offer_transaction_with_compatibility,
+    execute_offer_transaction_with_compatibility, execute_orchard_deposit_funding_transfer,
     execute_payment_v2_with_compatibility, execute_transfer, execute_transfer_with_compatibility,
     fastpay_minimum_fee_atoms, genesis_hash, issued_asset_supply,
     issued_asset_supply_legacy_non_nav_spread_omitted, migrate_nfts_to_keyed_state_if_needed,
-    minimum_asset_transaction_fee, minimum_atomic_swap_fee, minimum_escrow_transaction_fee,
-    minimum_nft_transaction_fee, minimum_offer_transaction_fee, minimum_payment_v2_fee,
-    minimum_transfer_fee, minimum_transfer_fee_for_ledger, nft_transaction_destination_addresses,
+    minimum_asset_transaction_fee, minimum_escrow_transaction_fee, minimum_nft_transaction_fee,
+    minimum_offer_transaction_fee, minimum_payment_v2_fee, minimum_transfer_fee,
+    minimum_transfer_fee_for_ledger, nft_transaction_destination_addresses,
     nft_transaction_state_expansion_fee, nft_transaction_tx_id, nft_transaction_weight_bytes,
-    nft_transfer_issuer_fee_terms, offer_transaction_estimated_cross_count,
-    offer_transaction_match_fee, offer_transaction_state_expansion_fee, offer_transaction_tx_id,
-    offer_transaction_weight_bytes, offer_transaction_will_create_residual_offer,
+    nft_transfer_issuer_fee_terms, offer_transaction_tx_id, offer_transaction_weight_bytes,
     payment_v2_destination_addresses, payment_v2_state_expansion_fee, payment_v2_tx_id,
-    payment_v2_weight_bytes, pftl_uniswap_route_state_hash, required_vault_bridge_settlement_atoms,
-    simulate_vault_bridge_deposit_claim, transfer_destination_addresses,
-    transfer_state_expansion_fee, transfer_tx_id, transfer_weight_bytes,
-    validate_atomic_swap_market_binding, AssetExecutionCompatibility, ACCOUNT_RESERVE,
-    FEE_COLLECTOR_ADDRESS, MIN_TRANSFER_FEE, TRANSFER_ACCOUNT_CREATION_FEE,
-    TRANSFER_FEE_BYTE_QUANTUM, TRANSFER_FEE_PER_QUANTUM,
+    payment_v2_weight_bytes, pftl_uniswap_route_state_hash,
+    required_vault_bridge_settlement_atoms_with_mode, simulate_vault_bridge_deposit_claim,
+    transfer_destination_addresses, transfer_state_expansion_fee, transfer_tx_id,
+    transfer_weight_bytes, validate_atomic_swap_market_binding,
+    AssetExecutionRules as AssetExecutionCompatibility, ACCOUNT_RESERVE, FEE_COLLECTOR_ADDRESS,
+    MIN_TRANSFER_FEE, TRANSFER_ACCOUNT_CREATION_FEE, TRANSFER_FEE_BYTE_QUANTUM,
+    TRANSFER_FEE_PER_QUANTUM,
 };
 #[cfg(test)]
 use postfiat_execution::{execute_asset_transaction, TRUSTLINE_STATE_EXPANSION_FEE};
@@ -139,12 +141,14 @@ use postfiat_privacy_orchard::{
     decrypt_asset_orchard_wallet_note, encrypt_asset_orchard_wallet_note,
     orchard_anchor_from_commitments, orchard_authorizing_sighash_with_external_binding,
     orchard_build_output_action, orchard_build_output_action_test_vector,
-    orchard_build_output_action_with_external_binding, orchard_build_spend_action,
+    orchard_build_output_action_with_external_binding,
+    orchard_build_output_action_with_funding_binding, orchard_build_spend_action,
     orchard_build_withdraw_action, orchard_bundle_from_action,
     orchard_default_address_from_full_viewing_key, orchard_default_address_from_spending_key,
-    orchard_empty_anchor, orchard_frontier_snapshot_append_commitments,
-    orchard_frontier_snapshot_from_commitments, orchard_full_viewing_key_from_spending_key,
-    orchard_merkle_witness_from_commitments, orchard_scan_encrypted_outputs_with_full_viewing_key,
+    orchard_deposit_funding_binding_for_action, orchard_empty_anchor,
+    orchard_frontier_snapshot_append_commitments, orchard_frontier_snapshot_from_commitments,
+    orchard_full_viewing_key_from_spending_key, orchard_merkle_witness_from_commitments,
+    orchard_scan_encrypted_outputs_with_full_viewing_key,
     orchard_scan_encrypted_outputs_with_spending_key, orchard_spending_key_from_zip32_seed,
     reset_asset_orchard_private_egress_timings, reset_asset_orchard_swap_timings,
     take_asset_orchard_private_egress_timings, take_asset_orchard_swap_timings,
@@ -167,8 +171,8 @@ use postfiat_privacy_orchard::{
     OrchardProofBytes, OrchardShieldedAction, OrchardSpendNote, ShieldedSwapAction,
     VerifiedAssetOrchardSwap, VerifiedOrchardBundle, VerifiedShieldedSwap,
     ASSET_ORCHARD_ENCRYPTED_OUTPUT_MAX_BYTES, ASSET_ORCHARD_FIELD_BYTES, ASSET_ORCHARD_LEG_COUNT,
-    ASSET_ORCHARD_MAX_ASSET_ID_BYTES, ASSET_ORCHARD_NOTE_CIPHERTEXT_MAGIC,
-    ASSET_ORCHARD_POOL_ID_V1, ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_ACTION_SCHEMA_V1,
+    ASSET_ORCHARD_MAX_ASSET_ID_BYTES, ASSET_ORCHARD_POOL_ID_V1,
+    ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_ACTION_SCHEMA_V1,
     ASSET_ORCHARD_PRIVATE_PRIMARY_REDEEM_ACTION_SCHEMA_V1, ORCHARD_ANCHOR_BYTES,
     ORCHARD_CIPHERTEXT_MAX_BYTES, ORCHARD_COMMITMENT_BYTES, ORCHARD_COMPACT_CIPHERTEXT_BYTES,
     ORCHARD_ENC_CIPHERTEXT_BYTES, ORCHARD_EPK_BYTES, ORCHARD_MEMO_BYTES, ORCHARD_NULLIFIER_BYTES,
@@ -184,8 +188,8 @@ use postfiat_storage::{
 #[cfg(test)]
 use postfiat_types::ShieldMintAction;
 use postfiat_types::{
-    bridge_exit_merkle_root_v1, issued_asset_id, market_ops_asset_id, market_ops_evidence_root,
-    market_ops_reserve_packet_hash, market_ops_supply_packet_hash, nav_proof_profile_id,
+    issued_asset_id, market_ops_asset_id, market_ops_evidence_root, market_ops_reserve_packet_hash,
+    market_ops_supply_packet_hash, nav_proof_profile_id,
     pftl_uniswap_consensus_receipt_merkle_proof, pfusdc_source_series_id,
     vault_bridge_counted_value_for_asset, vault_bridge_deposit_evidence_root,
     vault_bridge_deposit_id, vault_bridge_deposit_observation_root,
@@ -259,8 +263,7 @@ use postfiat_types::{
     GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT, GOVERNANCE_KIND_VALIDATOR_SET,
     ISSUED_ASSET_ID_HEX_LEN, MAX_NFT_COLLECTION_ID_BYTES, MAX_TEXT_FIELD_BYTES,
-    NAV_PROFILE_ID_DOMAIN, NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
-    NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1, NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1,
+    NAV_PROFILE_ID_DOMAIN, NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1,
     NAV_PROFILE_VERIFIER_SP1_GROTH16, NAV_RESERVE_STATE_FINALIZED, NFT_COLLECTION_FLAG_BURN_LOCKED,
     NFT_COLLECTION_FLAG_TRANSFER_LOCKED, NFT_FLAG_ISSUER_BURNABLE, NFT_FLAG_TRANSFERABLE,
     NFT_ID_HEX_LEN, OFFER_ID_HEX_LEN, OFFER_OBJECT_RESERVE, OFFER_STATE_CANCELED,
@@ -281,16 +284,22 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub mod block_clock;
 pub mod block_vote_records;
+pub mod cobalt_authority;
 pub mod cobalt_authority_certificate;
 pub mod cobalt_e5_live_drill;
 pub mod cobalt_handoff;
 pub mod cobalt_handoff_rehearsal;
 pub mod cobalt_shadow;
 pub mod cobalt_shadow_runtime;
+pub mod halt_rescue;
 pub mod operator_attestations;
+pub mod policy;
+mod policy_cutover;
 pub use operator_attestations::*;
 mod yolo_target_queries;
 pub use yolo_target_queries::*;
+mod account_block_budget;
+mod account_direct;
 mod lifecycle_queries;
 pub use lifecycle_queries::*;
 mod rpc_read_summary;
@@ -314,9 +323,20 @@ mod private_action_admission;
 pub use private_action_admission::*;
 mod private_readiness_read;
 pub use private_readiness_read::*;
+/// Maximum escaped batch string accepted in a fresh validator proposal or prepare vote.
+pub const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
 pub const MAX_NODE_TRANSPORT_FRAME_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) mod crash_injection;
 #[cfg(target_os = "linux")]
 pub mod validator_receipt_reader;
+// The validator loop and transport workers live in the binary crate.
+#[doc(hidden)]
+pub use crash_injection::{
+    barrier as crash_barrier, cut as crash_cut, initialize as crash_initialize,
+    proposal_held as crash_proposal_held, received as crash_received,
+    timeout_barrier as crash_timeout_barrier, vote_barrier as crash_vote_barrier,
+    BarrierOutcome as CrashBarrierOutcome,
+};
 mod validator_signer;
 mod validator_signer_guard;
 pub use validator_signer::*;
@@ -325,21 +345,20 @@ pub use atomic_swap_rpc::*;
 #[allow(unused_imports)]
 use lifecycle_queries::{
     asset_execution_compatibility_from_store, asset_line_report, asset_metrics,
-    atomic_settlement_template_leg_report, compare_offer_book_reports,
-    current_replicated_state_root, deployment_runtime_identity_from_config,
-    deployment_runtime_identity_from_env, escrow_report, issued_asset_line_reports,
-    issued_asset_open_offer_stats, issued_asset_report, issued_asset_stats, logical_tip_hash,
-    metric_add, metric_increment, next_block_height_from_chain_tip, nft_report,
-    node_timing_elapsed_ms, normalize_nft_fee_quote_operation, offer_report,
-    read_genesis_faucet_account_file, read_history_checkpoint_state_optional,
-    record_asset_orchard_private_egress_state_apply_timing, record_local_proof_verify_latency,
-    truncate_reports, validate_atomic_settlement_assets_exist, validate_dex_asset_query_id,
-    validate_escrow_query_id, validate_escrow_role_filter, validate_escrow_state_filter,
-    validate_issued_asset_query_id, validate_lower_hex_len, validate_nft_collection_query_id,
-    validate_nft_query_id, validate_offer_query_id, validate_offer_state_filter,
-    validate_owner_public_key_hex, validate_query_text_field, DeploymentRuntimeIdentity,
-    BATCH_KIND_BRIDGE, BATCH_KIND_GOVERNANCE, BATCH_KIND_SHIELDED, BATCH_KIND_TRANSPARENT,
-    BLOCK_EQUIVOCATION_EVIDENCE_FILE_SCHEMA, BLOCK_PROPOSAL_FILE_SCHEMA,
+    atomic_settlement_template_leg_report, current_replicated_state_root,
+    deployment_runtime_identity_from_config, deployment_runtime_identity_from_env, escrow_report,
+    issued_asset_line_reports, issued_asset_open_offer_stats, issued_asset_report,
+    issued_asset_stats, logical_tip_hash, metric_add, metric_increment,
+    next_block_height_from_chain_tip, nft_report, node_timing_elapsed_ms,
+    normalize_nft_fee_quote_operation, offer_report, read_genesis_faucet_account_file,
+    read_history_checkpoint_state_optional, record_asset_orchard_private_egress_state_apply_timing,
+    record_local_proof_verify_latency, truncate_reports, validate_atomic_settlement_assets_exist,
+    validate_dex_asset_query_id, validate_escrow_query_id, validate_escrow_role_filter,
+    validate_escrow_state_filter, validate_issued_asset_query_id, validate_lower_hex_len,
+    validate_nft_collection_query_id, validate_nft_query_id, validate_offer_query_id,
+    validate_offer_state_filter, validate_owner_public_key_hex, validate_query_text_field,
+    DeploymentRuntimeIdentity, BATCH_KIND_BRIDGE, BATCH_KIND_GOVERNANCE, BATCH_KIND_SHIELDED,
+    BATCH_KIND_TRANSPARENT, BLOCK_EQUIVOCATION_EVIDENCE_FILE_SCHEMA, BLOCK_PROPOSAL_FILE_SCHEMA,
     BLOCK_PROPOSAL_SIGNATURE_CONTEXT, BLOCK_TIMEOUT_CERTIFICATE_FILE_SCHEMA,
     BLOCK_TIMEOUT_SIGNATURE_CONTEXT, BLOCK_TIMEOUT_VOTE_FILE_SCHEMA, BLOCK_VOTE_FILE_SCHEMA,
     DEPLOYMENT_MANIFEST_SCHEMA, DEPLOYMENT_MANIFEST_SIGNATURE_CONTEXT,
@@ -355,8 +374,10 @@ use lifecycle_queries::{
 };
 #[cfg(test)]
 use lifecycle_queries::{
-    build_history_checkpoint_state, build_history_prune_artifacts, read_history_prune_journal,
-    write_history_checkpoint_state_file, write_history_prune_pending_file,
+    build_history_checkpoint_state, build_history_prune_artifacts,
+    deployment_runtime_identity_cache_stats, deployment_runtime_identity_from_config_at,
+    read_history_prune_journal, write_history_checkpoint_state_file,
+    write_history_prune_pending_file,
 };
 mod admission_snapshot;
 #[cfg(test)]
@@ -371,10 +392,12 @@ use mempool_proposals::{
     ledger_after_executable_mempool, normalize_block_proposal_batch_kind, proposed_ordered_state,
 };
 pub use mempool_proposals::{
-    admit_fastlane_primary_to_mempool, check_operator_batch_submission, create_mempool_batch,
-    create_mempool_batch_with_max_bytes, create_mempool_batch_with_max_bytes_retaining_pending,
-    create_signed_asset_transaction_batch, create_transfer_batch,
+    admit_fastlane_primary_to_mempool, check_fastlane_primary_filing_form,
+    check_operator_batch_submission, create_mempool_batch, create_mempool_batch_with_max_bytes,
+    create_mempool_batch_with_max_bytes_retaining_pending, create_signed_asset_transaction_batch,
+    create_transfer_batch, fastlane_primary_filing_form_refusal,
     fastlane_primary_receipt_is_success, mempool_state, prepare_finality_admission, propose_batch,
+    propose_batch_with_required_parent_and_effects_with_timings,
     propose_batch_with_required_parent_with_timings, propose_batch_with_timings,
     prune_unexecutable_mempool_entries, recipient_address_error_code,
     reconcile_terminal_mempool_entries, submit_signed_asset_transaction_json_to_mempool,
@@ -393,6 +416,7 @@ pub use storage_backend_config::*;
 mod storage_migration;
 pub use storage_migration::*;
 mod batch_snapshot;
+mod block_state_work;
 mod lifecycle_checkpoint;
 pub use lifecycle_checkpoint::*;
 mod external_lane_export_proof;
@@ -400,13 +424,19 @@ mod market_bridge;
 mod pfusdc_tier4;
 mod vault_bridge_conservation;
 mod vault_bridge_workflows;
-#[cfg(test)]
-use batch_snapshot::read_deployment_publisher_private_key;
+#[cfg(unix)]
+use batch_snapshot::verify_open_handle_stamp;
 pub use batch_snapshot::*;
 use batch_snapshot::{
     apply_batch_elapsed_ms, build_block_proposal_from_state, legacy_work_delta,
-    read_deployment_validator_bindings_file, sha256_file_hex, storage_work_report,
+    read_deployment_file_stamp, read_deployment_validator_bindings_file_with_stamps,
+    read_file_bytes_with_verified_stamp, sha256_file_hex_with_verified_stamp, storage_work_report,
     validate_deployment_identifier, validate_unique_receipt_ids, BlockProposalPlan,
+    DeploymentFileStatStamp,
+};
+#[cfg(test)]
+use batch_snapshot::{
+    read_deployment_publisher_private_key, read_deployment_validator_bindings_file, sha256_file_hex,
 };
 pub use external_lane_export_proof::*;
 pub use market_bridge::*;
@@ -527,12 +557,17 @@ use state_commitment::{
 };
 pub use store_lease::hold_transactional_store;
 mod execution_actions;
+mod fee_schedule_v1;
+pub use fee_schedule_v1::{
+    orchard_relayer_signing_bytes, sign_fastlane_submission_fee, sign_orchard_relayer_fee,
+    sign_orchard_relayer_fee_for_profile, sign_orchard_relayer_fee_for_schedule,
+};
+#[cfg(test)]
+use storage_commit::build_signed_transfer_for_key;
 mod pq_payment_actions;
 mod pq_payment_fixture;
 mod pq_pool_state;
 mod solana_exit_governance;
-#[cfg(test)]
-use execution_actions::execute_transparent_batch;
 #[allow(unused_imports)]
 use execution_actions::{
     apply_archived_wan_devnet2_pre_pricing_swap, apply_governance_amendment_with_lifecycle_records,
@@ -543,11 +578,11 @@ use execution_actions::{
     archived_wan_devnet2_orchard_aware_bridge_claim_identity_allowed,
     asset_execution_compatibility_for_genesis_and_governance,
     asset_execution_compatibility_with_chain_activation, asset_orchard_at_nav_pricing_policy,
-    asset_orchard_nav_live_through_height, asset_orchard_nav_ratio_denominator,
-    asset_orchard_pricing_enforcement_at, asset_orchard_swap_pricing_plan,
-    asset_orchard_swap_pricing_plan_with_enforcement, atomic_swap_activation_height_for_chain,
-    bridge_exit_root_activation_height_for_chain, bridge_verification_activation_height_for_chain,
-    bridge_witness_registry_error, consume_fx_fix_swap_plan, debug_shielded_pool_disabled_receipt,
+    asset_orchard_nav_live_through_height, asset_orchard_pricing_enforcement_at,
+    asset_orchard_swap_pricing_plan, asset_orchard_swap_pricing_plan_with_enforcement,
+    atomic_swap_activation_height_for_chain, bridge_exit_root_activation_height_for_chain,
+    bridge_verification_activation_height_for_chain, bridge_witness_registry_error,
+    consume_fx_fix_swap_plan, debug_shielded_pool_disabled_receipt,
     enforce_asset_orchard_at_nav_pricing_rules,
     ensure_asset_orchard_sound_circuits_v1_activation_earlier,
     ensure_atomic_shielded_batch_accepted, ensure_atomic_swap_batch_allowed,
@@ -556,8 +591,8 @@ use execution_actions::{
     execute_asset_orchard_ingress_v2_action, execute_asset_orchard_private_egress_action,
     execute_asset_transaction_for_archive_replay, execute_bridge_batch, execute_governance_batch,
     execute_orchard_deposit_shielded_action, execute_orchard_shielded_action,
-    execute_orchard_withdraw_shielded_action, execute_shielded_batch, execute_shielded_swap_action,
-    execute_transparent_batch_for_archive_replay, execute_transparent_batch_with_orchard,
+    execute_orchard_withdraw_shielded_action, execute_shielded_swap_action,
+    execute_transparent_batch_for_archive_replay,
     expected_governance_amendment_rollbacks_with_previous,
     expected_governance_amendment_supersessions_with_previous,
     external_lane_committee_amendment_rejection, governance_agent_dry_run_amendment_id,
@@ -577,6 +612,8 @@ use execution_actions::{
     verify_governance_amendment_supersession_records, ArchivedAssetOrchardSwapReplayAction,
     AssetOrchardPricingEnforcement, ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT,
 };
+#[cfg(test)]
+use execution_actions::{execute_shielded_batch, execute_transparent_batch};
 mod storage_commit;
 pub use storage_commit::*;
 #[allow(unused_imports)]
@@ -587,33 +624,32 @@ use storage_commit::{
     apply_verified_validator_registry_update_to_registry,
     apply_verified_validator_registry_update_to_registry_for_domain,
     apply_verified_validator_registry_update_to_registry_inner, bridge_witness_chain_domain_error,
-    build_signed_transfer, build_signed_transfer_for_key, chain_tip_after_delta,
-    cobalt_domain_from_validator_registry_update, create_dev_key_file, create_validator_key_record,
-    derive_wallet_dev_key_file, derive_wallet_seed, dev_key_self_check_message,
-    empty_apply_batch_prepare_timing_report, empty_apply_batch_write_timing_report,
-    ensure_output_can_be_written, ensure_registry_record_matches_entry, ensure_validator_keys,
+    build_signed_transfer, chain_tip_after_delta, cobalt_domain_from_validator_registry_update,
+    create_dev_key_file, create_validator_key_record, derive_wallet_dev_key_file,
+    dev_key_self_check_message, empty_apply_batch_prepare_timing_report,
+    empty_apply_batch_write_timing_report, ensure_output_can_be_written,
+    ensure_registry_record_matches_entry, ensure_validator_keys,
     ensure_validator_keys_for_validators, ensure_validator_registry_for_validators,
     ensure_validator_registry_genesis, fixed_32_byte_hex, historical_replay_commit_inputs,
-    mutate_first_hex_nibble, next_pending_sender_sequence, normalized_wallet_master_seed_hex,
-    ordered_commit_delta_journal, payment_v2_quote_memos, prepare_ordered_commit,
-    prepare_ordered_commit_timed, quote_signed_asset_transaction, quote_signed_escrow_transaction,
-    quote_signed_nft_transaction, quote_signed_offer_transaction, quote_signed_payment_v2,
-    quote_signed_transfer, read_block_certificate_file, read_block_proposal_file,
-    read_block_timeout_certificate_file, read_block_timeout_vote_file, read_block_vote_file,
-    read_chain_tip_or_reconstruct_for_genesis, read_chain_tip_or_reconstruct_for_genesis_read_only,
-    read_commit_certificate_material, read_faucet_account_file, read_key_file,
-    read_orchard_view_key_file, read_orchard_wallet_key_file, read_transfer_key_file,
-    read_validator_key_file, read_validator_registry_file, read_validator_registry_replay_base,
-    read_wallet_backup_file, receipts_for_block, reconstruct_chain_tip_for_genesis,
-    recover_ordered_commit_journal, recover_ordered_commit_journal_locked,
-    registry_validator_index, sort_validator_key_records, sort_validator_registry_records,
-    validate_chain_tip_domain, validate_dev_key_file, validate_faucet_account,
-    validate_orchard_view_key_file, validate_orchard_wallet_key_file, validate_validator_key_file,
-    validate_validator_registry, validate_validator_registry_for_count,
-    validate_validator_registry_for_validators, validate_wallet_backup_file, validator_index,
-    validator_key_record, validator_key_self_check_message,
-    validator_registry_from_keys_for_validators, validator_registry_record,
-    validator_registry_record_from_entry, validator_registry_root,
+    mutate_first_hex_nibble, next_pending_sender_sequence, ordered_commit_delta_journal,
+    payment_v2_quote_memos, prepare_ordered_commit, prepare_ordered_commit_timed,
+    quote_signed_asset_transaction, quote_signed_escrow_transaction, quote_signed_nft_transaction,
+    quote_signed_offer_transaction, quote_signed_payment_v2, quote_signed_transfer,
+    read_block_certificate_file, read_block_proposal_file, read_block_timeout_certificate_file,
+    read_block_timeout_vote_file, read_block_vote_file, read_chain_tip_or_reconstruct_for_genesis,
+    read_chain_tip_or_reconstruct_for_genesis_read_only, read_commit_certificate_material,
+    read_faucet_account_file, read_key_file, read_orchard_view_key_file,
+    read_orchard_wallet_key_file, read_transfer_key_file, read_validator_key_file,
+    read_validator_registry_file, read_validator_registry_replay_base, read_wallet_backup_file,
+    receipts_for_block, reconstruct_chain_tip_for_genesis, recover_ordered_commit_journal,
+    recover_ordered_commit_journal_locked, registry_validator_index, sort_validator_key_records,
+    sort_validator_registry_records, validate_chain_tip_domain, validate_dev_key_file,
+    validate_faucet_account, validate_orchard_view_key_file, validate_orchard_wallet_key_file,
+    validate_validator_key_file, validate_validator_registry,
+    validate_validator_registry_for_count, validate_validator_registry_for_validators,
+    validate_wallet_backup_file, validator_index, validator_key_record,
+    validator_key_self_check_message, validator_registry_from_keys_for_validators,
+    validator_registry_record, validator_registry_record_from_entry, validator_registry_root,
     validator_registry_subset_for_validators, validator_registry_update_new_validators,
     validator_registry_update_previous_validators,
     verify_historical_cobalt_validator_registry_update, wallet_key_report,
@@ -648,10 +684,8 @@ use consensus_artifacts::{
     block_certificate_vote_message, block_hash, block_proposal_signature_message,
     block_proposal_signature_seed, block_timeout_certificate_id, block_timeout_signature_seed,
     block_timeout_vote_id, block_timeout_vote_message, bridge_action_rejection_id, bridge_error,
-    build_bridge_action_batch, build_governance_action_batch,
-    build_governance_action_batch_with_agent_dry_runs,
+    build_bridge_action_batch, build_governance_action_batch_with_agent_dry_runs,
     build_governance_action_batch_with_fastpay_recovery_bootstrap,
-    build_governance_action_batch_with_fastswap_bootstraps,
     build_governance_action_batch_with_vault_bridge_route_profile_activation,
     build_shielded_action_batch, canonical_governance_replay_batch_payload_json,
     certificate_registry_root_or_legacy, chain_bound_action_batch_id,
@@ -683,12 +717,12 @@ use consensus_artifacts::{
     verify_block_certificate_vote, verify_block_certificate_vote_for_evidence,
     verify_block_timeout_certificate_material, verify_block_timeout_vote_for_target,
     verify_bridge_action_batch_id, verify_external_block_certificate,
-    verify_external_block_certificate_timed, verify_governance_action_batch_id,
-    verify_governance_amendment_evidence, verify_hotstuff_timeout_certificate,
-    verify_operator_manifest_record, verify_preverified_external_block_certificate_timed,
-    write_amendment_file, write_batch_file, write_bridge_action_batch_file,
-    write_governance_action_batch_file, write_governance_genesis_bundle_file,
-    write_operator_manifest_file, write_shielded_action_batch_file, write_snapshot_manifest,
+    verify_external_block_certificate_timed, verify_governance_amendment_evidence,
+    verify_hotstuff_timeout_certificate, verify_operator_manifest_record,
+    verify_preverified_external_block_certificate_timed, write_amendment_file, write_batch_file,
+    write_bridge_action_batch_file, write_governance_action_batch_file,
+    write_governance_genesis_bundle_file, write_operator_manifest_file,
+    write_shielded_action_batch_file, write_snapshot_manifest,
     write_validator_registry_update_file, BlockVoteTarget, GovernanceGenesisBundleHashPayload,
     OperatorManifestHashPayload, OperatorManifestSigningPayload,
     ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE,
@@ -716,3 +750,9 @@ include!("lib_tests.rs");
 #[cfg(test)]
 #[path = "block_format_golden_tests.rs"]
 mod block_format_golden_tests;
+
+#[cfg(feature = "keyed-ledger")]
+pub mod keyed_ledger;
+
+#[cfg(all(test, feature = "keyed-ledger"))]
+mod keyed_ledger_replay;

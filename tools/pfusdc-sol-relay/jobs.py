@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from ledger import KINDS, Node, NodeReplyError, Stub, operation
-from prover import guest_prefix, native_journal, prove
+from prover import guest_prefix, is_legacy_rc1_deposit, native_journal, prove
 from route import ROUTES, binding
 from source import base58, bind, build, capture, journal, locate
 from storage import (
@@ -241,7 +241,15 @@ class Relay:
 
             # A warm deposit proof is requested as soon as the witness is built; the host's
             # native check runs meanwhile and gates the proof's journal and the submit.
-            alongside = kind == "deposit" and self.cfg.get("prover") == "warm"
+            # Legacy RC1 routes without a dedicated legacy_prover_socket run check_native first.
+            alongside = (
+                kind == "deposit"
+                and self.cfg.get("prover") == "warm"
+                and (
+                    not is_legacy_rc1_deposit(self.cfg)
+                    or bool(self.cfg.get("legacy_prover_socket"))
+                )
+            )
 
             def witness():
                 build(self.cfg, location, path)
@@ -250,6 +258,17 @@ class Relay:
 
             def check_native():
                 public = native_journal(self.cfg, kind, path)
+                if kind == "deposit":
+                    if is_legacy_rc1_deposit(self.cfg):
+                        if public[:8] not in (b"PFSOLDP1", b"PFSOLDP2"):
+                            raise Invalid(
+                                "legacy RC1 route requires PFSOLDP1 or PFSOLDP2 journal"
+                            )
+                    elif self.cfg.get("deposit_receipt_format") == "rc2":
+                        if public[:8] not in (b"PFSOLDP3", b"PFSOLDP4"):
+                            raise Invalid(
+                                "root RC2 route requires PFSOLDP3 or PFSOLDP4 journal"
+                            )
                 decoded = journal(public)
                 bind(location, decoded)
                 if kind == "handoff" and self.cfg.get("verify_certified_epoch_set"):

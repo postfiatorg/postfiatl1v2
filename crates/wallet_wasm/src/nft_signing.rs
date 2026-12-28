@@ -1021,6 +1021,7 @@ pub fn sign_nft_transaction_quote(
     backup: &WalletBackupFile,
     quote_response: &RpcResponse,
 ) -> Result<SignedNftTransaction, String> {
+    super::check_quoted_wallet_fee(quote_response)?;
     if let Some(op_val) = quote_response
         .result
         .as_ref()
@@ -1040,6 +1041,7 @@ pub fn sign_nft_transaction_fields(
     backup: &WalletBackupFile,
     fields: WalletSignNftTransactionFields,
 ) -> Result<SignedNftTransaction, String> {
+    super::check_wallet_fee(fields.fee)?;
     if let postfiat_types::NftTransactionOperation::NftMint(ref mint) = fields.operation {
         build_nft_mint_operation(mint.clone())?;
     }

@@ -25,6 +25,7 @@ def canonicalStateBytes (m : TxMetrics) : Nat :=
   | .fastPayCert => 49408
   | .fastPayUnwrap => 41472
   | .fastPayDeposit => 256
+  | .fastLaneCertificate => 0
   | .fastSwapSettlement => 9472
   | .sp1Groth16Asset => 5120 * max 1 m.proofCount
   | .navCoinMint => 4096
@@ -57,6 +58,8 @@ def minimumFee (p : FeeParams) (m : TxMetrics) : Nat :=
         + (p.fastPayInputFee * m.inputCount) + fpState
   | .fastPayDeposit =>
       max p.fastPayDepositMinFee (bFee + vFee + m.creationReserve)
+  | .fastLaneCertificate =>
+      p.baseTxFee + bFee + p.fastPayVoteVerifyFee * m.quorumVotes + vFee + m.creationReserve
   | .fastSwapSettlement =>
       max p.fastSwapSettlementMinFee
         (bFee + (p.fastPayVoteVerifyFee * m.quorumVotes) + p.fastSwapExecSurcharge + sFee)

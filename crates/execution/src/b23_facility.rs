@@ -11,6 +11,7 @@ fn b23_facility_fund_source(
     route: &PftlUniswapConsensusRouteState,
     asset_id: &str,
     amount: u64,
+    dated: Option<u64>,
 ) -> Result<(), (&'static str, String)> {
     if asset_id == route.settlement_asset_id {
         return Ok(());
@@ -28,6 +29,9 @@ fn b23_facility_fund_source(
                 "funding source is not enabled by the route issuer".to_string(),
             )
         })?;
+    if let Some(h) = dated {
+        nav_overlay::date_principal(row, h, amount, true)?;
+    }
     row.principal_atoms = row.principal_atoms.checked_add(amount).ok_or_else(|| {
         (
             "pftl_source_overflow",

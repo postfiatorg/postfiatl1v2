@@ -130,7 +130,7 @@ fn v1_lock_file_is_upgraded_one_way_on_first_open() {
 fn new_lock_file_holds_across_restart_and_import() {
     let dir = lock_dir("restart");
     reserve(&dir, ROOT_A, "order-a").unwrap();
-    // Restart: every call reopens the durable file.
+    // A retry must keep the durable lock across registry roots.
     reserve(&dir, ROOT_A, "order-a").unwrap();
     assert!(reserve(&dir, ROOT_B, "order-b").is_err());
     assert_eq!(wal_schemas(&dir), ["postfiat-owned-lock-wal-v2"]);
@@ -570,4 +570,39 @@ fn wal_with_only_torn_first_line_truncates_to_empty_before_append() {
     assert_eq!(old.kind(), io::ErrorKind::InvalidData);
     assert!(old.to_string().contains("unsupported schema"), "{old}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn warm_lock_index_observes_sibling_wal_and_snapshot_changes() {
+    for snapshot in [false, true] {
+        let dir = lock_dir("lock-index-invalidation");
+        reserve(&dir, ROOT_A, "order-a").unwrap();
+        let other = other_input();
+        let entries = serde_json::json!({
+            format!("{}:{}:{ROOT_A}", other.id, other.version): "sibling"
+        });
+        if snapshot {
+            std::fs::write(dir.join("owned_locks.json"), entries.to_string()).unwrap();
+        } else {
+            let mut wal = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("owned_locks.wal"))
+                .unwrap();
+            let record = serde_json::json!({
+                "schema": "postfiat-owned-lock-wal-v2", "entries": entries
+            });
+            std::io::Write::write_all(&mut wal, format!("{record}\n").as_bytes()).unwrap();
+            wal.sync_all().unwrap();
+        }
+        let conflict = crate::consensus_artifacts::reserve_owned_input_locks(
+            &dir,
+            &[other],
+            ROOT_B,
+            "conflict",
+            "owned-lock-format-test",
+        )
+        .unwrap_err();
+        assert_eq!(conflict.kind(), io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

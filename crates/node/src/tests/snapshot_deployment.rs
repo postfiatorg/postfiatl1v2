@@ -214,6 +214,169 @@ fn deployment_status_rejects_stale_or_missing_verification_record() {
 }
 
 #[test]
+fn streaming_sha256_file_hex_matches_in_memory_digest_across_multiple_chunks() {
+    let root = unique_test_dir("postfiat-streaming-sha256");
+    fs::create_dir_all(&root).expect("create test root");
+    let path = root.join("payload.bin");
+    let payload: Vec<u8> = (0..(200 * 1024 + 137))
+        .map(|index| ((index * 31 + 17) & 0xff) as u8)
+        .collect();
+    atomic_write(&path, &payload).expect("write payload");
+
+    let mut hasher = Sha256::new();
+    Sha2Digest::update(&mut hasher, &payload);
+    let expected = bytes_to_hex(&hasher.finalize());
+    let actual = sha256_file_hex(&path, "streaming test payload").expect("hash payload");
+    assert_eq!(actual, expected);
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn deployment_runtime_identity_cache_hits_and_invalidates_on_tamper_and_expiry() {
+    let root = unique_test_dir("postfiat-deployment-identity-cache");
+    let (manifest_file, trusted_key_file) = signed_single_validator_deployment_manifest(&root);
+    let record_file = root.join("readiness/rpc.deployment-verified.json");
+    verify_deployment_manifest_with_record(
+        manifest_only_verify_options(&manifest_file, &trusted_key_file),
+        Some(&record_file),
+    )
+    .expect("verify signed manifest and write record");
+
+    let manifest: DeploymentManifest =
+        serde_json::from_slice(&fs::read(&manifest_file).expect("read manifest"))
+            .expect("parse manifest");
+    let in_window_now = manifest.valid_from_unix.saturating_add(1);
+    let expired_now = manifest.valid_until_unix.saturating_add(1);
+
+    let read_at = |now_unix: u64| {
+        deployment_runtime_identity_from_config_at(
+            Some(manifest_file.clone().into_os_string()),
+            Some("validator-0".into()),
+            Some(root.join("bindings.json").into_os_string()),
+            Some(root.join("postfiat-node").into_os_string()),
+            Some(root.join("topology.json").into_os_string()),
+            Some(root.join("swap.metadata.json").into_os_string()),
+            Some(root.join("egress.metadata.json").into_os_string()),
+            Some(record_file.clone().into_os_string()),
+            now_unix,
+        )
+    };
+
+    let (hits_before, misses_before) = deployment_runtime_identity_cache_stats();
+    let first = read_at(in_window_now).expect("first cold identity read");
+    assert!(first.manifest_verified);
+    let (_, misses_after_first) = deployment_runtime_identity_cache_stats();
+    assert!(
+        misses_after_first > misses_before,
+        "first call must miss cache"
+    );
+
+    let second = read_at(in_window_now).expect("second warm identity read");
+    assert_eq!(first, second);
+    let (hits_after_second, _) = deployment_runtime_identity_cache_stats();
+    if cfg!(unix) {
+        assert!(
+            hits_after_second > hits_before,
+            "second identical call must hit cache on Unix"
+        );
+    } else {
+        assert_eq!(hits_after_second, hits_before);
+    }
+
+    // Manifest expiry must be detected even on a warm cache with untouched files.
+    let expired = read_at(expired_now).expect("expired identity read");
+    assert!(
+        !expired.manifest_verified,
+        "expired manifest must flip manifest_verified to false even on warm cache"
+    );
+    let reentered = read_at(in_window_now).expect("in-window read after expiry check");
+    assert!(reentered.manifest_verified);
+
+    // Modifying ANY tracked runtime or service artifact file must invalidate the
+    // warm cache and detect tampering immediately without caching the error.
+    for (label, filename) in [
+        ("binary", "postfiat-node"),
+        ("topology", "topology.json"),
+        ("swap metadata", "swap.metadata.json"),
+        ("private-egress metadata", "egress.metadata.json"),
+        ("rpc service unit", "rpc.service"),
+        ("rpc env", "rpc.env"),
+        ("transport service unit", "transport.service"),
+        ("transport env", "transport.env"),
+    ] {
+        let target = root.join(filename);
+        let original_bytes = fs::read(&target).expect("read original tracked file");
+        // Ensure cache is warm before tampering.
+        let warm = read_at(in_window_now).expect("warm cache before tamper");
+        assert!(warm.manifest_verified);
+
+        atomic_write(&target, format!("tampered-{label}-payload")).expect("tamper tracked file");
+        for attempt in 0..2 {
+            let err = read_at(in_window_now)
+                .expect_err(&format!("tampered {label} must fail on attempt {attempt}"));
+            assert!(
+                err.to_string().contains("do not match manifest"),
+                "{label}: {err}"
+            );
+        }
+
+        atomic_write(&target, original_bytes).expect("restore tracked file");
+        let restored = read_at(in_window_now).expect("restored identity must succeed");
+        assert_eq!(restored, first, "restored {label}");
+    }
+
+    // Modifying the manifest itself must invalidate the cache and fail verification.
+    let original_manifest_bytes = fs::read(&manifest_file).expect("read manifest bytes");
+    let mut tampered_manifest = manifest.clone();
+    tampered_manifest.binary_sha256 = "00".repeat(32);
+    atomic_write(
+        &manifest_file,
+        serde_json::to_vec_pretty(&tampered_manifest).expect("serialize tampered manifest"),
+    )
+    .expect("write tampered manifest");
+    let err = read_at(in_window_now).expect_err("tampered manifest must fail");
+    assert!(err.to_string().contains("do not match manifest"), "{err}");
+    atomic_write(&manifest_file, original_manifest_bytes).expect("restore manifest");
+    assert_eq!(read_at(in_window_now).expect("restored manifest"), first);
+
+    // Deleting the verified record file must invalidate the cache and report unverified.
+    let original_record_bytes = fs::read(&record_file).expect("read record bytes");
+    fs::remove_file(&record_file).expect("remove record file");
+    let unverified = read_at(in_window_now).expect("missing record reports unverified");
+    assert!(!unverified.manifest_verified);
+    atomic_write(&record_file, original_record_bytes).expect("restore record file");
+    assert!(read_at(in_window_now).expect("restored record").manifest_verified);
+
+    // A transient verified-record read error (e.g. unreadable permissions) must
+    // report unverified without caching a negative hit once readability recovers.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let orig_perms = fs::metadata(&record_file).expect("record meta").permissions();
+        fs::set_permissions(&record_file, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 record");
+        if fs::File::open(&record_file).is_err() {
+            let unreadable = read_at(in_window_now).expect("unreadable record reports unverified");
+            assert!(!unreadable.manifest_verified);
+            let (_, misses_before_recover) = deployment_runtime_identity_cache_stats();
+            fs::set_permissions(&record_file, orig_perms).expect("restore record perms");
+            let recovered = read_at(in_window_now).expect("recovered record");
+            assert!(
+                recovered.manifest_verified,
+                "recovered verified record must not stay negatively cached"
+            );
+            let (_, misses_after_recover) = deployment_runtime_identity_cache_stats();
+            assert!(misses_after_recover > misses_before_recover);
+        } else {
+            fs::set_permissions(&record_file, orig_perms).expect("restore record perms");
+        }
+    }
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn consensus_v2_snapshot_reader_accepts_bounded_legacy_outer_snapshot() {
     let root = unique_test_dir("postfiat-large-consensus-v2-snapshot-reader");
     fs::create_dir_all(&root).expect("create test root");
@@ -947,7 +1110,9 @@ fn init_then_run_once() {
         .expect("latest block for certificate tamper")
         .header
         .certificate
-        .votes[0]
+        .votes
+        .legacy_mut()
+        .unwrap()[0]
         .vote_id = "tampered-block-vote".to_string();
     store
         .write_blocks(&blocks_with_certificate_tamper)
@@ -1940,6 +2105,62 @@ fn snapshot_import_rejects_nonempty_destination_before_any_mutation() {
 }
 
 #[test]
+fn finalized_checkpoint_accepts_retried_tip_receipt() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let data_dir = root.path().join("source");
+    init_consensus_v2(InitConsensusV2Options {
+        data_dir: data_dir.clone(),
+        chain_id: "checkpoint-retry".into(),
+        node_id: "validator-0".into(),
+        validator_count: 1,
+        activation_height: 1,
+        storage_activation_height: Some(1),
+    })?;
+    let store = NodeStore::new(&data_dir);
+    let genesis = store.read_genesis()?;
+    let ledger = store.read_ledger()?;
+    let signer = read_transfer_key_file(&data_dir, None)?;
+    let transfer = |sequence| {
+        crate::storage_commit::build_signed_transfer_for_key(
+            &genesis,
+            &ledger,
+            &signer,
+            format!("pf{sequence:040x}"),
+            100,
+            sequence,
+        )
+    };
+    let commit = |label: &str, transfers| {
+        let batch_file = root.path().join(format!("{label}.json"));
+        let batch = build_transaction_batch(&mempool_batch_domain(&genesis), transfers).unwrap();
+        write_batch_file(&batch_file, &batch.batch)?;
+        let certificate =
+            super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+                &data_dir,
+                &batch_file,
+                label,
+                BATCH_KIND_TRANSPARENT,
+                &data_dir.join(VALIDATOR_KEYS_FILE),
+            );
+        apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: Some(certificate),
+        })
+    };
+
+    // Sequence 2 is premature in block 1 and succeeds after sequence 1 in block 2.
+    let retry = transfer(2)?;
+    let first = commit("early", vec![retry.clone()])?;
+    assert_eq!(first[0].code, "bad_sequence");
+    let tip = commit("retry", vec![transfer(1)?, retry])?;
+    assert_eq!(first[0].tx_id, tip[1].tx_id);
+    assert!(tip.iter().all(|receipt| receipt.accepted), "{tip:?}");
+    assert!(verify_finalized_checkpoint(NodeOptions { data_dir })?.verified);
+    Ok(())
+}
+
+#[test]
 fn finalized_checkpoint_snapshot_accepts_certified_legacy_governance_anomaly_and_rejects_tampering()
 {
     finalized_checkpoint_snapshot_fixture(false);
@@ -1950,15 +2171,55 @@ fn finalized_checkpoint_snapshot_restores_transactional_storage_without_legacy_r
     finalized_checkpoint_snapshot_fixture(true);
 }
 
-fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("postfiat-finalized-checkpoint-snapshot-{unique}"));
+#[test]
+fn unsigned_checkpoint_rejects_self_certified_alternate_validators() {
+    // Two independent committees certify a block at the same height on the
+    // same chain ID. Both snapshots pass local certificate verification.
+    let root = tempfile::tempdir().unwrap();
+    let export = |name: &str| {
+        let dir = root.path().join(name);
+        let data_dir = certified_checkpoint_source(&dir, false);
+        let snapshot_dir = dir.join("snapshot");
+        export_snapshot_from_finalized_checkpoint(SnapshotExportOptions {
+            data_dir,
+            snapshot_dir: snapshot_dir.clone(),
+        })
+        .unwrap();
+        let registry =
+            read_validator_registry_file(&snapshot_dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+        let pin = sha256_file_hex(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap();
+        (snapshot_dir, registry, pin)
+    };
+    let (_, trusted, trusted_pin) = export("trusted");
+    let (snapshot_dir, alternate, alternate_pin) = export("alternate");
+    assert_ne!(
+        trusted.validators[0].public_key_hex,
+        alternate.validators[0].public_key_hex
+    );
+    let target = root.path().join("restored");
+    let restore = |pin: &str| {
+        import_snapshot_from_finalized_checkpoint(
+            SnapshotImportOptions {
+                data_dir: target.clone(),
+                snapshot_dir: snapshot_dir.clone(),
+                node_id: None,
+            },
+            pin,
+        )
+    };
+    for pin in ["", &trusted_pin] {
+        let err = restore(pin).expect_err("untrusted validator set");
+        assert!(
+            err.to_string().contains("trusted checkpoint SHA-256"),
+            "{err}"
+        );
+        assert!(!target.exists());
+    }
+    assert_eq!(restore(&alternate_pin).unwrap().block_height, 1);
+}
+
+fn certified_checkpoint_source(root: &Path, transactional: bool) -> PathBuf {
     let data_dir = root.join("source");
-    let snapshot_dir = root.join("snapshot");
     init_consensus_v2(InitConsensusV2Options {
         data_dir: data_dir.clone(),
         chain_id: "postfiat-finalized-checkpoint-test".to_string(),
@@ -2146,6 +2407,19 @@ fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
     })
     .expect("finalize anomaly-bearing state");
 
+    data_dir
+}
+
+fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("postfiat-finalized-checkpoint-snapshot-{unique}"));
+    let data_dir = certified_checkpoint_source(&root, transactional);
+    let snapshot_dir = root.join("snapshot");
+    let store = NodeStore::new(&data_dir);
     verify_governance(NodeOptions {
         data_dir: data_dir.clone(),
     })
@@ -2200,11 +2474,14 @@ fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
         .expect_err("ordinary import still requires full history replay");
     }
     let restored_dir = root.join("checkpoint-restored");
-    let restored = import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-        data_dir: restored_dir.clone(),
-        snapshot_dir: snapshot_dir.clone(),
-        node_id: Some("validator-checkpoint-restored".to_string()),
-    })
+    let restored = import_snapshot_from_finalized_checkpoint(
+        SnapshotImportOptions {
+            data_dir: restored_dir.clone(),
+            snapshot_dir: snapshot_dir.clone(),
+            node_id: Some("validator-checkpoint-restored".to_string()),
+        },
+        &sha256_file_hex(&snapshot_dir.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap(),
+    )
     .expect("import compact finalized checkpoint snapshot");
     assert_eq!(restored.block_height, checkpoint.checkpoint_height);
     assert_eq!(restored.block_tip_hash, checkpoint.checkpoint_block_hash);
@@ -2289,11 +2566,14 @@ fn finalized_checkpoint_snapshot_fixture(transactional: bool) {
                 file.hash_hex = hash_hex("postfiat.snapshot.file.v1", &bytes);
             }
             write_snapshot_manifest(&attacked.join(SNAPSHOT_MANIFEST_FILE), &manifest).unwrap();
-            import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
-                data_dir: root.join(format!("reject-{attack}")),
-                snapshot_dir: attacked,
-                node_id: None,
-            })
+            import_snapshot_from_finalized_checkpoint(
+                SnapshotImportOptions {
+                    data_dir: root.join(format!("reject-{attack}")),
+                    snapshot_dir: attacked.clone(),
+                    node_id: None,
+                },
+                &sha256_file_hex(&attacked.join(SNAPSHOT_MANIFEST_FILE), "manifest").unwrap(),
+            )
             .expect_err("checkpoint verification must reject tampered state or certification");
         }
         std::fs::remove_dir_all(root).expect("cleanup transactional checkpoint test");
@@ -3231,12 +3511,15 @@ fn deployment_validator_unit_stage_is_canonical_and_non_overwriting() {
                 "AmbientCapabilities=",
                 "LimitNOFILE=65536",
                 "LimitCORE=0",
-                "TasksMax=1024",
                 "UMask=0077",
             ] {
                 assert!(unit.contains(directive), "missing {directive}");
             }
         }
+        // The transport service runs up to 256 connection threads and 4 to 6
+        // outgoing request threads per peer: 914 at 100 validators.
+        assert!(rpc_unit.contains("TasksMax=1024"));
+        assert!(transport_unit.contains("TasksMax=4096"));
         assert!(transport_environment.contains("POSTFIAT_PREWARM_ASSET_ORCHARD_SWAP_VERIFIER=1"));
         assert!(transport_environment
             .contains("POSTFIAT_PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER=1"));

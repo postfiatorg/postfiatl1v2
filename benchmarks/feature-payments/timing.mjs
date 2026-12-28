@@ -1,7 +1,8 @@
 import { closeSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 
-const FIELDS = ['convergence_wait_ms', 'convergence_attempts', 'converged_count',
+const FIELDS = ['proxy_vote_ms', 'proxy_verify_ms', 'proxy_enqueue_ms', 'proxy_durable_quorum_ms', 'proxy_ack_ms',
+  'convergence_wait_ms', 'convergence_attempts', 'converged_count',
   'readiness_wait_ms', 'mempool_submit_ms', 'certified_round_ms', 'total_ms', 'acks'];
 const ms = value => Math.round(value * 10) / 10;
 const valid = value => Number.isFinite(value) && value >= 0;
@@ -22,6 +23,7 @@ export function recorder(file) {
 
   function start(method, params) {
     const row = { seq: ++sequence, method };
+    if (params.return_on_durable_enqueue === true) row.clock = 'CERT';
     if (method === 'owned_sign_v3' || method === 'owned_unwrap_sign_v3') {
       const id = params.validator_id;
       if (!slots.has(id)) slots.set(id, slots.size + 1);

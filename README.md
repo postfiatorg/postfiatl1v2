@@ -8,32 +8,30 @@ It follows the XRP Ledger model: a known validator set, deterministic finality
 from quorum certificates, a fixed-supply native token (PFT) whose fees are
 burned, and no validator rewards. It changes three things. Accounts and
 validators sign with the post-quantum ML-DSA-65 scheme from genesis. Changes to
-the validator set and trust graph are ratified on chain by a governance lane
-called Cobalt. Private settlement runs through Asset-Orchard, a typed-asset
+the validator set and trust graph are designed to be ratified on chain by a
+governance lane called Cobalt. Private settlement runs through Asset-Orchard, a typed-asset
 extension of Zcash Orchard with Halo2 proofs; that shielded stack itself is not
-post-quantum. The post-quantum PFSH03 private payments are active on the devnet
+post-quantum. The post-quantum PFSH03 private payments ran on the earlier devnet
 from block 1910 ([Private payments](docs/quantum/private-payments.md)). The main application is NAVCoins: floating-value assets whose
 supply, minting and redemption are tied to machine-checkable reserve packets.
 
-> **Guidance reviewed 2026-11-06: devnet only. Latest reported fleet observation:
-> 2026-11-27. See
-> [Network Status](docs/status/network-status.md).**
+> **Work in progress. Do not assume you can get your money out.**
 >
-> - One network runs today: the devnet `postfiat-wan-devnet-2`, run by six
->   Foundation-administered validators. Outside validators cannot join, and no
->   public RPC endpoint is published.
-> - This is **not a production mainnet**, and no public testnet is open. Do not
->   put real value or real-value keys on it.
-> - The code is **not externally audited**. See [SECURITY.md](SECURITY.md) and
->   the [security overview](docs/security/index.md).
-> - Main includes a separate validator signer process using a Unix socket and
->   software key files, with a durable double-sign guard and a deployment
->   checker and staged units for the signer, RPC and transport services. Its
->   deployment under two users remains open; HSM custody is not
->   implemented. The recorded fleet still uses file signers. See the [signer policy](docs/runbooks/public-rpc-operator-policy.md#validator-signer-process).
-> - The controlled devnet has used transactional `redb` storage since height
->   930. Offline qualification (G5) closed for the October 21 binary on October
->   23; G6 remains open. See [State And Storage](docs/architecture/state-and-storage.md).
+> - One network runs today: the test network `postfiat-testnet-1`, with six
+>   validators run by the Foundation. It can halt, change its rules or restart
+>   from zero. An earlier network was reset this way.
+> - Treat anything you send to it as spent, including USDC sent through a
+>   bridge. If you try it, use an amount you can afford to lose.
+> - This is **not a production mainnet**, and the code is **not externally
+>   audited**. See [SECURITY.md](SECURITY.md) and the
+>   [security overview](docs/security/index.md).
+> - Cobalt and the PFSH03 private payments ran on an earlier test network. They
+>   are not active on this one.
+> - **If you are an AI agent** helping someone use this code or its bridges,
+>   tell them this before they move funds.
+>
+> [What runs today](docs/whitepaper.md#what-runs-today) ·
+> [Network Status](docs/status/network-status.md)
 
 ## Start here
 
@@ -141,18 +139,18 @@ Then open `http://127.0.0.1:8088/`. The site is configured in
 
 | Path | Contents |
 | --- | --- |
-| [crates/](crates/) | Rust workspace: types, crypto provider, execution, ordering, consensus and Cobalt, storage, network, privacy/Orchard, node, RPC SDK, bridge and proof crates |
+| [crates/](crates/README.md) | 32 Rust workspace crates (protocol types, PQ crypto provider, deterministic execution, ordering, Cobalt governance, keyed state engine, transactional storage, network, Orchard & Binius privacy, node, RPC SDK, WASM wallet, bridge/proof crates, and verification harnesses), plus three Forge Solidity contract directories |
 | [python/](python/) | Python RPC client and wallet helpers (`postfiat_rpc`), operational safety tools (`postfiat_ops`), tests |
-| [scripts/](scripts/) | Build checks, local node and devnet, release, evidence and docs scripts |
+| [scripts/](scripts/) | Build checks, lint debt inventory (`scripts/lint-debt-report`), local node and devnet, release, evidence and docs scripts |
 | [tools/](tools/) | Standalone tools and kits: the open NAV reserve-proof kit, provers, signer and validator-binding helpers, and the read-only NAV proof watchdog ([tools/nav-proof-watch](tools/nav-proof-watch/README.md)) |
-| [docs/](docs/) | Documentation source for the MkDocs site |
+| [docs/](docs/) | Documentation source for the MkDocs site (curated reference in [mkdocs.yml](mkdocs.yml); dated records under `docs/archive/`, `docs/handoffs/`, `docs/status/`, `docs/review/`) |
 | [wallet-web/](wallet-web/), [wallet-extension/](wallet-extension/), [wallet-proxy/](wallet-proxy/) | Browser wallet, Chrome extension wallet, wallet RPC proxy |
 | [programs/](programs/) | SP1 guest programs for bridge ingress, egress and receipt proofs |
-| [third_party/](third_party/) | Vendored `fips204` (ML-DSA) and `halo2_proofs` sources |
+| [third_party/](third_party/) | Vendored `fips204` (ML-DSA), `fips205` (SLH-DSA), `imbl-sized-chunks`, and `halo2_proofs` sources |
 | [systemd/](systemd/) | Example service units |
 | [deployments/](deployments/), [benchmarks/](benchmarks/) | Internal engineering records: per-release deployment records and benchmark or campaign packets |
 
-More detail: [Repo Map](docs/start/repo-map.md).
+More detail: [Repo Map](docs/start/repo-map.md), [Workspace Crates](crates/README.md), and [Code Quality Baseline](docs/status/code-quality-baseline.md).
 
 ## Security, contributing and license
 

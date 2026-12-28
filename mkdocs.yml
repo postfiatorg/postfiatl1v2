@@ -8,6 +8,7 @@ site_dir: site
 use_directory_urls: true
 exclude_docs: |
   archive/**
+  deferred-plans/**
   examples/**
   references/**
   handoffs/README.md
@@ -24,17 +25,35 @@ exclude_docs: |
   !specs/wallet-mnemonic-design.md
   !specs/fast-validator-reads-20261124.md
   !specs/network-benchmark-v1.md
+  !specs/payment-latency-v1.md
+  !specs/fastpay-v2.md
+  !specs/fastpay-v2-checks.md
   !specs/validator-set-size-v1.md
   !specs/message-protocol-v1.md
+  !specs/consensus-v2.md
   !specs/consensus-compact-vote-v1.md
   status/**
   !status/README.md
   !status/network-status.md
+  !status/component-observations.json
   !status/master-state.md
   !status/bridge-audit-map.md
   !status/chain-state-current.md
+  !status/cobalt-bft-fault-tolerance-20261215.md
   !status/testnet-path.md
   !status/release-gate-inventory.md
+  !status/code-quality-baseline.md
+  !status/empirical-fee-sizing-and-soak-20261215.md
+  !status/live-network-performance-20261215.md
+  !status/normal-payment-forwarding-20261217.md
+  !status/link-signature-cause-test-20261218.md
+  !status/session-copies-25-validators-20261221.md
+  !status/payment-speed-25-validators-20261222.md
+  !status/feature-payments-20261216.md
+  !status/feature-payments-20261217.md
+  !status/payment-performance-plan-20261217.md
+  !status/payment-performance-tracker.md
+  !status/payment-performance-gate-20261218.md
   !status/demo-readiness-20261001.md
   !status/A666-PFUSDC-PRIVATE-SWAP-CURRENT-STATE-20260730.md
   ai-handoff.md
@@ -42,6 +61,7 @@ exclude_docs: |
   navcoin-sp1-verifier.md
   whip-harness.md
   whitepaper1_update.md
+  whitepaper_legacy.md
   governance/*/**
   governance/*.json
   governance/ai_governance_red_team_plan.md
@@ -49,7 +69,6 @@ exclude_docs: |
   governance/cobalt-canonical-mode.md
   governance/cobalt-controlled-testnet-plan.md
   governance/full-cobalt-shipping-plan.md
-not_in_nav: |
   governance/deterministic-governance-agent-bounded-*.md
   governance/deterministic-governance-agent-gate-*.md
   governance/deterministic-governance-agent-governance-queue-handoff.md
@@ -69,6 +88,12 @@ not_in_nav: |
   governance/validator-evidence-public-url-domain-gate.md
   governance/validator-evidence-qwen-*.md
   governance/validator-evidence-source-authorization.md
+  business/arc-audit-scope-20260902.md
+  business/arc-grant-claim-classification-20260902.md
+  business/pfusdc-arc-grant-proposal-20260828-v3.md
+  business/pfusdc-on-arc-20260902.md
+  evidence/arc-mvp-20260828/**
+  evidence/pq-private-payments-m*/**
 
 theme:
   name: material
@@ -85,6 +110,9 @@ theme:
     - scheme: default
       primary: black
       accent: teal
+
+hooks:
+  - docs_site/whitepaper.py
 
 markdown_extensions:
   - admonition
@@ -183,6 +211,7 @@ nav:
       - RPC And Resource Policy: privacy/rpc-and-resource-policy.md
   - NAVCoins:
       - Overview: navcoins/index.md
+      - Launch a NAV coin on Post Fiat: guides/launch-a-nav-coin.md
       - Create And Swap Specification: navcoins/navcoin-create-and-swap-spec.md
       - Specification Platform Review 2026-10-01: review/navcoin-spec-platform-review-20261001.md
       - BMNRC Protocol Enforcement Check 2026-10-02: review/bmnrc-protocol-enforcement-check-20261002.md
@@ -242,6 +271,7 @@ nav:
       - Cobalt:
           - Cobalt: governance/cobalt.md
           - Cobalt Implementation: governance/cobalt-implementation.md
+          - Fault Tolerance and Recovery Tests: status/cobalt-bft-fault-tolerance-20261215.md
           - Cobalt Transition Safety Proof: governance/cobalt-transition-safety-proof.md
           - Cobalt Adversarial Verification Results: governance/cobalt-adversarial-verification-results.md
           - Cobalt Adversarial Verification Spec (locked): governance/cobalt-adversarial-verification-research-spec.md
@@ -282,8 +312,12 @@ nav:
       - Wallet Mnemonic Design: specs/wallet-mnemonic-design.md
       - Fast Validator Reads (2026-11-24): specs/fast-validator-reads-20261124.md
       - Network Benchmark v1: specs/network-benchmark-v1.md
+      - FastPay v2: specs/fastpay-v2.md
+      - FastPay v2, Checks: specs/fastpay-v2-checks.md
+      - Payment Latency v1: specs/payment-latency-v1.md
       - Validator Set Size v1: specs/validator-set-size-v1.md
       - Message Protocol v1 (Contract C1): specs/message-protocol-v1.md
+      - Consensus v2 and Cobalt Admission: specs/consensus-v2.md
       - Consensus Compact Vote Format v1: specs/consensus-compact-vote-v1.md
       - Account History Index Runbook: runbooks/account-tx-index.md
       - Evidence:
@@ -303,6 +337,18 @@ nav:
       - Research: research/README.md
       - Postmortems: postmortems/README.md
       - Status Log: status/README.md
+      - Code Quality Baseline: status/code-quality-baseline.md
+      - Empirical Fee Sizing and Soak: status/empirical-fee-sizing-and-soak-20261215.md
+      - Live Network Performance: status/live-network-performance-20261215.md
+      - Normal Payment Forwarding: status/normal-payment-forwarding-20261217.md
+      - Link Signature Cause Test: status/link-signature-cause-test-20261218.md
+      - Session Copies on 25 Validators: status/session-copies-25-validators-20261221.md
+      - Normal Payment Speed on 25 Validators: status/payment-speed-25-validators-20261222.md
+      - Payment Confirmation Times: status/feature-payments-20261216.md
+      - Payment Times on 17 December: status/feature-payments-20261217.md
+      - Payment Performance Plan: status/payment-performance-plan-20261217.md
+      - Payment Performance Tracker: status/payment-performance-tracker.md
+      - Payment Performance Gate Report: status/payment-performance-gate-20261218.md
 
 plugins:
   - search

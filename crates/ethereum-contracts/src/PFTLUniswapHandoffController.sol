@@ -1375,6 +1375,7 @@ contract PFTLUniswapHandoffController {
         uint256 route_supply_cap_atoms;
         uint256 packet_notional_cap_atoms;
         address replay_registry;
+        bytes32 routeIdCommitment;
     }
 
     error NotOwner();
@@ -1400,6 +1401,7 @@ contract PFTLUniswapHandoffController {
     error RouterBalanceDecreased(uint256 balance_before, uint256 balance_after);
     error TimestampOverflow(uint256 timestamp);
     error ReturnNonceReplay(bytes32 return_nonce);
+    error CancelFieldInvalid(bytes32 field);
     error CancellationBeforeDeadline(uint64 now_timestamp, uint64 deadline);
 
     event OwnershipTransferred(address indexed previous_owner, address indexed new_owner);
@@ -1415,12 +1417,20 @@ contract PFTLUniswapHandoffController {
         uint256 mint_amount_atoms,
         uint256 settlement_amount_atoms
     );
-    event PacketCancelled(
-        bytes32 indexed packet_digest,
-        bytes32 indexed source_packet_commitment,
-        bytes32 indexed source_receipt_commitment,
+    event PacketCancelledV2(
+        bytes32 indexed packetDigest,
+        bytes32 indexed sourcePacketCommitment,
+        bytes32 indexed routeIdCommitment,
+        bytes32 sourceReceiptCommitment,
+        bytes32 senderCommitment,
+        address ethereumRecipient,
+        bytes32 assetCommitment,
+        bytes32 settlementAssetCommitment,
+        uint64 refundAmountAtoms,
+        uint64 settlementValueAtoms,
         uint64 deadline,
-        uint64 cancelled_at
+        uint64 cancelledAt,
+        uint64 cancelledBlockHeight
     );
     event WrappedMinted(bytes32 indexed packet_digest, address indexed recipient, uint256 mint_amount_atoms);
     event MintAndSwapExecuted(
@@ -1453,6 +1463,7 @@ contract PFTLUniswapHandoffController {
     IExactInputRouter public immutable router;
     IPFTLReceiptVerifier public immutable receipt_verifier;
     PacketReplayRegistry public immutable replay_registry;
+    bytes32 public immutable route_id_commitment;
     bytes32 public immutable route_trust_class;
     bytes32 public immutable uniswap_pool_id;
     uint256 public immutable destination_chain_id;
@@ -1546,6 +1557,8 @@ contract PFTLUniswapHandoffController {
         router = router_;
         receipt_verifier = receipt_verifier_;
         replay_registry = PacketReplayRegistry(config.replay_registry);
+        if (config.routeIdCommitment == bytes32(0)) revert PacketConfigMismatch("route_id");
+        route_id_commitment = config.routeIdCommitment;
         owner = config.initial_owner;
         destination_chain_id = config.destination_chain_id;
         route_config_digest = config.route_config_digest;
@@ -1684,8 +1697,11 @@ contract PFTLUniswapHandoffController {
         bytes32 source_packet_commitment = _sourcePacketCommitment(packet.source_packet_hash);
         bytes32 source_receipt_commitment = _sourceReceiptReplayCommitment(packet);
         replay_registry.cancelPacket(packet_digest, source_packet_commitment, source_receipt_commitment);
-        emit PacketCancelled(
-            packet_digest, source_packet_commitment, source_receipt_commitment, packet.deadline, now_timestamp
+        emit PacketCancelledV2(
+            packet_digest, source_packet_commitment, route_id_commitment, source_receipt_commitment,
+            packet.source_wallet_hash, packet.ethereum_recipient, keccak256(packet.native_nav_asset_id),
+            keccak256(packet.settlement_asset_id), uint64(packet.mint_amount_atoms),
+            uint64(packet.settlement_amount_atoms), packet.deadline, now_timestamp, uint64(block.number)
         );
     }
 
@@ -1786,6 +1802,7 @@ contract PFTLUniswapHandoffController {
     }
 
     function _validatePacketBoundConfig(MintAndSwapPacket calldata packet, bytes32 packet_digest) private view {
+        if (packet.source_wallet_hash == bytes32(0)) revert PacketConfigMismatch("source_wallet_hash");
         _requirePftlBytesCalldata(packet.route_config_digest, "route_config_digest");
         _requirePftlBytesCalldata(packet.source_packet_hash, "source_packet_hash");
         _requirePftlBytesCalldata(packet.source_receipt_hash, "source_receipt_hash");
@@ -1840,11 +1857,20 @@ contract PFTLUniswapHandoffController {
     }
 
     function _validatePacketAmounts(MintAndSwapPacket calldata packet) private view {
+        if (block.timestamp > type(uint64).max) revert CancelFieldInvalid("timestamp");
+        if (block.number == 0 || block.number > type(uint64).max) revert CancelFieldInvalid("block_number");
+        if (packet.mint_amount_atoms == 0 || packet.mint_amount_atoms > type(uint64).max) {
+            revert CancelFieldInvalid("mint_amount");
+        }
+        if (packet.settlement_amount_atoms == 0 || packet.settlement_amount_atoms > type(uint64).max) {
+            revert CancelFieldInvalid("settlement_value");
+        }
+        if (packet.deadline == 0) revert CancelFieldInvalid("deadline");
         if (packet.ethereum_recipient == address(0)) {
             revert ZeroAddress("ethereum_recipient");
         }
         if (
-            packet.settlement_amount_atoms == 0 || packet.mint_amount_atoms == 0 || packet.minimum_output_atoms == 0
+            packet.minimum_output_atoms == 0
                 || packet.pricing_nav_epoch == 0
         ) {
             revert InvalidAmount();
@@ -1880,7 +1906,10 @@ contract PFTLUniswapHandoffController {
     }
 
     function _packetDigest(MintAndSwapPacket calldata packet) private pure returns (bytes32) {
-        return keccak256(abi.encode("postfiat.pftl_uniswap.mint_and_swap_packet.v1", packet));
+        MintAndSwapPacket memory digestTuple = packet;
+        digestTuple.source_receipt_hash = bytes("");
+        digestTuple.source_receipt_root = bytes("");
+        return keccak256(abi.encode("postfiat.pftl_uniswap.mint_and_swap_packet.v2", digestTuple));
     }
 
     function _validateTrustClass(bytes32 trust_class) private pure {

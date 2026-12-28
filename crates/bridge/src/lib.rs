@@ -1,7 +1,6 @@
-use postfiat_crypto_provider::{
-    hash_hex, hex_to_bytes, ml_dsa_65_verify_with_context, BRIDGE_WITNESS_SIGNATURE_CONTEXT,
-    ML_DSA_65_ALGORITHM,
-};
+#[cfg(test)]
+use postfiat_crypto_provider::ML_DSA_65_ALGORITHM;
+use postfiat_crypto_provider::{hash_hex, hex_to_bytes, BRIDGE_WITNESS_SIGNATURE_CONTEXT};
 use postfiat_types::{
     pftl_uniswap_non_consumption_proof_hash, pftl_uniswap_return_burn_id_from_fields, BridgeDomain,
     BridgeDomainSpec, BridgeState, BridgeTransfer, BridgeWitnessAttestation,
@@ -525,6 +524,9 @@ pub struct PftlUniswapSupplyStatusReport {
     pub policy_valid_from_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_expires_at_height: Option<u64>,
+    /// Last block for normal pricing on a native-only route. Zero while halted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_price_valid_through: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nav_age_blocks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -811,6 +813,14 @@ pub fn apply_simulated_transfer(
     state: &mut BridgeState,
     request: BridgeTransferRequest,
 ) -> Result<BridgeTransfer, BridgeError> {
+    apply_simulated_transfer_for_profile(state, request, false)
+}
+
+pub fn apply_simulated_transfer_for_profile(
+    state: &mut BridgeState,
+    request: BridgeTransferRequest,
+    profile: bool,
+) -> Result<BridgeTransfer, BridgeError> {
     validate_request(&request)?;
     if state.has_witness_replay(
         &request.domain_id,
@@ -834,7 +844,7 @@ pub fn apply_simulated_transfer(
     let sequence = state.transfers.len() as u64 + 1;
     let domain = state.domains[domain_index].clone();
     validate_bridge_domain(&domain)?;
-    validate_witness_attestation(&domain, &request)?;
+    validate_witness_attestation(&domain, &request, profile)?;
     let transfer_id = transfer_id(&domain, &request, sequence)?;
 
     {
@@ -946,6 +956,7 @@ fn validate_request(request: &BridgeTransferRequest) -> Result<(), BridgeError> 
 fn validate_witness_attestation(
     domain: &BridgeDomain,
     request: &BridgeTransferRequest,
+    profile: bool,
 ) -> Result<(), BridgeError> {
     let attestation = request.witness_attestation.as_ref().ok_or_else(|| {
         BridgeError::new(
@@ -981,15 +992,18 @@ fn validate_witness_attestation(
         "witness_attestation.signature_hex",
         &attestation.signature_hex,
     )?;
-    if attestation.algorithm_id != ML_DSA_65_ALGORITHM {
-        return Err(BridgeError::new(
-            "unsupported_witness_algorithm",
-            format!(
-                "bridge witness algorithm `{}` is not supported",
-                attestation.algorithm_id
-            ),
-        ));
-    }
+    let scheme = postfiat_types::validator_profile::signer_scheme(&attestation.algorithm_id)
+        .ok()
+        .filter(|s| profile == (*s != postfiat_crypto_provider::SignatureScheme::MlDsa65))
+        .ok_or_else(|| {
+            BridgeError::new(
+                "unsupported_witness_algorithm",
+                format!(
+                    "bridge witness algorithm `{}` is not supported",
+                    attestation.algorithm_id
+                ),
+            )
+        })?;
     let chain_domain = BridgeWitnessChainDomain {
         chain_id: &attestation.chain_id,
         genesis_hash: &attestation.genesis_hash,
@@ -1029,12 +1043,15 @@ fn validate_witness_attestation(
             format!("bridge witness signature is invalid: {error}"),
         )
     })?;
-    if !ml_dsa_65_verify_with_context(
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
         &public_key,
+        BRIDGE_WITNESS_SIGNATURE_CONTEXT,
         &message,
         &signature,
-        BRIDGE_WITNESS_SIGNATURE_CONTEXT,
-    ) {
+    )
+    .is_err()
+    {
         return Err(BridgeError::new(
             "bad_witness_signature",
             "bridge witness signature does not verify",
@@ -1969,6 +1986,7 @@ pub fn pftl_uniswap_bridge_supply_status(
         min_order_atoms: None,
         policy_valid_from_height: None,
         policy_expires_at_height: None,
+        native_price_valid_through: None,
         max_nav_age_blocks: None,
         pricing_nav_epoch: None,
         pricing_reserve_packet_hash: None,
@@ -3961,21 +3979,30 @@ fn eq_ignore_ascii_case(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
 }
 
+pub mod quorum;
+pub use quorum::*;
+pub mod ethereum_beacon;
 mod ethereum_checkpoint;
+pub mod ethereum_state;
+mod handoff_digest;
+pub use handoff_digest::pftl_uniswap_handoff_digest_v2;
 mod ethereum_receipt;
 #[cfg(test)]
 mod pftl_uniswap_tests;
 
 pub use ethereum_checkpoint::{
-    verify_ethereum_checkpoint_certificate, EthereumCheckpointVerificationError,
+    verify_ethereum_checkpoint_certificate, verify_weighted_ethereum_checkpoint_certificate,
+    EthereumCheckpointVerificationError,
 };
 pub use ethereum_receipt::{
-    decode_locked_event, decode_packet_cancelled_event, decode_packet_consumed_event,
-    decode_packet_consumed_event_v2, decode_return_burned_event, decode_return_burned_event_v2,
-    ethereum_keccak256, locked_event_topic, verify_ethereum_receipt_log,
-    verify_packet_cancelled_event, verify_packet_consumed_event, verify_return_burned_event,
-    EthereumLogV1, EthereumProofError, LockedEventV1, PacketCancelledEventV1,
-    PacketConsumedEventV1, PacketConsumedEventV2, ReturnBurnedEventV1, ReturnBurnedEventV2,
-    LOCKED_EVENT_SIGNATURE,
+    decode_locked_event, decode_packet_cancelled_event, decode_packet_cancelled_event_v2,
+    decode_packet_consumed_event, decode_packet_consumed_event_v2, decode_return_burned_event,
+    decode_return_burned_event_v2, ethereum_keccak256, locked_event_topic,
+    packet_cancelled_v1_topic, packet_cancelled_v2_topic, source_receipt_commitment,
+    verify_ethereum_receipt_log, verify_packet_cancelled_event, verify_packet_cancelled_event_v2,
+    verify_packet_consumed_event, verify_return_burned_event, EthereumLogV1, EthereumProofError,
+    LockedEventV1, PacketCancelledEventV1, PacketCancelledEventV2, PacketConsumedEventV1,
+    PacketConsumedEventV2, ReturnBurnedEventV1, ReturnBurnedEventV2, LOCKED_EVENT_SIGNATURE,
+    PACKET_CANCELLED_V1_SIGNATURE, PACKET_CANCELLED_V2_SIGNATURE,
 };
 pub use postfiat_types::EthereumReceiptProofV1;

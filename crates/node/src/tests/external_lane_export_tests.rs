@@ -36,6 +36,8 @@ fn export_tx_at(
 ) -> SignedAssetTransaction {
     let faucet = read_transfer_key_file(&chain.data_dir, None).expect("faucet key");
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: chain.genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&chain.genesis),
         protocol_version: chain.genesis.protocol_version,
@@ -379,18 +381,27 @@ fn external_lane_release_then_export_conserves_native_supply() {
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
-/// Under the governed zero-cap halt an export is refused after the lane and
+fn frozen_export_chain(label: &str) -> Chain {
+    let chain = lane_chain_with_genesis(label, 86_400, Some(4), 4, |genesis| {
+        let policy = &mut genesis.external_lanes.as_mut().unwrap()[0].policy;
+        policy.exports_enabled = true;
+        policy.settlement.as_mut().unwrap().export_freeze_height = Some(4);
+        genesis.external_lane_export_root_activation_height = Some(4);
+    });
+    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1), "release");
+    assert!(receipt.accepted, "{receipt:?}");
+    govern_release_cap(&chain, 0);
+    chain
+}
+
+/// Under the independent freeze an export is refused after the lane and
 /// lock-address checks, and nothing changes.
 #[test]
-fn external_lane_export_is_halted_under_a_zero_active_cap() {
+fn external_lane_export_is_halted_under_the_independent_freeze() {
     // The governance round is a legacy block; consensus v2 and the export root
     // start at the export's height.
-    let chain = released_export_chain_from("export-halted", ACCOUNT_RESERVE + 1_000, 4);
-    govern_release_cap(&chain, 0);
-    // Mempool admission and batch building run under the governed cap; the
-    // bare execution entry point knows only the genesis cap, so it fails
-    // closed (below), and the halt is checked at the two governed entry
-    // points with nothing changed.
+    let chain = frozen_export_chain("export-halted");
+    // The freeze applies in admission, batch building and bare execution.
     let store = NodeStore::new(&chain.data_dir);
     let ledger_before = store.read_ledger().expect("ledger");
     let mempool_before = store.read_mempool().expect("mempool");
@@ -406,12 +417,11 @@ fn external_lane_export_is_halted_under_a_zero_active_cap() {
     assert_eq!(store.read_mempool().expect("mempool"), mempool_before);
     assert_eq!(tip_height(&chain), tip_before);
 
-    // The bare library entry sees only the genesis cap: it refuses the export
-    // instead of applying it past the halt.
+    // The bare library can enforce the independent genesis freeze directly.
     let mut ledger = ledger_before.clone();
     let receipt = postfiat_execution::execute_asset_transaction(&chain.genesis, &mut ledger, &tx, tip_before + 1);
     assert!(!receipt.accepted, "{receipt:?}");
-    assert_eq!(receipt.code, postfiat_types::EXTERNAL_LANE_EXPORT_NEEDS_GOVERNED_CAPS, "{receipt:?}");
+    assert_eq!(receipt.code, postfiat_types::EXTERNAL_LANE_EXPORT_HALTED, "{receipt:?}");
     assert_eq!(ledger, ledger_before, "the bare entry changed the ledger");
 
     // A hand-assembled block carrying the export, executed as certified-block
@@ -769,10 +779,9 @@ fn external_lane_export_command_refuses_a_lane_with_exports_off_before_signing()
 #[test]
 fn external_lane_export_command_refuses_a_halted_lane_before_signing() {
     // The governance round is a legacy block, as in the halt test above.
-    let chain = released_export_chain_from("export-command-halt", ACCOUNT_RESERVE + 1_000, 4);
-    govern_release_cap(&chain, 0);
+    let chain = frozen_export_chain("export-command-halt");
     let error = faucet_refused(&chain, "base-erc20", 1, &base_recipient(), postfiat_types::EXTERNAL_LANE_EXPORT_HALTED);
-    assert!(error.contains("active release cap is zero"), "{error}");
+    assert!(error.contains("independent export freeze"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
@@ -1280,11 +1289,14 @@ fn external_lane_export_command_refuses_a_quote_that_was_not_checked() {
             "asset_weight_bytes",
             "base_asset_fee",
             "chain_id",
+            "effective_minimum_fee",
+            "fee_schedule_v1_active",
             "genesis_hash",
             "mempool_pending_for_sender",
             "minimum_fee",
             "operation",
             "protocol_version",
+            "quote_height",
             "schema",
             "sender_balance",
             "sender_balance_after_fee",
@@ -1459,7 +1471,7 @@ fn external_lane_export_root_orders_leaves_by_receipt_across_lanes() {
     let mut old = packet("base-other", 0, "0d");
     old.exported_at_height = 8;
     second.exports = vec![old, packet("base-other", 1, "0b")];
-    ledger.external_lanes = vec![first, second];
+    ledger.external_lanes = postfiat_types::ledger_vec(vec![first, second]);
     let receipts = ["0a", "0e", "0b", "0c"]
         .iter()
         .map(|tx| export_receipt(&tx.repeat(48), *tx != "0e"))
@@ -1583,9 +1595,9 @@ fn edit_certificate_blocks(certificate_file: &Path, label: &str, edit: impl Fn(&
 /// A validator applies a consensus v2 commit only when its block's lane export
 /// root is the one its own execution gives: a different root, a root before the
 /// activation height and no root from it on are all refused, and the tip stays.
-/// The edited certificates fail at the block-id recomputation, which binds the
-/// root, before the comparison with the validator's execution in
-/// `storage_commit.rs`.
+/// The edited certificates fail where the signed proposal's root is compared
+/// with the ordered block's (`verify_consensus_v2_proposal_matches_block`),
+/// before the comparison with the validator's execution in `storage_commit.rs`.
 #[test]
 fn external_lane_export_root_of_a_commit_must_match_the_validators_execution() {
     // Consensus v2 from height 2, the export root from height 4.
@@ -1638,8 +1650,9 @@ fn external_lane_export_root_of_a_commit_must_match_the_validators_execution() {
         block.insert("external_lane_export_root".to_string(), serde_json::json!(other_root));
     });
     let error = refused(&batch, early);
-    assert!(error.contains("consensus v2 proposal block ID mismatch"), "{error}");
-    apply(&batch, certificate);
+    assert!(error.contains("consensus v2 proposal does not match ordered block proposal"), "{error}");
+    let receipts = apply(&batch, certificate);
+    assert!(receipts[0].accepted, "{receipts:?}");
 
     // Height 4, the activation height: another root, or none, is refused.
     let (batch, certificate) = prepared(&export_tx(&chain, "base-erc20", 10, &base_recipient()), "commit-4");
@@ -1647,12 +1660,12 @@ fn external_lane_export_root_of_a_commit_must_match_the_validators_execution() {
         block.insert("external_lane_export_root".to_string(), serde_json::json!(other_root));
     });
     let error = refused(&batch, wrong);
-    assert!(error.contains("consensus v2 proposal block ID mismatch"), "{error}");
+    assert!(error.contains("consensus v2 proposal does not match ordered block proposal"), "{error}");
     let missing = edit_certificate_blocks(&certificate, "commit-4-none", |block| {
         block.remove("external_lane_export_root");
     });
     let error = refused(&batch, missing);
-    assert!(error.contains("consensus v2 proposal block ID mismatch"), "{error}");
+    assert!(error.contains("consensus v2 proposal does not match ordered block proposal"), "{error}");
     let receipts = apply(&batch, certificate);
     assert!(receipts[0].accepted, "{receipts:?}");
     assert!(header_at(&chain, 4).external_lane_export_root.is_some());

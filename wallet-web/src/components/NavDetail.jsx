@@ -132,7 +132,7 @@ export default function NavDetail({ markets = [], id, rpc, address, go }) {
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <h1 className="pf-h1" style={{ marginTop: 0 }}>{displayCode}</h1>
               {snapshot && hasBalance(snapshot.balance) && (
-                <span className="pf-pill">{formatAssetBalance(assetId, snapshot.balance)} held</span>
+                <span className="pf-pill">{formatAssetBalance(asset?.precision, snapshot.balance)} held</span>
               )}
             </div>
             <div style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--dim)', marginTop: 4 }}>{displayName}</div>
@@ -142,7 +142,7 @@ export default function NavDetail({ markets = [], id, rpc, address, go }) {
 
           <div className="pf-card" style={{ display: 'grid', gap: 12 }}>
             <div className="pf-eyebrow">Your holding</div>
-            <div className="pf-row"><span className="pf-rk">Your balance</span><span className="pf-rv">{formatAssetBalance(assetId, snapshot?.balance || 0)}</span></div>
+            <div className="pf-row"><span className="pf-rk">Your balance</span><span className="pf-rv">{formatAssetBalance(asset?.precision, snapshot?.balance || 0)}</span></div>
             <div className="pf-row"><span className="pf-rk">Status</span><span className="pf-rv">{market ? 'Verified NAV asset' : settlementMarket ? 'Settlement asset' : /^[a-z]/.test(String(asset?.code || '')) ? 'Legacy asset' : 'Issued asset'}</span></div>
             <details style={{ borderTop: '1px solid var(--border-soft)', paddingTop: 12 }}>
               <summary style={{ cursor: 'pointer', fontSize: 12.5, fontWeight: 650 }}>Advanced on-chain details</summary>
@@ -150,7 +150,7 @@ export default function NavDetail({ markets = [], id, rpc, address, go }) {
                 <div className="pf-row"><span className="pf-rk">Asset ID</span><span className="pf-rv">{shortenAssetId(assetId)}</span></div>
                 <div className="pf-row"><span className="pf-rk">Issuer</span><span className="pf-rv">{truncateMiddle(asset?.issuer || '—', 12)}</span></div>
                 <div className="pf-row"><span className="pf-rk">Precision</span><span className="pf-rv">{asset?.precision ?? '—'}</span></div>
-                <div className="pf-row"><span className="pf-rk">Outstanding supply</span><span className="pf-rv">{formatNavcoinUnits(asset?.outstanding_supply, asset?.precision ?? 6)}</span></div>
+                <div className="pf-row"><span className="pf-rk">Outstanding supply</span><span className="pf-rv">{formatAssetBalance(asset?.precision, asset?.outstanding_supply)}</span></div>
               </div>
             </details>
           </div>

@@ -7,6 +7,7 @@
 //! `synth` exists to size the proof before real mainnet blocks can be captured. Its blocks
 //! are shaped like mainnet (mostly 165-byte token accounts, a few large accounts) but they
 //! are not mainnet blocks.
+mod legacy_v1;
 #[cfg(feature = "cuda")]
 mod service;
 
@@ -34,7 +35,7 @@ fn synth(count: u32) -> Vec<u8> {
         let (old_lamports, new_lamports, owner);
         if index == 0 {
             let mut data = RECEIPT_MAGIC.to_vec();
-            data.extend_from_slice(&route); data.extend_from_slice(&[0x33; 20]); data.extend_from_slice(&5_000_000u64.to_le_bytes());
+            data.extend_from_slice(&route); data.extend_from_slice(&[0x33; 32]); data.extend_from_slice(&5_000_000u64.to_le_bytes());
             data.extend_from_slice(&[1; 32]); data.extend_from_slice(&[0x44; 32]);
             old = vec![]; new = data; old_lamports = 0; new_lamports = 1_809_600; owner = vault;
         } else {
@@ -87,6 +88,8 @@ fn public_values(kind: &str, witness: &[u8]) -> Vec<u8> {
     use pfusdc_sol_ingress_program::{verify_key_table_witness, verify_handoff_witness};
     match (kind, witness.split_first()) {
         ("deposit", _) => verify_deposit_witness(witness).expect("invalid deposit").encode(),
+        ("deposit-legacy-v1", _) => legacy_v1::verify_deposit_witness_legacy_v1(witness)
+            .expect("invalid legacy RC1 deposit"),
         ("key-table", _) => verify_key_table_witness(witness).expect("invalid keys").encode(),
         ("epoch-handoff", _) => verify_handoff_witness(witness).expect("invalid handoff").encode(),
         ("keys", Some((0, body))) => verify_key_table_witness(body).expect("invalid keys").encode(),
