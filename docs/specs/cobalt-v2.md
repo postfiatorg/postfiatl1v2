@@ -21,7 +21,7 @@ This is the protocol of the paper [Cobalt: BFT Governance in Open Networks](http
 | 1. Propose | A validator sends a change to all who listen to it. Those whose operators said yes support it | COB-7, 11 to 13 |
 | 2. Date | Every 15 seconds, validators report which accepted proposals still have no time. This gives them one | COB-14 |
 | 3. Choose | One proposal with one time wins the slot, also if several compete | COB-8 to 10, 15 |
-| 4. Wait | The change waits until everybody can know about it. A new coin key does not wait | COB-9, 15, 16 |
+| 4. Wait | The change waits until everybody can know about it. A change of the coin keys does not wait | COB-9, 15, 16 |
 | 5. Apply | A block lists the change. A validator or a setting takes effect there, a rule switch after the time for installing. Changes for the block committee and FastPay are carried out at a handover | COB-15, 17 |
 
 **Words used throughout**
@@ -82,7 +82,7 @@ If the validator is a member itself, its own message counts.
 
 *Example:* on this chain all six share one subset with t = 1 and q = 5. If one of them lies and the other five work, these five are healthy, unblocked and strongly connected. If two lie, nobody is healthy.
 
-**Time.** Messages may take any time to arrive. Clocks matter only for sending CHECK (COB-14), and a wrong clock never makes a decision wrong. Up to n − q wrong clocks in each subset do no harm. If more are slow, proposals wait longer for their time. If those clocks fall further behind the blocks than the longest waiting time (W + D, COB-15), the blocks wait too. If more are fast, a change gets a later time.
+**Time.** Messages may take any time to arrive. Clocks matter only for sending CHECK (COB-14), and a wrong clock never makes a decision wrong. Up to n − q wrong clocks in each subset do no harm. If more are slow, proposals wait longer for their time. If those clocks fall further behind the blocks than the longest waiting time (W + D, COB-15), the blocks wait too. If more are fast, a proposal waits until the other clocks have caught up with them, and gets that later time. If they are ahead by more than W + D, the blocks wait in the meantime too.
 
 **COB-4. Which view counts.**
 
@@ -159,27 +159,28 @@ The life of a coin key has six steps, (a) to (f).
 
 **(a) Dealing.** The dealer draws a secret with a public key p. It shares the secret out in each of its subsets with n ≥ 3t + 1, with new random coefficients for each. Any t + 1 shares are enough to sign. The protocol is AVSS of [Cachin and others (2002)](https://eprint.iacr.org/2002/134) in the form of [Kate and Goldberg (2009)](https://cypherpunks.ca/~iang/pubs/DKG.pdf), figure 1:
 
-1. The dealer chooses a random symmetric polynomial f in two variables, of degree t in each, with the secret as f(0, 0). The commitment C holds every coefficient times the base point, so C(0, 0) is p. Member i gets C and the polynomial f(i, y).
-2. Member i finds the subset in the dealer's signed view. It goes on only if the polynomial fits C and the dealer has paid (COB-20). Then it sends each member m an ECHO with C and the point f(i, m).
-3. After ⌈(n + t + 1) / 2⌉ ECHOs with the same C and correct points, or t + 1 such READYs, a member computes its polynomial from these points. It sends each member m a READY with C and the point for m.
-4. After 2t + 1 such READYs, its share is f(i, 0). C also fixes the public share of every member, so all members can check each other's signatures later.
+1. The dealer chooses a random symmetric polynomial f in two variables, of degree t in each, with the secret as f(0, 0). The commitment C holds every coefficient times the base point, so C(0, 0) is p. Member i gets C and the polynomial f(i, y) in a DEAL.
+2. Member i answers only the first DEAL for the same dealer, key and subset. It finds the subset in the dealer's signed view. It goes on only if C is symmetric, that is C(j, l) = C(l, j) for all j and l, the polynomial fits C, and the dealer has paid (COB-20). Then it sends each member m an ECHO with C and the point f(i, m).
+3. From each sender a member counts the first ECHO and the first READY, whatever C they name, and it counts them for each symmetric C separately. This holds also if its own DEAL named another C or never came. After ⌈(n + t + 1) / 2⌉ ECHOs with the same C and correct points, or t + 1 such READYs, it computes its polynomial from these points. It sends each member m a READY with C and the point for m, if it has not sent a READY for this sharing yet.
+4. After 2t + 1 such READYs, its share is f(i, 0). C also fixes the public share of every member (Appendix A), so all members can check each other's signatures later.
 
-*Why:* if one honest member gets a share, all working ones do. The Cobalt paper names Cachin's scheme and demands that the shares belong to p. Kate and Goldberg's form of it shows that to every member.
+*Why:* if one honest member gets a share, all working ones do, as long as q members work. Of the 2t + 1 READYs, t + 1 come from honest members and so reach everybody. Then every working member sends a READY too. The number 2t + 1 is Cachin's. Figure 1 waits for n − t, which can be more than q. No two C can both get enough ECHOs, because every honest member sends only one. The Cobalt paper names Cachin's scheme and demands that the shares belong to p. Kate and Goldberg's form of it shows that to every member.
 
-**(b) Vouching.** A member that has its share sends ALLOW(d, p), where d is the dealer, if
+**(b) Vouching.** Let g be the number of keys that dealer d has had on the list so far, in the slots that the member has ratified. A member that has its share sends ALLOW(d, p, g) if
 
-1. the subset is one of its **own** essential subsets, with the same members, t and q, and
-2. it has sent no ALLOW for another key of d, unless that key has been removed since.
+1. the subset is one of its **own** essential subsets, with the same members, t and q,
+2. d has no key on the list now, and p has never been on the list, for any dealer, and
+3. it has sent no other ALLOW for d with this g.
 
 *Why:* an unblocked validator must be able to get the signature from its own subset (paper, appendix B). Otherwise two liars could deal to themselves and one honest member, get p added, and then withhold their shares.
 
 **(c) Adding.** A new coin key is a **pseudo-amendment**: nobody proposes it.
 
-1. On weak support for ALLOW(d, p), a validator supports the amendment "add p for d". It sends ECHO for it without an INIT, for the lowest slot that it has not ratified. If another amendment wins that slot, it does the same for the next one.
-2. A second key for a dealer that has one on the list is never supported.
-3. Once "add p for d" has become a valid value in some slot (COB-14), it is **pending** until some slot ratifies it. While anything is pending, the validator supports all pending keys and nothing else.
+1. On weak support for ALLOW(d, p, g), a validator supports the amendment "add p for d". It sends ECHO for it without an INIT, for the lowest slot that it has not ratified. If another amendment wins that slot, it does the same for the next one.
+2. It does this only as long as d has no key on the list, d has had exactly g keys on it so far, and p has never been on it, for any dealer. The ratified slots decide this, so everybody decides alike.
+3. Once "add p for d" has become a valid value in some slot (COB-14), it is **pending** until some slot ratifies it or step 2 rules it out. While anything is pending, the validator supports all pending keys and nothing else.
 
-*Why:* step 3 is the paper's rule against censorship (end of appendix A). By step 2, each dealer can hold up other changes only once.
+*Why:* step 3 is the paper's rule against censorship (end of appendix A). An honest dealer deals one key at a time, and nobody else can deal that key without its secret. So step 2 never rules it out before it is added. A liar can deal several keys at once. As soon as one of them is on the list, the others are void. So each dealer holds up other changes until one slot has ratified a key for it, and not again before operators have removed that key. The number g makes old ALLOWs worthless: their holders may have left long ago. And a removed key never comes back, even if it was stolen.
 
 **(d) Which keys count.** For slot k, the coin keys are those of the start block, changed by the coin-key amendments ratified in the slots below k. A validator takes a coin for slot k only after it has ratified all slots below k.
 
@@ -195,7 +196,7 @@ The life of a coin key has six steps, (a) to (f).
 
 **(f) Retiring.**
 
-1. An amendment that operators approve removes the key. The last key cannot be removed.
+1. An amendment that operators approve removes the key. The last key cannot be removed. A removed key never comes back. A dealer that wants a new key draws a new secret.
 2. The holders keep answering for that slot and the slots below it until a final block lists the amendment. Then they may go.
 3. When a dealer changes its view, the old holders keep their shares and keep answering. The dealer can deal the same secret to its new subsets as well.
 
@@ -242,7 +243,7 @@ The signatures are BLS12-381 threshold signatures. A quantum computer could pred
 
 It also names its slot k and the digest of the amendment ratified for slot k − 1. So the digest of an amendment stands for one change in one place.
 
-The program has a list of all switches and settings with their smallest and largest values. A new name or a wider range comes with a rule switch. A validator refuses an amendment, whatever its operator has said, if the name is not on the list in force, the value is out of range, or nothing would change. Nobody can make such a change in any other way, and undoing one takes a new amendment.
+The program has a list of all switches and settings with their smallest and largest values. A new name or a wider range comes with a rule switch. A validator does not support an amendment (COB-13), whatever its operator has said, if the name is not on the list in force, the value is out of range, or nothing would change. The list in force is that of the last final block. So a setting that a rule switch brings can be proposed only once the switch has taken effect. All other steps of COB-7 to COB-17 run as usual, also for a change that the validator does not know or support. Nobody can make such a change in any other way, and undoing one takes a new amendment.
 
 *Why:* the paper is about "a set of protocol rules that evolves over time" (paper 2), and changes to the block committee "are executed as amendments through Cobalt" (paper 1). It offers both the slot and the digest of the amendment before (paper 4.4.1). We use both.
 
@@ -294,7 +295,7 @@ W and D are fixed at the start:
 
 1. X is later than in the block before. Z is not lower than in the block before, and X − W − D ≤ Z ≤ X − W.
 2. The block lists, with their full text and in the order of their slots, all amendments with T ≤ Z that no earlier block lists.
-3. A validator votes for the block only if it is complete up to Z and has the same list. A proposer names the latest Z up to which it is complete itself.
+3. A validator votes for the block only if it is complete up to Z and has the same list. A proposer names the latest Z that step 1 allows and up to which it is complete itself.
 4. A block applies the changes that take effect in it by COB-15.
 5. A change of the block committee, of a block key or of a FastPay setting is then carried out at the next handover that can still take it. The old committee signs up to the handover, and the new one after it. No height belongs to both ([FastPay](fastpay-v2.md), FPAY-23, 24 and 27).
 
@@ -321,7 +322,7 @@ W and D are fixed at the start:
 
 1. A validator listens only to those on its trusted list. A proposal that no operator has approved leads to no message from anybody else.
 2. From each sender it counts only as many messages as Appendix A allows, and drops the others.
-3. A member takes part in dealing a coin key only if the dealer is on its own trusted list and has paid. For each subset it deals to, the dealer first sends an ordinary PFT payment. The memo names the deal. The receiver and the amount do not matter, because only the memo and the burned fee count. The fee contains, on top of the payment's own cost, F for every started 512 bytes of the n DEAL messages. Members take part once the payment is in a final block. F is a setting (COB-11) and starts at the chain's ordinary price for 512 bytes.
+3. A member takes part in dealing a coin key only if the dealer is on its own trusted list and has paid. For each subset it deals to, the dealer first sends an ordinary PFT payment. The memo names the deal. The receiver and the amount do not matter, because only the memo and the burned fee count. The fee contains, on top of the payment's own cost, F for every started 512 bytes of each of the n DEAL messages, counted with the signature but without the 4 bytes of the length. Members take part once the payment is in a final block. F is a setting (COB-11) and starts at the chain's ordinary price for 512 bytes.
 4. Each message costs its sender points, which fade within seconds. Too many of them end the connection. No message may be larger than 64 MB.
 
 *Why:* the paper lets nodes charge "a modest fee" (paper 2) and operators drop a spammer (paper 4.2.2).
@@ -416,7 +417,7 @@ All rules together, with six validators and one liar: `Example.all_ratify`, `all
 
 ## Appendix A. Formats
 
-**How bytes are written.** As in [FastPay, Appendix A](fastpay-v2.md#appendix-a-formats): fixed widths, big-endian, lists with their length first, no optional fields, nothing left over. The digest of an object is `SHA3-384(tag || 00 || bytes)`. A signature covers `tag || 00 || bytes`, with ML-DSA-87 and the context `postfiat.cobalt.v2`. **Chain** is the chain ID with its length (1 + at most 64), the genesis hash (48) and the protocol version (u32). The ID of a validator is the SHA3-256 digest of its Cobalt public key, which it sends on request. The key with which it signs blocks is a separate one. Times are u64, in milliseconds.
+**How bytes are written.** As in [FastPay, Appendix A](fastpay-v2.md#appendix-a-formats): fixed widths, big-endian, lists with their length first, no optional fields, nothing left over. Lists have their length in a u16 here, and names in a u8. The digest of an object is `SHA3-384(tag || 00 || bytes)`. A signature covers `tag || 00 || bytes`, with ML-DSA-87 and the context `postfiat.cobalt.v2`. **Chain** is the chain ID with its length (1 + at most 64), the genesis hash (48) and the protocol version (u32). The ID of a validator is the SHA3-256 digest of its Cobalt public key, which it sends on request (types 26 and 27). The key with which it signs blocks is a separate one. Times are u64, in milliseconds.
 
 **On the wire** a message is its length (u32), its bytes as below, and the signature (4,627). The length counts the bytes and the signature, but not its own 4 bytes. A view is its bytes and the signature.
 
@@ -424,14 +425,14 @@ All rules together, with six validators and one liar: `Example.all_ratify`, `all
 
 **Digest of a subset** `postfiat.cobalt.subset.v2`: Chain, then the subset as in the view.
 
-**Amendment** `postfiat.cobalt.amendment.v2`: Chain. Slot (u64). Digest of the amendment before (48). Kind (u8). Content. The kind fixes the length of the content.
+**Amendment** `postfiat.cobalt.amendment.v2`: Chain. Slot (u64). Digest of the amendment before (48). Kind (u8). Content. The kind and the length of the name fix the length of the content.
 
 | Kind | Content |
 | --- | --- |
-| 1 one validator | Add, replace the block key, or remove (u8). ID (32). Public key for blocks (2,592), zeros for a removal |
-| 2 rule switch | Length of the name (u8), name in ASCII, on or off (u8) |
+| 1 one validator | u8: 1 add, 2 replace the block key, 3 remove. ID (32). Public key for blocks (2,592), zeros for a removal |
+| 2 rule switch | Length of the name (u8), name in ASCII, u8: 0 off, 1 on |
 | 3 setting | Length of the name (u8), name in ASCII, value (u64) |
-| 4 coin key | Add or remove (u8), dealer (32), public key (96) |
+| 4 coin key | u8: 1 add, 2 remove. Dealer (32), public key (96) |
 
 **Message** `postfiat.cobalt.message.v2`: Chain. Sender (32). Slot (u64). Type (u8). Fields by type. A value is an amendment digest (48) and a time (u64). A run of COB-8 inside a slot is named by the round of COB-10 (u32).
 
@@ -439,13 +440,13 @@ All rules together, with six validators and one liar: `Example.all_ratify`, `all
 | --- | --- | --- |
 | 1 INIT | COB-7 | The amendment. The sender is the proposer |
 | 2 ECHO, 3 READY | COB-7 | Proposer (32), zeros for a coin key by COB-9. Amendment digest (48) |
-| 4 CHECK | COB-14 | Time (u64). Pairs: count (u16), then slot (u64) and amendment digest (48) each. |
+| 4 CHECK | COB-14 | Time (u64). Pairs: count (u16), then slot (u64) and amendment digest (48) each, rising, no pair twice |
 | 5 ACCEPT | COB-14 | Amendment digest (48). Time (u64) |
 | 6 INIT, 7 ELECT, 8 FINISH | COB-10 | Round (u32). Value (56) |
 | 9 CONT | COB-10 | Round (u32). Values: count (u16), then 56 each, rising |
 | 10 INIT, 11 AUX, 12 FINISH | COB-8 | Round of COB-10 (u32). Round (u32). Bit (u8) |
 | 13 CONF | COB-8 | Round of COB-10 (u32). Round (u32). Set (u8: 1 for {0}, 2 for {1}, 3 for both) |
-| 14 ALLOW | COB-9 | Dealer (32). Public key (96) |
+| 14 ALLOW | COB-9 | Dealer (32). Public key (96). Number g (u32) |
 | 15 SHARE | COB-9 | Tag of the coin (48). Dealer (32). Public key (96). Digest of the subset (48). Place of the member (u16). Share of the signature (48) |
 | 16 COIN | COB-9 | Tag of the coin (48). Public key (96). Signature (48) |
 | 17 DEAL | COB-9 | Digest of the subset (48). C: k × k points (96 each) with k = t + 1, row by row, where C(0, 0) is the public key. f(i, y): k numbers (32 each) |
@@ -456,16 +457,20 @@ All rules together, with six validators and one liar: `Example.all_ratify`, `all
 | 23 AMENDMENT | COB-6 | The amendment |
 | 24 GET-MESSAGES | COB-5, COB-19 | First slot (u64). First time T (u64). Senders: count (u16), then 32 each, rising |
 | 25 DONT-HAVE | COB-5 | Type of the request (u8) and its fields |
+| 26 GET-KEY | COB-5 | ID of a validator (32) |
+| 27 KEY | COB-5 | Cobalt public key (2,592). The receiver compares its digest with the ID |
 
-Types 4, 14 and 17 to 25 have slot 0. The answer to type 24 is the stored messages of types 1 to 16 as they were signed: those from the first slot on (for old slots the proofs of COB-19), the CHECKs from T on, and every ALLOW. Each is sent on its own, framed like any other message. There is no end mark: a receiver that still misses something asks again after 10 seconds (COB-5). Types 17 to 19 carry secrets. Only their own sender sends them, to one member each, over an encrypted connection. C holds the coefficients of f times the base point of the group G2 of BLS12-381. Keys are points in G2, signatures points in G1. A receiver refuses a point that is not in the group of prime order, and a public key that is the neutral element.
+Types 4, 14 and 17 to 27 have slot 0. The answer to type 24 is the stored messages of types 1 to 16 as they were signed: those from the first slot on (for old slots the proofs of COB-19), the CHECKs from T on, and every ALLOW. Each is sent on its own, framed like any other message. There is no end mark: a receiver that still misses something asks again after 10 seconds (COB-5). Types 17 to 19 carry secrets. Only their own sender sends them, to one member each, over an encrypted connection. C holds the coefficients of f times the base point of the group G2 of BLS12-381. Keys are points in G2, signatures points in G1. A receiver refuses a point that is not in the group of prime order, and a public key that is the neutral element.
 
 **Sharing.** The place i of a member is its position by rising ID, starting with 1. Place 0 is the secret and is refused. With n < 3t + 1 nothing is dealt. A validator that has only such subsets has no coin key and vouches for none. It still uses the finished coins of others.
 
-**Curve.** Points are compressed, numbers big-endian. The 48 bytes of the coin's tag are hashed to G1 with the domain tag `BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_`. A signed share is that point times f(i, 0). Holders tell sharings apart by dealer, key and digest of the subset. For the same three they keep the first and ignore any other.
+**Curve.** Points are compressed, numbers big-endian. The 48 bytes of the coin's tag are hashed to G1 with the domain tag `BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_`. A signed share is that point times f(i, 0). The polynomial a(y) of member i, with coefficients a_l, fits C if a_l × G = Σ_j i^j × C(j, l) for every l. A point α from member m is correct for member i if α × G = Σ_j Σ_l m^j × i^l × C(j, l). The public share of member i is Σ_j i^j × C(j, 0). Here G is the base point of G2, and j and l run from 0 to t.
 
-**The block** gets one new field, Z (u64), and the list of amendments. The memo of a dealer's payment is the digest, with `postfiat.cobalt.deal.v2`, of Chain, dealer (32), public key (96) and digest of the subset (48).
+**The block** gets one new field, Z (u64), and the list of amendments: count (u16), then the amendments one after the other. **Block C** (COB-21) has instead: the views, count (u16), then each with its signature, by rising owner; the coin keys, count (u16), then dealer (32) and public key (96) each, by rising key; W (u64), D (u64) and F (u64); and Z.
 
-**How often (COB-20).** From each sender the receiver counts one ECHO and one READY in each broadcast run, and one ACCEPT for each amendment and time. In each round it counts one of types 7, 8, 11 and 13, and one of types 6 and 10 for each value. Of type 9 it counts a set only if, compared with every set already counted from this sender in this round, one contains the other. It drops the rest. The sets of an honest sender always fit, in whatever order they arrive. There is one of type 12 for each run of COB-8, one CHECK for each T, one of type 14 for each dealer and key, one of type 15 for each coin, dealer, key and subset, one of type 16 for each coin and key, and one of types 17 to 19 for each dealer, key and subset.
+The memo of a dealer's payment is the digest, with `postfiat.cobalt.deal.v2`, of Chain, dealer (32), public key (96) and digest of the subset (48). It stands in the data field of the memo. Type and format stay empty.
+
+**How often (COB-20).** From each sender the receiver counts one ECHO and one READY in each broadcast run, and one ACCEPT for each amendment and time. In each round it counts one of types 7, 8, 11 and 13, and one of types 6 and 10 for each value. Of type 9 it counts a set only if, compared with every set already counted from this sender in this round, one contains the other. It drops the rest. The sets of an honest sender always fit, in whatever order they arrive. There is one of type 12 for each run of COB-8, one CHECK for each T, one of type 14 for each dealer and number g, one of type 15 for each coin, dealer, key and subset, one of type 16 for each coin and key, and the first of each of types 17 to 19 for each dealer, key and subset, whatever C it names. So there are never more different C than members.
 
 FINISH of type 12 is sent once in a run, with round 0. The tag of a coin is the digest, with `postfiat.cobalt.coin.v2`, of Chain, slot (u64), round of COB-10 (u32), and round of COB-8 (u32), or 4,294,967,295 for the coin of COB-10 itself.
 
