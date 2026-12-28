@@ -101,7 +101,7 @@ CPU processor-time benchmarks across 14 validator operation families ([`benchmar
 
 ### 2.1 Empirical Benchmark Record and Live Round Budget
 
-Measured by [`benchmarks/fee-sizing/run`](../../benchmarks/fee-sizing/run) on one machine: `3` warm-ups, `40` samples, p50 = sample 20, p95 = sample 38. CPU time is summed over all threads from `/proc/self/task/*/schedstat` ([`benchmarks/fee-sizing/measure.rs`](../../benchmarks/fee-sizing/measure.rs)). Sources: [`docs/status/empirical-fee-sizing-and-soak-20261215.md`](../status/empirical-fee-sizing-and-soak-20261215.md), [`baseline-20261215.jsonl`](../../benchmarks/fee-sizing/baseline-20261215.jsonl) (`#756`, wall clock), [`processor-time-20261215.jsonl`](../../benchmarks/fee-sizing/processor-time-20261215.jsonl) (`#767`, CPU).
+Measured by `benchmarks/fee-sizing/run` on one machine: `3` warm-ups, `40` samples, p50 = sample 20, p95 = sample 38. CPU time is summed over all threads from `/proc/self/task/*/schedstat` (`benchmarks/fee-sizing/measure.rs`). Sources: [`docs/status/empirical-fee-sizing-and-soak-20261215.md`](../status/empirical-fee-sizing-and-soak-20261215.md), [`baseline-20261215.jsonl`](../../benchmarks/fee-sizing/baseline-20261215.jsonl) (`#756`, wall clock), [`processor-time-20261215.jsonl`](../../benchmarks/fee-sizing/processor-time-20261215.jsonl) (`#767`, CPU).
 
 "State Δ" is a fixture measurement for context. It is **not** a formula input; Section 3.4 is.
 

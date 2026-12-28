@@ -1,5 +1,7 @@
 # Lane Base Sepolia dry run
 
+> `scripts/rehearse-lane-base-sepolia.py` and the other lane rehearsals were removed on 28 December 2026, because no network uses them. Bring them back first: `git log --diff-filter=D --oneline -- scripts/rehearse-lane-base-sepolia.py`.
+
 This runbook runs the Phase 3 deployment order (export design note, section 5) on Base Sepolia as one resumable command, `scripts/rehearse-lane-base-sepolia.py`. Without a real SP1 proof, the run stops before any payout on Base. The same command with `--fork` runs every stage on a local Anvil fork and sends nothing to Base Sepolia; its record is `docs/review/lane-base-sepolia-fork-rehearsal-20261110/`.
 
 The dry-run lock on Base Sepolia is bound to a PFTL chain whose committee keys come from fixed seeds in the repository, so these two contracts are a rehearsal and must never be named as the lane's lock.

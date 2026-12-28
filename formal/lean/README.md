@@ -71,7 +71,7 @@ scripts/check-lean-formal-proofs --check-sources --strict-sources
 For the [Round 34 baseline](../../docs/specs/pq-private-payments-v4-pfsh04.md#round-34-sampling-and-masked-reedsolomon-distance),
 `PFSH02/Round34.lean` supplies the parameters to both Mathlib and `pfsh02_check`.
 The Rust test that compared the sampler with these decoders was removed with the other tests of the
-PQ payments. It comes back when that payment type is switched on.
+PQ payments.
 
 Machine-checked Lean 4 (`v4.20.0`) + Mathlib proofs covering the mathematical core of
 **Peel-Binius-Shielded (PFSH02)** (`docs/security/peel-binius-shielded-pq-payments.md`).

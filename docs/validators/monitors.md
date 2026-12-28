@@ -38,8 +38,6 @@ flowchart LR
 ## Commands
 
 ```bash
-scripts/testnet-validator-doctor-smoke
-scripts/testnet-monitor-snapshot-smoke
 scripts/testnet-rpc-doctor
 ```
 

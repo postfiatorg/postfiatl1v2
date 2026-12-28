@@ -95,15 +95,3 @@ state.
 Reports intentionally identify validators by `node_id` plus public-key
 fingerprint. Raw public keys, private keys, spending keys, seeds, and note
 randomness are not emitted.
-
-## Smoke
-
-```bash
-scripts/testnet-validator-doctor-smoke
-```
-
-The smoke builds a four-validator local harness, commits one transparent
-transfer on every validator, proves the auto-refreshed account-history index is
-ready on all validators, runs the doctor in all-validator mode, checks
-convergence/quorum/history readiness, and verifies the report/logs do not
-contain key-shaped fields.

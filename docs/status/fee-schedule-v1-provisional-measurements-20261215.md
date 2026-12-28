@@ -40,7 +40,7 @@ payloads. The original proposal and measured baseline remain for comparison.
 
 ## Findings against the original proposal
 
-**FastPay exceeded both estimates.** The [v3 fixtures](../../crates/execution/src/empirical_fastpay_tests.rs)
+**FastPay exceeded both estimates.** The v3 fixtures
 use one input, one output for transfer and none for unwrap. The legacy
 control uses ML-DSA-65 votes. Both active profiles use ML-DSA-87 votes,
 compact recovery and pruning from height 1. At height 105 the signed fee
@@ -67,7 +67,7 @@ is 100.721 / 54.411 / 28.265 ms. At p95 it is 114.323 / 72.155 / 32.126 ms.
 Eight passes the 43.594 / 63.558 ms limits. Even the two-action control
 exceeds #767 on this host. Median CPU per 1,000 payload bytes falls from
 8.089 to 5.749 to 3.913 ms. The default builder pads one output to two.
-The [one-action fixture](../../crates/node/src/tests/provisional_shapes.rs)
+The one-action fixture
 uses the spends-disabled Coinbase builder. All three use zero value balance
 for comparison with #767. Repeat with funded v1-admissible bundles before
 release.
@@ -104,7 +104,7 @@ The calibration takes effect only at the configured v1 activation height.
 
 ## Measurement boundary
 
-Use the [runner](../../benchmarks/fee-sizing/run) with the supplied scratch
+Use the runner with the supplied scratch
 directories on a Linux host with cached dependencies.
 
 ```bash
@@ -116,7 +116,7 @@ The 15 December work crossed midnight UTC. The final capture ran on
 (16 cores, 32 logical CPUs), release, locked and offline. Execution uses
 `new-devnet-accounts`, node uses default features. One test at a time,
 three warm-ups, 40 successes per row. The unchanged
-[clock and CPU harness](../../benchmarks/fee-sizing/measure.rs) sums thread
+clock and CPU harness sums thread
 runtime from `/proc/self/task/*/schedstat`. It counts active waiting and
 can miss short-lived threads. Ranks 20 and 38 are sorted independently.
 Fixture creation, signing, proving, cloning and serialization for sizing

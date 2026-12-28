@@ -32,9 +32,9 @@ claimed.
 
 Sources:
 
-- [Failure fixtures](../../python/tests/fixtures/z3/failure_rehearsal.json) and
-  [failure tests](../../python/tests/test_z3_failure_rehearsal.py).
-- [Recovery tests](../../python/tests/test_z3_recovery_rehearsal.py).
+- Failure fixtures and
+  failure tests.
+- Recovery tests.
 - [Wrapper](../../python/postfiat_rpc/z3_composition.py),
   [manifest/verifier](../../python/postfiat_rpc/z3_cycle.py), and
   [reserve driver](../../scripts/a666-pfusdc-reserve-demo.py).

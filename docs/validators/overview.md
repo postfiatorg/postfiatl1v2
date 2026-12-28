@@ -105,9 +105,7 @@ November devnet-2 release predates it. Use the
 and [readiness milestone](../plans/active/user-proven-shielded-actions-milestone.md)
 for the remaining checks.
 
-- `scripts/testnet-validator-doctor-smoke`
 - `scripts/testnet-live-validator-doctor` *(archived outside this repository; see `scripts/README.md`)*
-- `scripts/testnet-monitor-snapshot-smoke`
 - `scripts/testnet-remote-restart-drill` *(archived outside this repository; see `scripts/README.md`)*
 - `scripts/testnet-remote-snapshot-drill` *(archived outside this repository; see `scripts/README.md`)*
 - `scripts/testnet-remote-emergency-key-rotation-rehearsal` *(archived outside this repository; see `scripts/README.md`)*

@@ -100,7 +100,7 @@ The pre-repair focused baselines were green:
    Repository commit `353156c3` repaired that exact certificate-registry replay
    path, is an ancestor of the deployed base `707e006f`, and retains exact
    regressions in
-   [`validator_registry_continuation_tests.rs`](../../crates/node/src/tests/validator_registry_continuation_tests.rs).
+   `validator_registry_continuation_tests.rs`.
    No permitted evidence shows a successful signed finalized-checkpoint export
    from the running fleet after that repair.
 

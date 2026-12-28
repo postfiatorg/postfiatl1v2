@@ -316,7 +316,7 @@ The [complete signed VP](../../crates/consensus_cobalt/src/identity/example-pres
 
 The fixture passes when status index 9 is clear. Index 9 maps to bit `0x40` in byte 1. Setting that bit revokes the credential. All example keys, account labels and nonces are for tests only.
 
-The [conformance tests](../../crates/consensus_cobalt/src/identity/tests.rs) reproduce the challenge digest and signed VP byte for byte. They also exercise credentials, presentations, recovery and cached-recipient revocation.
+The conformance tests reproduce the challenge digest and signed VP byte for byte. They also exercise credentials, presentations, recovery and cached-recipient revocation.
 
 ### 3.4 Signature encoding
 
@@ -378,7 +378,7 @@ ERC-3643 separates holder verification from transfer compliance. Here `Bind` ass
 
 Guardian recovery replaces the registry owner. It cannot recover a lost holder key. Rebinding an account to another DID deletes its cache and supplies no proof of identity continuity. The caller must establish that continuity separately. Changes of method ID and version are observable on resolution. Monitoring successive finalized states and alerting on unexpected changes are caller responsibilities.
 
-See [registry.rs](../../crates/consensus_cobalt/src/identity/registry.rs) and [tests.rs](../../crates/consensus_cobalt/src/identity/tests.rs), especially `issuer_rotation_requires_reissue_and_fresh_status_and_owner_must_stay_active`, `passive_cache_observes_revocation_without_a_presentation` and `scoped_agent_and_threshold_recovery`.
+See [registry.rs](../../crates/consensus_cobalt/src/identity/registry.rs) and tests.rs, especially `issuer_rotation_requires_reissue_and_fresh_status_and_owner_must_stay_active`, `passive_cache_observes_revocation_without_a_presentation` and `scoped_agent_and_threshold_recovery`.
 
 ## Appendix A. Shadow review history
 
