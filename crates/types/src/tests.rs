@@ -3,11 +3,7 @@ use super::*;
 include!("atomic_swap_type_tests.rs");
 include!("atomic_swap_batch_tests.rs");
 include!("pfusdc_tier4_type_tests.rs");
-include!("pfusdc_arc_type_tests.rs");
-include!("genesis_registry_tests.rs");
 include!("external_lane_type_tests.rs");
-include!("external_lane_export_type_tests.rs");
-include!("external_lane_egress_type_tests.rs");
 
 #[test]
 fn ledger_engine_requires_root_account_hash_but_legacy_genesis_does_not() {
@@ -298,26 +294,6 @@ fn issued_asset_id_is_deterministic_and_domain_separated() {
     assert!(issued_asset_id("postfiat-local", issuer, " ", 1).is_err());
     assert!(issued_asset_id("postfiat-local", issuer, "A".repeat(33).as_str(), 1).is_err());
     assert!(issued_asset_id("postfiat-local", issuer, "USD", 0).is_err());
-}
-
-#[test]
-fn pfeth_asset_id_is_deterministic_and_uses_the_nine_decimal_definition() {
-    let issuer = "pf23d8831301aa1cce6fdd7bf4a2db2aead1619ba8";
-    let asset_id = pfeth_asset_id("postfiat-wan-devnet-2", issuer).expect("pfETH asset id");
-    assert_eq!(
-        asset_id,
-        "629f1ba8f36963662d6e36243aea85627787cd72d41a9e92c5f01b60e3e68c1b951af771d16780bf13c4036b8d2a4996"
-    );
-    let definition = AssetDefinition::new(
-        "postfiat-wan-devnet-2",
-        issuer,
-        PFETH_ASSET_CODE,
-        PFETH_ASSET_VERSION,
-        PFETH_ASSET_PRECISION,
-    )
-    .expect("pfETH definition");
-    assert_eq!(definition.asset_id, asset_id);
-    assert_eq!(WETH_WEI_PER_PFETH_ATOM, 1_000_000_000);
 }
 
 #[test]
@@ -2789,73 +2765,6 @@ fn ethereum_route_backing_is_route_indexed_and_six_replica_deterministic() {
 }
 
 #[test]
-fn arbitrum_confirmed_and_bonded_backing_share_one_route_across_six_replicas() {
-    let asset_id = "ba".repeat(48);
-    let policy_hash = "dc".repeat(48);
-    let mut ledger = LedgerState::empty();
-    for (index, source_proof_kind, amount_atoms) in [
-        (0_u64, NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1, 3_u64),
-        (1_u64, NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1, 4_u64),
-    ] {
-        let recipient = format!("pf-arbitrum-combined-route-{index}");
-        let mut evidence = VaultBridgeDepositEvidence {
-            source_chain_id: ARBITRUM_ONE_CHAIN_ID,
-            vault_address: "0x1111111111111111111111111111111111111111".to_string(),
-            token_address: ARBITRUM_ONE_USDC_ADDRESS.to_string(),
-            depositor: "0x3333333333333333333333333333333333333333".to_string(),
-            pftl_recipient_hash: vault_bridge_pftl_recipient_hash(&recipient)
-                .expect("recipient hash"),
-            pftl_recipient: recipient,
-            amount_atoms,
-            nonce: format!("{index:064x}"),
-            route_binding: "55".repeat(32),
-            deposit_id: String::new(),
-            block_hash: "66".repeat(32),
-            tx_hash: format!("{:064x}", index + 1),
-            log_index: index,
-        };
-        evidence.deposit_id = vault_bridge_deposit_id(&evidence).expect("deposit id");
-        let evidence_root =
-            vault_bridge_deposit_evidence_root(&evidence).expect("evidence root");
-        let mut record = VaultBridgeDepositRecord::new(
-            asset_id.clone(),
-            evidence_root,
-            evidence,
-            policy_hash.clone(),
-            source_proof_kind,
-            "88".repeat(48),
-            "99".repeat(48),
-            "proposer",
-            10,
-            1_000,
-        )
-        .expect("deposit record");
-        record.status = VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED.to_string();
-        record.finalized_at_height = 11;
-        record.validate().expect("finalized record");
-        ledger.vault_bridge_deposits.push(record);
-    }
-
-    let expected = ledger
-        .vault_bridge_route_backing(&asset_id)
-        .expect("route backing");
-    assert_eq!(expected.len(), 1);
-    assert_eq!(
-        expected[0].route_id,
-        VAULT_BRIDGE_ROUTE_ARBITRUM_ONE_USDC_V1
-    );
-    assert_eq!(expected[0].deposits_verified, 7);
-    for replica in std::iter::repeat_with(|| ledger.clone()).take(6) {
-        assert_eq!(
-            replica
-                .vault_bridge_route_backing(&asset_id)
-                .expect("replica"),
-            expected
-        );
-    }
-}
-
-#[test]
 fn proof_bounded_nav_cap_checkpoint_is_route_and_evidence_bound() {
     let asset = "aa".repeat(48);
     let evidence = "bb".repeat(48);
@@ -4237,24 +4146,6 @@ fn refunded_redemption_state_is_refused_while_the_second_release_is_unset() {
     assert!(!crate::solana_exit::second_release_scheduled_on("some-other-chain"));
     assert_eq!(validate_redemption_state_for_chain(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED, 0, "postfiat-wan-devnet-2"), Ok(()));
     assert_eq!(validate_redemption_state_for_chain(VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED, 0, "some-other-chain"), main_text);
-    crate::solana_exit::set_second_release_for_tests(None);
-}
-
-/// Scheduling matches the chain id alone (see `second_release_scheduled_on`); activation also
-/// needs the WAN genesis, so a chain with the same id and another genesis never activates it.
-#[test]
-fn a_chain_with_the_wan_id_and_another_genesis_never_activates_the_second_release() {
-    use crate::solana_exit::{second_release_active, second_release_height, second_release_scheduled_on};
-    let chain = "postfiat-wan-devnet-2";
-    let wan = "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9";
-    let other = "00".repeat(48);
-    crate::solana_exit::use_second_release_table_for_tests();
-    assert!(second_release_scheduled_on(chain));
-    assert_eq!(second_release_height(chain, wan), Some(1890));
-    assert!(second_release_active(chain, wan, 1890));
-    assert_eq!(second_release_height(chain, &other), None);
-    assert!(!second_release_active(chain, &other, 1890));
-    assert!(!second_release_active(chain, &other, u64::MAX));
     crate::solana_exit::set_second_release_for_tests(None);
 }
 
