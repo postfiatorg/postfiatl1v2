@@ -153,7 +153,7 @@ The rest runs in rounds r = 0, 1, 2 and so on. `est` is the validator's current 
 
 ### 4.3 The coin
 
-**COB-9. The coin** (paper 4.1 and appendix B). A coin is a random number. Everybody gets the same one, and nobody knows it before an honest validator has asked for it. It is made from the signatures of all **coin keys**. Each validator may have one coin key and is then its **dealer**. Other validators, the **holders**, keep shares of the secret, so the key works without its dealer.
+**COB-9. The coin** (paper 4.1 and appendix B). A coin is a random number. Everybody gets the same one, and nobody knows it before an honest validator has asked for it. It is made from the signatures of all **coin keys**. Each validator may get one coin key, once for its ID, and is then its **dealer**. Other validators, the **holders**, keep shares of the secret, so the key works without its dealer.
 
 The life of a coin key has six steps, (a) to (f).
 
@@ -166,21 +166,20 @@ The life of a coin key has six steps, (a) to (f).
 
 *Why:* if one honest member gets a share, all working ones do, as long as q members work. Of the 2t + 1 READYs, t + 1 come from honest members and so reach everybody. Then every working member sends a READY too. The number 2t + 1 is Cachin's. Figure 1 waits for n − t, which can be more than q. No two C can both get enough ECHOs, because every honest member sends only one. The Cobalt paper names Cachin's scheme and demands that the shares belong to p. Kate and Goldberg's form of it shows that to every member.
 
-**(b) Vouching.** Let g be the number of keys that dealer d has had on the list so far, in the slots that the member has ratified. A member that has its share sends ALLOW(d, p, g) if
+**(b) Vouching.** A member that has its share sends ALLOW(d, p), where d is the dealer, if
 
-1. the subset is one of its **own** essential subsets, with the same members, t and q,
-2. d has no key on the list now, and p has never been on the list, for any dealer, and
-3. it has sent no other ALLOW for d with this g.
+1. the subset is one of its **own** essential subsets, with the same members, t and q, and
+2. it has never sent ALLOW for another key of d.
 
 *Why:* an unblocked validator must be able to get the signature from its own subset (paper, appendix B). Otherwise two liars could deal to themselves and one honest member, get p added, and then withhold their shares.
 
 **(c) Adding.** A new coin key is a **pseudo-amendment**: nobody proposes it.
 
-1. On weak support for ALLOW(d, p, g), a validator supports the amendment "add p for d". It sends ECHO for it without an INIT, for the lowest slot that it has not ratified. If another amendment wins that slot, it does the same for the next one.
-2. It does this only as long as d has no key on the list, d has had exactly g keys on it so far, and p has never been on it, for any dealer. The ratified slots decide this, so everybody decides alike.
-3. Once "add p for d" has become a valid value in some slot k (COB-14), it is **pending** as long as d has no key on the list, p has never been on it, and d has had as many keys on it as before slot k. Whether slot k itself was won by another amendment does not matter. While anything is pending, the validator supports all pending keys and nothing else.
+1. On weak support for ALLOW(d, p), a validator supports the amendment "add p for d". It sends ECHO for it without an INIT, for the lowest slot that it has not ratified. If another amendment wins that slot, it does the same for the next one.
+2. **One key for each ID, once.** As soon as some slot has ratified a key for d, every other key of d is **void** for good, also if d's key is removed later. If p has ever been on the list, p is void for every other dealer. A void key is never supported.
+3. Once "add p for d" has become a valid value in some slot (COB-14), it is **pending** until it has been ratified or is void. While anything is pending, the validator supports all pending keys and nothing else.
 
-*Why:* step 3 is the paper's rule against censorship (end of appendix A). An honest dealer deals one key at a time, and nobody else can deal that key without its secret. So step 2 never rules it out before it is added. A liar can deal several keys at once. As soon as one of them is on the list, the others are void. So each dealer holds up other changes until one slot has ratified a key for it, and not again before operators have removed that key. The number g makes old ALLOWs worthless: their holders may have left long ago. And a removed key never comes back, even if it was stolen.
+*Why:* step 3 is the paper's rule against censorship (end of appendix A). Appendix B speaks of one secret for each validator. That it can never be replaced is our addition. So each ID can hold up other changes only once, even if it deals many keys. An honest dealer deals one key, and nobody else can deal that key without its secret, so it never becomes void.
 
 **(d) Which keys count.** For slot k, the coin keys are those of the start block, changed by the coin-key amendments ratified in the slots below k. A validator takes a coin for slot k only after it has ratified all slots below k.
 
@@ -196,11 +195,13 @@ The life of a coin key has six steps, (a) to (f).
 
 **(f) Retiring.**
 
-1. An amendment that operators approve removes the key. The last key cannot be removed. A removed key never comes back. A dealer that wants a new key draws a new secret.
+1. An amendment that operators approve removes the key. The last key cannot be removed. A removed key never comes back, and its dealer gets no other. A validator that needs a new coin key comes back under a new ID, as after losing its disk (COB-19). A removal can also be ratified for a dealer that has no key yet. Then all its keys are void.
 2. The holders keep answering for that slot and the slots below it until a final block lists the amendment. Then they may go.
 3. When a dealer changes its view, the old holders keep their shares and keep answering. The dealer can deal the same secret to its new subsets as well.
 
-*What can go wrong:* every run of COB-8 needs a coin, even if all inputs are equal (paper 4.3.2). A key is **dead for a validator** if, going only through unblocked validators, it reaches neither one that listens to the working dealer nor one that has t + 1 unblocked holders in one of its own subsets. Then this validator can decide nothing any more, not even the removal of the key. While the network and the views stay as they are, no key added by (b) and (c) can die (proved: `Coin.keys_answer`). The danger begins when validators leave or change their views. So a key has to be retired before its holders leave.
+*What can go wrong:* every run of COB-8 needs a coin, even if all inputs are equal (paper 4.3.2). A key is **dead for a validator** if, going only through unblocked validators, it reaches neither one that listens to the working dealer nor one that has t + 1 unblocked holders in one of its own subsets. Then this validator can decide nothing any more, not even the removal of the key. While the network and the views stay as they are, no key added by (b) and (c) can die (proved: `Coin.keys_answer`). The danger begins when validators leave or change their views. So a key has to be retired before its holders leave. If holders have shares of a key that is not on the list yet, its dealer is excluded in the same way.
+
+*Is one key enough?* A stolen secret is no emergency: the coin stays secret as long as one other key is safe. If holders change, the dealer deals the same secret to the new ones.
 
 The signatures are BLS12-381 threshold signatures. A quantum computer could predict such coins and hold decisions up, but not make them wrong. All other signatures are ML-DSA-87.
 
@@ -266,7 +267,7 @@ Without a decision by the operator, the answer is no. A later yes is possible, a
 3. On weak support for ACCEPT(A, k, T), it sends the same message, if it has not done so.
 4. On strong support for ACCEPT(A, k, T), the pair (A, T) becomes a valid value of slot k. The validator removes all pairs of slot k from P and adds no more of them.
 
-Steps 2 to 4 stay active for a slot until the validator has ratified it, has sent ACCEPT for the ratified amendment and time, **and** a final block lists the amendment. For an amendment that adds a coin key, steps 3 and 4 stay active longer, and its ACCEPTs are kept, until some slot has ratified the key or it can no longer be pending (COB-9 (c)). *Why:* otherwise a late validator might never learn that the key is pending. It would then support other things than the rest, and one silent liar could stop everything.
+Steps 2 to 4 stay active for a slot until the validator has ratified it, has sent ACCEPT for the ratified amendment and time, **and** a final block lists the amendment. For an amendment that adds a coin key, steps 3 and 4 stay active longer, and its ACCEPTs are kept, until the key has been ratified or is void (COB-9 (c)). *Why:* otherwise a late validator might never learn that the key is pending. It would then support other things than the rest, and one silent liar could stop everything.
 
 *No T is left out, and none is used twice.* T is always the next multiple after the last one on disk. After a pause, a restart or a jump of the clock, the validator sends a CHECK for each T it has skipped, in rising order, with P as it is now. Times that a final block already covers (Z in COB-17) may be left out. If the clock was set back, the validator sends no CHECK until the clock has passed the last T on disk.
 
@@ -432,7 +433,7 @@ All rules together, with six validators and one liar: `Example.all_ratify`, `all
 | 1 one validator | u8: 1 add, 2 replace the block key, 3 remove. ID (32). Public key for blocks (2,592), zeros for a removal |
 | 2 rule switch | Length of the name (u8), name in ASCII, u8: 0 off, 1 on |
 | 3 setting | Length of the name (u8), name in ASCII, value (u64) |
-| 4 coin key | u8: 1 add, 2 remove. Dealer (32), public key (96) |
+| 4 coin key | u8: 1 add, 2 remove. Dealer (32), public key (96), zeros if a dealer without a key is excluded |
 
 **Message** `postfiat.cobalt.message.v2`: Chain. Sender (32). Slot (u64). Type (u8). Fields by type. A value is an amendment digest (48) and a time (u64). A run of COB-8 inside a slot is named by the round of COB-10 (u32).
 
@@ -446,7 +447,7 @@ All rules together, with six validators and one liar: `Example.all_ratify`, `all
 | 9 CONT | COB-10 | Round (u32). Values: count (u16), then 56 each, rising |
 | 10 INIT, 11 AUX, 12 FINISH | COB-8 | Round of COB-10 (u32). Round (u32). Bit (u8) |
 | 13 CONF | COB-8 | Round of COB-10 (u32). Round (u32). Set (u8: 1 for {0}, 2 for {1}, 3 for both) |
-| 14 ALLOW | COB-9 | Dealer (32). Public key (96). Number g (u32) |
+| 14 ALLOW | COB-9 | Dealer (32). Public key (96) |
 | 15 SHARE | COB-9 | Tag of the coin (48). Dealer (32). Public key (96). Digest of the subset (48). Place of the member (u16). Share of the signature (48) |
 | 16 COIN | COB-9 | Tag of the coin (48). Public key (96). Signature (48) |
 | 17 DEAL | COB-9 | Digest of the subset (48). C: k × k points (96 each) with k = t + 1, row by row, where C(0, 0) is the public key. f(i, y): k numbers (32 each) |
@@ -470,7 +471,7 @@ Types 4, 14 and 17 to 27 have slot 0. The answer to type 24 is the stored messag
 
 The memo of a dealer's payment is the digest, with `postfiat.cobalt.deal.v2`, of Chain, dealer (32), public key (96) and digest of the subset (48). It stands in the data field of the memo. Type and format stay empty.
 
-**How often (COB-20).** From each sender the receiver counts one ECHO and one READY in each broadcast run, and one ACCEPT for each amendment and time. In each round it counts one of types 7, 8, 11 and 13, and one of types 6 and 10 for each value. Of type 9 it counts a set only if, compared with every set already counted from this sender in this round, one contains the other. It drops the rest. The sets of an honest sender always fit, in whatever order they arrive. There is one of type 12 for each run of COB-8, one CHECK for each T, one of type 14 for each dealer and number g, one of type 15 for each coin, dealer, key and subset, one of type 16 for each coin and key, and the first of each of types 17 to 19 for each dealer, key and subset, whatever C it names. So there are never more different C than members.
+**How often (COB-20).** From each sender the receiver counts one ECHO and one READY in each broadcast run, and one ACCEPT for each amendment and time. In each round it counts one of types 7, 8, 11 and 13, and one of types 6 and 10 for each value. Of type 9 it counts a set only if, compared with every set already counted from this sender in this round, one contains the other. It drops the rest. The sets of an honest sender always fit, in whatever order they arrive. There is one of type 12 for each run of COB-8, one CHECK for each T, one of type 14 for each dealer, one of type 15 for each coin, dealer, key and subset, one of type 16 for each coin and key, and the first of each of types 17 to 19 for each dealer, key and subset, whatever C it names. So there are never more different C than members.
 
 FINISH of type 12 is sent once in a run, with round 0. The tag of a coin is the digest, with `postfiat.cobalt.coin.v2`, of Chain, slot (u64), round of COB-10 (u32), and round of COB-8 (u32), or 4,294,967,295 for the coin of COB-10 itself.
 
