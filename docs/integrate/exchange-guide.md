@@ -394,8 +394,12 @@ atoms, and the last 10 atoms of an account cannot be withdrawn.
   ([Account History](../rpc/account-history.md)).
 - **History coverage.** `account_tx` includes transparent transactions, public
   effects of shielded batches and confirmed FastPay effects from any block,
-  including governance blocks. For current FastPay and FastSwap inventory,
-  use `owned_objects` and `fastswap_objects`. See
+  including governance and bridge blocks. A balance can still change without an
+  `account_tx` row—for example, a governed collector withdrawal credits the
+  destination trustline without producing a history row—so balance
+  reconciliation must allow for this using the certified governance receipt and
+  series balance. For current FastPay and FastSwap inventory, use
+  `owned_objects` and `fastswap_objects`. See
   [Account History](../rpc/account-history.md) for coverage limits.
 - **Supply.** Native PFT has a fixed genesis supply, every fee burns, and there
   is no validator reward ([Whitepaper](../whitepaper.md)).

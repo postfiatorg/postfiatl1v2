@@ -146,10 +146,15 @@ backfills memo contents and historical shielded withdrawals. Before the
 rebuild, status reports `index_usable: false` with
 `unsupported account_tx index schema` (and `disk_index_reason` with the disk
 schema), commits leave the old files as they are, and reads use the bounded
-archive scan (`index_used: false`), which already returns the current rows.
-After it, status reports both indexes usable and reads return
-`index_used: true`. The build removes the old shard files. Rows for history
-pruned below the retained base are not rebuilt.
+archive scan (`index_used: false`, scanning at most 512 retained blocks), which
+already returns the current rows. After the build completes, check
+`account_tx_index_status` immediately to confirm `index_usable` and
+`disk_index_usable` are `true`, both lag counters are `0`, and both indexed tip
+heights match `current_tip_height`: any blocks committed while the build was
+running leave the index behind the tip again, and later commits will skip
+appending across the gap until `account-tx-index-build` is run again to catch it
+up. Once caught up, reads return `index_used: true`. The build removes the old
+shard files. Rows for history pruned below the retained base are not rebuilt.
 
 ### Rebuild and verify a validator generation
 
