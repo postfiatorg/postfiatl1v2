@@ -1,0 +1,96 @@
+id = "cobalt"
+layer = "consensus"
+stage = "code"   # Built and exercised on the earlier devnet. Not switched on for postfiat-testnet-1.
+title = "Cobalt (governance)"
+kind = "module"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Validators decide together who the validators are, each trusting its own list. Not live on postfiat-testnet-1."
+depends_on = ["consensus"]
+promise = "Cobalt ratifies validator trust changes: https://postfiat.org/blog/cobalt-further-evaluation/"
+promise_status = "false"
+promise_reason = "It ran on the earlier devnet. It is not active on postfiat-testnet-1."
+
+[spec]
+path = "docs/governance/cobalt-research-spec.md"
+
+[code]
+paths = [
+    "crates/consensus_cobalt", "crates/cobalt_decision_oracle",
+    "crates/node/src/cobalt_authority_certificate.rs",
+    "crates/node/src/cobalt_e5_live_drill.rs",
+    "crates/node/src/cobalt_handoff.rs",
+    "crates/node/src/cobalt_handoff_rehearsal.rs",
+    "crates/node/src/cobalt_shadow.rs",
+    "crates/node/src/cobalt_shadow_runtime.rs",
+    "crates/node/src/cobalt_shadow_tests.rs",
+]
+keywords = ["cobalt"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/governance/cobalt-research-spec.md"
+
+[[docs]]
+path = "docs/governance/cobalt-activate-or-retire-research-spec.md"
+
+[[docs]]
+path = "docs/governance/cobalt-adversarial-verification-research-spec.md"
+
+[[docs]]
+path = "docs/governance/cobalt-adversarial-verification-results.md"
+
+[[docs]]
+path = "docs/governance/cobalt-implementation.md"
+
+[[docs]]
+path = "docs/governance/cobalt-independent-operator-proposal-path-research-spec.md"
+
+[[docs]]
+path = "docs/governance/cobalt-live-deployment-research-spec.md"
+
+[[docs]]
+path = "docs/governance/cobalt-transition-safety-proof.md"
+
+[[verification]]
+path = "crates/cobalt_adversarial_oracle"
+kind = "adversarial harness"
+
+[[verification]]
+path = "crates/cobalt_e1_harness"
+kind = "adversarial harness"
+
+[[verification]]
+path = "crates/cobalt_e2_harness"
+kind = "adversarial harness"
+
+[[verification]]
+path = "crates/cobalt_e3_harness"
+kind = "adversarial harness"
+
+[[posts]]
+url = "https://postfiat.org/blog/cobalt-further-evaluation/"
+
+[[posts]]
+url = "https://postfiat.org/blog/cobalt-implementation-evidence/"
+
+[[posts]]
+url = "https://postfiat.org/research/cobalt-consensus-governance-decision/"
+
+[[research]]
+title = "Cobalt: BFT Governance in Open Networks"
+url = "https://arxiv.org/pdf/1802.07240"
+authors = "Ethan MacBrough"
+year = 2018
+kind = "paper"
+venue = "arXiv:1802.07240"
+note = "Direct academic basis for Post Fiat's Cobalt trust-graph governance, essential subsets, and asynchronous Byzantine agreement."
+
+[[research]]
+title = "The Stellar Consensus Protocol: A Federated Model for Internet-level Consensus"
+url = "https://www.stellar.org/papers/stellar-consensus-protocol.pdf"
+authors = "David Mazieres"
+year = 2015
+kind = "paper"
+venue = "Stanford / Stellar"
+note = "Canonical reference for Federated Byzantine Agreement and quorum-slice intersection properties compared with Cobalt."
