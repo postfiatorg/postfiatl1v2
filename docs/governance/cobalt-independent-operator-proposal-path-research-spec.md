@@ -1,7 +1,5 @@
 # Cobalt Independent-Operator Proposal Path Research Specification
 
-> **[Cobalt](../specs/cobalt-v2.md) replaces this document** as the definition of the protocol. It is kept as history.
-
 **Status:** Text Improvement Harness full gate passed on 2026-08-26 — average 88.73/100 (GPT 91.80, Fable 86.40, GLM 88.00; five runs per lane; run group `cobalt-independent-operator-proposal-path-research-spec`); scored content SHA-256 `91ad402672653f3e76489f7e7de719d5597553111985d939a9e90b52a1edec89`; Task Node lock pending the operator's decision
 **Date:** 2026-08-25
 **Decision owner:** Post Fiat

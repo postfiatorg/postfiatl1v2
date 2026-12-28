@@ -1,7 +1,5 @@
 # Cobalt Activation Research Specification
 
-> **[Cobalt](../specs/cobalt-v2.md) replaces this document** as the definition of the protocol. It is kept as history.
-
 **Status:** Locked on 2026-08-23; completed by controlled-testnet activation on 2026-08-25
 **Date:** 2026-08-23  
 **Decision owner:** Post Fiat  
