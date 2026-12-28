@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // The gateway forwards the owned_objects cursor and owner-key flag unchanged
 // and returns next_cursor, height and state_root as the validator sent them.

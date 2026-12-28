@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // Deterministic Contract C1 vector round-trips + full-size real PQ (ML-DSA-65 +
 // IETF X-Wing ml_kem768_x25519 + XChaCha20-Poly1305) envelope & manifest tests.

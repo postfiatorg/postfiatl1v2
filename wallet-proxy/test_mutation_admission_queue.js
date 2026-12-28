@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // A mutation that finds every slot taken waits for the next one, within the
 // queue's bounds, instead of being refused at once.

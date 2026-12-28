@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // Every HTTP route needs an explicit grant even for authenticated clients.
 

@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // owned_fence_status admission: the route takes a connection permit before
 // its fan-out, identical in-flight reads for one lock share one fan-out, and

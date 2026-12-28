@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const { readdirSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');

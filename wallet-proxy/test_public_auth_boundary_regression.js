@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // Regression coverage for P0-PROXY-AUTH-01 and P0-CUSTODY-01.
 

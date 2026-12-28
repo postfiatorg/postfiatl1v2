@@ -4,6 +4,7 @@
 // types/fastpay_recovery_types.rs and execution/owned_transfer_recovery.rs.
 const { createHash } = require('node:crypto');
 const transferContext = Buffer.from('postfiat-l1-v2/owned-transfer/v3');
+const unwrapContext = Buffer.from('postfiat-l1-v2/owned-unwrap/v3');
 const ackContext = Buffer.from('postfiat-l1-v2/fastpay-apply-ack/v1');
 const digest = (domain, bytes) => createHash('sha3-384').update(domain + '\0').update(bytes).digest('hex');
 const hash = s => typeof s === 'string' && /^[0-9a-f]{96}$/.test(s);
@@ -22,21 +23,23 @@ function text(value) {
   return Buffer.concat([integer(bytes.length), bytes]);
 }
 
-function signingBytes(o) {
+function signingBytes(o, unwrap = false) {
+  const operation = unwrap ? 'unwrap' : 'transfer';
   const d = o.domain, r = o.recovery, memos = o.memos ?? [];
   const preimage = Buffer.concat([
-    Buffer.from('postfiat.fastpay.transfer-lock-preimage.v1\0'),
+    Buffer.from(`postfiat.fastpay.${operation}-lock-preimage.v1\0`),
     text(d.schema), text(d.chain_id), text(d.genesis_hash), integer(d.protocol_version, 4), text(d.registry_id),
     integer(r.committee_epoch), integer(r.valid_from_height), integer(r.expires_at_height),
     integer(r.recovery_closes_at_height), integer(o.inputs.length),
-    ...o.inputs.flatMap(i => [text(i.id), integer(i.version)]), integer(o.outputs.length),
-    ...o.outputs.flatMap(x => [text(x.owner_pubkey_hex), integer(x.value), text(x.asset)]),
+    ...o.inputs.flatMap(i => [text(i.id), integer(i.version)]),
+    ...(unwrap ? [text(o.to_address), integer(o.amount), text(o.asset)]
+      : [integer(o.outputs.length), ...o.outputs.flatMap(x => [text(x.owner_pubkey_hex), integer(x.value), text(x.asset)])]),
     integer(o.fee), integer(o.nonce), integer(memos.length),
     ...memos.flatMap(m => [text(m.memo_type ?? ''), text(m.memo_format ?? ''), text(m.memo_data ?? '')]),
     ...(r.owner_key_epoch == null ? [] : [Buffer.from('postfiat.fastpay.owner-epoch.v1\0'), integer(r.owner_key_epoch)]),
   ]);
   if (digest('postfiat.fastpay.lock-id.v1', preimage) !== r.lock_id) throw Error('invalid FastPay lock');
-  return Buffer.concat([Buffer.from('postfiat.owned-transfer.v3\0'), text(preimage), text(r.lock_id)]);
+  return Buffer.concat([Buffer.from(`postfiat.owned-${operation}.v3\0`), text(preimage), text(r.lock_id)]);
 }
 
 function ackBytes(a) {
@@ -66,7 +69,16 @@ function checkFields(value, allowed) {
       || Object.keys(value).some(k => !allowed.includes(k))) throw Error('invalid FastPay fields');
 }
 
-async function verifyTransfer(cert, committee) {
+function verifyTransfer(cert, committee) {
+  return verifyCertificate(cert, committee, false);
+}
+
+function verifyUnwrap(cert, committee) {
+  return verifyCertificate(cert, committee, true);
+}
+
+async function verifyCertificate(cert, committee, unwrap) {
+  const context = unwrap ? unwrapContext : transferContext;
   const dsa = await import('@noble/post-quantum/ml-dsa.js');
   const { order: o, votes, owner_pubkey_hex: owner, owner_signature_hex: signature } = cert;
   const d = o.domain, r = o.recovery, group = committee.roster;
@@ -74,21 +86,21 @@ async function verifyTransfer(cert, committee) {
       || group.protocol_version !== d.protocol_version || group.registry_root !== d.registry_id
       || group.committee_epoch !== r.committee_epoch || !hash(d.genesis_hash) || !hash(d.registry_id)
       || d.schema !== 'postfiat-owned-certificate-domain-v3' || r.schema !== 'postfiat-fastpay-order-recovery-v1'
-      || !o.inputs?.length || !o.outputs?.length || !Array.isArray(votes)
+      || !o.inputs?.length || (!unwrap && !o.outputs?.length) || !Array.isArray(votes)
       || votes.length < group.quorum || votes.length > group.validators.length
       || group.quorum !== Math.floor(2 * group.validators.length / 3) + 1) throw Error('invalid FastPay committee or order');
   checkFields(cert, ['order', 'votes', 'owner_pubkey_hex', 'owner_signature_hex']);
-  checkFields(o, ['domain', 'recovery', 'inputs', 'outputs', 'fee', 'nonce', 'memos']);
+  checkFields(o, ['domain', 'recovery', 'inputs', ...(unwrap ? ['to_address', 'amount', 'asset'] : ['outputs']), 'fee', 'nonce', 'memos']);
   checkFields(d, ['schema', 'chain_id', 'genesis_hash', 'registry_id', 'protocol_version']);
   checkFields(r, ['schema', 'owner_key_epoch', 'committee_epoch', 'valid_from_height', 'expires_at_height',
     'recovery_closes_at_height', 'lock_id']);
-  if (!Array.isArray(o.inputs) || !Array.isArray(o.outputs) || (o.memos !== undefined && !Array.isArray(o.memos))
+  if (!Array.isArray(o.inputs) || (!unwrap && !Array.isArray(o.outputs)) || (o.memos !== undefined && !Array.isArray(o.memos))
       || r.valid_from_height < group.valid_from_height || r.valid_from_height > group.new_orders_through_height
-      || r.expires_at_height < r.valid_from_height || r.recovery_closes_at_height < r.expires_at_height) {
+      || r.expires_at_height < r.valid_from_height || r.recovery_closes_at_height <= r.expires_at_height) {
     throw Error('invalid FastPay order shape or window');
   }
   for (const i of o.inputs) checkFields(i, ['id', 'version']);
-  for (const x of o.outputs) checkFields(x, ['owner_pubkey_hex', 'value', 'asset']);
+  for (const x of o.outputs ?? []) checkFields(x, ['owner_pubkey_hex', 'value', 'asset']);
   for (const m of o.memos ?? []) checkFields(m, ['memo_type', 'memo_format', 'memo_data']);
   for (const v of votes) checkFields(v, ['validator_id', 'signature_hex']);
   const keys = new Map(group.validators.map(v => [v.validator_id, v.public_key_hex]));
@@ -98,12 +110,12 @@ async function verifyTransfer(cert, committee) {
         || (v.algorithm_id && v.algorithm_id !== (root ? 'ML-DSA-87' : 'ML-DSA-65')))) {
     throw Error('invalid FastPay committee keys');
   }
-  const bytes = signingBytes(o);
-  let ownerContext = transferContext, ownerBytes = bytes, ownerKey = owner;
+  const bytes = signingBytes(o, unwrap);
+  let ownerContext = context, ownerBytes = bytes, ownerKey = owner;
   if (root) {
     if (!r.owner_key_epoch) throw Error('missing FastPay owner epoch');
     ownerContext = Buffer.concat([Buffer.from('postfiat.account.everyday.v1/'),
-      integer(r.owner_key_epoch).reverse(), transferContext]);
+      integer(r.owner_key_epoch).reverse(), context]);
     if (owner.length === (2592 + 39) * 2 && owner.startsWith('50464f424a0101')) {
       const descriptor = Buffer.from(owner, 'hex');
       ownerKey = owner.slice(78);
@@ -115,7 +127,7 @@ async function verifyTransfer(cert, committee) {
       || !verify(dsa, ownerKey, signature, ownerBytes, ownerContext)) throw Error('invalid FastPay owner');
   const seen = new Set();
   for (const v of votes) {
-    if (seen.has(v.validator_id) || !verify(dsa, keys.get(v.validator_id), v.signature_hex, bytes, transferContext)) {
+    if (seen.has(v.validator_id) || !verify(dsa, keys.get(v.validator_id), v.signature_hex, bytes, context)) {
       throw Error('invalid or duplicate FastPay vote');
     }
     seen.add(v.validator_id);
@@ -125,7 +137,7 @@ async function verifyTransfer(cert, committee) {
     bytes, text(owner), text(signature), integer(sorted.length),
     ...sorted.flatMap(v => [text(v.validator_id), text(v.signature_hex)]),
   ]));
-  const orderDigest = digest('postfiat.fastpay.transfer-order.v3', bytes);
+  const orderDigest = digest(unwrap ? 'postfiat.fastpay.unwrap-order.v3' : 'postfiat.fastpay.transfer-order.v3', bytes);
   return transferProof(dsa, keys, { certificateDigest, orderDigest, domain: d, recovery: r });
 }
 
@@ -144,4 +156,4 @@ function transferProof(dsa, keys, { certificateDigest, orderDigest, recovery: r,
   };
 }
 
-module.exports = { verifyTransfer, transferProof, voteVerifier, ackBytes, signingBytes, transferContext, ackContext };
+module.exports = { verifyUnwrap, unwrapContext, verifyTransfer, transferProof, voteVerifier, ackBytes, signingBytes, transferContext, ackContext };

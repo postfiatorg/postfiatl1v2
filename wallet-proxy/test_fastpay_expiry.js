@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -10,7 +11,8 @@ const { FastpayCertificateOutbox: Outbox, MAX_PENDING_CERTIFICATES, SCHEMA } = r
 function record(certificate_id, close) {
   const method = 'owned_apply_v3';
   const recovery = { expires_at_height: 10, recovery_closes_at_height: close };
-  return { certificate_id, method, request: { method, params: {
+  const reveal = { status: 'failed', checked_at_height: '91', can_expire: true };
+  return { certificate_id, method, reveal, status: 'failed', request: { method, params: {
     cert_json: JSON.stringify({ order: { recovery } }),
   } } };
 }
@@ -32,7 +34,7 @@ for (const wal of [false, true]) {
       fs.rmSync(dir, { recursive: true, force: true });
     });
     const fresh = record('new', 200);
-    box.markReveal('old-4', { status: 'failed', tip_height: '91' });
+    box.markReveal('old-4', { checked_at_height: '91', can_expire: true, status: 'failed', tip_height: '91' });
     box.markReveal('inside', { status: 'submitted', tip_height: '92', tx_id: 'receipt' });
     assert.throws(() => box.enqueue(fresh), /outbox is full/);
     for (const tip of [null, undefined, NaN, Infinity, -1, 120.5, '117bad', Number.MAX_SAFE_INTEGER + 1,
@@ -58,6 +60,7 @@ for (const wal of [false, true]) {
     assert.deepEqual(box.pending().map(r => r.certificate_id), ['inside', 'boundary', 'unknown', 'unsafe']);
     const expired = box.expired();
     assert.equal(expired[0].reveal_status, 'failed');
+    assert.deepEqual(expired[0].request, records[4].request);
     assert.deepEqual(expired.map(r => r.certificate_id), alerts.map(a => a.certificate_id));
     assert.equal(box.pendingRecord('old-4'), null);
     box.enqueue(fresh);

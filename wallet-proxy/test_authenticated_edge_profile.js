@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // Real-boundary closure regression for P0-PROXY-AUTH-01. The supported edge
 // must authenticate distinct principals, scope durable idempotency by that

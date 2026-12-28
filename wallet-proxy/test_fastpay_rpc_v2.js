@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
@@ -104,13 +105,19 @@ async function main() {
       setImmediate(() => socket.write(Buffer.concat([header.subarray(2), response])));
     });
   });
+  let height = 5, connected = true;
   const legacy = net.createServer(socket => {
     let line = '';
     socket.on('data', chunk => {
       line += chunk;
       if (!line.endsWith('\n')) return;
       const request = JSON.parse(line);
-      const response = JSON.stringify({ id: request.id, ok: true, result: votes[1] }) + '\n';
+      const result = request.method === 'status' ? { block_height: height, validator_id: 'v0' }
+        : request.method === 'fastpay_recovery_committee' ? {
+          schema: 'postfiat-fastpay-recovery-committee-v1', active: true,
+          committee: { committee_epoch: 1, quorum: 1, validators: [{ validator_id: 'v0' }] },
+        } : votes[1];
+      const response = JSON.stringify({ id: request.id, ok: true, result }) + '\n';
       expected.push([Buffer.byteLength(line), Buffer.byteLength(response)]);
       socket.end(response);
     });
@@ -121,18 +128,20 @@ async function main() {
   }
   const fleet = [{ validatorId: 'v0' }, { validatorId: 'v1' }, { validatorId: 'v5' }];
   const endpoint = '127.0.0.1:' + server.address().port;
-  const env = { FASTPAY_RPC_V2_FLEET: `v0=${endpoint},v5=${endpoint}`, FASTPAY_RPC_V2_QUEUE_LIMIT: '2' };
+  const env = { FASTPAY_RPC_V2_FLEET: `v0=${endpoint},v5=${endpoint}`, FASTPAY_RPC_V2_QUEUE_LIMIT: '2', FASTPAY_RPC_V2_QUEUE_WAIT_MS: '500' };
   assert.equal(createClient(fleet, {}), null);
   assert.throws(() => createClient(fleet, { ...env, FASTPAY_RPC_V2_CERT_FILE: 'unpaired' }));
   const client = createClient(fleet, { ...env, FASTPAY_RPC_V2_CERT_FILE: 'cert',
     FASTPAY_RPC_V2_KEY_FILE: 'key', FASTPAY_RPC_V2_CA_FILE: 'ca' }, name => credentials[name]);
-  const router = create({ net, fastpayV2: client, FINALITY_METHODS: new Set(), TCP_TIMEOUT_MS: 3000 });
-  const send = (validator_id, certificate, timeout = 3000) => router.rpcTcpRequest('127.0.0.1', legacy.address().port, {
+  assert.throws(() => createClient(fleet, { ...env, FASTPAY_RPC_V2_QUEUE_WAIT_MS: '0' }), /QUEUE_WAIT/);
+  const router = create({ net, FASTPAY_FLEET_STATUS_CACHE_MS: 10000,
+    RPC_FLEET: [{ validatorId: 'v0', host: '127.0.0.1', port: legacy.address().port }], fastpayV2: client, FINALITY_METHODS: new Set(), TCP_TIMEOUT_MS: 3000 });
+  const send = (validator_id, certificate, timeout = 3000) => router.rpcTcpRequestLine('127.0.0.1', legacy.address().port, {
     id: 'test', method: certificate ? 'owned_apply_v3' : 'owned_sign_v3',
     params: { validator_id, ...(certificate
       ? { cert_json: JSON.stringify(certificate) }
       : { order_json: JSON.stringify(signed) }) },
-  }, timeout);
+  }, timeout, 'default', () => connected).then(JSON.parse);
   try {
     const untrusted = createClient(fleet, { ...env, FASTPAY_RPC_V2_CA_FILE: 'ca' }, () => pem);
     await assert.rejects(untrusted.request({ method: 'owned_sign_v3', params: { validator_id: 'v0',
@@ -192,6 +201,26 @@ async function main() {
     const results = await burst;
     assert.equal(results.filter(r => r.status === 'rejected').length, 1);
     assert.deepEqual(results[2].value.result, votes[0], 'close hands a reconnecting lane to the next waiter');
+
+    const occupied = [send('v0'), send('v0')];
+    const a = await nextVote(), b = await nextVote();
+    const before = codes.length;
+    await assert.rejects(send('v0'), /deadline while queued/);
+    const expired = assert.rejects(send('v0'), /vote expired/);
+    height = signed.order.recovery.expires_at_height;
+    a.answer();
+    await expired;
+    height = 5;
+    const refill = send('v0');
+    const c = await nextVote();
+    const disconnected = assert.rejects(send('v0'), /wallet disconnected/);
+    connected = false;
+    b.answer();
+    await disconnected;
+    c.answer();
+    await Promise.all([...occupied, refill]);
+    assert.equal(codes.length, before + 1, 'neither expired nor disconnected vote sent');
+    connected = true;
 
     const stopped = Promise.allSettled([send('v0'), send('v0'), send('v0')]);
     await nextVote();

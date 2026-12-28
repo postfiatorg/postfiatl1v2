@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // owned_fence_status: the gateway asks every validator and returns each
 // signed answer with its validator, unchanged; no majority, no shared cache.

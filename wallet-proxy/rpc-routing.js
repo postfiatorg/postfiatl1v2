@@ -2,8 +2,9 @@
 
 const { boundedRead, takeUpstreamPermit } = require('./admission');
 const { observe } = require('./fastpay-traffic');
-const { verifyTransfer } = require('./fastpay-verification');
-const { blockHeight } = require('./fastpay-certificate-outbox');
+const { verifyTransfer, verifyUnwrap } = require('./fastpay-verification');
+const { createRecovery, validateWindow, redemptionActive } = require('./fastpay-recovery');
+const { blockHeight, closingHeight } = require('./fastpay-certificate-outbox');
 const { isIP } = require('net');
 const { rpcTransportError } = require('./rpc-transport-errors');
 const {
@@ -1090,7 +1091,7 @@ wss } = runtime;
         closeUpstreamRpcConnections();
     }
 
-    async function rpcTcpRequestLine(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default') {
+    async function rpcTcpRequestLine(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default', isConnected) {
         if (!takeUpstreamPermit()) {
             throw rpcTransportError('rpc_upstream_busy', 'read fan-out budget exceeded');
         }
@@ -1102,7 +1103,15 @@ wss } = runtime;
             && runtime.fastpayV2?.has(request.params?.validator_id)) {
             const deadline = performance.now() + timeoutMs;
             try {
-                return JSON.stringify(await runtime.fastpayV2.request(request, timeoutMs));
+                return JSON.stringify(await runtime.fastpayV2.request(request, timeoutMs, {
+                    isConnected: () => !upstreamStopped && isConnected?.() === true,
+                    async currentHeight(committeeEpoch) {
+                        const { majority } = await waitForFastpayConvergedGroup(RPC_FLEET, {
+                            committeeEpoch, freshHeight: true,
+                        });
+                        return blockHeight(majority[0].status.block_height);
+                    },
+                }));
             } catch (error) {
                 if (error.code !== 'FASTPAY_V2_BUSY' && error.message !== 'FastPay v2 busy') throw error;
                 // Queue admission failed before any write. Reuse this attempt's permit and budget.
@@ -1250,13 +1259,15 @@ wss } = runtime;
         const sortedMembers = [...members].sort();
         // Agreement must cover the public keys used for local verification.
         const byId = new Map(committee.validators.map(v => [v.validator_id, v]));
-        const fingerprint = JSON.stringify([epoch, registryRoot, quorum, committee.chain_id,
+        const fingerprint = JSON.stringify([epoch, registryRoot, quorum,
+            result.policy?.max_validity_blocks, result.policy?.max_recovery_blocks, committee.chain_id,
             committee.genesis_hash, committee.protocol_version, committee.valid_from_height,
             committee.new_orders_through_height, sortedMembers.map(id =>
                 [id, byId.get(id).public_key_hex, byId.get(id).algorithm_id])]);
         return {
             source: 'fastpay_recovery_committee',
             roster: committee,
+            policy: result.policy,
             committee_epoch: epoch,
             validator_count: committee.validators.length,
             quorum,
@@ -1279,9 +1290,11 @@ wss } = runtime;
             return null;
         }
         if (expectedEpoch != null && epoch !== expectedEpoch) return null;
-        const fingerprint = `${epoch}|${validatorCount}|${quorum}`;
+        const fingerprint = JSON.stringify([epoch, validatorCount, quorum,
+            result.policy?.max_validity_blocks, result.policy?.max_recovery_blocks]);
         return {
             source: 'owned_recovery_capabilities',
+            policy: result.policy,
             committee_epoch: epoch,
             validator_count: validatorCount,
             quorum,
@@ -1974,7 +1987,7 @@ wss } = runtime;
             convergingRoutes.set(fleet, pending);
         }
         const key = JSON.stringify([options.committeeEpoch, options.requiredCount,
-            options.timeoutMs, options.retryMs, options.channel]);
+            options.timeoutMs, options.retryMs, options.channel, options.freshHeight]);
         if (!pending.has(key)) {
             pending.set(key, pollFastpayConvergence(fleet, options).finally(() => pending.delete(key)));
         }
@@ -2002,7 +2015,7 @@ wss } = runtime;
                     options.committee || (options.collectStatuses && !options.resolveCommittee
                         ? fleetFallbackCommittee(fleet)
                         : resolveCommittee(fleet, { ...refresh, epoch: committeeEpoch })),
-                    collectStatuses(fleet, refresh),
+                    collectStatuses(fleet, options.freshHeight ? { ...refresh, forceRefresh: true } : refresh),
                 ]);
                 const quorum = committee.quorum;
                 const requiredCount = explicitRequiredCount ?? quorum;
@@ -3229,6 +3242,14 @@ wss } = runtime;
                 if (committee.members.has(id) && !signedAcknowledgements.has(id)) alreadyApplied.delete(id);
             }
         }
+        // Unwrap delivery is admitted only after an authenticated acceptance.
+        const admitAccepted = () => {
+            if (current.operation_digest || fastpayCertificateOutbox.hasPending(record.certificate_id)) return;
+            if (proof && fastpayCertificateOutbox.forLock(fastpayCertificateLockId(record))) {
+                throw Error('FastPay lock already admitted');
+            }
+            fastpayCertificateOutbox.enqueue(record);
+        };
         const targets = majority.filter(entry => !alreadyApplied.has(entry.endpoint.validatorId));
         const tasks = targets.map(async (entry) => {
             const started = Date.now();
@@ -3280,6 +3301,7 @@ wss } = runtime;
                     && structured.lock_id === fastpayCertificateLockId(record)
                     && (!proof || structured.certificate_digest === proof.certificateDigest);
                 if (requiresSignedQuorum && response?.ok === true && heldEffect) {
+                    admitAccepted();
                     fastpayCertificateOutbox.markApplied(
                         record.certificate_id,
                         validatorId,
@@ -3310,6 +3332,10 @@ wss } = runtime;
                         error: { code: 'proxy_fastpay_signed_ack_missing' },
                     };
                 }
+                if (record.method === 'owned_unwrap_apply' && ack.idempotent && !current.operation_digest) {
+                    return { validator_id: validatorId, ok: false };
+                }
+                admitAccepted();
                 const ackStarted = performance.now();
                 const updated = requiresSignedQuorum
                     ? await fastpayCertificateOutbox.markAppliedTogether(record.certificate_id, validatorId, signedAcknowledgement)
@@ -3381,90 +3407,47 @@ wss } = runtime;
     }
 
     const finishingCertificates = new Map();
-    const revealingCertificates = new Map();
     const earlyMargin = blockHeight(process.env.FASTPAY_EARLY_DURABLE_MIN_BLOCKS_REMAINING) ?? 2n;
     const transferVerifier = runtime.FASTPAY_VERIFY_ONCE_ENABLED
         ? require('./fastpay-verify-once').createTransferVerifier() : null;
 
-    let filingEncoder;
-    async function loadFilingEncoder() {
-        const wallet = await import('../wallet-extension/wasm/postfiat_wallet_wasm.js');
-        const file = require.resolve('../wallet-extension/wasm/postfiat_wallet_wasm_bg.wasm');
-        wallet.initSync({ module: await fs.promises.readFile(file) });
-        return wallet.wallet_build_fastpay_recovery_filing;
-    }
-
-    async function recoveryFiling(record, certificate, committee, majority, tip) {
-        const operation = record.method === 'owned_apply_v3' ? 'transfer' : 'unwrap';
-        const filing = stringifyJsonWithBigInts({ operation: {
-            kind: 'fast_pay_recovery_reveal', certificate: { operation, certificate },
-        } });
-        // Admission checks the next block's filing form. Require committee agreement
-        // before switching to the wallet's existing compact encoder.
-        let compact = 0, legacy = 0;
-        for (const { endpoint, status } of majority) {
-            if (!isFastpayCommitteeMember(committee, endpoint.validatorId)) continue;
-            const raw = status.fastpay_compact_recovery_activation_height;
-            const activation = blockHeight(raw);
-            if (raw == null || (activation !== null && activation > tip + 1n)) legacy++;
-            else if (activation !== null && activation > 0n) compact++;
-        }
-        if (legacy >= committee.quorum) return filing;
-        if (compact < committee.quorum) {
-            throw Object.assign(Error('No quorum on recovery filing form'), { code: 'filing_form_disagreement' });
-        }
-        // Standalone proxies without the wallet encoder must alert instead of
-        // sending a text filing after compact activation.
-        filingEncoder ??= loadFilingEncoder().catch(error => {
-            filingEncoder = null;
-            throw error;
-        });
-        const encode = await filingEncoder;
-        return encode(stringifyJsonWithBigInts(committee.roster), filing, true);
-    }
-
-    async function submitRecoveryReveal(record, certificate, committee, majority, tip) {
-        const id = record.certificate_id;
-        const attempt = { tip_height: String(tip), status: 'submitting' };
-        // Persist before writing. After a crash or refusal, retry at most once per
-        // new block. The validator deduplicates retries of the same filing.
-        fastpayCertificateOutbox.markReveal(id, attempt);
-        let outcome;
-        try {
-            const fastlane_primary_json = await recoveryFiling(record, certificate, committee, majority, tip);
+    const recoverCertificate = createRecovery({
+        box: fastpayCertificateOutbox,
+        request: (endpoint, request) => rpcTcpRequest(endpoint.host, endpoint.port, request, TCP_TIMEOUT_MS, 'fastpay-apply'),
+        async submit(id, fastlane_primary_json) {
             const { line } = await rpcForwardLine({
-                version: 'postfiat-local-rpc-v1', id: `proxy-reveal-${id}`,
+                version: 'postfiat-local-rpc-v1', id: `proxy-recovery-${id}`,
                 method: 'mempool_submit_fastlane_primary_finality', params: { fastlane_primary_json },
             }, runtime.FINALITY_TCP_TIMEOUT_MS ?? TCP_TIMEOUT_MS, FINALITY_UPSTREAM_CHANNEL);
-            const reply = parseJsonPreservingUnsafeIntegers(line);
-            const txId = reply.result?.tx_id;
-            if (reply.ok !== true || typeof txId !== 'string' || !txId || txId.length > 128
-                || reply.result.finality?.confirmed === false) {
-                throw Object.assign(Error('Recovery filing refused'), { code: reply.error?.code });
-            }
-            outcome = { ...attempt, status: 'submitted', tx_id: txId };
-        } catch (error) {
-            outcome = { ...attempt, status: 'failed',
-                code: String(error?.transportClass || error?.code || 'reveal_unavailable').slice(0, 96) };
-            console.error(JSON.stringify({ event: 'fastpay_recovery_reveal_failed', certificate_id: id, ...outcome }));
+            return parseJsonPreservingUnsafeIntegers(line);
+        },
+    });
+
+    function recoveryResponse(request, id, outcome) {
+        const status = outcome.status;
+        const fields = { certificate_id: id, status, reveal_status: status, certificate_final: false,
+            applied_final: status === 'confirmed', tx_id: outcome.tx_id };
+        if (status === 'confirmed') {
+            return responseEnvelope(request.id, true, {
+                ...fields, settled: true, finality_status: 'confirmed',
+                apply_acknowledgements: outcome.apply_acknowledgements || [],
+            }, null, []);
         }
-        fastpayCertificateOutbox.markReveal(id, outcome);
-        return outcome;
+        return responseEnvelope(request.id, false, null, {
+            ...fields, code: 'fastpay_recovery_' + status, message: `FastPay recovery: ${status}`,
+        }, []);
     }
 
-    function revealAlreadyAttempted(reveal, tip) {
-        const last = blockHeight(reveal?.tip_height);
-        return reveal?.status === 'submitted' || (last !== null && last >= tip);
-    }
-
-    function recoveryReveal(record, certificate, committee, majority, tip) {
-        const id = record.certificate_id;
-        if (revealingCertificates.has(id)) return revealingCertificates.get(id);
-        if (revealAlreadyAttempted(record.reveal, tip)) return record.reveal;
-        const work = submitRecoveryReveal(record, certificate, committee, majority, tip)
-            .finally(() => revealingCertificates.delete(id));
-        revealingCertificates.set(id, work);
-        return work;
+    function timedRecovery(method, certificate) {
+        if (!['owned_apply_v3', 'owned_unwrap_apply_v3'].includes(method)) return null;
+        const recovery = certificate?.order?.recovery;
+        if (certificate?.order?.domain?.schema === 'postfiat-owned-certificate-domain-v3') {
+            if (!recovery) throw Error('Missing FastPay recovery window');
+            return recovery;
+        }
+        // Older, untimed RPCs lack the signed v3 window.
+        return recovery && ['expires_at_height', 'valid_from_height', 'recovery_closes_at_height']
+            .some(field => Object.hasOwn(recovery, field)) ? recovery : null;
     }
 
     async function broadcastFastpayCertificate(request, recovering = false) {
@@ -3475,46 +3458,80 @@ wss } = runtime;
         }
         const { record, certificate, committeeEpoch } = parseFastpayCertificateRecord(request);
         const id = record.certificate_id;
-        let replayedTerminal = fastpayCertificateOutbox.terminal(record);
+        // Keep a reference through verification and the fresh height read.
+        const joined = finishingCertificates.get(id);
+        const recovery = timedRecovery(request.method, certificate);
+        const unwrap = ['owned_unwrap_apply_v3', 'owned_unwrap_apply'].includes(request.method);
         const pending = fastpayCertificateOutbox.pendingRecord(id);
+        let replayedTerminal = fastpayCertificateOutbox.terminal(record);
         const strict = request.method === 'owned_apply_v3'
-            && (runtime.FASTPAY_CERTIFY_ENABLED || runtime.fastpayV2 || pending?.verified_transfer);
-        if (replayedTerminal && !requestedEarly && !recovering && !strict) {
+            && (recovery || runtime.FASTPAY_CERTIFY_ENABLED || runtime.fastpayV2 || pending?.verified_transfer);
+        if (replayedTerminal && !recovery && !requestedEarly && !recovering && !strict) {
             return responseEnvelope(request.id, true, replayedTerminal, null, []);
         }
-        const { majority, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
-            RPC_FLEET, { committeeEpoch },
-        );
-        const tip = blockHeight(majority[0].status.block_height);
-        fastpayCertificateOutbox.sweepExpired(tip);
-        const v3 = request.method === 'owned_apply_v3' || request.method === 'owned_unwrap_apply_v3';
-        const recovery = v3 ? certificate?.order?.recovery : null;
-        const expiry = blockHeight(recovery?.expires_at_height);
-        const close = blockHeight(recovery?.recovery_closes_at_height);
-        const early = requestedEarly && tip !== null && expiry !== null && expiry - tip > earlyMargin;
-        const pastExpiry = tip !== null && expiry !== null && tip > expiry;
-        const recoveryUnavailable = pastExpiry && (close === null || tip > close);
-        if (recovering) {
-            if (!fastpayCertificateOutbox.hasPending(id) || recoveryUnavailable) return;
-            if (pastExpiry && (replayedTerminal || revealAlreadyAttempted(pending?.reveal, tip))) return;
-        }
+        const roster = recovery ? await resolveFastpayCommittee(RPC_FLEET, { epoch: committeeEpoch }) : null;
+        const window = recovery ? validateWindow(recovery, roster.policy) : null;
         const verifyStarted = performance.now();
-        if (requestedEarly && !pending && !replayedTerminal && !pastExpiry) {
-            const active = await resolveFastpayCommittee(RPC_FLEET);
-            if (!active.roster || active.fingerprint !== committee.fingerprint) {
-                throw new Error('Inactive FastPay committee');
+        let proof = null;
+        if (strict || (unwrap && recovery)) {
+            const group = roster || await resolveFastpayCommittee(RPC_FLEET, { epoch: committeeEpoch });
+            if (unwrap) proof = await verifyUnwrap(certificate, group);
+            else {
+                proof = transferVerifier && !recovering
+                    ? await transferVerifier.verify(record.request.params.cert_json, group)
+                    : await verifyTransfer(certificate, group);
+                record.verified_transfer = true;
             }
         }
-        let proof = null;
-        if (strict) {
-            proof = transferVerifier && !recovering
-                ? await transferVerifier.verify(record.request.params.cert_json, committee)
-                : await verifyTransfer(certificate, committee);
+        const active = requestedEarly && !pending && !replayedTerminal && window
+            ? await resolveFastpayCommittee(RPC_FLEET) : null;
+        const { majority, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
+            RPC_FLEET, { committeeEpoch, committee: roster, freshHeight: Boolean(window || requestedEarly) },
+        );
+        const tip = blockHeight(majority[0].status.block_height);
+        if (window && tip === null) throw Error('Missing FastPay fleet height');
+        if (active && tip + 1n < window.expiry && (!active.roster || active.fingerprint !== roster.fingerprint)) {
+            throw Error('Inactive FastPay committee');
         }
-        if (proof) {
-            record.verified_transfer = true;
-            // A concurrent waiter may have finished while the roster was resolving.
-            replayedTerminal = fastpayCertificateOutbox.terminal(record);
+        const early = requestedEarly && window && window.expiry - tip > earlyMargin && window.expiry - tip >= 2n;
+        replayedTerminal = fastpayCertificateOutbox.terminal(record);
+        const distinctVotes = new Set(
+            (Array.isArray(certificate?.votes) ? certificate.votes : [])
+                .map(vote => vote?.validator_id)
+                .filter(validatorId => isFastpayCommitteeMember(committee, validatorId)),
+        );
+        if (distinctVotes.size < quorum) {
+            throw new Error(`FastPay certificate has ${distinctVotes.size} distinct committee votes, need ${quorum}`);
+        }
+        const enqueueStarted = performance.now();
+        if (window) {
+            let existing = fastpayCertificateOutbox.forLock(recovery.lock_id);
+            if (existing && existing.certificate_id !== id) {
+                // Recovery uses the original witness and its receipt set. Never
+                // answer a direct request with receipts for a different witness.
+                const original = parseFastpayCertificateRecord(existing.request);
+                if (original.record.certificate_id !== existing.certificate_id
+                    || (tip + 1n < window.expiry && !existing.reveal)) {
+                    throw Error('FastPay lock already retained with different certificate bytes');
+                }
+                const response = await broadcastFastpayCertificate(existing.request, recovering);
+                return response && { ...response, id: request.id };
+            }
+            // Redemption may activate after a historical order was archived.
+            if (existing?.status === 'expired' && redemptionActive(majority, committee, tip)) {
+                existing = fastpayCertificateOutbox.enqueue(record, true);
+            }
+            if (['confirmed', 'cancelled', 'expired'].includes(existing?.status)) {
+                return recoveryResponse(request, id, { ...existing.reveal, status: existing.status });
+            }
+            if (tip + 1n >= window.expiry || existing?.reveal) {
+                const retained = existing || (unwrap ? record : fastpayCertificateOutbox.enqueue(record));
+                if (tip <= window.expiry) return recoveryResponse(request, id, { status: 'pending' });
+                const outcome = await recoverCertificate({
+                    record: retained, certificate, committee, majority, proof, tip, close: window.close,
+                });
+                return recoveryResponse(request, id, outcome);
+            }
         }
         if (replayedTerminal && !recovering) {
             if (proof && (replayedTerminal.certificate_quorum !== quorum
@@ -3524,34 +3541,11 @@ wss } = runtime;
             }
             if (!early) return responseEnvelope(request.id, true, replayedTerminal, null, []);
         }
-        const distinctVotes = new Set(
-            (Array.isArray(certificate?.votes) ? certificate.votes : [])
-                .map(vote => vote?.validator_id)
-                .filter(validatorId => isFastpayCommitteeMember(committee, validatorId)),
-        );
-        if (distinctVotes.size < quorum) {
-            throw new Error(`FastPay certificate has ${distinctVotes.size} distinct committee votes, need ${quorum}`);
-        }
-        if (recoveryUnavailable) {
-            return responseEnvelope(request.id, false, null, {
-                code: 'fastpay_recovery_unavailable', message: 'FastPay direct apply expired outside the recovery window',
-                certificate_id: id,
-            });
-        }
-        const enqueueStarted = performance.now();
-        const durable = fastpayCertificateOutbox.enqueue(record);
-        if (pastExpiry || durable.reveal) {
-            // A stale or missing tip must not send an already revealed order back to direct apply.
-            const reveal = pastExpiry ? await recoveryReveal(durable, certificate, committee, majority, tip) : durable.reveal;
-            return responseEnvelope(request.id, false, null, {
-                code: 'fastpay_direct_apply_expired', message: 'FastPay direct apply expired. Recovery is pending.',
-                certificate_id: id, reveal_status: reveal.status, applied_final: false,
-            });
-        }
+        const durable = unwrap && !pending && !replayedTerminal ? record : fastpayCertificateOutbox.enqueue(record);
         const fanoutStarted = performance.now();
         const timing = { convergence_wait_ms: wait_ms, proxy_verify_ms: enqueueStarted - verifyStarted,
             proxy_enqueue_ms: fanoutStarted - enqueueStarted };
-        if (!replayedTerminal && !finishingCertificates.has(id)) {
+        if (!replayedTerminal && !joined && !finishingCertificates.has(id)) {
             // One owner constructs the terminal result, including on crash recovery.
             const finish = async () => {
                 const launched = launchFastpayCertificateReplication(durable, majority, quorum, committee, proof);
@@ -3560,10 +3554,13 @@ wss } = runtime;
             };
             const work = early ? new Promise(resolve => setImmediate(resolve)).then(finish) : finish();
             finishingCertificates.set(id, work);
-            work.catch(() => console.error(`FastPay apply deferred id=${id}`)).finally(() => {
+            work.then(() => {
                 // Keep the shared result available until a deferred terminal write has run.
                 if (fastpayCertificateOutbox.wal) setImmediate(() => finishingCertificates.delete(id));
                 else finishingCertificates.delete(id);
+            }, () => {
+                finishingCertificates.delete(id);
+                console.error(`FastPay apply deferred id=${id}`);
             });
         }
         if (early) {
@@ -3581,7 +3578,15 @@ wss } = runtime;
             await launched.done;
             return;
         }
-        const result = await finishingCertificates.get(id);
+        const result = await (joined || finishingCertificates.get(id));
+        if (window) {
+            // A slow quorum can cross the cut-off during fan-out.
+            const fresh = await waitForFastpayConvergedGroup(RPC_FLEET, { committee, freshHeight: true });
+            const height = blockHeight(fresh.majority[0].status.block_height);
+            if (height === null || height + 1n >= window.expiry) {
+                return recoveryResponse(request, id, { status: 'pending' });
+            }
+        }
         return responseEnvelope(request.id, true, result, null, [{
             event_type: 'proxy_fastpay_certificate_finality', subject: request.method,
             message: `FastPay certificate finalized with ${result.apply_acknowledgements.length}/${quorum} signed durable apply acknowledgements. Background fleet replication continues.`,
@@ -3751,27 +3756,47 @@ wss } = runtime;
     let fastpayCertificateRecoveryTimer = null;
     function startFastpayCertificateRecovery() {
         if (!FASTPAY_CERTIFICATE_FINALITY_ENABLED || fastpayCertificateRecoveryTimer) return null;
-        const recovering = new Set();
+        let running = false;
         const recover = async () => {
-            for (const record of fastpayCertificateOutbox.pending()) {
-                if (upstreamStopped || recovering.has(record.certificate_id)) continue;
-                // An earlier iteration can sweep multiple certificates from this snapshot.
-                if (!fastpayCertificateOutbox.hasPending(record.certificate_id)) continue;
+            const pending = fastpayCertificateOutbox.pending();
+            // Delivery to every validator can finish before any block carries
+            // the effect. Revisit these cached answers once the order expires.
+            const delivered = fastpayCertificateOutbox.deliveredWindows();
+            if (delivered.length) {
+                const statuses = await collectFastpayFleetStatuses(RPC_FLEET, { forceRefresh: true });
+                const heights = statuses.filter(s => s.ok).map(s => blockHeight(s.status.block_height));
+                for (const { id, expiry } of delivered) {
+                    if (expiry === null || heights.filter(h => h > expiry).length <= RPC_FLEET.length / 2) continue;
+                    const record = fastpayCertificateOutbox.deliveredRecord(id);
+                    if (record) pending.push(record);
+                }
+            }
+            pending.sort((a, b) => {
+                const left = closingHeight(a), right = closingHeight(b);
+                if (left === right) return 0;
+                return left !== null && (right === null || left < right) ? -1 : 1;
+            });
+            for (const record of pending) {
+                if (upstreamStopped) return;
+                if (record.completed_at_ms === undefined && !fastpayCertificateOutbox.hasPending(record.certificate_id)) continue;
                 if (fastpayCertificateReplicationInFlight.has(record.certificate_id)) continue;
                 try {
                     if (finishingCertificates.has(record.certificate_id)) continue;
-                    recovering.add(record.certificate_id);
                     await broadcastFastpayCertificate(record.request, true);
                 } catch (error) {
                     console.error(`FastPay certificate recovery deferred: ${error.message || error}`);
-                } finally {
-                    recovering.delete(record.certificate_id);
                 }
             }
         };
-        recover().catch(() => {});
+        const tick = () => {
+            if (running) return;
+            running = true;
+            recover().catch(error => console.error('FastPay recovery deferred:', error.message))
+                .finally(() => { running = false; });
+        };
+        tick();
         fastpayCertificateRecoveryTimer = setInterval(
-            () => recover().catch(() => {}),
+            tick,
             Number.isInteger(FASTPAY_CERTIFICATE_RETRY_MS) && FASTPAY_CERTIFICATE_RETRY_MS >= 250
                 ? FASTPAY_CERTIFICATE_RETRY_MS
                 : 2000,
@@ -3808,6 +3833,8 @@ wss } = runtime;
             ? explicitRequiredCountRaw
             : null;
         const committeeEpoch = fastpayRequestCommitteeEpoch(request);
+        const recovery = ['owned_apply_v3', 'owned_unwrap_apply_v3'].includes(request.method)
+            ? timedRecovery(request.method, parseJsonWithBigInts(request.params.cert_json)) : null;
         const {
             majority,
             committee,
@@ -3817,8 +3844,14 @@ wss } = runtime;
             wait_ms,
         } = await waitForFastpayConvergedGroup(RPC_FLEET, {
             committeeEpoch,
+            freshHeight: Boolean(recovery),
             ...(explicitRequiredCount !== null ? { requiredCount: explicitRequiredCount } : {}),
         });
+        if (recovery) {
+            const { expiry } = validateWindow(recovery, committee.policy);
+            const height = blockHeight(majority[0].status.block_height);
+            if (height === null || height + 1n >= expiry) return recoveryResponse(request, null, { status: 'pending' });
+        }
         const requiredDenominator = explicitRequiredCount !== null
             ? RPC_FLEET.length
             : committee.validator_count;

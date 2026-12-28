@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
@@ -30,7 +31,8 @@ async function main() {
         if (method === 'status') {
           result = { validator_id, block_height: 4, state_root: 'root', block_tip_hash: 'tip' };
         } else if (method === 'fastpay_recovery_committee') {
-          result = { schema: 'postfiat-fastpay-recovery-committee-v1', active: true, committee: roster };
+          result = { schema: 'postfiat-fastpay-recovery-committee-v1', active: true, committee: roster,
+            policy: { max_validity_blocks: 10, max_recovery_blocks: 10 } };
         } else {
           assert.equal(method, 'owned_apply_v3');
           assert.equal(params.return_on_durable_enqueue, undefined);

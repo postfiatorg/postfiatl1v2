@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // The wallet feed reads one owned_objects page per validator per tick and
 // marks whether that page is the whole inventory: a truncated page is

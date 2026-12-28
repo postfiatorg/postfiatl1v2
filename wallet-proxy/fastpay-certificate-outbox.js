@@ -12,7 +12,7 @@ const RECORD_SCHEMA = 'postfiat-fastpay-certificate-outbox-record-v2';
 const COMPLETED_SCHEMA = 'postfiat-fastpay-certificate-completed-v1';
 const MAX_PENDING_CERTIFICATES = 1024;
 const MAX_COMPLETED_CERTIFICATES = 1024;
-const MAX_EXPIRED_CERTIFICATES = 1024;
+const MAX_ARCHIVED_CERTIFICATES = 1024;
 const COMPLETED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_OUTBOX_BYTES = 16 * 1024 * 1024;
 // Room one pending record may still need in the JSON form: a receipt of up to 12 KiB from each of at most 25
@@ -135,17 +135,30 @@ function blockHeight(value) {
 }
 
 // Read the signed window, never a caller-supplied expiry on the outbox entry.
-const closingHeights = new WeakMap();
-function closingHeight(record) {
-  if (!closingHeights.has(record)) {
-    let height = null;
+const windows = new WeakMap();
+function signedWindow(record) {
+  if (!windows.has(record)) {
+    let recovery;
     try {
-      const recovery = parseJsonWithBigInts(record.request.params.cert_json)?.order?.recovery;
-      height = blockHeight(recovery?.recovery_closes_at_height);
-    } catch { /* Unknown windows must remain pending. */ }
-    closingHeights.set(record, height);
+      recovery = parseJsonWithBigInts(record.request.params.cert_json)?.order?.recovery;
+    } catch { /* Legacy tombstones have no certificate. */ }
+    windows.set(record, {
+      lockId: recovery?.lock_id,
+      expiry: blockHeight(recovery?.expires_at_height),
+      close: blockHeight(recovery?.recovery_closes_at_height),
+    });
   }
-  return closingHeights.get(record);
+  return windows.get(record);
+}
+
+function closingHeight(record) {
+  return signedWindow(record).close;
+}
+
+// A cached direct response still needs its post-expiry settlement check.
+function needsSettlement(record) {
+  return record && (record.method === 'owned_apply_v3' || record.method === 'owned_unwrap_apply_v3')
+    && closingHeight(record) !== null;
 }
 
 function canonicalJson(value) {
@@ -247,7 +260,7 @@ class FastpayCertificateOutbox {
       : COMPLETED_RETENTION_MS;
     this.records = new Map();
     this.completedRecords = new Map();
-    this.expiredRecords = new Map();
+    this.archivedRecords = new Map();
     const margin = options.expireMarginBlocks ?? process.env.FASTPAY_OUTBOX_EXPIRE_MARGIN_BLOCKS ?? 16;
     if (!/^\d+$/.test(String(margin)) || !Number.isSafeInteger(Number(margin))) {
       throw new Error('Invalid FASTPAY_OUTBOX_EXPIRE_MARGIN_BLOCKS');
@@ -262,7 +275,7 @@ class FastpayCertificateOutbox {
     this.acquireLock();
     try {
       this.load();
-      for (const record of [...this.records.values(), ...this.completedRecords.values(), ...this.expiredRecords.values()]) {
+      for (const record of [...this.records.values(), ...this.completedRecords.values(), ...this.archivedRecords.values()]) {
         this.trackSize(record.certificate_id, Buffer.byteLength(JSON.stringify(record)) + 1);
       }
       this.assertLockHeld();
@@ -370,13 +383,13 @@ class FastpayCertificateOutbox {
       throw new Error('FastPay certificate outbox has an invalid schema');
     }
     const completed = legacy ? [] : document.completed;
-    const expired = document.expired ?? [];
+    const archived = document.archived ?? document.expired ?? [];
     if (!Array.isArray(completed)) {
       throw new Error('FastPay certificate outbox has an invalid completed-record set');
     }
     if (document.records.length > MAX_PENDING_CERTIFICATES
         || completed.length > MAX_COMPLETED_CERTIFICATES
-        || !Array.isArray(expired) || expired.length > MAX_EXPIRED_CERTIFICATES) {
+        || !Array.isArray(archived) || archived.length > MAX_ARCHIVED_CERTIFICATES) {
       throw new Error('FastPay certificate outbox exceeds its record limit');
     }
     for (const value of document.records) {
@@ -394,22 +407,24 @@ class FastpayCertificateOutbox {
       }
       this.completedRecords.set(record.certificate_id, record);
     }
-    for (const record of expired) {
+    for (const record of archived) {
       const id = record?.certificate_id;
-      if (typeof id !== 'string' || record.status !== 'expired' || this.records.has(id)
-          || this.completedRecords.has(id) || this.expiredRecords.has(id)) {
-        throw new Error('Invalid FastPay expired certificate');
+      if (typeof id !== 'string' || !['expired', 'confirmed', 'cancelled'].includes(record.status)
+          || (record.request ? operationDigest(record) !== record.operation_digest : record.status !== 'expired')
+          || this.records.has(id)
+          || this.completedRecords.has(id) || this.archivedRecords.has(id)) {
+        throw new Error('Invalid FastPay archived certificate');
       }
-      this.expiredRecords.set(id, record);
+      this.archivedRecords.set(id, record);
     }
     if (lines) {
       this.replaying = true;
       for (const line of lines) {
-        const { op, id, value, at, evicted } = decodeLine(line);
+        const { op, id, value, at, evicted, resume } = decodeLine(line);
         this.now = () => at;
-        if (op === 'enqueue') this.enqueue(value);
-        else if (op === 'reveal' && this.records.has(id)) this.markReveal(id, value);
-        else if (op === 'expire') this.#moveExpired(value);
+        if (op === 'enqueue') this.enqueue(value, resume);
+        else if (op === 'reveal' && (this.records.has(id) || this.completedRecords.has(id))) this.markReveal(id, value);
+        else if (op === 'expire' || op === 'archive') this.#moveToArchive(value);
         else if (op === 'ack' && this.records.has(id)) this.markAppliedBatch(id, value);
         else if (op === 'terminal' && this.records.has(id)) this.markTerminal(id, value);
         else if (op === 'complete') {
@@ -417,7 +432,7 @@ class FastpayCertificateOutbox {
         } else if (op !== 'compact') throw new Error('Invalid FastPay WAL transition');
         for (const key of evicted || []) {
           this.completedRecords.delete(key);
-          this.expiredRecords.delete(key);
+          this.archivedRecords.delete(key);
         }
       }
       this.now = clock;
@@ -442,7 +457,7 @@ class FastpayCertificateOutbox {
       certificate_id: value.certificate_id,
       method: value.method,
       request: clone(value.request),
-      ...(value.reveal && { reveal: clone(value.reveal) }),
+      ...(value.reveal && { reveal: clone(value.reveal), status: value.status }),
       ...(value.verified_transfer ? { verified_transfer: true } : {}),
       operation_digest: digest,
       created_at_ms: Number.isSafeInteger(value.created_at_ms) && value.created_at_ms >= 0
@@ -497,53 +512,101 @@ class FastpayCertificateOutbox {
     return this.records.has(certificateId);
   }
 
+  archived() {
+    return [...this.archivedRecords.values()].map(clone);
+  }
+
   expired() {
-    return [...this.expiredRecords.values()].map(clone);
+    return this.archived().filter(r => r.status === 'expired');
+  }
+
+  // A different JSON spelling or signer subset can carry the same lock.
+  forLock(id) {
+    for (const records of [this.archivedRecords, this.records, this.completedRecords]) {
+      for (const record of records.values()) {
+        if (signedWindow(record).lockId === id) return clone(record);
+      }
+    }
+    return null;
+  }
+
+  deliveredWindows() {
+    return [...this.completedRecords.values()].filter(needsSettlement)
+      .map(record => ({ id: record.certificate_id, expiry: signedWindow(record).expiry }));
+  }
+
+  deliveredRecord(id) {
+    const record = this.completedRecords.get(id);
+    return record && clone(record);
   }
 
   markReveal(id, value) {
-    const before = this.records.get(id);
-    if (!before || before.terminal_result) return;
-    const record = { ...before, reveal: clone(value) };
+    // A pre-expiry terminal result is a direct acknowledgement, not proof
+    // of block inclusion. Return it to active recovery after a failed probe.
+    const completed = this.completedRecords.has(id);
+    const before = this.records.get(id) || this.completedRecords.get(id);
+    if (!before) throw new Error('Missing FastPay recovery record');
+    const record = { ...before, schema: RECORD_SCHEMA, reveal: clone(value),
+      terminal_result: null, terminal_digest: null,
+      status: value.revealed ? 'revealed' : value.status };
+    delete record.completed_at_ms;
+    if (completed) {
+      if (this.records.size >= MAX_PENDING_CERTIFICATES) throw new Error('FastPay certificate outbox is full');
+      this.completedRecords.delete(id);
+    }
     this.records.set(id, record);
     try {
       this.persist({ op: 'reveal', id, value }, record);
     } catch (error) {
-      this.records.set(id, before);
+      if (completed) {
+        this.records.delete(id);
+        this.completedRecords.set(id, before);
+      } else this.records.set(id, before);
       throw error;
     }
   }
 
-  // Replay checks the original observation and margin, even after a config change.
-  #moveExpired(entries) {
+  // Old expire WAL entries only contain metadata. Reconstruct the full
+  // archived record from the preceding enqueue while it is still available.
+  #moveToArchive(entries) {
     for (const entry of entries) {
       const id = entry.certificate_id;
-      const record = this.records.get(id);
+      const record = this.records.get(id) || this.completedRecords.get(id);
       const close = record && closingHeight(record);
       const tip = blockHeight(entry.tip_height);
       const margin = blockHeight(entry.margin_blocks);
-      if (!record || record.terminal_result || close === null || margin === null || tip === null
-          || entry.status !== 'expired' || blockHeight(entry.recovery_closes_at_height) !== close
-          || tip <= close + margin || record.operation_digest !== entry.operation_digest) {
-        throw new Error('Invalid FastPay expiry transition');
+      if (!record || tip === null || record.operation_digest !== entry.operation_digest
+          || (entry.status === 'expired'
+            ? close === null || margin === null || blockHeight(entry.recovery_closes_at_height) !== close
+              || tip <= close + margin
+            : !['confirmed', 'cancelled'].includes(entry.status))) {
+        throw new Error('Invalid FastPay archive transition');
       }
       this.records.delete(id);
-      this.expiredRecords.set(id, entry);
+      this.completedRecords.delete(id);
+      this.archivedRecords.set(id, { ...record, ...entry });
     }
   }
 
-  sweepExpired(tipHeight) {
+  finishRecovery(id, outcome) {
+    const record = this.records.get(id) || this.completedRecords.get(id);
+    if (!record || !['confirmed', 'cancelled'].includes(outcome.status)) throw Error('Invalid recovery outcome');
+    this.#archive([{ certificate_id: id, operation_digest: record.operation_digest,
+      status: outcome.status, tip_height: outcome.tip_height, reveal: clone(outcome), resolved_at_ms: this.now() }]);
+  }
+
+  sweepExpired(tipHeight, certificateId) {
     const tip = blockHeight(tipHeight);
     if (tip === null) return 0;
     const entries = [];
     for (const record of this.records.values()) {
-      const close = closingHeight(record);
-      if (close === null || tip <= close + BigInt(this.expireMarginBlocks)) continue;
-      // A signed quorum still awaiting stragglers is a successful replay.
-      if (record.terminal_result) {
-        this.complete(record.certificate_id);
-        continue;
-      }
+      if (certificateId && record.certificate_id !== certificateId) continue;
+      const { close, expiry } = signedWindow(record);
+      const checked = blockHeight(record.reveal?.checked_at_height);
+      // Only the recovery owner can authorize expiry after checking this lock.
+      if (close === null || tip <= close + BigInt(this.expireMarginBlocks)
+          || record.reveal?.can_expire !== true || record.reveal.revealed
+          || expiry === null || checked === null || checked <= expiry || checked > tip) continue;
       entries.push({
         status: 'expired', certificate_id: record.certificate_id, method: record.method,
         operation_digest: record.operation_digest, expired_at_ms: this.now(),
@@ -552,24 +615,30 @@ class FastpayCertificateOutbox {
       });
     }
     if (!entries.length) return 0;
-    const pendingBefore = new Map(this.records);
-    const expiredBefore = new Map(this.expiredRecords);
-    try {
-      this.#moveExpired(entries);
-      const evicted = [];
-      while (this.expiredRecords.size > MAX_EXPIRED_CERTIFICATES) {
-        const id = this.expiredRecords.keys().next().value;
-        this.expiredRecords.delete(id);
-        evicted.push(id);
-      }
-      this.persist({ op: 'expire', value: entries, evicted });
-    } catch (error) {
-      this.records = pendingBefore;
-      this.expiredRecords = expiredBefore;
-      throw error;
-    }
+    this.#archive(entries);
     for (const entry of entries) console.error(JSON.stringify({ event: 'fastpay_certificate_expired', ...entry }));
     return entries.length;
+  }
+
+  #archive(entries) {
+    const pendingBefore = new Map(this.records);
+    const completedBefore = new Map(this.completedRecords);
+    const archivedBefore = new Map(this.archivedRecords);
+    try {
+      this.#moveToArchive(entries);
+      const evicted = [];
+      while (this.archivedRecords.size > MAX_ARCHIVED_CERTIFICATES) {
+        const id = this.archivedRecords.keys().next().value;
+        this.archivedRecords.delete(id);
+        evicted.push(id);
+      }
+      this.persist({ op: entries[0].status === 'expired' ? 'expire' : 'archive', value: entries, evicted });
+    } catch (error) {
+      this.records = pendingBefore;
+      this.completedRecords = completedBefore;
+      this.archivedRecords = archivedBefore;
+      throw error;
+    }
   }
 
   completed() {
@@ -583,7 +652,7 @@ class FastpayCertificateOutbox {
       || this.completedRecords.get(record.certificate_id);
     if (!existing) return null;
     this.assertMatchingOperation(existing, record);
-    if (existing.terminal_result === null) return null;
+    if (existing.reveal || existing.terminal_result === null) return null;
     validateTerminalResult(existing, existing.terminal_result);
     if (terminalDigest(existing.terminal_result) !== existing.terminal_digest) {
       throw new Error('FastPay certificate outbox terminal digest mismatch');
@@ -591,16 +660,21 @@ class FastpayCertificateOutbox {
     return clone(existing.terminal_result);
   }
 
-  enqueue(record) {
+  enqueue(record, resume = false) {
     if (this.failed) throw new Error('FastPay outbox requires restart');
-    if (this.expiredRecords.has(record.certificate_id)) throw new Error('FastPay certificate expired');
+    const archived = this.archivedRecords.get(record.certificate_id);
+    if (archived) {
+      if (!resume || archived.status !== 'expired') throw new Error(`FastPay certificate ${archived.status}`);
+      this.assertMatchingOperation(archived, record);
+    }
     const existing = this.records.get(record.certificate_id)
       || this.completedRecords.get(record.certificate_id);
     if (existing) {
       this.assertMatchingOperation(existing, record);
       return clone(existing);
     }
-    if (this.records.size >= MAX_PENDING_CERTIFICATES) {
+    const reserved = this.replaying ? 0 : this.deliveredWindows().length;
+    if (this.records.size + reserved >= MAX_PENDING_CERTIFICATES) {
       throw new Error('FastPay certificate outbox is full');
     }
     const stored = this.normalizeRecord({
@@ -613,11 +687,13 @@ class FastpayCertificateOutbox {
       terminal_result: null,
       terminal_digest: null,
     }, false);
+    if (archived) this.archivedRecords.delete(stored.certificate_id);
     this.records.set(stored.certificate_id, stored);
     try {
-      this.persist({ op: 'enqueue', value: stored }, stored);
+      this.persist({ op: 'enqueue', value: stored, ...(archived && { resume: true }) }, stored);
     } catch (error) {
       this.records.delete(stored.certificate_id);
+      if (archived) this.archivedRecords.set(stored.certificate_id, archived);
       throw error;
     }
     return clone(stored);
@@ -709,7 +785,8 @@ class FastpayCertificateOutbox {
   complete(certificateId) {
     if (this.completedRecords.has(certificateId)) return true;
     const record = this.records.get(certificateId);
-    if (!record || record.terminal_result === null) return false;
+    if (!record || record.reveal || record.terminal_result === null) return false;
+    if (!this.replaying && this.deliveredWindows().length >= this.maxCompletedCertificates) return false;
     const pendingBefore = new Map(this.records);
     const completedBefore = new Map(this.completedRecords);
     const completed = {
@@ -734,7 +811,7 @@ class FastpayCertificateOutbox {
   compact(persist = true) {
     const now = this.now();
     const before = new Map(this.completedRecords);
-    const ordered = [...this.completedRecords.values()].sort((left, right) => (
+    const ordered = [...this.completedRecords.values()].filter(r => !needsSettlement(r)).sort((left, right) => (
       left.completed_at_ms - right.completed_at_ms
         || left.certificate_id.localeCompare(right.certificate_id)
     ));
@@ -746,7 +823,7 @@ class FastpayCertificateOutbox {
       }
     }
     const retained = ordered.filter(record => this.completedRecords.has(record.certificate_id));
-    while (retained.length > this.maxCompletedCertificates) {
+    while (retained.length && this.completedRecords.size > this.maxCompletedCertificates) {
       const record = retained.shift();
       this.completedRecords.delete(record.certificate_id);
       changed = true;
@@ -773,7 +850,7 @@ class FastpayCertificateOutbox {
       schema: SCHEMA,
       records: [...this.records.values()],
       completed: [...this.completedRecords.values()],
-      expired: [...this.expiredRecords.values()],
+      archived: [...this.archivedRecords.values()],
     };
     return this.wal ? WAL_HEADER + walLine(document) : JSON.stringify(document) + '\n';
   }
@@ -785,25 +862,35 @@ class FastpayCertificateOutbox {
     this.assertLockHeld();
     const parent = path.dirname(this.filePath);
     fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+    let protectedBytes = 128;
+    if (event?.op === 'enqueue') {
+      for (const item of this.completedRecords.values()) {
+        if (needsSettlement(item)) {
+          protectedBytes += this.wal ? this.sizes.get(item.certificate_id) : Buffer.byteLength(JSON.stringify(item)) + 1;
+        }
+      }
+    }
     if (this.wal && event) {
       const size = record ? Buffer.byteLength(JSON.stringify(record)) + 1 : 0;
       const evicted = event.evicted || [];
       if (event.op === 'enqueue') {
         // Reserve space for both the full fleet receipts and their quorum
         // copy in the terminal record, even if no earlier delivery drains.
-        let pendingBytes = 128;
+        let pendingBytes = protectedBytes;
         for (const item of this.records.values()) {
           const actual = item === record ? size : this.sizes.get(item.certificate_id);
-          const reserve = item.verified_transfer ? 4 * Buffer.byteLength(item.request.params.cert_json) + 4096 : 0;
+          const reserve = needsSettlement(item) || item.verified_transfer ? 4 * Buffer.byteLength(item.request.params.cert_json) + 4096 : 0;
           pendingBytes += Math.max(actual, reserve);
         }
         if (pendingBytes > MAX_OUTBOX_BYTES) throw new Error('FastPay outbox pending byte budget exhausted');
       }
       let total = this.liveBytes + size + 128 - (this.sizes.get(record?.certificate_id) || 0);
       const replacements = new Map();
-      if (event.op === 'expire') {
+      if (event.op === 'expire' || event.op === 'archive') {
         for (const entry of event.value) {
-          const bytes = Buffer.byteLength(JSON.stringify(entry)) + 1;
+          const archived = this.archivedRecords.get(entry.certificate_id);
+          if (!archived) continue;
+          const bytes = Buffer.byteLength(JSON.stringify(archived)) + 1;
           replacements.set(entry.certificate_id, bytes);
           total += bytes - this.sizes.get(entry.certificate_id);
         }
@@ -811,8 +898,8 @@ class FastpayCertificateOutbox {
       for (const id of evicted) total -= this.sizes.get(id) || 0;
       // A completed replay cache must never crowd out a pending receipt.
       if (total > MAX_OUTBOX_BYTES) {
-        for (const id of [...this.expiredRecords.keys(), ...this.completedRecords.keys()]) {
-          if (id === record?.certificate_id) continue;
+        for (const id of [...this.archivedRecords.keys(), ...this.completedRecords.keys()]) {
+          if (id === record?.certificate_id || needsSettlement(this.completedRecords.get(id))) continue;
           evicted.push(id);
           total -= replacements.get(id) || this.sizes.get(id) || 0;
           if (total <= MAX_OUTBOX_BYTES) break;
@@ -841,7 +928,7 @@ class FastpayCertificateOutbox {
       for (const [id, bytes] of replacements) this.trackSize(id, bytes);
       for (const id of evicted) {
         this.completedRecords.delete(id);
-        this.expiredRecords.delete(id);
+        this.archivedRecords.delete(id);
         this.trackSize(id, 0);
       }
       if (record) this.trackSize(record.certificate_id, size);
@@ -856,7 +943,7 @@ class FastpayCertificateOutbox {
     // whole fleet's receipts and their copy in its terminal record. Work already admitted may
     // always evict finished records.
     if (!this.wal && event?.op === 'enqueue') {
-      let pendingBytes = 128;
+      let pendingBytes = protectedBytes;
       for (const item of this.records.values()) {
         const actual = Buffer.byteLength(JSON.stringify(item)) + 1;
         pendingBytes += actual + PENDING_RECEIPT_RESERVE_BYTES;
@@ -867,19 +954,19 @@ class FastpayCertificateOutbox {
       // Finished records are only a replay cache. A six-validator certificate record is about 184 KB, so the byte
       // limit is reached long before the record cap; drop the oldest finished ones, never a pending one.
       const kept = new Map(this.completedRecords);
-      const expired = new Map(this.expiredRecords);
-      const oldest = [...kept.values()].sort((left, right) => left.completed_at_ms - right.completed_at_ms
+      const expired = new Map(this.archivedRecords);
+      const oldest = [...kept.values()].filter(r => !needsSettlement(r)).sort((left, right) => left.completed_at_ms - right.completed_at_ms
         || left.certificate_id.localeCompare(right.certificate_id));
       let excess = Buffer.byteLength(body) - MAX_OUTBOX_BYTES;
       for (const stale of [...expired.values(), ...oldest]) {
         if (excess <= 0) break;
         if (stale.certificate_id === record?.certificate_id) continue;
         this.completedRecords.delete(stale.certificate_id);
-        this.expiredRecords.delete(stale.certificate_id);
+        this.archivedRecords.delete(stale.certificate_id);
         excess -= Buffer.byteLength(JSON.stringify(stale)) + 1;
       }
       body = this.snapshot();
-      keptBeforeEviction = { completedRecords: kept, expiredRecords: expired };
+      keptBeforeEviction = { completedRecords: kept, archivedRecords: expired };
       if (Buffer.byteLength(body) > MAX_OUTBOX_BYTES) Object.assign(this, keptBeforeEviction);
     }
     if (Buffer.byteLength(body) > (this.wal ? MAX_WAL_BYTES : MAX_OUTBOX_BYTES)) {
@@ -947,6 +1034,7 @@ class FastpayCertificateOutbox {
 
 module.exports = {
   blockHeight,
+  closingHeight,
   COMPLETED_RETENTION_MS,
   FastpayCertificateOutbox,
   LOCK_STALE_MS,

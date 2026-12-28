@@ -2320,6 +2320,7 @@ wss.on('connection', (ws, req) => {
                     outbound,
                     timeoutMs,
                     'fastpay-vote',
+                    () => ws.readyState === WebSocket.OPEN,
                 );
                 if (outbound !== parsed) {
                     try {

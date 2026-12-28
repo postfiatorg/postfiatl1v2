@@ -1,0 +1,47 @@
+'use strict';
+require('./isolated-test-home');
+
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const { FastpayCertificateOutbox, SCHEMA } = require('./fastpay-certificate-outbox');
+const { prepareRollback } = require('./fastpay-wal-rollback');
+
+test('offline rollback produces a main-readable checkpoint and keeps a private recovery copy', () => {
+  const file = join(process.env.HOME, 'outbox');
+  const box = new FastpayCertificateOutbox(file, { wal: true, expireMarginBlocks: 0 });
+  const request = { method: 'owned_apply_v3', params: { cert_json: JSON.stringify({
+    order: { recovery: { expires_at_height: 10, recovery_closes_at_height: 20 } },
+  }) } };
+  for (const id of ['active', 'lapsed']) box.enqueue({ certificate_id: id, method: request.method, request });
+  box.markReveal('active', { status: 'revealed', revealed: true, checked_at_height: '12' });
+  box.markReveal('lapsed', { status: 'unfiled', checked_at_height: '21', can_expire: true });
+  assert.equal(box.sweepExpired(21), 1);
+  assert.throws(() => prepareRollback(file), /held by another writer/);
+  box.close();
+  const before = fs.readFileSync(file, 'utf8');
+  assert.match(before, /"op":"reveal"/);
+  assert.match(before, /"op":"expire"/);
+  execFileSync(process.execPath, [require.resolve('./fastpay-wal-rollback'), file]);
+
+  // Main decodes the first line as a snapshot and rejects unknown tail
+  // operations. Verify that shape and checksum independently of our reader.
+  const [header, line, ...tail] = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+  assert.equal(header, 'postfiat-fastpay-wal-v1');
+  assert.deepEqual(tail, []);
+  const body = line.slice(65);
+  assert.equal(line.slice(0, 65), createHash('sha256').update('postfiat.fastpay.wal.v1\0').update(body).digest('hex') + ' ');
+  const { schema, records, completed } = JSON.parse(body);
+  assert.equal(schema, SCHEMA);
+  assert.deepEqual(completed, []);
+  assert.deepEqual(records.map(r => r.certificate_id), ['active']);
+  assert.deepEqual(records[0].request, request);
+  const copy = new FastpayCertificateOutbox(file + '.pre-rollback');
+  assert.equal(copy.pending()[0].reveal.status, 'revealed');
+  assert.deepEqual(copy.expired()[0].request, request);
+  copy.close();
+  assert.throws(() => prepareRollback(file), /EEXIST/);
+});
