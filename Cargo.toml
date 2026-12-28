@@ -37,7 +37,6 @@ members = [
 exclude = [
     "tools/pft-binius-shielded-pq/rust-prover",
     "programs/pfusdc-egress",
-    "programs/pfusdc-ingress",
     "programs/pfusdc-sol-ingress",
     "programs/pftl-uniswap-receipt",
     "third_party/imbl-sized-chunks",
