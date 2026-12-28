@@ -60,7 +60,11 @@ module.exports = async function fleetTest(t, options = {}) {
             fastpay_redemption_v1_activation_height: state.redemption };
         } else if (method === 'fastpay_recovery_committee') {
           if (state.unknownEpoch) error = { code: 'fastpay_recovery_committee_unknown_epoch' };
-          else result = { schema: 'postfiat-fastpay-recovery-committee-v1', active: true, committee: roster, policy: state.policy };
+          else {
+            const active = state.activeRoster || roster;
+            const committee = params.epoch === roster.committee_epoch ? roster : active;
+            result = { schema: 'postfiat-fastpay-recovery-committee-v1', active: committee === active, committee, policy: state.policy };
+          }
         } else if (method === 'owned_fence_status') {
           assert.deepEqual(Object.keys(params), ['lock_id']);
           state.fences++;
@@ -89,7 +93,9 @@ module.exports = async function fleetTest(t, options = {}) {
             result = { tx_id, finality: { confirmed: true, receipt: { tx_id, accepted: true, code } } };
           }
         }
-        socket.end(JSON.stringify({ id, ok: !error, result, error }) + '\n');
+        const respond = () => socket.end(JSON.stringify({ id, ok: !error, result, error }) + '\n');
+        if (method === 'status' && index === state.slowStatus) setTimeout(respond, 60);
+        else respond();
       });
     });
     server.listen(0, '127.0.0.1');

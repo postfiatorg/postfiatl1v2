@@ -6,6 +6,8 @@ const { validFenceCommittee } = require('./fastpay-verification');
 const { blockHeight } = require('./fastpay-certificate-outbox');
 const { stringifyJsonWithBigInts } = require('./json-exact');
 
+const MAX_UNKNOWN_REDEMPTION_ATTEMPTS = 3;
+
 function validateWindow(recovery, policy) {
   const start = blockHeight(recovery.valid_from_height);
   const expiry = blockHeight(recovery.expires_at_height);
@@ -53,7 +55,7 @@ async function loadEncoder() {
   return wallet;
 }
 
-async function filing({ certificate, record, majority, committee, tip }, action) {
+async function filing({ certificate, record, majority, committee, active, tip }, action) {
   const operation = record.method === 'owned_apply_v3' ? 'transfer' : 'unwrap';
   const { votes, ...signed_order } = certificate;
   const json = stringifyJsonWithBigInts({ operation: action === 'confirm' ? {
@@ -66,7 +68,7 @@ async function filing({ certificate, record, majority, committee, tip }, action)
     kind: 'fast_pay_recovery_reveal',
     certificate: { operation, certificate: { ...signed_order, votes: votes.slice(0, committee.quorum) } },
   } });
-  if (!activation(majority, committee, 'fastpay_compact_recovery_activation_height', tip + 1n)) return json;
+  if (!activation(majority, active, 'fastpay_compact_recovery_activation_height', tip + 1n)) return json;
   encoder ??= loadEncoder().catch(error => { encoder = null; throw error; });
   const wallet = await encoder;
   return action === 'confirm'
@@ -95,17 +97,18 @@ function createRecovery({ box, request, submit, fleet }) {
 
   // Ask the whole committee, including members outside the first converged
   // height quorum. A refusal, invalid answer or timeout contributes no vote.
-  function readQuorum({ committee, certificate }, method, answer) {
+  function readQuorum({ certificate }, method, members, answer) {
     const { lock_id } = certificate.order.recovery;
     const groups = new Map();
     return new Promise(resolve => {
-      const requests = fleet.filter(endpoint => committee.members.has(endpoint.validatorId)).map(async endpoint => {
+      const requests = fleet.filter(endpoint => members.has(endpoint.validatorId)).map(async endpoint => {
         const reply = await request(endpoint, {
           version: 'postfiat-local-rpc-v1', id: 'proxy-recovery-' + lock_id, method, params: { lock_id },
         });
         if (!reply.ok || reply.result?.lock_id !== lock_id) return;
-        const key = answer(reply.result, endpoint.validatorId);
-        if (!key) return;
+        const vote = answer(reply.result, endpoint.validatorId);
+        if (!vote || !vote.committee.members.has(endpoint.validatorId)) return;
+        const { key, committee } = vote;
         const voters = groups.get(key) || new Set();
         groups.set(key, voters);
         voters.add(endpoint.validatorId);
@@ -116,15 +119,18 @@ function createRecovery({ box, request, submit, fleet }) {
   }
 
   async function fenceStatus(ctx) {
-    const { proof, committee, record, tip } = ctx;
+    const { proof, committee, active, record, tip } = ctx;
     if (!validFenceCommittee(committee.roster)) return null;
+    const absence = validFenceCommittee(active.roster) ? active.roster : null;
     const operation = record.method === 'owned_apply_v3' ? 'transfer' : 'unwrap';
-    const key = await readQuorum(ctx, 'owned_fence_status', (s, validator) => {
-      if (s.validator_id !== validator || !proof.validFence(s, operation, tip)) return null;
-      // The proof already pins both confirmed digests and the operation.
-      // Honest checkpoint heights and observation heights may differ.
-      if (s.decision === null) return 'absent';
-      return (s.decision === 'cancelled' ? 'cancelled' : 'confirmed') + ':' + s.fence_digest;
+    const members = new Set([...committee.members, ...(active.members || [])]);
+    const key = await readQuorum(ctx, 'owned_fence_status', members, (s, validator) => {
+      if (s.validator_id !== validator || !proof.validFence(s, operation, tip, absence)) return null;
+      if (s.decision === null) return { key: 'absent', committee: active };
+      // Different vote sets can certify the same order. Require agreement
+      // on one signed decision, including the certificate actually anchored.
+      return { committee, key: s.decision === 'cancelled' ? 'cancelled:' + s.fence_digest
+        : 'confirmed:' + s.fence_digest + ':' + s.decision.confirmed.certificate_digest };
     });
     return key?.split(':')[0];
   }
@@ -132,12 +138,13 @@ function createRecovery({ box, request, submit, fleet }) {
   // Unsigned recovery status can locate an earlier reveal for confirmation.
   // It cannot establish a terminal outcome.
   function recoveryStatus(ctx) {
-    return readQuorum(ctx, 'owned_recovery_status', result =>
-      result.schema === 'postfiat-fastpay-recovery-status-v1' ? result.status : null);
+    return readQuorum(ctx, 'owned_recovery_status', ctx.active.members, result =>
+      result.schema === 'postfiat-fastpay-recovery-status-v1' && result.status
+        ? { key: result.status, committee: ctx.active } : null);
   }
 
   async function recover(ctx) {
-    const { record, majority, committee, tip, close } = ctx;
+    const { record, majority, active, tip, close } = ctx;
     const id = record.certificate_id;
     const previous = record.reveal || {};
     const height = String(tip);
@@ -167,6 +174,7 @@ function createRecovery({ box, request, submit, fleet }) {
         && last !== null && last >= tip) return previous;
 
     let action = 'reveal';
+    let unknownAttempts = 0;
     if (atClose || previous.status === 'submitted' || previous.status === 'submitting') {
       const status = await recoveryStatus(ctx);
       if (status === 'cancelled' || status === 'confirmed') {
@@ -180,20 +188,31 @@ function createRecovery({ box, request, submit, fleet }) {
         return outcome;
       }
       if (atClose) {
-        const redemption = redemptionActive(majority, committee, tip);
-        // Older status RPCs omit this governance switch. An unfiled certificate
-        // can safely be presented to execution, which enforces the actual gate.
+        const redemption = redemptionActive(majority, active, tip);
+        const expireUnfiled = () => {
+          box.markReveal(id, { ...previous, status: 'unfiled', checked_at_height: checked, can_expire: true });
+          return { status: box.sweepExpired(tip, id) ? 'expired' : 'unfiled' };
+        };
+        // Older nodes leave the gate to execution. Persist the attempt count
+        // before submitting so a restart cannot replenish the budget.
+        if (redemption === undefined) {
+          unknownAttempts = (previous.unknown_redemption_attempts ?? 0) + 1;
+          if (unknownAttempts > MAX_UNKNOWN_REDEMPTION_ATTEMPTS) {
+            if (!admitted || tip <= close + BigInt(box.expireMarginBlocks)) return previous;
+            if (!revealed && status === 'open_or_unknown') return expireUnfiled();
+            // Preserve an unresolved reveal without claiming it expired.
+            box.retireRecovery(id, tip);
+            return { status: 'retired' };
+          }
+        }
         if (redemption === true || (redemption === undefined && !revealed)) action = 'redeem';
         else if (revealed) action = 'confirm';
-        else {
-          if (status !== 'open_or_unknown' || !admitted) return { status: 'pending' };
-          box.markReveal(id, { status: 'unfiled', checked_at_height: checked, can_expire: true });
-          return { status: box.sweepExpired(tip, id) ? 'expired' : 'unfiled' };
-        }
+        else return status === 'open_or_unknown' && admitted ? expireUnfiled() : { status: 'pending' };
       }
     }
 
-    const attempt = { tip_height: height, action, checked_at_height: checked, revealed };
+    const attempt = { tip_height: height, action, checked_at_height: checked, revealed,
+      ...(unknownAttempts && { unknown_redemption_attempts: unknownAttempts }) };
     let sending = false, outcome;
     try {
       const json = await filing(ctx, action);

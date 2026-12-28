@@ -92,7 +92,56 @@ test('an archived witness remains verifiable in the independent rollback copy', 
   const copy = new FastpayCertificateOutbox(backup);
   assert.deepEqual(copy.archived()[0].request, request);
   copy.close();
-  const [name] = fs.readdirSync(backup + '.witnesses');
-  fs.appendFileSync(join(backup + '.witnesses', name), 'corrupt');
-  assert.throws(() => new FastpayCertificateOutbox(backup), /witness checksum mismatch/);
 });
+
+for (const wal of [false, true]) {
+  test(`missing and corrupted witnesses are quarantined without losing healthy deliveries (${wal ? 'WAL tail' : 'JSON'})`, t => {
+    const file = join(process.env.HOME, 'damaged-' + wal);
+    const alarms = [];
+    t.mock.method(console, 'error', line => alarms.push(JSON.parse(line)));
+    let box = new FastpayCertificateOutbox(file, { wal });
+    t.after(() => box.close());
+    const method = 'owned_apply_v3';
+    const ack = { schema: 'postfiat-fastpay-apply-ack-v1', validator_id: 'v1' };
+    const deliver = id => {
+      const recovery = { lock_id: id, expires_at_height: 10, recovery_closes_at_height: 20 };
+      const request = { method, params: { cert_json: JSON.stringify({ order: { recovery } }) } };
+      const record = { certificate_id: id, method, request };
+      const result = { schema: 'postfiat-fastpay-certificate-finality-v1', method,
+        certificate_id: id, certificate_final: true, certificate_quorum: 1, apply_acknowledgements: [ack] };
+      box.enqueue(record);
+      box.markApplied(id, 'v1', ack);
+      box.markTerminal(id, result);
+      const witness = box.pendingRecord(id).witness;
+      if (id !== 'pending') box.complete(id);
+      if (id === 'decided') box.finishRecovery(id, { status: 'confirmed', tip_height: '15' });
+      return { record, result, path: join(file + '.witnesses', witness) };
+    };
+    const missing = deliver('missing');
+    const damaged = deliver('decided');
+    const pending = deliver('pending');
+    const healthy = deliver('healthy');
+    box.close();
+    fs.unlinkSync(missing.path);
+    fs.appendFileSync(damaged.path, 'corrupt');
+    fs.writeFileSync(pending.path, 'truncated');
+    for (let i = 0; i < 2; i++) {
+      box = new FastpayCertificateOutbox(file, { wal });
+      assert.deepEqual([...box.quarantinedRecords.keys()].sort(), ['decided', 'missing', 'pending']);
+      assert.deepEqual(box.pending(), []);
+      assert.deepEqual(box.archived(), []);
+      assert.deepEqual(box.deliveredWindows().map(r => r.id), ['healthy']);
+      assert.equal(box.terminal(missing.record), null);
+      assert.deepEqual(box.terminal(healthy.record), healthy.result);
+      assert.throws(() => box.enqueue(missing.record), /quarantined/);
+      box.persist();
+      box.close();
+    }
+    assert.equal(alarms.length, 3);
+    assert(alarms.every(a => a.event === 'fastpay_witness_quarantined' && a.witness.length === 64));
+    assert.equal(alarms.find(a => a.certificate_id === 'missing').code, 'ENOENT');
+    assert.equal(alarms.find(a => a.certificate_id === 'decided').code, 'invalid_witness');
+    assert(fs.existsSync(damaged.path), 'keep damaged evidence through collection');
+    assert.throws(() => prepareRollback(file), /quarantined witnesses/);
+  });
+}

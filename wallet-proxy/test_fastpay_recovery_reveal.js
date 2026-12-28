@@ -6,7 +6,57 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { test } = require('node:test');
 const { setImmediate: nextTurn } = require('node:timers/promises');
+const { verifyTransfer } = require('./fastpay-verification');
 const fleetTest = require('./fixtures/fastpay-fleet');
+const fixture = require('./fixtures/fastpay-transfer');
+
+test('epoch 2 absence quorum reveals an epoch 1 certificate before close after rotation', async t => {
+  const f = await fleetTest(t, { size: 6 });
+  const next = await fixture(true, 4, { recoveryFiling: true, epoch: 2 });
+  f.height = 11;
+  assert.equal((await f.send()).error.status, 'pending'); // Warm both epoch and active caches.
+  f.height = 13;
+  f.activeRoster = next.roster;
+  assert.equal((await f.send()).error.status, 'pending', 'old signatures cannot establish absence');
+  const absent = i => next.fence(i, f.height, null, { lock_id: f.id });
+  f.answer = i => f.fence(i, f.height, null, {
+    committee_epoch: 2, registry_root: next.roster.registry_root,
+  });
+  assert.equal((await f.send()).error.status, 'pending', 'epoch 1 keys cannot sign as epoch 2');
+  f.answer = i => i < next.quorum - 1 ? absent(i) : null;
+  assert.equal((await f.send()).error.status, 'pending');
+  assert.equal(f.filings.length, 0);
+  f.answer = i => i < next.quorum ? absent(i) : null;
+  assert.equal((await f.send()).error.status, 'revealed');
+  assert(f.height + 1 < f.cert.order.recovery.recovery_closes_at_height);
+  assert.deepEqual(f.filings, [{ kind: 'fast_pay_recovery_reveal', certificate: { operation: 'transfer', certificate: f.cert } }]);
+  f.open();
+  f.height = 16;
+  f.answer = i => i < next.quorum ? f.fence(i, f.height, 'confirmed') : null;
+  assert.equal((await f.send()).error.status, 'pending', 'three original signers cannot decide a six-seat order');
+  f.answer = i => f.fence(i, f.height, 'confirmed');
+  assert.equal((await f.send()).result.status, 'confirmed', 'the decision still needs the original committee');
+});
+
+test('a signed quorum for the same order with a different certificate settles it', async t => {
+  const f = await fleetTest(t);
+  const other = await verifyTransfer({ ...f.cert, votes: f.votes.slice(1) }, f);
+  assert.notEqual(other.certificateDigest, f.certificate_digest);
+  f.height = 16;
+  const confirmed = { order_digest: other.orderDigest, certificate_digest: other.certificateDigest };
+  f.answer = i => f.fence(i, f.height, 'confirmed', {
+    decision: { confirmed: { ...confirmed, order_digest: 'aa'.repeat(48) } },
+  });
+  assert.equal((await f.send()).error.status, 'pending');
+  f.answer = i => f.fence(i, f.height, 'confirmed', { decision: { confirmed } });
+  const response = await f.send();
+  assert.equal(response.result.status, 'confirmed');
+  assert.equal(response.result.certificate_final, false);
+  assert.equal(response.result.settled, true);
+  f.open();
+  assert.equal(f.box.forLock(f.id).status, 'confirmed');
+  assert.equal(f.filings.length, 0);
+});
 
 test('fresh tip, last block refusal, signed post-expiry checks and one reveal per lock across restart', async t => {
   const f = await fleetTest(t);
@@ -64,10 +114,46 @@ test('terminal replay after expiry checks validators despite pre-expiry quorum',
   assert(f.filings[0].compact.length > 0);
 });
 
-test('height crossing during direct quorum suppresses the final response', async t => {
-  const f = await fleetTest(t, { cacheMs: 1000 });
-  f.advance = 11;
-  assert.equal((await f.send()).error.certificate_final, false);
+for (const remaining of [2, 3, 4]) {
+  test(`direct quorum forces a fresh height with ${remaining} blocks left`, async t => {
+    const f = await fleetTest(t, { cacheMs: 1000 });
+    f.height = 12 - remaining;
+    f.advance = 11;
+    const response = await f.router.broadcastFastpayMutation({
+      id: 'direct', method: 'owned_apply_v3', params: { cert_json: JSON.stringify(f.cert) },
+    });
+    assert.equal(response.error.certificate_final, false);
+    assert.equal(response.error.status, 'pending');
+    assert(f.statuses >= 2 * f.quorum);
+    await nextTurn();
+  });
+}
+
+test('a cached final receipt is withheld if the next height read crosses the cutoff', async t => {
+  const f = await fleetTest(t, { cacheMs: 1000, wal: false });
+  f.height = 8;
+  const request = { id: 'replay', method: 'owned_apply_v3', params: { cert_json: JSON.stringify(f.cert) } };
+  assert.equal((await f.router.broadcastFastpayMutation(request)).result.certificate_final, true);
+  f.height = 11;
+  assert.equal((await f.router.broadcastFastpayMutation(request)).error.status, 'pending');
+  assert.equal(f.applies, f.quorum);
+});
+
+test('a sixth validator 60 ms behind the height quorum completes delivery when one seat refuses', async t => {
+  const f = await fleetTest(t, { size: 6 });
+  Object.assign(f, { converged: true, slowStatus: 0, accepts: 4 });
+  const response = await f.send();
+  assert.equal(response.result.certificate_final, true);
+  assert.equal(f.applies, 6);
+  assert.deepEqual(response.result.apply_acknowledgements.map(a => a.validator_id), ['v0', 'v1', 'v2', 'v3', 'v4']);
+  await nextTurn();
+});
+
+test('a late status on another tip never receives the certificate', async t => {
+  const f = await fleetTest(t, { size: 6 });
+  Object.assign(f, { slowStatus: 0, accepts: 4 });
+  await assert.rejects(f.send(), /4\/5 signed/);
+  assert.equal(f.applies, 5);
 });
 
 for (const stored of [false, true]) {
@@ -137,6 +223,34 @@ test('redemption at close files a full certificate, retries only a new block aft
   assert.equal(f.filings.length, 2);
   assert.equal(f.box.expired().length, 0);
 });
+
+for (const revealed of [false, true]) {
+  test(`missing redemption height bounds post-close submissions across restart, revealed = ${revealed}`, async t => {
+    const f = await fleetTest(t);
+    if (revealed) {
+      f.height = 13;
+      assert.equal((await f.send()).error.status, 'revealed');
+      f.filings.length = 0;
+    }
+    Object.assign(f, { compact: null, redemption: undefined, refuse: 'rpc_finality_submit_failed' });
+    for (const height of [21, 22, 23, 24, 38]) {
+      f.height = height;
+      assert.equal((await f.send()).error.status, 'failed');
+      f.open();
+    }
+    assert.equal(f.filings.length, 3);
+    assert.equal(f.box.pending().length, 1, 'keep checking for a signed decision through the margin');
+    f.height = 39;
+    const status = revealed ? 'retired' : 'expired';
+    assert.equal((await f.send()).error.status, status);
+    f.open();
+    assert.equal(f.box.pending().length, 0);
+    assert.equal(f.box.forLock(f.id).status, status);
+    f.height = 50;
+    assert.equal((await f.send()).error.status, status);
+    assert.equal(f.filings.length, 3);
+  });
+}
 
 test('unwrap admission requires acceptance, valid signatures and bounded policy', async t => {
   const f = await fleetTest(t, { unwrap: true });
@@ -288,7 +402,7 @@ test('a hanging filing does not starve the next expired lock in the same timer p
   }
 });
 
-test('the timer retires only untracked legacy completions for an unknown historical epoch', async t => {
+test('the timer archives untracked legacy completions for an unknown historical epoch', async t => {
   const f = await fleetTest(t, { wal: false });
   f.converged = true;
   await f.send();
@@ -310,6 +424,13 @@ test('the timer retires only untracked legacy completions for an unknown histori
   }
   f.open();
   assert.equal(f.box.completed().length, 0);
+  const [archived] = f.box.archived();
+  assert.equal(archived.status, 'retired');
+  assert.equal(archived.reason, 'unknown_epoch');
+  assert.equal(archived.tip_height, '15');
+  assert.deepEqual(archived.request, legacy.request);
+  assert.deepEqual(archived.terminal_result, legacy.terminal_result);
+  assert.deepEqual(archived.apply_acknowledgements, legacy.apply_acknowledgements);
   assert.equal(f.filings.length, 0);
 });
 

@@ -57,6 +57,9 @@ const be = (n, width) => integer(n, width).reverse();
 const commitText = value => Buffer.concat([be(Buffer.byteLength(value)), Buffer.from(value)]);
 
 function validFenceCommittee(group) {
+  if (!group || !Array.isArray(group.validators) || !group.validators.length
+      || group.quorum !== Math.floor(2 * group.validators.length / 3) + 1
+      || new Set(group.validators.map(v => v.public_key_hex)).size !== group.validators.length) return false;
   const v2 = group.schema === 'postfiat-fastpay-recovery-committee-v2';
   if ((!v2 && group.schema !== 'postfiat-fastpay-recovery-committee-v1')
       || !group.chain_id || group.valid_from_height <= 0
@@ -71,6 +74,7 @@ function validFenceCommittee(group) {
     const id = Buffer.from(v.validator_id);
     const root = v.public_key_hex.length === 2592 * 2;
     if (id.length > 255 || Buffer.compare(previous, id) >= 0 || (root && !v2)
+        || (!root && v.public_key_hex.length !== 1952 * 2)
         || v.algorithm_id !== (root ? 'ML-DSA-87' : 'ML-DSA-65')) return false;
     previous = id;
     parts.push(commitText(v.validator_id), commitText(v.algorithm_id), commitText(v.public_key_hex));
@@ -191,26 +195,34 @@ async function verifyCertificate(cert, committee, unwrap) {
 function transferProof(dsa, keys, { certificateDigest, orderDigest, recovery: r, domain: d }) {
   return {
     certificateDigest, orderDigest,
-    validFence(s, operation, tip) {
+    validFence(s, operation, tip, active) {
       try {
         checkFields(s, fenceFields);
         if (Object.keys(s).length !== fenceFields.length || s.schema !== 'postfiat-fastpay-fence-status-v2'
             || s.chain_id !== d.chain_id || s.genesis_hash !== d.genesis_hash || s.protocol_version !== d.protocol_version
-            || s.committee_epoch !== r.committee_epoch || s.registry_root !== d.registry_id
             || s.lock_id !== r.lock_id || s.observed_height < tip) return false;
+        let key;
         if (s.decision === null) {
-          if (s.operation !== null || s.fence_digest !== null || s.anchored_at_or_before_height !== null) return false;
+          // The node signs absence with the committee active at observation.
+          if (!active || s.committee_epoch !== active.committee_epoch || s.registry_root !== active.registry_root
+              || s.chain_id !== active.chain_id || s.genesis_hash !== active.genesis_hash
+              || s.protocol_version !== active.protocol_version
+              || s.observed_height < active.valid_from_height || s.observed_height > active.new_orders_through_height
+              || s.operation !== null || s.fence_digest !== null || s.anchored_at_or_before_height !== null) return false;
+          key = active.validators.find(v => v.validator_id === s.validator_id)?.public_key_hex;
         } else {
-          if (s.operation !== operation || !hash(s.fence_digest)
+          if (s.committee_epoch !== r.committee_epoch || s.registry_root !== d.registry_id
+              || s.operation !== operation || !hash(s.fence_digest)
               || s.anchored_at_or_before_height <= 0 || s.anchored_at_or_before_height > s.observed_height) return false;
+          key = keys.get(s.validator_id);
           if (s.decision !== 'cancelled') {
             checkFields(s.decision, ['confirmed']);
             checkFields(s.decision.confirmed, ['order_digest', 'certificate_digest']);
             if (s.decision.confirmed.order_digest !== orderDigest
-                || s.decision.confirmed.certificate_digest !== certificateDigest) return false;
+                || !hash(s.decision.confirmed.certificate_digest)) return false;
           }
         }
-        return verify(dsa, keys.get(s.validator_id), s.signature_hex, fenceStatusBytes(s), fenceContext);
+        return verify(dsa, key, s.signature_hex, fenceStatusBytes(s), fenceContext);
       } catch { return false; }
     },
     validAck(a) {

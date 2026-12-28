@@ -1210,7 +1210,9 @@ wss } = runtime;
             const { replies } = await throughAgreement(valid, options.heightQuorum, entry =>
                 entry && isFastpayCommitteeMember(options.committee, entry.endpoint.validatorId)
                     ? tipKey(entry.status) : null);
-            return replies;
+            // Keep the outstanding reads for delivery. A slow validator may
+            // still match this tip and supply a needed apply acknowledgement.
+            return { statuses: replies, candidates: valid };
         }
         const settled = await Promise.allSettled(requests);
         return settled.map((result, index) => (
@@ -1233,17 +1235,18 @@ wss } = runtime;
         let state = freshHeights.get(fleet);
         if (state?.key === key) {
             if (state.pending) return state.pending;
-            if (!options.forceRefresh && state.statuses && now - state.started < heightCacheMs) return state.statuses;
+            if (!options.forceRefresh && state.result && now - state.started < heightCacheMs) return state.result;
         }
         state = { key, started: now };
         freshHeights.set(fleet, state);
         state.pending = collectFleetStatuses(fleet, { ...options, committee, heightQuorum: required })
-            .then(statuses => {
+            .then(result => {
+                const { statuses } = result;
                 const group = statuses.length ? convergedFleetGroup(statuses, committee.members) : [];
                 if (group.filter(s => isFastpayCommitteeMember(committee, s.endpoint.validatorId)).length >= required) {
-                    state.statuses = statuses;
+                    state.result = result;
                 }
-                return statuses;
+                return result;
             }).finally(() => { state.pending = null; });
         return state.pending;
     }
@@ -1335,6 +1338,7 @@ wss } = runtime;
                 [id, byId.get(id).public_key_hex, byId.get(id).algorithm_id])]);
         return {
             source: 'fastpay_recovery_committee',
+            active: result.active,
             roster: committee,
             policy: result.policy,
             committee_epoch: epoch,
@@ -2063,13 +2067,13 @@ wss } = runtime;
                 const lookup = options.committee || (options.collectStatuses && !options.resolveCommittee
                     ? fleetFallbackCommittee(fleet)
                     : resolveCommittee(fleet, { ...refresh, epoch: committeeEpoch }));
-                let committee, statuses;
+                let committee, statuses, candidates;
                 if (options.freshHeight && !options.collectStatuses) {
                     committee = await lookup;
-                    statuses = await collectFreshHeight(fleet,
+                    ({ statuses, candidates } = await collectFreshHeight(fleet,
                         explicitRequiredCount ? fleetFallbackCommittee(fleet) : committee,
                         explicitRequiredCount ?? committee.quorum,
-                        { ...refresh, forceRefresh: refresh.forceRefresh || options.forceHeightRefresh });
+                        { ...refresh, forceRefresh: refresh.forceRefresh || options.forceHeightRefresh }));
                 } else {
                     [committee, statuses] = await Promise.all([
                         lookup,
@@ -2086,8 +2090,14 @@ wss } = runtime;
                     ? majority.length
                     : committeeConvergedCount;
                 if (convergedForQuorum >= requiredCount) {
+                    const tip = tipKey(majority[0].status);
+                    const delivery = candidates ? candidates.map(read => read.then(
+                        entry => entry && tipKey(entry.status) === tip ? entry : null,
+                        () => null,
+                    )) : majority;
                     return {
                         majority,
+                        delivery,
                         committee,
                         committee_converged_count: committeeConvergedCount,
                         quorum,
@@ -3224,7 +3234,7 @@ wss } = runtime;
         }
     }
 
-    function launchFastpayCertificateReplication(record, majority, quorum, committee = null, proof = null) {
+    function launchFastpayCertificateReplication(record, delivery, quorum, committee = null, proof = null) {
         const existing = fastpayCertificateReplicationInFlight.get(record.certificate_id);
         if (existing) return existing;
 
@@ -3309,8 +3319,9 @@ wss } = runtime;
             }
             fastpayCertificateOutbox.enqueue(record);
         };
-        const targets = majority.filter(entry => !alreadyApplied.has(entry.endpoint.validatorId));
-        const tasks = targets.map(async (entry) => {
+        const tasks = delivery.map(async candidate => {
+            const entry = await candidate;
+            if (!entry || alreadyApplied.has(entry.endpoint.validatorId)) return;
             const started = Date.now();
             const validatorId = entry.endpoint.validatorId;
             try {
@@ -3545,15 +3556,37 @@ wss } = runtime;
                 record.verified_transfer = true;
             }
         }
-        const active = requestedEarly && !pending && !replayedTerminal && window
-            ? await resolveFastpayCommittee(RPC_FLEET) : null;
-        const { majority, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
-            RPC_FLEET, { committeeEpoch, committee: roster, freshHeight: Boolean(window || requestedEarly) },
-        );
-        const tip = blockHeight(majority[0].status.block_height);
+        const checkEarly = window && requestedEarly && !pending && !replayedTerminal;
+        // A historical roster can have too few seats left in today's fleet
+        // even to read a height. Its keys and quorum still bind the certificate.
+        const useActive = roster && (recovering || pending?.reveal || roster.active === false
+            || RPC_FLEET.filter(e => roster.members.has(e.validatorId)).length < roster.quorum);
+        let active = useActive || checkEarly
+            ? await resolveFastpayCommittee(RPC_FLEET, { forceRefresh: Boolean(useActive) }) : null;
+        const route = await waitForFastpayConvergedGroup(RPC_FLEET, {
+            committeeEpoch, committee: useActive ? active : roster, freshHeight: Boolean(window || requestedEarly),
+            forceHeightRefresh: Boolean(window && replayedTerminal && !recovering),
+        });
+        const { delivery, attempts, wait_ms } = route;
+        const committee = roster || route.committee;
+        const { quorum } = committee;
+        let { majority } = route;
+        let tip = blockHeight(majority[0].status.block_height);
         if (window && tip === null) throw Error('Missing FastPay fleet height');
-        if (active && tip + 1n < window.expiry && (!active.roster || active.fingerprint !== roster.fingerprint)) {
+        if (checkEarly && tip + 1n < window.expiry && (!active.roster || active.fingerprint !== roster.fingerprint)) {
             throw Error('Inactive FastPay committee');
+        }
+        // A warm epoch lookup may predate a rotation. Get active agreement
+        // before reading the retained lock so concurrent retries see one owner.
+        if (window && tip > window.expiry && !useActive) {
+            active = await resolveFastpayCommittee(RPC_FLEET, { forceRefresh: true });
+            if (active.fingerprint !== committee.fingerprint) {
+                const current = await waitForFastpayConvergedGroup(RPC_FLEET, { committee: active, freshHeight: true });
+                majority = current.majority;
+                const currentTip = blockHeight(majority[0].status.block_height);
+                if (currentTip < tip) return recoveryResponse(request, id, { status: 'pending' });
+                tip = currentTip;
+            }
         }
         const early = requestedEarly && window && window.expiry - tip > earlyMargin && window.expiry - tip >= 2n;
         replayedTerminal = fastpayCertificateOutbox.terminal(record);
@@ -3580,17 +3613,17 @@ wss } = runtime;
                 return response && { ...response, id: request.id };
             }
             // Redemption may activate after a historical order was archived.
-            if (existing?.status === 'expired' && redemptionActive(majority, committee, tip)) {
+            if (existing?.status === 'expired' && tip > window.expiry && redemptionActive(majority, active, tip)) {
                 existing = fastpayCertificateOutbox.enqueue(record, true);
             }
-            if (['confirmed', 'cancelled', 'expired'].includes(existing?.status)) {
+            if (['confirmed', 'cancelled', 'expired', 'retired'].includes(existing?.status)) {
                 return recoveryResponse(request, id, { ...existing.reveal, status: existing.status });
             }
             if (tip + 1n >= window.expiry || existing?.reveal) {
                 const retained = existing || (unwrap ? record : fastpayCertificateOutbox.enqueue(record));
                 if (tip <= window.expiry) return recoveryResponse(request, id, { status: 'pending' });
                 const outcome = await recoverCertificate({
-                    record: retained, certificate, committee, majority, proof, tip, close: window.close,
+                    record: retained, certificate, committee, active, majority, proof, tip, close: window.close,
                 });
                 return recoveryResponse(request, id, outcome);
             }
@@ -3610,7 +3643,7 @@ wss } = runtime;
         if (!replayedTerminal && !joined && !finishingCertificates.has(id)) {
             // One owner constructs the terminal result, including on crash recovery.
             const finish = async () => {
-                const launched = launchFastpayCertificateReplication(durable, majority, quorum, committee, proof);
+                const launched = launchFastpayCertificateReplication(durable, delivery, quorum, committee, proof);
                 return finishFastpayCertificate({ launched, request, certificate, record, quorum, committee,
                     attempts, wait_ms, distinctVotes, timing, fanoutStarted });
             };
@@ -3636,7 +3669,7 @@ wss } = runtime;
             }, null, []);
         }
         if (replayedTerminal) {
-            const launched = launchFastpayCertificateReplication(durable, majority, quorum, committee, proof);
+            const launched = launchFastpayCertificateReplication(durable, delivery, quorum, committee, proof);
             await launched.done;
             return;
         }
@@ -3644,7 +3677,7 @@ wss } = runtime;
         if (window) {
             // A slow quorum can cross the cut-off during fan-out.
             const fresh = await waitForFastpayConvergedGroup(RPC_FLEET, {
-                committee, freshHeight: true, forceHeightRefresh: window.expiry - tip === 2n,
+                committee: route.committee, freshHeight: true, forceHeightRefresh: window.expiry - tip <= 4n,
             });
             const height = blockHeight(fresh.majority[0].status.block_height);
             if (height === null || height + 1n >= window.expiry) {
@@ -3821,15 +3854,16 @@ wss } = runtime;
     const recoveryItems = new Set();
     const recoveryItemMs = runtime.FASTPAY_RECOVERY_ITEM_TIMEOUT_MS ?? 1000;
 
-    async function retryCertificate({ id, delivered }) {
+    async function retryCertificate({ id, delivered, tip }) {
         try {
             const record = delivered ? fastpayCertificateOutbox.deliveredRecord(id)
                 : fastpayCertificateOutbox.pendingRecord(id);
             if (record) await broadcastFastpayCertificate(record.request, true);
         } catch (error) {
             if (delivered && error.code === 'fastpay_recovery_committee_unknown_epoch'
-                && fastpayCertificateOutbox.retireLegacyDelivery(id)) {
-                console.warn(JSON.stringify({ event: 'fastpay_legacy_delivery_retired', certificate_id: id, code: error.code }));
+                && fastpayCertificateOutbox.retireLegacyDelivery(id, tip)) {
+                console.warn(JSON.stringify({ event: 'fastpay_legacy_delivery_retired', certificate_id: id,
+                    code: error.code, tip_height: String(tip), archived: true }));
                 return;
             }
             throw error;
@@ -3845,12 +3879,13 @@ wss } = runtime;
             // the effect. Revisit these cached answers once the order expires.
             const delivered = fastpayCertificateOutbox.deliveredWindows();
             if (delivered.length) {
-                const statuses = await collectFreshHeight(RPC_FLEET, fleetFallbackCommittee(RPC_FLEET),
+                const { statuses } = await collectFreshHeight(RPC_FLEET, fleetFallbackCommittee(RPC_FLEET),
                     Math.floor(RPC_FLEET.length / 2) + 1, {});
-                const heights = statuses.map(s => blockHeight(s.status.block_height));
+                const heights = statuses.map(s => blockHeight(s.status.block_height)).sort((a, b) => Number(b - a));
+                const tip = heights[Math.floor(RPC_FLEET.length / 2)];
                 for (const item of delivered) {
-                    if (item.expiry !== null && heights.filter(h => h > item.expiry).length > RPC_FLEET.length / 2) {
-                        pending.push(item);
+                    if (item.expiry !== null && tip > item.expiry) {
+                        pending.push({ ...item, tip });
                     }
                 }
             }
@@ -3922,6 +3957,7 @@ wss } = runtime;
             ? timedRecovery(request.method, parseJsonWithBigInts(request.params.cert_json)) : null;
         const {
             majority,
+            delivery,
             committee,
             quorum,
             required_count,
@@ -3946,6 +3982,7 @@ wss } = runtime;
 
         return new Promise((resolve) => {
             const results = [];
+            let converged = majority.length;
             let settled = 0;
             let resolved = false;
 
@@ -3988,7 +4025,7 @@ wss } = runtime;
                         schema: 'postfiat-fastpay-broadcast-result-v1',
                         method: request.method,
                         applied_count: applied.length,
-                        converged_count: majority.length,
+                        converged_count: converged,
                         fleet_count: RPC_FLEET.length,
                         quorum,
                         committee_epoch: committee.committee_epoch,
@@ -4000,7 +4037,7 @@ wss } = runtime;
                         primary_validator: primary.validatorId,
                         primary_required: FASTPAY_REQUIRE_PRIMARY_SUCCESS,
                         primary_succeeded: primarySucceeded(),
-                        pending_count: majority.length - settled,
+                        pending_count: delivery.length - settled,
                         object_id: normalized.params.object_id || null,
                         created_objects: Array.isArray(structured?.created_objects)
                             ? structured.created_objects
@@ -4057,7 +4094,7 @@ wss } = runtime;
                     // If we resolved early at quorum while remaining validators were still
                     // replicating, notify once all remaining validators settle so lagging
                     // replicas/reads cannot leave subscribers stale until their next interval.
-                    if (resolvedSuccess && resolvedPendingCount > 0 && settled === majority.length) {
+                    if (resolvedSuccess && resolvedPendingCount > 0 && settled === delivery.length) {
                         resolvedPendingCount = 0;
                         notifyWalletSubscribersForOwnedApply({
                             method: request.method,
@@ -4075,7 +4112,7 @@ wss } = runtime;
                     resolveSuccess();
                     return;
                 }
-                if (settled === majority.length) {
+                if (settled === delivery.length) {
                     resolved = true;
                     const ok = quorumSuccesses().length >= required_count
                         && (!FASTPAY_REQUIRE_PRIMARY_SUCCESS || primarySucceeded());
@@ -4095,7 +4132,14 @@ wss } = runtime;
                 }
             };
 
-            for (const entry of majority) {
+            delivery.forEach(async candidate => {
+                const entry = await candidate;
+                if (!entry) {
+                    settled += 1;
+                    maybeResolve();
+                    return;
+                }
+                if (!majority.includes(entry)) converged++;
                 const started = Date.now();
                 const outbound = (request.method === 'owned_apply_v3'
                     || request.method === 'owned_unwrap_apply_v3')
@@ -4139,7 +4183,7 @@ wss } = runtime;
                         settled += 1;
                         maybeResolve();
                     });
-            }
+            });
         });
     }
 

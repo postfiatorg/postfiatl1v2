@@ -10,7 +10,7 @@ const { FastpayCertificateOutbox, MAX_OUTBOX_BYTES } = require('./fastpay-certif
 function prepareRollback(file) {
   if (!file || !fs.statSync(file).isFile()) throw Error('Expected an existing FastPay outbox file');
   const backup = file + '.pre-rollback';
-  const box = new FastpayCertificateOutbox(file, { wal: true });
+  const box = new FastpayCertificateOutbox(file, { wal: true, requireWitnesses: true });
   try {
     // Main reads only pending and completed records. Expand these in full,
     // refusing rollback if they exceed the old writer's admission limit.
