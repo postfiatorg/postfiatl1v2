@@ -941,6 +941,7 @@ const FASTPAY_CERTIFICATE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_CERTIFICATE
 const FASTPAY_CERTIFICATE_OUTBOX_PATH = process.env.FASTPAY_CERTIFICATE_OUTBOX_PATH
     || path.join(os.homedir(), '.postfiat', 'wallet-proxy', 'fastpay-certificate-outbox.json');
 const fastpayCertificateOutbox = new FastpayCertificateOutbox(FASTPAY_CERTIFICATE_OUTBOX_PATH, {
+    fleetSize: RPC_FLEET.length,
     wal: parseBooleanEnv('FASTPAY_OUTBOX_WAL_ENABLED', false),
 });
 function closeFastpayCertificateOutbox() {

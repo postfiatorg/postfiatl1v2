@@ -201,7 +201,9 @@ function createRecovery({ box, request, submit, fleet, refreshHeight }) {
     // If the refresh itself crosses close, check status and refresh once more.
     let majority, status;
     do {
-      if (tip + 1n >= close || previous.status === 'submitted' || previous.status === 'submitting') {
+      // A lost finality reply can leave a committed reveal recorded as failed.
+      if (tip + 1n >= close || previous.status === 'submitted' || previous.status === 'submitting'
+          || (previous.action === 'reveal' && previous.attempted)) {
         status = await recoveryStatus(ctx);
         if (status === 'cancelled' || status === 'confirmed') return pending;
       }

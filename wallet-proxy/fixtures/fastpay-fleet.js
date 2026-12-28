@@ -25,14 +25,17 @@ module.exports = async function fleetTest(t, options = {}) {
   };
   state.open = () => {
     stop();
-    state.box = new FastpayCertificateOutbox(file, { wal: options.wal ?? true, expireMarginBlocks: 16 });
+    state.box = new FastpayCertificateOutbox(file, { wal: options.wal ?? true, expireMarginBlocks: 16,
+      fleetSize: fleet.length });
     state.router = create({
       crypto, fs, net, FASTPAY_CERTIFY_ENABLED: true, FASTPAY_CERTIFICATE_FINALITY_ENABLED: true,
       fastpayCertificateOutbox: state.box, RPC_FLEET: fleet, RPC_FLEET_CONFIGURED: true,
-      TCP_TIMEOUT_MS: options.tcpTimeoutMs ?? 2500, FASTPAY_ROUTE_TIMEOUT_MS: 1000, FASTPAY_CERTIFICATE_RETRY_MS: 60_000,
+      ENABLE_UPSTREAM_KEEPALIVE: options.keepAlive,
+      TCP_TIMEOUT_MS: options.tcpTimeoutMs ?? 2500, FASTPAY_ROUTE_TIMEOUT_MS: 1000,
+      FASTPAY_CERTIFICATE_RETRY_MS: options.retryMs ?? 60_000,
       FASTPAY_FLEET_STATUS_CACHE_MS: 10000, FINALITY_METHODS: new Set(),
       // Tests advance simulated blocks without waiting a second.
-      FASTPAY_FRESH_HEIGHT_CACHE_MS: options.cacheMs ?? 0, FASTPAY_RECOVERY_ITEM_TIMEOUT_MS: 120,
+      FASTPAY_FRESH_HEIGHT_CACHE_MS: options.cacheMs ?? 0, FASTPAY_RECOVERY_ITEM_TIMEOUT_MS: options.itemMs ?? 120,
     });
   };
   t.after(() => {
@@ -48,6 +51,7 @@ module.exports = async function fleetTest(t, options = {}) {
         line += chunk;
         if (!line.includes('\n')) return;
         const { id, method, params } = JSON.parse(line);
+        line = '';
         let result, error;
         if (state.silent === index) {
           held.add(socket);
@@ -93,8 +97,18 @@ module.exports = async function fleetTest(t, options = {}) {
             result = { tx_id, finality: { confirmed: true, receipt: { tx_id, accepted: true, code } } };
           }
         }
-        const respond = () => socket.end(JSON.stringify({ id, ok: !error, result, error }) + '\n');
-        if (method === 'owned_fence_status' && state.delayFence?.(index)) setTimeout(respond, 60);
+        const respond = () => {
+          const reply = JSON.stringify({ id, ok: !error, result, error }) + '\n';
+          if (options.keepAlive) socket.write(reply);
+          else socket.end(reply);
+        };
+        if (method === 'owned_apply_v3' && index === state.holdApply) {
+          held.add(socket);
+          state.releaseApply = respond;
+        } else if (method === 'mempool_submit_fastlane_primary_finality' && state.holdFilings) {
+          held.add(socket);
+          state.holdFilings.push(respond);
+        } else if (method === 'owned_fence_status' && state.delayFence?.(index)) setTimeout(respond, 60);
         else if (method === 'status' && index === state.slowStatus) setTimeout(respond, 60);
         else respond();
       });

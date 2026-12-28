@@ -678,3 +678,160 @@ test('missing compact filing encoder gives a structured warning before any payme
   assert.equal(warnings[0].event, 'fastpay_compact_recovery_encoder_missing');
   assert.deepEqual(warnings[0].missing, ['postfiat_wallet_wasm_bg.wasm']);
 });
+
+async function waitUntil(check, label, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    assert(Date.now() < end, label);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+for (const restart of [false, true]) {
+  test(`timer recovers past a silent apply at expiry + 1, restart = ${restart}`, async t => {
+    const f = await fleetTest(t, { size: 6, tcpTimeoutMs: 30_000, retryMs: 250, itemMs: 5000, cacheMs: 1000 });
+    Object.assign(f, { converged: true, holdFilings: [], holdApply: 4 });
+    if (restart) {
+      // The timer itself owns this retry. Four stored replies cannot finish delivery.
+      f.holdApply = null;
+      f.accepts = 3;
+      await assert.rejects(f.send(), /4\/5 signed/);
+      f.open();
+      f.holdApply = f.accepts = 4;
+    } else {
+      assert.equal((await f.send()).result.certificate_final, true);
+    }
+    f.router.startFastpayCertificateRecovery();
+    await waitUntil(() => f.releaseApply, 'missing pre-expiry delivery');
+    f.height = 12;
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(f.fences, 0);
+    f.height++;
+    await waitUntil(() => f.holdFilings.length, 'timer waited on pre-expiry apply', 2000);
+    assert(f.fences >= f.quorum);
+    const before = f.box.forLock(f.id);
+    assert.equal(before.status, 'submitting');
+    assert.equal(before.reveal.tip_height, '13');
+    f.releaseApply();
+    await waitUntil(() => [...f.held][0].closed, 'late apply did not finish');
+    await nextTurn();
+    assert.deepEqual(f.box.forLock(f.id), before, 'late reply mutated recovery');
+    f.holdFilings[0]();
+    await waitUntil(() => f.box.forLock(f.id).status === 'revealed', 'missing reveal');
+    f.open();
+    assert.equal(f.box.forLock(f.id).status, 'revealed');
+    assert.equal(f.filings.length, 1);
+  });
+}
+
+async function pendingBurst(t, wal) {
+  const { once } = require('node:events');
+  const { Worker } = require('node:worker_threads');
+  const { ml_dsa87 } = await import('@noble/post-quantum/ml-dsa.js');
+  const keys = Array.from({ length: 6 }, () => ml_dsa87.keygen());
+  const f = await fleetTest(t, { size: 6, committeeKeys: keys, wal, keepAlive: true, itemMs: 5000, tcpTimeoutMs: 30_000 });
+  const worker = new Worker(require.resolve('./fixtures/fastpay-load-worker'), {
+    workerData: { keys, cert: f.cert, acks: f.acks },
+  });
+  t.after(() => worker.terminate());
+  Object.assign(f, { height: 11, converged: true, compact: null, holdFilings: [] });
+  const locks = new Set();
+  for (let nonce = 1; nonce <= 40; nonce++) {
+    worker.postMessage(nonce);
+    const [{ cert }] = await once(worker, 'message');
+    assert.equal((await f.send(cert)).error.status, 'pending');
+    locks.add(cert.order.recovery.lock_id);
+  }
+  f.open();
+  assert.equal(locks.size, 40);
+  assert.equal(f.box.pendingWindows().length, 40);
+  return { f, locks };
+}
+
+test('default JSON outbox admits 40 six-seat payments and retains them across restart', async t => {
+  await pendingBurst(t, false);
+});
+
+test('timer files 40 locks in one window while each block holds responses until a batch arrives', async t => {
+  const { f, locks } = await pendingBurst(t, true);
+  f.height = 13;
+  f.router.startFastpayCertificateRecovery();
+  for (let count = 5; count <= locks.size; count += 5) {
+    await waitUntil(() => f.holdFilings.length >= 5, 'serial retries starved the next block');
+    f.height++;
+    for (const reply of f.holdFilings.splice(0, 5)) reply();
+  }
+  await waitUntil(() => f.box.pending().every(r => r.status === 'revealed'), 'missing filings');
+  assert.equal(f.filings.length, 40);
+  assert.deepEqual(new Set(f.filings.map(op => op.certificate.certificate.order.recovery.lock_id)), locks);
+  assert(f.height < f.cert.order.recovery.recovery_closes_at_height);
+});
+
+test('timer reconciles a lost reveal response after restart without filing the same reveal again', async t => {
+  const f = await fleetTest(t, { retryMs: 250 });
+  Object.assign(f, { height: 13, hang: f.id });
+  const interrupted = f.send();
+  await waitUntil(() => f.held.size, 'reveal did not reach validator');
+  for (const socket of f.held) socket.destroy();
+  assert.equal((await interrupted).error.status, 'failed');
+  f.open();
+  Object.assign(f, { height: 14, hang: null, recoveryStatus: 'certificate_revealed' });
+  f.router.startFastpayCertificateRecovery();
+  await waitUntil(() => f.box.forLock(f.id).status === 'revealed', 'missing reveal after restart');
+  assert.equal(f.filings.length, 1, 'refiled a committed reveal');
+  Object.assign(f, { height: 39, decision: 'confirmed' });
+  await waitUntil(() => f.box.forLock(f.id).status === 'confirmed', 'missed signed settlement');
+  f.open();
+  assert.equal(f.box.pendingWindows().length + f.box.deliveredWindows().length, 0);
+  assert.equal(f.box.expired().length, 0);
+  assert.equal(f.filings.length, 1);
+});
+
+test('an unanswered filing releases its lock for a fresh attempt at the next observed tip', async t => {
+  const f = await fleetTest(t, { keepAlive: true, tcpTimeoutMs: 30_000, retryMs: 250, itemMs: 150 });
+  f.height = 11;
+  await f.send();
+  Object.assign(f, { height: 13, hang: f.id });
+  f.router.startFastpayCertificateRecovery();
+  await waitUntil(() => f.held.size, 'first reveal never reached validator');
+  await new Promise(resolve => setTimeout(resolve, 750));
+  assert.equal(f.filings.length, 1);
+  Object.assign(f, { height: 14, hang: null });
+  await waitUntil(() => f.box.forLock(f.id).status === 'revealed', 'still blocked by the first filing', 1800);
+  assert.equal(f.filings.length, 2);
+});
+
+test('a recorded reveal leaves timer capacity free until its first confirmation block', async t => {
+  const f = await fleetTest(t, { retryMs: 250 });
+  Object.assign(f, { height: 13, compact: null });
+  assert.equal((await f.send()).error.status, 'revealed');
+  const fences = f.fences;
+  const statuses = f.statuses;
+  f.router.startFastpayCertificateRecovery();
+  await waitUntil(() => f.statuses > statuses + f.fleet.length, 'timer did not poll for close');
+  assert.equal(f.fences, fences, 'rechecked a reveal before confirmation was possible');
+  Object.assign(f, { height: 21, recoveryStatus: 'certificate_revealed', code: 'fastpay_recovery_confirmed' });
+  await waitUntil(() => f.box.forLock(f.id).status === 'confirmed', 'missed first confirmation block');
+  assert.equal(f.filings.length, 2);
+  assert.equal(f.filings[1].request.submitted_at_height, 22);
+});
+
+test('a stalled batch limits in-flight confirmations and rotates on release', async t => {
+  const f = await fleetTest(t, { keepAlive: true, retryMs: 250, itemMs: 5000, tcpTimeoutMs: 30_000 });
+  Object.assign(f, { height: 13, compact: null, converged: true });
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await f.send((await f.make()).cert)).error.status, 'revealed');
+  }
+  Object.assign(f, { height: 21, recoveryStatus: 'certificate_revealed',
+    code: 'fastpay_recovery_confirmed', holdFilings: [] });
+  f.router.startFastpayCertificateRecovery();
+  await waitUntil(() => f.holdFilings.length >= 4, 'no confirmation batch');
+  await new Promise(resolve => setTimeout(resolve, 550));
+  assert.equal(f.holdFilings.length, 4, 'queued extra height-specific requests behind live confirmations');
+  f.height++;
+  for (const reply of f.holdFilings.splice(0)) reply();
+  await waitUntil(() => f.holdFilings.length === 4, 'tail of confirmation queue starved');
+  for (const reply of f.holdFilings.splice(0)) reply();
+  await waitUntil(() => f.box.archived().length === 8, 'not all locks confirmed');
+  assert.equal(f.filings.length, 16);
+});

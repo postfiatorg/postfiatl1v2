@@ -3493,11 +3493,23 @@ wss } = runtime;
         async submit(id, fastlane_primary_json, majority) {
             // The expected proposer may itself be silent. Use a responder from the fresh tip.
             const proposer = preferredNextProposerEndpoint(RPC_FLEET);
-            const target = majority.find(entry => entry.endpoint === proposer) || majority[0];
+            const preferred = majority.find(entry => entry.endpoint === proposer) || majority[0];
+            // A finality connection stays occupied until a block commits. Fill
+            // spare lanes on this same tip before queuing behind that block.
+            const available = ({ endpoint }) => {
+                const gate = mempoolSubmitGates.get(endpointAddressKey(endpoint));
+                return !gate || (!gate.plainRunning && !gate.waiting.length
+                    && gate.finalityRunning < FINALITY_CONNECTIONS_PER_VALIDATOR);
+            };
+            const target = available(preferred) ? preferred : majority.find(available);
+            if (!target) throw upstreamBusyError('FastPay recovery finality lanes occupied');
+            // A height-specific filing can be stale long before the ordinary
+            // finality timeout. Release the socket, then reconcile on a fresh tip.
+            const timeout = Math.min(runtime.FINALITY_TCP_TIMEOUT_MS ?? TCP_TIMEOUT_MS, 8 * recoveryItemMs);
             const { line } = await rpcForwardLine({
                 version: 'postfiat-local-rpc-v1', id: `proxy-recovery-${id}`,
                 method: 'mempool_submit_fastlane_primary_finality', params: { fastlane_primary_json },
-            }, runtime.FINALITY_TCP_TIMEOUT_MS ?? TCP_TIMEOUT_MS, FINALITY_UPSTREAM_CHANNEL, target.endpoint);
+            }, timeout, FINALITY_UPSTREAM_CHANNEL, target.endpoint);
             return parseJsonPreservingUnsafeIntegers(line);
         },
     });
@@ -3571,7 +3583,7 @@ wss } = runtime;
             ? await resolveFastpayCommittee(RPC_FLEET, { forceRefresh: Boolean(useActive) }) : null;
         const route = await waitForFastpayConvergedGroup(RPC_FLEET, {
             committeeEpoch, committee: useActive ? active : roster, freshHeight: Boolean(window || requestedEarly),
-            forceHeightRefresh: Boolean(window && replayedTerminal && !recovering),
+            forceHeightRefresh: Boolean(window && (recovering || replayedTerminal)),
         });
         const { delivery, attempts, wait_ms } = route;
         const committee = roster || route.committee;
@@ -3677,9 +3689,12 @@ wss } = runtime;
         }
         if (replayedTerminal) {
             const launched = launchFastpayCertificateReplication(durable, delivery, quorum, committee, proof);
-            await launched.done;
+            if (!window) await launched.done;
             return;
         }
+        // Replication and the terminal writer already own pre-expiry delivery.
+        // A timer retry must release its slot even if quorum never arrives.
+        if (recovering && window) return;
         const result = await (joined || finishingCertificates.get(id));
         if (window) {
             // A slow quorum can cross the cut-off during fan-out.
@@ -3860,11 +3875,12 @@ wss } = runtime;
     let fastpayCertificateRecoveryTimer = null;
     const recoveryItems = new Set();
     const recoveryItemMs = runtime.FASTPAY_RECOVERY_ITEM_TIMEOUT_MS ?? 1000;
+    const recoveryWorkers = 12;
 
     async function retryCertificate({ id, delivered, tip }) {
         try {
-            const record = delivered ? fastpayCertificateOutbox.deliveredRecord(id)
-                : fastpayCertificateOutbox.pendingRecord(id);
+            const record = fastpayCertificateOutbox.pendingRecord(id)
+                || (tip !== undefined && fastpayCertificateOutbox.deliveredRecord(id));
             if (record) await broadcastFastpayCertificate(record.request, true);
         } catch (error) {
             if (delivered && error.code === 'fastpay_recovery_committee_unknown_epoch'
@@ -3880,40 +3896,62 @@ wss } = runtime;
     function startFastpayCertificateRecovery() {
         if (!FASTPAY_CERTIFICATE_FINALITY_ENABLED || fastpayCertificateRecoveryTimer) return null;
         let running = false;
+        let confirming = 0, nextConfirmation = 0;
         const recover = async () => {
-            const pending = fastpayCertificateOutbox.pendingWindows();
+            const pending = [], deferred = fastpayCertificateOutbox.deliveredWindows();
+            for (const item of fastpayCertificateOutbox.pendingWindows()) {
+                if (item.awaitingClose || fastpayCertificateReplicationInFlight.has(item.id) || finishingCertificates.has(item.id)) {
+                    if (item.expiry !== null) deferred.push(item);
+                } else pending.push(item);
+            }
             // Delivery to every validator can finish before any block carries
             // the effect. Revisit these cached answers once the order expires.
-            const delivered = fastpayCertificateOutbox.deliveredWindows();
-            if (delivered.length) {
+            if (deferred.length) {
                 const { statuses } = await collectFreshHeight(RPC_FLEET, fleetFallbackCommittee(RPC_FLEET),
-                    Math.floor(RPC_FLEET.length / 2) + 1, {});
+                    Math.floor(RPC_FLEET.length / 2) + 1, { forceRefresh: true });
                 const heights = statuses.map(s => blockHeight(s.status.block_height)).sort((a, b) => Number(b - a));
                 const tip = heights[Math.floor(RPC_FLEET.length / 2)];
-                for (const item of delivered) {
-                    if (item.expiry !== null && tip > item.expiry) {
-                        pending.push({ ...item, tip });
-                    }
+                const confirmations = [];
+                for (const item of deferred) {
+                    // A committed reveal needs no additional work before its
+                    // first possible decision block. Leave those slots to unfiled locks.
+                    if (item.expiry === null || !(tip > item.expiry) || recoveryItems.has(item.id)) continue;
+                    if (!item.awaitingClose) pending.push({ ...item, tip });
+                    else if (tip + 1n >= item.close) confirmations.push(item);
+                }
+                // Decisions target one block. Bound even calls that outlive their
+                // worker, and rotate the batch so a stale height cannot pin the head.
+                const slots = Math.min(4, FINALITY_CONNECTIONS_PER_VALIDATOR) - confirming;
+                for (let i = 0; i < Math.min(slots, confirmations.length); i++) {
+                    pending.push(confirmations[nextConfirmation++ % confirmations.length]);
                 }
             }
             pending.sort(({ close: left }, { close: right }) => {
                 if (left === right) return 0;
                 return left !== null && (right === null || left < right) ? -1 : 1;
             });
-            for (const item of pending) {
-                if (upstreamStopped) return;
-                const { id } = item;
-                if (fastpayCertificateReplicationInFlight.has(id) || finishingCertificates.has(id) || recoveryItems.has(id)) continue;
-                // Bound the wait, not the lifetime of a submission already on
-                // the wire. Keep its single owner until the RPC actually ends.
-                recoveryItems.add(id);
-                const work = retryCertificate(item)
-                    .catch(error => console.error(`FastPay certificate recovery deferred: ${error.message || error}`))
-                    .finally(() => recoveryItems.delete(id));
-                let timer;
-                await Promise.race([work, new Promise(resolve => { timer = setTimeout(resolve, recoveryItemMs); })]);
-                clearTimeout(timer);
+            // Keep several filings in the same block. A slow RPC yields its
+            // worker but keeps its certificate until the actual call finishes.
+            const queue = pending.values();
+            async function worker() {
+                for (const item of queue) {
+                    if (upstreamStopped) return;
+                    const { id } = item;
+                    if (recoveryItems.has(id)) continue;
+                    recoveryItems.add(id);
+                    if (item.awaitingClose) confirming++;
+                    const work = retryCertificate(item)
+                        .catch(error => console.error(`FastPay certificate recovery deferred: ${error.message || error}`))
+                        .finally(() => {
+                            recoveryItems.delete(id);
+                            if (item.awaitingClose) confirming--;
+                        });
+                    let timer;
+                    await Promise.race([work, new Promise(resolve => { timer = setTimeout(resolve, recoveryItemMs); })]);
+                    clearTimeout(timer);
+                }
             }
+            await Promise.all(Array.from({ length: Math.min(recoveryWorkers, pending.length) }, worker));
         };
         const tick = () => {
             if (running) return;
