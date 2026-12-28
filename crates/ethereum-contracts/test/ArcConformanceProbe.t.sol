@@ -4,6 +4,8 @@ pragma solidity ^0.8.24;
 import {ArcConformanceProbe} from "../src/ArcConformanceProbe.sol";
 
 contract ArcConformanceProbeTest {
+    error Sha256BoundaryDigestMismatch(uint256 length, bytes32 expected, bytes32 actual);
+
     ArcConformanceProbe private probe;
 
     bytes32 private constant TWO_G_X = 0x030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd3;
@@ -20,6 +22,27 @@ contract ArcConformanceProbeTest {
             digest == 0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad,
             "SHA-256 known vector mismatch"
         );
+    }
+
+    function testSha256BoundaryVectors() public view {
+        // Python hashlib.sha256(bytes(range(length))).hexdigest()
+        _assertSha256(1, 0x6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d);
+        // The padding marker and length fit at 55 bytes but need another block at 56.
+        _assertSha256(55, 0x463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59);
+        _assertSha256(56, 0xda2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562);
+        // Exercise the data block boundary on both sides and at exactly 64 bytes.
+        _assertSha256(63, 0x29af2686fd53374a36b0846694cc342177e428d1647515f078784d69cdb9e488);
+        _assertSha256(64, 0xfdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108);
+        _assertSha256(65, 0x4bfd2c8b6f1eec7a2afeb48b934ee4b2694182027e6d0fc075074f2fabb31781);
+    }
+
+    function _assertSha256(uint256 length, bytes32 expected) private view {
+        bytes memory input = new bytes(length);
+        for (uint256 i = 0; i < length; ++i) {
+            input[i] = bytes1(uint8(i));
+        }
+        (bytes32 digest,) = probe.sha256Probe(input);
+        if (digest != expected) revert Sha256BoundaryDigestMismatch(length, expected, digest);
     }
 
     function testBn254AddAndMulKnownVector() public view {
