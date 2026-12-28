@@ -178,7 +178,7 @@ The life of a coin key has six steps, (a) to (f).
 
 1. On weak support for ALLOW(d, p, g), a validator supports the amendment "add p for d". It sends ECHO for it without an INIT, for the lowest slot that it has not ratified. If another amendment wins that slot, it does the same for the next one.
 2. It does this only as long as d has no key on the list, d has had exactly g keys on it so far, and p has never been on it, for any dealer. The ratified slots decide this, so everybody decides alike.
-3. Once "add p for d" has become a valid value in some slot (COB-14), it is **pending** until some slot ratifies it or step 2 rules it out. While anything is pending, the validator supports all pending keys and nothing else.
+3. Once "add p for d" has become a valid value in some slot k (COB-14), it is **pending** as long as d has no key on the list, p has never been on it, and d has had as many keys on it as before slot k. Whether slot k itself was won by another amendment does not matter. While anything is pending, the validator supports all pending keys and nothing else.
 
 *Why:* step 3 is the paper's rule against censorship (end of appendix A). An honest dealer deals one key at a time, and nobody else can deal that key without its secret. So step 2 never rules it out before it is added. A liar can deal several keys at once. As soon as one of them is on the list, the others are void. So each dealer holds up other changes until one slot has ratified a key for it, and not again before operators have removed that key. The number g makes old ALLOWs worthless: their holders may have left long ago. And a removed key never comes back, even if it was stolen.
 
@@ -266,7 +266,7 @@ Without a decision by the operator, the answer is no. A later yes is possible, a
 3. On weak support for ACCEPT(A, k, T), it sends the same message, if it has not done so.
 4. On strong support for ACCEPT(A, k, T), the pair (A, T) becomes a valid value of slot k. The validator removes all pairs of slot k from P and adds no more of them.
 
-Steps 2 to 4 stay active for a slot until the validator has ratified it, has sent ACCEPT for the ratified amendment and time, **and** a final block lists the amendment.
+Steps 2 to 4 stay active for a slot until the validator has ratified it, has sent ACCEPT for the ratified amendment and time, **and** a final block lists the amendment. For an amendment that adds a coin key, steps 3 and 4 stay active longer, and its ACCEPTs are kept, until some slot has ratified the key or it can no longer be pending (COB-9 (c)). *Why:* otherwise a late validator might never learn that the key is pending. It would then support other things than the rest, and one silent liar could stop everything.
 
 *No T is left out, and none is used twice.* T is always the next multiple after the last one on disk. After a pause, a restart or a jump of the clock, the validator sends a CHECK for each T it has skipped, in rising order, with P as it is now. Times that a final block already covers (Z in COB-17) may be left out. If the clock was set back, the validator sends no CHECK until the clock has passed the last T on disk.
 
@@ -312,7 +312,7 @@ W and D are fixed at the start:
 1. **After a pause,** a validator whose disk is intact loads its messages, asks for what it has missed (COB-5), sends the CHECKs it has skipped (COB-14), and continues.
 2. **What to keep for ever:** the **proof** of each slot. It consists of the signed messages that made the validator ratify (A, T): ACCEPT(A, k, T), the FINISH messages of the questions 0 to r, and FINISH((A, T), r), where r is the round that decided. In a strongly connected network, every healthy validator that ratifies and keeps working also signs all these messages itself in the end.
 3. **A new or slow validator** reads the blocks and asks those it listens to for the proofs. It checks them with the rules and its **own** view, as if they were late messages, and so ratifies slot after slot. On the way it sends the ACCEPT and FINISH messages that the rules ask for, even for slots that a final block already lists. So later newcomers can get the proofs from it too. The signatures of the blocks are not enough. If it ratifies an amendment with T ≤ Z that the blocks do not list, or the blocks list one that it cannot ratify, it does not vote and reports it. Its first CHECK is for the first T after the last final Z.
-4. **What can go.** The other messages of slot k once a final block lists its amendment, and the CHECKs for T once a final block names a Z ≥ T.
+4. **What can go.** The other messages of slot k once a final block lists its amendment, except the ACCEPTs for coin keys that COB-14 keeps, and the CHECKs for T once a final block names a Z ≥ T.
 5. **Replay.** Whoever replays the blocks from the start gets the same validators, rules and settings at every height.
 6. **After losing its disk,** a validator must not continue under its old ID, because it might contradict itself. It comes back with a new Cobalt key and so with a new ID, which others add to their views.
 
@@ -460,7 +460,7 @@ All rules together, with six validators and one liar: `Example.all_ratify`, `all
 | 26 GET-KEY | COB-5 | ID of a validator (32) |
 | 27 KEY | COB-5 | Cobalt public key (2,592). The receiver compares its digest with the ID |
 
-Types 4, 14 and 17 to 27 have slot 0. The answer to type 24 is the stored messages of types 1 to 16 as they were signed: those from the first slot on (for old slots the proofs of COB-19), the CHECKs from T on, and every ALLOW. Each is sent on its own, framed like any other message. There is no end mark: a receiver that still misses something asks again after 10 seconds (COB-5). Types 17 to 19 carry secrets. Only their own sender sends them, to one member each, over an encrypted connection. C holds the coefficients of f times the base point of the group G2 of BLS12-381. Keys are points in G2, signatures points in G1. A receiver refuses a point that is not in the group of prime order, and a public key that is the neutral element.
+Types 4, 14 and 17 to 27 have slot 0. The answer to type 24 is the stored messages of types 1 to 16 as they were signed: those from the first slot on (for old slots the proofs of COB-19), the ACCEPTs for coin keys of any slot that are still kept (COB-14), the CHECKs from T on, and every ALLOW. Each is sent on its own, framed like any other message. There is no end mark: a receiver that still misses something asks again after 10 seconds (COB-5). Types 17 to 19 carry secrets. Only their own sender sends them, to one member each, over an encrypted connection. C holds the coefficients of f times the base point of the group G2 of BLS12-381. Keys are points in G2, signatures points in G1. A receiver refuses a point that is not in the group of prime order, and a public key that is the neutral element.
 
 **Sharing.** The place i of a member is its position by rising ID, starting with 1. Place 0 is the secret and is refused. With n < 3t + 1 nothing is dealt. A validator that has only such subsets has no coin key and vouches for none. It still uses the finished coins of others.
 
