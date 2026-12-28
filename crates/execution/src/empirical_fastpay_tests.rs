@@ -19,6 +19,7 @@ fn empirical_fee_fastpay() {
         committee_epoch: 7,
         policy: &policy,
         quorum: 5,
+        strict_votes: false,
         profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
     };
     let mut order = n.order(&n.bob, 1, 100, 110, 120);
@@ -134,6 +135,7 @@ fn measure_compact_committee(validators: u32, quorum: usize) {
         committee_epoch: 7,
         policy: &policy,
         quorum,
+        strict_votes: false,
         profile_rules: rules,
     };
     let alice = party(11).0;

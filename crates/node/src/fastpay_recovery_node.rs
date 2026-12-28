@@ -292,6 +292,8 @@ struct FastPayLedgerSnapshotSidecarV1<L = LedgerState> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fastpay_fee_v1_activation_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    fastpay_strict_votes_v1_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fee_schedule_v1_activation_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fee_schedule_v2_activation_height: Option<u64>,
@@ -334,6 +336,8 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
         ledger,
         genesis: genesis.clone(),
         fastpay_fee_v1_activation_height: governance.fastpay_fee_v1_activation_height(),
+        fastpay_strict_votes_v1_activation_height: governance
+            .fastpay_strict_votes_v1_activation_height(),
         fee_schedule_v2_activation_height: governance.fee_schedule_v2_activation_height(),
         fee_schedule_v1_activation_height: postfiat_types::fee_schedule_v1_activation_height(
             genesis, governance,
@@ -477,6 +481,7 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
             crate::block_replay_wallet::FastPayFenceRules::with_fees(
                 &snapshot.genesis,
                 snapshot.fastpay_fee_v1_activation_height,
+                snapshot.fastpay_strict_votes_v1_activation_height,
                 postfiat_execution::FastPayFeeSchedule {
                     activation: snapshot.fee_schedule_v1_activation_height,
                     corrections: snapshot.fee_schedule_v2_activation_height,
@@ -679,6 +684,7 @@ pub fn prewarm_fastpay_ledger_cache_from_sidecar(data_dir: &std::path::Path) -> 
             crate::block_replay_wallet::FastPayFenceRules::with_fees(
                 &snapshot.genesis,
                 snapshot.fastpay_fee_v1_activation_height,
+                snapshot.fastpay_strict_votes_v1_activation_height,
                 postfiat_execution::FastPayFeeSchedule {
                     activation: snapshot.fee_schedule_v1_activation_height,
                     corrections: snapshot.fee_schedule_v2_activation_height,
@@ -4433,21 +4439,26 @@ fn owned_apply_at_parent(
             &certificate.order.inputs,
         )?;
         let validator_pks = committee.validator_public_keys();
+        let rules = crate::block_replay_wallet::FastPayFenceRules::at(
+            &state.genesis,
+            &store.read_governance()?,
+            next_block_height(height),
+        );
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,
             expected_domain: &domain,
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
-            profile_rules: state
-                .genesis
-                .fastpay_profile_rules_at(next_block_height(height)),
+            strict_votes: rules.strict_votes,
+            profile_rules: rules.profile,
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
             prior_objects_for_fastpay_inputs(&next_ledger, &certificate.order.inputs).ok();
-        postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &store.read_governance()?)
-            .check_transfer(&certificate, next_block_height(height))
+        rules
+            .fees
+            .check_transfer(&certificate, rules.anchor_height)
             .map_err(|error| fastpay_invalid_data(format!("FastPay fee: {error:?}")))?;
         let effect = postfiat_execution::apply_owned_transfer_certificate_v3_with_fee_v1(
             &mut next_ledger,
@@ -4608,15 +4619,19 @@ fn owned_unwrap_apply_at_parent(
             &certificate.order.inputs,
         )?;
         let validator_pks = committee.validator_public_keys();
+        let rules = crate::block_replay_wallet::FastPayFenceRules::at(
+            &state.genesis,
+            &store.read_governance()?,
+            next_block_height(height),
+        );
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,
             expected_domain: &domain,
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
-            profile_rules: state
-                .genesis
-                .fastpay_profile_rules_at(next_block_height(height)),
+            strict_votes: rules.strict_votes,
+            profile_rules: rules.profile,
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
@@ -4625,8 +4640,9 @@ fn owned_unwrap_apply_at_parent(
         let prior_issued_line = next_ledger
             .trustline_for_account_asset(&certificate.order.to_address, &certificate.order.asset)
             .cloned();
-        postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &store.read_governance()?)
-            .check_unwrap(&certificate, next_block_height(height))
+        rules
+            .fees
+            .check_unwrap(&certificate, rules.anchor_height)
             .map_err(|error| fastpay_invalid_data(format!("FastPay fee: {error:?}")))?;
         let effect = postfiat_execution::apply_owned_unwrap_certificate_v3_with_fee_v1(
             &mut next_ledger,
@@ -6267,16 +6283,19 @@ pub(crate) fn retain_pending_child_for_test(
     let height = fastpay_height(store).unwrap();
     let committee = active_fastpay_recovery_committee(&ledger, height).unwrap();
     let policy = fastpay_recovery_policy(&ledger).unwrap();
+    let rules = crate::block_replay_wallet::FastPayFenceRules::at(
+        &store.read_genesis().unwrap(),
+        &store.read_governance().unwrap(),
+        next_block_height(height),
+    );
     let context = postfiat_execution::FastPayRecoveryVerificationContext {
         validator_public_keys: &committee.validator_public_keys(),
         expected_domain: &committee.certificate_domain(),
         committee_epoch: committee.committee_epoch,
         policy: &policy,
         quorum: committee.quorum,
-        profile_rules: store
-            .read_genesis()
-            .unwrap()
-            .fastpay_profile_rules_at(height + 1),
+        strict_votes: rules.strict_votes,
+        profile_rules: rules.profile,
     };
     postfiat_execution::apply_owned_transfer_certificate_v3(&mut ledger, cert, context, height)
         .unwrap();

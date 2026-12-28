@@ -6270,7 +6270,7 @@ fn build_bridge_batch_proposal(
         &batch,
         execution_validator_registry,
         &fastpay_pre_state_effects,
-        block_height,
+        crate::block_replay_wallet::FastPayFenceRules::at(&genesis, &governance, block_height),
     )?;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &governance, &batch.batch_id, block_height)?;

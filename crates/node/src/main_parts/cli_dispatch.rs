@@ -766,6 +766,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-fastpay-recovery-v2-activation-height"
         | "ratify-fastpay-pruning-v1-activation-height"
         | "ratify-fastpay-redemption-v1-activation-height"
+        | "ratify-fastpay-strict-votes-v1-activation-height"
         | "ratify-escrow-security-v2-activation-height"
         | "ratify-solana-epoch-history-bounds-v1-activation-height"
         | "ratify-navcoin-valuation-scale-v1-activation-height"

@@ -1131,14 +1131,18 @@ fn fastpay_vote_order_forwarded_rebuild_uses_the_requested_effects() -> io::Resu
 }
 
 fn activate_redemption(dir: &Path, keys: &ValidatorKeyFile, close: u64) -> io::Result<()> {
+    schedule_fastpay_rule(dir, keys, GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT, close + 1)
+}
+
+fn schedule_fastpay_rule(dir: &Path, keys: &ValidatorKeyFile, kind: &str, height: u64) -> io::Result<()> {
     let validators = local_validator_ids(6)?;
-    let amendment_file = dir.join("redemption.json");
+    let amendment_file = dir.join("activation.json");
     ratify_governance(RatifyGovernanceOptions {
         data_dir: dir.to_path_buf(),
         validators: validators.clone(),
         support: validators,
-        kind: GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT.into(),
-        value: (close + 1) as u32,
+        kind: kind.into(),
+        value: height as u32,
         activation_height: 0,
         veto_until_height: 0,
         paused: false,
@@ -1159,6 +1163,116 @@ fn activate_redemption(dir: &Path, keys: &ValidatorKeyFile, close: u64) -> io::R
         certificate_file: None,
     })?;
     assert!(receipts[0].accepted, "{receipts:?}");
+    Ok(())
+}
+
+// Exercise the same signed, historical text chain in both node builds.
+fn strict_votes_fixture(offset: u64) -> io::Result<(Fixture, u64)> {
+    let f = legacy_fixture(true, 500)?;
+    let h = f.store.read_chain_tip()?.height + offset;
+    assert_eq!(f.store.read_governance()?.fastpay_strict_votes_v1_activation_height(), None);
+    let keys = read_validator_key_file(&f.dir.join(VALIDATOR_KEYS_FILE))?;
+    schedule_fastpay_rule(&f.dir, &keys, GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT, h)?;
+    assert_eq!(f.store.read_governance()?.fastpay_strict_votes_v1_activation_height(), Some(h));
+    Ok((f, h))
+}
+
+fn invalid_sixth_vote(mut cert: OwnedTransferCertificateV3) -> OwnedTransferCertificateV3 {
+    assert_eq!(cert.votes.len(), 5);
+    cert.votes.push(OwnedTransferVote {
+        validator_id: "validator-5".into(),
+        signature_hex: cert.votes[0].signature_hex.clone(),
+    });
+    sorted_votes(cert)
+}
+
+#[test]
+fn fastpay_rejects_an_invalid_sixth_vote_before_persisting_a_fence() -> io::Result<()> {
+    let (f, h) = strict_votes_fixture(2)?;
+    assert_eq!(f.store.read_chain_tip()?.height + 1, h);
+    let before = crate::fastpay_recovery_node::read_fastpay_ledger(&f.store)?;
+    assert!(before.fastpay_version_fences.is_empty());
+    let error = apply(&f.dir, &invalid_sixth_vote(f.reversed.clone())).unwrap_err();
+    assert!(error.to_string().contains("InvalidRecovery"), "{error}");
+    assert_eq!(crate::fastpay_recovery_node::read_fastpay_ledger(&f.store)?, before);
+    apply(&f.dir, &f.reversed)?;
+    assert_eq!(crate::fastpay_recovery_node::read_fastpay_ledger(&f.store)?.fastpay_version_fences.len(), 1);
+
+    let (early, h) = strict_votes_fixture(3)?;
+    assert_eq!(early.store.read_chain_tip()?.height + 1, h - 1);
+    apply(&early.dir, &invalid_sixth_vote(early.reversed))
+}
+
+#[test]
+fn fastpay_strict_votes_replay_across_activation() -> io::Result<()> {
+    let (f, h) = strict_votes_fixture(3)?;
+    let parent = f.store.read_ledger()?;
+    let invalid = invalid_sixth_vote(f.reversed);
+    apply(&f.dir, &invalid)?;
+    apply_block(&f.dir, &transfer_batch(&f.dir, "anchor")?, None, false)?;
+    let blocks = f.store.read_blocks()?;
+    let block = blocks.blocks.last().unwrap();
+    assert_eq!(block.header.height, h - 1);
+    let effect = &block.fastpay_pre_state_effects[0];
+    assert_eq!(effect.certificate, Some(FastPayCertificateV1::Transfer(invalid)));
+    let error = apply(&f.dir, &invalid_sixth_vote(f.other)).unwrap_err();
+    assert!(error.to_string().contains("InvalidRecovery"), "{error}");
+    apply_block(&f.dir, &transfer_batch(&f.dir, "cross")?, None, false)?;
+    assert_eq!(f.store.read_chain_tip()?.height, h);
+    assert!(verify_blocks(NodeOptions { data_dir: f.dir })?.verified);
+
+    // The same pre-activation decision would fail if first anchored at h.
+    let governance = f.store.read_governance()?;
+    let shielded = f.store.read_shielded()?;
+    for height in [h - 1, h, h + 1] {
+        let rules = crate::block_replay_wallet::FastPayFenceRules::at(&f.genesis, &governance, height);
+        let mut ledger = parent.clone();
+        let replay = replay_confirmed_fastpay_fence(&mut ledger, &shielded, effect, rules);
+        if height < h {
+            replay?;
+        } else {
+            let error = replay.unwrap_err();
+            assert!(error.to_string().contains("InvalidRecovery"), "{error}");
+            assert_eq!(ledger, parent);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fastpay_strict_votes_pre_activation_reveal_confirms_and_replays() -> io::Result<()> {
+    use super::fastpay_payment_safety::commit_fastlane_primary_for_test;
+    let (f, h) = strict_votes_fixture(4)?;
+    let cert = invalid_sixth_vote(f.reversed);
+    let signed_order = FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+        order: cert.order.clone(),
+        owner_pubkey_hex: cert.owner_pubkey_hex.clone(),
+        owner_signature_hex: cert.owner_signature_hex.clone(),
+    });
+    apply_block(&f.dir, &transfer_batch(&f.dir, "advance")?, None, false)?;
+    let reveal = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(cert),
+        },
+    };
+    let recorded = commit_fastlane_primary_for_test(&f.dir, "reveal", reveal);
+    assert_eq!(recorded.code, "fastpay_recovery_certificate_revealed", "{recorded:?}");
+    assert_eq!(f.store.read_ledger()?.fastpay_recovery_reveals[0].revealed_at_height, h - 1);
+    apply_block(&f.dir, &transfer_batch(&f.dir, "cross")?, None, false)?;
+    let decision = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: h + 1,
+                signed_order,
+                cancel_attestations: vec![],
+            },
+        },
+    };
+    let confirmed = commit_fastlane_primary_for_test(&f.dir, "confirm", decision);
+    assert_eq!(confirmed.code, "fastpay_recovery_confirmed", "{confirmed:?}");
+    assert_eq!(f.store.read_chain_tip()?.height, h + 1);
+    assert!(verify_blocks(NodeOptions { data_dir: f.dir })?.verified);
     Ok(())
 }
 

@@ -54,6 +54,8 @@ jobs:
           cargo test --locked --release --no-fail-fast -p postfiat-types -p postfiat-rpc-sdk \
             --features new-devnet-accounts,postfiat-types/keyed-ledger,postfiat-types/test-second-release \
             --lib --test cli_owned_objects
+      - name: Check FastPay strict vote activation and recovery
+        run: cargo test --locked --release -p postfiat-execution --lib fastpay_strict_votes
       - name: Check selected node tests with root accounts
         env:
           RUST_TEST_THREADS: "2"
