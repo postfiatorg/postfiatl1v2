@@ -2047,9 +2047,146 @@ fn check_reserve_nav_floor(
     Ok(())
 }
 
-/// Apply only after the governed cutover. Node route admission runs before
-/// execution, so both paths must return the same code for a retired deposit.
-/// Existing deposits, bonded escrow resolution and withdrawals stay pinned.
+fn domain_chain(domain: &str) -> Option<u64> {
+    let (prefix, rest) = domain.split_once(':')?;
+    if prefix != VAULT_BRIDGE_DEPOSIT_SOURCE_DOMAIN_PREFIX {
+        return None;
+    }
+    rest.split(':').next()?.parse().ok()
+}
+
+fn destination_chain(dest: &str) -> Option<u64> {
+    dest.strip_prefix("evm-erc20:")?
+        .split(':')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn arbitrum_domain(domain: &str) -> bool {
+    domain_chain(domain).is_some_and(|id| postfiat_types::is_arbitrum_bridge("", id))
+}
+
+fn retired_bucket(ledger: &LedgerState, bucket_id: &str) -> bool {
+    ledger
+        .vault_bridge_bucket(bucket_id)
+        .is_some_and(|b| arbitrum_domain(&b.source_domain))
+}
+
+fn arbitrum_destination(dest: &str) -> bool {
+    destination_chain(dest).is_some_and(|id| postfiat_types::is_arbitrum_bridge("", id))
+}
+
+/// Check the ledger at ratification, including historical routes whose asset has rotated.
+pub fn arbitrum_bridge_outstanding_exposure_reason(
+    ledger: &LedgerState,
+    block_height: u64,
+) -> Option<&'static str> {
+    use postfiat_types::{
+        is_arbitrum_bridge, FAST_INGRESS_MINT_STATUS_ESCROWED, FAST_INGRESS_MINT_STATUS_FINAL,
+        FAST_INGRESS_MINT_STATUS_RELEASED_UNCONFIRMED,
+    };
+    use std::collections::BTreeSet;
+
+    const BONDED: &str =
+        "Arbitrum bridge retirement requires zero open Arbitrum bonded fast-ingress exposure";
+    let mut unclaimed_finals = BTreeSet::new();
+    for campaign in &ledger.fast_ingress_campaigns {
+        if campaign.exposure_total_atoms > 0
+            && ledger
+                .ethereum_arbitrum_finality_state(
+                    &campaign.route_profile_hash,
+                    campaign.route_epoch,
+                )
+                .is_some_and(|state| is_arbitrum_bridge("", state.arbitrum_chain_id))
+        {
+            return Some(BONDED);
+        }
+        for mint in &campaign.mints {
+            if !is_arbitrum_bridge("", mint.source_chain_id) {
+                continue;
+            }
+            if campaign.exposure_total_atoms > 0
+                || matches!(
+                    mint.status.as_str(),
+                    FAST_INGRESS_MINT_STATUS_ESCROWED
+                        | FAST_INGRESS_MINT_STATUS_RELEASED_UNCONFIRMED
+                )
+            {
+                return Some(BONDED);
+            }
+            if mint.status == FAST_INGRESS_MINT_STATUS_FINAL && !mint.claimed {
+                unclaimed_finals.insert((
+                    &campaign.asset_id,
+                    &campaign.route_profile_hash,
+                    &mint.deposit_id,
+                ));
+            }
+        }
+    }
+
+    // Match the lifecycle's asset, route and deposit keys. A missing record
+    // cannot establish that a final mint expired or was already claimed.
+    let claims: BTreeSet<_> = ledger
+        .vault_bridge_allocations
+        .iter()
+        .filter_map(|a| {
+            a.consumer_id
+                .strip_prefix("vault_bridge_deposit_claim:")
+                .map(|root| (&a.asset_id, root))
+        })
+        .collect();
+    let mut live_deposit = false;
+    for d in &ledger.vault_bridge_deposits {
+        if block_height > d.expires_at_height
+            || claims.contains(&(&d.asset_id, d.evidence_root.as_str()))
+        {
+            unclaimed_finals.remove(&(&d.asset_id, &d.policy_hash, &d.evidence.deposit_id));
+        } else if matches!(
+            d.status.as_str(),
+            VAULT_BRIDGE_DEPOSIT_STATUS_PENDING | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED
+        ) && (is_arbitrum_bridge(&d.source_proof_kind, d.evidence.source_chain_id)
+            || arbitrum_domain(&d.evidence.source_domain()))
+        {
+            live_deposit = true;
+        }
+    }
+    if !unclaimed_finals.is_empty() {
+        return Some(BONDED);
+    }
+    if ledger.vault_bridge_redemptions.iter().any(|r| {
+        r.state == VAULT_BRIDGE_REDEMPTION_STATE_PENDING
+            && (is_arbitrum_bridge("", r.withdrawal_packet.source_chain_id)
+                || arbitrum_destination(&r.destination_ref)
+                || retired_bucket(ledger, &r.bucket_id))
+    }) {
+        return Some("Arbitrum bridge retirement requires zero pending Arbitrum redemptions");
+    }
+    if ledger.vault_bridge_bucket_states.iter().any(|b| {
+        (b.outstanding_vault_bridge_atoms > 0 || b.redemption_queue_atoms > 0)
+            && arbitrum_domain(&b.source_domain)
+    }) {
+        return Some("Arbitrum bridge retirement requires zero outstanding Arbitrum bucket supply and redemption queue");
+    }
+    if live_deposit {
+        return Some("Arbitrum bridge retirement requires zero live Arbitrum deposits");
+    }
+    if ledger.vault_bridge_receipts.iter().any(|r| {
+        (matches!(
+            r.status.as_str(),
+            VAULT_BRIDGE_RECEIPT_STATUS_PENDING | VAULT_BRIDGE_RECEIPT_STATUS_FINALIZED
+        ) || (r.status == VAULT_BRIDGE_RECEIPT_STATUS_COUNTED
+            && r.counted_value_atoms > r.allocated_value_atoms))
+            && block_height <= r.expires_at_height
+            && arbitrum_domain(&r.source_domain)
+    }) {
+        return Some("Arbitrum bridge retirement requires zero live Arbitrum receipts");
+    }
+    None
+}
+
+/// Apply only after the governed cutover. Route admission and execution must
+/// agree on new operations. Existing deposits and withdrawals stay pinned.
 pub fn arbitrum_bridge_retirement_rejection(
     ledger: &LedgerState,
     operation: &AssetTransactionOperation,
@@ -2057,13 +2194,6 @@ pub fn arbitrum_bridge_retirement_rejection(
     use postfiat_types::is_arbitrum_bridge;
     use AssetTransactionOperation as Op;
 
-    let domain_chain = |domain: &str| {
-        let (prefix, rest) = domain.split_once(':')?;
-        if prefix != VAULT_BRIDGE_DEPOSIT_SOURCE_DOMAIN_PREFIX {
-            return None;
-        }
-        rest.split(':').next()?.parse::<u64>().ok()
-    };
     let retired_profile = |kind: &str, class: &str| {
         let chain = class
             .strip_prefix(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX)
@@ -2102,7 +2232,7 @@ pub fn arbitrum_bridge_retirement_rejection(
             ))
         }
         Op::VaultBridgeReceiptSubmit(op)
-            if domain_chain(&op.source_domain).is_some_and(|id| is_arbitrum_bridge("", id))
+            if arbitrum_domain(&op.source_domain)
                 || op
                     .bridge_deposit_evidence
                     .as_ref()
@@ -2112,6 +2242,20 @@ pub fn arbitrum_bridge_retirement_rejection(
             Some((
                 "arbitrum_bridge_receipt_retired",
                 "Arbitrum bridge receipt submission is retired",
+            ))
+        }
+        // Minting and burns use the pinned bucket even when the asset's active profile differs.
+        Op::VaultBridgeMintFromReceipts(op) if retired_bucket(ledger, &op.bucket_id) => Some((
+            "arbitrum_bridge_mint_retired",
+            "Arbitrum bridge minting from receipts is retired",
+        )),
+        Op::VaultBridgeBurnToRedeem(op)
+            if retired_bucket(ledger, &op.bucket_id)
+                || arbitrum_destination(&op.destination_ref) =>
+        {
+            Some((
+                "arbitrum_bridge_burn_retired",
+                "Arbitrum bridge burn-to-redeem is retired",
             ))
         }
         _ => None,

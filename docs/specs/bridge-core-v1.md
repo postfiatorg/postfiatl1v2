@@ -527,19 +527,30 @@ destination chain. Their bindings and the shared egress proof layout remain unch
 Validators can schedule `arbitrum_bridge_retirement_v1_activation_height` with
 `postfiat-node ratify-arbitrum-bridge-retirement-v1-activation-height` and the usual
 signed governance process. The earliest committed positive value wins and must be
-strictly later than its inclusion block. Until then the historical rules apply.
+strictly later than its inclusion block. Drafting and consensus ratification reject
+the amendment with `arbitrum_bridge_outstanding_exposure` while any Arbitrum bonded
+exposure, pending redemption, outstanding bucket supply, redemption queue, live
+unclaimed deposit or live receipt remains. Bonded exposure includes bad debt
+still charged to a campaign after reversion. Historical rules apply until activation.
+
 At and after that height, either Arbitrum SP1 kind or an Arbitrum One/Sepolia source
 (42161 or 421614) closes profile registration, asset binding, route activation and
 verifier updates, deposit proposals including renewals, and direct receipt submission.
-A retired latest route cannot expose an older route. Pinned settlement and existing
-bonded lifecycle verification remain available.
+`VaultBridgeMintFromReceipts` fails with `arbitrum_bridge_mint_retired` for an
+Arbitrum bucket, and `VaultBridgeBurnToRedeem` fails with
+`arbitrum_bridge_burn_retired` for an Arbitrum bucket or destination, independent
+of the asset's active profile.
+A retired latest route cannot expose an older route. Pinned settlement and
+existing bonded lifecycle verification remain available.
 
-Before cutover, reconcile the [legacy vault and claims](../runbooks/pfusdc-backing-headroom.md)
-against each deployed contract, including pending deposits, exits and bonded exposure.
-Resolve any outstanding proof requirements before retiring the old prover. Obtain
-founder approval separately for any custody change, withdrawal, drain or pause.
-The V2 pause also blocks proof withdrawals. A governance cutoff leaves EVM contracts
-and balances unchanged.
+Obtain separate founder approval for any custody change, withdrawal, drain or pause.
+Reconcile the [legacy vault and claims](../runbooks/pfusdc-backing-headroom.md)
+against each deployed contract. Drain Arbitrum exposure and complete all bonded
+lifecycle and withdrawal proofs with the pre-retirement prover first. Then pause
+or let Arbitrum ingress expire, since the V2 pause also blocks proof withdrawals.
+Keep ingress closed, ratify retirement and wait for the activation height before
+deploying the binary without the prover. Governance leaves EVM contracts and
+balances unchanged.
 
 ## 8. Open Gaps & Pre-Mainnet Promotion Gates
 

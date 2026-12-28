@@ -702,12 +702,14 @@ fn governed_vault_bridge_route_rejection(
     ledger: &LedgerState,
     block_height: u64,
 ) -> Option<Receipt> {
-    // Only ingress can be masked by a generic route-authority error.
+    // Check retired ingress, minting and burns before generic route-authority errors.
     // Let the executor handle NAV registrations after normal preflight.
     if matches!(
         transaction.unsigned.operation,
         AssetTransactionOperation::VaultBridgeDepositPropose(_)
             | AssetTransactionOperation::VaultBridgeReceiptSubmit(_)
+            | AssetTransactionOperation::VaultBridgeMintFromReceipts(_)
+            | AssetTransactionOperation::VaultBridgeBurnToRedeem(_)
     ) && governance
         .arbitrum_bridge_retirement_v1_activation_height()
         .is_some_and(|height| block_height >= height)
@@ -4054,6 +4056,12 @@ pub(super) fn bridge_amendment_rejection(
         INVALID_BRIDGE_QUORUM_V2_BINDING,
     };
     let kind = amendment.kind.as_str();
+    if kind == postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT {
+        // Retirement uses EarliestWins, unlike the single-use schedules below.
+        let reason =
+            postfiat_execution::arbitrum_bridge_outstanding_exposure_reason(ledger?, block_height)?;
+        return Some(("arbitrum_bridge_outstanding_exposure", reason.to_string()));
+    }
     if !matches!(kind, QUORUM | CANCEL | NAV) && !kind.starts_with(BRIDGE_QUORUM_V2_PREFIX) {
         return None;
     }
