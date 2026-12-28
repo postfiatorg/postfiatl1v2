@@ -7,6 +7,7 @@ import FastPayEpoch.Free
 import FastPayEpoch.Money
 import FastPayEpoch.Queue
 import FastPayEpoch.Replay
+import FastPayEpoch.Blocks
 import FastPayEpoch.EpochEnd
 import FastPayEpoch.RunExists
 import FastPayEpoch.Example

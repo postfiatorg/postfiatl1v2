@@ -1,6 +1,7 @@
 import FastPayEpoch.Example
 import FastPayEpoch.Money
 import FastPayEpoch.Queue
+import FastPayEpoch.Blocks
 import FastPayEpoch.Replay
 import FastPayEpoch.RunExists
 
@@ -34,3 +35,15 @@ import FastPayEpoch.RunExists
 #print axioms FastPayEpoch.block_proves_votes
 #print axioms FastPayEpoch.replayed_has_no_rival
 #print axioms FastPayEpoch.certificate_stays_good
+#print axioms FastPayEpoch.Blocks.all_judge_alike
+#print axioms FastPayEpoch.Blocks.shortcut_splits
+#print axioms FastPayEpoch.Blocks.votes_in_block
+#print axioms FastPayEpoch.Blocks.same_closing
+#print axioms FastPayEpoch.Blocks.same_price
+#print axioms FastPayEpoch.Blocks.closes_iff
+#print axioms FastPayEpoch.Blocks.words_inv
+#print axioms FastPayEpoch.Blocks.root_comes_back
+#print axioms FastPayEpoch.Blocks.closing_is_possible
+#print axioms FastPayEpoch.Blocks.only_handover
+#print axioms FastPayEpoch.Blocks.quorum_is_willing
+#print axioms FastPayEpoch.Blocks.block_is_history
