@@ -73,7 +73,7 @@ The next five paths are in `crates/execution/src/owned_transfer_recovery.rs`.
 * **Confirm.** V2 authenticates the signed request at lines 2045–2052, selects the reveal at 2075–2100 and applies its transfer or unwrap at 2101–2125. The apply functions call certificate verification at 907–934 and 999–1023. That checks the retained owner and iterates the votes (718–767 and 787–834). The request need not repeat the original witness. Owner continuity survives an eligible key replacement (1594–1618 and 1722–1726).
 * **Cancel.** Absent a matching reveal, v2 checks overlap, re-admits the order at expiry and verifies attestations (2133–2166). Admission authenticates the owner again (542–558 and 641–657). Every attestation must verify (1836–1884).
 * **Replay.** V2 authenticates the request before returning an owner-bound matching fence (2054–2067). Legacy v1 can return a fence without authentication and skips the separate request check on confirmation (1420–1453 and 1468–1531). V1 pricing below conservatively covers this smaller workload.
-* **Quorum.** `verify_fastpay_votes_v3` scans the list, rejects duplicate or unknown voters and counts successful verifications (`crates/execution/src/owned_transfer_recovery.rs:377-412`). With quorum 17, 24 valid votes and a forged last vote still pass the quorum test. A failed last **cancel attestation** rejects the whole request.
+* **Quorum.** `verify_fastpay_votes_v3` scans the list, rejects duplicate or unknown voters and counts successful verifications (`crates/execution/src/owned_transfer_recovery.rs:377-412`). Before strict vote activation (§6), 24 valid votes and a forged last vote pass a quorum of 17. A failed last **cancel attestation** rejects the whole request.
 
 ### 1.3 The emergency boundary
 
@@ -357,7 +357,7 @@ Keep `fastpay_minimum_fee_atoms` separate from verification units (`crates/execu
 
 Run structural checks, profile and height checks, derived lock, domain, roster membership, uniqueness, current versions and ownership, fences, reveal identity, overlap and capacity before owner or committee crypto. Use the applicable branch's checks. For replay check the retained owner or advanced versions instead of requiring spent inputs to exist. Preserve historic-key eligibility on confirmation. Split the current admission and attestation checks into non-cryptographic checks and signature verification without changing signed messages. Use the existing obligation calculation (`crates/execution/src/owned_transfer_recovery.rs:1188-1216`).
 
-From activation, both reveal routes return `OwnedTransferError::InvalidRecovery` on an existing `(lock_id, order_digest)` before owner or vote verification. Keep the existing rejected receipt mapping. A consensus decision replay can still return the existing fence after its applicable authorization. Wallets and relayers should choose the first `q` distinct **verified** members in ascending validator ID order before encoding. Consensus accepts surplus votes within all caps and charges them all. Never trim a submitted or retained certificate during validation.
+From activation, both reveal routes return `OwnedTransferError::InvalidRecovery` on an existing `(lock_id, order_digest)` before owner or vote verification. Keep the existing rejected receipt mapping. A consensus decision replay can still return the existing fence after its applicable authorization. Wallets and relayers should choose the first `q` distinct **verified** members in ascending validator ID order before encoding. Each surplus vote within the caps counts toward work and follows the vote rule in §6. Never trim a submitted or retained certificate during validation.
 
 In §3 steps 1–3, unencodable frames, wrong forms, impossible pricing inputs and failed budget checks invalidate the block directly. For remaining execution failures §3 step 5 uses `MAX_REJECTED_RECOVERY_FILINGS_PER_BLOCK = 2`. Stop on the third rejected receipt and roll back. Two slots tolerate independent conflicts with direct effects that were absent at admission, for example an anchor with parent height equal to expiry and a reveal in the next block (`crates/execution/src/owned_transfer_recovery.rs:263-296`). Two is a policy allowance, not a bound on possible races. A proposer must rebuild if more race.
 
@@ -472,7 +472,15 @@ The reserve remains 1,024 throughout. Under the old count rule 17 votes would co
 
 ## 6. Activation and historical invariance
 
-Add the following field to `Genesis` next to the existing recovery and pruning gates (`crates/types/src/core_chain.rs:415-431`). It is available on both chain profiles.
+**Strict certificate votes.** Governance sets `fastpay_strict_votes_v1_activation_height` independently of pricing, redemption and compact filings. It defaults to unset. An amendment in block `b` must specify a height strictly greater than `b`. Governance should set the activation height to at least `b + max_validity_blocks + 1`. A payment accepted before the node learns of the amendment can first anchor as late as block `b + max_validity_blocks`. The earliest committed positive height wins. Once scheduled, activation can only move earlier. It cannot be postponed or cancelled.
+
+First anchoring and replay use the anchoring block’s height. With the gate unset or the block below activation height `h`, duplicate and unknown voters still fail and only verified votes count toward quorum. From block `h` onward, every listed transfer or unwrap vote must have a valid hex public key and signature of the committee scheme’s exact lengths and pass signature verification. One invalid vote rejects the certificate even after quorum.
+
+Direct apply requires strict votes if the next block is at or above `h` or the order’s window reaches activation (`expires_at_height + 1 >= h`). The last eligible parent is `expires_at_height`, so a payment expiring at `h - 1` can still first anchor in block `h` if it misses the preceding block. An order expiring at `h - 2` can still use the earlier rule for block `h - 1`.
+
+A reveal or redemption uses its own block height. Confirmation rechecks the selected stored certificate under the vote rule at `revealed_at_height`, so a pre-activation reveal can confirm after activation. A fresh redemption still uses the redemption block height even when a reveal exists for the same order.
+
+**Vote pricing.** Add the following field to `Genesis` next to the existing recovery and pruning gates (`crates/types/src/core_chain.rs:415-431`). It is available on both chain profiles.
 
 ```rust
 #[serde(default, skip_serializing_if = "Option::is_none")]

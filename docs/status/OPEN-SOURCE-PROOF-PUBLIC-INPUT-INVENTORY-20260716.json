@@ -122,7 +122,7 @@
     "crates/types/src/market_nav_asset_types.rs": "1c22798cb8ae3a06a059e4a732122b8e2449919ecc9f48e653bfe4c76f9e7da5",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8116f6be97d14ad162f4a260b80a40c36a22a22416aec0f8887579f7635c6028",
-    "crates/node/src/execution_actions.rs": "c0cbcf5fc4192ae465c94ebe058202e59be6bdfa80803c9f418977c56432fdc9",
+    "crates/node/src/execution_actions.rs": "83458b981a05fef574e0c74547b843979a46d875f44039b04aa047eee85f4799",
     "programs/ethereum-beacon-header/Cargo.toml": "275050329d04cb18ba5b3884600e8ba3e97a70b0ee10ee5088847fa00387f304",
     "programs/ethereum-beacon-header/Cargo.lock": "a811538bba8a9aa69afbafd3e1c8005fb7b540a3b65ee9300d5b1a864be3e9a1",
     "programs/ethereum-beacon-header/src/lib.rs": "740745e65225e9140dd12c3abd4ee50e35837201c853226302ffaf40a9ec30a7",
@@ -1883,6 +1883,13 @@
       "crates/execution/src/vault_bridge_profile_resolution.rs": "Scope duplicate checks to the issuer and reserve operator. Match approved verifier contracts regardless of registrant. Trace EVM receipts to finalized deposits by asset, evidence and bucket policy. Recognize verified Solana evidence and resolve its governed subscription route.",
       "crates/execution/src/nav_vault_asset_execution.rs": "Apply the approved route's proof requirement at finalization, claim, receipt counting, minting and NAV subscription allocation. Skip ineligible receipts when funding redemption top-ups.",
       "crates/node/src/execution_actions.rs": "Before scheduling the lock, check the latest NAV binding and the approved contract for every live NAV bucket, including older routes. At activation, check Solana subscriptions against their own governed route."
+    }
+  },
+  "fastpay_strict_votes_v1_source_refresh": {
+    "date": "2026-12-28",
+    "scope": "FastPay host consensus only. Proof inputs, guest programs and verifying keys are unchanged.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Schedule and resolve the governed strict vote height for certificate verification and replay."
     }
   }
 }

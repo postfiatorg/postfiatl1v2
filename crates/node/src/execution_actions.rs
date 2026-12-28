@@ -369,7 +369,6 @@ fn execute_transparent_batch_with_limits_inner(
             shielded,
             &confirmations,
             crate::block_replay_wallet::FastPayFenceRules::at(genesis, governance, block_height),
-            block_height,
         )?);
         while inputs
             .peek()
@@ -1093,6 +1092,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
         .with_fastpay_redemption_v1_activation_height(
             governance.fastpay_redemption_v1_activation_height(),
         )
+        .with_fastpay_strict_votes_v1_activation_height(
+            governance.fastpay_strict_votes_v1_activation_height(),
+        )
         .with_fastpay_recovery_v2_activation_height(
             postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
         )
@@ -1192,6 +1194,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
         )
         .with_fastpay_redemption_v1_activation_height(
             governance.fastpay_redemption_v1_activation_height(),
+        )
+        .with_fastpay_strict_votes_v1_activation_height(
+            governance.fastpay_strict_votes_v1_activation_height(),
         )
         .with_fastpay_recovery_v2_activation_height(
             postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
@@ -4485,6 +4490,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "fastpay-redemption-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
+            "invalid_fastpay_strict_votes_v1_activation_height",
+            "fastpay-strict-votes-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
             "invalid_escrow_security_v2_activation_height",
             "escrow-security-v2",
@@ -4898,6 +4908,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT => governance
             .fastpay_redemption_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT => governance
+            .fastpay_strict_votes_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT => governance
@@ -6205,7 +6219,6 @@ fn execute_ordered_shielded_block_inner(
             &staged_pool,
             &group,
             crate::block_replay_wallet::FastPayFenceRules::at(genesis, governance, height),
-            height,
         )?);
         if !range.is_empty() {
             let rows = execute_shielded_batch_actions(
@@ -6248,7 +6261,6 @@ fn execute_ordered_shielded_block_inner(
                 &staged_pool,
                 &group,
                 crate::block_replay_wallet::FastPayFenceRules::at(genesis, governance, height),
-                height,
             )?);
             receipts.extend_from_slice(rows);
         }

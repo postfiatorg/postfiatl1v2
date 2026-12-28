@@ -342,6 +342,7 @@ fn export(fixture: &Fixture, activation: u64) -> Vec<String> {
                     committee_epoch: cm.committee_epoch,
                     policy: fixture.initial.fastpay_recovery_policy.as_ref().unwrap(),
                     quorum: cm.quorum,
+                    strict_votes: false,
                     profile_rules: types::FastPayProfileRules::LEGACY,
                 };
                 execution::apply_owned_transfer_certificate_v3(&mut s, &fixture.certs[&n], ctx, h)

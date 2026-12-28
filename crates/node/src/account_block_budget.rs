@@ -362,7 +362,7 @@ fn preview_ordered_offer(
         effects,
         |state| {
             for group in crate::account_direct::phases(state, effects)? {
-                crate::account_direct::settle(state, shielded, &group, rules, height)?;
+                crate::account_direct::settle(state, shielded, &group, rules)?;
             }
             Ok(Vec::new())
         },

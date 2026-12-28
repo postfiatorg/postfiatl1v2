@@ -616,6 +616,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                 committee_epoch: committee.committee_epoch,
                 policy: &policy,
                 quorum: committee.quorum,
+                strict_votes: compatibility.fastpay_strict_votes_v1_active_at(finalized_height),
                 profile_rules: compatibility.fastpay_profile_rules(finalized_height),
             };
             let recovery = certificate.recovery();
@@ -737,30 +738,38 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             let mut prospective = ledger.clone();
             let validator_public_keys = committee.validator_public_keys();
             let domain = committee.certificate_domain();
-            let context = crate::FastPayRecoveryVerificationContext {
+            let mut context = crate::FastPayRecoveryVerificationContext {
                 validator_public_keys: &validator_public_keys,
                 expected_domain: &domain,
                 committee_epoch: committee.committee_epoch,
                 policy: &policy,
                 quorum: committee.quorum,
+                strict_votes: compatibility.fastpay_strict_votes_v1_active_at(finalized_height),
                 profile_rules: compatibility.fastpay_profile_rules(finalized_height),
             };
             let fence_count = prospective.fastpay_version_fences.len();
             let mut minimum_fee = 0;
-            if compatibility.fee_schedule_v1_active(finalized_height) {
-                if let Ok(Some(cert)) =
+            let check_fee = compatibility.fee_schedule_v1_active(finalized_height);
+            if check_fee || context.strict_votes {
+                if let Ok(Some(reveal)) =
                     crate::fastpay_selected_reveal(&prospective, &request.signed_order, recovery_v2)
                 {
-                    minimum_fee = match fees.check_certificate(cert, finalized_height) {
-                        Ok(fee) => fee,
-                        Err(error) => {
-                            return Receipt::rejected(
-                                tx_id,
-                                "fee_too_low",
-                                format!("FastPay: {error:?}"),
-                            )
-                        }
-                    };
+                    // Confirm the retained body under the vote rule that admitted it.
+                    context.strict_votes =
+                        compatibility.fastpay_strict_votes_v1_active_at(reveal.revealed_at_height);
+                    if check_fee {
+                        minimum_fee =
+                            match fees.check_certificate(&reveal.certificate, finalized_height) {
+                                Ok(fee) => fee,
+                                Err(error) => {
+                                    return Receipt::rejected(
+                                        tx_id,
+                                        "fee_too_low",
+                                        format!("FastPay: {error:?}"),
+                                    )
+                                }
+                            };
+                    }
                 }
             }
             let decided = if recovery_v2 {

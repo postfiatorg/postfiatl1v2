@@ -972,6 +972,7 @@ pub struct AssetExecutionRules<'g> {
     /// first, else governance). `None` keeps the historical recovery rules.
     pub fastpay_recovery_v2_activation_height: Option<u64>,
     pub fastpay_redemption_v1_activation_height: Option<u64>,
+    pub fastpay_strict_votes_v1_activation_height: Option<u64>,
     /// Genesis `fastpay_compact_recovery_activation_height` (root-key
     /// profile only), set by `with_account_profile`. `None` keeps the caps
     /// of 7 and 16 and the tag 6/7 filings.
@@ -1163,6 +1164,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
+            fastpay_strict_votes_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
@@ -1226,6 +1228,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
+            fastpay_strict_votes_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
@@ -1289,6 +1292,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
+            fastpay_strict_votes_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
@@ -1352,6 +1356,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
+            fastpay_strict_votes_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
@@ -1415,6 +1420,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
+            fastpay_strict_votes_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
@@ -1866,6 +1872,19 @@ impl<'g> AssetExecutionRules<'g> {
     pub fn fastpay_redemption_v1_active(&self, block_height: u64) -> bool {
         self.fastpay_redemption_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_fastpay_strict_votes_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_strict_votes_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_strict_votes_v1_active_at(&self, height: u64) -> bool {
+        self.fastpay_strict_votes_v1_activation_height
+            .is_some_and(|a| height >= a)
     }
 
     pub const fn with_escrow_security_v2_activation_height(
