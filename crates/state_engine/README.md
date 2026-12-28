@@ -19,13 +19,9 @@ For rollback detection, provision a failure-independent authenticated `Witness` 
 
 Use `Engine::rebuild_pfchk2` with a distinct, fresh destination to migrate a PFCHK2 store. It verifies the old genesis, archive and pack against independent execution, replays the WAL suffix, and installs the reconstructed directory. Keep the configured witness available during migration.
 
-## Tests and growth measurements
+## Tests
 
 Run `cargo test --locked -p postfiat-state-engine`. The workspace split includes the engine's ordinary tests. The checked-in WAL and checkpoint fixtures come from the independently executable Part S vectors. The process-exit tests keep the witness and acknowledgement oracle on a separate filesystem. Set `STATE_ENGINE_ACK_DIR` to exercise a second mounted device.
-
-On Linux with 4 KiB pages, run `scripts/test-state-engine-growth SCRATCH NEW_OUTPUT`. Alternatively set `STATE_ENGINE_SCRATCH` and `STATE_ENGINE_SAMPLES` and run `cargo test --locked -p postfiat-state-engine --test growth cold_growth_qualification -- --ignored --exact`. The script builds its executable under scratch unless `CARGO_TARGET_DIR` is set. Allow 100 GiB of local scratch and 64 GiB of RAM for the three-size run. Pass `--one-million` for a single-size smoke run that also exercises 4,100 changes. The table shows latency and growth gates. CSVs retain every sample and `gate.json` lists every failure. To reuse prebuilt genesis on the same filesystem, pass `--prepared DIRECTORY` or set `STATE_ENGINE_PREPARED` for the ignored test. Each size directory contains `base` and `positions`. Each timed process still verifies the pack, rebuilds its index and controls page residency. The output includes all samples, fresh-process startup, phase timings, two deliberate scans and two concurrent compactions at each size.
-
-The qualification uses seed `706f737466696174` (hex), eight compute workers, a dedicated 32-thread read pool with offset-sorted io_uring batches of up to 128 reads and a positioned-read fallback, a 64 MiB record limit, 1 GiB staging limit, 48 GiB engine memory budget and 16 reader leases. Cold samples evict the packed rows and the synced WAL, verify the selected pages with mincore and require physical reads covering those pages. The queued path measures reads during the isolated value-read phase, including kernel worker I/O charged to the process. The fallback measures the dedicated reader threads. Warm controls preload the same old values. The process measures synthetic storage commits through fsync.
 
 ## Candidate roots and durable tip reads
 

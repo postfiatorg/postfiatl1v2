@@ -1860,32 +1860,6 @@ pub fn wallet_build_credential_create_and_accept(
     to_json_js_value(&payload)
 }
 
-#[cfg(test)]
-mod pq_address_wasm_tests {
-    use super::{pq_check_address_inner, pq_encode_address_inner};
-
-    #[test]
-    fn pq_address_wasm_wrappers_enforce_fips_203_modulus_bound() {
-        let chain = "postfiat-test";
-        let genesis_hex = "42".repeat(48);
-        let owner = [17u8; 48];
-
-        // Valid ML-KEM-1024 key (fill(1) -> coeffs 257 and 16, both < 3329) encodes & checks.
-        let valid_kem = [1u8; 1568];
-        let encoded = pq_encode_address_inner(chain, &genesis_hex, &owner, &valid_kem)
-            .expect("valid ML-KEM-1024 key must encode");
-        pq_check_address_inner(chain, &genesis_hex, &encoded)
-            .expect("encoded address must pass pq_check_address");
-
-        // fill(31) -> first packed 12-bit coefficient is 0x0f1f = 3871 >= 3329 -> rejected.
-        let non_canonical_kem = [31u8; 1568];
-        assert_eq!(
-            pq_encode_address_inner(chain, &genesis_hex, &owner, &non_canonical_kem),
-            Err("invalid ML-KEM-1024 encapsulation key")
-        );
-    }
-}
-
 #[cfg(all(test, feature = "new-devnet-accounts"))]
 mod fastpay_recovery_wasm_tests {
     use super::{

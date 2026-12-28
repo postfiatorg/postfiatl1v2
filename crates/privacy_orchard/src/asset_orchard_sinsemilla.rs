@@ -122,25 +122,6 @@ impl AssetOrchardMessagePieceConstraintConfig {
             weight,
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn test_columns(
-        &self,
-    ) -> (
-        Selector,
-        Column<Advice>,
-        Column<Advice>,
-        Column<Advice>,
-        Column<Fixed>,
-    ) {
-        (
-            self.q_accumulate,
-            self.piece,
-            self.subpiece,
-            self.accumulator,
-            self.weight,
-        )
-    }
 }
 
 pub fn asset_note_commit_q() -> pallas::Affine {

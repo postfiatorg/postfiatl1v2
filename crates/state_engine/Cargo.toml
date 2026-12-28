@@ -24,10 +24,5 @@ proptest = "1"
 [features]
 work-counts = []
 
-[[example]]
-name = "growth"
-path = "examples/growth/main.rs"
-required-features = ["work-counts"]
-
 [lints]
 workspace = true

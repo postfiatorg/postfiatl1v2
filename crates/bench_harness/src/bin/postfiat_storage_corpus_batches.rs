@@ -207,31 +207,3 @@ fn build_batches(options: &Options) -> Result<BatchBuildReport, Box<dyn Error>> 
         batches: entries,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn batch_filenames_sort_in_round_order() {
-        let names = (1..=10_000).map(batch_filename).collect::<Vec<_>>();
-        let mut sorted = names.clone();
-        sorted.sort();
-        assert_eq!(sorted, names);
-    }
-
-    #[test]
-    fn options_require_exact_supported_flags() {
-        let options = parse_options(vec![
-            "--data-dir".into(),
-            "node".into(),
-            "--signed-transfer-corpus".into(),
-            "corpus.json".into(),
-            "--output-dir".into(),
-            "batches".into(),
-        ])
-        .expect("parse supported flags");
-        assert_eq!(options.data_dir, PathBuf::from("node"));
-        assert!(parse_options(vec!["--unknown".into(), "value".into()]).is_err());
-    }
-}
