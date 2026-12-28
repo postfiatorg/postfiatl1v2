@@ -770,6 +770,100 @@ async function testRecipientCapsAndChainIdNulGuard() {
   assert.equal(decapCalls, 0);
 }
 
+// Spec section 2.4: each visibility has one cipher suite, in the signed header and in the encryption
+// header. sealEnvelope refuses any other, so these envelopes are framed, encrypted and signed by hand:
+// only the label is wrong.
+async function testReaderRefusesWrongCipherSuite() {
+  const { mlDsa65, xwing } = await mp.loadPqModules();
+  const sender = mlDsa65.keygen(crypto.randomBytes(32));
+  const bob = await mp.generateRotatableXWingKeypair();
+  const { PUBLIC, PRIVATE, SEALED } = mp.Visibility;
+  const { NONE, XWING_XCHACHA20_POLY1305: XWING } = mp.CipherSuite;
+
+  async function envelope(visibility, headerSuite, encryptionSuite) {
+    const header = mp.encodeMessageHeader({
+      protocol_version: 1,
+      chain_id: 'postfiat-devnet-2',
+      sender_account: mp.deriveAccountAddress(sender.publicKey),
+      kind: mp.ContentKind.CHAT,
+      visibility,
+      cipher_suite: headerSuite,
+      schema_id: mp.SCHEMA_ID.TEXT_V1,
+    });
+    let encryptionHeader = Buffer.alloc(0);
+    let body = Buffer.from('hello');
+    if (visibility !== PUBLIC) {
+      const aad = mp.computeAadContext('postfiat-devnet-2', header, 0);
+      const cek = crypto.randomBytes(32);
+      const bodyNonce = crypto.randomBytes(24);
+      const wrapNonce = crypto.randomBytes(24);
+      const label = visibility === PRIVATE ? 'postfiat-l1-v2/xwing-wrap/private/v2' : mp.DOMAIN_XWING_WRAP_INFO;
+      // PRIVATE v2 binds the account's hash into the key; the account is empty here.
+      const info = visibility === PRIVATE ? `${label}/${crypto.createHash('sha256').digest('hex')}` : label;
+      const { cipherText, sharedSecret } = xwing.encapsulate(bob.publicKey);
+      const kek = mp.deriveXWingWrapKek(Buffer.from(sharedSecret), aad, bob.keyId, info);
+      encryptionHeader = mp.encodeXWingEncryptionHeader({
+        cipher_suite: encryptionSuite,
+        aead_nonce: bodyNonce,
+        aad_context: aad,
+        chunk_index: 0,
+        kdf_info: label,
+        recipients: [{
+          recipient_key_id: bob.keyId,
+          xwing_ciphertext: Buffer.from(cipherText),
+          wrap_nonce: wrapNonce,
+          wrapped_cek: await mp.xchacha20Poly1305Encrypt(kek, wrapNonce, cek, aad),
+        }],
+        cek_commitment: mp.computeCekCommitment(cek, aad),
+      });
+      body = await mp.xchacha20Poly1305Encrypt(cek, bodyNonce, body, aad);
+    }
+    const preimage = mp.envelopeSigningPreimage(1, header, encryptionHeader, body);
+    return mp.encodeEnvelope({
+      version: 1,
+      header_bytes: header,
+      encryption_header_bytes: encryptionHeader,
+      body_bytes: body,
+      signature_algorithm: mp.SignatureAlgorithm.ML_DSA_65,
+      sender_pubkey: Buffer.from(sender.publicKey),
+      signature: Buffer.from(mlDsa65.sign(preimage, sender.secretKey)),
+    });
+  }
+  const open = async (...labels) =>
+    mp.openEnvelope(await envelope(...labels), { recipientKeyId: bob.keyId, recipientXWingSecretKey: bob.secretKey });
+
+  for (const [visibility, suite] of [[PUBLIC, NONE], [PRIVATE, XWING], [SEALED, XWING]]) {
+    assert.equal((await open(visibility, suite, suite)).plaintextBody.toString('utf8'), 'hello');
+    for (const wrong of [0, 1, 2, 3, 9].filter((s) => s !== suite)) {
+      await assert.rejects(open(visibility, wrong, suite), /MessageHeader\.cipher_suite \d does not match visibility/);
+      if (visibility !== PUBLIC) {
+        await assert.rejects(open(visibility, suite, wrong), /unsupported XWingEncryptionHeader\.cipher_suite/);
+      }
+    }
+  }
+}
+
+// The same signed bytes as python/tests/test_message_protocol.py, so the two readers can't drift apart.
+async function testSharedReaderLabels() {
+  const file = path.resolve(__dirname, '..', 'docs', 'fixtures', 'message-protocol', 'reader-labels-v1.json');
+  const { recipient_key_id_hex: keyId, messages } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const refusals = {
+    'header suite': /MessageHeader\.cipher_suite \d does not match visibility/,
+    'encryption suite': /unsupported XWingEncryptionHeader\.cipher_suite/,
+    visibility: /unsupported MessageHeader\.visibility: 0/,
+    'unbound wrap': /legacy unbound PRIVATE wrap/,
+  };
+  assert.equal(messages.length, 11);
+  for (const message of messages) {
+    const opened = mp.openEnvelope(Buffer.from(message.envelope_base64, 'base64'), {
+      recipientKeyId: Buffer.from(keyId, 'hex'),
+      xwingDecapFn: () => Buffer.from(message.kem_shared_hex, 'hex'),
+    });
+    if (message.expect === 'opens') assert.equal((await opened).plaintextBody.toString('utf8'), 'hello');
+    else await assert.rejects(opened, refusals[message.expect]);
+  }
+}
+
 async function main() {
   const extension = Buffer.from('f00101', 'hex');
   for (const decode of [mp.decodeEnvelope, mp.decodeMessageKeyBinding, mp.decodeX402PaymentRequired,
@@ -786,6 +880,8 @@ async function main() {
   await testEqualEpochBindingConflict();
   await testCekCommitmentBlindedSealedAndEpochRotation();
   await testRecipientCapsAndChainIdNulGuard();
+  await testReaderRefusesWrongCipherSuite();
+  await testSharedReaderLabels();
   console.log('test_message_protocol: all C1 vectors, real PQ, cek_commitment, blinded SEALED, epoch-rotation & DoS-cap tests passed');
 }
 
