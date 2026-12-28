@@ -6238,8 +6238,13 @@ mod streaming_tests {
             let mut genesis = Genesis::new_with_validator_count("streaming-root", 4);
             genesis.replicated_state_v2_activation_height = Some(1);
             genesis.ordered_history_v2_activation_height = Some(1);
-            genesis.ledger_engine_activation_height = (version == 3).then_some(1);
-            genesis.ledger_engine_row_version = (version == 3).then_some(1);
+            if version == 3 {
+                genesis.root_account_hash =
+                    Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+                genesis.replicated_state_v2_activation_height = Some(0);
+                genesis.ledger_engine_activation_height = Some(1);
+                genesis.ledger_engine_row_version = Some(1);
+            }
             let hash = genesis_hash(&genesis);
             let history = OrderedHistoryCommitment::genesis(
                 &genesis.chain_id,

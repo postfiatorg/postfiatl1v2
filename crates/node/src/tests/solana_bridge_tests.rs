@@ -849,7 +849,7 @@ mod renewal {
     #[cfg(feature = "new-devnet-accounts")]
     mod switch_regression;
     use super::*;
-    use crate::policy::renewal::{prepare, validate};
+    use crate::policy::renewal::{prepare, validate, RENEWAL_TERM_BLOCKS};
 
     fn fixture() -> (Genesis, GovernanceState, GovernanceActionBatch) {
         let g = Genesis::new("postfiat-local");
@@ -882,7 +882,7 @@ mod renewal {
     fn full_snapshot_can_cross_one_missed_epoch_only(){
         let (g,s,b)=fixture();
         let profile=&b.vault_bridge_route_profile_activations[0].profile;
-        assert_eq!(profile.expires_at_height,132+8192);
+        assert_eq!(profile.expires_at_height, 132 + RENEWAL_TERM_BLOCKS);
         let mut pins=profile.solana.clone().unwrap();
         pins.anchor.epoch+=1;
         pins.anchor_slot+=pins.slots_per_epoch;
@@ -1283,7 +1283,7 @@ mod renewal {
                 .unwrap()
                 .profile;
             assert_eq!(renewed.activation_height, FIRST);
-            assert_eq!(renewed.expires_at_height, FIRST + 8192);
+            assert_eq!(renewed.expires_at_height, FIRST + RENEWAL_TERM_BLOCKS);
             let latest = installed
                 .solana_clients()
                 .max_by_key(|r| r.profile.route_epoch)

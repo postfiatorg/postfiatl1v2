@@ -1,27 +1,35 @@
 //! Measure uncompressed production rows after certified payments and replay from genesis.
+use super::fastpay_account_epoch::{
+    approve_profile_batch, certified_transfer, certify, commit_control, init_engine_profile,
+};
 use super::*;
+use postfiat_rpc_sdk::root_accounts::{
+    sign_control, Domain, EverydayBackup, Operation, RootBackup,
+};
 use postfiat_types::{
     keyed_ledger::{entries, Mirror},
     *,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-fn install_committee(
+pub(super) fn install_committee(
     dir: &Path,
     keys: &ValidatorKeyFile,
     genesis: &Genesis,
+    council: &postfiat_crypto_provider::signature::SignatureKeyPair,
 ) -> io::Result<FastPayRecoveryCommitteeV1> {
-    let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+    let committee = FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
         genesis.chain_id.clone(),
         genesis_hash(genesis),
         genesis.protocol_version,
         1,
         2,
-        10_000,
+        20_000,
         keys.validators
             .iter()
             .map(|v| (v.node_id.clone(), v.public_key_hex.clone()))
             .collect(),
+        validator_profile::ACTIVE,
     )
     .map_err(io::Error::other)?;
     let payload = FastPayRecoveryGovernancePayloadV1 {
@@ -35,120 +43,23 @@ fn install_committee(
         },
     };
     let validators = local_validator_ids(6)?;
-    let payload_file = dir.join("policy.json");
-    let amendment_file = dir.join("amendment.json");
-    atomic_write(&payload_file, serde_json::to_vec(&payload)?)?;
-    create_fastpay_recovery_governance_bootstrap(FastPayRecoveryGovernanceBootstrapOptions {
-        data_dir: dir.into(),
-        validators: validators.clone(),
-        support: validators,
-        veto_until_height: 0,
-        payload_file: payload_file.clone(),
-        amendment_file: amendment_file.clone(),
-        batch_file: dir.join("unsigned.json"),
-    })?;
-    let mut authorizations = Vec::new();
-    for (validator, validator_key_file) in
-        super::consensus_history::write_split_validator_key_files(dir, keys)
-    {
-        let file = dir.join(format!("{validator}-auth.json"));
-        sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
-            data_dir: dir.into(),
-            amendment_file: amendment_file.clone(),
-            validator,
-            validator_key_file,
-            proposal_slot: 1,
-            expires_at_height: 4,
-            authorization_file: file.clone(),
-        })?;
-        authorizations.push(file);
-    }
-    let signed_amendment_file = dir.join("signed.json");
-    assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
-        data_dir: dir.into(),
-        amendment_file,
-        authorization_files: authorizations,
-        proposal_slot: 1,
-        output_file: signed_amendment_file.clone(),
-    })?;
-    let batch_file = dir.join("bootstrap.json");
-    assemble_signed_fastpay_recovery_governance_bootstrap(
-        SignedFastPayRecoveryGovernanceBootstrapOptions {
-            data_dir: dir.into(),
-            payload_file,
-            signed_amendment_file,
-            proposal_slot: 1,
-            batch_file: batch_file.clone(),
-        },
+    let mut batch = unsigned_fastpay_recovery_governance_batch(
+        genesis,
+        payload,
+        validators.clone(),
+        validators,
+        0,
     )?;
+    approve_profile_batch(genesis, council, &mut batch, 1, 1);
+    let batch_file = dir.join("bootstrap.json");
+    atomic_write(&batch_file, serde_json::to_vec(&batch)?)?;
     let receipts = apply_governance_batch(ApplyBatchOptions {
         data_dir: dir.into(),
+        certificate_file: Some(certify(dir, &batch_file, BATCH_KIND_GOVERNANCE)),
         batch_file,
-        certificate_file: None,
     })?;
     assert!(receipts[0].accepted, "{receipts:?}");
     Ok(committee)
-}
-
-fn payment(
-    committee: &FastPayRecoveryCommitteeV1,
-    validators: &ValidatorKeyFile,
-    owner: &postfiat_crypto_provider::MlDsa65KeyPair,
-    input: &OwnedObject,
-    height: u64,
-    nonce: u64,
-) -> OwnedTransferCertificateV3 {
-    let mut order = OwnedTransferOrderV3 {
-        domain: committee.certificate_domain(),
-        recovery: FastPayOrderRecoveryV1 {
-            owner_key_epoch: None,
-            schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
-            committee_epoch: 1,
-            lock_id: String::new(),
-            valid_from_height: height,
-            expires_at_height: height + 2,
-            recovery_closes_at_height: height + 4,
-        },
-        inputs: vec![OwnedObjectRef {
-            id: input.id.clone(),
-            version: input.version,
-        }],
-        outputs: vec![OwnedOutputSpec {
-            owner_pubkey_hex: input.owner_pubkey_hex.clone(),
-            value: input.value - 1,
-            asset: input.asset.clone(),
-        }],
-        fee: 1,
-        nonce,
-        memos: vec![],
-    };
-    order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
-    let bytes = postfiat_execution::owned_transfer_v3_signing_bytes(&order);
-    let sign = |key: &[u8]| {
-        bytes_to_hex(
-            &ml_dsa_65_sign_with_context(
-                key,
-                &bytes,
-                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
-            )
-            .unwrap(),
-        )
-    };
-    let votes = validators
-        .validators
-        .iter()
-        .take(5)
-        .map(|v| OwnedTransferVote {
-            validator_id: v.node_id.clone(),
-            signature_hex: sign(&hex_to_bytes(&v.private_key_hex).unwrap()),
-        })
-        .collect();
-    OwnedTransferCertificateV3 {
-        order,
-        owner_pubkey_hex: input.owner_pubkey_hex.clone(),
-        owner_signature_hex: sign(&owner.private_key),
-        votes,
-    }
 }
 
 fn check_recovery(mut ledger: LedgerState, cert: &OwnedTransferCertificateV3) -> io::Result<()> {
@@ -214,85 +125,140 @@ impl Size {
     }
 }
 
+pub(super) fn fund_inputs(
+    dir: &Path,
+    genesis: &Genesis,
+    count: usize,
+    amount: u64,
+) -> io::Result<postfiat_crypto_provider::signature::SignatureKeyPair> {
+    let root: RootBackup = serde_json::from_slice(&fs::read(dir.join(FAUCET_KEY_FILE))?)?;
+    let domain = Domain {
+        chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+        chain_hash: genesis.root_account_hash.unwrap(),
+    };
+    let day = EverydayBackup::from_seed(&[17; 32]).unwrap();
+    let consent = day.consent(&domain, root.address, 0).unwrap();
+    let appointment =
+        sign_control(&root, &domain, Operation::Appoint(consent), 1, 0, 1500).unwrap();
+    commit_control(dir, std::str::from_utf8(&appointment).unwrap());
+    let owner = day.restore().unwrap();
+    for i in 0..count {
+        let deposit = postfiat_rpc_sdk::wallet_sign_owned_deposit(
+            postfiat_rpc_sdk::WalletAccount::Appointed {
+                chain_hash: domain.chain_hash,
+                backup: &day,
+                owner: root.address,
+                epoch: 1,
+                chain_id: &genesis.chain_id,
+                genesis_hash: &genesis_hash(genesis),
+                protocol_version: genesis.protocol_version,
+            },
+            OwnedDepositV1 {
+                everyday_intent: None,
+                domain: FastSwapChainDomainV1 {
+                    chain_id: genesis.chain_id.clone(),
+                    genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
+                    protocol_version: domain.protocol_version,
+                },
+                source_address: root.address.to_string(),
+                source_pubkey: owner.public_key.clone(),
+                sequence: i as u64 + 1,
+                fee_pft: 1,
+                destination_owner_pubkey: owner.public_key.clone(),
+                asset: "PFT".into(),
+                amount_atoms: amount,
+                valid_through_height: i as u64 + 12,
+                nonce: [27 + i as u8; 32],
+            },
+        )
+        .unwrap();
+        let receipt = super::fastpay_payment_safety::commit_fastlane_primary_for_test(
+            dir, "deposit", deposit,
+        );
+        assert!(receipt.accepted, "{receipt:?}");
+    }
+    Ok(owner)
+}
+
 fn workload(count: usize) -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let source = tmp.path().join("source");
     let receiver = tmp.path().join("receiver");
     let archive = tmp.path().join("checkpoint");
     let mut genesis = Genesis::new_with_validator_count("fastpay-compact-fences", 6);
-    genesis.replicated_state_v2_activation_height = Some(1);
-    genesis.ordered_history_v2_activation_height = Some(1);
-    genesis.ledger_engine_activation_height = Some(1);
-    genesis.ledger_engine_row_version = Some(1);
     // A scheduled clock retains recent headers in the sealed restart anchor.
-    genesis.consensus_v2_activation_height = Some(10_001);
-    genesis.block_clock_activation_height = Some(10_001);
+    genesis.block_clock_activation_height = Some(20_001);
     genesis.fastpay_recovery_v2_activation_height = Some(1);
-    init_with_genesis(source.clone(), "validator-0".into(), genesis.clone())?;
+    let council = init_engine_profile(&source, &mut genesis)?;
     let store = NodeStore::new(&source);
     let keys = read_validator_key_file(&source.join(VALIDATOR_KEYS_FILE))?;
-    let committee = install_committee(&source, &keys, &genesis)?;
-    let faucet = read_transfer_key_file(&source, None)?;
-    let owner = ml_dsa_65_keygen_from_seed(&[71; 32]);
-    let deposit = super::fastpay_payment_safety::signed_owned_deposit_for_test(
-        &genesis,
-        &faucet,
-        owner.public_key.clone(),
-        1,
-        count as u64 + 100,
-        [27; 32],
-    );
-    let receipt = super::fastpay_payment_safety::commit_fastlane_primary_for_test(
-        &source, "deposit", deposit,
-    );
-    assert!(receipt.accepted, "{receipt:?}");
+    let committee = install_committee(&source, &keys, &genesis, &council)?;
+    let owner = fund_inputs(&source, &genesis, 1, count as u64 + 100)?;
     let mut input = store.read_ledger()?.owned_objects[0].clone();
+    let first_anchor = store.read_chain_tip()?.height + 1;
     let mut originals = BTreeMap::new();
     let mut digests = BTreeSet::new();
     let batch_file = tmp.path().join("anchor-batch.json");
-    for start in (0..count).step_by(16) {
+    // The root profile requires the parent output to be certified before
+    // its child can spend it. Anchor every link with a signed transfer.
+    for n in 0..count {
         let height = store.read_chain_tip()?.height;
-        for n in start..count.min(start + 16) {
-            let cert = payment(&committee, &keys, &owner, &input, height, n as u64);
-            if n == 0 {
-                check_recovery(store.read_ledger()?, &cert)?;
-            }
-            input = postfiat_execution::owned_transfer_output_objects(
-                &cert.owner_pubkey_hex,
-                cert.order.nonce,
-                &cert.order.outputs,
-            )
-            .remove(0);
-            assert!(digests.insert(
-                postfiat_execution::fastpay_transfer_certificate_digest_v3(&cert).unwrap()
-            ));
-            originals.insert(
-                cert.order.recovery.lock_id.clone(),
-                FastPayCertificateV1::Transfer(cert.clone()),
-            );
-            owned_apply_v3_typed(
-                NodeOptions {
-                    data_dir: source.clone(),
-                },
-                cert,
-                "validator-0",
-            )?;
+        let (_, cert) = certified_transfer(
+            &committee,
+            &keys,
+            &owner,
+            vec![OwnedObjectRef {
+                id: input.id.clone(),
+                version: input.version,
+            }],
+            vec![OwnedOutputSpec {
+                owner_pubkey_hex: input.owner_pubkey_hex.clone(),
+                value: input.value - 1,
+                asset: input.asset.clone(),
+            }],
+            1,
+            n as u64,
+            (height, height + 2, height + 4),
+        );
+        if n == 0 {
+            check_recovery(store.read_ledger()?, &cert)?;
         }
-        create_transfer_batch(BatchTransferOptions {
-            data_dir: source.clone(),
-            key_file: None,
-            to: faucet.address.clone(),
-            amount: 1,
-            batch_file: batch_file.clone(),
-        })?;
+        assert!(digests.insert(
+            postfiat_execution::fastpay_transfer_certificate_digest_v3(&cert).unwrap()
+        ));
+        originals.insert(
+            cert.order.recovery.lock_id.clone(),
+            FastPayCertificateV1::Transfer(cert.clone()),
+        );
+        let applied = crate::fastpay_recovery_node::owned_apply_v3_with_result(
+            NodeOptions {
+                data_dir: source.clone(),
+            },
+            cert,
+            "validator-0",
+        )?;
+        // Account-profile output IDs bind the signed intent and lock.
+        let mut created = applied.effect.expect("fresh payment").created;
+        assert_eq!(created.len(), 1);
+        input = created.pop().unwrap();
+        let anchor = super::replicated_state_activation::engine_transfer_batch(
+            &store, &genesis, &store.read_ledger()?,
+        );
+        write_batch_file(&batch_file, &anchor)?;
         let receipts = apply_batch(ApplyBatchOptions {
             data_dir: source.clone(),
             batch_file: batch_file.clone(),
-            certificate_file: None,
+            certificate_file: Some(certify(&source, &batch_file, BATCH_KIND_TRANSPARENT)),
         })?;
-        assert!(receipts[0].accepted, "{receipts:?}");
-        if count >= 10_000 && (start + 16) % 64 == 0 {
-            println!("soak: {} certified payments", start + 16);
+        assert!(!receipts.is_empty());
+        assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+        if count >= 10_000 && (n + 1) % 64 == 0 {
+            println!("soak: {} certified payments", n + 1);
         }
     }
     let genesis_file = tmp.path().join("genesis.json");
@@ -308,6 +274,7 @@ fn workload(count: usize) -> io::Result<()> {
         &cut.state_root,
     )?;
     assert_eq!(cut, replayed);
+    assert_eq!(cut.height, first_anchor + count as u64 - 1);
     let mut sizes = BTreeMap::<&str, Size>::new();
     let mut max_metadata = 0;
     let mut max_values = 0;
@@ -410,7 +377,7 @@ fn workload(count: usize) -> io::Result<()> {
             }
         }
         if dir == &source {
-            for h in 3..=cut.height {
+            for h in first_anchor..=cut.height {
                 let mut block = db.block(h)?.unwrap();
                 let evidence = fs::read(archive.join(format!("{h:016x}.json")))?;
                 let saved: serde_json::Value = serde_json::from_slice(&evidence)?;

@@ -5,13 +5,13 @@
 
 ## BLUF
 
-`postfiat-testnet-1` runs release 17.1 on all six validators since 26 December. A setting that makes payments faster is now on at all six, and the best measured payment time is the floor for every later release ([#894](https://github.com/postfiatorg/postfiatl1v2/pull/894)). An overnight test runs the main functions of the white paper on six and on 25 validators. Its first results are below; the long run had not finished when this page was written.
+`postfiat-testnet-1` runs release 17.1 on all six validators since 26 December. A setting that makes payments faster is now on at all six, and the best measured payment time is the floor for every later release ([#894](https://github.com/postfiatorg/postfiatl1v2/pull/894)). An overnight test ran the main functions of the white paper on six and on 25 validators: rule changes, Cobalt and the USDC bridge passed at 25. The six-hour load run had not finished when this page was written (03:40 UTC).
 
 ## Current state
 
 ### Network
 
-- **Last observed state:** six validators on one release, blocks moving, height 14,269 (operator log, 28 December, 00:47 UTC).
+- **Last observed state:** six validators on one release, blocks moving, height 14,596 (operator log, 28 December, 02:40 UTC).
 - **Deployed release:** 17.1, complete on 26 December, 17:54 UTC. Release 17 was live from 25 December, 20:22 UTC. The validators were updated one at a time.
 - **After each update** a real FastPay payment was made. All six validators accepted it with the same result.
 - **Live probe for this page:** none. The numbers come from the operator's records.
@@ -36,18 +36,21 @@ The automatic check `release_speed_floor` is not written yet. Until then the ope
 
 | Layout | Payment | Best earlier median | New median | 95% within | Payments |
 |---|---|---:|---:|---:|---:|
-| Six live validators | Normal | 2.96 s (5 payments) | 2.88 s | 6.25 s | 50 |
+| Six live validators, client at another site | Normal | none on this layout | 2.88 s | 6.25 s | 50 |
+| Six live validators, client beside the proxy | Normal | 2.96 s (5 payments) | **1.44 s** | 4.70 s | 52 |
+| Six live validators, client beside the proxy | FastPay | 0.29 s (5 payments) | **0.44 s** | 0.75 s | 52 |
 | Six live validators, client far away | Normal | none on this layout | 2.24 s | 5.53 s | 52 |
 | Six live validators, client far away | FastPay | 1.68 s (4 payments, 17 December) | 1.77 s | 2.87 s | 52 |
-| 25 validators | Normal | 4.45 s | 4.78 s | 6.14 s | 50 |
-| 25 validators | Five normal at once | 14.9 s | 8.7 s | not recorded | 5 rounds |
+| 25 validators | Normal | 4.45 s | 4.92 s | 6.55 s | 50 |
+| 25 validators | Five normal at once | 14.9 s | 8.48 s | 10.85 s | 5 rounds |
+| 25 validators | FastPay | 1.36 s | 1.74 s | 11.35 s | 50 |
 
 How to read the table:
 
-- The layouts differ. The earlier live result had its client beside the proxy; the new one had a more distant client.
+- Compare only equal layouts. The records of 16 December had the client beside the proxy, and so do the two rows marked that way.
 - The new 25-validator results come from one shared test machine with its data in memory. The earlier 4.45 s came from [25 separate machines](../status/payment-speed-25-validators-20261222.md), the 14.9 s from [six hosts](../status/payment-performance-gate-20261218.md).
-- The live median meets the target of 3.5 s. The 95% target of 5.0 s is missed. No payment was lost in the live series.
-- FastPay on 25 validators has no result yet. Four of 50 attempts broke off before a certificate, so the series has to be repeated.
+- With the client beside the proxy, both live series meet every target: 3.5 s and 5.0 s for normal payments, 0.5 s for FastPay. None of the live payments failed.
+- FastPay on 25 validators misses its line of 1.6 s.
 
 ### Overnight test, 27 to 28 December
 
@@ -56,13 +59,16 @@ These are separate test chains, not the live network. A pass there is no stateme
 | Function | 25 validators | Six validators |
 |---|---|---|
 | Validators approve rule changes | passed: 17 of 25 accepted, 16 refused | passed |
-| Cobalt removes a validator, admits one and changes a key | passed | passed |
+| Cobalt removes a validator, admits one and changes a key, also under load and with the proposer down | passed | passed |
 | FastPay: two orders for one coin never both win | passed | passed |
-| Each payment has exactly one receipt | 365 of 365 | passed |
+| FastPay: every applied transfer settles | failed once: a transfer sent in its last valid block did not settle, and the sender kept the coin | passed |
+| Each payment has exactly one receipt | passed: 3,936 payments | passed |
 | 1, 8, 9 and all validators stopped | passed: with 9 stopped, blocks wait and then go on | not run |
-| NAVCoin: created up to the proved reserve, one more refused | not reached | passed |
-| USDC deposit credited once | not reached | passed |
-| Load limit and six hours of load | not reached | not run |
+| NAVCoin: created up to the proved reserve, one more refused; swap of two coins | not reached | passed |
+| USDC deposit credited once, withdrawal paid once and closed, with real proofs | passed | passed |
+| Withdrawal cancelled or expired: coins refunded once, never paid | not run | passed |
+| Load limit | 160 payments a minute, all seats on one machine | not run |
+| Six hours at 80 payments a minute | running since 02:52 UTC | not run |
 
 These tests ran a development build with rules that are not active on the live network.
 
@@ -75,10 +81,11 @@ These tests ran a development build with rules that are not active on the live n
 ## Next decision or action
 
 1. Finish the overnight run and add its results, including what failed or was not reached.
-2. Find the cause of the slow tail of live payments and measure 50 normal and 50 FastPay payments again.
+2. Reduce how often an idle validator writes its store to disk. First measurements on six test validators show clearly shorter payment times. Review it, then measure on 25.
 3. Write the automatic check `release_speed_floor` named in rule R4.
 4. Bring the network status pages up to date with a fresh reading.
 5. Take in the two small proposals from [#885](https://github.com/postfiatorg/postfiatl1v2/pull/885#issuecomment-7989468982): a named constant for the 8,192-block renewal term, and one line in the operator runbook.
+6. Refuse a FastPay order that is about to expire, so that the wallet makes a new one.
 
 ## References
 

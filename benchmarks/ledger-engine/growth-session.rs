@@ -31,23 +31,62 @@ fn run_growth_session(flags: &[String]) -> Result<(), String> {
             .map_err(|_| "expected a block height")?;
         let batch = format!("{dir}/transfer-{height}.json");
         let artifacts = format!("{dir}/round-{height}");
-        run_cli(
-            [
-                "batch-transfer",
-                "--data-dir",
-                dir,
-                "--key-file",
-                faucet,
-                "--to",
-                "pfaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "--amount",
-                "100",
-                "--batch-file",
-                &batch,
-            ]
-            .map(str::to_owned)
-            .into(),
-        )?;
+        let root = Path::new(faucet)
+            .parent()
+            .ok_or("missing fixture directory")?;
+        if height == 1 {
+            let appointment = root.join("appointment.json");
+            run_cli(vec![
+                "signed-asset-batch".into(),
+                "--data-dir".into(),
+                dir.into(),
+                "--batch-file".into(),
+                batch.clone(),
+                "--signed-asset-transaction-files".into(),
+                appointment.to_string_lossy().into_owned(),
+            ])?;
+        } else {
+            let address = |path: &Path| -> Result<String, String> {
+                let backup: postfiat_rpc_sdk::root_accounts::RootBackup =
+                    serde_json::from_reader(std::fs::File::open(path).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
+                Ok(backup.address.to_string())
+            };
+            let transfer = postfiat_node::wallet_sign_transfer_appointed(
+                postfiat_node::WalletSignTransferOptions {
+                    key_file: root.join("everyday.json"),
+                    chain_id: genesis.chain_id.clone(),
+                    genesis_hash: postfiat_execution::genesis_hash(&genesis),
+                    protocol_version: genesis.protocol_version,
+                    to: address(&root.join("recipient.json"))?,
+                    amount: 100,
+                    fee: 100,
+                    sequence: height - 1,
+                },
+                address(Path::new(faucet))?
+                    .parse()
+                    .map_err(|_| "invalid faucet address")?,
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+            postfiat_node::submit_signed_transfer_json_to_mempool(
+                postfiat_node::SignedTransferJsonSubmitOptions {
+                    data_dir: dir.into(),
+                    signed_transfer_json: serde_json::to_string(&transfer)
+                        .map_err(|e| e.to_string())?,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            run_cli(vec![
+                "mempool-batch".into(),
+                "--data-dir".into(),
+                dir.into(),
+                "--batch-file".into(),
+                batch.clone(),
+                "--max-transactions".into(),
+                "1".into(),
+            ])?;
+        }
         run_cli(
             [
                 "transport-peer-certified-batch-round",

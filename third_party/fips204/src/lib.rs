@@ -262,7 +262,7 @@ macro_rules! functionality {
             /// **Output**: Signature `𝜎 ∈ 𝔹𝜆/4+ℓ⋅32⋅(1+bitlen (𝛾1−1))+𝜔+𝑘`.
             ///
             /// # Errors
-            /// Returns an error when the random number generator fails or context too long.
+            /// Returns an error on RNG failure, an oversized context, or exhaustion of signing attempts.
             fn try_sign_with_rng(
                 &self, rng: &mut impl CryptoRngCore, message: &[u8], ctx: &[u8],
             ) -> Result<Self::Signature, &'static str> {
@@ -285,12 +285,9 @@ macro_rules! functionality {
                 // Note: step 10 is done within sign_internal() and 'below'
                 // 10: 𝑀 ′ ← BytesToBits(IntegerToBytes(0, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥) ∥ 𝑀
                 // 11: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-                let sig = ml_dsa::sign_internal::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN, SK_LEN, W1_LEN>(
+                ml_dsa::sign_internal::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN, SK_LEN, W1_LEN>(
                     BETA, GAMMA1, GAMMA2, OMEGA, TAU, &self, message, ctx, &[], &[], rnd, false
-                );
-
-                // 12: return 𝜎
-                Ok(sig)
+                )
             }
 
 
@@ -304,7 +301,7 @@ macro_rules! functionality {
             /// **Output**: ML-DSA signature `𝜎 ∈ 𝔹^{𝜆/4+ℓ⋅32⋅(1+bitlen(𝛾1 −1))+𝜔+𝑘}`.
             ///
             /// # Errors
-            /// Returns an error when the random number generator fails or context too long.
+            /// Returns an error on RNG failure, an oversized context, or exhaustion of signing attempts.
             fn try_hash_sign_with_rng(
                 &self, rng: &mut impl CryptoRngCore, message: &[u8], ctx: &[u8], ph: &types::Ph,
             ) -> Result<Self::Signature, &'static str> {
@@ -331,12 +328,9 @@ macro_rules! functionality {
                 // Note: step 23 is performed within `sign_internal()` and below.
                 // 23: 𝑀 ′ ← BytesToBits(IntegerToBytes(1, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥 ∥ OID ∥ PH𝑀 )
                 // 24: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-                let sig = ml_dsa::sign_internal::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN, SK_LEN, W1_LEN>(
+                ml_dsa::sign_internal::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN, SK_LEN, W1_LEN>(
                     BETA, GAMMA1, GAMMA2, OMEGA, TAU, &self, message, ctx, &oid, &phm[0..phm_len], rnd, false
-                );
-
-                // 25: return 𝜎
-                Ok(sig)
+                )
             }
 
 
@@ -500,6 +494,46 @@ macro_rules! functionality {
             use rand_chacha::rand_core::SeedableRng;
 
             #[test]
+            fn private_key_coefficient_ranges() {
+                let (pk, sk) = KG::keygen_from_seed(&[7; 32]);
+                let bytes = sk.into_bytes();
+                let decoded = PrivateKey::try_from_bytes(bytes).unwrap();
+                let sig = decoded.try_sign_with_seed(&[8; 32], b"roundtrip", &[]).unwrap();
+                assert!(pk.verify(b"roundtrip", &sig, &[]));
+
+                let bits = helpers::bit_length(2 * ETA);
+                let invalid = u8::try_from(2 * ETA + 1).unwrap(); // encodes -eta - 1
+                for i in 0..L + K {
+                    let mut bad = bytes;
+                    let start = 128 + i * 32 * bits;
+                    bad[start] = (bad[start] & (u8::MAX << bits)) | invalid;
+                    let reason = if i < L {
+                        "Alg 25: s1 out of range"
+                    } else {
+                        "Alg 25: s2 out of range"
+                    };
+                    assert_eq!(PrivateKey::try_from_bytes(bad).err(), Some(reason));
+                }
+            }
+
+            #[test]
+            fn signing_stops_after_814_rejections() {
+                let (_, mut sk) = KG::keygen_from_seed(&[9; 32]);
+                // Bypass decoding to simulate a corrupt expanded key. Multiplying the
+                // challenge by this constant makes z exceed the bound for every mask.
+                let mut polynomial = types::R0;
+                polynomial.0[0] = 3 * GAMMA1;
+                let [corrupt] = helpers::to_mont(&ntt::ntt(&[polynomial]));
+                sk.s_1_hat_mont[0] = corrupt;
+                sk.s_1_hat_mont[1].0.fill(i32::MIN);
+                sk.s_2_hat_mont[0].0.fill(i32::MAX);
+                assert_eq!(
+                    sk.try_sign_with_seed(&[0; 32], b"bounded", &[]).err(),
+                    Some("ML-DSA.Sign: rejection sampling limit reached")
+                );
+            }
+
+            #[test]
             fn smoke_test() {
                 let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(123);
                 let message1 = [0u8, 1, 2, 3, 4, 5, 6, 7];
@@ -566,10 +600,9 @@ macro_rules! functionality {
             let (_pk, sk) = ml_dsa::key_gen::<true, K, L, PK_LEN, SK_LEN>(rng, ETA)?;
             let mut rnd = [0u8; 32];
             rng.try_fill_bytes(&mut rnd).map_err(|_| "Random number generator failed")?;
-            let sig = ml_dsa::sign_internal::<true, K, L, LAMBDA_DIV4, SIG_LEN, SK_LEN, W1_LEN>(
+            ml_dsa::sign_internal::<true, K, L, LAMBDA_DIV4, SIG_LEN, SK_LEN, W1_LEN>(
                 BETA, GAMMA1, GAMMA2, OMEGA, TAU, &sk, message, &[1], &[2], &[3], rnd, true
-            );
-            Ok(sig)
+            )
         }
 
         #[deprecated = "Temporary function to allow application of internal nist vectors; will be removed"]
@@ -581,15 +614,14 @@ macro_rules! functionality {
         /// the last `nist=true` function argument). This is expected to change such that the full API can
         /// be robustly tested - when this happens, this function will no longer be needed.
         /// # Errors
-        /// Propagate errors from the `sign_finish()` function (for failing RNG).
+        /// Returns an error on an oversized context or exhaustion of signing attempts.
         pub fn _internal_sign(
             sk: &PrivateKey, message: &[u8], ctx: &[u8], rnd: [u8; 32]
         ) -> Result<[u8; SIG_LEN], &'static str> {
             helpers::ensure!(ctx.len() < 256, "_internal_sign: ctx too long");
-            let sig = ml_dsa::sign_internal::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN, SK_LEN, W1_LEN>(
+            ml_dsa::sign_internal::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN, SK_LEN, W1_LEN>(
                 BETA, GAMMA1, GAMMA2, OMEGA, TAU, sk, message, ctx, &[], &[], rnd, true
-            );
-            Ok(sig)
+            )
         }
 
         #[deprecated = "Temporary function to allow application of internal nist vectors; will be removed"]

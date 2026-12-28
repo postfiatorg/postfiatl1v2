@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time consecutive certified transfers on each six-process disposable benchmark genesis."""
+"""Measure a key appointment and certified transfers on six local validators."""
 import argparse
 import json
 import os
@@ -14,6 +14,7 @@ import tempfile
 import time
 
 
+from engine_profile import create_profile, install_signer, prepare_payments
 from resident_session import read_rounds, receive_round
 
 
@@ -101,10 +102,7 @@ def measure(binary, parent, out, count, blocks):
     with tempfile.TemporaryDirectory(prefix=f"ledger-growth-{count}-", dir=parent) as tmp:
         p = Path(tmp)
         dirs = [p/f"validator-{i}" for i in range(6)]
-        gen = p/"genesis.json"
-        gen.write_text(json.dumps(dict(chain_id=f"ledger-engine-growth-{count}",protocol_version=1,validator_count=6,
-             native_supply_atoms=1000000000,replicated_state_v2_activation_height=1,ordered_history_v2_activation_height=1,
-             ledger_engine_row_version=1,ledger_engine_activation_height=1,consensus_v2_activation_height=1)))
+        gen = create_profile(binary, p, f"ledger-engine-growth-{count}")
         now=time.monotonic()
         run("init", "--data-dir", dirs[0], "--node-id", dirs[0].name, "--genesis-file", gen,
             "--faucet-key-output", p/"faucet.json")
@@ -117,9 +115,9 @@ def measure(binary, parent, out, count, blocks):
             run("engine-benchmark-replica","--data-dir",d,"--node-id",d.name)
         # The height-one cut may unlink its WAL. An open descriptor retains its bytes.
         first_wal = (dirs[0] / "ledger-engine/wal/0000000000000001").open("rb")
-        keys = json.loads((dirs[0]/"validator_keys.json").read_text())["validators"]
+        prepare_payments(binary, p)
         for d in dirs:
-            (d/"validator_keys.json").write_text(json.dumps(dict(validators=[next(k for k in keys if k["node_id"]==d.name)])))
+            install_signer(gen, d)
         topology = p/"topology.json"
         for base in range(25012,29000,20):
             sockets=[]
@@ -180,29 +178,38 @@ def measure(binary, parent, out, count, blocks):
                 procs[proposer].stdin.flush()
                 if height > blocks:
                     directory = dirs[proposer]
-                    vote = directory/f"round-{height}"/"votes"/f"{directory.name}.block_vote.json"
-                    while not vote.exists():
+                    # A profile proposer persists its signed prepare in the v2
+                    # safety record. It emits no legacy block_vote.json.
+                    safety = directory / "consensus-v2-safety"
+                    while True:
                         if procs[proposer].poll() is not None or time.monotonic() - restart_start > 2400:
                             raise RuntimeError(f"restarted validator failed to vote at height {height}")
+                        record = next(safety.glob(f"epoch-*-height-{height}.json"), None)
+                        if record is not None:
+                            state = json.loads(record.read_text())
+                            if ((state.get("highest_prepare_round") or {}).get("height") == height
+                                    and state.get("last_signed_vote_digest")):
+                                break
                         time.sleep(0.01)
                     restart_to_vote = time.monotonic() - restart_start
                 result = receive_round(responses[proposer], height)
                 assert result["round_ok"] and result["local_accepted_count"] == 1 and result["all_sends_verified"]
                 if height > blocks:
-                    assert vote == Path(result["local_vote_file"])
+                    assert not result["local_vote_file"]
                 states = [result["local_state"]] + [r["ack"]["certified_state"] for r in result["sends"]]
                 assert len(states) == len({r["node_id"] for r in states}) == 6
                 assert {r["block_height"] for r in states} == {height}
                 assert len({(r["state_root"], r["block_tip_hash"]) for r in states}) == 1
                 (out/f"round-{height:02}.json").write_text(json.dumps(result) + "\n")
                 timings = result["timings"]
-                signatures = [target["vote_request_breakdown"]["remote_handling"]["block_vote_breakdown"]["mldsa_signing_ms"]
-                              for target in timings["vote_request_targets"]]
+                # Registered-profile consensus-v2 vote signing runs outside legacy
+                # block_vote_breakdown.mldsa_signing_ms (which stays 0.0), so report
+                # signing_ms as None rather than a misleading zero.
                 durability = [target["transactional_work"]["durable_commit_micros"]/1000
                               for target in timings["certified_send_targets"]]
                 samples.append(dict(height=height, proposer=proposer, total_ms=timings["total_ms"],
                     execution_ms=timings["local_apply_breakdown"]["execute_batch_ms"],
-                    storage_ms=statistics.median(durability), signing_ms=statistics.median(signatures),
+                    storage_ms=statistics.median(durability), signing_ms=None,
                     network_ms=sum(timings[k] for k in ("vote_requests_ms", "consensus_v2_precommit_votes_ms", "certified_sends_ms")),
                     rss_kib=[resident_kib(procs[i].pid) for i in range(6)], after_restart=height > blocks))
                 if height == 1 or height % 256 == 0:

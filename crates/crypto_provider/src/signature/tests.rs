@@ -24,6 +24,41 @@ fn slh_candidates() -> [SignatureScheme; 2] {
 }
 
 #[test]
+fn ml_dsa_import_rejects_out_of_range_secret_coefficients() {
+    // ML-DSA-44 is available only via the vendored decoder. The provider
+    // imports 65 and 87 private keys as part of signing.
+    let (_, key) = fips204::ml_dsa_44::KG::keygen_from_seed(&[42; 32]);
+    let bytes = key.into_bytes();
+    assert!(fips204::ml_dsa_44::PrivateKey::try_from_bytes(bytes).is_ok());
+    for start in [128, 128 + 4 * 96] {
+        let mut bad = bytes;
+        bad[start] = (bad[start] & !7) | 5;
+        assert!(fips204::ml_dsa_44::PrivateKey::try_from_bytes(bad).is_err());
+    }
+
+    for (scheme, l, bits, eta) in [
+        (SignatureScheme::MlDsa65, 5, 4, 4),
+        (SignatureScheme::MlDsa87, 7, 3, 2),
+    ] {
+        let pair = keygen_from_seed(scheme, &[42; 32]).unwrap();
+        let signature = sign(scheme, &pair.private_key, b"ctx", b"message").unwrap();
+        verify(scheme, &pair.public_key, b"ctx", b"message", &signature).unwrap();
+        for (start, reason) in [
+            (128, "Alg 25: s1 out of range"),
+            (128 + l * 32 * bits, "Alg 25: s2 out of range"),
+        ] {
+            let mut bad = pair.private_key.clone();
+            // BitUnpack decodes eta minus the packed value.
+            bad[start] = (bad[start] & (u8::MAX << bits)) | (2 * eta + 1);
+            assert_eq!(
+                sign(scheme, &bad, b"ctx", b"message"),
+                Err(SignatureError::MalformedKey { scheme, reason })
+            );
+        }
+    }
+}
+
+#[test]
 fn scheme_metadata_matches_standards_and_cnsa_policy() {
     assert_eq!(SignatureScheme::MlDsa65.algorithm_id(), "ML-DSA-65");
     assert_eq!(SignatureScheme::MlDsa65.public_key_len(), 1_952);

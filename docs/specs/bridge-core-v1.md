@@ -512,9 +512,54 @@ python3 -B scripts/check-lean-formal-proofs --check-sources --strict-sources
 ### 7.3 Build coverage and other packages
 
 - The lane workflow builds two clean trees with Docker, compares bytes, derives the key and checks the record. Arc CI covers Arc ingress and egress for two named releases, including a native historical pfETH egress build. That job does not rebuild WETH ingress.
-- The inventory check reports **10 systems, 243 public fields, 123 source hashes** and `pfeth_ingress=source_changed_after_committed_build`. The check accepts this known drift in shared Ethereum guest source, so a passing result leaves the warning open.
+- The inventory check reports **10 systems, 244 public fields, 126 source hashes** and `pfeth_ingress=source_changed_after_committed_build`. The check accepts this known drift in shared Ethereum guest source, so a passing result leaves the warning open.
 - Uniswap V1 records an ELF and key with no Groth16 proof generated. V2 has its own entry point and identity record. Neither record establishes a deployed contract.
-- Separate packages cover Arbitrum Nitro, Sepolia, older Solana ingress and Arc deposit, header sync and refund. Their presence establishes source scope only.
+- Separate packages cover Ethereum Sepolia, older Solana ingress and Arc deposit, header sync and refund. Their presence establishes source scope only.
+
+#### Arbitrum retirement
+
+The consensus setting `arbitrum_bridge_retirement_v1_activation_height` defaults to
+`None`. Validators can schedule it with
+`postfiat-node ratify-arbitrum-bridge-retirement-v1-activation-height` and the usual
+signed governance process. The earliest committed positive height wins and must be
+strictly later than the amendment block. Outstanding supply, pending claims and
+redemptions do not block ratification. Until activation, execution and replay use the
+historical rules, including for deposits made after ratification.
+
+**Choose an activation height that gives operators time to finish both steps.**
+
+- Close all paths for new Arbitrum deposits and claim open deposits before activation.
+  If a deposit has reached Arbitrum but has no proposal on Post Fiat at activation,
+  it cannot be credited. An expired deposit cannot be renewed at or after activation.
+- Settle or move Arbitrum-backed NAVCoin positions that may redeem above their
+  entry value. The gain requires unallocated value from counted receipts in the
+  same bucket. From activation onward, operators cannot submit new Arbitrum
+  receipts for counting to cover a shortfall.
+
+At and after activation, the network rejects new profile registrations, route
+activations, verifier updates, deposit proposals (including renewals) and direct
+receipt submissions for either Arbitrum SP1 verifier kind or an Arbitrum One or
+Sepolia source (42161 or 421614). It also rejects `VaultBridgeMintFromReceipts`
+for Arbitrum buckets. Retiring the latest route never reactivates an older route.
+
+An issuer can still bind an asset to an existing Arbitrum profile. If several profiles
+share the bucket's source and route policy, rebind to the intended profile before
+burning to disambiguate the exit. Rebinding does not reopen ingress.
+
+Deposits admitted before activation can still finalize and be claimed under their
+pinned rules. Holders can continue to use `VaultBridgeBurnToRedeem` against their
+backed buckets, prove withdrawals with the shared pfUSDC egress guest and settle
+redemptions. Conservation reports still include retired vaults and outstanding
+claims. Ethereum, Arc and Solana routes keep their existing rules.
+
+The deposit CLI and wallet proxy no longer start Arbitrum ingress jobs. The proxy
+warns and skips a leftover `arbitrum-one-usdc-v1` row. The Nitro and bonded ingress
+guests and capture commands have been removed. Retain the prover needed to complete
+any existing bonded lifecycle and keep withdrawal proving available until exits finish.
+Reconcile [legacy vaults and claims](../runbooks/pfusdc-backing-headroom.md) against
+each deployment. Governance leaves EVM custody unchanged. Obtain separate founder
+approval for custody changes, withdrawals, drains or pauses. A V2 vault pause also
+blocks proof withdrawals.
 
 ## 8. Open Gaps & Pre-Mainnet Promotion Gates
 
@@ -591,7 +636,7 @@ Paths refer to the baseline unless a dependency revision or version follows `@`.
 | §7.2 | PFT lane export | `programs/pft-lane-export/src/main.rs:13-27`<br>`programs/pft-lane-export/releases.json:1-6,608-669`<br>`programs/pft-lane-export/program-info.json:4-24`<br>`docs/handoffs/2026-12-11___dravlic__validator_3_started_677_merged_r9_install_note_604_cut_to_its_core.md:87-89` |
 | §7.3 | Build workflows and inventory | `.github/workflows/pft-lane-export-identity.yml:74-114,135-155`<br>`.github/workflows/arc-proof-identities.yml:28-30,54-81,84-110,135-142`<br>`scripts/test-proof-public-input-inventory:35-76,129-165,253-274,297-302`<br>`programs/pfeth-eth-mainnet-ingress/src/main.rs:5-12` |
 | §7.3 | Uniswap packages | `programs/pftl-uniswap-receipt/src/main.rs:11-25`<br>`programs/pftl-uniswap-receipt/program-info.json:3-21`<br>`programs/pftl-uniswap-receipt-v2/src/main.rs:5-10`<br>`programs/pftl-uniswap-receipt-v2/program-info.json:1-5` |
-| §7.3 | Other guests | `programs/pfusdc-ingress/src/lib.rs:367-417`<br>`programs/pfusdc-eth-ingress/src/lib.rs:286-299`<br>`programs/pfusdc-sol-ingress/src/main.rs:5-10`<br>`programs/pfusdc-arc-ingress/src/main.rs:4-11`<br>`programs/pfusdc-arc-ingress/src/header_sync.rs:3-9`<br>`programs/pfusdc-egress/src/arc_refund.rs:4-7` |
+| §7.3 | Other guests | `programs/pfusdc-eth-ingress/src/lib.rs:286-299`<br>`programs/pfusdc-sol-ingress/src/main.rs:5-10`<br>`programs/pfusdc-arc-ingress/src/main.rs:4-11`<br>`programs/pfusdc-arc-ingress/src/header_sync.rs:3-9`<br>`programs/pfusdc-egress/src/arc_refund.rs:4-7` |
 
 ## What a return certificate establishes
 

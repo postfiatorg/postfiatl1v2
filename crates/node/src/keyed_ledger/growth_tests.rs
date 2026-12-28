@@ -175,7 +175,8 @@ fn unchanged_shielded_suffix_growth() -> io::Result<()> {
     use postfiat_storage::OrderedHistoryCommitment;
     use postfiat_types::{BridgeState, ShieldedState};
     let mut genesis = Genesis::new_with_validator_count("ledger-envelope-growth", 6);
-    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    genesis.replicated_state_v2_activation_height = Some(0);
     genesis.ordered_history_v2_activation_height = Some(1);
     genesis.ledger_engine_activation_height = Some(1);
     genesis.ledger_engine_row_version = Some(1);

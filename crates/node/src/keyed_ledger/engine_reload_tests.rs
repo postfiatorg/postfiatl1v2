@@ -281,6 +281,7 @@ fn recover_before_service_lock_order_child() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn recover_before_service_obeys_redb_before_commit_lock_order() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -288,9 +289,11 @@ fn recover_before_service_obeys_redb_before_commit_lock_order() -> io::Result<()
     let genesis_file = dir.path().join("genesis.json");
     let mut genesis = crate::Genesis::new_with_validator_count("lock-order-test", 4);
     genesis.ordered_history_v2_activation_height = Some(1);
-    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    genesis.replicated_state_v2_activation_height = Some(0);
     genesis.ledger_engine_activation_height = Some(1);
     genesis.ledger_engine_row_version = Some(1);
+    crate::tests::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
     std::fs::write(&genesis_file, serde_json::to_vec(&genesis)?)?;
     crate::init_from_genesis_file(crate::InitFromGenesisFileOptions {
         data_dir: data_dir.clone(),

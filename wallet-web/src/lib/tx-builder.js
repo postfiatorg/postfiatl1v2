@@ -36,6 +36,8 @@ export const PAYMENT_MEMO_LIMITS = {
 
 export const FASTPAY_MIN_BFT_VALIDATORS = 4;
 export const FASTPAY_MAX_BFT_VALIDATORS = 128;
+export const FASTPAY_TOO_EARLY_RESENDS = 3;
+export const FASTPAY_TOO_EARLY_WAIT_MS = 1500;
 
 export function fastPayBftQuorum(validatorCount) {
   if (
@@ -214,12 +216,37 @@ export class TxBuilder {
     return response.result;
   }
 
-  fastPayRecoveryWindow(capabilities) {
+  // Validators commit a block at slightly different moments. Starting one block
+  // back keeps those a block behind from refusing the order as too early.
+  async fastPayStartHeight(capabilities) {
+    const current = Number(capabilities.current_height);
+    let committee;
+    try {
+      const response = await this.rpc.fastpayRecoveryCommittee(capabilities.committee_epoch);
+      committee = response?.ok ? response.result?.committee : null;
+    } catch (error) {
+      console.warn('FastPay committee read failed:', error?.message || error);
+    }
+    const first = Number(committee?.valid_from_height);
+    // Without the committee's first block only the reported height is known to be allowed.
+    if (
+      Number(committee?.committee_epoch) !== Number(capabilities.committee_epoch)
+      || committee.registry_root !== capabilities.domain.registry_id
+      || !Number.isSafeInteger(first)
+      || first < 1
+      || first > current
+    ) {
+      return current;
+    }
+    return Math.max(first, current - 1);
+  }
+
+  fastPayRecoveryWindow(capabilities, start) {
     const current = Number(capabilities?.current_height);
     const validity = Number(capabilities?.policy?.max_validity_blocks);
     const recovery = Number(capabilities?.policy?.max_recovery_blocks);
     const committeeEpoch = Number(capabilities?.committee_epoch);
-    const expires = current + validity;
+    const expires = start + validity;
     const closes = expires + recovery;
     if (
       capabilities?.schema !== 'postfiat-fastpay-recovery-capabilities-v1'
@@ -227,8 +254,9 @@ export class TxBuilder {
       || typeof capabilities?.domain?.registry_id !== 'string'
       || !/^[0-9a-f]{96}$/.test(capabilities.domain.registry_id)
       || capabilities?.policy?.schema !== 'postfiat-fastpay-recovery-policy-v1'
-      || ![current, validity, recovery, committeeEpoch, expires, closes].every(Number.isSafeInteger)
-      || current <= 0
+      || ![current, start, validity, recovery, committeeEpoch, expires, closes].every(Number.isSafeInteger)
+      || start <= 0
+      || start > current
       || validity <= 0
       || recovery <= 0
       || committeeEpoch <= 0
@@ -240,7 +268,7 @@ export class TxBuilder {
       schema: 'postfiat-fastpay-order-recovery-v1',
       committee_epoch: committeeEpoch,
       lock_id: '0'.repeat(96),
-      valid_from_height: current,
+      valid_from_height: start,
       expires_at_height: expires,
       recovery_closes_at_height: closes,
     };
@@ -307,10 +335,21 @@ export class TxBuilder {
 
   async collectFastPayV3Votes(signedOrder, validators, quorum, unwrap = false) {
     const signedOrderJson = stringifyRpcJson(signedOrder);
+    const sign = unwrap ? this.rpc.ownedUnwrapSignV3 : this.rpc.ownedSignV3;
+    let collecting = true;
+    // Resend only these signed bytes. A second order for the same input can lock it.
+    const requestVote = async validatorId => {
+      for (let resends = 0; ; resends += 1) {
+        const resp = await sign.call(this.rpc, signedOrderJson, validatorId);
+        const tooEarly = !resp?.ok && /\bNotYetValid\b/.test(resp?.error?.message);
+        if (!tooEarly || resends >= FASTPAY_TOO_EARLY_RESENDS) return resp;
+        await new Promise(resolve => setTimeout(resolve, FASTPAY_TOO_EARLY_WAIT_MS));
+        if (!collecting) return resp;
+      }
+    };
     const pending = new Set(validators.map((validator) => {
       const validatorId = validator.node_id || validator.validator_id || validator.id;
-      const request = (unwrap ? this.rpc.ownedUnwrapSignV3 : this.rpc.ownedSignV3)
-        .call(this.rpc, signedOrderJson, validatorId)
+      const request = requestVote(validatorId)
         .then(resp => ({ validatorId, resp }))
         .catch(error => ({ validatorId, error }));
       return { validatorId, request };
@@ -341,6 +380,7 @@ export class TxBuilder {
         });
       }
     }
+    collecting = false;
     return { votes, failures };
   }
 
@@ -920,8 +960,9 @@ export class TxBuilder {
     const domain = recoveryCapabilities?.domain || (server?.owned_lane_enabled && server.owned_certificate_domain);
     if (!domain) throw new Error('FastPay certificate domain is unavailable');
     assertWalletNetwork(domain);
+    const startHeight = recoveryCapabilities ? await this.fastPayStartHeight(recoveryCapabilities) : null;
     return { ...domain, kind, to, changeOwner, amount: parsePftToAtomsBigInt(amountPft),
-      fee: parsePftToAtomsBigInt(feePft, { allowZero: true }), domain, recoveryCapabilities };
+      fee: parsePftToAtomsBigInt(feePft, { allowZero: true }), domain, recoveryCapabilities, startHeight };
   }
 
   async sendOwnedTransfer(backupJson, ownerPubkeyHex, ownedObjects, recipientPubkeyHex, amountPft, feePft, validators, reviewedQuote) {
@@ -1163,7 +1204,7 @@ export class TxBuilder {
     }
     const order = {
       domain: capabilities.domain,
-      recovery: this.fastPayRecoveryWindow(capabilities),
+      recovery: this.fastPayRecoveryWindow(capabilities, reviewedQuote.startHeight),
       inputs: [{ id: input.id, version: input.version }],
       outputs,
       fee: jsonAtomValue(feeAtomsBig),
@@ -1510,7 +1551,7 @@ export class TxBuilder {
     }
     const order = {
       domain: capabilities.domain,
-      recovery: this.fastPayRecoveryWindow(capabilities),
+      recovery: this.fastPayRecoveryWindow(capabilities, reviewedQuote.startHeight),
       inputs: inputs.map(input => ({ id: input.id, version: input.version })),
       to_address: toAddress,
       amount: jsonAtomValue(amountAtomsBig),

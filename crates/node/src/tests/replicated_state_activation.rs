@@ -403,17 +403,26 @@ fn backend_equivalence_transfer_journal(
     let mut ledger = store
         .read_ledger()
         .expect("read backend-equivalence ledger");
-    let faucet = read_transfer_key_file(store.data_dir(), None)
-        .expect("read backend-equivalence faucet key");
-    let transfer =
-        build_signed_transfer(genesis, &ledger, store.data_dir(), None, faucet.address, 1)
-            .expect("build backend-equivalence transfer");
-    let batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(genesis),
-        vec![transfer],
-    )
-    .expect("build canonical backend-equivalence batch")
-    .batch;
+    let legacy_batch = || {
+        let faucet = read_transfer_key_file(store.data_dir(), None).unwrap();
+        let transfer =
+            build_signed_transfer(genesis, &ledger, store.data_dir(), None, faucet.address, 1)
+                .expect("build backend-equivalence transfer");
+        postfiat_mempool_dag::build_transaction_batch(
+            &mempool_batch_domain(genesis),
+            vec![transfer],
+        )
+        .expect("build canonical backend-equivalence batch")
+        .batch
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    let batch = if genesis.root_account_hash.is_some() {
+        engine_transfer_batch(store, genesis, &ledger)
+    } else {
+        legacy_batch()
+    };
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let batch = legacy_batch();
     let height = store
         .read_chain_tip()
         .expect("read backend-equivalence tip")
@@ -426,7 +435,7 @@ fn backend_equivalence_transfer_journal(
         &mut ledger,
         &batch,
         height,
-        AssetExecutionCompatibility::strict(),
+        AssetExecutionCompatibility::strict().with_account_profile(genesis),
     );
     assert_eq!(receipts.len(), 1);
     assert!(receipts[0].accepted, "{receipts:?}");
@@ -3194,10 +3203,9 @@ fn carried_over_genesis_and_raw_ledger_component_are_domain_bound() -> io::Resul
     genesis.ledger_engine_row_version = Some(1);
     assert!(genesis.validate().is_err());
     genesis.ledger_engine_activation_height = Some(1);
-    assert_eq!(
-        Genesis::from_json(&genesis.to_json().unwrap()).unwrap(),
-        genesis
-    );
+    // Keep the original raw state-root vector byte-for-byte, but refuse
+    // this pre-profile engine configuration at the genesis boundary.
+    assert!(Genesis::from_json(&genesis.to_json().unwrap()).is_err());
 
     let genesis_digest = genesis_hash(&genesis);
     let start = OrderedHistoryCommitment::genesis(
@@ -3282,7 +3290,12 @@ fn validator_without_engine_rejects_engine_genesis_before_initialization_or_sign
     genesis.ordered_history_v2_activation_height = Some(1);
     genesis.ledger_engine_activation_height = Some(1);
     genesis.ledger_engine_row_version = Some(1);
-    store.write_genesis(&genesis)?;
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    let unsupported = crate::state_commitment::require_validator_ledger_profile(&genesis).unwrap_err();
+    assert_eq!(unsupported.kind(), io::ErrorKind::Unsupported);
+    assert!(unsupported.to_string().contains("requires a keyed-ledger node"));
+    genesis.root_account_hash = None;
+    assert!(store.write_genesis(&genesis).is_err());
     let genesis_file = fixture.join("input.json");
     std::fs::write(&genesis_file, genesis.to_json().expect("serialize genesis"))?;
     let data_dir = fixture.join("validator");
@@ -3292,32 +3305,88 @@ fn validator_without_engine_rejects_engine_genesis_before_initialization_or_sign
         genesis_file,
     })
     .expect_err("refuse a validator without a signing-compatible row projection");
-    assert_eq!(
-        init_error.kind(),
-        io::ErrorKind::Unsupported,
+    assert!(
+        init_error.to_string().contains("root_account_hash"),
         "{init_error}"
     );
     assert!(!data_dir.exists());
-    let guard_error =
-        crate::storage_vote_guard::require_unambiguous_storage_for_vote(&fixture, 1, None)
-            .expect_err("refuse to sign this genesis even from a preexisting data directory");
-    assert!(
-        guard_error
-            .to_string()
-            .contains("requires a keyed-ledger node"),
-        "{guard_error}"
-    );
+    std::fs::copy(fixture.join("input.json"), fixture.join(GENESIS_FILE))?;
+    // Add the normal integrity tag before validation rejects the historical profile.
+    let migration = NodeStore::try_new_for_legacy_migration(&fixture)?;
+    assert!(migration.read_genesis().unwrap_err().to_string().contains("root_account_hash"));
+    let guard_error = crate::storage_vote_guard::require_unambiguous_storage_for_vote(&fixture, 1, None)
+        .expect_err("refuse to sign from an unsupported preexisting data directory");
+    assert_eq!(guard_error.kind(), io::ErrorKind::InvalidData);
+    assert!(guard_error.to_string().contains("root_account_hash"), "{guard_error}");
     std::fs::remove_dir_all(fixture)
 }
 
-#[cfg(feature = "keyed-ledger")]
-fn engine_test_genesis() -> Genesis {
-    let mut genesis = Genesis::new("engine-activation-test");
-    genesis.ordered_history_v2_activation_height = Some(1);
-    genesis.replicated_state_v2_activation_height = Some(1);
-    genesis.ledger_engine_row_version = Some(1);
-    genesis.ledger_engine_activation_height = Some(1);
-    genesis
+#[cfg(feature = "new-devnet-accounts")]
+fn init_test_engine(dir: &Path, chain_id: &str) -> io::Result<Genesis> {
+    let mut genesis = Genesis::new(chain_id);
+    super::fastpay_account_epoch::init_engine_profile(dir, &mut genesis)?;
+    Ok(genesis)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn engine_transfer_batch(
+    store: &NodeStore,
+    genesis: &Genesis,
+    ledger: &LedgerState,
+) -> TransactionBatch {
+    use postfiat_rpc_sdk::root_accounts::{
+        sign_control, Domain, EverydayBackup, Operation, RootBackup,
+    };
+    let root: RootBackup =
+        serde_json::from_slice(&fs::read(store.data_dir().join(FAUCET_KEY_FILE)).unwrap()).unwrap();
+    let domain = Domain {
+        chain_hash: genesis.root_account_hash.unwrap(),
+        chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let key = EverydayBackup::from_seed(&[17; 32]).unwrap();
+    let account = ledger.account(&root.address.to_string()).unwrap();
+    let epoch = account.root_authority.as_ref().unwrap().epoch;
+    if epoch == 0 {
+        let consent = key.consent(&domain, root.address, 0).unwrap();
+        let tx = sign_control(&root, &domain, Operation::Appoint(consent), 1, 0, 1500).unwrap();
+        return postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
+            &mempool_batch_domain(genesis),
+            vec![],
+            vec![],
+            vec![serde_json::from_slice(&tx).unwrap()],
+        )
+        .unwrap()
+        .batch;
+    }
+    let transfer = postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
+        postfiat_rpc_sdk::WalletAccount::Appointed {
+            chain_hash: domain.chain_hash,
+            backup: &key,
+            owner: root.address,
+            epoch,
+            chain_id: &genesis.chain_id,
+            genesis_hash: &genesis_hash(genesis),
+            protocol_version: domain.protocol_version,
+        },
+        postfiat_rpc_sdk::WalletSignTransferFields {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(genesis),
+            protocol_version: domain.protocol_version,
+            to: root.address.to_string(),
+            amount: 1,
+            fee: 100,
+            sequence: account.sequence + 1,
+        },
+    )
+    .unwrap();
+    postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(genesis), vec![transfer])
+        .unwrap()
+        .batch
 }
 
 #[cfg(feature = "new-devnet-accounts")]
@@ -3330,24 +3399,8 @@ fn keyed_root_profile_restart() -> io::Result<()> {
 
     let dir = tempfile::tempdir()?;
     let data = dir.path();
-    let mut genesis = engine_test_genesis();
-    genesis.root_account_hash = Some(ChainHash::Sha3_384);
-    genesis.replicated_state_v2_activation_height = Some(0);
-    let (_, members) = super::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
-    init_with_genesis(data.into(), "validator-0".into(), genesis.clone())?;
-    let vote_key = &members[0].0;
+    let genesis = init_test_engine(data, "engine-activation-test")?;
     let key_file = data.join(VALIDATOR_KEYS_FILE);
-    write_validator_key_file(
-        &key_file,
-        &ValidatorKeyFile {
-            validators: vec![ValidatorKeyRecord {
-                node_id: "validator-0".into(),
-                algorithm_id: vote_key.scheme.algorithm_id().into(),
-                public_key_hex: bytes_to_hex(&vote_key.public_key),
-                private_key_hex: bytes_to_hex(&vote_key.private_key),
-            }],
-        },
-    )?;
     let domain = Domain {
         chain_id: genesis.chain_id.clone(),
         chain_hash: ChainHash::Sha3_384,
@@ -3457,10 +3510,10 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     wrong.validator_profile = None;
     wrong.account_governance = None;
     wrong.replicated_state_v2_activation_height = Some(1);
-    wrong.validate().unwrap();
+    assert!(wrong.validate().is_err());
     let error = crate::keyed_ledger::runtime::parent(&store, &wrong).unwrap_err();
     assert!(
-        error.to_string().contains("genesis account profile"),
+        error.to_string().contains("ledger engine requires root_account_hash"),
         "{error}"
     );
     let ledger = store.read_ledger()?;
@@ -3595,20 +3648,21 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn engine_genesis_and_certified_transfer() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let genesis = engine_test_genesis();
-    for height in [None, Some(0), Some(2)] {
+    let genesis = init_test_engine(dir.path(), "engine-activation-test")?;
+    for height in [None, Some(1), Some(2)] {
         let mut wrong = genesis.clone();
         wrong.replicated_state_v2_activation_height = height;
         assert!(wrong.validate().is_err());
-        wrong = genesis.clone();
+    }
+    for height in [None, Some(0), Some(2)] {
+        let mut wrong = genesis.clone();
         wrong.ordered_history_v2_activation_height = height;
         assert!(wrong.validate().is_err());
     }
-    init_with_genesis(dir.path().to_owned(), "validator-0".into(), genesis.clone())?;
     let store = NodeStore::new(dir.path());
     let ledger = store.read_ledger()?;
     assert_eq!(ledger.accounts.len(), 1);
@@ -3618,37 +3672,39 @@ fn engine_genesis_and_certified_transfer() -> io::Result<()> {
         1,
         Some("genesis"),
     )?;
-    let journal = backend_equivalence_transfer_journal(&store, &genesis);
-    crate::storage_commit::apply_transactional_ordered_commit_delta(
-        &store,
-        &genesis,
-        &journal,
-        Some(1),
-    )?;
-    assert_ne!(store.read_ledger()?, ledger);
-    let tip = store.read_chain_tip()?;
-    assert_eq!(tip.height, 1);
-    assert_eq!(
-        tip.state_root,
-        current_replicated_state_root(&store, &genesis)?
-    );
-    crate::storage_vote_guard::require_unambiguous_storage_for_vote(
-        dir.path(),
-        2,
-        Some(&tip.block_hash),
-    )?;
+    // The first block appoints the everyday key. The second spends with it.
+    for height in 1..=2 {
+        let journal = backend_equivalence_transfer_journal(&store, &genesis);
+        crate::storage_commit::apply_transactional_ordered_commit_delta(
+            &store,
+            &genesis,
+            &journal,
+            Some(1),
+        )?;
+        let tip = store.read_chain_tip()?;
+        assert_eq!(tip.height, height);
+        assert_eq!(
+            tip.state_root,
+            current_replicated_state_root(&store, &genesis)?
+        );
+        crate::storage_vote_guard::require_unambiguous_storage_for_vote(
+            dir.path(),
+            height + 1,
+            Some(&tip.block_hash),
+        )?;
+    }
+    assert_eq!(store.read_ledger()?.accounts[0].sequence, 1);
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn engine_commit_crash_child() -> io::Result<()> {
     let Some(dir) = std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR") else {
         return Ok(());
     };
     let dir = PathBuf::from(dir);
-    let genesis = engine_test_genesis();
-    init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(&dir, "engine-activation-test")?;
     let store = NodeStore::new(&dir);
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
     crate::storage_commit::apply_transactional_ordered_commit_delta(
@@ -3676,11 +3732,10 @@ fn engine_commit_crash_child() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
-    let genesis = engine_test_genesis();
-    crate::state_commitment::require_validator_ledger_profile(&genesis)?;
+    crate::keyed_ledger::install_ledger_reader();
     // Cargo can replace a linked test binary while this parent is running.
     // Re-exec the kernel's reference to the running image when available.
     #[cfg(target_os = "linux")]
@@ -3717,6 +3772,7 @@ fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
             dir.path().join("test-expectation.json"),
         )?)?;
         let store = NodeStore::new(dir.path());
+        let genesis = store.read_genesis()?;
         // Redb repairs an interrupted write only on a writer handle.
         drop(store.transactional_store()?);
         let reader = NodeStore::try_new_read_only(dir.path())?;
@@ -3770,15 +3826,14 @@ fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
     panic!("cross-store commit exceeded crash-test budget")
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn engine_checkpoint_uses_pinned_committee_and_all_domains() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let data = tmp.path().join("source");
-    let genesis = engine_test_genesis();
+    let genesis = init_test_engine(&data, "engine-activation-test")?;
     let genesis_file = tmp.path().join("genesis.json");
     std::fs::write(&genesis_file, genesis.to_json().map_err(invalid_data)?)?;
-    init_with_genesis(data.clone(), "validator-0".into(), genesis.clone())?;
     let store = NodeStore::new(&data);
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
     crate::storage_commit::apply_transactional_ordered_commit_delta(
@@ -3812,7 +3867,7 @@ fn engine_checkpoint_uses_pinned_committee_and_all_domains() -> io::Result<()> {
         Some(&cut.block_hash),
     )?;
     let other = tmp.path().join("other");
-    init_with_genesis(other.clone(), "other".into(), genesis)?;
+    init_test_engine(&other, "other-profile")?;
     let reject = tmp.path().join("reject");
     assert!(import(&reject, &other.join(VALIDATOR_REGISTRY_GENESIS_FILE)).is_err());
     assert!(!reject.exists());
@@ -3825,12 +3880,11 @@ fn engine_checkpoint_uses_pinned_committee_and_all_domains() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn restart_recovery_restores_registry_mirror() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let genesis = engine_test_genesis();
-    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(dir.path(), "engine-activation-test")?;
     let store = NodeStore::new(dir.path());
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
     crate::storage_commit::apply_transactional_ordered_commit_delta(
@@ -3847,12 +3901,11 @@ fn restart_recovery_restores_registry_mirror() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn live_and_replay_execution_parity_checks_candidate_before_publication() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let genesis = engine_test_genesis();
-    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(dir.path(), "engine-activation-test")?;
     let store = NodeStore::new(dir.path());
     let mut journal = backend_equivalence_transfer_journal(&store, &genesis);
     journal.ledger = Some(store.read_ledger()?);
@@ -3869,10 +3922,11 @@ fn live_and_replay_execution_parity_checks_candidate_before_publication() -> io:
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn live_and_replay_execution_parity_checks_domain_size_before_root() {
-    let genesis = engine_test_genesis();
+    let dir = tempfile::tempdir().unwrap();
+    let genesis = init_test_engine(dir.path(), "engine-activation-test").unwrap();
     let governance = GovernanceState::new(genesis.validator_count);
     let ledger = LedgerState::empty();
     let shielded = ShieldedState::empty();
@@ -3933,12 +3987,11 @@ fn live_and_replay_execution_parity_checks_domain_size_before_root() {
     }
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn checkpoint_format_reopens_only_the_certified_suffix() -> io::Result<()> {
-    let genesis = engine_test_genesis();
     let dir = tempfile::tempdir()?;
-    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(dir.path(), "engine-activation-test")?;
     let store = NodeStore::new(dir.path());
     for height in 1..=2 {
         let journal = backend_equivalence_transfer_journal(&store, &genesis);
@@ -3961,12 +4014,11 @@ fn checkpoint_format_reopens_only_the_certified_suffix() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn background_checkpoint() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let genesis = engine_test_genesis();
-    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(dir.path(), "engine-activation-test")?;
     let store = NodeStore::new(dir.path());
     let engine = dir.path().join("ledger-engine");
     let original = std::fs::read(engine.join("CURRENT"))?;
@@ -3998,12 +4050,11 @@ fn background_checkpoint() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn background_checkpoint_bg_race() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let genesis = engine_test_genesis();
-    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(dir.path(), "engine-activation-test")?;
     let store = NodeStore::new(dir.path());
     let archive = std::fs::File::open(dir.path().join("ledger-engine/archive"))?;
     archive.lock()?;
@@ -4040,7 +4091,7 @@ fn background_checkpoint_bg_race() -> io::Result<()> {
 /// fence read on the shared handle has started. Both must finish. The scenario
 /// runs in a child process: a wait cycle there cannot hold this process's
 /// keyed-ledger runtime lock and stall later tests.
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn block_commit_checkpoint_install_and_fence_read_both_finish() -> io::Result<()> {
     use std::time::{Duration, Instant};
@@ -4096,15 +4147,14 @@ fn block_commit_checkpoint_install_and_fence_read_both_finish() -> io::Result<()
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 fn block_commit_checkpoint_install_and_fence_read_child() -> io::Result<()> {
     use postfiat_storage::transactional::test_ledger_faults::before_checkpoint_barrier_read;
     use std::sync::mpsc::channel;
     use std::time::Duration;
     let dir = tempfile::tempdir()?;
     let path = dir.path();
-    let genesis = engine_test_genesis();
-    init_with_genesis(path.into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(path, "engine-activation-test")?;
     let store = NodeStore::new(path);
     let apply = || {
         let journal = backend_equivalence_transfer_journal(&store, &genesis);
@@ -4165,13 +4215,12 @@ fn block_commit_checkpoint_install_and_fence_read_child() -> io::Result<()> {
     crate::keyed_ledger::forget_test_parent(path)
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn background_checkpoint_after_restart_recovery() -> io::Result<()> {
     for reopen in [false, true] {
         let dir = tempfile::tempdir()?;
-        let genesis = engine_test_genesis();
-        init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+        let genesis = init_test_engine(dir.path(), "engine-activation-test")?;
         let store = NodeStore::new(dir.path());
         let apply = || {
             let journal = backend_equivalence_transfer_journal(&store, &genesis);
@@ -4209,7 +4258,7 @@ fn background_checkpoint_after_restart_recovery() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn background_checkpoint_restart_recovery() -> io::Result<()> {
     use std::os::unix::process::ExitStatusExt;
@@ -4261,15 +4310,14 @@ fn background_checkpoint_restart_recovery() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn background_checkpoint_child() -> io::Result<()> {
     let Some(dir) = std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR") else {
         return Ok(());
     };
     let dir = PathBuf::from(dir);
-    let genesis = engine_test_genesis();
-    init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(&dir, "engine-activation-test")?;
     let store = NodeStore::new(&dir);
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
     std::fs::write(dir.join("expected-root"), &journal.block.header.state_root)?;
@@ -4286,12 +4334,11 @@ fn background_checkpoint_child() -> io::Result<()> {
     crate::keyed_ledger::forget_test_parent(&dir)
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn checkpoint_format_publication() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let genesis = engine_test_genesis();
-    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(dir.path(), "engine-activation-test")?;
     let store = NodeStore::new(dir.path());
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
     crate::storage_commit::apply_transactional_ordered_commit_delta(
@@ -4348,12 +4395,11 @@ fn checkpoint_format_publication() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn keyed_ledger_read_parent_skips_cut_and_sync_fallback_advances_current() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let genesis = engine_test_genesis();
-    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(dir.path(), "engine-activation-test")?;
     let store = NodeStore::new(dir.path());
     let apply = || {
         let journal = backend_equivalence_transfer_journal(&store, &genesis);
@@ -4419,7 +4465,7 @@ fn keyed_ledger_read_parent_skips_cut_and_sync_fallback_advances_current() -> io
 /// handles open the engine between blocks must keep its verified state (no
 /// full reopen, no replay), keep the installed cut close to the tip, apply
 /// each block in flat time, and never re-serialize genesis per block.
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn keyed_ledger_apply_with_interleaved_reads_stays_bounded() -> io::Result<()> {
     use crate::keyed_ledger::runtime::{
@@ -4429,9 +4475,7 @@ fn keyed_ledger_apply_with_interleaved_reads_stays_bounded() -> io::Result<()> {
     use postfiat_execution::{genesis_hash_thread_serialization_count, genesis_hash_uncached};
     const BLOCKS: u64 = 48;
     let dir = tempfile::tempdir()?;
-    let mut genesis = engine_test_genesis();
-    genesis.chain_id = "engine-live-stall-regression".into();
-    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(dir.path(), "engine-live-stall-regression")?;
     let store = NodeStore::new(dir.path());
     assert_eq!(genesis_hash(&genesis), genesis_hash_uncached(&genesis));
 
@@ -4612,16 +4656,14 @@ fn keyed_ledger_apply_with_interleaved_reads_stays_bounded() -> io::Result<()> {
 
 /// An overdue installed cut must not wait behind a background cut that is slow
 /// and then lost: the commit joins that cut and installs synchronously.
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn keyed_ledger_overdue_cut_joins_active_background_cut() -> io::Result<()> {
     use crate::keyed_ledger::runtime::{
         abandon_slow_cut_for_test, has_active_cut_for_test, installed_height_for_test,
     };
     let dir = tempfile::tempdir()?;
-    let mut genesis = engine_test_genesis();
-    genesis.chain_id = "engine-overdue-cut-join".into();
-    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let genesis = init_test_engine(dir.path(), "engine-overdue-cut-join")?;
     let store = NodeStore::new(dir.path());
     let apply = || {
         let journal = backend_equivalence_transfer_journal(&store, &genesis);
@@ -4639,7 +4681,7 @@ fn keyed_ledger_overdue_cut_joins_active_background_cut() -> io::Result<()> {
     apply()?;
     drop(barrier);
     // A background cut that stays active across the next blocks and never installs.
-    abandon_slow_cut_for_test(&store, &genesis, std::time::Duration::from_secs(3))?;
+    abandon_slow_cut_for_test(&store, &genesis)?;
     apply()?;
     apply()?;
     assert!(has_active_cut_for_test(dir.path())?);

@@ -37,7 +37,6 @@ members = [
 exclude = [
     "tools/pft-binius-shielded-pq/rust-prover",
     "programs/pfusdc-egress",
-    "programs/pfusdc-ingress",
     "programs/pfusdc-sol-ingress",
     "programs/pftl-uniswap-receipt",
     "third_party/imbl-sized-chunks",
@@ -98,6 +97,11 @@ halo2_proofs = { path = "third_party/halo2_proofs" }
 opt-level = 3
 
 [profile.test.package.fips204]
+opt-level = 3
+
+# Registered engine fixtures sign the root and validator registrations before
+# exercising timed checkpoint and vote paths.
+[profile.test.package.fips205]
 opt-level = 3
 
 [profile.test.package.keccak]

@@ -123,19 +123,19 @@ fn ethereum_sepolia_p0_route(activation_height: u64) -> VaultBridgeRouteProfileV
     }
 }
 
-fn deposit_transaction(
-    genesis: &Genesis,
+fn deposit_proposal(
     route: &VaultBridgeRouteProfileV1,
-) -> SignedAssetTransaction {
-    let recipient = "route-test-proposer".to_string();
+    recipient: &str,
+    amount_atoms: u64,
+) -> VaultBridgeDepositProposeOperation {
     let mut evidence = VaultBridgeDepositEvidence {
         source_chain_id: route.source_chain_id,
         vault_address: route.vault_address.clone(),
         token_address: route.token_address.clone(),
         depositor: "0x5555555555555555555555555555555555555555".to_string(),
-        pftl_recipient_hash: vault_bridge_pftl_recipient_hash(&recipient).expect("recipient hash"),
-        pftl_recipient: recipient,
-        amount_atoms: 1,
+        pftl_recipient_hash: vault_bridge_pftl_recipient_hash(recipient).expect("recipient hash"),
+        pftl_recipient: recipient.to_string(),
+        amount_atoms,
         nonce: "77".repeat(32),
         route_binding: vault_bridge_route_binding(
             &route.profile_hash().expect("route profile hash"),
@@ -148,6 +148,25 @@ fn deposit_transaction(
         log_index: 0,
     };
     evidence.deposit_id = vault_bridge_deposit_id(&evidence).expect("deposit id");
+    VaultBridgeDepositProposeOperation {
+        proposer: recipient.to_string(),
+        asset_id: route.asset_id.clone(),
+        evidence_root: vault_bridge_deposit_evidence_root(&evidence).expect("evidence root"),
+        evidence,
+        policy_hash: route.profile_hash().expect("route profile hash"),
+        source_proof_kind: String::new(),
+        source_proof_hash: String::new(),
+        source_public_values_hash: String::new(),
+        source_proof_bytes: Vec::new(),
+        source_public_values: Vec::new(),
+        expires_at_height: 1_000,
+    }
+}
+
+fn deposit_transaction(
+    genesis: &Genesis,
+    route: &VaultBridgeRouteProfileV1,
+) -> SignedAssetTransaction {
     SignedAssetTransaction {
         unsigned: UnsignedAssetTransaction {
             everyday_intent: None,
@@ -162,19 +181,7 @@ fn deposit_transaction(
             fee: 1,
             sequence: 1,
             operation: AssetTransactionOperation::VaultBridgeDepositPropose(
-                VaultBridgeDepositProposeOperation {
-                    proposer: "route-test-proposer".to_string(),
-                    asset_id: route.asset_id.clone(),
-                    evidence_root: "bb".repeat(48),
-                    evidence,
-                    policy_hash: route.profile_hash().expect("route profile hash"),
-                    source_proof_kind: String::new(),
-                    source_proof_hash: String::new(),
-                    source_public_values_hash: String::new(),
-                    source_proof_bytes: Vec::new(),
-                    source_public_values: Vec::new(),
-                    expires_at_height: 1_000,
-                },
+                deposit_proposal(route, "route-test-proposer", 1),
             ),
         },
         algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
@@ -188,6 +195,7 @@ pub(super) fn route_ledger(route: &VaultBridgeRouteProfileV1) -> LedgerState {
     let receipt_proven = matches!(
         route.verifier_kind.as_str(),
         NAV_PROFILE_VERIFIER_SP1_GROTH16 | NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1
+            | postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1
             | postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1
     );
     let profile = NavProofProfile::new_with_bridge_observer_min_confirmations(
@@ -514,6 +522,372 @@ fn archived_governance_identity_accepts_only_the_pre_age_release_schema() {
         .expect_err("historical compatibility still rejects payload tampering");
 }
 
+fn escrowed_campaign(profile: &VaultBridgeRouteProfileV1) -> FastIngressCampaignStateV1 {
+    FastIngressCampaignStateV1 {
+        schema: postfiat_types::FAST_INGRESS_CAMPAIGN_SCHEMA_V1.to_string(),
+        route_profile_hash: profile.profile_hash().unwrap(),
+        route_epoch: u64::from(profile.route_epoch),
+        manifest_hash: "ee".repeat(32),
+        asset_id: profile.asset_id.clone(),
+        cap_atoms: 5_000_000,
+        age_margin_blocks: 64,
+        age_release_enabled: false,
+        exposure_total_atoms: 1,
+        paused: false,
+        mints: vec![FastIngressMintRecordV1 {
+            mint_id: "10".repeat(32),
+            deposit_key: "11".repeat(32),
+            source_chain_id: profile.source_chain_id,
+            vault_address: profile.vault_address.clone(),
+            deposit_id: "12".repeat(32),
+            amount_atoms: 1,
+            recipient: "pf-holder".to_string(),
+            route_id: profile.route_id.clone(),
+            route_epoch: u64::from(profile.route_epoch),
+            source_assertion_id: "13".repeat(32),
+            initial_latest_confirmed_assertion_id: "14".repeat(32),
+            source_l1_block_hash: "15".repeat(32),
+            source_l2_block_hash: "16".repeat(32),
+            accepted_height: 2,
+            status: postfiat_types::FAST_INGRESS_MINT_STATUS_ESCROWED.to_string(),
+            claimed: false,
+        }],
+    }
+}
+
+#[test]
+fn arbitrum_retirement_allows_exit_for_deposit_between_ratification_and_activation() {
+    use postfiat_types::{
+        vault_bridge_deposit_observation_root, VaultBridgeBurnToRedeemOperation,
+        VaultBridgeDepositAttestOperation, VaultBridgeDepositClaimOperation,
+        VaultBridgeDepositObservation,
+        GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT as RETIRE,
+    };
+    use AssetTransactionOperation as Op;
+
+    let genesis = Genesis::new("postfiat-local");
+    let key = ml_dsa_65_keygen().unwrap();
+    let holder = address_from_public_key(&key.public_key);
+    let asset = AssetDefinition::new(&genesis.chain_id, "issuer", "pfUSDC", 1, 6).unwrap();
+    let mut profile = route(1, 1, "22");
+    profile.asset_id = asset.asset_id.clone();
+    profile.min_attestations = 1;
+    profile.challenge_window_blocks = 1;
+    let mut ledger = route_ledger(&profile);
+    ledger.accounts.push(Account::new(
+        holder.clone(),
+        100_000,
+        Some(bytes_to_hex(&key.public_key)),
+    ));
+    ledger.asset_definitions.push(asset);
+    let reserve = "cc".repeat(48);
+    ledger.nav_assets[0].finalized_epoch = 1;
+    ledger.nav_assets[0].finalized_reserve_packet_hash = reserve.clone();
+    ledger.nav_assets[0].nav_per_unit = VAULT_BRIDGE_UNIT;
+    let mut governance = GovernanceState::new(1);
+    governance.apply(amendment(
+        GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+        1,
+        0,
+    ));
+    assert!(activate_route(&mut governance, &mut ledger, &profile).accepted);
+    assert_eq!(
+        governance.arbitrum_bridge_retirement_v1_activation_height(),
+        None
+    );
+    assert!(ledger.vault_bridge_bucket_states.is_empty());
+    assert!(ledger.vault_bridge_deposits.is_empty());
+    let batch = GovernanceActionBatch::new("retire", vec![amendment(RETIRE, 8, 0)]);
+    let receipts = execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 2);
+    assert!(receipts[0].accepted, "{receipts:?}");
+    let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    assert!(!rules.arbitrum_bridge_retirement_v1_active(7));
+    assert!(rules.arbitrum_bridge_retirement_v1_active(8));
+
+    let apply = |ledger: &mut LedgerState, height, sequence, op: Op| {
+        let tx = sign_governed_bridge_asset(&genesis, &key, op.transaction_kind(), sequence, op);
+        let batch =
+            TransactionBatch::new_with_asset_transactions("holder-exit", vec![], vec![], vec![tx]);
+        let receipts =
+            execute_transparent_batch(&genesis, &governance, ledger, &batch, height, rules);
+        assert!(receipts[0].accepted, "height {height}: {receipts:?}");
+    };
+    apply(
+        &mut ledger,
+        3,
+        1,
+        Op::NavAttestorRegister(NavAttestorRegisterOperation {
+            attestor: holder.clone(),
+            domain: "operator.local".into(),
+            bond: 1,
+        }),
+    );
+    let asset_id = &profile.asset_id;
+    let deposit = deposit_proposal(&profile, &holder, 100);
+    let root = deposit.evidence_root.clone();
+    let observation = VaultBridgeDepositObservation::success_for_evidence(
+        &deposit.evidence,
+        profile.minimum_confirmations,
+    );
+    apply(&mut ledger, 4, 2, Op::VaultBridgeDepositPropose(deposit));
+    apply(
+        &mut ledger,
+        5,
+        3,
+        Op::VaultBridgeDepositAttest(VaultBridgeDepositAttestOperation {
+            attestor: holder.clone(),
+            asset_id: asset_id.clone(),
+            evidence_root: root.clone(),
+            pass: true,
+            observation_root: vault_bridge_deposit_observation_root(&observation).unwrap(),
+            observation: Some(observation),
+        }),
+    );
+    apply(
+        &mut ledger,
+        6,
+        4,
+        Op::VaultBridgeDepositFinalize(VaultBridgeDepositFinalizeOperation {
+            finalizer: holder.clone(),
+            asset_id: asset_id.clone(),
+            evidence_root: root.clone(),
+        }),
+    );
+
+    // The deposit is pinned whether the holder claims before or after activation.
+    for claim_height in [7, 9] {
+        let mut state = ledger.clone();
+        apply(
+            &mut state,
+            claim_height,
+            5,
+            Op::VaultBridgeDepositClaim(VaultBridgeDepositClaimOperation {
+                claimer: holder.clone(),
+                asset_id: asset_id.clone(),
+                evidence_root: root.clone(),
+                policy_hash: profile.profile_hash().unwrap(),
+                route_epoch: 0, // This ledger predates source-series activation.
+                recipient: holder.clone(),
+                amount_atoms: 100,
+            }),
+        );
+        let bucket = &state.vault_bridge_bucket_states[0];
+        assert_eq!(bucket.outstanding_vault_bridge_atoms, 100);
+        assert_eq!(
+            state
+                .trustline_for_account_asset(&holder, asset_id)
+                .unwrap()
+                .balance,
+            100
+        );
+        let burn = VaultBridgeBurnToRedeemOperation {
+            venue: None,
+            owner: holder.clone(),
+            issuer: "issuer".into(),
+            asset_id: asset_id.clone(),
+            bucket_id: bucket.bucket_id.clone(),
+            amount_atoms: 100,
+            epoch: 1,
+            reserve_packet_hash: reserve.clone(),
+            destination_ref: "evm-erc20:42161:0x4444444444444444444444444444444444444444".into(),
+        };
+        apply(&mut state, 10, 6, Op::VaultBridgeBurnToRedeem(burn));
+        let bucket = &state.vault_bridge_bucket_states[0];
+        assert_eq!(bucket.outstanding_vault_bridge_atoms, 0);
+        assert_eq!(bucket.redemption_queue_atoms, 100);
+        assert_eq!(
+            state
+                .trustline_for_account_asset(&holder, asset_id)
+                .unwrap()
+                .balance,
+            0
+        );
+        let [exit] = state.vault_bridge_redemptions.as_slice() else {
+            panic!("expected one redemption")
+        };
+        assert_eq!(exit.bucket_id, bucket.bucket_id);
+        assert_eq!(exit.withdrawal_packet.source_chain_id, 42_161);
+        assert_eq!(exit.withdrawal_packet.amount_atoms, 100);
+        exit.validate_for_chain(&genesis.chain_id).unwrap();
+    }
+}
+
+#[test]
+fn arbitrum_retirement_allows_outstanding_supply_but_rejects_new_mints() {
+    use postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT as RETIRE;
+
+    let genesis = Genesis::new("postfiat-local");
+    let profile = tier4_route(2);
+    let mut ledger = route_ledger(&profile);
+    let mut bucket = VaultBridgeBucketState::new(
+        &profile.asset_id,
+        profile.source_domain(),
+        profile.profile_hash().unwrap(),
+        2,
+    )
+    .unwrap();
+    bucket.gross_receipt_atoms = 1;
+    bucket.counted_value_atoms = 1;
+    bucket.outstanding_vault_bridge_atoms = 1;
+    bucket.validate().unwrap();
+    let bucket_id = bucket.bucket_id.clone();
+    ledger.vault_bridge_bucket_states.push(bucket);
+    let mut governance = GovernanceState::new(1);
+    let batch = GovernanceActionBatch::new("retire", vec![amendment(RETIRE, 10, 0)]);
+    let before = ledger.clone();
+    let receipts = execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 3);
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(
+        governance.arbitrum_bridge_retirement_v1_activation_height(),
+        Some(10)
+    );
+    assert_eq!(ledger, before);
+
+    let mut mint = deposit_transaction(&genesis, &profile);
+    mint.unsigned.transaction_kind =
+        postfiat_types::VAULT_BRIDGE_MINT_FROM_RECEIPTS_TRANSACTION_KIND.into();
+    mint.unsigned.operation = AssetTransactionOperation::VaultBridgeMintFromReceipts(
+        postfiat_types::VaultBridgeMintFromReceiptsOperation {
+            issuer: mint.unsigned.source.clone(),
+            asset_id: profile.asset_id.clone(),
+            bucket_id,
+            to: "holder".into(),
+            amount_atoms: 1,
+            epoch: 1,
+            reserve_packet_hash: "cc".repeat(48),
+            receipt_ids: vec!["ee".repeat(48)],
+        },
+    );
+    for height in [10, 11] {
+        let result =
+            execute_route_candidate(&genesis, &governance, &mut ledger, mint.clone(), height);
+        assert!(!result.accepted);
+        assert_eq!(result.code, "arbitrum_bridge_mint_retired");
+        assert_eq!(ledger, before);
+    }
+}
+
+#[test]
+fn arbitrum_retirement_drafting_allows_escrowed_deposits() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().to_path_buf();
+    let store = NodeStore::new(&data_dir);
+    let genesis = Genesis::new("postfiat-local");
+    store.write_genesis(&genesis).unwrap();
+    let mut ledger = LedgerState::new(vec![]);
+    ledger
+        .fast_ingress_campaigns
+        .push(escrowed_campaign(&tier4_route(2)));
+    persist_governed_bridge_state(&store, &GovernanceState::new(1), &ledger, 2, 0);
+    let amendment_file = data_dir.join("retire.json");
+    ratify_governance(RatifyGovernanceOptions {
+        data_dir: data_dir.clone(),
+        validators: vec!["validator-0".into()],
+        support: vec!["validator-0".into()],
+        kind: postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT
+            .into(),
+        value: 10,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        amendment_file: amendment_file.clone(),
+    })
+    .unwrap();
+    assert!(amendment_file.exists());
+}
+
+#[test]
+fn arbitrum_retirement_blocks_late_routes_and_updates_without_erasing_pins() {
+    use postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT as RETIRE;
+
+    let mut scheduled = GovernanceState::new(1);
+    scheduled.apply(amendment(
+        GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+        1,
+        0,
+    ));
+    scheduled.apply(amendment(RETIRE, 3, 0));
+    scheduled.apply(amendment(RETIRE, 50, 0));
+    assert_eq!(
+        scheduled.arbitrum_bridge_retirement_v1_activation_height(),
+        Some(3)
+    );
+
+    for kind in [
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1,
+        postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
+    ] {
+        let mut profile = tier4_route(2);
+        profile.verifier_kind = kind.into();
+        let initial = route_ledger(&profile);
+        let activation = VaultBridgeRouteProfileActivationV1 {
+            schema: VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V1.into(),
+            amendment: amendment(&vault_bridge_route_amendment_kind(&profile).unwrap(), 1, 2),
+            tier4_finality_bootstrap: Some(tier4_state(&profile, &"01".repeat(32))),
+            profile: profile.clone(),
+            beacon_finality_bootstrap: None,
+            arc_finality_bootstrap: None,
+        };
+        activation.validate().unwrap();
+        let batch = GovernanceActionBatch::with_vault_bridge_route_profile_activation(
+            "arbitrum-retirement",
+            activation,
+        );
+        let run = |gov: &mut GovernanceState, ledger: &mut LedgerState, height, replay| {
+            crate::execution_actions::execute_governance_batch_with_replay(
+                gov,
+                Some(ledger),
+                None,
+                &batch,
+                height,
+                replay,
+                &[],
+                None,
+            )
+        };
+        let mut gov = scheduled.clone();
+        let mut ledger = initial.clone();
+        let receipts = run(&mut gov, &mut ledger, 2, false);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        let mut replay_gov = scheduled.clone();
+        let mut replay_ledger = initial.clone();
+        let replay = run(&mut replay_gov, &mut replay_ledger, 2, true);
+        assert_eq!(
+            serde_json::to_vec(&(&gov, &ledger, &receipts)).unwrap(),
+            serde_json::to_vec(&(replay_gov, replay_ledger, replay)).unwrap()
+        );
+        let hash = profile.profile_hash().unwrap();
+        assert!(gov
+            .active_vault_bridge_route_profile(&profile.asset_id, 2)
+            .is_ok());
+        assert!(gov
+            .active_vault_bridge_route_profile(&profile.asset_id, 3)
+            .is_err());
+        assert!(gov
+            .authorized_vault_bridge_route_profile(&profile.asset_id, &hash)
+            .is_ok());
+
+        for replay in [false, true] {
+            for (before, state) in [(&scheduled, &initial), (&gov, &ledger)] {
+                let mut after = before.clone();
+                let mut trial = state.clone();
+                let rejected = run(&mut after, &mut trial, 3, replay);
+                assert!(!rejected[0].accepted);
+                assert_eq!(rejected[0].code, "arbitrum_bridge_route_retired");
+                assert_eq!(&after, before);
+                assert_eq!(&trial, state);
+            }
+        }
+        let genesis = Genesis::new("postfiat-local");
+        let tx = deposit_transaction(&genesis, &profile);
+        let result = execute_route_candidate(&genesis, &gov, &mut ledger.clone(), tx, 3);
+        assert_eq!(result.code, "arbitrum_bridge_deposit_retired");
+    }
+    let observer = route(1, 3, "22");
+    let result = activate_route(&mut scheduled, &mut route_ledger(&observer), &observer);
+    assert_eq!(result.code, "arbitrum_bridge_route_retired");
+}
+
 #[test]
 fn governed_fast_ingress_verifier_update_preserves_route_and_finality() {
     let profile = tier4_route(2);
@@ -589,7 +963,6 @@ fn governed_fast_ingress_verifier_update_preserves_route_and_finality() {
 #[test]
 fn governed_age_release_enablement_preserves_existing_escrow_and_cap() {
     let profile = tier4_route(2);
-    let profile_hash = profile.profile_hash().expect("profile hash");
     let mut governance = GovernanceState::new(1);
     governance.apply(amendment(
         GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
@@ -618,38 +991,7 @@ fn governed_age_release_enablement_preserves_existing_escrow_and_cap() {
         execute_governance_batch(&mut governance, Some(&mut ledger), None, &initial_batch, 2,)[0]
             .accepted
     );
-    ledger
-        .fast_ingress_campaigns
-        .push(FastIngressCampaignStateV1 {
-            schema: postfiat_types::FAST_INGRESS_CAMPAIGN_SCHEMA_V1.to_string(),
-            route_profile_hash: profile_hash.clone(),
-            route_epoch: u64::from(profile.route_epoch),
-            manifest_hash: "ee".repeat(32),
-            asset_id: profile.asset_id.clone(),
-            cap_atoms: 5_000_000,
-            age_margin_blocks: 64,
-            age_release_enabled: false,
-            exposure_total_atoms: 1,
-            paused: false,
-            mints: vec![FastIngressMintRecordV1 {
-                mint_id: "10".repeat(32),
-                deposit_key: "11".repeat(32),
-                source_chain_id: profile.source_chain_id,
-                vault_address: profile.vault_address.clone(),
-                deposit_id: "12".repeat(32),
-                amount_atoms: 1,
-                recipient: "pf-holder".to_string(),
-                route_id: profile.route_id.clone(),
-                route_epoch: u64::from(profile.route_epoch),
-                source_assertion_id: "13".repeat(32),
-                initial_latest_confirmed_assertion_id: "14".repeat(32),
-                source_l1_block_hash: "15".repeat(32),
-                source_l2_block_hash: "16".repeat(32),
-                accepted_height: 2,
-                status: postfiat_types::FAST_INGRESS_MINT_STATUS_ESCROWED.to_string(),
-                claimed: false,
-            }],
-        });
+    ledger.fast_ingress_campaigns.push(escrowed_campaign(&profile));
     ledger.fast_ingress_campaigns[0]
         .validate()
         .expect("valid escrow campaign");
@@ -1153,7 +1495,7 @@ fn governed_route_reads_transactional_ledger() {
     check_route_activation(transactional_route_genesis());
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn governed_route_reads_engine_without_ledger_blob() {
     let mut genesis = transactional_route_genesis();
@@ -1166,8 +1508,50 @@ fn check_route_activation(genesis: Genesis) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let data_dir = root.join("source");
-    lifecycle_queries::init_with_genesis(data_dir.clone(), "validator-0".into(), genesis.clone())
+    let engine = genesis.ledger_engine_activation_height.is_some();
+    #[cfg(feature = "new-devnet-accounts")]
+    let (genesis, credentials) = {
+        use postfiat_rpc_sdk::root_accounts::{
+            sign_control, Domain, EverydayBackup, Operation, RootBackup,
+        };
+        let mut genesis = genesis;
+        let credentials = engine.then(|| {
+            let council =
+                super::fastpay_account_epoch::init_engine_profile(&data_dir, &mut genesis).unwrap();
+            let faucet: RootBackup =
+                serde_json::from_slice(&fs::read(data_dir.join(FAUCET_KEY_FILE)).unwrap()).unwrap();
+            let domain = Domain {
+                chain_id: genesis.chain_id.clone(),
+                genesis: hex_to_bytes(&genesis_hash(&genesis))
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                chain_hash: genesis.root_account_hash.unwrap(),
+                protocol_version: genesis.protocol_version,
+            };
+            let day = EverydayBackup::generate().unwrap();
+            let consent = day.consent(&domain, faucet.address, 0).unwrap();
+            let signed =
+                sign_control(&faucet, &domain, Operation::Appoint(consent), 1, 0, 5000).unwrap();
+            super::fastpay_account_epoch::commit_control(
+                &data_dir,
+                std::str::from_utf8(&signed).unwrap(),
+            );
+            (faucet, day, domain, council)
+        });
+        (genesis, credentials)
+    };
+    if !engine {
+        lifecycle_queries::init_with_genesis(
+            data_dir.clone(),
+            "validator-0".into(),
+            genesis.clone(),
+        )
         .expect("initialize route state matrix");
+    }
+    let setup_height = 1 + u64::from(engine);
+    let authority_height = setup_height + 1;
+    let route_height = authority_height + 1;
     let store = NodeStore::new(&data_dir);
     let transactional = genesis.ordered_history_v2_activation_height.is_some();
     let certificate = |batch: &Path, label: &str, kind: &str| {
@@ -1181,21 +1565,47 @@ fn check_route_activation(genesis: Genesis) {
             )
         })
     };
-    let faucet = read_transfer_key_file(&data_dir, None).expect("route matrix faucet key");
+    let address = store.read_ledger().unwrap().accounts[0].address.clone();
+    let sign_asset = |ledger: &LedgerState, kind: &str, sequence, operation| {
+        #[cfg(feature = "new-devnet-accounts")]
+        if let Some((faucet, day, domain, _)) = &credentials {
+            use postfiat_rpc_sdk::root_accounts::{approve_business, sign_root_unsigned};
+            let mut tx = crate::storage_commit::quote_asset_for_scheme(
+                &genesis,
+                postfiat_types::root_accounts::EVERYDAY,
+                address.clone(),
+                5000,
+                sequence + 1,
+                operation,
+            )
+            .unwrap()
+            .unsigned;
+            approve_business(day, &mut tx, 1).unwrap();
+            return serde_json::from_slice(&sign_root_unsigned(faucet, domain, tx).unwrap())
+                .unwrap();
+        }
+        let faucet = read_transfer_key_file(&data_dir, None).unwrap();
+        signed_asset_transaction_for_test(
+            &genesis,
+            ledger,
+            &address,
+            &faucet.public_key_hex,
+            &faucet.private_key_hex,
+            kind,
+            sequence,
+            operation,
+        )
+    };
     let asset_code = "pfUSDC-route-matrix";
     let asset_version = 1;
-    let asset_id = postfiat_types::issued_asset_id(
-        &genesis.chain_id,
-        &faucet.address,
-        asset_code,
-        asset_version,
-    )
-    .expect("route matrix asset id");
-    let mut profile = route(1, 3, "22");
+    let asset_id =
+        postfiat_types::issued_asset_id(&genesis.chain_id, &address, asset_code, asset_version)
+            .expect("route matrix asset id");
+    let mut profile = route(1, route_height, "22");
     profile.asset_id = asset_id.clone();
     let route_hash = profile.profile_hash().expect("route matrix profile hash");
     let nav_profile = NavProofProfile::new_with_bridge_observer_min_confirmations(
-        &faucet.address,
+        &address,
         profile.verifier_kind.clone(),
         format!("vault_bridge:{}", profile.source_domain()),
         profile.max_snapshot_age_blocks,
@@ -1217,16 +1627,12 @@ fn check_route_activation(genesis: Genesis) {
     .expect("bind route matrix policy");
 
     let mut setup_ledger = store.read_ledger().expect("route matrix initial ledger");
-    let create_asset = signed_asset_transaction_for_test(
-        &genesis,
+    let create_asset = sign_asset(
         &setup_ledger,
-        &faucet.address,
-        &faucet.public_key_hex,
-        &faucet.private_key_hex,
         ASSET_CREATE_TRANSACTION_KIND,
         1,
         AssetTransactionOperation::AssetCreate(AssetCreateOperation {
-            issuer: faucet.address.clone(),
+            issuer: address.clone(),
             code: asset_code.to_string(),
             version: asset_version,
             precision: 6,
@@ -1242,20 +1648,16 @@ fn check_route_activation(genesis: Genesis) {
             &genesis,
             &mut setup_ledger,
             &create_asset,
-            1,
+            setup_height,
         )
         .accepted
     );
-    let register_profile = signed_asset_transaction_for_test(
-        &genesis,
+    let register_profile = sign_asset(
         &setup_ledger,
-        &faucet.address,
-        &faucet.public_key_hex,
-        &faucet.private_key_hex,
         NAV_PROFILE_REGISTER_TRANSACTION_KIND,
         2,
         AssetTransactionOperation::NavProfileRegister(NavProfileRegisterOperation {
-            registrant: faucet.address.clone(),
+            registrant: address.clone(),
             verifier_kind: profile.verifier_kind.clone(),
             source_class: format!("vault_bridge:{}", profile.source_domain()),
             max_snapshot_age_blocks: profile.max_snapshot_age_blocks,
@@ -1284,25 +1686,21 @@ fn check_route_activation(genesis: Genesis) {
             &genesis,
             &mut setup_ledger,
             &register_profile,
-            1,
+            setup_height,
         )
         .accepted
     );
-    let register_asset = signed_asset_transaction_for_test(
-        &genesis,
+    let register_asset = sign_asset(
         &setup_ledger,
-        &faucet.address,
-        &faucet.public_key_hex,
-        &faucet.private_key_hex,
         NAV_ASSET_REGISTER_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::NavAssetRegister(NavAssetRegisterOperation {
-            issuer: faucet.address.clone(),
+            issuer: address.clone(),
             asset_id: asset_id.clone(),
-            reserve_operator: faucet.address.clone(),
+            reserve_operator: address.clone(),
             proof_profile: nav_profile.profile_id.clone(),
             valuation_unit: "USDC".to_string(),
-            redemption_account: faucet.address.clone(),
+            redemption_account: address.clone(),
         }),
     );
     assert!(
@@ -1310,7 +1708,7 @@ fn check_route_activation(genesis: Genesis) {
             &genesis,
             &mut setup_ledger,
             &register_asset,
-            1,
+            setup_height,
         )
         .accepted
     );
@@ -1344,23 +1742,45 @@ fn check_route_activation(genesis: Genesis) {
         validators: vec!["validator-0".to_string()],
         support: vec!["validator-0".to_string()],
         kind: GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT.to_string(),
-        value: 2,
+        value: authority_height as u32,
         activation_height: 0,
         veto_until_height: 0,
         paused: false,
         amendment_file: authority_amendment_file.clone(),
     })
     .expect("create route authority amendment");
-    let signed_authority =
-        sign_single_validator_amendment(&data_dir, &authority_amendment_file, 2, "authority");
     let authority_batch_file = root.join("authority.batch.json");
+    let authority = if engine {
+        authority_amendment_file
+    } else {
+        sign_single_validator_amendment(
+            &data_dir,
+            &authority_amendment_file,
+            authority_height,
+            "authority",
+        )
+    };
     create_governance_batch(GovernanceBatchOptions {
         data_dir: data_dir.clone(),
-        amendment_file: Some(signed_authority),
+        amendment_file: Some(authority),
         registry_update_file: None,
         batch_file: authority_batch_file.clone(),
     })
     .expect("build route authority batch");
+    #[cfg(feature = "new-devnet-accounts")]
+    let approve = |path: &Path, nonce, height| {
+        let mut batch: GovernanceActionBatch =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let council = &credentials.as_ref().unwrap().3;
+        super::fastpay_account_epoch::approve_profile_batch(
+            &genesis, council, &mut batch, nonce, height,
+        );
+        atomic_write(path, serde_json::to_vec(&batch).unwrap()).unwrap();
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    if engine {
+        approve(&authority_batch_file, 1, authority_height);
+    }
     let authority_receipts = apply_governance_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
         certificate_file: certificate(&authority_batch_file, "authority", BATCH_KIND_GOVERNANCE),
@@ -1372,7 +1792,7 @@ fn check_route_activation(genesis: Genesis) {
         data_dir: data_dir.clone(),
     })
     .expect("status before route activation");
-    assert_eq!(before_route.block_height, 2);
+    assert_eq!(before_route.block_height, authority_height);
     assert_eq!(store.transactional_storage_active().unwrap(), transactional);
     if transactional {
         let db = store.transactional_store().unwrap();
@@ -1401,7 +1821,7 @@ fn check_route_activation(genesis: Genesis) {
     );
     assert!(
         inactive.to_string().starts_with(&format!(
-            "vault_bridge_route_not_activated: vault bridge route not activated for asset {asset_id} at height 2:"
+            "vault_bridge_route_not_activated: vault bridge route not activated for asset {asset_id} at height {authority_height}:"
         )),
         "{inactive}"
     );
@@ -1438,20 +1858,26 @@ fn check_route_activation(genesis: Genesis) {
         batch_file: root.join("route.unsigned.batch.json"),
     })
     .expect("create route activation amendment");
-    let signed_route_amendment =
-        sign_single_validator_amendment(&data_dir, &route_amendment_file, 3, "route");
     let route_batch_file = root.join("route.signed.batch.json");
-    assemble_signed_vault_bridge_route_profile_governance(
-        SignedVaultBridgeRouteProfileGovernanceOptions {
-            data_dir: data_dir.clone(),
-            profile_file,
-            tier4_finality_bootstrap_file: None,
-            signed_amendment_file: signed_route_amendment,
-            proposal_slot: 3,
-            batch_file: route_batch_file.clone(),
-        },
-    )
-    .expect("assemble route activation batch");
+    if engine {
+        fs::copy(root.join("route.unsigned.batch.json"), &route_batch_file).unwrap();
+        #[cfg(feature = "new-devnet-accounts")]
+        approve(&route_batch_file, 2, route_height);
+    } else {
+        let signed_route_amendment =
+            sign_single_validator_amendment(&data_dir, &route_amendment_file, 3, "route");
+        assemble_signed_vault_bridge_route_profile_governance(
+            SignedVaultBridgeRouteProfileGovernanceOptions {
+                data_dir: data_dir.clone(),
+                profile_file,
+                tier4_finality_bootstrap_file: None,
+                signed_amendment_file: signed_route_amendment,
+                proposal_slot: 3,
+                batch_file: route_batch_file.clone(),
+            },
+        )
+        .expect("assemble route activation batch");
+    }
     let route_certificate_file = certificate(&route_batch_file, "route", BATCH_KIND_GOVERNANCE)
         .unwrap_or_else(|| {
             let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
@@ -1485,13 +1911,13 @@ fn check_route_activation(genesis: Genesis) {
         data_dir: data_dir.clone(),
     })
     .expect("status after route activation");
-    assert_eq!(after_route.block_height, 3);
+    assert_eq!(after_route.block_height, route_height);
     let active_route = vault_bridge_route(VaultBridgeRouteOptions {
         data_dir: data_dir.clone(),
         asset_id: asset_id.clone(),
     })
     .expect("discover active route after activation");
-    assert_eq!(active_route.current_height, 3);
+    assert_eq!(active_route.current_height, route_height);
     assert_eq!(active_route.profile, profile);
     assert_eq!(active_route.profile_hash, route_hash);
     assert_eq!(
@@ -1501,7 +1927,7 @@ fn check_route_activation(genesis: Genesis) {
     #[cfg(feature = "keyed-ledger")]
     if let Some(snapshot) = old_snapshot {
         let error = crate::keyed_ledger::runtime::parent_at_snapshot(&store, &genesis, &snapshot)
-            .expect_err("height-three ledger must not pair with height-two governance");
+            .expect_err("new ledger must not pair with stale governance");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
     if transactional {

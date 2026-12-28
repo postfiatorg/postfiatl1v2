@@ -392,15 +392,15 @@ atoms, and the last 10 atoms of an account cannot be withdrawn.
   order. `truncated: true` means rows may be missing; page with `from_height`
   and `to_height` or use `account_tx_history`
   ([Account History](../rpc/account-history.md)).
-- **What history misses.** Rows come only from transparent blocks and from the
-  transparent credits of shielded (Orchard) withdrawals
-  (`account_tx_indexes_batch_kind` and `account_tx_rows_for_block` in
-  `crates/node/src/block_finality.rs`; the disk index is rebuilt by
-  `rebuild_account_tx_index` in `crates/node/src/account_tx_disk_index.rs`).
-  Value that reaches a transparent account through another lane changes the
-  balance but does not appear in `account_tx`. Balance reconciliation must
-  allow for this. FastPay and FastSwap objects have their
-  own read methods (`owned_objects`, `fastswap_objects`).
+- **History coverage.** `account_tx` includes transparent transactions, public
+  effects of shielded batches and confirmed FastPay effects from any block,
+  including governance and bridge blocks. A balance can still change without an
+  `account_tx` row—for example, a governed collector withdrawal credits the
+  destination trustline without producing a history row—so balance
+  reconciliation must allow for this using the certified governance receipt and
+  series balance. For current FastPay and FastSwap inventory, use
+  `owned_objects` and `fastswap_objects`. See
+  [Account History](../rpc/account-history.md) for coverage limits.
 - **Supply.** Native PFT has a fixed genesis supply, every fee burns, and there
   is no validator reward ([Whitepaper](../whitepaper.md)).
 
