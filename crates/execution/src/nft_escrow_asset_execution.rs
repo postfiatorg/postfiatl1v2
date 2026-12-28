@@ -1059,10 +1059,9 @@ impl<'g> AssetExecutionRules<'g> {
 
     pub fn vault_bridge_proof_lock_v1_active(&self, height: u64) -> bool {
         // Live and archive execution both carry the committed governance snapshot.
-        // Standalone strict execution follows its explicit bridge verification gate.
         match self.bridge_governance {
             Some(g) => g.vault_bridge_proof_lock_v1_activation_height().is_some_and(|h| height >= h),
-            None => self.bridge_verification_rules_active(height),
+            None => false,
         }
     }
 
@@ -2184,8 +2183,12 @@ fn apply_asset_operation<'a>(
             "dependent bridge or NAV guardrails are not active".into()));
     }
     pilot_preflight(prior, op, block_height)?;
+    let backing = nav_overlay::BackingContext {
+        orchard: orchard_balances,
+        authority: nav_gate.and_then(|_| bridge_rules.locked_route_authority(block_height)),
+    };
     let price = match nav_gate {
-        Some(gate) => nav_overlay::prepare(prior, op, block_height, gate, orchard_balances)?,
+        Some(gate) => nav_overlay::prepare(prior, op, block_height, gate, backing)?,
         None => None,
     };
     match &transaction.unsigned.operation {
@@ -3533,7 +3536,7 @@ fn apply_asset_operation<'a>(
                         &packet_id,
                         block_height,
                         gate,
-                        orchard_balances,
+                        backing,
                     )?;
                 }
             }
@@ -4146,7 +4149,7 @@ fn apply_asset_operation<'a>(
                     &nav_asset,
                     operation,
                     block_height,
-                    compatibility,
+                    bridge_rules,
                 )?;
             }
             apply_prepared_issued_asset_credit(ledger, to_index, recipient_after, required_limit);
@@ -4378,7 +4381,7 @@ fn apply_asset_operation<'a>(
                     operation,
                     &redemption_snapshot,
                     block_height,
-                    compatibility,
+                    bridge_rules,
                 )?;
             }
             let redemption = ledger
@@ -4509,7 +4512,7 @@ fn apply_asset_operation<'a>(
         }
         AssetTransactionOperation::ArcHeaderSync(op) => apply_arc_header_sync(ledger, op, block_height, compatibility),
         AssetTransactionOperation::ArcDepositCancel(op) => apply_arc_deposit_cancel(ledger, op, block_height,
-            compatibility, orchard_balances_for_bridge_claim(compatibility, block_height, orchard_balances)),
+            bridge_rules, orchard_balances_for_bridge_claim(compatibility, block_height, orchard_balances)),
         AssetTransactionOperation::VaultBridgeDepositPropose(operation) => {
             if transaction.unsigned.transaction_kind != VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND {
                 return Err((
@@ -4535,7 +4538,7 @@ fn apply_asset_operation<'a>(
                     "vault_bridge_deposit_challenge transaction kind mismatch".to_string(),
                 ));
             }
-            apply_vault_bridge_deposit_challenge(ledger, operation, block_height)
+            apply_vault_bridge_deposit_challenge_with_rules(ledger, operation, block_height, bridge_rules)
         }
         AssetTransactionOperation::VaultBridgeDepositAttest(operation) => {
             if transaction.unsigned.transaction_kind != VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND
@@ -4549,7 +4552,7 @@ fn apply_asset_operation<'a>(
                 ledger,
                 operation,
                 block_height,
-                compatibility,
+                bridge_rules,
             )
         }
         AssetTransactionOperation::VaultBridgeDepositFinalize(operation) => {
@@ -4565,7 +4568,7 @@ fn apply_asset_operation<'a>(
                 ledger,
                 operation,
                 block_height,
-                compatibility,
+                bridge_rules,
             )
         }
         AssetTransactionOperation::VaultBridgeDepositClaim(operation) => {
@@ -4586,7 +4589,7 @@ fn apply_asset_operation<'a>(
                 ledger,
                 operation,
                 block_height,
-                compatibility,
+                bridge_rules,
                 orchard_balances,
                 bridge_hold_events,
             )
@@ -4605,7 +4608,7 @@ fn apply_asset_operation<'a>(
                 ledger,
                 operation,
                 block_height,
-                compatibility,
+                bridge_rules,
             )
         }
         AssetTransactionOperation::VaultBridgeReceiptSubmit(operation) => {
@@ -4625,7 +4628,7 @@ fn apply_asset_operation<'a>(
                     "vault_bridge_receipt_count transaction kind mismatch".to_string(),
                 ));
             }
-            apply_vault_bridge_receipt_count(ledger, operation, block_height, nav_gate.is_some())
+            apply_vault_bridge_receipt_count(ledger, operation, block_height, nav_gate.is_some(), bridge_rules)
         }
         AssetTransactionOperation::VaultBridgeMintFromReceipts(operation) => {
             if transaction.unsigned.transaction_kind != VAULT_BRIDGE_MINT_FROM_RECEIPTS_TRANSACTION_KIND {
@@ -4640,7 +4643,7 @@ fn apply_asset_operation<'a>(
                 transaction,
                 operation,
                 block_height,
-                compatibility,
+                bridge_rules,
                 bridge_hold_events,
             )
         }
@@ -4657,7 +4660,7 @@ fn apply_asset_operation<'a>(
                 transaction,
                 operation,
                 block_height,
-                compatibility,
+                bridge_rules,
                 orchard_balances,
             )
         }
@@ -4673,7 +4676,7 @@ fn apply_asset_operation<'a>(
                 ledger,
                 operation,
                 block_height,
-                compatibility,
+                bridge_rules,
             )
         }
         AssetTransactionOperation::VaultBridgeBucketImpair(operation) => {
@@ -4683,7 +4686,7 @@ fn apply_asset_operation<'a>(
                     "vault_bridge_bucket_impair transaction kind mismatch".to_string(),
                 ));
             }
-            apply_vault_bridge_bucket_impair(ledger, operation, block_height, nav_gate.is_some())
+            apply_vault_bridge_bucket_impair(ledger, operation, block_height, nav_gate.is_some(), bridge_rules)
         }
         AssetTransactionOperation::VaultBridgeNavSubscriptionAllocate(operation) => {
             if transaction.unsigned.transaction_kind
@@ -5274,7 +5277,7 @@ fn apply_asset_operation<'a>(
         }
     }?;
     if nav_gate.is_some() {
-        nav_overlay::account(prior, ledger, op, block_height, price, orchard_balances)?;
+        nav_overlay::account(prior, ledger, op, block_height, price, backing)?;
     }
     pilot_inventory(ledger)
 }

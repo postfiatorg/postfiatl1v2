@@ -7,7 +7,7 @@ include!("fx_fix_execution_tests.rs");
 include!("market_nav_execution_tests.rs");
 include!("bridge_governance_execution_tests.rs");
 #[path = "vault_bridge_proof_lock_tests.rs"]
-mod vault_bridge_proof_lock;
+pub(crate) mod vault_bridge_proof_lock;
 #[path = "escrow_security_tests.rs"]
 mod escrow_security_tests;
 include!("fee_replay_execution_tests.rs");

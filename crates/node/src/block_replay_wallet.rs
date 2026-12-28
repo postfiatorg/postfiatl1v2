@@ -2699,12 +2699,13 @@ fn verify_replayed_blocks_observing(
                 .height
                 .checked_sub(1)
                 .ok_or_else(|| io::Error::other("invalid block height"))?;
-            postfiat_execution::checkpoint_nav_cutoff(
+            postfiat_execution::checkpoint_nav_cutoff_with_governance(
                 &mut ledger,
                 shielded.asset_orchard_balances(),
                 parent_height,
                 &nav_parent_root,
                 gate,
+                Some(&governance),
             );
         }
         nav_parent_root.clone_from(&block.header.state_root);

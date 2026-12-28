@@ -771,7 +771,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
     operation: &NavRedeemSettleOperation,
     redemption: &NavRedemption,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let settlement_nav_asset = ledger
         .nav_asset(&operation.settlement_asset_id)
@@ -811,7 +811,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
         &nav_asset.valuation_unit,
         &settlement_nav_asset.valuation_unit,
         settlement_family_asset.precision,
-        SettlementRounding::vault_outflow(compatibility, block_height),
+        SettlementRounding::vault_outflow(compatibility.without_bridge_bindings(), block_height),
         compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
     )?;
     if operation.settlement_amount_atoms != required_settlement_atoms {
@@ -917,6 +917,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
         &settlement_nav_asset,
         &bucket.source_domain,
         &bucket.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     ensure_vault_bridge_source_policy(
         settlement_profile,
@@ -1266,7 +1267,7 @@ fn apply_nav_mint_vault_bridge_settlement(
     nav_asset: &NavTrackedAsset,
     operation: &NavMintAtNavOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let settlement_nav_asset = ledger
         .nav_asset(&operation.settlement_asset_id)
@@ -1387,6 +1388,7 @@ fn apply_nav_mint_vault_bridge_settlement(
         &settlement_nav_asset,
         &bucket.source_domain,
         &bucket.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     ensure_vault_bridge_source_policy(
         settlement_profile,
@@ -1532,6 +1534,7 @@ fn apply_arc_exclusion(
     op: &postfiat_types::ArcDepositCancelOperation,
     evidence: &VaultBridgeDepositEvidence,
     height: u64,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     use postfiat_types::{ARC_EXCLUDED, ARC_EXCLUSION_GRACE_BLOCKS, ARC_EXCLUSION_REQUESTED};
     if vault_bridge_deposit_evidence_root(evidence).map_err(|e| ("bad_arc_notice", e))?
@@ -1562,6 +1565,7 @@ fn apply_arc_exclusion(
         asset,
         &evidence.source_domain(),
         &state.route_profile_hash,
+        compatibility.locked_route_authority(height),
     )?;
     if profile.verifier_kind != NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1 {
         return Err(("bad_arc_notice", "not an Arc ingress profile".into()));
@@ -1642,7 +1646,7 @@ fn apply_arc_deposit_cancel(
     ledger: &mut LedgerState,
     op: &postfiat_types::ArcDepositCancelOperation,
     height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
 ) -> Result<(), (&'static str, String)> {
     if !compatibility.pfusdc_arc_recovery_v1_active(height)
@@ -1662,7 +1666,7 @@ fn apply_arc_deposit_cancel(
                 "Arc exclusion requires deposit liveness".into(),
             ));
         }
-        return apply_arc_exclusion(ledger, op, evidence, height);
+        return apply_arc_exclusion(ledger, op, evidence, height, compatibility);
     }
     let record = ledger
         .vault_bridge_deposit(&op.asset_id, &op.evidence_root)
@@ -2503,7 +2507,7 @@ fn verify_settlement_fee_observers(
     ledger: &LedgerState,
     tx: &SignedAssetTransaction,
     height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let AssetTransactionOperation::VaultBridgeRedeemSettle(op) = &tx.unsigned.operation else {
         return Ok(());
@@ -2544,6 +2548,7 @@ fn verify_settlement_fee_observers(
         asset,
         &bucket.source_domain,
         &bucket.policy_hash,
+        compatibility.locked_route_authority(height),
     )?;
     ensure_vault_bridge_withdrawal_observation_quorum(
         genesis,
@@ -2563,7 +2568,7 @@ fn ensure_vault_bridge_withdrawal_observation_quorum(
     redemption: &VaultBridgeRedemption,
     operation: &VaultBridgeRedeemSettleOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let required = profile.bridge_observer_min_confirmations > 0
         && compatibility.bridge_verification_rules_active(block_height);
@@ -2610,10 +2615,22 @@ fn ensure_vault_bridge_withdrawal_observation_quorum(
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_vault_bridge_deposit_challenge(
     ledger: &mut LedgerState,
     operation: &VaultBridgeDepositChallengeOperation,
     block_height: u64,
+) -> Result<(), (&'static str, String)> {
+    apply_vault_bridge_deposit_challenge_with_rules(
+        ledger, operation, block_height, AssetExecutionCompatibility::strict(),
+    )
+}
+
+fn apply_vault_bridge_deposit_challenge_with_rules(
+    ledger: &mut LedgerState,
+    operation: &VaultBridgeDepositChallengeOperation,
+    block_height: u64,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let record = ledger
         .vault_bridge_deposit(&operation.asset_id, &operation.evidence_root)
@@ -2660,6 +2677,7 @@ fn apply_vault_bridge_deposit_challenge(
         &nav_asset,
         &record.evidence.source_domain(),
         &record.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?
     .clone();
     if vault_bridge_source_proof_is_consensus_verified(&record.source_proof_kind) {
@@ -2758,7 +2776,7 @@ fn apply_vault_bridge_deposit_attest_with_compatibility(
     ledger: &mut LedgerState,
     operation: &VaultBridgeDepositAttestOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let record = ledger
         .vault_bridge_deposit(&operation.asset_id, &operation.evidence_root)
@@ -2804,6 +2822,7 @@ fn apply_vault_bridge_deposit_attest_with_compatibility(
         &nav_asset,
         &record.evidence.source_domain(),
         &record.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     if profile.verifier_kind != NAV_PROFILE_VERIFIER_MULTI_FETCH {
         return Err((
@@ -2892,7 +2911,7 @@ fn apply_vault_bridge_deposit_finalize_with_compatibility(
     ledger: &mut LedgerState,
     operation: &VaultBridgeDepositFinalizeOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let record = ledger
         .vault_bridge_deposit(&operation.asset_id, &operation.evidence_root)
@@ -2933,11 +2952,13 @@ fn apply_vault_bridge_deposit_finalize_with_compatibility(
                     .to_string(),
             )
         })?;
+    ensure_locked_vault_bridge_deposit_proof(ledger, &record, compatibility, block_height)?;
     let profile = vault_bridge_profile_for_pinned_policy(
         ledger,
         &nav_asset,
         &record.evidence.source_domain(),
         &record.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     ensure_vault_bridge_source_policy(
         profile,
@@ -3102,7 +3123,7 @@ pub(crate) fn apply_vault_bridge_deposit_claim_with_orchard(
     ledger: &mut LedgerState,
     operation: &VaultBridgeDepositClaimOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
 ) -> Result<(), (&'static str, String)> {
     let mut hold_events = Vec::new();
@@ -3122,7 +3143,7 @@ pub(crate) fn apply_vault_bridge_deposit_claim_with_orchard_and_holds(
     ledger: &mut LedgerState,
     operation: &VaultBridgeDepositClaimOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
     bridge_hold_events: &mut Vec<postfiat_types::AssetBridgeHoldReceiptEventV1>,
 ) -> Result<(), (&'static str, String)> {
@@ -3160,11 +3181,13 @@ pub(crate) fn apply_vault_bridge_deposit_claim_with_orchard_and_holds(
                 "vault bridge asset bridge deposit claim references missing evidence".to_string(),
             )
         })?;
+    ensure_locked_vault_bridge_deposit_proof(ledger, &record, compatibility, block_height)?;
     let profile = vault_bridge_profile_for_pinned_policy(
         ledger,
         &nav_asset,
         &record.evidence.source_domain(),
         &record.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     if record.status != VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED {
         return Err((
@@ -3591,7 +3614,7 @@ fn bridge_supply_after_claim(
     asset: &AssetDefinition,
     claim_amount: u64,
     orchard_balances: &[AssetOrchardAssetBalance],
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<u64, (&'static str, String)> {
     let ledger_supply = issued_asset_family_supply_with_non_nav_spread(
         ledger,
@@ -3917,10 +3940,9 @@ pub fn simulate_vault_bridge_deposit_claim(
     compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
 ) -> Result<LedgerState, (&'static str, String)> {
-    let compatibility = compatibility.without_bridge_bindings();
     let mut simulated = ledger.clone();
     let orchard_balances =
-        orchard_balances_for_bridge_claim(compatibility, block_height, orchard_balances);
+        orchard_balances_for_bridge_claim(compatibility.without_bridge_bindings(), block_height, orchard_balances);
     apply_vault_bridge_deposit_claim_with_orchard(
         genesis,
         &mut simulated,
@@ -3937,7 +3959,7 @@ fn apply_vault_bridge_fast_ingress_lifecycle(
     ledger: &mut LedgerState,
     operation: &VaultBridgeFastIngressLifecycleOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger
         .nav_asset(&operation.asset_id)
@@ -3968,6 +3990,7 @@ fn apply_vault_bridge_fast_ingress_lifecycle(
         &nav_asset,
         &source_domain,
         &operation.route_profile_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     if profile.verifier_kind != NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1
         || operation.source_proof_kind != NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1
@@ -4144,6 +4167,7 @@ fn apply_vault_bridge_receipt_count(
     operation: &VaultBridgeReceiptCountOperation,
     block_height: u64,
     allow_recovery: bool,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger
         .nav_asset(&operation.asset_id)
@@ -4178,6 +4202,7 @@ fn apply_vault_bridge_receipt_count(
         &nav_asset,
         &receipt.source_domain,
         &receipt.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     ensure_vault_bridge_source_policy(profile, &receipt.source_domain, &operation.policy_hash)?;
     if receipt.claim_type != VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT {
@@ -4360,7 +4385,7 @@ fn apply_vault_bridge_mint_from_receipts(
     transaction: &SignedAssetTransaction,
     operation: &VaultBridgeMintFromReceiptsOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     bridge_hold_events: &mut Vec<postfiat_types::AssetBridgeHoldReceiptEventV1>,
 ) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger
@@ -4506,6 +4531,7 @@ fn apply_vault_bridge_mint_from_receipts(
         &nav_asset,
         &bucket.source_domain,
         &bucket.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     ensure_vault_bridge_source_policy(profile, &bucket.source_domain, &bucket.policy_hash)?;
 
@@ -6227,7 +6253,6 @@ pub fn apply_private_primary_issue_with_genesis(
     block_height: u64,
     compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
-    let compatibility = compatibility.without_bridge_bindings();
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     ensure_pftl_uniswap_route_live(&route, false)?;
@@ -6473,7 +6498,6 @@ pub fn apply_private_primary_redeem_with_genesis(
     compatibility: AssetExecutionRules<'_>,
     orchard: &[AssetOrchardAssetBalance],
 ) -> Result<(), (&'static str, String)> {
-    let compatibility = compatibility.without_bridge_bindings();
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     if route.native_only() { return Err(pilot_error()); }
@@ -6551,7 +6575,7 @@ pub fn apply_private_primary_redeem_with_genesis(
         &route,
         &nav_asset,
         operation.mint_amount_atoms,
-        SettlementRounding::vault_outflow(compatibility, block_height),
+        SettlementRounding::vault_outflow(compatibility.without_bridge_bindings(), block_height),
         compatibility.navcoin_valuation_scale_v1_active(block_height),
     )?;
     let settlement_output = checked_mul_div_floor(
@@ -6655,7 +6679,7 @@ pub fn apply_private_primary_redeem_with_genesis(
             base_value,
             operation.mint_amount_atoms,
             block_height,
-            orchard,
+            nav_overlay::BackingContext { orchard, authority: compatibility.locked_route_authority(block_height) },
         )?;
     }
     append_pftl_uniswap_consensus_receipt(
@@ -8812,7 +8836,7 @@ fn apply_vault_bridge_burn_to_redeem(
     transaction: &SignedAssetTransaction,
     operation: &VaultBridgeBurnToRedeemOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
 ) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger
@@ -8931,6 +8955,7 @@ fn apply_vault_bridge_burn_to_redeem(
             &nav_asset,
             &bucket.source_domain,
             &bucket.policy_hash,
+            compatibility.locked_route_authority(block_height),
         )?;
         ensure_vault_bridge_source_policy(profile, &bucket.source_domain, &bucket.policy_hash)?;
     }
@@ -9160,7 +9185,7 @@ fn apply_vault_bridge_redeem_settle_with_compatibility(
     ledger: &mut LedgerState,
     operation: &VaultBridgeRedeemSettleOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger
         .nav_asset(&operation.asset_id)
@@ -9237,6 +9262,7 @@ fn apply_vault_bridge_redeem_settle_with_compatibility(
         &nav_asset,
         &bucket.source_domain,
         &bucket.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     ensure_vault_bridge_withdrawal_observation_quorum(
         genesis,
@@ -9561,6 +9587,7 @@ fn apply_vault_bridge_bucket_impair(
     operation: &VaultBridgeBucketImpairOperation,
     block_height: u64,
     allow_recovery: bool,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger
         .nav_asset(&operation.asset_id)
@@ -9595,6 +9622,7 @@ fn apply_vault_bridge_bucket_impair(
         &nav_asset,
         &bucket.source_domain,
         &bucket.policy_hash,
+        compatibility.locked_route_authority(block_height),
     )?;
     ensure_vault_bridge_source_policy(profile, &bucket.source_domain, &operation.policy_hash)?;
     if bucket.policy_hash != operation.policy_hash {

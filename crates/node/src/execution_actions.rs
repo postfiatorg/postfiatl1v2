@@ -3993,6 +3993,35 @@ pub(super) fn pq_governance_domain_rejection(
     None
 }
 
+/// Check the ledger at both drafting and inclusion. Only the latest approved
+/// EVM route binds each asset. Older epochs still govern their own obligations.
+fn validate_vault_bridge_proof_lock_bindings(
+    governance: &GovernanceState,
+    ledger: Option<&LedgerState>,
+) -> Result<(), String> {
+    let mut latest = std::collections::BTreeMap::new();
+    for record in postfiat_execution::vault_bridge_nav_routes(governance) {
+        let route = &record.profile;
+        let key = (route.route_epoch, route.activation_height);
+        let entry = latest.entry(&route.asset_id).or_insert((key, record));
+        if key > entry.0 {
+            *entry = (key, record);
+        } else if key == entry.0 && record.profile_hash != entry.1.profile_hash {
+            return Err(format!("ambiguous approved route for {}", route.asset_id));
+        }
+    }
+    for (asset_id, (_, record)) in latest {
+        let ledger = ledger.ok_or("vault bridge proof lock requires the canonical ledger")?;
+        validate_vault_bridge_route_profile_against_ledger(
+            ledger,
+            &record.profile,
+            &record.profile_hash,
+        )
+        .map_err(|error| format!("{asset_id}: {error}"))?;
+    }
+    Ok(())
+}
+
 pub(super) fn bridge_amendment_rejection(
     governance: &GovernanceState,
     ledger: Option<&LedgerState>,
@@ -4008,6 +4037,11 @@ pub(super) fn bridge_amendment_rejection(
         INVALID_BRIDGE_QUORUM_V2_BINDING,
     };
     let kind = amendment.kind.as_str();
+    if kind == postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT {
+        return validate_vault_bridge_proof_lock_bindings(governance, ledger)
+            .err()
+            .map(|error| ("vault_bridge_route_authority_mismatch", error));
+    }
     if !matches!(kind, QUORUM | CANCEL | NAV) && !kind.starts_with(BRIDGE_QUORUM_V2_PREFIX) {
         return None;
     }
