@@ -442,7 +442,7 @@ any other token needs the test-only `PFT_LOCK_ALLOW_TEST_TOKEN=1`.
 with that hash. Initialise the OpenZeppelin submodule without `--recursive`: its
 nested submodules add remappings to the metadata and change the bytecode.
 
-Preflight: `test/deploy-lock-cli.sh` (run in CI with `test/deploy-script-cli.sh`)
+Preflight: `test/deploy-lock-cli.sh` (ran in CI with `test/deploy-script-cli.sh`)
 first compares `git -C lib/openzeppelin-contracts rev-parse HEAD` with
 `OPENZEPPELIN_COMMIT` and fails on a mismatch or an initialised nested
 submodule; run that comparison before any deployment. Its anvil cases, isolated

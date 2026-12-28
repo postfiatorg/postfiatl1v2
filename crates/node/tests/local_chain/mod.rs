@@ -1,7 +1,6 @@
 //! A local chain of N validator processes on loopback, shared by the
-//! process tests that finalize real blocks: `validator_signer_six_chain`
-//! (six validators, each signing through its own signer process) and
-//! `large_validator_chains` (11, 12, 16 and 25 validators).
+//! process tests that finalize real blocks, such as `validator_signer_six_chain`
+//! (six validators, each signing through its own signer process).
 //!
 //! The chain starts on the transactional store from height 1, so no service
 //! needs `--unsafe-devnet-json-storage`. Each validator's data directory holds
