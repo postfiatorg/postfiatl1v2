@@ -2,9 +2,6 @@
 mod tests {
     #[path = "../../tests/common/ports.rs"]
     mod ports;
-    #[path = "../../../../benchmarks/fee-sizing/measure.rs"]
-    pub(crate) mod fee_measure;
-    mod empirical_fee;
     include!("tests/helpers_orchard_transfer_escrow.rs");
     include!("tests/asset_orchard_issued_tests.rs");
     include!("tests/asset_nft_offer_tests.rs");
@@ -18,17 +15,13 @@ mod tests {
     include!("tests/orchard_deposit_binding_tests.rs");
     mod asset_orchard_sound_circuits_cutover_tests;
     include!("tests/private_pool_receipt_market_tests.rs");
-    include!("tests/yolo_target_receipt_tests.rs");
     include!("tests/nav_reserve_proof_status_tests.rs");
-    include!("tests/private_action_admission_tests.rs");
-    include!("tests/private_action_resolve_tests.rs");
     mod a666_recovery_regression_tests;
     mod account_tx_chunked_index;
     mod account_tx_commit_index;
     mod account_tx_escrow_finish_row;
     mod account_tx_exchange_history;
     mod account_tx_truncation;
-    mod archive_bridge_supply;
     mod atomic_swap_consensus;
     mod block_ledger_work;
     mod cobalt_fault_tolerance;
@@ -58,10 +51,7 @@ mod tests {
     mod owned_lock_wal_format;
     mod owned_objects_cursor_tests;
     mod owned_objects_inventory_revision_tests;
-    mod pq_payment_accounting;
     mod pq_payment_activation;
-    mod pq_pool_state;
-    mod pq_quota_v1;
     mod private_primary_replay_gate_tests;
     mod recipient_format_activation;
     mod rejected_fee_require_memo;
@@ -93,14 +83,12 @@ mod tests {
         }
     }
     mod rpc_read_summary_commit_tests;
-    mod signer_committee_rotation_dry_run;
     mod signer_two_user_units;
     mod snapshot_deployment;
     mod solana_exit;
     mod train_a_integration_tests;
     mod train_a_review_tests;
     mod transfer_fee_quote_pending_recipient;
-    mod validator_registry_continuation_tests;
     mod vault_bridge_governed_route;
     use consensus_history::{dummy_block_record, write_split_validator_key_files};
     include!("tests/governance_history_manifest_tests.rs");

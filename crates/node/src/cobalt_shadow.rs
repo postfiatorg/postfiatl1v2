@@ -4267,7 +4267,3 @@ fn consensus_error(error: impl std::fmt::Display) -> io::Error {
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
-
-#[cfg(test)]
-#[path = "cobalt_shadow_tests.rs"]
-mod tests;

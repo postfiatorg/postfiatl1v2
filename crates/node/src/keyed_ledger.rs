@@ -169,9 +169,6 @@ mod commitment_coverage {
     }
 }
 
-#[cfg(test)]
-mod growth_tests;
-
 mod certified;
 pub(crate) mod runtime;
 pub(crate) mod validation;

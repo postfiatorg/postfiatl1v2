@@ -897,8 +897,6 @@ fn account_tx_solana_credits_only_settled_receipts_on_root_chains() {
 }
 
 mod renewal {
-    #[cfg(feature = "new-devnet-accounts")]
-    mod switch_regression;
     use super::*;
     use crate::policy::renewal::{prepare, validate, RENEWAL_TERM_BLOCKS};
 

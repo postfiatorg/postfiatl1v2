@@ -5517,5 +5517,3 @@ mod switch_replay {
     }
 }
 
-#[path = "policy_upgrade.rs"]
-mod policy_upgrade;

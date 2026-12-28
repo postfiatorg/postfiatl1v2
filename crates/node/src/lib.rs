@@ -64,13 +64,9 @@ use postfiat_crypto_provider::{
     BRIDGE_WITNESS_SIGNATURE_CONTEXT, ML_DSA_65_ALGORITHM, ML_DSA_65_PUBLIC_KEY_BYTES,
     ML_DSA_65_SIGNATURE_BYTES, TX_SIGNATURE_CONTEXT,
 };
-use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility;
 #[cfg(test)]
-use postfiat_execution::{
-    apply_asset_orchard_private_primary_issue_route_transition,
-    apply_asset_orchard_private_primary_redeem_route_transition, destination_address_rejection,
-    execute_asset_transaction_with_compatibility,
-};
+use postfiat_execution::execute_asset_transaction_with_compatibility;
+use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility;
 use postfiat_execution::{
     asset_transaction_destination_addresses, asset_transaction_state_expansion_fee,
     asset_transaction_state_expansion_fee_with_compatibility, asset_transaction_tx_id,

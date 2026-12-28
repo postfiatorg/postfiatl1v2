@@ -6,7 +6,7 @@ use postfiat_types::pq_payment::{
     Chain, PqOutput, PqPair, PqPayment, PqPool, ENVELOPES_END, ENVELOPE_BYTES,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "keyed-ledger"))]
 pub(super) fn prepare_pair(
     pool: &PqPool,
     payment: &PqPayment,

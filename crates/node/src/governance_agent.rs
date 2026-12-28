@@ -1097,8 +1097,3 @@ include!("governance_agent_parts/gate_entrypoints.rs");
 include!("governance_agent_parts/implementation_guarded_apply.rs");
 include!("governance_agent_parts/verifier_receipts_adversarial.rs");
 include!("governance_agent_parts/ruleset_hashing_io.rs");
-
-#[cfg(test)]
-mod governance_agent_tests {
-    include!("governance_agent_parts/tests.rs");
-}

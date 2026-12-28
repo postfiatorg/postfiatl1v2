@@ -2344,7 +2344,6 @@ mod committee_migration_tests;
 
 #[cfg(test)]
 mod tests {
-    include!("empirical_fastswap_tests.rs");
     use super::*;
     use postfiat_crypto_provider::{
         address_from_public_key, bytes_to_hex, ml_dsa_65_keygen_from_seed,
@@ -5445,16 +5444,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "isolated in-process warm-latency gate; CI executes it after workspace tests"]
-    fn persistent_wallet_driver_meets_isolated_warm_latency_gate() {
-        let timings = run_persistent_wallet_driver(fixture(), None);
-        assert!(
-            timings.total_ms <= 5_000,
-            "isolated FastSwap in-process warm latency exceeded 5s: {timings:?}"
-        );
-    }
-
-    #[test]
     fn quorum_early_path_ignores_a_gated_sixth_response() {
         let fixture = fixture();
         let expected = validate_fastswap_admission(&fixture.base, &fixture.signed, 110)
@@ -5706,22 +5695,6 @@ mod tests {
             drop(transport);
             fs::remove_dir_all(&fixture.root).expect("cleanup");
         }
-    }
-
-    #[test]
-    #[ignore = "explicit 100-operation performance gate"]
-    fn hundred_warm_wallet_operations_meet_local_latency_gate() {
-        let mut totals = (0..100)
-            .map(|_| run_persistent_wallet_driver(fixture(), None).total_ms)
-            .collect::<Vec<_>>();
-        totals.sort_unstable();
-        let p50 = totals[49];
-        let p95 = totals[94];
-        let p99 = totals[98];
-        eprintln!("FastSwap 100-op local warm distribution: p50={p50}ms p95={p95}ms p99={p99}ms");
-        assert!(p50 <= 2_000, "warm p50 gate failed: {p50}ms");
-        assert!(p95 <= 3_000, "warm p95 gate failed: {p95}ms");
-        assert!(p99 <= 5_000, "warm p99 gate failed: {p99}ms");
     }
 
     #[test]

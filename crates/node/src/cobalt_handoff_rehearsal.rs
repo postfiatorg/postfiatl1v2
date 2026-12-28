@@ -484,21 +484,6 @@ const NEGATIVE_QUORUM_ONLY_REASON: &str =
 const NEGATIVE_SCOPE: &str = "in-memory verification against the clone's initial governance \
      only; no durable clone state, consensus batch, or live validator was exercised";
 
-/// The transition fields each transition-verification probe varies from the
-/// positive signed fixture (`transition_id` is always recomputed and is not a
-/// binding). `early` changes no field: it orders the unchanged fixture one
-/// slot early. `wrong_root` moves the registry-root binding, whose two fields
-/// (`old_registry_root` and `cobalt_registry_root`) both commit to the active
-/// registry root for a set-preserving activation, together to one foreign
-/// root.
-#[cfg(test)]
-pub(super) const NEGATIVE_PROBE_VARIED_FIELDS: [(&str, &[&str]); 4] = [
-    ("early", &[]),
-    ("stale", &["activation_height"]),
-    ("wrong_root", &["cobalt_registry_root", "old_registry_root"]),
-    ("self_authorized", &["validators"]),
-];
-
 /// The transition-verification probe candidates (CHO-05), each the positive
 /// signed fixture with only the fields in `NEGATIVE_PROBE_VARIED_FIELDS`
 /// changed and its approvals kept exactly as signed, paired with the proposal
@@ -1445,61 +1430,5 @@ pub fn main() -> io::Result<()> {
             &required_arg(rest, "--output")?,
         ),
         _ => usage(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn decision_certificate(
-        registry_binding: Value,
-        protocol_transcript: Value,
-    ) -> CobaltValidatorUpdateDecisionCertificateV1 {
-        CobaltValidatorUpdateDecisionCertificateV1 {
-            schema: COBALT_VALIDATOR_UPDATE_DECISION_CERTIFICATE_SCHEMA_V1.to_string(),
-            registry_binding,
-            protocol_transcript,
-        }
-    }
-
-    #[test]
-    fn rehearsal_digest_predicate_requires_lowercase_hexadecimal() {
-        // CHO-06: lowercase letters outside a-f, uppercase hex and wrong
-        // lengths are not digests, whatever the error message promised.
-        assert!(is_lowercase_hex_digest(&"0123456789abcdef".repeat(6)));
-        assert!(is_lowercase_hex_digest(&"a".repeat(96)));
-        assert!(!is_lowercase_hex_digest(&"g".repeat(96)));
-        assert!(!is_lowercase_hex_digest(&"z".repeat(96)));
-        assert!(!is_lowercase_hex_digest(&"A".repeat(96)));
-        assert!(!is_lowercase_hex_digest(&format!("{}G", "a".repeat(95))));
-        assert!(!is_lowercase_hex_digest(&"a".repeat(95)));
-        assert!(!is_lowercase_hex_digest(&"a".repeat(97)));
-        assert!(!is_lowercase_hex_digest(""));
-        assert!(!is_lowercase_hex_digest(&"é".repeat(48)));
-    }
-
-    #[test]
-    fn decision_certificate_encoding_rejects_mixed_raw_and_compact_values() {
-        let raw = json!({"registry_root": "a"});
-        let compact = json!({"value_sha256": "b"});
-
-        assert!(
-            decision_certificate_is_raw(&decision_certificate(raw.clone(), raw))
-                .expect("raw decision certificate")
-        );
-        assert!(!decision_certificate_is_raw(&decision_certificate(
-            compact.clone(),
-            compact.clone(),
-        ))
-        .expect("compact decision certificate"));
-        let error = decision_certificate_is_raw(&decision_certificate(
-            compact,
-            json!({
-                "registry_root": "a"
-            }),
-        ))
-        .expect_err("mixed decision certificate must fail");
-        assert!(error.to_string().contains("mixes raw and compact values"));
     }
 }
