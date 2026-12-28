@@ -990,6 +990,13 @@ fn apply_nav_redeem_vault_bridge_settlement(
             if available == 0 {
                 continue;
             }
+            ensure_locked_vault_bridge_receipt_proof(
+                ledger,
+                candidate_receipt,
+                &bucket,
+                compatibility,
+                block_height,
+            )?;
             let planned_atoms = remaining_top_up_atoms.min(available);
             let top_up_allocation = VaultBridgeAllocation::new(
                 &genesis.chain_id,
@@ -4162,18 +4169,6 @@ fn apply_vault_bridge_fast_ingress_lifecycle(
     Ok(())
 }
 
-fn ensure_vault_bridge_receipt_proof(
-    deposit: &VaultBridgeDepositRecord,
-) -> Result<(), (&'static str, String)> {
-    if !vault_bridge_deposit_has_proof(deposit) {
-        return Err((
-            "vault_bridge_proof_required",
-            "vault bridge receipt requires a proof-backed deposit".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn apply_vault_bridge_receipt_count(
     ledger: &mut LedgerState,
     operation: &VaultBridgeReceiptCountOperation,
@@ -4297,9 +4292,12 @@ fn apply_vault_bridge_receipt_count(
             "vault bridge asset bridge deposit evidence is expired".to_string(),
         ));
     }
-    if compatibility.vault_bridge_proof_lock_v1_active(block_height) {
-        ensure_vault_bridge_receipt_proof(finalized_bridge_deposit)?;
-    }
+    ensure_locked_vault_bridge_deposit_proof(
+        ledger,
+        finalized_bridge_deposit,
+        compatibility,
+        block_height,
+    )?;
     let counted_value_atoms =
         vault_bridge_policy::compute_counted_value(receipt.amount_atoms, operation.haircut_bps)
             .map_err(|error| (error.code(), error.message().to_string()))?;
@@ -4550,7 +4548,6 @@ fn apply_vault_bridge_mint_from_receipts(
     )?;
     ensure_vault_bridge_source_policy(profile, &bucket.source_domain, &bucket.policy_hash)?;
 
-    let proof_lock = compatibility.vault_bridge_proof_lock_v1_active(block_height);
     let mut seen_receipts = std::collections::BTreeSet::new();
     let mut remaining = operation.amount_atoms;
     let mut receipt_takes: Vec<(usize, u64, VaultBridgeAllocation)> = Vec::new();
@@ -4584,33 +4581,13 @@ fn apply_vault_bridge_mint_from_receipts(
             ));
         }
         ensure_vault_bridge_receipt_fresh(profile, receipt, block_height)?;
-        // A receipt counted before activation carries the event, but the proof
-        // commitments live only on the deposit keyed by asset and evidence root.
-        if proof_lock {
-            let evidence = receipt.bridge_deposit_evidence.as_ref().ok_or_else(|| {
-                (
-                    "missing_vault_bridge_deposit_evidence",
-                    "vault bridge mint requires deposit evidence".into(),
-                )
-            })?;
-            let root = vault_bridge_deposit_evidence_root(evidence)
-                .map_err(|error| ("bad_vault_bridge_deposit_evidence", error))?;
-            let deposit = ledger
-                .vault_bridge_deposit(&receipt.asset_id, &root)
-                .filter(|d| {
-                    d.status == VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED
-                        && d.policy_hash == receipt.policy_hash
-                        && d.policy_hash == bucket.policy_hash
-                        && d.evidence == *evidence
-                })
-                .ok_or_else(|| {
-                    (
-                        "vault_bridge_deposit_not_finalized",
-                        "vault bridge mint requires a matching finalized deposit".into(),
-                    )
-                })?;
-            ensure_vault_bridge_receipt_proof(deposit)?;
-        }
+        ensure_locked_vault_bridge_receipt_proof(
+            ledger,
+            receipt,
+            &bucket,
+            compatibility,
+            block_height,
+        )?;
         let available = receipt
             .available_counted_value()
             .map_err(|error| ("bad_vault_bridge_receipt", error))?;
@@ -4744,7 +4721,7 @@ fn apply_vault_bridge_nav_subscription_allocate_with_compatibility(
     signed_source: &str,
     operation: &VaultBridgeNavSubscriptionAllocateOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     if ledger.nav_asset(&operation.nav_asset_id).is_none() {
         return Err((
@@ -4822,6 +4799,13 @@ fn apply_vault_bridge_nav_subscription_allocate_with_compatibility(
         ));
     }
     ensure_vault_bridge_receipt_fresh(profile, &receipt, block_height)?;
+    ensure_locked_vault_bridge_receipt_proof(
+        ledger,
+        &receipt,
+        &bucket,
+        compatibility,
+        block_height,
+    )?;
 
     if let (Some(supply_owner), Some(supply_allocation_id), Some(nav_recipient)) = (
         operation.consume_supply_owner.as_ref(),

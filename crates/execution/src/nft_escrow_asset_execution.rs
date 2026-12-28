@@ -4704,7 +4704,7 @@ fn apply_asset_operation<'a>(
                 &transaction.unsigned.source,
                 operation,
                 block_height,
-                compatibility,
+                bridge_rules,
             )
         }
         AssetTransactionOperation::PftlUniswapRouteInit(operation) => {

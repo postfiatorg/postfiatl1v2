@@ -499,8 +499,30 @@ fn signed_downgrade_replays_only_before_the_lock_and_authority_has_its_own_heigh
     }
 }
 
-fn proofless_vote_window_fixture() -> (Genesis, LedgerState, MlDsa65KeyPair, GovernanceState) {
-    let (genesis, mut ledger, key, route) = fixture();
+fn proofless_deposit_fixture(
+    observer_approved: bool,
+) -> (Genesis, LedgerState, MlDsa65KeyPair, GovernanceState) {
+    let (genesis, mut ledger, key, mut route) = fixture();
+    if observer_approved {
+        // Match the multi-fetch profile in weak_profiles exactly.
+        route.verifier_kind = NAV_PROFILE_VERIFIER_MULTI_FETCH.into();
+        route.evidence_tier =
+            postfiat_types::VAULT_BRIDGE_EVIDENCE_TIER_INDEPENDENTLY_OBSERVED.into();
+        route.verifier_policy_hash.clear();
+        route.verifier_program_vkey.clear();
+        route.verifier_proof_encoding.clear();
+        route.max_proof_bytes = 0;
+        route.max_public_values_bytes = 0;
+        route.max_epoch_gap_blocks = 100;
+        route.settle_deadline_blocks = 100;
+        route.min_challenge_bond = 1;
+        route.min_attestations = 1;
+        route.minimum_confirmations = 6;
+        ledger.nav_proof_profiles[0] = ledger.nav_proof_profiles[0]
+            .clone()
+            .with_vault_bridge_route_policy_hash(route.profile_hash().unwrap())
+            .unwrap();
+    }
     let mut governance = GovernanceState::new(1);
     governance.amendments.push(amendment(AUTHORITY, 5));
     govern(&mut governance, route.clone());
@@ -558,21 +580,18 @@ fn proofless_vote_window_fixture() -> (Genesis, LedgerState, MlDsa65KeyPair, Gov
     (genesis, ledger, key, governance)
 }
 
-#[test]
-fn proofless_deposits_from_the_vote_window_cannot_finalize_or_mint_after_activation() {
-    let (genesis, mut ledger, key, governance) = proofless_vote_window_fixture();
-    let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&governance);
-    let issuer = fixture_address(&key.public_key);
-    let proof = ledger.nav_proof_profiles[0].profile_id.clone();
-    let execute = |ledger: &mut LedgerState, tx: &SignedAssetTransaction, height| {
-        crate::execute_asset_transaction_with_compatibility(&genesis, ledger, tx, height, rules)
-    };
+fn deposit_operations(
+    ledger: &LedgerState,
+) -> (
+    VaultBridgeDepositFinalizeOperation,
+    VaultBridgeDepositClaimOperation,
+) {
     let record = &ledger.vault_bridge_deposits[0];
     let evidence = &record.evidence;
     let finalize = VaultBridgeDepositFinalizeOperation {
         asset_id: record.asset_id.clone(),
         evidence_root: record.evidence_root.clone(),
-        finalizer: issuer.clone(),
+        finalizer: ledger.nav_assets[0].issuer.clone(),
     };
     let claim = VaultBridgeDepositClaimOperation {
         claimer: evidence.pftl_recipient.clone(),
@@ -583,6 +602,19 @@ fn proofless_deposits_from_the_vote_window_cannot_finalize_or_mint_after_activat
         recipient: evidence.pftl_recipient.clone(),
         amount_atoms: evidence.amount_atoms,
     };
+    (finalize, claim)
+}
+
+#[test]
+fn proofless_deposits_from_the_vote_window_cannot_finalize_or_mint_after_activation() {
+    let (genesis, mut ledger, key, governance) = proofless_deposit_fixture(false);
+    let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&governance);
+    let issuer = fixture_address(&key.public_key);
+    let proof = ledger.nav_proof_profiles[0].profile_id.clone();
+    let execute = |ledger: &mut LedgerState, tx: &SignedAssetTransaction, height| {
+        crate::execute_asset_transaction_with_compatibility(&genesis, ledger, tx, height, rules)
+    };
+    let (finalize, claim) = deposit_operations(&ledger);
     let pending = ledger.clone();
     apply_vault_bridge_deposit_finalize_with_compatibility(&mut ledger, &finalize, 9, rules)
         .unwrap();
@@ -632,6 +664,16 @@ fn receipt_operations(
     nav.finalized_at_height = 9;
     nav.finalized_reserve_packet_hash = "c4".repeat(48);
     nav.nav_per_unit = VAULT_BRIDGE_UNIT;
+    ledger.trustlines.push(
+        TrustLine::new(
+            recipient,
+            &nav.issuer,
+            &record.asset_id,
+            evidence.amount_atoms,
+            0,
+        )
+        .unwrap(),
+    );
     let receipt = VaultBridgeReceipt::new(
         &genesis.chain_id,
         &record.asset_id,
@@ -679,17 +721,11 @@ fn receipt_operations(
     (count, tx)
 }
 
-#[test]
-fn proofless_receipts_cannot_be_counted_or_minted_across_activation() {
-    let (genesis, mut ledger, key, governance) = proofless_vote_window_fixture();
+fn finalized_proofless_fixture() -> (Genesis, LedgerState, MlDsa65KeyPair, GovernanceState) {
+    let (genesis, mut ledger, key, governance) = proofless_deposit_fixture(false);
     let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&governance);
     let issuer = fixture_address(&key.public_key);
-    let deposit = &ledger.vault_bridge_deposits[0];
-    let finalize = VaultBridgeDepositFinalizeOperation {
-        asset_id: deposit.asset_id.clone(),
-        evidence_root: deposit.evidence_root.clone(),
-        finalizer: issuer.clone(),
-    };
+    let (finalize, _) = deposit_operations(&ledger);
     apply_vault_bridge_deposit_finalize_with_compatibility(&mut ledger, &finalize, 9, rules)
         .unwrap();
     // Restoring the approved binding cannot turn an attestation into a proof.
@@ -710,7 +746,38 @@ fn proofless_receipts_cannot_be_counted_or_minted_across_activation() {
         )
         .accepted
     );
-    let recipient = ledger.trustlines[0].account.clone();
+    (genesis, ledger, key, governance)
+}
+
+fn assert_pre_activation_replay(
+    genesis: &Genesis,
+    replay: &mut LedgerState,
+    tx: &SignedAssetTransaction,
+    rules: AssetExecutionRules<'_>,
+) {
+    let mut historical = replay.clone();
+    let expected = crate::execute_asset_transaction(genesis, &mut historical, tx, 9);
+    assert!(expected.accepted, "{expected:?}");
+    assert_eq!(
+        execute_asset_transaction_with_replay_compatibility(genesis, replay, tx, 9, rules),
+        expected
+    );
+    assert_eq!(*replay, historical);
+    #[cfg(feature = "keyed-ledger")]
+    {
+        let root = |state: &LedgerState| {
+            postfiat_state_engine::bare_root(postfiat_types::keyed_ledger::entries(state).unwrap())
+                .unwrap()
+        };
+        assert_eq!(root(replay), root(&historical));
+    }
+}
+
+#[test]
+fn proofless_receipts_cannot_be_counted_or_minted_across_activation() {
+    let (genesis, mut ledger, key, governance) = finalized_proofless_fixture();
+    let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&governance);
+    let recipient = fixture_address(&ml_dsa_65_keygen().unwrap().public_key);
     let (count, mint) = receipt_operations(&genesis, &mut ledger, &key, &recipient);
     let before = ledger.clone();
     assert_eq!(
@@ -734,22 +801,7 @@ fn proofless_receipts_cannot_be_counted_or_minted_across_activation() {
     apply_vault_bridge_receipt_count(&mut ledger, &count, 9, false, rules).unwrap();
     assert_eq!(ledger, historical);
     let before = ledger.clone();
-    let expected = crate::execute_asset_transaction(&genesis, &mut historical, &mint, 9);
-    assert!(expected.accepted, "{expected:?}");
-    let mut replay = ledger.clone();
-    assert_eq!(
-        execute_asset_transaction_with_replay_compatibility(&genesis, &mut replay, &mint, 9, rules),
-        expected
-    );
-    assert_eq!(replay, historical);
-    #[cfg(feature = "keyed-ledger")]
-    {
-        let root = |state: &LedgerState| {
-            postfiat_state_engine::bare_root(postfiat_types::keyed_ledger::entries(state).unwrap())
-                .unwrap()
-        };
-        assert_eq!(root(&replay), root(&historical));
-    }
+    assert_pre_activation_replay(&genesis, &mut ledger.clone(), &mint, rules);
     for height in [10, 11] {
         let result = crate::execute_asset_transaction_with_compatibility(
             &genesis,
@@ -763,8 +815,12 @@ fn proofless_receipts_cannot_be_counted_or_minted_across_activation() {
     }
 }
 
-#[test]
-fn proved_receipt_can_be_counted_and_minted_after_activation() {
+fn finalized_proved_fixture() -> (
+    Genesis,
+    LedgerState,
+    MlDsa65KeyPair,
+    VaultBridgeRouteProfileV1,
+) {
     let (genesis, mut ledger, key, route) = fixture();
     let (_, arc, mut deposit) = arc_real_proof_propose_fixture();
     let issuer = fixture_address(&key.public_key);
@@ -775,16 +831,6 @@ fn proved_receipt_can_be_counted_and_minted_after_activation() {
     let bind = registration(&genesis, &ledger, &key, &profile.profile_id, &issuer);
     ledger.nav_proof_profiles.push(profile);
     assert!(execute_locked(&genesis, &mut ledger, &bind, 1).accepted);
-    ledger.trustlines.push(
-        TrustLine::new(
-            &deposit.evidence.pftl_recipient,
-            &issuer,
-            &route.asset_id,
-            deposit.evidence.amount_atoms,
-            0,
-        )
-        .unwrap(),
-    );
     apply_vault_bridge_deposit_propose_with_genesis(
         &genesis,
         &mut ledger,
@@ -799,7 +845,13 @@ fn proved_receipt_can_be_counted_and_minted_after_activation() {
         finalizer: issuer,
     };
     apply_vault_bridge_deposit_finalize(&mut ledger, &finalize, 3).unwrap();
-    let recipient = ledger.trustlines[0].account.clone();
+    (genesis, ledger, key, route)
+}
+
+#[test]
+fn proved_receipt_can_be_counted_and_minted_after_activation() {
+    let (genesis, mut ledger, key, _) = finalized_proved_fixture();
+    let recipient = fixture_address(&ml_dsa_65_keygen().unwrap().public_key);
     let (count, mint) = receipt_operations(&genesis, &mut ledger, &key, &recipient);
     let mut governance = GovernanceState::new(1);
     governance.amendments.push(amendment(LOCK, 10));
@@ -824,6 +876,179 @@ fn proved_receipt_can_be_counted_and_minted_after_activation() {
     );
     assert!(result.accepted, "{result:?}");
     assert_eq!(ledger.trustlines[0].balance, count.counted_value_atoms);
+}
+
+fn nav_subscription(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    key: &MlDsa65KeyPair,
+) -> SignedAssetTransaction {
+    let issuer = fixture_address(&key.public_key);
+    let asset = AssetDefinition::new(&genesis.chain_id, &issuer, "NAV", 2, 6).unwrap();
+    let nav =
+        NavTrackedAsset::new(&asset.asset_id, &issuer, &issuer, "nav", "USDC", &issuer).unwrap();
+    ledger.nav_assets.push(nav);
+    let receipt = &ledger.vault_bridge_receipts[0];
+    let allocation = VaultBridgeNavSubscriptionAllocateOperation {
+        operator: issuer.clone(),
+        nav_asset_id: asset.asset_id.clone(),
+        settlement_asset_id: receipt.asset_id.clone(),
+        settlement_bucket_id: receipt.bucket_id.clone(),
+        settlement_receipt_id: receipt.receipt_id.clone(),
+        settlement_amount_atoms: 1,
+        consume_supply_owner: None,
+        consume_supply_allocation_id: None,
+        nav_recipient: None,
+        subscription_id: None,
+    };
+    ledger.asset_definitions.push(asset);
+    signed_asset_transaction_with_minimum_fee(
+        genesis,
+        ledger,
+        key,
+        VAULT_BRIDGE_NAV_SUBSCRIPTION_ALLOCATE_TRANSACTION_KIND,
+        ledger.account(&issuer).unwrap().sequence + 1,
+        AssetTransactionOperation::VaultBridgeNavSubscriptionAllocate(allocation),
+    )
+}
+
+// The subscription covers one atom. A two-atom payout must draw a second
+// atom from the free balance of the counted receipt.
+fn nav_settlement(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    key: &MlDsa65KeyPair,
+    owner: &str,
+    amount: u64,
+) -> SignedAssetTransaction {
+    let nav = &ledger.nav_assets[1];
+    let allocation = &mut ledger.vault_bridge_allocations[0];
+    allocation.retired_at_height = allocation.created_at_height;
+    let redemption = NavRedemption::new_with_unit_scale(
+        &genesis.chain_id,
+        owner,
+        &nav.issuer,
+        &nav.asset_id,
+        1,
+        amount,
+        1,
+        VAULT_BRIDGE_UNIT,
+        VAULT_BRIDGE_UNIT.into(),
+        "ab".repeat(48),
+    )
+    .unwrap();
+    let settle = NavRedeemSettleOperation {
+        issuer: nav.issuer.clone(),
+        asset_id: nav.asset_id.clone(),
+        redemption_id: redemption.redemption_id.clone(),
+        settlement_receipt_hash: "0c".repeat(48),
+        settlement_asset_id: allocation.asset_id.clone(),
+        settlement_bucket_id: allocation.bucket_id.clone(),
+        settlement_allocation_id: allocation.allocation_id.clone(),
+        settlement_amount_atoms: amount,
+    };
+    ledger.nav_redemptions.push(redemption);
+    signed_asset_transaction_with_minimum_fee(
+        genesis,
+        ledger,
+        key,
+        NAV_REDEEM_SETTLE_TRANSACTION_KIND,
+        ledger.account(&nav.issuer).unwrap().sequence + 1,
+        AssetTransactionOperation::NavRedeemSettle(settle),
+    )
+}
+
+#[test]
+fn proofless_receipt_cannot_fund_nav_subscription_or_redemption_top_up_across_activation() {
+    let (genesis, mut ledger, key, governance) = finalized_proofless_fixture();
+    let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&governance);
+    let owner = fixture_address(&ml_dsa_65_keygen().unwrap().public_key);
+    let (count, _) = receipt_operations(&genesis, &mut ledger, &key, &owner);
+    apply_vault_bridge_receipt_count(&mut ledger, &count, 9, false, rules).unwrap();
+
+    let check_boundary = |state: &mut LedgerState, tx: &SignedAssetTransaction| {
+        let before = state.clone();
+        let refused =
+            crate::execute_asset_transaction_with_compatibility(&genesis, state, tx, 10, rules);
+        assert_eq!(refused.code, "vault_bridge_proof_required", "{refused:?}");
+        assert_eq!(*state, before);
+        assert_pre_activation_replay(&genesis, state, tx, rules);
+    };
+    let allocate = nav_subscription(&genesis, &mut ledger, &key);
+    check_boundary(&mut ledger, &allocate);
+
+    // Releasing existing collateral alone must remain possible.
+    let mut release = ledger.clone();
+    let covered = nav_settlement(&genesis, &mut release, &key, &owner, 1);
+    let result = crate::execute_asset_transaction_with_compatibility(
+        &genesis,
+        &mut release,
+        &covered,
+        10,
+        rules,
+    );
+    assert!(result.accepted, "{result:?}");
+
+    let top_up = nav_settlement(&genesis, &mut ledger, &key, &owner, 2);
+    check_boundary(&mut ledger, &top_up);
+}
+
+#[test]
+fn proved_receipt_can_top_up_nav_redemption_across_activation() {
+    let (genesis, mut ledger, key, route) = finalized_proved_fixture();
+    let mut governance = GovernanceState::new(1);
+    governance.amendments.push(amendment(AUTHORITY, 5));
+    governance.amendments.push(amendment(LOCK, 10));
+    govern(&mut governance, route);
+    let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&governance);
+    let owner = fixture_address(&ml_dsa_65_keygen().unwrap().public_key);
+    let (count, _) = receipt_operations(&genesis, &mut ledger, &key, &owner);
+    apply_vault_bridge_receipt_count(&mut ledger, &count, 9, false, rules).unwrap();
+    let allocate = nav_subscription(&genesis, &mut ledger, &key);
+    let result = crate::execute_asset_transaction_with_compatibility(
+        &genesis,
+        &mut ledger,
+        &allocate,
+        9,
+        rules,
+    );
+    assert!(result.accepted, "{result:?}");
+    let top_up = nav_settlement(&genesis, &mut ledger, &key, &owner, 2);
+    let result = crate::execute_asset_transaction_with_compatibility(
+        &genesis,
+        &mut ledger,
+        &top_up,
+        10,
+        rules,
+    );
+    assert!(result.accepted, "{result:?}");
+    assert_eq!(ledger.vault_bridge_receipts[0].allocated_value_atoms, 2);
+    assert_eq!(ledger.trustlines[0].balance, 2);
+}
+
+#[test]
+fn approved_observer_route_keeps_all_six_deposit_and_receipt_operations_open() {
+    let (genesis, mut ledger, key, governance) = proofless_deposit_fixture(true);
+    let rules = AssetExecutionCompatibility::strict().with_governance_bindings(&governance);
+    let (finalize, claim) = deposit_operations(&ledger);
+    apply_vault_bridge_deposit_finalize_with_compatibility(&mut ledger, &finalize, 10, rules)
+        .unwrap();
+    simulate_vault_bridge_deposit_claim(&genesis, &ledger, &claim, 10, rules, &[]).unwrap();
+
+    let owner = fixture_address(&ml_dsa_65_keygen().unwrap().public_key);
+    let (count, mint) = receipt_operations(&genesis, &mut ledger, &key, &owner);
+    apply_vault_bridge_receipt_count(&mut ledger, &count, 10, false, rules).unwrap();
+    let execute = |state: &mut LedgerState, tx: &SignedAssetTransaction| {
+        let result =
+            crate::execute_asset_transaction_with_compatibility(&genesis, state, tx, 10, rules);
+        assert!(result.accepted, "{result:?}");
+    };
+    execute(&mut ledger.clone(), &mint);
+    let allocate = nav_subscription(&genesis, &mut ledger, &key);
+    execute(&mut ledger, &allocate);
+    let top_up = nav_settlement(&genesis, &mut ledger, &key, &owner, 2);
+    execute(&mut ledger, &top_up);
+    assert_eq!(ledger.vault_bridge_receipts[0].allocated_value_atoms, 2);
 }
 
 fn queued_withdrawal(
@@ -1219,10 +1444,6 @@ fn mint_one_atom_for_redemption(
         100_000,
         Some(fixture_public(&holder_key)),
     ));
-    ledger
-        .trustlines
-        .push(TrustLine::new(&holder, &issuer, &route.asset_id, amount, 0).unwrap());
-
     // Circulating legacy supply must remain redeemable after the lock.
     let mut deposit = VaultBridgeDepositRecord::new(
         &route.asset_id,

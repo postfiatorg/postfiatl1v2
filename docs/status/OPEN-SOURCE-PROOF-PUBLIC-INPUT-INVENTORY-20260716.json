@@ -105,7 +105,7 @@
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
     "crates/types/src/pfusdc_tier4_types.rs": "67d3df0572745a9818470666f3202c15d497ee53bcfdf4d9381e1189981f1500",
-    "crates/execution/src/nav_vault_asset_execution.rs": "321d8892ea3a494da2cd2768e7dd8ceb8701e87c31db544d8a17d68081c23d91",
+    "crates/execution/src/nav_vault_asset_execution.rs": "9da47035df15bb579be17bdc5d5d85973c3e569eb41484df5ea7345b18f62a3e",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "d62ce57101d9e792d5d55c7cc2bf2c1f06bb8e20595566173555ac694e0b5c52",
@@ -121,7 +121,7 @@
     "crates/types/src/account_owned_asset_types.rs": "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144",
     "crates/types/src/market_nav_asset_types.rs": "1c22798cb8ae3a06a059e4a732122b8e2449919ecc9f48e653bfe4c76f9e7da5",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
-    "crates/execution/src/vault_bridge_profile_resolution.rs": "7210c6687cf948f0f1007e2f233e05225bd5e236a686394925aac2e092c1f6da",
+    "crates/execution/src/vault_bridge_profile_resolution.rs": "1f0cfe02ec6a1a97889eb6a2953c6e112b17448c5272c38f0543c557d072f7f4",
     "crates/node/src/execution_actions.rs": "4a179631cd57ac746a05f71d4bd997e616969de08a3c8b85c55fe1f5a7f21c05",
     "programs/ethereum-beacon-header/Cargo.toml": "275050329d04cb18ba5b3884600e8ba3e97a70b0ee10ee5088847fa00387f304",
     "programs/ethereum-beacon-header/Cargo.lock": "a811538bba8a9aa69afbafd3e1c8005fb7b540a3b65ee9300d5b1a864be3e9a1",
@@ -1880,8 +1880,8 @@
     "branch": "fix/pfusdc-issuer-bridge-downgrade",
     "scope": "PR #896 changes host profile selection and governance checks. The lock is unset by default. No guest, proof encoding, public input layout or verifying key changed.",
     "sources": {
-      "crates/execution/src/vault_bridge_profile_resolution.rs": "Scope duplicate checks to the asset issuer and reserve operator. Resolve approved routes by exact verifier contract regardless of registrant, including after operator replacement.",
-      "crates/execution/src/nav_vault_asset_execution.rs": "Check deposit proofs at finalization, claim, receipt counting and minting. After activation, trace each counted receipt to its finalized deposit by asset and evidence root.",
+      "crates/execution/src/vault_bridge_profile_resolution.rs": "Scope duplicate checks to the issuer and reserve operator. Match approved verifier contracts regardless of registrant. Trace counted receipts to finalized deposits by asset, evidence and bucket policy.",
+      "crates/execution/src/nav_vault_asset_execution.rs": "Apply the approved route's proof requirement at finalization, claim, receipt counting, minting, NAV subscription allocation and redemption top-up.",
       "crates/node/src/execution_actions.rs": "Before scheduling the lock, check the latest NAV binding and the approved contract for every live NAV bucket, including older routes."
     }
   }

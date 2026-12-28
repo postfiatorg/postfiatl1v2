@@ -525,10 +525,47 @@ fn ensure_locked_vault_bridge_deposit_proof(
     {
         return Err((
             "vault_bridge_proof_required",
-            "a proofless deposit cannot finalize or mint under a governed proof route".into(),
+            "a governed proof route requires a proof-backed deposit".into(),
         ));
     }
     Ok(())
+}
+
+/// A receipt counted before activation carries the event, but only the
+/// matching finalized deposit carries the proof commitments.
+fn ensure_locked_vault_bridge_receipt_proof(
+    ledger: &LedgerState,
+    receipt: &VaultBridgeReceipt,
+    bucket: &VaultBridgeBucketState,
+    rules: AssetExecutionRules<'_>,
+    height: u64,
+) -> Result<(), (&'static str, String)> {
+    if !rules.vault_bridge_proof_lock_v1_active(height) {
+        return Ok(());
+    }
+    let evidence = receipt.bridge_deposit_evidence.as_ref().ok_or_else(|| {
+        (
+            "missing_vault_bridge_deposit_evidence",
+            "vault bridge receipt requires deposit evidence".into(),
+        )
+    })?;
+    let root = vault_bridge_deposit_evidence_root(evidence)
+        .map_err(|error| ("bad_vault_bridge_deposit_evidence", error))?;
+    let deposit = ledger
+        .vault_bridge_deposit(&receipt.asset_id, &root)
+        .filter(|d| {
+            d.status == VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED
+                && d.policy_hash == receipt.policy_hash
+                && d.policy_hash == bucket.policy_hash
+                && d.evidence == *evidence
+        })
+        .ok_or_else(|| {
+            (
+                "vault_bridge_deposit_not_finalized",
+                "vault bridge receipt requires a matching finalized deposit".into(),
+            )
+        })?;
+    ensure_locked_vault_bridge_deposit_proof(ledger, deposit, rules, height)
 }
 
 // Profile IDs can differ on fields outside the route contract (e.g. tolerance).
