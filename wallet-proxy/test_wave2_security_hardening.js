@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // Wave 2 security hardening regressions:
 // 1. Trusted-proxy X-Forwarded-Host gate on WS & HTTP origin checks

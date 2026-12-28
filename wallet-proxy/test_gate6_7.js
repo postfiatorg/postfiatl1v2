@@ -1,3 +1,4 @@
+require('./isolated-test-home');
 // Gate 6 + 7 test: Settings, backup, security
 const fs = require('fs');
 const path = require('path');

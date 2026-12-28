@@ -1,3 +1,4 @@
+require('./isolated-test-home');
 const assert = require('assert');
 const WebSocket = require('ws');
 const fs = require('fs');

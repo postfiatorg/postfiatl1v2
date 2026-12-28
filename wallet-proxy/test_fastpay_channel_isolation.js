@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('assert');
 const net = require('net');

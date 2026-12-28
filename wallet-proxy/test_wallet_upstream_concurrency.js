@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // Many wallets against one slow validator, through the real proxy with its
 // default settings (upstream keep-alive on). The fixture validator keeps the
