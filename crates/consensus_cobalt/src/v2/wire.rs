@@ -12,6 +12,9 @@ pub const COBALT_SIGNATURE_CONTEXT: &[u8] = b"postfiat.cobalt.v2";
 pub const VIEW_TAG: &str = "postfiat.cobalt.view.v2";
 pub const SUBSET_TAG: &str = "postfiat.cobalt.subset.v2";
 pub const AMENDMENT_TAG: &str = "postfiat.cobalt.amendment.v2";
+pub const COIN_TAG: &str = "postfiat.cobalt.coin.v2";
+pub const COIN_VALUE_TAG: &str = "postfiat.cobalt.coin-value.v2";
+pub const START_COIN_TAG: &str = "postfiat.cobalt.start.v2";
 pub const MESSAGE_TAG: &str = "postfiat.cobalt.message.v2";
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEMBERS: usize = 1_000;
@@ -65,8 +68,10 @@ pub enum Error {
     InvalidGenesis,
     InvalidRound,
     UnexpectedCoin,
+    Duplicate,
     ConflictingInput,
     InvalidKey,
+    InvalidSignature,
     WrongChain,
     WrongSlot,
     WrongSigner,
@@ -174,13 +179,13 @@ impl Digest {
         bytes.extend(slot.to_be_bytes());
         bytes.extend(round.to_be_bytes());
         bytes.extend(binary.unwrap_or(u32::MAX).to_be_bytes());
-        Self::tagged("postfiat.cobalt.coin.v2", &bytes)
+        Self::tagged(COIN_TAG, &bytes)
     }
 
     pub fn start_tag(chain: &Chain, key: &CoinKey) -> Self {
         let mut bytes = chain.encode();
         bytes.extend(key.as_bytes());
-        Self::tagged("postfiat.cobalt.start.v2", &bytes)
+        Self::tagged(START_COIN_TAG, &bytes)
     }
 
     fn tagged(tag: &str, bytes: &[u8]) -> Self {
@@ -533,13 +538,61 @@ fn split_signature(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     Ok(bytes.split_at(len))
 }
 
-/// Appendix A requires a canonical compressed, non-identity prime-order G2
-/// point. STEP 6 will supply full curve and subgroup validation here once
-/// the BLS12-381 library is agreed in #925. Reject keys if unavailable.
+pub fn coin_tag(
+    chain: &Chain,
+    slot: u64,
+    cob10_round: u32,
+    cob8_round: Option<u32>,
+) -> Result<Digest, Error> {
+    if slot == 0 {
+        return Err(Error::WrongSlot);
+    }
+    if cob8_round == Some(u32::MAX) {
+        return Err(Error::InvalidRound);
+    }
+    Ok(Digest::coin_tag(chain, slot, cob10_round, cob8_round))
+}
+
+pub fn start_coin_tag(chain: &Chain, pk: &CoinKey) -> Digest {
+    Digest::start_tag(chain, pk)
+}
+
+/// Signatures must be in ascending public-key order.
+pub fn coin_value(tag: Digest, signatures: &[[u8; 48]]) -> Result<Digest, Error> {
+    let n = u16::try_from(signatures.len()).map_err(|_| Error::Length)?;
+    if n == 0 {
+        return Err(Error::InvalidKey);
+    }
+    let mut bytes = tag.0.to_vec();
+    bytes.extend(n.to_be_bytes());
+    for sig in signatures {
+        bytes.extend(sig);
+    }
+    Ok(Digest::tagged(COIN_VALUE_TAG, &bytes))
+}
+
+pub fn coin_bit(coin: Digest) -> bool {
+    coin.0[47] & 1 != 0
+}
+
+pub fn check_cobalt_coin_key(bytes: &[u8; 96]) -> bool {
+    postfiat_crypto_provider::cobalt_coin::validate_public_key(bytes).is_ok()
+}
+
+fn check_cobalt_coin_point(bytes: &[u8; 48]) -> bool {
+    postfiat_crypto_provider::cobalt_coin::validate_signature_point(bytes).is_ok()
+}
+
 pub type CheckCoinKey<'a> = &'a dyn Fn(&[u8; 96]) -> bool;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CoinKey([u8; 96]);
+
+impl std::borrow::Borrow<[u8; 96]> for CoinKey {
+    fn borrow(&self) -> &[u8; 96] {
+        self.as_bytes()
+    }
+}
 
 impl CoinKey {
     pub fn new(bytes: [u8; 96], check: CheckCoinKey<'_>) -> Result<Self, Error> {
@@ -547,6 +600,14 @@ impl CoinKey {
             return Err(Error::InvalidKey);
         }
         Ok(Self(bytes))
+    }
+
+    /// Higher coefficients, unlike keys, may be the identity.
+    pub fn coefficient(bytes: [u8; 96]) -> Result<Self, Error> {
+        if bytes[0] == 0xc0 && bytes[1..].iter().all(|b| *b == 0) {
+            return Ok(Self(bytes));
+        }
+        Self::new(bytes, &check_cobalt_coin_key)
     }
 
     pub fn as_bytes(&self) -> &[u8; 96] {
@@ -622,6 +683,9 @@ impl Amendment {
                 out.extend_from_slice(&value.to_be_bytes());
             }
             AmendmentBody::RemoveCoinKey { dealer, key } => {
+                if key.0[0] & 0x40 != 0 {
+                    return Err(Error::InvalidKey);
+                }
                 out.extend_from_slice(&[4, 2]);
                 out.extend_from_slice(&dealer.0);
                 out.extend_from_slice(key.as_bytes());
@@ -872,14 +936,14 @@ pub enum MessageBody {
     },
     Share {
         tag: Digest,
-        key: CoinKey,
-        subset: Digest,
+        public_key: CoinKey,
+        subset_digest: Digest,
         place: u16,
         share: [u8; 48],
     },
     Coin {
         tag: Digest,
-        key: CoinKey,
+        public_key: CoinKey,
         signature: [u8; 48],
     },
     Portion {
@@ -965,6 +1029,11 @@ impl Message {
                 }
                 Ok(())
             }
+            Share { place: 0, .. } => Err(Error::InvalidSubset),
+            Share { public_key, .. } | Coin { public_key, .. } if public_key.0[0] & 0x40 != 0 => {
+                Err(Error::InvalidKey)
+            }
+            Share { .. } => Ok(()),
             ValueInit { round: 0, .. } => Err(Error::InvalidRound),
             ValueCont { values, .. } if self.slot > 0 => Value::check_cont(&self.chain, values),
             BinaryFinish { round, .. } if *round != 0 => Err(Error::InvalidRound),
@@ -973,10 +1042,7 @@ impl Message {
             {
                 Err(Error::InvalidRound)
             }
-            Share { place: 0, .. } => Err(Error::InvalidValueSet),
-            Share { .. } => Ok(()),
-            Coin { .. }
-            | Init(_)
+            Init(_)
             | Echo { .. }
             | Ready { .. }
             | Accept { .. }
@@ -987,6 +1053,7 @@ impl Message {
             | BinaryAux { .. }
             | BinaryFinish { .. }
             | BinaryConf { .. }
+            | Coin { .. }
                 if self.slot > 0 =>
             {
                 Ok(())
@@ -1089,24 +1156,24 @@ impl Message {
             }
             MessageBody::Share {
                 tag,
-                key,
-                subset,
+                public_key,
+                subset_digest,
                 place,
                 share,
             } => {
                 out.extend(tag.0);
-                out.extend(key.as_bytes());
-                out.extend(subset.0);
+                out.extend(public_key.as_bytes());
+                out.extend(subset_digest.0);
                 out.extend(place.to_be_bytes());
                 out.extend(share);
             }
             MessageBody::Coin {
                 tag,
-                key,
+                public_key,
                 signature,
             } => {
                 out.extend(tag.0);
-                out.extend(key.as_bytes());
+                out.extend(public_key.as_bytes());
                 out.extend(signature);
             }
             MessageBody::Portion {
@@ -1179,12 +1246,79 @@ impl Message {
     }
 }
 
+/// Carry transport checks across the queue without trusting a caller's
+/// flag or letting a different frame inherit a verified signature.
+#[derive(Debug)]
+pub struct CheckedFrame {
+    message: Message,
+    digest: [u8; 32],
+    authenticated: bool,
+}
+
+impl CheckedFrame {
+    /// Gossip still needs the engine's sender and ML-DSA checks.
+    pub fn coin(frame: &[u8]) -> Result<Self, Error> {
+        Self::coin_with_check(frame, &check_cobalt_coin_key)
+    }
+
+    pub(super) fn coin_with_check(frame: &[u8], check: CheckCoinKey<'_>) -> Result<Self, Error> {
+        let message = ParsedFrame::parse(frame, check)?.message;
+        if !matches!(
+            message.body,
+            MessageBody::Share { .. } | MessageBody::Coin { .. }
+        ) {
+            return Err(Error::UnexpectedCoin);
+        }
+        Ok(Self {
+            message,
+            digest: sha3_256_bytes(frame),
+            authenticated: false,
+        })
+    }
+
+    pub fn reply(frame: &[u8], peer: &[u8], owner: Option<&[u8]>) -> Result<Self, Error> {
+        let message =
+            Message::decode_with_view_key(frame, Some(peer), owner, &check_cobalt_coin_key)?;
+        if !matches!(message.body.type_code(), 21 | 23 | 25 | 27) {
+            return Err(Error::UnsupportedType(message.body.type_code()));
+        }
+        Ok(Self::verified(frame, message))
+    }
+
+    pub(super) fn verified(frame: &[u8], message: Message) -> Self {
+        Self {
+            message,
+            digest: sha3_256_bytes(frame),
+            authenticated: true,
+        }
+    }
+
+    pub fn message(&self) -> &Message {
+        &self.message
+    }
+
+    pub(super) fn bind(self, frame: &[u8]) -> Result<ParsedFrame<'_>, Error> {
+        if sha3_256_bytes(frame) != self.digest {
+            return Err(Error::InconsistentLog);
+        }
+        let pending = if self.authenticated {
+            None
+        } else {
+            Some(split_signature(&frame[4..])?)
+        };
+        Ok(ParsedFrame {
+            message: self.message,
+            pending,
+        })
+    }
+}
+
 /// The engine checks the sender against its view before verification.
 /// The parsed message must never affect a run until authenticated.
 pub(super) struct ParsedFrame<'a> {
     pub message: Message,
-    payload: &'a [u8],
-    signature: &'a [u8],
+    // None only after successful verification of the exact same bytes.
+    pending: Option<(&'a [u8], &'a [u8])>,
 }
 
 /// Inspect a CONT without allocating its potentially 64 MiB value table.
@@ -1230,14 +1364,24 @@ impl<'a> ContRef<'a> {
 
 impl<'a> ParsedFrame<'a> {
     pub fn parse(frame: &'a [u8], check: CheckCoinKey<'_>) -> Result<Self, Error> {
-        Self::read(frame, check, false)
+        Self::read(frame, check, &check_cobalt_coin_point, false)
     }
 
     pub fn parse_run(frame: &'a [u8], check: CheckCoinKey<'_>) -> Result<Self, Error> {
-        Self::read(frame, check, true)
+        Self::read(frame, check, &check_cobalt_coin_point, true)
     }
 
-    fn read(frame: &'a [u8], check: CheckCoinKey<'_>, fixed: bool) -> Result<Self, Error> {
+    fn read(
+        frame: &'a [u8],
+        check: CheckCoinKey<'_>,
+        check_point: &dyn Fn(&[u8; 48]) -> bool,
+        fixed: bool,
+    ) -> Result<Self, Error> {
+        let point = |bytes| {
+            check_point(&bytes)
+                .then_some(bytes)
+                .ok_or(Error::InvalidSignature)
+        };
         let mut r = Reader(frame);
         let len = u32::from_be_bytes(r.array()?) as usize;
         if len > MAX_MESSAGE_BYTES || len != r.0.len() {
@@ -1354,15 +1498,15 @@ impl<'a> ParsedFrame<'a> {
             },
             15 => MessageBody::Share {
                 tag: Digest(fields.array()?),
-                key: CoinKey::new(fields.array()?, check)?,
-                subset: Digest(fields.array()?),
+                public_key: CoinKey::new(fields.array()?, check)?,
+                subset_digest: Digest(fields.array()?),
                 place: fields.u16()?,
-                share: fields.array()?,
+                share: point(fields.array()?)?,
             },
             16 => MessageBody::Coin {
                 tag: Digest(fields.array()?),
-                key: CoinKey::new(fields.array()?, check)?,
-                signature: fields.array()?,
+                public_key: CoinKey::new(fields.array()?, check)?,
+                signature: point(fields.array()?)?,
             },
             31 => MessageBody::Portion {
                 request_digest: Digest(fields.array()?),
@@ -1408,8 +1552,7 @@ impl<'a> ParsedFrame<'a> {
         message.validate()?;
         Ok(Self {
             message,
-            payload,
-            signature,
+            pending: Some((payload, signature)),
         })
     }
 
@@ -1418,13 +1561,10 @@ impl<'a> ParsedFrame<'a> {
     }
 
     pub fn verify_with_view_key(&self, key: &[u8], owner_key: Option<&[u8]>) -> Result<(), Error> {
-        verify(
-            self.message.sender,
-            key,
-            MESSAGE_TAG,
-            self.payload,
-            self.signature,
-        )?;
+        let Some((payload, signature)) = self.pending else {
+            return Ok(());
+        };
+        verify(self.message.sender, key, MESSAGE_TAG, payload, signature)?;
         if let MessageBody::View(v) = &self.message.body {
             verify(
                 v.view.owner,

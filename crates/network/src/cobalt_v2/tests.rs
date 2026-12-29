@@ -1,6 +1,8 @@
 use super::*;
 use aws_lc_rs::kem;
-use postfiat_consensus_cobalt::v2::wire::{Chain, Digest, ValidatorId as Id};
+use postfiat_consensus_cobalt::v2::wire::{
+    check_cobalt_coin_key, Chain, CoinKey, Digest, ValidatorId as Id,
+};
 use postfiat_crypto_provider::sha3_384_bytes;
 use postfiat_crypto_provider::{sha3_256_bytes, signature, SignatureScheme::MlDsa87};
 use std::io::Cursor;
@@ -363,6 +365,47 @@ fn unrequested_flood_and_invalid_signatures_drop_only_their_connection() {
     assert!(b.peers.is_empty());
 }
 
+fn coin_gossip() -> [MessageBody; 2] {
+    // Transport checks G1 and G2. The engine verifies the pairing.
+    let secret =
+        postfiat_crypto_provider::cobalt_coin::CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+    let public_key = CoinKey::new(secret.public_key().unwrap(), &check_cobalt_coin_key).unwrap();
+    let tag = Digest([3; 48]);
+    let signature = secret.sign_tag(&tag.0).unwrap();
+    let share = MessageBody::Share {
+        tag,
+        public_key: public_key.clone(),
+        subset_digest: Digest([4; 48]),
+        place: 1,
+        share: signature,
+    };
+    let coin = MessageBody::Coin {
+        tag,
+        public_key,
+        signature,
+    };
+    [share, coin]
+}
+
+#[test]
+fn duplicate_charge_preserves_the_ordinary_coin_point_and_non_coin_penalty() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut a = server(0, cfg);
+    let mut b = server(1, cfg);
+    let (remote, other) = connect(&mut a, &mut b);
+    let [share, coin] = coin_gossip().map(|body| message(1, 1, body).encode(Some(key(1))).unwrap());
+    for (frame, total) in [(share, 1), (coin, 2), (vote(1, 1), 19)] {
+        let received = deliver_at(&mut a, &mut b, other, &frame, Instant::now());
+        assert!(!received.requested);
+        assert_eq!(
+            a.charge(&received, PeerCharge::Duplicate).unwrap(),
+            ChargeResult::Keep
+        );
+        assert_eq!(a.peers[&remote].charges.score, total * 1000);
+    }
+}
+
 #[test]
 fn answer_bytes_charge_asker_and_requested_duplicates_are_free() {
     use ChargeResult::*;
@@ -385,7 +428,11 @@ fn answer_bytes_charge_asker_and_requested_duplicates_are_free() {
     let (remote, other) = connect(&mut a, &mut b);
     let request = get_messages(0);
     let header = portion(1, &request, 32);
-    let answers: Vec<_> = (1..=32).map(|slot| vote(1, slot)).collect();
+    let mut answers: Vec<_> = (1..=30).map(|slot| vote(1, slot)).collect();
+    let [share, coin] = coin_gossip();
+    let mut same_slot = [message(1, 31, share), message(1, 31, coin)];
+    same_slot.sort_by_key(|m| m.digest().unwrap());
+    answers.extend(same_slot.map(|m| m.encode(Some(key(1))).unwrap()));
     for _ in 0..17 {
         a.try_send(remote, &request.encode(Some(key(0))).unwrap())
             .unwrap();
@@ -767,6 +814,65 @@ fn r7_directional_keys_and_nonces_match_independent_vectors() {
                 expected
             );
         }
+    }
+}
+
+#[test]
+fn invalid_coin_keys_close_requested_portions_and_amendment_replies() {
+    use postfiat_consensus_cobalt::v2::wire::{Amendment, AmendmentBody};
+
+    // Construct signed envelopes with the correct flags but an invalid G2 key.
+    let bad = CoinKey::new([0x81; 96], &|_| true).unwrap();
+    assert!(!check_cobalt_coin_key(bad.as_bytes()));
+    let amendment = Amendment {
+        chain: Chain::decode(&[0; 53]).unwrap(),
+        slot: 1,
+        previous: Digest([0; 48]),
+        body: AmendmentBody::RemoveCoinKey {
+            dealer: Id(id(1)),
+            key: bad.clone(),
+        },
+    };
+    let [_, mut coin] = coin_gossip();
+    let MessageBody::Coin { public_key, .. } = &mut coin else {
+        unreachable!()
+    };
+    *public_key = bad;
+    for (request, reply) in [
+        (get_messages(0), message(1, 1, coin)),
+        (
+            message(0, 0, MessageBody::GetAmendment(amendment.digest().unwrap())),
+            message(1, 0, MessageBody::Amendment(amendment)),
+        ),
+    ] {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let (remote, other) = connect(&mut a, &mut b);
+        let req = request.encode(Some(key(0))).unwrap();
+        a.try_send(remote, &req).unwrap();
+        until(|| {
+            a.poll().unwrap();
+            b.poll().unwrap().iter().any(|e| e.frame == req)
+        });
+        if matches!(request.body, MessageBody::GetMessages { .. }) {
+            let header = portion(1, &request, 1);
+            b.try_send(other, &header).unwrap();
+            until(|| {
+                b.poll().unwrap();
+                a.poll()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.requested && e.frame == header)
+            });
+        }
+        let bytes = reply.encode(Some(key(1))).unwrap();
+        Message::decode(&bytes, Some(&key(1).public_key), &|_| true).unwrap();
+        b.try_send(other, &bytes).unwrap();
+        until(|| {
+            b.poll().unwrap();
+            assert!(a.poll().unwrap().is_empty());
+            a.peers.is_empty()
+        });
     }
 }
 
@@ -1977,12 +2083,19 @@ fn foreign_chain_answers_and_gossip_close_before_dispatch() {
             time: 15_000,
             pairs: vec![],
         },
-    ] {
+    ]
+    .into_iter()
+    .chain(coin_gossip())
+    {
         let mut a = server(0, TransportConfig::default());
         let mut b = server(1, TransportConfig::default());
         // The confirmation is an outstanding GET-KEY for this exact target.
         let (remote, other) = connect(&mut a, &mut b);
-        let mut foreign = message(1, 0, body);
+        let slot = u64::from(matches!(
+            body,
+            MessageBody::Share { .. } | MessageBody::Coin { .. }
+        ));
+        let mut foreign = message(1, slot, body);
         foreign.chain.protocol_version += 1;
         b.try_send(other, &foreign.encode(Some(key(1))).unwrap())
             .unwrap();

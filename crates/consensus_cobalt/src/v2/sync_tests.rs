@@ -1467,18 +1467,24 @@ fn archived_coin_envelopes_are_ordered_and_authenticated_in_portions() {
     let mut stored = node(0, uniform(0)).stored_state();
     let tag = Digest::coin_tag(&chain(), 1, 0, Some(0));
     let holders = subset(&six().ids, 1, 5);
+    let point = |i| {
+        postfiat_crypto_provider::cobalt_coin::CoinSecretShare::from_bytes(&[i; 32])
+            .unwrap()
+            .sign_tag(&tag.0)
+            .unwrap()
+    };
     for body in [
         Share {
             tag,
-            key: coin_key(0),
-            subset: holders.digest(&chain()),
+            public_key: coin_key(0),
+            subset_digest: holders.digest(&chain()),
             place: holders.members().binary_search(&six().ids[1]).unwrap() as u16 + 1,
-            share: [1; 48],
+            share: point(1),
         },
         Coin {
             tag,
-            key: coin_key(0),
-            signature: [2; 48],
+            public_key: coin_key(0),
+            signature: point(2),
         },
     ] {
         stored.stored_frames.push(frame(1, 1, body.clone()));

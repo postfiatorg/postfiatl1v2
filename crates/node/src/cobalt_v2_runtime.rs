@@ -1,5 +1,5 @@
 //! Single-writer Cobalt v2 validator. Drive TCP with `poll`; clock, finality,
-//! operator decisions and coins are explicit inputs. Drop and reopen on a
+//! operator decisions and optional coin configuration are explicit inputs. Drop and reopen on a
 //! persistence error, including an ambiguous error after rename.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use postfiat_consensus_cobalt::v2::{
     binary::CoinDecision,
+    coin::{CoinKeySpec, CoinWait},
     slots::{
         GenesisConfig, Outbound, SlotsEngine, StoredState, ValueCoins, DEFAULT_MAX_CLOCK_JUMP_MS,
         MAX_CHECKS_PER_BATCH,
@@ -17,8 +18,8 @@ use postfiat_consensus_cobalt::v2::{
     value::ValueCoinDecision,
     view::{view_change_report, ViewLinkImpact},
     wire::{
-        Amendment, CheckCoinKey, Digest, Error, PublicKey, SignedTrustView, TrustView, ValidatorId,
-        Value,
+        Amendment, CheckCoinKey, Digest, Error, MessageBody, PublicKey, SignedTrustView, TrustView,
+        ValidatorId, Value,
     },
 };
 use postfiat_crypto_provider::{sha3_256_bytes, SignatureKeyPair, ML_DSA_87_SIGNATURE_BYTES};
@@ -241,6 +242,11 @@ pub fn decode_snapshot(
     })
 }
 
+pub struct CoinNodeConfig {
+    pub specs: Vec<CoinKeySpec>,
+    pub store: crate::cobalt_v2_coin_store::CoinSecretStore,
+}
+
 pub const NEVER_RESTORE_OLD_STORE_WARNING: &str =
     "Never restore an older Cobalt store or backup under the same validator ID.";
 pub const MAX_IN_FLIGHT_TEXTS: usize = 8;
@@ -249,6 +255,7 @@ pub struct NodeConfig {
     pub initial_now_ms: Option<u64>,
     pub max_clock_jump_ms: u64,
     pub portion_max_bytes: usize,
+    pub coin: Option<CoinNodeConfig>,
     pub bind: SocketAddr,
     pub transport: TransportConfig,
     pub sync_interval: Duration,
@@ -264,6 +271,7 @@ impl NodeConfig {
             max_clock_jump_ms: DEFAULT_MAX_CLOCK_JUMP_MS,
             portion_max_bytes: DEFAULT_GET_MESSAGES_PORTION_BYTES,
             bind,
+            coin: None,
             view,
             genesis,
             known_keys: Vec::new(),
@@ -308,6 +316,13 @@ struct PendingViewChange {
     frontier: BTreeSet<ValidatorId>,
 }
 
+#[derive(Clone)]
+struct PortionCursor {
+    frame: Vec<u8>,
+    first_slot: u64,
+    stored_any: bool,
+}
+
 pub struct CobaltV2Node<'a> {
     engine: SlotsEngine<'a>,
     store: CobaltV2DiskStore,
@@ -323,7 +338,7 @@ pub struct CobaltV2Node<'a> {
     pending_tick_target: Option<u64>,
     portion_max_bytes: usize,
     pending_view: Option<PendingViewChange>,
-    interrupted_portions: BTreeMap<ValidatorId, Vec<u8>>,
+    interrupted_portions: BTreeMap<ValidatorId, PortionCursor>,
     interval: Duration,
     last_sync: Instant,
     halted: bool,
@@ -368,10 +383,16 @@ impl<'a> CobaltV2Node<'a> {
         if config.sync_interval.is_zero() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let check: CheckCoinKey<'a> = if config.coin.is_some() {
+            &postfiat_consensus_cobalt::v2::wire::check_cobalt_coin_key
+        } else {
+            check
+        };
         let chain = config.view.chain.encode();
         let genesis_first_time = config.genesis.first_time;
-        let (store, mut engine, sends, loaded_keys) = if fresh {
-            let engine = SlotsEngine::new(
+        let now_ms = config.initial_now_ms.unwrap_or(genesis_first_time);
+        let (store, mut engine, mut sends, loaded_keys) = if fresh {
+            let mut engine = SlotsEngine::new(
                 config.view,
                 signer,
                 &config.known_keys,
@@ -379,14 +400,10 @@ impl<'a> CobaltV2Node<'a> {
                 check,
             )
             .map_err(invalid)?;
-            (
-                CobaltV2DiskStore::create_new(data_dir)?,
-                engine,
-                Vec::new(),
-                0,
-            )
+            engine.advance_time(now_ms);
+            (None, engine, Vec::new(), 0)
         } else {
-            let store = CobaltV2DiskStore::open_existing(data_dir)?;
+            let store = CobaltV2DiskStore::open_existing(&data_dir)?;
             let snapshot = store.load_existing()?.ok_or(io::ErrorKind::NotFound)?;
             let state = decode_snapshot(snapshot, check).map_err(invalid)?;
             let loaded_keys = state.known_keys.len();
@@ -397,18 +414,34 @@ impl<'a> CobaltV2Node<'a> {
             {
                 return Err(invalid(Error::InvalidView));
             }
-            let (engine, sends) = SlotsEngine::from_stored_state(
+            let (engine, sends) = SlotsEngine::from_stored_state_at(
                 config.genesis,
                 signer,
                 &config.known_keys,
                 &state,
                 check,
+                now_ms,
             )
             .map_err(invalid)?;
-            (store, engine, sends, loaded_keys)
+            (Some(store), engine, sends, loaded_keys)
         };
-        if let Some(now) = config.initial_now_ms {
-            engine.advance_time(now);
+        if let Some(coin) = config.coin {
+            let view = engine.view_for_slot(1);
+            let secrets = coin.store.load(&view.chain, view.owner, &coin.specs)?;
+            sends.extend(
+                engine
+                    .attach_coin_book(coin.specs, secrets)
+                    .map_err(invalid)?,
+            );
+            for pk in engine.missing_local_coin_keys() {
+                eprintln!("Cobalt warning: missing local holder share for coin key {}. COB-21 (2) counts a holder missing its share as faulty.", postfiat_crypto_provider::bytes_to_hex(pk.as_bytes()));
+            }
+        } else if engine
+            .stored_messages()
+            .iter()
+            .any(|frame| matches!(kind(frame, chain.len()), 15 | 16))
+        {
+            return Err(invalid(Error::InvalidGenesis));
         }
         let transport = CobaltV2Transport::bind(
             config.bind,
@@ -417,6 +450,12 @@ impl<'a> CobaltV2Node<'a> {
             signer,
             engine.active_view_members(),
         )?;
+        // A new lock marks this identity as used. Finish all configuration
+        // and coin checks before creating it, so a failed setup is retryable.
+        let store = match store {
+            Some(existing) => existing,
+            None => CobaltV2DiskStore::create_new(data_dir)?,
+        };
         let mut node = Self {
             engine,
             store,
@@ -784,7 +823,11 @@ impl<'a> CobaltV2Node<'a> {
                 self.interrupted_portions.entry(id)
             {
                 if fresh.is_none() {
-                    fresh = Some(self.engine.get_messages_request().map_err(invalid)?);
+                    fresh = Some(PortionCursor {
+                        frame: self.engine.get_messages_request().map_err(invalid)?,
+                        first_slot: self.engine.lowest_unratified_slot(),
+                        stored_any: false,
+                    });
                 }
                 entry.insert(fresh.as_ref().unwrap().clone());
             }
@@ -798,16 +841,18 @@ impl<'a> CobaltV2Node<'a> {
             return Ok(());
         }
         let peer = self.peers.get_mut(&addr).unwrap();
-        if let Some(frame) = self.interrupted_portions.get(&peer.id) {
+        if let Some(cursor) = self.interrupted_portions.get_mut(&peer.id) {
             if enqueue(
                 &mut self.transport,
                 &mut self.traffic,
                 addr,
-                frame,
+                &cursor.frame,
                 self.chain.len(),
-            )? && std::mem::take(&mut peer.resuming)
-            {
-                self.traffic.resumed_portions += 1;
+            )? {
+                cursor.stored_any = false;
+                if std::mem::take(&mut peer.resuming) {
+                    self.traffic.resumed_portions += 1;
+                }
             }
         }
         Ok(())
@@ -998,20 +1043,15 @@ impl<'a> CobaltV2Node<'a> {
         self.sync(&new)?;
         let mut dirty = false;
         let mut pending_sends = Vec::new();
-        for received in incoming {
+        for mut received in incoming {
             if !self.peers.contains_key(&received.addr) {
                 continue;
             }
             let id = ValidatorId(received.peer_id);
-            if received.portion_complete {
-                if let Some(next) = &received.next_request {
-                    let frame = next.encode(Some(self.signer)).map_err(invalid)?;
-                    self.interrupted_portions.insert(id, frame);
-                    self.traffic.continued_portions += 1;
-                } else {
-                    self.interrupted_portions.remove(&id);
-                }
-            }
+            let addr = received.addr;
+            let portion = received.requested && received.answered.is_none();
+            let complete = received.portion_complete;
+            let next_request = received.next_request.take();
             if let Some(target) = received.answered {
                 let p = self.peers.get_mut(&received.addr).unwrap();
                 p.open.remove(&target);
@@ -1020,9 +1060,37 @@ impl<'a> CobaltV2Node<'a> {
                     self.in_flight_texts.remove(&Digest(d));
                 }
             }
-            dirty |= self.receive(received, &mut pending_sends)?;
+            let changed = self.receive(received, &mut pending_sends)?;
+            dirty |= changed;
             // A later local error must not expose an uncommitted prefix.
             self.halted = dirty || !pending_sends.is_empty();
+            // The transport checks ordering and envelopes. Only the engine
+            // can validate the contribution against the start commitments.
+            // A failed page keeps the original request for reconnection.
+            if portion && (changed || complete) && self.peers.contains_key(&addr) {
+                let cursor = self
+                    .interrupted_portions
+                    .get_mut(&id)
+                    .ok_or_else(|| invalid(Error::InconsistentLog))?;
+                // Count only this answer's log changes, even across polls.
+                // A late COB-19 proof still earns a continuation.
+                cursor.stored_any |= changed;
+                if !complete {
+                    continue;
+                }
+                let stale =
+                    cursor.first_slot < self.engine.lowest_unratified_slot() && !cursor.stored_any;
+                if let Some(next) = next_request.filter(|_| !stale) {
+                    let MessageBody::GetMessages { first_slot, .. } = next.body else {
+                        return Err(invalid(Error::InconsistentLog));
+                    };
+                    cursor.frame = next.encode(Some(self.signer)).map_err(invalid)?;
+                    cursor.first_slot = first_slot;
+                    self.traffic.continued_portions += 1;
+                } else {
+                    self.interrupted_portions.remove(&id);
+                }
+            }
         }
         // receive already indexed each new frame for same-batch duplicates.
         let start = self.engine.stored_messages().len();
@@ -1081,7 +1149,11 @@ impl<'a> CobaltV2Node<'a> {
             PeerCharge::Malformed => self.traffic.malformed += 1,
             _ => {}
         }
-        if self.transport.charge(received, event)? == ChargeResult::ShouldDrop {
+        let invalid_portion = received.requested
+            && received.answered.is_none()
+            && matches!(event, PeerCharge::BadSignature | PeerCharge::Malformed);
+        if self.transport.charge(received, event)? == ChargeResult::ShouldDrop || invalid_portion {
+            self.transport.disconnect(received.addr);
             self.peers.remove(&received.addr);
             self.traffic.disconnects += 1;
         }
@@ -1095,20 +1167,12 @@ impl<'a> CobaltV2Node<'a> {
         Ok(false)
     }
 
-    fn receive(&mut self, received: ReceivedFrame, sends: &mut Vec<Outbound>) -> io::Result<bool> {
+    fn receive(
+        &mut self,
+        mut received: ReceivedFrame,
+        sends: &mut Vec<Outbound>,
+    ) -> io::Result<bool> {
         let addr = received.addr;
-        if received.deferred_charge {
-            if self
-                .engine
-                .drops_future_gossip(ValidatorId(received.peer_id), &received.frame)
-            {
-                return Ok(false);
-            }
-            self.charge(&received, PeerCharge::Valid)?;
-            if !self.peers.contains_key(&addr) {
-                return Ok(false);
-            }
-        }
         let frame = &received.frame;
         let Some(header) = frame
             .get(4..)
@@ -1124,6 +1188,24 @@ impl<'a> CobaltV2Node<'a> {
         if matches!(code, 20..=27) && sender.0 != received.peer_id {
             self.charge(&received, PeerCharge::Malformed)?;
             return Ok(false);
+        }
+        // Exact repeats, including SHARE and COIN, already passed authentication.
+        // Check before re-evaluating the budget for this batch's deferred gossip.
+        if matches!(code, 1..=13 | 15 | 16 | 23) && self.stored.contains(&sha3_256_bytes(frame)) {
+            self.charge(&received, PeerCharge::Duplicate)?;
+            return Ok(false);
+        }
+        if received.deferred_charge {
+            if self
+                .engine
+                .drops_future_gossip(ValidatorId(received.peer_id), frame)
+            {
+                return Ok(false);
+            }
+            self.charge(&received, PeerCharge::Valid)?;
+            if !self.peers.contains_key(&addr) {
+                return Ok(false);
+            }
         }
         if code == 31 {
             *self.traffic.received.entry(code).or_default() += 1;
@@ -1171,17 +1253,21 @@ impl<'a> CobaltV2Node<'a> {
 
         // Peek only for cheap rejection and key selection. The engine is
         // the authoritative parser and signature verifier for agreement.
-        if matches!(code, 1..=13 | 23) && self.stored.contains(&sha3_256_bytes(frame)) {
-            self.charge(&received, PeerCharge::Duplicate)?;
-            return Ok(false);
-        }
         if self.engine.is_pruned(slot) && !matches!(code, 5 | 8 | 12) {
             return self.ignored();
         }
         let keys = self.engine.known_keys();
         // The transport matched DONT-HAVE and verified it with the session peer's key.
         if !matches!(code, 25 | 27) && !keys.contains_key(&sender) {
-            if self.engine.trusts_in_any_view(sender) {
+            // A PORTION answerer's session key can authenticate the envelope
+            // before GET-KEY. Its points were parsed, but we cannot store it.
+            if matches!(code, 15 | 16) && received.checked.is_none() {
+                self.charge(&received, PeerCharge::Malformed)?;
+                return Ok(false);
+            }
+            if self.engine.trusts_in_any_view(sender)
+                || (matches!(code, 15 | 16) && self.engine.is_coin_participant(sender))
+            {
                 self.missing_keys.insert(sender);
             }
             return self.ignored();
@@ -1201,13 +1287,21 @@ impl<'a> CobaltV2Node<'a> {
         }
         let key_count = keys.len();
         let start = self.engine.stored_messages().len();
-        let out = match self.engine.receive(frame) {
+        let result = match received.checked.take() {
+            Some(checked) => self.engine.receive_checked(frame, *checked),
+            None => self.engine.receive(frame),
+        };
+        let out = match result {
             Ok(out) => out,
+            Err(Error::Duplicate) => {
+                self.charge(&received, PeerCharge::Duplicate)?;
+                return Ok(false);
+            }
             Err(Error::WrongAmendment | Error::ConflictingInput | Error::ConflictingProposal) => {
                 return self.ignored();
             }
             Err(err) => {
-                let event = if matches!(err, Error::Signature(_)) {
+                let event = if matches!(err, Error::Signature(_) | Error::InvalidSignature) {
                     PeerCharge::BadSignature
                 } else {
                     PeerCharge::Malformed
@@ -1349,6 +1443,9 @@ pub struct Status {
     pub last_check: Option<u64>,
     pub binary_coins: Vec<(u32, u32)>,
     pub value_coins: Vec<u32>,
+    pub coin_shares_still_needed: bool,
+    pub pending_coin_keys: Vec<CoinWait>,
+    pub missing_local_coin_keys: Vec<String>,
     pub traffic: Traffic,
 }
 
@@ -1441,6 +1538,13 @@ impl CobaltV2Node<'_> {
             last_check: e.last_check_t(),
             binary_coins: e.awaiting_binary_coins(open),
             value_coins: e.awaiting_value_coins(open),
+            coin_shares_still_needed: e.coin_shares_still_needed(),
+            pending_coin_keys: e.pending_coin_keys(),
+            missing_local_coin_keys: e
+                .missing_local_coin_keys()
+                .into_iter()
+                .map(|pk| postfiat_crypto_provider::bytes_to_hex(pk.as_bytes()))
+                .collect(),
             traffic: self.traffic.clone(),
         })
     }
@@ -1451,9 +1555,11 @@ mod tests {
     use super::*;
     use postfiat_consensus_cobalt::v2::slots::{RuleCatalog, CHECK_INTERVAL_MS as STEP};
     use postfiat_consensus_cobalt::v2::wire::{
-        AmendmentBody, Chain, CoinKey, EssentialSubset, Message, MessageBody,
+        AmendmentBody, Chain, CoinKey, EssentialSubset, Message,
     };
-    use postfiat_crypto_provider::{signature, SignatureScheme::MlDsa87};
+    use postfiat_crypto_provider::{
+        cobalt_coin::take_coin_pairings, signature, SignatureScheme::MlDsa87,
+    };
 
     fn signer(i: u8) -> SignatureKeyPair {
         signature::keygen_from_seed(MlDsa87, &[i; 32]).unwrap()
@@ -1603,6 +1709,994 @@ mod tests {
                 assert_eq!(node.traffic.resumed_portions, 0);
             }
         }
+    }
+
+    #[test]
+    fn failed_first_coin_start_leaves_store_unclaimed_for_retry() {
+        use crate::cobalt_v2_coin_store::CoinSecretStore;
+        use postfiat_consensus_cobalt::v2::coin::{CoinSubsetSpec, LocalCoinSecrets};
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = signer(1);
+        let key = CoinKey::coefficient(
+            CoinSecretShare::from_bytes(&[1; 32])
+                .unwrap()
+                .public_key()
+                .unwrap(),
+        )
+        .unwrap();
+        let configured = || {
+            let mut cfg = config(&owner);
+            let dealer = cfg.view.owner;
+            let subset = EssentialSubset::new(vec![dealer], 0, 1).unwrap();
+            cfg.genesis.initial_coin_keys = BTreeSet::from([(dealer, key.clone())]);
+            cfg.genesis.initial_coin_subsets =
+                BTreeMap::from([(key.clone(), vec![subset.clone()])]);
+            cfg.coin = Some(CoinNodeConfig {
+                specs: vec![CoinKeySpec {
+                    dealer,
+                    public_key: key.clone(),
+                    subsets: BTreeMap::from([(
+                        subset.digest(&cfg.view.chain),
+                        CoinSubsetSpec {
+                            subset,
+                            commitment: vec![key.clone()],
+                        },
+                    )]),
+                }],
+                store: CoinSecretStore::new(dir.path()),
+            });
+            cfg
+        };
+        let refuse = |cfg| {
+            assert!(CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).is_err());
+            for name in ["cobalt-v2.lock", "cobalt-v2.snapshot"] {
+                assert!(!dir.path().join(name).exists());
+            }
+        };
+        refuse(configured());
+        let store = CoinSecretStore::new(dir.path());
+        let mut wrong = LocalCoinSecrets::default();
+        wrong
+            .dealer_secrets
+            .insert(key.clone(), CoinSecretShare::from_bytes(&[2; 32]).unwrap());
+        store.save(&wrong).unwrap();
+        refuse(configured());
+        store.save(&LocalCoinSecrets::default()).unwrap();
+        let mut mismatch = configured();
+        mismatch.coin.as_mut().unwrap().specs[0].dealer = id(&signer(2));
+        refuse(mismatch);
+        let missing = postfiat_crypto_provider::bytes_to_hex(key.as_bytes());
+        let node = CobaltV2Node::create_new(dir.path(), configured(), &owner, &check).unwrap();
+        assert_eq!(
+            node.status(0).unwrap().missing_local_coin_keys,
+            std::slice::from_ref(&missing)
+        );
+        drop(node);
+        let node = CobaltV2Node::open_existing(dir.path(), configured(), &owner, &check).unwrap();
+        assert_eq!(node.status(0).unwrap().missing_local_coin_keys, [missing]);
+        drop(node);
+        let mut local = LocalCoinSecrets::default();
+        let cfg = configured();
+        let digest = *cfg.coin.as_ref().unwrap().specs[0]
+            .subsets
+            .keys()
+            .next()
+            .unwrap();
+        local.holder_shares.insert(
+            (key.clone(), digest, 1),
+            CoinSecretShare::from_bytes(&[1; 32]).unwrap(),
+        );
+        store.save(&local).unwrap();
+        let node = CobaltV2Node::open_existing(dir.path(), cfg, &owner, &check).unwrap();
+        let status = node.status(0).unwrap();
+        assert!(status.missing_local_coin_keys.is_empty());
+        assert!(status.coin_shares_still_needed);
+    }
+
+    fn coin_config(
+        owner: &SignatureKeyPair,
+        remote: &SignatureKeyPair,
+        dir: &std::path::Path,
+        pk: &CoinKey,
+    ) -> (NodeConfig, Digest) {
+        use crate::cobalt_v2_coin_store::CoinSecretStore;
+        use postfiat_consensus_cobalt::v2::coin::{CoinSubsetSpec, LocalCoinSecrets};
+
+        let mut cfg = config(owner);
+        let chain = cfg.view.chain.clone();
+        let subset = EssentialSubset::new(vec![id(remote)], 0, 1).unwrap();
+        let digest = subset.digest(&chain);
+        let store = CoinSecretStore::new(dir);
+        store.save(&LocalCoinSecrets::default()).unwrap();
+        cfg.known_keys
+            .push(remote.public_key.as_slice().try_into().unwrap());
+        cfg.genesis.initial_coin_keys = BTreeSet::from([(cfg.view.owner, pk.clone())]);
+        cfg.genesis.initial_coin_subsets = BTreeMap::from([(pk.clone(), vec![subset.clone()])]);
+        cfg.coin = Some(CoinNodeConfig {
+            specs: vec![CoinKeySpec {
+                dealer: cfg.view.owner,
+                public_key: pk.clone(),
+                subsets: BTreeMap::from([(
+                    digest,
+                    CoinSubsetSpec {
+                        subset,
+                        commitment: vec![pk.clone()],
+                    },
+                )]),
+            }],
+            store,
+        });
+        (cfg, digest)
+    }
+
+    fn coin_page(
+        remote: &SignatureKeyPair,
+        slot: u64,
+        tag: Digest,
+        pk: &CoinKey,
+        subset_digest: Digest,
+        signature: [u8; 48],
+    ) -> [Vec<u8>; 2] {
+        use postfiat_consensus_cobalt::v2::wire::check_cobalt_coin_key;
+        let mut page = [
+            encoded(
+                remote,
+                slot,
+                MessageBody::Share {
+                    tag,
+                    public_key: pk.clone(),
+                    subset_digest,
+                    place: 1,
+                    share: signature,
+                },
+            ),
+            encoded(
+                remote,
+                slot,
+                MessageBody::Coin {
+                    tag,
+                    public_key: pk.clone(),
+                    signature,
+                },
+            ),
+        ];
+        page.sort_by_cached_key(|f| {
+            Message::decode(f, Some(&remote.public_key), &check_cobalt_coin_key)
+                .unwrap()
+                .digest()
+                .unwrap()
+        });
+        page
+    }
+
+    #[test]
+    fn later_round_gossip_and_portions_are_consumed_only_at_the_coin_step() {
+        use postfiat_consensus_cobalt::v2::binary::BitSet;
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        use MessageBody::*;
+        let (owner, remote) = (signer(1), signer(2));
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let pk = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        for portion in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut cfg, digest) = coin_config(&owner, &remote, dir.path(), &pk);
+            cfg.view = remote_config(&owner, &remote).view;
+            let tag = Digest::coin_tag(&cfg.view.chain, 1, 7, Some(0));
+            let page = coin_page(
+                &remote,
+                1,
+                tag,
+                &pk,
+                digest,
+                secret.sign_tag(&tag.0).unwrap(),
+            );
+            let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+            let (mut client, req) = peer(&mut node, &remote);
+            if portion {
+                client
+                    .try_send_answer(&req, &portion_header(&owner, &remote, &req, 2, 0))
+                    .unwrap();
+            }
+            for f in &page {
+                if portion {
+                    client.try_send_answer(&req, f).unwrap();
+                } else {
+                    client.try_send(req.addr, f).unwrap();
+                }
+            }
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                node.engine.stored_messages().len() == 2
+            });
+            assert_eq!(node.store.load().unwrap().frames, page);
+            let charged: usize = page.iter().map(|f| f.len() - 4).sum();
+            assert_eq!(node.engine.speculative_bytes(id(&remote)), charged);
+            let value = Value {
+                amendment_digest: Digest([8; 48]),
+                time: 2 * STEP,
+            };
+            for body in [
+                ValueFinish { round: 7, value },
+                BinaryInit {
+                    cob10_round: 7,
+                    round: 0,
+                    bit: true,
+                },
+                BinaryAux {
+                    cob10_round: 7,
+                    round: 0,
+                    bit: true,
+                },
+            ] {
+                client
+                    .try_send(req.addr, &encoded(&remote, 1, body))
+                    .unwrap();
+            }
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                node.traffic.received.contains_key(&11)
+            });
+            assert!(!node.traffic.sent.keys().any(|t| matches!(t, 15 | 16)));
+            let before = node.engine.speculative_bytes(id(&remote));
+            let conf = encoded(
+                &remote,
+                1,
+                BinaryConf {
+                    cob10_round: 7,
+                    round: 0,
+                    set: BitSet::One,
+                },
+            );
+            client.try_send(req.addr, &conf).unwrap();
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                node.engine.stored_coins().contains_key(&1)
+            });
+            assert_eq!(node.engine.stored_coins()[&1].binary[0].0, 7);
+            assert_eq!(
+                node.engine.speculative_bytes(id(&remote)),
+                before + conf.len() - 4 - charged
+            );
+            assert_eq!(node.traffic.sent[&16], 1);
+            assert_eq!(
+                (node.traffic.malformed, node.traffic.bad_signatures),
+                (0, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn later_round_and_repeated_start_gossip_each_cost_one_point() {
+        use postfiat_consensus_cobalt::v2::wire::start_coin_tag;
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        let (owner, remote) = (signer(1), signer(2));
+        let dir = tempfile::tempdir().unwrap();
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let pk = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        let (mut cfg, digest) = coin_config(&owner, &remote, dir.path(), &pk);
+        cfg.view = remote_config(&owner, &remote).view;
+        cfg.transport.charges.drop_threshold = 4;
+        cfg.transport.charges.decay_per_sec = 0;
+        let start = start_coin_tag(&cfg.view.chain, &pk);
+        let tag = Digest::coin_tag(&cfg.view.chain, 1, 2, Some(3));
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let (mut client, req) = peer(&mut node, &remote);
+        let proof = encoded(
+            &remote,
+            0,
+            MessageBody::Share {
+                tag: start,
+                public_key: pk.clone(),
+                subset_digest: digest,
+                place: 1,
+                share: secret.sign_tag(&start.0).unwrap(),
+            },
+        );
+        for _ in 0..2 {
+            client.try_send(req.addr, &proof).unwrap();
+        }
+        let page = coin_page(
+            &remote,
+            1,
+            tag,
+            &pk,
+            digest,
+            secret.sign_tag(&tag.0).unwrap(),
+        );
+        for f in &page {
+            client.try_send(req.addr, f).unwrap();
+        }
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.engine.stored_messages().len() == 2
+        });
+        assert_eq!(node.traffic.charge_drops, 0);
+        assert_eq!(node.store.load().unwrap().frames, page);
+        assert_eq!(
+            (node.traffic.malformed, node.traffic.bad_signatures),
+            (0, 0)
+        );
+        client.try_send(req.addr, &proof).unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.traffic.charge_drops == 1
+        });
+        assert_eq!(node.peers().count(), 0);
+    }
+
+    #[test]
+    fn invalid_coin_portion_disconnects_and_preserves_the_original_request() {
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        let (owner, remote) = (signer(1), signer(2));
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let pk = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        for case in 0..7 {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut cfg, digest) = coin_config(&owner, &remote, dir.path(), &pk);
+            cfg.view = remote_config(&owner, &remote).view;
+            if case == 5 {
+                cfg.known_keys.clear();
+            }
+            let tag = Digest::coin_tag(&cfg.view.chain, 1, 7, Some(0));
+            let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+            let (mut client, req) = peer(&mut node, &remote);
+            let mut point = secret.sign_tag(&tag.0).unwrap();
+            match case {
+                0 | 1 | 6 => point = secret.sign_tag(&[9; 48]).unwrap(),
+                2 => point.fill(0),
+                3 => {
+                    point.fill(0);
+                    point[0] = 0xc0;
+                }
+                _ => {}
+            }
+            let body = if case % 2 == 0 {
+                MessageBody::Share {
+                    tag,
+                    public_key: pk.clone(),
+                    subset_digest: digest,
+                    place: 1,
+                    share: point,
+                }
+            } else {
+                MessageBody::Coin {
+                    tag,
+                    // Sign the malformed G2 with a valid session envelope.
+                    public_key: if case == 5 {
+                        CoinKey::new([0x81; 96], &check).unwrap()
+                    } else {
+                        pk.clone()
+                    },
+                    signature: point,
+                }
+            };
+            // Slot zero cannot fall inside a GET-MESSAGES range. The
+            // transport checks the envelope and leaves the cursor intact.
+            let mut bad = encoded(&remote, u64::from(case != 6), body);
+            if case == 4 {
+                *bad.last_mut().unwrap() ^= 1;
+            }
+            take_coin_pairings();
+            client
+                .try_send_answer(&req, &portion_header(&owner, &remote, &req, 1, 1))
+                .unwrap();
+            client.try_send_answer(&req, &bad).unwrap();
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                node.peers().count() == 0
+            });
+            assert_eq!(take_coin_pairings(), usize::from(case <= 1));
+            if case == 6 {
+                assert_eq!(
+                    (node.traffic.malformed, node.traffic.bad_signatures),
+                    (0, 0)
+                );
+            }
+            assert_eq!(node.traffic.continued_portions, 0);
+            assert_eq!(node.interrupted_portions[&id(&remote)].frame, req.frame);
+            assert!(node.engine.stored_messages().is_empty());
+            let (_replacement, resumed) = peer(&mut node, &remote);
+            assert_eq!(resumed.frame, req.frame);
+        }
+    }
+
+    #[test]
+    fn portion_before_directory_discovery_advances_the_mark_without_pairing() {
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        let (owner, remote) = (signer(1), signer(2));
+        let dir = tempfile::tempdir().unwrap();
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let pk = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        let (mut cfg, digest) = coin_config(&owner, &remote, dir.path(), &pk);
+        cfg.known_keys.clear();
+        let tag = Digest::coin_tag(&cfg.view.chain, 1, 7, None);
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let (mut client, req) = peer(&mut node, &remote);
+        // Canonical points for the wrong tag. The session authenticates the
+        // answerer, but agreement still needs its directory entry.
+        let page = coin_page(
+            &remote,
+            1,
+            tag,
+            &pk,
+            digest,
+            secret.sign_tag(&[9; 48]).unwrap(),
+        );
+        let mark = node
+            .engine
+            .check_coin_gossip(&page[1])
+            .unwrap()
+            .message()
+            .digest()
+            .unwrap();
+        take_coin_pairings();
+        client
+            .try_send_answer(&req, &portion_header(&owner, &remote, &req, 2, 1))
+            .unwrap();
+        for f in page {
+            client.try_send_answer(&req, &f).unwrap();
+        }
+        let next = loop {
+            let next = next_request(&mut node, &mut client);
+            if kind(&next.frame, node.chain.len()) == 24 {
+                break next;
+            }
+        };
+        assert!(matches!(
+            Message::decode(&next.frame, Some(&owner.public_key), &check).unwrap().body,
+            MessageBody::GetMessages { first_slot: 1, start: 1, mark: m, .. } if m == mark
+        ));
+        assert!(!node.engine.known_keys().contains_key(&id(&remote)));
+        assert!(node.engine.stored_messages().is_empty());
+        assert_eq!(take_coin_pairings(), 0);
+        assert_eq!(node.traffic.malformed, 0);
+    }
+
+    fn holder_page(
+        remote: &SignatureKeyPair,
+        pk: &CoinKey,
+        subset_digest: Digest,
+        secret: &postfiat_crypto_provider::cobalt_coin::CoinSecretShare,
+        shares_only: bool,
+        proof: Option<MessageBody>,
+    ) -> Vec<Vec<u8>> {
+        let mut page = Vec::new();
+        for i in 0..48 {
+            let tag = Digest([i; 48]);
+            let signature = secret.sign_tag(&tag.0).unwrap();
+            let body = if shares_only || i % 2 == 0 {
+                MessageBody::Share {
+                    tag,
+                    public_key: pk.clone(),
+                    subset_digest,
+                    place: 1,
+                    share: signature,
+                }
+            } else {
+                MessageBody::Coin {
+                    tag,
+                    public_key: pk.clone(),
+                    signature,
+                }
+            };
+            page.push(message(remote, 1, body));
+        }
+        page.extend(proof.map(|body| message(remote, 1, body)));
+        page.sort_by_cached_key(|m| m.digest().unwrap());
+        page.into_iter()
+            .map(|m| m.encode(Some(remote)).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn ratified_slot_portion_stops_unless_it_stored_a_new_proof() {
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        let (owner, holder, a, b) = (signer(1), signer(2), signer(4), signer(5));
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let pk = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        for (pruned, late_proof) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut cfg, digest) = coin_config(&owner, &holder, dir.path(), &pk);
+            let mut ids = vec![id(&holder), id(&a), id(&b)];
+            ids.sort();
+            cfg.view = TrustView::new(
+                cfg.view.chain,
+                id(&owner),
+                1,
+                1,
+                vec![EssentialSubset::new(ids, 0, 2).unwrap()],
+            )
+            .unwrap();
+            for signer in [&a, &b] {
+                cfg.known_keys
+                    .push(signer.public_key.as_slice().try_into().unwrap());
+            }
+            let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+            let (mut client, req) = peer(&mut node, &holder);
+            assert!(matches!(
+                Message::decode(&req.frame, Some(&owner.public_key), &check)
+                    .unwrap()
+                    .body,
+                MessageBody::GetMessages { first_slot: 1, .. }
+            ));
+            let amendment = Amendment {
+                chain: node.engine.view_for_slot(1).chain.clone(),
+                slot: 1,
+                previous: Digest([7; 48]),
+                body: AmendmentBody::RuleSwitch {
+                    name: "flag".into(),
+                    enabled: true,
+                },
+            };
+            let value = Value {
+                time: 2 * STEP,
+                amendment_digest: amendment.digest().unwrap(),
+            };
+            node.propose(amendment).unwrap();
+            let accept = MessageBody::Accept {
+                time: value.time,
+                amendment_digest: value.amendment_digest,
+            };
+            for body in [
+                MessageBody::ValueFinish { round: 0, value },
+                MessageBody::BinaryFinish {
+                    cob10_round: 0,
+                    round: 0,
+                    bit: true,
+                },
+                accept.clone(),
+            ] {
+                for signer in [&a, &b] {
+                    node.change(|e| e.receive(&encoded(signer, 1, body.clone())))
+                        .unwrap();
+                }
+            }
+            assert_eq!(node.engine.lowest_unratified_slot(), 2);
+            if pruned {
+                node.mark_block_final(value.time, [(1, value)]).unwrap();
+                node.prune_finalized().unwrap();
+                assert!(node.engine.is_pruned(1));
+            }
+            let before = node.engine.stored_messages().len();
+            let ignored = node.traffic.unsolicited;
+            let page = holder_page(
+                &holder,
+                &pk,
+                digest,
+                &secret,
+                true,
+                late_proof.then_some(accept),
+            );
+            take_coin_pairings();
+            client
+                .try_send_answer(
+                    &req,
+                    &portion_header(&owner, &holder, &req, page.len() as u32, 1),
+                )
+                .unwrap();
+            for f in &page {
+                client.try_send_answer(&req, f).unwrap();
+            }
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                assert_eq!(node.peers().count(), 1);
+                node.traffic.unsolicited == ignored + 48
+                    && (!late_proof || node.traffic.continued_portions == 1)
+            });
+            assert_eq!(node.traffic.received.contains_key(&15), !pruned);
+            assert_eq!(take_coin_pairings(), 0);
+            assert_eq!(node.traffic.continued_portions, u64::from(late_proof));
+            assert_eq!(node.traffic.sent[&24], 1 + u64::from(late_proof));
+            assert_eq!(
+                node.interrupted_portions.contains_key(&id(&holder)),
+                late_proof
+            );
+            assert_eq!(
+                node.transport
+                    .has_open_portion(client.local_addr().unwrap()),
+                late_proof
+            );
+            let added = &node.engine.stored_messages()[before..];
+            if late_proof {
+                assert_eq!(added.len(), 1);
+                assert_eq!(kind(&added[0], node.chain.len()), 5);
+                assert!(page.contains(&added[0]));
+            } else {
+                assert!(added.is_empty());
+                node.sync(&[client.local_addr().unwrap()]).unwrap();
+                assert_eq!(node.interrupted_portions[&id(&holder)].first_slot, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn live_copies_of_a_coin_portion_cost_one_point_each() {
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        let (owner, holder) = (signer(1), signer(2));
+        let dir = tempfile::tempdir().unwrap();
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let pk = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        let (mut cfg, digest) = coin_config(&owner, &holder, dir.path(), &pk);
+        let page = holder_page(&holder, &pk, digest, &secret, false, None);
+        cfg.transport.charges.decay_per_sec = 0;
+        cfg.transport.charges.drop_threshold = page.len() as u64;
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let (mut client, req) = peer(&mut node, &holder);
+        take_coin_pairings();
+        client
+            .try_send_answer(
+                &req,
+                &portion_header(&owner, &holder, &req, page.len() as u32, 0),
+            )
+            .unwrap();
+        for f in &page {
+            client.try_send_answer(&req, f).unwrap();
+        }
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.engine.stored_messages().len() == page.len()
+        });
+        assert_eq!(take_coin_pairings(), page.len());
+        for f in &page {
+            client.try_send(req.addr, f).unwrap();
+        }
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            assert_eq!(node.peers().count(), 1);
+            node.traffic.duplicates == page.len() as u64
+        });
+        assert_eq!(node.traffic.malformed, 0);
+        assert_eq!(node.traffic.bad_signatures, 0);
+        assert_eq!(node.traffic.charge_drops, 0);
+        assert_eq!(take_coin_pairings(), 0);
+        assert_eq!(node.store.load().unwrap().frames, page);
+        // The first point beyond the budget proves the copies were metered.
+        client.try_send(req.addr, &page[0]).unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.traffic.charge_drops == 1
+        });
+    }
+
+    // A two-point budget admits both unsolicited frames. The requested
+    // page contains canonical points for the wrong tag and costs nothing.
+    // Repeating either discarded frame must then exhaust the budget.
+    fn check_discarded_coin_page(
+        node: &mut CobaltV2Node<'_>,
+        remote: &SignatureKeyPair,
+        slot: u64,
+        key: &CoinKey,
+        digest: Digest,
+        secret: &postfiat_crypto_provider::cobalt_coin::CoinSecretShare,
+    ) {
+        let before = node.engine.stored_messages().len();
+        take_coin_pairings();
+        let (mut client, req) = peer(node, remote);
+        let tag = Digest::coin_tag(&node.engine.view_for_slot(slot).chain, slot, 1, None);
+        let gossip = coin_page(
+            remote,
+            slot,
+            tag,
+            key,
+            digest,
+            secret.sign_tag(&tag.0).unwrap(),
+        );
+        for f in &gossip {
+            client.try_send(req.addr, f).unwrap();
+        }
+        let header = portion_header(node.signer, remote, &req, 2, 0);
+        client.try_send_answer(&req, &header).unwrap();
+        for f in coin_page(
+            remote,
+            slot,
+            tag,
+            key,
+            digest,
+            secret.sign_tag(&[9; 48]).unwrap(),
+        ) {
+            client.try_send_answer(&req, &f).unwrap();
+        }
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            assert_eq!(node.peers().count(), 1);
+            !node.interrupted_portions.contains_key(&id(remote))
+        });
+        for code in [15, 16] {
+            assert_eq!(node.traffic.received[&code], 2);
+        }
+        assert_eq!(node.engine.stored_messages().len(), before);
+        assert_eq!(take_coin_pairings(), 0);
+        assert_eq!(
+            (node.traffic.malformed, node.traffic.bad_signatures),
+            (0, 0)
+        );
+        assert_eq!(node.traffic.charge_drops, 0);
+        client.try_send(req.addr, &gossip[0]).unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.traffic.charge_drops == 1
+        });
+        assert_eq!(node.peers().count(), 0);
+    }
+
+    #[test]
+    fn beyond_window_and_over_limit_coin_gossip_cost_one_point_without_pairing() {
+        use postfiat_consensus_cobalt::v2::slots::MAX_SPECULATIVE_BYTES_PER_SIGNER;
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        let (owner, remote) = (signer(1), signer(2));
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let pk = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        for slot in [10, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut cfg, digest) = coin_config(&owner, &remote, dir.path(), &pk);
+            cfg.view = remote_config(&owner, &remote).view;
+            cfg.transport.charges.drop_threshold = 2;
+            cfg.transport.charges.decay_per_sec = 0;
+            let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+            if slot == 1 {
+                let limit = MAX_SPECULATIVE_BYTES_PER_SIGNER;
+                let fixed =
+                    node.chain.len() + 49 + postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES;
+                let values = (0..(limit - fixed) / 56)
+                    .map(|i| Value {
+                        amendment_digest: Digest([7; 48]),
+                        time: (i as u64 + 2) * STEP,
+                    })
+                    .collect();
+                let cont = encoded(&remote, 9, MessageBody::ValueCont { round: 0, values });
+                node.change(|engine| engine.receive(&cont)).unwrap();
+                assert!(limit - node.engine.speculative_bytes(id(&remote)) < 56);
+            }
+            check_discarded_coin_page(&mut node, &remote, slot, &pk, digest, &secret);
+        }
+    }
+
+    #[test]
+    fn removed_key_gossip_costs_one_point_and_portions_skip_pairing() {
+        use postfiat_crypto_provider::{bytes_to_hex, cobalt_coin::CoinSecretShare};
+        let (owner, remote) = (signer(1), signer(2));
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = [1, 2].map(|i| CoinSecretShare::from_bytes(&[i; 32]).unwrap());
+        let keys = secrets
+            .each_ref()
+            .map(|s| CoinKey::coefficient(s.public_key().unwrap()).unwrap());
+        let (mut cfg, digest) = coin_config(&owner, &remote, dir.path(), &keys[0]);
+        let (other, _) = coin_config(&owner, &remote, dir.path(), &keys[1]);
+        cfg.genesis
+            .initial_coin_keys
+            .extend(other.genesis.initial_coin_keys);
+        cfg.genesis
+            .initial_coin_subsets
+            .extend(other.genesis.initial_coin_subsets);
+        cfg.coin
+            .as_mut()
+            .unwrap()
+            .specs
+            .extend(other.coin.unwrap().specs);
+        cfg.transport.charges.drop_threshold = 2;
+        cfg.transport.charges.decay_per_sec = 0;
+        let chain = cfg.view.chain.clone();
+        let a = Amendment {
+            chain: chain.clone(),
+            slot: 1,
+            previous: cfg.genesis.start_digest,
+            body: AmendmentBody::RemoveCoinKey {
+                dealer: id(&owner),
+                key: keys[0].clone(),
+            },
+        };
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        node.propose(a.clone()).unwrap();
+        node.operator_yes(a).unwrap();
+        node.tick(2 * STEP).unwrap();
+        for round in 0..32 {
+            let tag = Digest::coin_tag(&chain, 1, 0, Some(round));
+            for (i, pk) in keys.iter().enumerate() {
+                let waits = node.status(0).unwrap().pending_coin_keys;
+                assert_eq!(waits.len(), 2 - i);
+                assert!(waits
+                    .iter()
+                    .any(|w| w.public_key == bytes_to_hex(pk.as_bytes())
+                        && w.slot == 1
+                        && w.tag == bytes_to_hex(&tag.0)
+                        && (w.collected, w.required) == (0, 1)));
+                let f = encoded(
+                    &remote,
+                    1,
+                    MessageBody::Coin {
+                        tag,
+                        public_key: pk.clone(),
+                        signature: secrets[i].sign_tag(&tag.0).unwrap(),
+                    },
+                );
+                node.change(|e| e.receive(&f)).unwrap();
+            }
+            if node.engine.slot_state().applied_through == 1 {
+                break;
+            }
+        }
+        assert_eq!(node.engine.slot_state().coin_keys.len(), 1);
+        let before = node.engine.stored_state();
+        check_discarded_coin_page(&mut node, &remote, 2, &keys[0], digest, &secrets[0]);
+        assert_eq!(node.engine.stored_state(), before);
+    }
+
+    #[test]
+    fn exact_and_re_signed_coin_duplicates_pay_only_for_live_delivery() {
+        use postfiat_consensus_cobalt::v2::wire::coin_tag;
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+
+        let (owner, remote) = (signer(1), signer(2));
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let pk = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        for (is_share, exact) in [(true, true), (false, true), (true, false), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut cfg, subset_digest) = coin_config(&owner, &remote, dir.path(), &pk);
+            // Two live deliveries exactly fill the budget. The requested
+            // duplicate between them is free even with a fresh envelope.
+            cfg.transport.charges.decay_per_sec = 0;
+            cfg.transport.charges.drop_threshold = 2;
+            let tag = coin_tag(&cfg.view.chain, 2, 0, None).unwrap();
+            let signature = secret.sign_tag(&tag.0).unwrap();
+            let body = if is_share {
+                MessageBody::Share {
+                    tag,
+                    public_key: pk.clone(),
+                    subset_digest,
+                    place: 1,
+                    share: signature,
+                }
+            } else {
+                MessageBody::Coin {
+                    tag,
+                    public_key: pk.clone(),
+                    signature,
+                }
+            };
+            let first = encoded(&remote, 2, body.clone());
+            let [requested, gossip] = std::array::from_fn(|_| {
+                if exact {
+                    first.clone()
+                } else {
+                    let signed = encoded(&remote, 2, body.clone());
+                    assert_ne!(first, signed);
+                    signed
+                }
+            });
+            let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+            let (mut client, request) = peer(&mut node, &remote);
+            take_coin_pairings();
+            client.try_send(request.addr, &first).unwrap();
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                !node.engine.stored_messages().is_empty()
+            });
+            assert_eq!(take_coin_pairings(), 1);
+            let header = portion_header(&owner, &remote, &request, 1, 0);
+            client.try_send_answer(&request, &header).unwrap();
+            client.try_send_answer(&request, &requested).unwrap();
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                node.traffic.duplicates == 1
+            });
+            assert_eq!(node.traffic.charge_drops, 0);
+            assert_eq!(node.peers().count(), 1);
+            client.try_send(request.addr, &gossip).unwrap();
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                node.traffic.duplicates == 2
+            });
+            assert_eq!(take_coin_pairings(), 0);
+            assert_eq!(node.traffic.charge_drops, 0);
+            assert_eq!(node.peers().count(), 1);
+            client.try_send(request.addr, &gossip).unwrap();
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                node.traffic.charge_drops == 1
+            });
+            assert_eq!(node.traffic.charge_drops, 1);
+            assert_eq!(node.peers().count(), 0);
+            assert_eq!(node.engine.stored_messages(), &[first]);
+            assert_eq!(
+                node.store.load().unwrap().frames,
+                node.engine.stored_messages()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_coin_gossip_is_charged_before_durable_threshold_progress() {
+        use postfiat_consensus_cobalt::v2::wire::{check_cobalt_coin_key, coin_tag};
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+
+        let (owner, remote) = (signer(1), signer(2));
+        let sender = id(&remote);
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let pk = CoinKey::new(secret.public_key().unwrap(), &check_cobalt_coin_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cfg, digest) = coin_config(&owner, &remote, dir.path(), &pk);
+        let chain = cfg.view.chain.clone();
+        cfg.view = remote_config(&owner, &remote).view;
+        cfg.transport.charges.drop_threshold = 4096;
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let (mut client, request) = peer(&mut node, &remote);
+        let slot = 1;
+        let tag = coin_tag(&chain, slot, 0, Some(0)).unwrap();
+        let sig = secret.sign_tag(&tag.0).unwrap();
+        let signed = |slot, body| {
+            Message {
+                chain: chain.clone(),
+                sender,
+                slot,
+                body,
+            }
+            .encode(Some(&remote))
+            .unwrap()
+        };
+        let share = |subset_digest, place, share| {
+            signed(
+                slot,
+                MessageBody::Share {
+                    tag,
+                    public_key: pk.clone(),
+                    subset_digest,
+                    place,
+                    share,
+                },
+            )
+        };
+        let good = share(digest, 1, sig);
+        let mut identity = [0; 48];
+        identity[0] = 0xc0;
+        let mut zero_place = good.clone();
+        let offset = 4 + chain.encode().len() + 41 + 48 + 96 + 48;
+        zero_place[offset..offset + 2].fill(0);
+        for frame in [
+            zero_place,
+            share(digest, 2, sig),
+            share(Digest([7; 48]), 1, sig),
+            share(digest, 1, identity),
+            share(digest, 1, secret.sign_tag(&[9; 48]).unwrap()),
+            good.clone(),
+            good,
+        ] {
+            client.try_send(request.addr, &frame).unwrap();
+        }
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.traffic.duplicates == 1
+        });
+        assert_eq!(node.traffic.charge_drops, 0);
+        let frames = node.store.load().unwrap().frames;
+        assert_eq!(frames, node.engine.stored_messages());
+        assert_eq!(node.traffic.malformed, 3);
+        assert_eq!(node.traffic.bad_signatures, 2);
+        assert_eq!(
+            frames
+                .iter()
+                .map(|f| kind(f, chain.encode().len()))
+                .collect::<Vec<_>>(),
+            [15]
+        );
     }
 
     #[test]
@@ -2254,11 +3348,16 @@ mod tests {
     }
 
     #[test]
-    fn forged_future_votes_cost_points_but_verified_member_relays_are_free() {
-        use MessageBody::{BinaryFinish, ValueCont};
+    fn forged_future_votes_and_verified_coin_relays_cost_points() {
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        use MessageBody::{BinaryFinish, Coin, Share, ValueCont};
         let dir = tempfile::tempdir().unwrap();
         let (owner, member, relay, stranger) = (signer(1), signer(2), signer(4), signer(5));
-        let mut cfg = remote_config(&owner, &member);
+        let secret = CoinSecretShare::from_bytes(&[1; 32]).unwrap();
+        let key = CoinKey::coefficient(secret.public_key().unwrap()).unwrap();
+        let (mut cfg, subset_digest) = coin_config(&owner, &member, dir.path(), &key);
+        let tag = Digest::coin_tag(&cfg.view.chain, 10, 0, Some(0));
+        let signature = secret.sign_tag(&tag.0).unwrap();
         cfg.known_keys
             .push(relay.public_key.as_slice().try_into().unwrap());
         let mut members = vec![id(&member), id(&relay)];
@@ -2271,10 +3370,27 @@ mod tests {
             vec![EssentialSubset::new(members, 0, 2).unwrap()],
         )
         .unwrap();
-        cfg.transport.charges.drop_threshold = 1;
-        cfg.transport.charges.decay_per_sec = 0;
-        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         let future = [
+            encoded(
+                &member,
+                10,
+                Share {
+                    tag,
+                    public_key: key.clone(),
+                    subset_digest,
+                    place: 1,
+                    share: signature,
+                },
+            ),
+            encoded(
+                &member,
+                10,
+                Coin {
+                    tag,
+                    public_key: key,
+                    signature,
+                },
+            ),
             encoded(
                 &member,
                 10,
@@ -2296,11 +3412,16 @@ mod tests {
                 },
             ),
         ];
+        // The two coin relays exactly fill this budget. Verified future
+        // FINISH and CONT from a member are still free.
+        cfg.transport.charges.drop_threshold = 2;
+        cfg.transport.charges.decay_per_sec = 0;
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         let (mut good, request) = peer(&mut node, &relay);
         for f in &future {
             good.try_send(request.addr, f).unwrap();
         }
-        // A verified PORTION following the two votes proves they were drained.
+        // A verified PORTION following the votes proves they were drained.
         good.try_send_answer(&request, &portion_header(&owner, &relay, &request, 0, 0))
             .unwrap();
         drive_until(|| {
@@ -2641,7 +3762,7 @@ mod tests {
             node.poll().unwrap();
             node.peers.is_empty()
         });
-        assert_eq!(node.interrupted_portions[&id(&remote)], second.frame);
+        assert_eq!(node.interrupted_portions[&id(&remote)].frame, second.frame);
         node.missing_keys.insert(ValidatorId([42; 32]));
         let (_new, request) = peer(&mut node, &remote);
         assert_eq!(request.frame, second.frame);
