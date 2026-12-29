@@ -236,7 +236,7 @@ Both limits are settings of the epoch and part of the committee root. They may n
 
 **Who can follow the blocks.** Another chain can follow this one without executing it. Starting with a committee it trusts, it checks the height, parent ID, header and block votes at each step (Appendix A). The header's next committee root names the signers of the very next block. It does not show the changing candidate for the next epoch (FPAY-24). The reader checks that committee against the signed root before accepting its votes. With a proof for a bridge exit it can check the exit against the root in the block that recorded it.
 
-**What is kept for good.** Before voting, validators check every field of the [header](#block-header) against the block and ledger. Each certificate gives a pair of digests. The digest of the ordered pairs enters `payload_hash`. Only the votes digest covers the certificate votes. No signed field takes a hash, batch ID or other value computed from full certificates. Keep the header, the block votes and each pair with its order and owner's signature in block order. Once the block is final a validator may delete the rest of each certificate.
+**What is kept for good.** Before voting, validators check every field of the [header](#block-header) against the block and ledger. Each certificate gives a pair of digests. The digest of the ordered pairs enters `payload_hash`. Only the votes digest covers FastPay v2 certificate votes. No signed field uses a hash, batch ID or other value computed from full FastPay v2 certificates. Keep the header, the block votes and each pair with its order and owner's signature in block order. Once the block is final a validator may delete the rest of each certificate.
 
 **Replay after deletion.** The validator recomputes the content digest from the pairs, then `payload_hash` and the block ID. It verifies the block signatures. There must be exactly one signed order per pair. At each position the validator computes the paid digest from the order and the owner's signature and compares it with the paid digest in that pair. It checks the order, the owner's signature and the effects under FPAY-10 in block order, using the epoch and committee root in force for that block. For the deleted epoch, root and votes of each certificate it relies on the quorum that checked them before signing the block. The signed list still binds the votes digest. The deleted signatures themselves can no longer be checked.
 
@@ -336,15 +336,17 @@ max(22, ceil(B / 512) + price of each signature + 10)
 
 ## 8. Start, and questions to validators
 
-**FPAY-33. Start.** More than two thirds of the running validators must sign the decision. It names a height C and the settings of epoch 1 (Appendix A) with its reference price. At C each validator checks that the committee and settings are sound and that the total of all native PFT in the ledger is less than `2^64` atoms. The fund already includes storage payments, so the validator does not add the coins' `p` fields again.
+**FPAY-33. Start.** More than two thirds of the running validators must sign the decision. It names a height h and the settings of epoch 1 (Appendix A) with its reference price. The first height named must have an active block clock. The clock stays active. The [block header](#block-header) format starts at that height and stays in use even if the decision lapses.
 
-The validators in force before C sign block C. The [block header](#block-header) format starts at the first height named by a FastPay start decision and stays in use even if the decision lapses. If any check fails, C records “lapsed” and FastPay stays off. The next committee root names the committee that signs C + 1 under the existing rules. Blocks go on and a new start needs a new decision.
+The validators in force before h sign block h. It holds no other transactions. Each validator checks that the clock is active. It then checks that the running committee has 1 to 255 members all using 2,592-byte ML-DSA-87 block keys, the settings are sound and the total of all native PFT in the ledger is less than `2^64` atoms. The fund already includes storage payments, so the validator does not add the coins' `p` fields again.
 
-If all checks pass, C records “opened” and turns FastPay on. It opens epoch 1 with the committee in force and these settings. It leaves out any signature kind whose retirement height is C or lower. The next committee root in C is the root of epoch 1 with those settings. From then on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect.
+If the committee, settings or total fail these checks, block h records “lapsed” and FastPay stays off. The next committee root names the committee that signs h + 1 under the existing rules. Blocks go on and a new start needs a new decision.
 
-The ledger holds no coin of an issued asset at C. A decision that names C is invalid if the ledger holds such a coin at that moment, and from the block that records C on a deposit of such an asset is refused. Blocks before C replay under the rules of their time.
+If all checks pass, block h is the **FastPay start block F**. It records “opened” and opens epoch 1 with the running committee and these settings. Any pending validator change scheduled under the old rules for a height above F lapses. Epoch 1 leaves out any signature kind whose retirement height is F or lower. The next committee root in F is the root of epoch 1 with those settings. From then on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before F have no effect.
 
-Until the handover that starts Cobalt, a running member's ID is the SHA3-256 digest of the validator's name in the ledger. Changing its block key leaves the ID unchanged. [COB-21](cobalt-v2.md#7-start) calls this the former ID and says how the committee chosen to start Cobalt gets its new IDs.
+The ledger holds no coin of an issued asset at h. A decision that names h is invalid if the ledger holds such a coin at that moment. From the block that records the decision on, a deposit of such an asset is refused. Blocks before F replay under the rules of their time.
+
+Until the **Cobalt start block C**, a handover after F, a running member's ID is the SHA3-256 digest of the validator's name in the ledger. Changing its block key leaves the ID unchanged. [COB-21](cobalt-v2.md#7-start) calls this the former ID and says how the committee chosen to start Cobalt gets its new IDs.
 
 **FPAY-34. What a validator answers.** Every validator answers these questions without a fee and without a change of its state. It answers from a finished copy of its state, so that no question holds up a block. An answer has at most 1,000,000 bytes and says where to go on. Whoever asks too often gets no answers for a while.
 
@@ -379,7 +381,7 @@ Coins left: 14,975,012 + 5,975,012 = 20,950,024. Fund: 17,864, of which 17,424 c
 
 A validator that receives Bob's certificate before Alice's answers "missing" and names Bob's coin. The wallet sends Alice's certificate, then Bob's again. A proposer must put them into the block in that order.
 
-**Two attempts to start.** At the first height named for the start, a check fails. The FastPay flag and start result read 0 and 2. The next block has no attempt and reads 0 and 0. At a later height a new decision succeeds. That block reads 1 and 1. Its successor reads 1 and 0 and uses the member IDs of epoch 1 in its votes.
+**Two attempts to start.** At the first height named for the start, a check fails. The FastPay flag and start result read 0 and 2. The next block has no attempt and reads 0 and 0. At a later height a new decision succeeds. That block F reads 1 and 1. Block F + 1 reads 1 and 0 and uses the former IDs in its votes. The Cobalt start block C still uses those IDs. Block C + 1 uses Cobalt IDs.
 
 **Two orders for one coin.** Mallory sends order X to validators 1, 2, 3 and order Y to 4, 5, 6. Each gets three votes. Validator 6 is faulty and votes for X too, which makes four. X still has no certificate. With one more validator for X, X would have five votes, and Y could never have more than two.
 
@@ -430,7 +432,7 @@ The Lean theorems are in [`formal/lean/fastpay-epoch`](https://github.com/postfi
 | FPAY-30 owner's key | SL 3.1 for the signature. The change is ours | none in this release | Base: `execution/src/owned_transfer_recovery.rs` · `certificate_owner_from_account` | none | `key_change_makes_no_second_certificate`, `replaced_key_is_dead`, `voted_key_counts` |
 | FPAY-31 deposit | FP 4.3 | `F/fastpay_smart_contract.rs` · `handle_funding_transaction` | Base: `execution/src/owned_transfer.rs` · `apply_owned_deposit`. Fee: `execution/src/fee_schedule_v1.rs` · `minimum_fee_v1` | `execution/src/fastlane_primary.rs` · `signed_owned_deposit_failure_matrix_never_mutates` | `conservation` |
 | FPAY-32 exit | FP 4.2, 4.3, 5.1, 5.2 | `F/fastpay_smart_contract.rs` · `handle_redeem_transaction` | Base: `execution/src/owned_transfer.rs` · `prepare_fastpay_unwrap`. New account: `LedgerState::ensure_account`, `Account::new` | none | `never_more_out_than_in` covers the totals only |
-| FPAY-33 start and signatures | ours | none | To build | none | `conservation` includes the starting coins. The checks at C, a failed start and member IDs are outside the model |
+| FPAY-33 start and signatures | ours | none | To build | none | `conservation` includes the starting coins. The checks at h, a failed start and member IDs are outside the model |
 | FPAY-34 questions | FP 4.4, 5. SL lemma 10 | `F/authority.rs` · `handle_account_info_request`. `S/authority.rs` · `handle_transaction_info_request`, `handle_object_info_request`. Too many questions: `S/traffic_controller/mod.rs` · `TrafficController` | To build | none | none |
 <!-- fastpay-rules v2 end -->
 
@@ -485,12 +487,12 @@ Before the start, a shared test history has to run in the model and in Rust: two
 | **Result** `postfiat.fastpay.result.v2` | Order digest (48). Coins spent, in the order in which the order names them: count (u8), then ID (32), version (u64) and `give(p)` (u64) each. Coins created, in the order of the outputs: count (u8), then ID (32), version (u64), account (32), value (u64) and `p` (u64) each. Credited account (32) and amount (u64), zeros for a payment. Fee (u64) | `TransactionEffects` |
 | **Receipt** `postfiat.fastpay.receipt.v2` | Chain. Order digest (48). Epoch (u64). Committee root (48). Result digest (48) | `SignedTransactionEffects` |
 | **Deposit** `postfiat.fastpay.deposit.v2` | Chain. Account (32). Key number (u64). Sequence number of the account (u64). Amount (u64). Fee (u64). `p` (u64). Last height at which it may stand in a block (u64) | authors' `FundingTransaction` |
-| **Committee** `postfiat.fastpay.committee.v2`, its digest is the root | Chain. Epoch (u64). Members: count (u8), then member ID (32, FPAY-33 and COB-21) and public key for blocks (2,592) each, sorted by member ID. Digest of the settings (48) | `Committee::authority_index` in `T/committee.rs` |
+| **Committee** `postfiat.fastpay.committee.v2`, its digest is the root | Chain. Epoch (u64). Members: count (u8, 1 to 255), then member ID (32, FPAY-33 and COB-21) and public key for blocks (2,592) each, sorted by member ID. Digest of the settings (48) | `Committee::authority_index` in `T/committee.rs` |
 | **Settings** `postfiat.fastpay.settings.v2` | Storage price (u64). V (u32). Largest block in bytes (u32). Largest signature work of a block (u32). The numbers 25, 512, 16 and 128 of FPAY-4 and 22, 10, 10 and 128 of FPAY-31: smallest fee, new coin, ML-DSA-87, SLH-DSA (u32 each). The 512 holds for both. Accepted kinds of owner's signature: count (u8), then kind (u8: 1 ML-DSA-87, 2 SLH-DSA-SHAKE-256s) each, rising | `EpochStartConfiguration` |
 | **Ready** `postfiat.fastpay.ready.v2` | Chain. Next epoch (u64). Root of the next committee (48). Price quote (u64) | algorithm 5, `Ready` |
 | **End** `postfiat.fastpay.end.v2` | Chain. Epoch (u64). Committee root (48) | `EndOfPublish` |
 
-Vote, receipt, Ready and End travel with the place of the member (u8) and the signature (4,627). A member's place is its index from 0 to n − 1 in the committee list sorted by member ID. The root in the object names the committee. For Ready it names the next committee. Each committee has at least one member and no repeated member ID.
+Vote, receipt, Ready and End travel with the place of the member (u8) and the signature (4,627). A member's place is its index from 0 to n − 1 in the committee list sorted by member ID. The root in the object names the committee. For Ready it names the next committee. A committee has at least one member and no repeated member ID. Its count fits in one byte, so 255 is the most it can have.
 
 An order travels with the signature of the account's key. So does a deposit, and for a guarded account the signature of the root key follows (SLH-DSA-SHA2-256s, 29,792). The reference price is not part of the committee root, because it follows from the quotes in the ledger at the handover.
 
@@ -503,37 +505,42 @@ FastPay and Cobalt share one header. It uses the [block consensus format](https:
 | Domain D | as below | Chain and committee signing this block |
 | `height` | u64 | Height of this block |
 | `parent_block_id` | 48 | ID of the preceding block |
-| `payload_hash` | 48 | Digest of the second table, in order |
+| `payload_hash` | 48 | Digest of the fields under `payload_hash` below, in order |
 | `state_root` | 48 | Ledger after applying this block |
 | `bridge_exit_root` | 48 | This block's bridge settlements |
 | `pftl_uniswap_receipt_root` | 48 | All PFTL Uniswap receipt hashes through this block, sorted |
 | `external_lane_export_root` | 48 | This block's accepted export packets in execution order |
 | `time_and_late_votes_root` | 48 | X and this block's ordered late votes |
 
-Omit an inactive root among the last four, as in block consensus. For `bridge_settlement_root_v1`, take this block's exits in receipt order, then deposit rejections by route binding and deposit ID, then Solana exclusions by deposit ID. Pair their commitments left to right. At each level repeat an unpaired last child and digest each pair under `postfiat.bridge_exit_tree.node.v1` until one root remains. With no leaves, digest the empty string under `postfiat.bridge_exit_tree.empty.v1`. A FastPay exit to an account is not a bridge exit.
+Omit inactive bridge, receipt and export roots. The clock root is always present from the first FastPay start attempt on. For `bridge_settlement_root_v1`, take this block's exits in receipt order, then deposit rejections by route binding and deposit ID, then Solana exclusions by deposit ID. With one leaf, its 48-byte commitment is the root. Otherwise pair the raw 48-byte commitments left to right, repeating an unpaired last child at each level. Digest each 96-byte pair under `postfiat.bridge_exit_tree.node.v1` until one root remains. With no leaves, digest the empty string under `postfiat.bridge_exit_tree.empty.v1`. A FastPay exit to an account is not a bridge exit.
 
-**Domain and ID.** D holds, in order, `domain.schema` (28 bytes, `postfiat-consensus-domain-v2`), `domain.chain_id` (1 to 64 ASCII bytes), `domain.genesis_hash` (48), `domain.protocol_version` (u32), `domain.committee_epoch` (u64) and `domain.committee_root` (48). Use the existing domain through the block that opens epoch 1, also for a start that lapses. Thereafter use the signing epoch and its Committee digest above, through its handover. Hash the fields in the consensus encoding below. The last active root selects the consensus block ID tag. With the clock active it is `postfiat.consensus.block-id.block-clock.v1`.
+**Domain and ID.** D holds, in order, `domain.schema` (28 bytes, `postfiat-consensus-domain-v2`), `domain.chain_id` (1 to 64 ASCII bytes), `domain.genesis_hash` (48), `domain.protocol_version` (u32), `domain.committee_epoch` (u64) and `domain.committee_root` (48). Through F use the existing domain, including for lapsed attempts. Check the epoch under the existing rules. Neither old committee root covers it. After F use the signing epoch and its Committee digest above, through its handover. Hash the fields in the consensus encoding below.
+
+| Clock | Block ID tag |
+| --- | --- |
+| Active | `postfiat.consensus.block-id.block-clock.v1` |
+| Before activation | Use the first active root in this order. Export uses `postfiat.consensus.block-id.external-lane-export-root.v1`, receipt uses `postfiat.consensus.block-id.pftl-uniswap-receipt-root.v1`, bridge uses `postfiat.consensus.block-id.bridge-exit-root.v1`. With none use `postfiat.consensus.block-id.v2` |
 
 **Fields under `payload_hash`.** Compute the digest of the following fields in order under `postfiat.fastpay.payload.v2`, using the binary widths of this appendix. The six digests, three single bytes and two times take 6 × 48 + 3 + 2 × 8 = 307 bytes.
 
 | Field in order | Width | Value |
 | --- | --- | --- |
-| Next committee root | 48 | Root for the very next height. At a handover use the incoming committee. At the start use FPAY-33. Within an epoch repeat the signing root, even if Ready words name a different committee |
+| Next committee root | 48 | At height h use the root of the committee that signs h + 1. While FastPay stays off after a lapsed attempt, use `roster_digest` on the root-key profile and `postfiat.consensus.committee-root.v2` otherwise. At F use FPAY-33. At a handover use the incoming committee. Within a FastPay epoch repeat the signing root, even if Ready words name a different committee |
 | FastPay running, Cobalt running | u8 each | After this block, 0 for no and 1 for yes. The Cobalt flag turns to 1 at the handover in COB-21 |
 | FastPay start result | u8 | 0 for no attempt at this height, 1 for opened (epoch 1 begins), 2 for lapsed. See FPAY-33 |
 | X, Z | u64 each | Block time and the time through which amendments are known, in milliseconds. X is the same time the clock root covers. Z is zero before Cobalt starts |
-| Ready root, End root | 48 each | Digests under `postfiat.fastpay.ready-list.v2` and `postfiat.fastpay.end-list.v2`. Each takes the count (u8), then the words of that kind in block order, each with its place and signature. An empty list is one zero byte |
+| Ready root, End root | 48 each | Digests under `postfiat.fastpay.ready-list.v2` and `postfiat.fastpay.end-list.v2`. Each takes the count (u8), then for each word of that kind in block order the word's bytes, the member's place (u8) and the signature (4,627). An empty list is one zero byte |
 | Certificate contents | 48 | Content digest above, also for zero pairs |
 | Cobalt | 48 | 48 zero bytes before Cobalt starts. At its start use the start content digest. Thereafter digest the [amendment list](cobalt-v2.md#appendix-a-formats) under `postfiat.cobalt.amendments.v2`, including the count even for an empty list |
-| Other transactions | 48 | Apply `finality_payload_commitment` to `batch_archive_payload_hash` of the other transactions alone (the heartbeat batch for this height if empty). Where required, include the ordered receipt IDs and pre-state effects of the whole block. Compute both without certificate votes |
+| Other transactions | 48 | Compute `batch_archive_payload_hash` of the other transactions alone (the heartbeat batch for this height if empty). If `genesis.root_account_hash` is unset, use that batch hash directly. Otherwise apply `finality_payload_commitment`. Use the chain hash on `postfiat.finality.payload.v1` followed without a separator by compact JSON of `[payload_hash_hex, receipt_ids, pre_state_effects]`, where `payload_hash_hex` is the batch hash. Take only the other transactions' block receipt IDs (`Receipt.tx_id` in order) and use `[]` for pre-state effects from F on, so neither depends on FastPay v2 certificate votes. Before F use the existing block pre-state effects. In either case decode the 96 hex digits to 48 bytes |
 
 **Block votes.** For the ID and votes, use the consensus encoding. Write numbers as `name=value` in decimal and text as `name=length:value` with a decimal byte length. End each field with LF. Digests are text in lowercase hex. With its block key and context `postfiat-l1-v2/consensus-vote/v2`, a voter signs these fields in order.
 
 1. `schema` (`postfiat-consensus-vote-v2`), D, `round.height` and `round.view` (u64 each), `phase` (`prepare` or `precommit`).
 2. `block.present` (u32, 1), `block.height` (u64, same height), `block.block_id` (48), then the table from `parent_block_id` on, with `block.` before each name.
-3. `validator`, then the consensus scheme suffix (one byte `02` for ML-DSA-87, none for ML-DSA-65).
+3. `validator`, then the raw scheme suffix with no label or trailing LF. Append one byte `02` for ML-DSA-87, one byte `03` for SLH-DSA-SHA2-256s before FastPay opens, and nothing for ML-DSA-65.
 
-Through the block that opens epoch 1, `validator` is the signer's existing consensus name. From the next height it is the signing member's 32-byte ID as 64 lowercase hex digits. At the Cobalt handover the old committee still signs with the former IDs. The new committee uses the Cobalt IDs from the following height.
+Through the FastPay start block F check the old records and use the signer's existing consensus name for `validator`. From F + 1 use the committee in the ledger and write the signing member's 32-byte ID as 64 lowercase hex digits. Use former IDs through the Cobalt start block C, then Cobalt IDs from C + 1.
 
 Only a quorum of distinct members of the signing committee voting `precommit` for the same block in the same round proves finality. A vote without a block cannot count.
 
