@@ -496,7 +496,17 @@ Vote, receipt, Ready and End travel with the place of the member (u8) and the si
 
 An order travels with the signature of the account's key. So does a deposit, and for a guarded account the signature of the root key follows (SLH-DSA-SHA2-256s, 29,792). The reference price is outside the committee root. It comes from the start decision for epoch 1 and from quotes at each handover.
 
-**Start decision (FPAY-33).** Use a governance batch bound to the chain. It carries h (u64), the Settings bytes above and the reference price (u64, in atoms). Refuse zero. In order, the signed fields are the chain ID, genesis hash (48), governance nonce (u64), inclusion height (u64), batch digest (48), signer's registered name and scheme tag (u8).
+**Start decision (FPAY-33).** This is a governance signature. The batch carries one decision. Use compact UTF-8 JSON as written by `serde_json::to_vec`, with the fields in the order shown. Write numbers in decimal and text as JSON strings.
+
+1. Write the decision as `{"height":h,"settings":S,"price":P}`. The height h and positive reference price P in atoms are u64. S is a JSON array of the Settings bytes.
+2. Write `[chain_id,genesis_hash,protocol_version,"governance",decision]` with the genesis hash as 96 lowercase hex digits and the protocol version as a u32. The batch ID is `SHA3-384("postfiat.fastpay.start.batch.v2" || 00 || JSON)` as 96 lowercase hex digits.
+3. Omit `profile_approval`. Hash the unsigned batch `{"fastpay_start":decision,"batch_id":ID}` with the chain hash (`genesis.root_account_hash`, SHA3-384 or SHA-384), without a tag. Embed the decision as an object in both places.
+
+Each validator signs with its block key and context `postfiat-l1-v2/validator-governance/v2`. Concatenate these fields in order, without separators. Write integers big-endian.
+
+- ASCII `postfiat.governance.batch.v2` with no trailing zero, then the raw genesis hash (48). The batch ID already binds the chain ID.
+- `profile_governance_nonce + 1` (u64), inclusion height (u64) and raw batch digest (48).
+- Byte length of the registered name (u32), its ASCII bytes and the block key's scheme tag (u8, `02` for ML-DSA-87 or `03` for SLH-DSA-SHA2-256s).
 
 ### Block header
 
@@ -545,7 +555,7 @@ For the block ID, change only the tag. Keep the fields and their encoding.
 2. `block.present` (u32, 1), `block.height` (u64, same height), `block.block_id` (48), then the table from `parent_block_id` on, with `block.` before each name.
 3. `validator`, then the raw scheme suffix with no label or trailing LF. Append one byte `02` for ML-DSA-87, one byte `03` for SLH-DSA-SHA2-256s before FastPay opens, and nothing for ML-DSA-65.
 
-Through the FastPay start block F check the old records and use the signer's existing consensus name for `validator`. After F use the committee in the ledger. From F + 1 through C only `validator` in the block vote bytes uses the former ID as 64 lowercase hex digits. The proposer and the positions in a compact vote still use registered names. From C + 1 use the Cobalt ID in `validator` as 64 lowercase hex digits.
+Through the FastPay start block F check the old records and use the signer's existing consensus name for `validator`. After F use the committee in the ledger. From F + 1 through C only `validator` in the block vote bytes uses the former ID as 64 lowercase hex digits. The proposer and the positions in a compact vote still use registered names. From C + 1 use the Cobalt ID as 64 lowercase hex digits for `validator`, the proposer and compact vote positions.
 
 Only a quorum of distinct members of the signing committee voting `precommit` for the same block in the same round proves finality. A vote without a block cannot count.
 
