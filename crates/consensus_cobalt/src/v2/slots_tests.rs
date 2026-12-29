@@ -810,8 +810,12 @@ fn cob_11_initial_state_and_catalog_validation() {
             Err(Error::InvalidTime)
         ));
     }
-    let invalid: [fn(&mut GenesisConfig); 7] = [
+    let invalid: [fn(&mut GenesisConfig); 8] = [
         |g| g.initial_validators.clear(),
+        |g| {
+            g.initial_validators
+                .insert(six().ids[1], Box::new(six().public[2]));
+        },
         |g| g.initial_coin_keys.clear(),
         |g| {
             g.initial_coin_keys.insert((six().ids[1], coin_key(0)));
@@ -908,7 +912,10 @@ fn cob_11_committee_and_coin_book_never_support_removing_the_last_member() {
     };
     for body in [
         validator(0, Add(pk(1))),
+        validator(4, Add(pk(2))),
+        validator(4, Add(pk(3))),
         validator(0, Replace(pk(2))),
+        validator(0, Replace(pk(3))),
         validator(3, Replace(pk(4))),
         validator(2, Remove),
         removal(1, 0),
@@ -920,6 +927,12 @@ fn cob_11_committee_and_coin_book_never_support_removing_the_last_member() {
     let first = change(1, START, validator(0, Replace(pk(4))));
     ratify_solo(&mut n, &first);
     assert_eq!(n.slot_state().validators[&six().ids[0]], pk(4));
+    // Once pk(2) is no longer held by any active validator, another validator may take it.
+    assert!(n.eligible(&change(
+        2,
+        first.digest().unwrap(),
+        validator(4, Add(pk(2)))
+    )));
     let second = change(2, first.digest().unwrap(), validator(0, Remove));
     ratify_solo(&mut n, &second);
     let prev = second.digest().unwrap();
@@ -1264,8 +1277,18 @@ fn cob_4_check_from_dropped_member_stops_only_after_old_slots_finish() {
     proof(&mut n, 2, second);
     assert_eq!(n.lowest_unratified_slot(), 3);
     n.mark_block_final(STEP, [(1, first)]).unwrap();
-    let old = frame(5, 0, check(3 * STEP, &[(2, second.amendment_digest)]));
-    n.receive(&old).unwrap();
+    // Four peers in View 1 name (2, d2) at 3 * STEP; the dropped fifth member
+    // completes strong support under View 1 and must trigger our ACCEPT for slot 2.
+    let d2 = second.amendment_digest;
+    for i in 1..=4 {
+        let out = n
+            .receive(&frame(i, 0, check(3 * STEP, &[(2, d2)])))
+            .unwrap();
+        assert!(!codes(&out).contains(&5));
+    }
+    let old = frame(5, 0, check(3 * STEP, &[(2, d2)]));
+    let out = n.receive(&old).unwrap();
+    assert!(codes(&out).contains(&5));
     assert!(n.stored_messages().contains(&old));
     n.mark_block_final(2 * STEP, [(2, second)]).unwrap();
     for _ in 0..2 {
@@ -1276,6 +1299,61 @@ fn cob_4_check_from_dropped_member_stops_only_after_old_slots_finish() {
         restart(&mut n, 0, &mut Schedule(44));
         assert!(n.stored_messages().contains(&old));
     }
+}
+
+#[test]
+fn cob_4_three_view_non_contiguous_active_slot_ignores_finished_middle_view() {
+    let ids = &six().ids;
+    let v1 = TrustView::new(chain(), ids[0], 1, 1, vec![subset(&ids[..5], 1, 4)]).unwrap();
+    let v2_members = vec![ids[0], ids[1], ids[2], ids[3], ids[5]];
+    let v2 = TrustView::new(chain(), ids[0], 2, 2, vec![subset(&v2_members, 1, 4)]).unwrap();
+    let v3 = TrustView::new(chain(), ids[0], 3, 3, vec![subset(&ids[..5], 1, 4)]).unwrap();
+    let mut n = node(0, v1);
+    assert!(n.install_view(v2).unwrap().is_empty());
+    assert!(n.install_view(v3).unwrap().is_empty());
+
+    let a1 = fee(1, START, 1);
+    let v_slot1 = val(&a1, STEP);
+    let a2 = fee(2, v_slot1.amendment_digest, 2);
+    let v_slot2 = val(&a2, 2 * STEP);
+    // Ratify slot 1 under View 1 (members 0..=4) and slot 2 under View 2 (members 0,1,2,3,5).
+    for i in 1..=3 {
+        for body in [
+            accept(v_slot1),
+            ValueFinish {
+                round: 0,
+                value: v_slot1,
+            },
+            finish(true),
+        ] {
+            n.receive(&frame(i, 1, body)).unwrap();
+        }
+    }
+    for i in [1, 2, 3, 5] {
+        for body in [
+            accept(v_slot2),
+            ValueFinish {
+                round: 0,
+                value: v_slot2,
+            },
+            finish(true),
+        ] {
+            n.receive(&frame(i, 2, body)).unwrap();
+        }
+    }
+    assert_eq!(n.lowest_unratified_slot(), 3);
+    // Finalize ONLY slot 2, leaving slot 1 active (View 1) and slot 3 open (View 3).
+    // View 2 has no active slots left, so member 5 (only in View 2) must be ignored.
+    n.mark_block_final(2 * STEP, [(2, v_slot2)]).unwrap();
+    let before = n.stored_state();
+    let from_middle_only = frame(5, 0, check(3 * STEP, &[(3, START)]));
+    assert!(n.receive(&from_middle_only).unwrap().is_empty());
+    assert_eq!(before, n.stored_state());
+
+    // Member 4 (trusted by active View 1 and open View 3) is still heard.
+    let from_active = frame(4, 0, check(3 * STEP, &[(1, v_slot1.amendment_digest)]));
+    assert!(!n.receive(&from_active).unwrap().is_empty());
+    assert!(n.stored_messages().contains(&from_active));
 }
 
 #[test]
@@ -2037,4 +2115,198 @@ fn cob_5_slots_recover_with_missing_peer_mail_across_slots_and_replayed_peers() 
         net.nodes[0].ratified().get(&2),
         net.nodes[1].ratified().get(&2)
     );
+}
+
+#[test]
+fn cob_13_withdraw_yes_and_losing_yes_keep_text_and_fetch_missing_ratified_text() {
+    let ids = &six().ids;
+    let a = fee(1, START, 1);
+    let da = a.digest().unwrap();
+    let va = val(&a, STEP);
+
+    // Concrete run (Init(A) missing):
+    // 1. Peer 2 sends Echo(proposer=1, dA) -> GetAmendment(dA).
+    let mut n = node(0, uniform(0));
+    let out = n
+        .receive(&frame(
+            2,
+            1,
+            Echo {
+                proposer: ids[1],
+                amendment_digest: da,
+            },
+        ))
+        .unwrap();
+    assert_eq!(codes(&out), [22]);
+
+    // 2. Operator calls operator_yes(A) with Init(A) still missing.
+    assert!(n.operator_yes(a.clone()).unwrap().is_empty());
+
+    // 3. Peers 1..=4 send Accept + ValueFinish; Peers 1..=3 send BinaryFinish(0, 1).
+    for i in 1..=4 {
+        n.receive(&frame(i, 1, accept(va))).unwrap();
+        n.receive(&frame(
+            i,
+            1,
+            ValueFinish {
+                round: 0,
+                value: va,
+            },
+        ))
+        .unwrap();
+    }
+    for i in 1..=3 {
+        n.receive(&frame(i, 1, finish(true))).unwrap();
+    }
+    assert_eq!(n.lowest_unratified_slot(), 1);
+
+    // 4. Operator withdraws yes before Peer 4's BinaryFinish arrives.
+    n.operator_withdraw_yes(da).unwrap();
+    assert!(n.stored_state().operator_yeses.is_empty());
+
+    // Save snapshot BEFORE Peer 2's Amendment(A) arrives so we can also test
+    // restart after withdrawal with Init(A) and peer references missing.
+    let withdrawn_snapshot = n.stored_state();
+
+    // 5. Peer 2's authentic Amendment(A) reply arrives -> must NOT fail with WrongAmendment.
+    assert!(n
+        .receive(&frame(2, 0, Amendment(a.clone())))
+        .unwrap()
+        .is_empty());
+
+    // 6. Peer 4's BinaryFinish(0, 1) ratifies slot 1 -> applied_through must advance to 1.
+    n.receive(&frame(4, 1, finish(true))).unwrap();
+    assert_eq!(n.lowest_unratified_slot(), 2);
+    assert_eq!(n.slot_state().applied_through, 1);
+    assert_eq!(n.slot_state().settings["fee"], 1);
+    assert!(n.eligible(&fee(2, da, 2)));
+
+    // Hard restart variant: withdraw yes, restart with Init(A) and Amendment(A)
+    // absent (and operator_yeses empty), drop startup GetAmendment replies on the
+    // wire, then deliver Peer 4's BinaryFinish(0, 1) which ratifies slot 1 without text.
+    let (mut restarted, due) = restore(0, &withdrawn_snapshot).unwrap();
+    assert!(restarted.amendment(da).is_none());
+    assert!(due
+        .iter()
+        .any(|o| read(0, &o.frame).body == GetAmendment(da)));
+    let out = restarted.receive(&frame(4, 1, finish(true))).unwrap();
+    assert_eq!(restarted.lowest_unratified_slot(), 2);
+    assert_eq!(restarted.slot_state().applied_through, 0);
+    // BinaryFinish ratified slot 1 without text -> must ask Peer 4 for GetAmendment(dA).
+    assert!(out
+        .iter()
+        .any(|o| o.recipient == Some(ids[4]) && read(0, &o.frame).body == GetAmendment(da)));
+    // Subsequent tick must keep asking trusted peers while ratified text is still missing.
+    let tick_out = restarted.tick(STEP).unwrap();
+    assert!(tick_out
+        .iter()
+        .any(|o| read(0, &o.frame).body == GetAmendment(da)));
+    // Delivering Amendment(A) must be accepted (never WrongAmendment) and unblock slot 2.
+    restarted
+        .receive(&frame(4, 0, Amendment(a.clone())))
+        .unwrap();
+    assert_eq!(restarted.slot_state().applied_through, 1);
+    assert!(restarted.eligible(&fee(2, da, 2)));
+
+    // Losing-yes variant: operator approves A (Init missing), B wins slot 1 and voids A
+    // from yeses; late Amendment(A) must still be accepted both live and after restart.
+    let b = fee(1, START, 2);
+    let vb = val(&b, STEP);
+    let mut loser = node(0, uniform(0));
+    assert_eq!(
+        codes(
+            &loser
+                .receive(&frame(
+                    2,
+                    1,
+                    Echo {
+                        proposer: ids[1],
+                        amendment_digest: da,
+                    },
+                ))
+                .unwrap()
+        ),
+        [22]
+    );
+    assert!(loser.operator_yes(a.clone()).unwrap().is_empty());
+    proof(&mut loser, 1, vb);
+    assert!(loser.stored_state().operator_yeses.is_empty());
+    assert!(loser
+        .receive(&frame(2, 0, Amendment(a.clone())))
+        .unwrap()
+        .is_empty());
+    let loser_snap = loser.stored_state();
+    let (mut loser_restarted, _) = restore(0, &loser_snap).unwrap();
+    assert!(loser_restarted
+        .receive(&frame(2, 0, Amendment(a)))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn cob_5_recovery_rejects_self_contradictory_local_state() {
+    let ids = &six().ids;
+    let a = fee(1, START, 1);
+    let da = a.digest().unwrap();
+
+    // Base honest state: own READY for (1, dA) + own CHECK({(1, dA)}, STEP).
+    let mut n = node(0, uniform(0));
+    ready_quorum(&mut n, &a);
+    assert_check(&mut n, STEP, &[(1, da)]);
+    let mut own_only = n.stored_state();
+    own_only
+        .stored_frames
+        .retain(|raw| parse(raw).unwrap().sender == ids[0]);
+
+    // 1. Dropping P without a valid value or ratification contradicts own CHECK({(1, dA)}, STEP).
+    let mut dropped_pending = own_only.clone();
+    dropped_pending.pending.clear();
+    assert!(matches!(
+        restore(0, &dropped_pending),
+        Err(Error::InconsistentLog)
+    ));
+
+    // 2. Own CHECK({(1, dA)}, STEP) followed by own CHECK({}, 2*STEP) without valid value.
+    let mut vanished_between_checks = own_only.clone();
+    vanished_between_checks
+        .stored_frames
+        .push(frame(0, 0, check(2 * STEP, &[])));
+    assert!(matches!(
+        restore(0, &vanished_between_checks),
+        Err(Error::InconsistentLog)
+    ));
+
+    // 3. Reappearing slot in own CHECKs even when slots_with_valid_value is set.
+    let mut reappearing = own_only.clone();
+    reappearing
+        .stored_frames
+        .push(frame(0, 1, accept(val(&a, STEP))));
+    reappearing
+        .stored_frames
+        .push(frame(0, 0, check(2 * STEP, &[])));
+    reappearing
+        .stored_frames
+        .push(frame(0, 0, check(3 * STEP, &[(1, da)])));
+    reappearing.pending.clear();
+    reappearing.slots_with_valid_value.insert(1);
+    assert!(matches!(
+        restore(0, &reappearing),
+        Err(Error::InconsistentLog)
+    ));
+
+    // 4. pending without own READY on disk.
+    let mut unbacked_pending = node(0, uniform(0)).stored_state();
+    unbacked_pending.pending.insert((1, da));
+    assert!(matches!(
+        restore(0, &unbacked_pending),
+        Err(Error::InconsistentLog)
+    ));
+
+    // 5. slots_with_valid_value without own ACCEPT on disk.
+    let mut unbacked_valid = node(0, uniform(0)).stored_state();
+    unbacked_valid.slots_with_valid_value.insert(1);
+    assert!(matches!(
+        restore(0, &unbacked_valid),
+        Err(Error::InconsistentLog)
+    ));
 }
