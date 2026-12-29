@@ -2,6 +2,7 @@
 //! Each reached round stays active until the first affirmative question decides.
 
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use postfiat_crypto_provider::{SignatureKeyPair, SignatureScheme};
@@ -31,13 +32,44 @@ pub struct Transition {
 impl Transition {
     fn binary(&mut self, round: u32, step: binary::Transition) {
         self.changed |= step.changed;
-        self.binary_decision = step.decision.map(|d| (round, d));
+        if let Some(d) = step.decision {
+            self.binary_decision = Some((round, d));
+        }
         self.sent
             .extend(step.sent.into_iter().map(|m| m.into_body(round)));
     }
 }
 
+#[test]
+fn cob_5_later_binary_sends_preserve_the_pending_coin_write() {
+    let d = CoinDecision {
+        round: 2,
+        coin: true,
+        est: false,
+    };
+    let mut step = Transition::default();
+    step.binary(
+        1,
+        binary::Transition {
+            decision: Some(d),
+            ..Default::default()
+        },
+    );
+    step.binary(
+        2,
+        binary::Transition {
+            sent: vec![BinaryMessage::Init {
+                round: 0,
+                bit: true,
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(step.binary_decision, Some((1, d)));
+}
+
 type Votes = BTreeMap<ValidatorId, Value>;
+type ContVotes = BTreeMap<Arc<[Value]>, Validators>;
 
 // A conflicting second vote is ignored live. An unordered store with
 // both versions cannot establish which vote was counted.
@@ -52,8 +84,19 @@ fn record(votes: &mut Votes, sender: ValidatorId, value: Value) -> Result<bool, 
     }
 }
 
-fn subset(a: &[Value], b: &[Value]) -> bool {
-    a.len() <= b.len() && a.iter().all(|v| b.binary_search(v).is_ok())
+fn is_subset_sorted(small: &[Value], big: &[Value]) -> bool {
+    let mut i = 0;
+    for value in big {
+        let Some(next) = small.get(i) else {
+            return true;
+        };
+        if next == value {
+            i += 1;
+        } else if next < value {
+            return false;
+        }
+    }
+    i == small.len()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -62,50 +105,85 @@ struct Round {
     inits: BTreeMap<Value, Validators>,
     elects: Votes,
     finishes: Votes,
-    conts: BTreeMap<Vec<Value>, Validators>,
-    last_cont_sent: Option<Vec<Value>>,
+    // Group by length first. Comparing nested prefixes lexicographically
+    // at every level of a single tree would rescan each prefix repeatedly.
+    conts: BTreeMap<usize, ContVotes>,
+    conts_by_sender: BTreeMap<ValidatorId, BTreeMap<usize, Arc<[Value]>>>,
+    last_cont_sent: Option<Arc<[Value]>>,
     decision: Option<ValueCoinDecision>,
 }
 
 impl Round {
-    // Floods.counted: test every set from this sender, including sets
-    // delivered out of order. Distinct senders may have incomparable sets.
+    // Floods.counted. Each sender's sets form a chain by inclusion, so
+    // transitivity leaves only the two neighbours to check in any order.
+    fn check_cont(&self, sender: ValidatorId, values: &[Value]) -> Result<bool, Error> {
+        let Some(chain) = self.conts_by_sender.get(&sender) else {
+            return Ok(true);
+        };
+        let len = values.len();
+        if let Some(old) = chain.get(&len) {
+            return if old.as_ref() == values {
+                Ok(false)
+            } else {
+                Err(Error::InconsistentLog)
+            };
+        }
+        if chain
+            .range(..len)
+            .next_back()
+            .is_some_and(|(_, smaller)| !is_subset_sorted(smaller, values))
+            || chain
+                .range((Bound::Excluded(len), Bound::Unbounded))
+                .next()
+                .is_some_and(|(_, larger)| !is_subset_sorted(values, larger))
+        {
+            return Err(Error::InconsistentLog);
+        }
+        Ok(true)
+    }
+
     fn count_cont(
         &mut self,
         me: ValidatorId,
         sender: ValidatorId,
         values: Vec<Value>,
     ) -> Result<bool, Error> {
-        if self.conts.iter().any(|(old, ids)| {
-            ids.contains(&sender) && !(subset(old, &values) || subset(&values, old))
-        }) {
+        if sender == me && values.len() < 2 {
             return Err(Error::InconsistentLog);
         }
-        if sender == me {
-            if values.len() < 2 {
-                return Err(Error::InconsistentLog);
-            }
-            // Containment makes the largest signed set the last one sent,
-            // even when earlier sets arrive after it during recovery.
-            if self
-                .last_cont_sent
-                .as_ref()
-                .is_none_or(|last| last.len() < values.len())
-            {
-                self.last_cont_sent = Some(values.clone());
-            }
+        if !self.check_cont(sender, &values)? {
+            return Ok(false);
         }
-        Ok(self.conts.entry(values).or_default().insert(sender))
+        self.insert_cont(me, sender, values.into());
+        Ok(true)
+    }
+
+    fn insert_cont(&mut self, me: ValidatorId, sender: ValidatorId, values: Arc<[Value]>) {
+        // Senders voting for the same set can share the map's existing key.
+        let votes = self.conts.entry(values.len()).or_default().entry(values);
+        let values = votes.key().clone();
+        votes.or_default().insert(sender);
+        let chain = self.conts_by_sender.entry(sender).or_default();
+        chain.insert(values.len(), values);
+        if sender == me {
+            // The largest signed set was sent last, even in an unordered store.
+            self.last_cont_sent = chain.last_key_value().map(|(_, last)| last.clone());
+        }
     }
 
     fn contains_all(&self, set: &[Value]) -> bool {
-        set.iter().all(|v| self.values.contains(v))
+        set.len() <= self.values.len() && set.iter().all(|v| self.values.contains(v))
     }
 
     fn good_cont(&self) -> bool {
-        self.conts
-            .keys()
-            .any(|c| c.len() >= 2 && self.contains_all(c))
+        // If any set fits, the smallest nontrivial one from that sender fits.
+        self.values.len() >= 2
+            && self.conts_by_sender.values().any(|chain| {
+                chain
+                    .range(2..)
+                    .next()
+                    .is_some_and(|(_, c)| self.contains_all(c))
+            })
     }
 
     fn voted(&self, view: &TrustView) -> bool {
@@ -156,40 +234,19 @@ impl Round {
         }
         let values: Vec<_> = self.values.iter().copied().collect();
         Value::check_cont(&view.chain, &values)?;
-        self.conts
-            .entry(values.clone())
-            .or_default()
-            .insert(view.owner);
-        self.last_cont_sent = Some(values.clone());
+        self.insert_cont(view.owner, view.owner, Arc::from(values.as_slice()));
         step.sent.push(ValueCont { round, values });
         Ok(true)
-    }
-
-    fn cont_quorum(&self, view: &TrustView, within: impl Fn(&[Value]) -> bool) -> bool {
-        self.conts
-            .iter()
-            .any(|(c, senders)| c.len() >= 2 && within(c) && view.has_strong_support(senders))
     }
 
     fn ready(&self, view: &TrustView) -> bool {
         self.last_cont_sent
             .as_ref()
             .is_some_and(|last| self.contains_all(last))
-            && self.cont_quorum(view, |c| self.contains_all(c))
-    }
-
-    // Step 5 had to hold within one of our signed CONT sets. Later sets
-    // may contain a better candidate. Check for a possible earlier set
-    // without choosing an estimate from the recovered values.
-    fn supports_coin(&self, view: &TrustView, d: ValueCoinDecision) -> bool {
-        let rank = d.est.rank(&d.coin);
-        self.conts.iter().any(|(c, senders)| {
-            senders.contains(&view.owner)
-                && c.binary_search(&d.est).is_ok()
-                && self.contains_all(c)
-                && c.iter().all(|v| v.rank(&d.coin) >= rank)
-                && self.cont_quorum(view, |votes| subset(votes, c))
-        })
+            && self.conts.range(2..=self.values.len()).any(|(_, sets)| {
+                sets.iter()
+                    .any(|(c, senders)| view.has_strong_support(senders) && self.contains_all(c))
+            })
     }
 
     fn evaluate(
@@ -208,9 +265,9 @@ impl Round {
                 step.sent.push(ValueElect { round, value });
             }
             if self.voted(view) {
-                if self.values.len() == 1 {
+                if self.values.len() == 1 && self.last_cont_sent.is_none() {
                     self.finish(me, round, value, step);
-                } else {
+                } else if self.values.len() >= 2 {
                     self.send_cont(view, round, step)?;
                 }
             }
@@ -390,6 +447,13 @@ impl ValueRun {
             if !state.values.insert(value) {
                 return Ok(());
             }
+            if round == 0 {
+                // Late validity alone can complete a proof from a later round.
+                self.check_result();
+                if self.result.is_some() {
+                    return Ok(());
+                }
+            }
             self.evaluate(round, step)?;
             if self.result.is_some() || self.decision(round).is_none_or(|d| !d.passes_on(value)) {
                 return Ok(());
@@ -427,6 +491,38 @@ impl ValueRun {
             }
             _ => Err(Error::UnsupportedType(body.type_code())),
         }
+    }
+
+    // The engine has already authenticated the frame and checked its wire
+    // invariants. Reject live duplicates and conflicts before staging a run.
+    fn would_ignore(&self, sender: ValidatorId, body: &MessageBody) -> Result<bool, Error> {
+        if self.result.is_some() {
+            return Ok(true);
+        }
+        Ok(match body {
+            ValueInit { round, value } => self
+                .rounds
+                .get(round)
+                .and_then(|r| r.inits.get(value))
+                .is_some_and(|ids| ids.contains(&sender)),
+            ValueElect { round, .. } => self
+                .rounds
+                .get(round)
+                .is_some_and(|r| r.elects.contains_key(&sender)),
+            ValueFinish { round, .. } => self
+                .rounds
+                .get(round)
+                .is_some_and(|r| r.finishes.contains_key(&sender)),
+            ValueCont { round, values } => self
+                .rounds
+                .get(round)
+                .is_some_and(|r| !r.check_cont(sender, values).unwrap_or(false)),
+            _ => {
+                let (round, vote) = BinaryMessage::from_body(body)?;
+                self.question(round)
+                    .is_some_and(|q| q.would_ignore(sender, vote))
+            }
+        })
     }
 
     /// The caller authenticates the sender. The engine below does so for wire frames.
@@ -539,37 +635,37 @@ impl ValueRun {
         store.resume()
     }
 
-    // Check the state on disk, before any resumed rule can complete a
-    // missing quorum. A later, better candidate does not change d.est.
+    // Peer mail and even valid values can be missing. The earliest own CONT
+    // containing est suffices: a lower-ranked member persists in every superset.
     fn validate_coin(&self, d: ValueCoinDecision) -> Result<(), Error> {
-        let state = &self.rounds[&d.round];
-        if self.question(d.round).and_then(BinaryRun::output) != Some(false)
-            || !state.supports_coin(&self.view, d)
-        {
-            return Err(Error::InconsistentLog);
-        }
-        // Every local next-round INIT must be the estimate, a step 6
-        // pass-on, or independently justified by weak support from peers.
-        if let Some(next) = self.rounds.get(&(d.round + 1)) {
-            for (&value, ids) in &next.inits {
-                if ids.contains(&self.view.owner)
-                    && value != d.est
-                    && !(state.values.contains(&value) && d.passes_on(value))
-                {
-                    let mut peers = ids.clone();
-                    peers.remove(&self.view.owner);
-                    if !self.view.has_weak_support(&peers) {
-                        return Err(Error::InconsistentLog);
-                    }
-                }
-            }
-        }
-        Ok(())
+        let chain = self.rounds[&d.round]
+            .conts_by_sender
+            .get(&self.view.owner)
+            .ok_or(Error::InconsistentLog)?;
+        let rank = d.est.rank(&d.coin);
+        chain
+            .values()
+            .find(|c| c.binary_search(&d.est).is_ok())
+            .filter(|c| c.iter().all(|v| v.rank(&d.coin) >= rank))
+            .map(|_| ())
+            .ok_or(Error::InconsistentLog)
     }
 
     // In increasing round order, an INIT sent by step 6 is already in
     // the vote table when the next round checks for confirmation.
     fn resume_round(&mut self, round: u32, step: &mut Transition) -> Result<(), Error> {
+        if let Some(question) = self.questions.get_mut(&round) {
+            step.sent.extend(
+                question
+                    .resume_sends()
+                    .into_iter()
+                    .map(|m| m.into_body(round)),
+            );
+            self.check_result();
+            if self.result.is_some() {
+                return Ok(());
+            }
+        }
         let state = self.rounds.get_mut(&round).unwrap();
         for (&value, ids) in &mut state.inits {
             if self.view.has_weak_support(ids) && ids.insert(self.view.owner) {
@@ -621,33 +717,27 @@ struct StoredQuestion {
 }
 
 impl StoredQuestion {
-    fn recover(
-        self,
-        view: &Arc<TrustView>,
-        state: &Round,
-    ) -> Result<(BinaryRun, Vec<BinaryMessage>), Error> {
-        // The first binary INIT is the durable record of step 3. If both
-        // bits were sent, one was a relay. Try only inputs justified by
-        // COB-10 and let COB-8 validate the other bit's relay quorum.
+    fn recover(self, view: &Arc<TrustView>, state: &Round) -> Result<BinaryRun, Error> {
+        // Only own INITs survive reliably. With both bits on disk one
+        // was a relay. Prefer yes for our own FINISH, otherwise no if
+        // we signed a CONT. Peer mail cannot disambiguate an unordered log.
         let own = [false, true].map(|bit| {
             self.votes
                 .contains(&(view.owner, BinaryMessage::Init { round: 0, bit }))
         });
         let votes: Vec<_> = self.votes.into_iter().collect();
-        let restore =
-            |input| BinaryRun::from_stored_messages(view.clone(), &votes, input, &self.coins);
-        if own == [false, false] {
-            return restore(None);
-        }
-        if own[0] && state.last_cont_sent.is_some() {
-            if let Ok(restored) = restore(Some(false)) {
-                return Ok(restored);
+        let restore = |input| BinaryRun::restore(view.clone(), &votes, input, &self.coins);
+        match own {
+            [false, false] => restore(None),
+            [true, false] if state.last_cont_sent.is_none() => Err(Error::InconsistentLog),
+            [true, false] => restore(Some(false)),
+            [false, true] => restore(Some(true)),
+            [true, true] if state.last_cont_sent.is_none() => restore(Some(true)),
+            [true, true] => {
+                let prefer_yes = state.finishes.contains_key(&view.owner);
+                restore(Some(prefer_yes)).or_else(|_| restore(Some(!prefer_yes)))
             }
         }
-        if own[1] && state.supported_finish(view, true).is_some() {
-            return restore(Some(true));
-        }
-        Err(Error::InconsistentLog)
     }
 }
 
@@ -699,23 +789,8 @@ impl Recovery {
         let mut step = Transition::default();
         for (round, stored) in self.questions {
             let state = run.rounds.entry(round).or_default();
-            // A newly due binary relay cannot justify an old value coin.
-            if state.decision.is_some() {
-                let no = stored
-                    .votes
-                    .iter()
-                    .filter_map(|&(id, vote)| {
-                        (vote == BinaryMessage::Finish { bit: false }).then_some(id)
-                    })
-                    .collect();
-                if !run.view.has_strong_support(&no) {
-                    return Err(Error::InconsistentLog);
-                }
-            }
-            let (question, sent) = stored.recover(&run.view, state)?;
+            let question = stored.recover(&run.view, state)?;
             run.questions.insert(round, question);
-            step.sent
-                .extend(sent.into_iter().map(|m| m.into_body(round)));
         }
         for state in run.rounds.values_mut() {
             for (&value, ids) in &state.inits {
@@ -750,6 +825,8 @@ pub struct ValueEngine<'a> {
     stored_valid_values: BTreeMap<u64, BTreeSet<Value>>,
     stored_binary_coins: Vec<(u64, u32, CoinDecision)>,
     stored_value_coins: Vec<(u64, ValueCoinDecision)>,
+    #[cfg(test)]
+    pub(super) staged_clones: usize,
 }
 
 impl<'a> ValueEngine<'a> {
@@ -790,6 +867,8 @@ impl<'a> ValueEngine<'a> {
             stored_valid_values: BTreeMap::new(),
             stored_binary_coins: Vec::new(),
             stored_value_coins: Vec::new(),
+            #[cfg(test)]
+            staged_clones: 0,
         })
     }
 
@@ -918,11 +997,21 @@ impl<'a> ValueEngine<'a> {
         if slot == 0 {
             return Err(Error::WrongSlot);
         }
-        let mut run = self
-            .runs
-            .get(&slot)
-            .cloned()
-            .unwrap_or_else(|| ValueRun::new(self.view.clone()));
+        let existing = self.runs.get(&slot);
+        if existing.is_some_and(|run| {
+            run.result().is_some() || valid.is_some_and(|v| run.valid_values().contains(&v))
+        }) {
+            return Ok(Vec::new());
+        }
+        let mut run = if let Some(run) = existing {
+            #[cfg(test)]
+            {
+                self.staged_clones += 1;
+            }
+            run.clone()
+        } else {
+            ValueRun::new(self.view.clone())
+        };
         let step = change(&mut run)?;
         if !step.changed {
             return Ok(Vec::new());
@@ -999,6 +1088,11 @@ impl<'a> ValueEngine<'a> {
             return Ok(Vec::new());
         }
         let msg = self.verify(parsed)?;
+        if let Some(run) = self.runs.get(&msg.slot) {
+            if run.would_ignore(sender, &msg.body)? {
+                return Ok(Vec::new());
+            }
+        }
         self.apply(msg.slot, Some(frame), None, |run| {
             run.receive(sender, msg.body)
         })

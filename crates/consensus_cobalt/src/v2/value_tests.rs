@@ -148,13 +148,19 @@ fn appendix_a_cob_20_invalid_round_count_order_and_length() {
     let mut bad = bytes;
     bad[fields - 9..fields - 1].fill(0);
     assert_eq!(parse(&bad), Err(Error::WrongSlot));
-    let over = MAX_MESSAGE_BYTES / 56 + 1;
+}
+
+#[test]
+fn appendix_a_cont_exact_signed_message_limit() {
+    let fixed = chain().encode().len() + 32 + 8 + 1 + 4 + 4 + ML_DSA_87_SIGNATURE_BYTES;
+    let max = (MAX_MESSAGE_BYTES - fixed) / 56;
+    let values: Vec<_> = (0..=max as u64)
+        .map(|time| Value { time, ..val(0) })
+        .collect();
+    assert_eq!(Value::check_cont(&chain(), &values[..max]), Ok(()));
     assert_eq!(
-        payload(ValueCont {
-            round: 0,
-            values: vec![a; over]
-        }),
-        Err(Error::Length)
+        Value::check_cont(&chain(), &values),
+        Err(Error::MessageTooLarge)
     );
 }
 
@@ -235,6 +241,107 @@ fn cob_20_floods_honest_conts_fit_honest_all_count_and_counted_fit() {
 }
 
 #[test]
+fn cob_20_nested_cont_chains_scale_in_arrival_and_scrambled_order() {
+    const M: usize = 2_500;
+    let values: Vec<_> = (0..=M as u64)
+        .map(|time| Value { time, ..val(0) })
+        .collect();
+    for scramble in [false, true] {
+        let mut run = ValueRun::new(uniform(0));
+        let mut sizes: Vec<_> = (2..=M + 1).collect();
+        if scramble {
+            let mut schedule = Schedule(929);
+            sizes = std::iter::from_fn(|| schedule.pop(&mut sizes)).collect();
+        }
+        let start = std::time::Instant::now();
+        for size in sizes {
+            let step = deliver(&mut run, LIAR, cont(1, &values[..size]));
+            assert!(step.changed && step.sent.is_empty());
+        }
+        assert!(!deliver(&mut run, LIAR, cont(1, &values[1..=1500])).changed);
+        let elapsed = start.elapsed();
+        eprintln!("{M} nested CONTs, scrambled={scramble}, {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "scrambled={scramble}: {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn cob_20_engine_skips_staging_for_ignored_inputs() {
+    let [a, b] = [val(0), val(1)];
+    let mut node = engine(0);
+    node.add_valid_value(SLOT, a).unwrap();
+    let values: Vec<_> = (0..=1500).map(|time| Value { time, ..a }).collect();
+    let known = [
+        ValueInit { round: 1, value: a },
+        ValueElect { round: 1, value: a },
+        ValueFinish { round: 1, value: a },
+        cont(1, &values[..1499]),
+        cont(1, &values),
+        BinaryMessage::Init {
+            round: 0,
+            bit: true,
+        }
+        .into_body(1),
+        BinaryMessage::Aux {
+            round: 0,
+            bit: true,
+        }
+        .into_body(1),
+        BinaryMessage::Conf {
+            round: 0,
+            set: BitSet::One,
+        }
+        .into_body(1),
+        answer(1, true),
+    ];
+    for body in &known {
+        node.receive(&frame(LIAR, SLOT, body.clone())).unwrap();
+    }
+    assert_eq!(node.staged_clones, known.len());
+    let before = node.staged_clones;
+    let stored = node.stored_messages().len();
+    let mut outside = values[..1499].to_vec();
+    outside.push(b);
+    for body in known.into_iter().chain([
+        ValueElect { round: 1, value: b },
+        ValueFinish { round: 1, value: b },
+        cont(1, &values[1..]),
+        cont(1, &outside),
+        answer(1, false),
+    ]) {
+        assert!(node.receive(&frame(LIAR, SLOT, body)).unwrap().is_empty());
+    }
+    assert!(node.add_valid_value(SLOT, a).unwrap().is_empty());
+    assert_eq!(node.staged_clones, before);
+    assert_eq!(node.stored_messages().len(), stored);
+    node.receive(&frame(LIAR, SLOT, cont(1, &values[..1500])))
+        .unwrap();
+    assert_eq!(node.staged_clones, before + 1);
+
+    for body in [answer(0, true), ValueFinish { round: 0, value: a }] {
+        for i in 1..=4 {
+            node.receive(&frame(i, SLOT, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(node.result(SLOT), Some((a, 0)));
+    let before = node.staged_clones;
+    assert!(node
+        .receive(&frame(1, SLOT, answer(2, true)))
+        .unwrap()
+        .is_empty());
+    assert!(node.add_valid_value(SLOT, b).unwrap().is_empty());
+    assert!(node
+        .supply_binary_coin(SLOT, 0, 0, true)
+        .unwrap()
+        .is_empty());
+    assert!(node.supply_value_coin(SLOT, 0, [1; 48]).unwrap().is_empty());
+    assert_eq!(node.staged_clones, before);
+}
+
+#[test]
 fn cob_5_floods_restart_fits_after_lost_mail() {
     let [a, b, c, d] = [val(0), val(1), val(2), val(3)];
     let mut before = engine(0);
@@ -280,6 +387,229 @@ fn cob_5_floods_restart_fits_after_lost_mail() {
     assert_eq!(codes(&sent), [9]);
     assert_eq!(read(0, &sent[0].frame).body, cont(0, &[a, b, c, d]));
     assert_eq!(node.awaiting_value_coins(SLOT), [0]);
+}
+
+#[test]
+fn cob_5_step_2_never_finishes_a_singleton_after_sending_cont() {
+    let [a, b] = [val(0), val(1)];
+    for round in [0, 1] {
+        let mut node = engine(0);
+        node.add_valid_value(SLOT, a).unwrap();
+        if round == 0 {
+            node.add_valid_value(SLOT, b).unwrap();
+        } else {
+            for value in [a, b] {
+                for i in 1..=4 {
+                    node.receive(&frame(i, SLOT, ValueInit { round, value }))
+                        .unwrap();
+                }
+            }
+        }
+        let mut sent = Vec::new();
+        for i in 1..=4 {
+            sent.extend(
+                node.receive(&frame(i, SLOT, ValueElect { round, value: a }))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(codes(&sent), [9, 10]);
+        assert_eq!(read(0, &sent[0].frame).body, cont(round, &[a, b]));
+
+        // Lose b's validity in round zero or just the fourth peer's INIT in one.
+        let mut mail = node.stored_messages().to_vec();
+        let missing = (round == 1).then(|| {
+            let index = mail
+                .iter()
+                .position(|f| {
+                    let msg = ParsedFrame::parse(f, &|_| false).unwrap().message;
+                    msg.sender == six().ids[4] && msg.body == ValueInit { round, value: b }
+                })
+                .unwrap();
+            mail.remove(index)
+        });
+        let (mut restarted, due) = ValueEngine::from_stored_messages(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            &mail,
+            &BTreeMap::from([(SLOT, [a].into())]),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(due.is_empty(), "no singleton FINISH or smaller CONT");
+        let run = restarted.run(SLOT).unwrap();
+        assert_eq!(run.values(round), Some(&[a].into()));
+        assert_eq!(run.last_cont_sent(round), Some([a, b].as_slice()));
+        for i in 1..=4 {
+            for body in [answer(round, false), cont(round, &[a, b])] {
+                let out = restarted.receive(&frame(i, SLOT, body)).unwrap();
+                assert!(codes(&out).iter().all(|&code| code == 12));
+            }
+        }
+        assert!(restarted.awaiting_value_coins(SLOT).is_empty());
+        let out = match missing {
+            None => restarted.add_valid_value(SLOT, b),
+            Some(f) => restarted.receive(&f),
+        }
+        .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(restarted.awaiting_value_coins(SLOT), [round]);
+        assert_eq!(
+            codes(&restarted.supply_value_coin(SLOT, round, [7; 48]).unwrap()),
+            [6]
+        );
+    }
+}
+
+#[test]
+fn cob_5_step_3_waits_for_the_last_own_cont_before_input_zero() {
+    let [a, b, c] = [val(0), val(1), val(2)];
+    let mail = [
+        (six().ids[0], ValueElect { round: 0, value: a }),
+        (six().ids[0], cont(0, &[a, b])),
+        (six().ids[1], cont(0, &[a, c])),
+    ];
+    let (mut run, due) =
+        ValueRun::from_stored_messages(uniform(0), &mail, &[a, c], &[], &[]).unwrap();
+    assert!(due.is_empty());
+    assert_eq!(run.question(0).unwrap().current_round(), None);
+    assert_eq!(
+        run.add_valid_value(b).unwrap().sent,
+        [
+            cont(0, &[a, b, c]),
+            BinaryMessage::Init {
+                round: 0,
+                bit: false
+            }
+            .into_body(0),
+        ]
+    );
+}
+
+#[test]
+fn cob_10_step_2_elects_must_name_local_values() {
+    let [a, b] = [val(0), val(1)];
+    let mut run = ValueRun::new(uniform(0));
+    run.add_valid_value(a).unwrap();
+    for i in 1..=5 {
+        assert!(deliver(&mut run, i, ValueElect { round: 0, value: b })
+            .sent
+            .is_empty());
+    }
+    assert_eq!(run.last_cont_sent(0), None);
+    assert_eq!(run.add_valid_value(b).unwrap().sent[0], cont(0, &[a, b]));
+}
+
+#[test]
+fn cob_10_step_5_zero_waits_for_good_cont_and_a_quorum_within_values() {
+    let [a, b, c] = [val(0), val(1), val(2)];
+    let mut run = ValueRun::new(uniform(0));
+    for v in [a, b] {
+        run.add_valid_value(v).unwrap();
+    }
+    assert_eq!(quorum(&mut run, answer(0, false)), [answer(0, false)]);
+    assert_eq!(run.last_cont_sent(0), None);
+    assert_eq!(
+        deliver(&mut run, 1, cont(0, &[a, b])).sent,
+        [cont(0, &[a, b])]
+    );
+    for i in 1..=5 {
+        assert!(deliver(&mut run, i, cont(0, &[a, b, c])).sent.is_empty());
+    }
+    assert_eq!(run.awaiting_value_coin(), None);
+    assert_eq!(
+        run.supply_value_coin(0, [0; 48]),
+        Err(Error::UnexpectedCoin)
+    );
+    assert_eq!(run.add_valid_value(c).unwrap().sent, [cont(0, &[a, b, c])]);
+    assert_eq!(run.awaiting_value_coin(), Some(0));
+}
+
+#[test]
+fn cob_10_step_4_proof_with_a_gap_at_zero_does_not_decide() {
+    let a = val(0);
+    let mut run = ValueRun::new(uniform(0));
+    run.add_valid_value(a).unwrap();
+    quorum(&mut run, answer(1, false));
+    quorum(&mut run, answer(2, true));
+    quorum(&mut run, ValueFinish { round: 2, value: a });
+    assert_eq!(run.question(0).unwrap().output(), None);
+    assert_eq!(run.result(), None);
+    quorum(&mut run, answer(0, false));
+    assert_eq!(run.result(), Some((a, 2)));
+}
+
+#[test]
+fn cob_10_step_4_weak_relay_and_late_validity_end_before_round_zero_sends() {
+    let a = val(0);
+    for prior in [None, Some(val(1))] {
+        let mut run = ValueRun::new(uniform(0));
+        if let Some(b) = prior {
+            run.add_valid_value(b).unwrap();
+            deliver(&mut run, 1, cont(0, &[a, b]));
+        }
+        quorum(&mut run, ValueInit { round: 1, value: a });
+        assert_eq!(run.values(1), Some(&[a].into()));
+        quorum(&mut run, answer(0, false));
+        quorum(&mut run, answer(1, true));
+        let finish = ValueFinish { round: 1, value: a };
+        // t = 1. Exactly t+1 votes cause the relay.
+        assert!(deliver(&mut run, 1, finish.clone()).sent.is_empty());
+        assert_eq!(
+            deliver(&mut run, 2, finish.clone()).sent,
+            std::slice::from_ref(&finish)
+        );
+        for i in 3..=4 {
+            deliver(&mut run, i, finish.clone());
+        }
+        assert!(!run.valid_values().contains(&a));
+        assert_eq!(run.result(), None);
+        assert!(run.add_valid_value(a).unwrap().sent.is_empty());
+        assert_eq!(run.result(), Some((a, 1)));
+    }
+}
+
+#[test]
+fn cob_10_step_6_late_round_one_confirmation_passes_on_lower_rank_immediately() {
+    let coin = [17; 48];
+    let mut values = [val(0), val(1), val(2)];
+    values.sort_by_key(|v| v.rank(&coin));
+    let [lower, est, other] = values;
+    let mut pair = [est, other];
+    pair.sort();
+    let mut run = ValueRun::new(uniform(0));
+    for value in pair {
+        quorum(&mut run, ValueInit { round: 1, value });
+    }
+    quorum(&mut run, cont(1, &pair));
+    quorum(&mut run, answer(1, false));
+    let d = run
+        .supply_value_coin(1, coin)
+        .unwrap()
+        .value_decision
+        .unwrap();
+    assert_eq!(d.est, est);
+    let init = ValueInit {
+        round: 1,
+        value: lower,
+    };
+    for i in 1..=3 {
+        deliver(&mut run, i, init.clone());
+    }
+    assert!(!run.values(1).unwrap().contains(&lower));
+    values.sort();
+    assert_eq!(
+        deliver(&mut run, 4, init).sent,
+        [
+            cont(1, &values),
+            ValueInit {
+                round: 2,
+                value: lower
+            }
+        ]
+    );
+    assert_eq!(run.decision(1), Some(&d));
 }
 
 #[test]
@@ -978,6 +1308,85 @@ fn simulate(
 }
 
 #[test]
+fn cob_10_partial_validity_with_a_liar_and_own_only_restarts_preserves_finish_same() {
+    let [a, b] = [val(0), val(1)];
+    let mut nodes: Vec<_> = (0..HONEST).map(|i| ValueRun::new(uniform(i))).collect();
+    let mut mail = Vec::new();
+    let mut queue = Queue::new();
+    let send = |queue: &mut Queue, mail: &mut Vec<_>, from, step: Transition| {
+        for body in step.sent {
+            mail.push((six().ids[from], body.clone()));
+            broadcast(queue, from, body, None);
+        }
+    };
+    let drain = |nodes: &mut [ValueRun], queue: &mut Queue, mail: &mut Vec<_>| {
+        while let Some((to, event)) = queue.pop() {
+            let Event::Mail(from, body, _) = event else {
+                unreachable!()
+            };
+            let step = deliver(&mut nodes[to], from, Arc::unwrap_or_clone(body));
+            send(queue, mail, to, step);
+        }
+    };
+    for (i, node) in nodes.iter_mut().enumerate() {
+        send(&mut queue, &mut mail, i, node.add_valid_value(a).unwrap());
+        // The liar signs opposite FINISHes for different recipients.
+        let value = if i == 0 { b } else { a };
+        deliver(node, LIAR, ValueFinish { round: 0, value });
+    }
+    // Only 0 sees b before voting. Only 1 gets it later, after FINISH(a).
+    nodes[0].add_valid_value(b).unwrap();
+    drain(&mut nodes, &mut queue, &mut mail);
+    send(
+        &mut queue,
+        &mut mail,
+        1,
+        nodes[1].add_valid_value(b).unwrap(),
+    );
+    drain(&mut nodes, &mut queue, &mut mail);
+
+    for (i, node) in nodes.iter_mut().enumerate() {
+        assert_eq!(node.valid_values().contains(&b), i < 2);
+        assert_eq!(node.awaiting_binary_coins(), [(0, 0)]);
+        let own: Vec<_> = mail
+            .iter()
+            .filter(|(id, _)| *id == six().ids[i])
+            .cloned()
+            .collect();
+        let (mut run, due) =
+            ValueRun::from_stored_messages(uniform(i), &own, node.valid_values(), &[], &[])
+                .unwrap();
+        assert!(due.is_empty());
+        assert!(run.awaiting_binary_coins().is_empty());
+        for (id, body) in &mail {
+            assert!(run.receive(*id, body.clone()).unwrap().sent.is_empty());
+        }
+        assert_eq!(run.awaiting_binary_coins(), [(0, 0)]);
+        *node = run;
+    }
+    for (i, node) in nodes.iter_mut().enumerate() {
+        send(
+            &mut queue,
+            &mut mail,
+            i,
+            node.supply_binary_coin(0, 0, true).unwrap(),
+        );
+    }
+    drain(&mut nodes, &mut queue, &mut mail);
+    for node in &nodes {
+        assert_eq!(node.result(), Some((a, 0)));
+    }
+    let mut signers = BTreeSet::new();
+    for (id, body) in mail {
+        if let ValueFinish { round, value } = body {
+            assert_eq!((value, round), (a, 0), "Value.finish_same");
+            assert!(signers.insert(id), "Value.finish_once");
+        }
+    }
+    assert_eq!(signers.len(), HONEST);
+}
+
+#[test]
 fn cob_10_example_lean_all_ratify_with_liar_five_first_signed() {
     assert_eq!(
         simulate(
@@ -1065,6 +1474,244 @@ fn exchange(nodes: &mut [ValueEngine<'_>; 2], mut batch: [Vec<Outbound>; 2]) {
                 .collect()
         });
     }
+}
+
+#[test]
+fn cob_5_recover_both_coins_from_only_own_mail_then_replay_all_peers() {
+    let mut nodes = std::array::from_fn(|i| {
+        ValueEngine::new(pair_view(i), &six().keys[i], &six().public).unwrap()
+    });
+    let initial = std::array::from_fn(|i| {
+        let elect = nodes[i].add_valid_value(SLOT, val(0)).unwrap();
+        nodes[i].add_valid_value(SLOT, val(1)).unwrap();
+        elect
+    });
+    exchange(&mut nodes, initial);
+    for r in 0..=1 {
+        let answers =
+            std::array::from_fn(|i| nodes[i].supply_binary_coin(SLOT, r, 0, r == 1).unwrap());
+        exchange(&mut nodes, answers);
+        if r == 0 {
+            let next =
+                std::array::from_fn(|i| nodes[i].supply_value_coin(SLOT, 0, [13; 48]).unwrap());
+            exchange(&mut nodes, next);
+        }
+    }
+    let node = &nodes[0];
+    let d = node.stored_value_coins()[0].1;
+    assert_eq!(node.result(SLOT), Some((d.est, 1)));
+    let parse = |f: &[u8]| ParsedFrame::parse(f, &|_| false).unwrap().message;
+    let (own, missing): (Vec<_>, Vec<_>) = node
+        .stored_messages()
+        .iter()
+        .cloned()
+        .partition(|f| parse(f).sender == six().ids[0]);
+    let lost: BTreeSet<_> = missing.iter().map(|f| parse(f).body.type_code()).collect();
+    assert_eq!(lost, (6..=13).collect());
+    let valid = node.stored_valid_values();
+    let (mut restored, due) = ValueEngine::from_stored_messages(
+        pair_view(0),
+        &six().keys[0],
+        &six().public,
+        &own,
+        valid,
+        node.stored_binary_coins(),
+        node.stored_value_coins(),
+    )
+    .unwrap();
+    assert!(due.is_empty());
+    assert_eq!(restored.stored_messages(), own);
+    let votes: Vec<_> = own
+        .iter()
+        .map(|f| {
+            let msg = parse(f);
+            (msg.sender, msg.body)
+        })
+        .collect();
+    let binary: Vec<_> = node
+        .stored_binary_coins()
+        .iter()
+        .map(|&(_, r, d)| (r, d))
+        .collect();
+    let (mut run, due) =
+        ValueRun::from_stored_messages(pair_view(0), &votes, &valid[&SLOT], &binary, &[d]).unwrap();
+    assert!(due.is_empty());
+    assert_eq!(restored.run(SLOT), Some(&run));
+    assert_eq!(run.result(), None);
+    assert_eq!(run.decision(0), Some(&d));
+    assert_eq!(
+        run.supply_value_coin(0, [42; 48]),
+        Err(Error::UnexpectedCoin)
+    );
+    for (r, decision) in binary {
+        let question = run.question(r).unwrap();
+        assert_eq!(question.output(), None);
+        assert_eq!(question.decisions(), &[decision]);
+        assert_eq!(
+            run.supply_binary_coin(r, 0, !decision.coin),
+            Err(Error::UnexpectedCoin)
+        );
+    }
+    for f in missing {
+        let msg = parse(&f);
+        assert!(run.receive(msg.sender, msg.body).unwrap().sent.is_empty());
+        assert!(restored.receive(&f).unwrap().is_empty());
+        assert_eq!(restored.run(SLOT), Some(&run));
+    }
+    assert_eq!(run.result(), Some((d.est, 1)));
+    assert_eq!(restored.stored_value_coins(), node.stored_value_coins());
+    assert_eq!(restored.stored_binary_coins(), node.stored_binary_coins());
+}
+
+#[test]
+fn cob_5_value_coin_needs_own_minimum_but_no_retained_validity_or_peer_votes() {
+    let [a, b] = [val(0), val(1)];
+    let coin = [3; 48];
+    let mut ranked = [a, b];
+    ranked.sort_by_key(|v| v.rank(&coin));
+    let [est, other] = ranked;
+    let d = ValueCoinDecision {
+        round: 0,
+        coin,
+        est,
+    };
+    let mail = [
+        (six().ids[0], cont(0, &[a, b])),
+        (
+            six().ids[0],
+            ValueInit {
+                round: 1,
+                value: est,
+            },
+        ),
+    ];
+    let restore = |mail: &[_], d| ValueRun::from_stored_messages(uniform(0), mail, &[], &[], &[d]);
+    let (run, due) = restore(&mail, d).unwrap();
+    assert!(due.is_empty());
+    assert_eq!(run.decision(0), Some(&d));
+    assert!(run.valid_values().is_empty());
+    assert_eq!(restore(&mail[1..], d).err(), Some(Error::InconsistentLog));
+    assert_eq!(
+        restore(&mail, ValueCoinDecision { est: other, ..d }).err(),
+        Some(Error::InconsistentLog)
+    );
+}
+
+#[test]
+fn cob_5_recovery_keeps_yes_after_later_cont_and_relaying_no() {
+    let [a, b] = [val(0), val(1)];
+    let mut node = engine(0);
+    node.add_valid_value(SLOT, a).unwrap();
+    for body in [
+        ValueElect { round: 0, value: a },
+        ValueFinish { round: 0, value: a },
+    ] {
+        for i in 1..=4 {
+            node.receive(&frame(i, SLOT, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(codes(&node.add_valid_value(SLOT, b).unwrap()), [9]);
+    let no = BinaryMessage::Init {
+        round: 0,
+        bit: false,
+    }
+    .into_body(0);
+    for i in 1..=2 {
+        node.receive(&frame(i, SLOT, no.clone())).unwrap();
+    }
+    let mut own: Vec<_> = node
+        .stored_messages()
+        .iter()
+        .filter_map(|f| {
+            let m = ParsedFrame::parse(f, &|_| false).unwrap().message;
+            (m.sender == six().ids[0]).then_some((m.sender, m.body))
+        })
+        .collect();
+    own.reverse();
+    assert!(own.contains(&(six().ids[0], no)));
+    let recover =
+        |votes: &[_]| ValueRun::from_stored_messages(uniform(0), votes, &[a, b], &[], &[]);
+    let (run, due) = recover(&own).unwrap();
+    assert!(due.is_empty());
+    let mut q = run.question(0).unwrap().clone();
+    assert_eq!(q.input(false), Err(Error::ConflictingInput));
+    assert!(!q.input(true).unwrap().changed);
+
+    // A CONT without an own FINISH breaks the tie in favour of no.
+    own.retain(|(_, m)| !matches!(m, ValueFinish { .. }));
+    let (run, _) = recover(&own).unwrap();
+    assert!(
+        !run.question(0)
+            .unwrap()
+            .clone()
+            .input(false)
+            .unwrap()
+            .changed
+    );
+    own.retain(|(_, m)| !matches!(m, ValueCont { .. }));
+    let (run, _) = recover(&own).unwrap();
+    assert!(
+        !run.question(0)
+            .unwrap()
+            .clone()
+            .input(true)
+            .unwrap()
+            .changed
+    );
+    own.retain(|(_, m)| !matches!(m, MessageBody::BinaryInit { bit: true, .. }));
+    assert_eq!(recover(&own).err(), Some(Error::InconsistentLog));
+}
+
+#[test]
+fn cob_5_recovery_stops_binary_relays_at_the_deciding_round() {
+    let a = val(0);
+    for votes in [5, 4] {
+        let mut mail = Vec::new();
+        for &id in &six().ids[1..=5] {
+            mail.push((id, ValueFinish { round: 0, value: a }));
+            mail.push((id, answer(1, false)));
+        }
+        for &id in &six().ids[1..=votes] {
+            mail.push((id, answer(0, true)));
+        }
+        let (run, due) = ValueRun::from_stored_messages(uniform(0), &mail, &[a], &[], &[]).unwrap();
+        assert_eq!(run.result(), Some((a, 0)));
+        if votes == 5 {
+            assert!(due.is_empty());
+        } else {
+            assert_eq!(due, [answer(0, true)]);
+        }
+        assert_eq!(run.question(1).unwrap().finish(six().ids[0]), None);
+    }
+}
+
+#[test]
+fn cob_19_newcomer_ratifies_on_proof_without_entering_any_round() {
+    let ids = &six().ids;
+    let newcomer = view(ids[0], vec![subset(&ids[1..], 1, 4)]);
+    let mut run = ValueRun::new(newcomer);
+    let a = val(0);
+    for body in [
+        answer(0, false),
+        answer(1, true),
+        ValueFinish { round: 1, value: a },
+    ] {
+        for i in 1..=3 {
+            let sent = deliver(&mut run, i, body.clone()).sent;
+            assert!(sent.iter().all(|m| m == &body));
+        }
+        // A local relay is outside every subset and cannot supply vote four.
+        if let MessageBody::BinaryFinish { cob10_round, .. } = body {
+            assert_eq!(run.question(cob10_round).unwrap().output(), None);
+        }
+        deliver(&mut run, 4, body);
+    }
+    assert!(run.add_valid_value(a).unwrap().sent.is_empty());
+    assert_eq!(run.result(), Some((a, 1)));
+    for r in 0..=1 {
+        assert_eq!(run.question(r).unwrap().current_round(), None);
+    }
+    assert!(run.values(1).unwrap().is_empty());
 }
 
 #[test]
@@ -1256,7 +1903,6 @@ fn check_late_value(i: usize, node: &ValueEngine<'_>, lower: Value, est: Value, 
         assert!(matches!(restore(&bad, decisions), Err(Error::Signature(_))));
     }
     for bad in [
-        ValueCoinDecision { est: lower, ..d },
         ValueCoinDecision { est: higher, ..d },
         ValueCoinDecision { est: val(20), ..d },
         ValueCoinDecision { round: 1, ..d },
@@ -1274,8 +1920,9 @@ fn check_late_value(i: usize, node: &ValueEngine<'_>, lower: Value, est: Value, 
         restore(&frames, &[(SLOT, d), (SLOT, d)]),
         Err(Error::InconsistentLog)
     ));
-    let mut bad = frames.clone();
-    bad.push(frame(
+    // A higher-ranked INIT may have been a relay whose peer votes were lost.
+    let mut relayed = frames.clone();
+    relayed.push(frame(
         i,
         SLOT,
         ValueInit {
@@ -1283,20 +1930,15 @@ fn check_late_value(i: usize, node: &ValueEngine<'_>, lower: Value, est: Value, 
             value: higher,
         },
     ));
-    assert!(matches!(
-        restore(&bad, decisions),
-        Err(Error::InconsistentLog)
-    ));
+    assert!(restore(&relayed, decisions).is_ok());
     for kind in [9, 12, 13] {
         let mut missing = frames.clone();
         missing.retain(|f| {
             let m = ParsedFrame::parse(f, &|_| false).unwrap().message;
             m.sender == six().ids[i] || m.body.type_code() != kind
         });
-        assert!(matches!(
-            restore(&missing, decisions),
-            Err(Error::InconsistentLog)
-        ));
+        let (restored, _) = restore(&missing, decisions).unwrap();
+        assert_eq!(restored.run(SLOT).unwrap().decision(0), Some(&d));
     }
 }
 

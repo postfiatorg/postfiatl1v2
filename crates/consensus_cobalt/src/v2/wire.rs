@@ -20,6 +20,7 @@ pub type PublicKey = [u8; ML_DSA_87_PUBLIC_KEY_BYTES];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Length,
+    MessageTooLarge,
     TrailingBytes,
     InvalidAscii,
     InvalidSubset,
@@ -171,7 +172,7 @@ impl Value {
         // Bound the entire signed message before allocating its payload.
         let fixed = chain.encode().len() + 32 + 8 + 1 + 4 + 4 + ML_DSA_87_SIGNATURE_BYTES;
         if values.len() > (MAX_MESSAGE_BYTES - fixed) / Self::WIDTH {
-            return Err(Error::Length);
+            return Err(Error::MessageTooLarge);
         }
         if !values.windows(2).all(|w| w[0] < w[1]) {
             return Err(Error::InvalidValueSet);
