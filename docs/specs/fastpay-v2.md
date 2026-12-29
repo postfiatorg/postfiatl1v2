@@ -33,11 +33,11 @@ This is the protocol of two papers, applied to coins that have one owner:
 - **FP**: [FastPay: High-Performance Byzantine Fault Tolerant Settlement](https://arxiv.org/abs/2003.11506). Votes, certificates, deposits and exits.
 - **SL**: [Sui Lutris: A Blockchain Combining Broadcast and Consensus](https://arxiv.org/abs/2310.18042v5), version 5. Coins with versions, receipts, the hand-in to consensus and the end of an epoch.
 
-What the papers leave open is done as Sui did it while it ran this protocol, at release `mainnet-v1.49.2`. Part 10 names the place for each rule. "SL 4.1" is a section of a paper, "part 5" a part of this document.
+Where the papers leave a choice, part 10 names the precedent in Sui `mainnet-v1.49.2` or marks the rule as our own. "SL 4.1" is a section of a paper, "part 5" a part of this document.
 
 **Speed.** Validators sign with ML-DSA-87, a signature kind that also resists quantum computers. Such signatures are large and cannot be combined into one, so the certificate of an ordinary payment has about 28,000 bytes. A block of 2,000,000 bytes holds at most 71 of them. Short peaks can be faster than the blocks. The lasting speed cannot.
 
-**Status.** Most of the code is still to be written. The rules take effect together at one block height (part 8).
+**Status.** Most of the code is still to be written. The rules take effect together when epoch 1 opens (part 8).
 
 - *Proved in Lean, about the protocol and not about code:* no coin has two certificates in an epoch, no coin is spent twice, a settled payment survives the end of an epoch, a changed key makes no second certificate, and no money is made or lost. Part 10 has the names.
 - *Also proved:* every carried-out certificate gets into a block, and a closing epoch ends.
@@ -108,7 +108,7 @@ The **reference price** is an amount in atoms for each unit, fixed for an epoch.
 | It has none, but it is in the running committee and has named a quote in a Ready word that came into force at or since it last joined | The last such quote |
 | Everybody else, also one that was away and comes back | The running price |
 
-The ledger keeps each member's last quote from a Ready word that came into force, beside the committee. A running price that only stood in for a missing quote is never kept as one.
+The ledger keeps each member's last quote from a Ready word that came into force, beside the committee. At the start of [Cobalt](cobalt-v2.md#7-start), the former and new IDs count as one member (COB-21). A running price that only stood in for a missing quote is never kept as one.
 
 *Why:* the fee pays for the work and for the room in blocks. The 128 units are what this chain already adds for an SLH-DSA signature in an ordinary transaction. The limit for signature work counts the same number (FPAY-20), so filling blocks with such orders costs nearly as much as filling them with ordinary ones. A quorum is willing to work at the price, and one member alone cannot push it up. Members earn nothing from it, because fees are burned. They still have a reason to quote well: they carry the cost of the load, and a price that is too low fills their blocks.
 
@@ -328,15 +328,21 @@ max(22, ceil(B / 512) + price of each signature + 10)
 
 **Crediting the account cannot fail** (FP 4.2). Neither a vote nor a certificate check looks up the recipient's balance. If the account is missing, the block creates it at the credited address with the credited amount as its balance, sequence 0, no public key, no root authority, the guard off and all flags clear. For an existing account only the balance changes. No account reserve, account creation fee or recipient memo requirement applies to an exit.
 
-**Never more out than in** (proved: `conservation`, `never_more_out_than_in`). Start with the value of all coins at C. Add what deposits brought in, including storage payments. Subtract the credits from exits and recoveries by the root key and the fees burned by orders. What remains is the value of all unspent coins plus the storage fund (FP theorem 5.1).
+**Never more out than in** (proved: `conservation`, `never_more_out_than_in`). Start with the value of all coins when epoch 1 opens. Add what deposits brought in, including storage payments. Subtract the credits from exits and recoveries by the root key and the fees burned by orders. What remains is the value of all unspent coins plus the storage fund (FP theorem 5.1).
 
-*Why the credit fits:* At C the total of all native PFT in the ledger fits in a u64 (FPAY-33). Deposits, payments, exits and recoveries move value between accounts, coins and the fund (FPAY-3, 5, 31, 32). Burning fees reduces the sum. No balance can exceed it. An overflow in the block means the ledger is broken. It is never grounds for refusing the certificate.
+*Why the credit fits:* When epoch 1 opens, the total of all native PFT in the ledger fits in a u64 (FPAY-33). Deposits, payments, exits and recoveries move value between accounts, coins and the fund (FPAY-3, 5, 31, 32). Burning fees reduces the sum. No balance can exceed it. An overflow in the block means the ledger is broken. It is never grounds for refusing the certificate.
 
 ## 8. Start, and questions to validators
 
-**FPAY-33. Start.** Governance names a height C and the settings of epoch 1 (Appendix A) with its reference price. Before opening epoch 1 at C, each validator checks once that the total of all native PFT in the ledger is less than `2^64` atoms. If the sum is too large, it refuses to open the epoch. The fund already includes storage payments, so the validator does not add the coins' `p` fields again.
+**FPAY-33. Start.** Governance names a height C and the settings of epoch 1 (Appendix A) with its reference price. At C each validator checks that the committee and settings are sound and that the total of all native PFT in the ledger is less than `2^64` atoms. The fund already includes storage payments, so the validator does not add the coins' `p` fields again.
 
-Block C opens epoch 1 with the committee in force and with these settings, but without every signature kind whose retirement height is C or lower. The root of epoch 1 is computed from that. From C on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect. The ledger holds no coin of an issued asset at C. A decision that names C is invalid if the ledger holds such a coin at that moment, and from the block that records C on a deposit of such an asset is refused. Blocks before C replay under the rules of their time.
+If any check fails, epoch 1 does not open. Blocks go on. The decision lapses and governance must decide anew.
+
+If all checks pass, block C opens epoch 1 with the committee in force and these settings. It leaves out any signature kind whose retirement height is C or lower. The root of epoch 1 is computed from that. From then on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect.
+
+The ledger holds no coin of an issued asset at C. A decision that names C is invalid if the ledger holds such a coin at that moment, and from the block that records C on a deposit of such an asset is refused. Blocks before C replay under the rules of their time.
+
+Before Cobalt starts, a member's ID is the SHA3-256 digest of the validator's name in the ledger. Changing its block key leaves the ID unchanged. [COB-21](cobalt-v2.md#7-start) calls this the former ID and says how the committee chosen to start Cobalt gets its new IDs.
 
 **FPAY-34. What a validator answers.** Every validator answers these questions without a fee and without a change of its state. It answers from a finished copy of its state, so that no question holds up a block. An answer has at most 1,000,000 bytes and says where to go on. Whoever asks too often gets no answers for a while.
 
@@ -420,7 +426,7 @@ The Lean theorems are in [`formal/lean/fastpay-epoch`](https://github.com/postfi
 | FPAY-30 owner's key | SL 3.1 for the signature. The change is ours | none in this release | Base: `execution/src/owned_transfer_recovery.rs` · `certificate_owner_from_account` | none | `key_change_makes_no_second_certificate`, `replaced_key_is_dead`, `voted_key_counts` |
 | FPAY-31 deposit | FP 4.3 | `F/fastpay_smart_contract.rs` · `handle_funding_transaction` | Base: `execution/src/owned_transfer.rs` · `apply_owned_deposit`. Fee: `execution/src/fee_schedule_v1.rs` · `minimum_fee_v1` | `execution/src/fastlane_primary.rs` · `signed_owned_deposit_failure_matrix_never_mutates` | `conservation` |
 | FPAY-32 exit | FP 4.2, 4.3, 5.1, 5.2 | `F/fastpay_smart_contract.rs` · `handle_redeem_transaction` | Base: `execution/src/owned_transfer.rs` · `prepare_fastpay_unwrap`. New account: `LedgerState::ensure_account`, `Account::new` | none | `never_more_out_than_in` covers the totals only |
-| FPAY-33 start | ours | none | To build | none | `conservation` includes the starting coins. The u64 bound is outside the model |
+| FPAY-33 start | ours | none | To build | none | `conservation` includes the starting coins. The checks at C, a failed start and member IDs are outside the model |
 | FPAY-34 questions | FP 4.4, 5. SL lemma 10 | `F/authority.rs` · `handle_account_info_request`. `S/authority.rs` · `handle_transaction_info_request`, `handle_object_info_request`. Too many questions: `S/traffic_controller/mod.rs` · `TrafficController` | To build | none | none |
 <!-- fastpay-rules v2 end -->
 
@@ -475,7 +481,7 @@ Before the start, a shared test history has to run in the model and in Rust: two
 | **Result** `postfiat.fastpay.result.v2` | Order digest (48). Coins spent, in the order in which the order names them: count (u8), then ID (32), version (u64) and `give(p)` (u64) each. Coins created, in the order of the outputs: count (u8), then ID (32), version (u64), account (32), value (u64) and `p` (u64) each. Credited account (32) and amount (u64), zeros for a payment. Fee (u64) | `TransactionEffects` |
 | **Receipt** `postfiat.fastpay.receipt.v2` | Chain. Order digest (48). Epoch (u64). Committee root (48). Result digest (48) | `SignedTransactionEffects` |
 | **Deposit** `postfiat.fastpay.deposit.v2` | Chain. Account (32). Key number (u64). Sequence number of the account (u64). Amount (u64). Fee (u64). `p` (u64). Last height at which it may stand in a block (u64) | authors' `FundingTransaction` |
-| **Committee** `postfiat.fastpay.committee.v2`, its digest is the root | Chain. Epoch (u64). Members: count (u8), then member ID (32) and public key (2,592) each, sorted by member ID. Digest of the settings (48) | `Committee::authority_index` in `T/committee.rs` |
+| **Committee** `postfiat.fastpay.committee.v2`, its digest is the root | Chain. Epoch (u64). Members: count (u8), then member ID (32, FPAY-33 and COB-21) and public key for blocks (2,592) each, sorted by member ID. Digest of the settings (48) | `Committee::authority_index` in `T/committee.rs` |
 | **Settings** `postfiat.fastpay.settings.v2` | Storage price (u64). V (u32). Largest block in bytes (u32). Largest signature work of a block (u32). The numbers 25, 512, 16 and 128 of FPAY-4 and 22, 10, 10 and 128 of FPAY-31: smallest fee, new coin, ML-DSA-87, SLH-DSA (u32 each). The 512 holds for both. Accepted kinds of owner's signature: count (u8), then kind (u8: 1 ML-DSA-87, 2 SLH-DSA-SHAKE-256s) each, rising | `EpochStartConfiguration` |
 | **Ready** `postfiat.fastpay.ready.v2` | Chain. Next epoch (u64). Root of the next committee (48). Price quote (u64) | algorithm 5, `Ready` |
 | **End** `postfiat.fastpay.end.v2` | Chain. Epoch (u64). Committee root (48) | `EndOfPublish` |
