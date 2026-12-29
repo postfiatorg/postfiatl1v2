@@ -588,6 +588,7 @@ mod pftl_uniswap_export_receipt_tests {
     fn v1(net: &Net, order: &Order<'_>, prior_height: u64) -> io::Result<serde_json::Value> {
         pftl_uniswap_receipt_witness(PftlUniswapReceiptWitnessOptions {
             data_dir: net.dirs[0].clone(),
+            route_id: None,
             packet_hash: order.packet_hash(),
             prior_checkpoint_block_id: net.block(prior_height).header.block_hash,
         })
@@ -603,6 +604,7 @@ mod pftl_uniswap_export_receipt_tests {
     ) -> io::Result<ExportProofInput> {
         pftl_uniswap_export_proof_input(PftlUniswapExportProofInputOptions {
             data_dir: data_dir.to_path_buf(),
+            route_id: None,
             packet_hash,
             prior_checkpoint_block_id: net.block(prior_height).header.block_hash,
             base_route_config_digest: bytes_to_hex(&base),
@@ -834,6 +836,71 @@ mod pftl_uniswap_export_receipt_tests {
             )),
             "the export is already settled: source_refunded"
         );
+        // Two routes can hold the same packet hash. Whichever comes first in the
+        // ledger, and whichever is settled, the caller has to name one.
+        for settled_first in [true, false] {
+            let shared = net.root.join(format!("shared-{settled_first}"));
+            copy_dir(dir, &shared);
+            let store = NodeStore::new(&shared);
+            let mut ledger = store.read_ledger().expect("ledger");
+            let mut other = ledger.pftl_uniswap_route(ROUTE).expect("route").clone();
+            other.route_id = "another-route".to_string();
+            other
+                .export_packets
+                .get_mut(&first.packet_hash())
+                .expect("packet")
+                .status = PFTL_UNISWAP_EXPORT_STATUS_DESTINATION_CONSUMED.to_string();
+            let (at, listed) = if settled_first {
+                (0, "another-route, export-receipt-route")
+            } else {
+                (1, "export-receipt-route, another-route")
+            };
+            ledger.pftl_uniswap_routes.insert(at, other);
+            store.write_ledger(&ledger).expect("write ledger");
+            let prior_v1 = net.block(bought + 1).header.block_hash;
+            let prior_v2 = net.block(bought).header.block_hash;
+            let packed = |route_id: Option<&str>| {
+                let route_id = route_id.map(str::to_string);
+                (
+                    pftl_uniswap_receipt_witness(PftlUniswapReceiptWitnessOptions {
+                        data_dir: shared.clone(),
+                        route_id: route_id.clone(),
+                        packet_hash: first.packet_hash(),
+                        prior_checkpoint_block_id: prior_v1.clone(),
+                    })
+                    .map(|witness| serde_json::to_value(witness).expect("witness json"))
+                    .map_err(|error| error.to_string()),
+                    pftl_uniswap_export_proof_input(PftlUniswapExportProofInputOptions {
+                        data_dir: shared.clone(),
+                        route_id,
+                        packet_hash: first.packet_hash(),
+                        prior_checkpoint_block_id: prior_v2.clone(),
+                        base_route_config_digest: bytes_to_hex(&BASE_CONFIG),
+                    })
+                    .map(|input| json(&input))
+                    .map_err(|error| error.to_string()),
+                )
+            };
+            let refused_as = |error: &str| (Err(error.to_string()), Err(error.to_string()));
+            assert_eq!(
+                packed(None),
+                refused_as(&format!(
+                    "more than one route holds this export packet, name one with --route-id: {listed}"
+                ))
+            );
+            assert_eq!(
+                packed(Some(ROUTE)),
+                (Ok(first_v1.clone()), Ok(json(&first_v2)))
+            );
+            assert_eq!(
+                packed(Some("another-route")),
+                refused_as("the export is already settled: destination_consumed")
+            );
+            assert_eq!(
+                packed(Some("no-such-route")),
+                refused_as("PFTL-Uniswap export packet is unavailable")
+            );
+        }
         // A data directory without the early batches cannot replay.
         let pruned = net.root.join("pruned");
         copy_dir(dir, &pruned);

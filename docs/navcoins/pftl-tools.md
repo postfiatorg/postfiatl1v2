@@ -255,7 +255,9 @@ postfiat-node pftl-uniswap-export-proof-input --data-dir DATA_DIR \
   --prior-checkpoint PRIOR_BLOCK --target-block TARGET_BLOCK > checkpoint.json
 ```
 
-A receipt commits to the route as its export left it. When the route has changed since (another order, export or redemption, a new price epoch, a pause), the node replays its batch archive up to the export, which can take as long as `verify-blocks` up to that height. `pftl-uniswap-receipt-witness`, the V1 command, does the same. The replay needs an archive that starts at genesis, or at a history checkpoint below the export. Both commands refuse an export that was already minted or refunded.
+A receipt commits to the route as its export left it. When the route has changed since (another order, export or redemption, a new price epoch, a pause), the node replays its batch archive up to the export, which can take as long as `verify-blocks` up to that height. `pftl-uniswap-receipt-witness`, the V1 command, does the same. The replay needs an archive that starts at genesis, or at a history checkpoint below the export. Both commands refuse an export that the node's ledger already marks as consumed or refunded. They read only that ledger: a mint on Ethereum can still be waiting for its acknowledgement, and then the export looks pending here.
+
+Two routes can hold an export with the same packet hash. Both commands then stop and list the routes; pass `--route-id` to name one.
 
 Both export guests accept only committees that sign with ML-DSA-65 and have no validator profile. On a chain with a profile, such as the public testnet, both commands refuse.
 

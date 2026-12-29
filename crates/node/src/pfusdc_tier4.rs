@@ -17,6 +17,8 @@ pub struct PfUsdcCheckpointWitnessOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PftlUniswapReceiptWitnessOptions {
     pub data_dir: PathBuf,
+    /// Needed only when more than one route holds an export with this hash.
+    pub route_id: Option<String>,
     pub packet_hash: String,
     pub prior_checkpoint_block_id: String,
 }
@@ -24,6 +26,8 @@ pub struct PftlUniswapReceiptWitnessOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PftlUniswapExportProofInputOptions {
     pub data_dir: PathBuf,
+    /// Needed only when more than one route holds an export with this hash.
+    pub route_id: Option<String>,
     pub packet_hash: String,
     pub prior_checkpoint_block_id: String,
     /// The route's base configuration digest, before the multipliers. The chain
@@ -349,6 +353,7 @@ pub fn pftl_uniswap_export_proof_input(
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let mut witness = build_pftl_uniswap_receipt_witness(PftlUniswapReceiptWitnessOptions {
         data_dir: options.data_dir.clone(),
+        route_id: options.route_id,
         packet_hash: options.packet_hash,
         prior_checkpoint_block_id: options.prior_checkpoint_block_id,
     })?;
@@ -485,6 +490,40 @@ fn pftl_uniswap_route_at_export(
     }
 }
 
+/// The route that holds the export. A packet hash does not name its route, so
+/// two routes can hold the same one. Then the caller has to say which, whatever
+/// the state of either export.
+fn pftl_uniswap_route_with_export<'a>(
+    ledger: &'a LedgerState,
+    packet_hash: &str,
+    route_id: Option<&str>,
+) -> io::Result<&'a PftlUniswapConsensusRouteState> {
+    let holders = ledger
+        .pftl_uniswap_routes
+        .iter()
+        .filter(|route| route.export_packets.contains_key(packet_hash))
+        .filter(|route| route_id.is_none_or(|id| route.route_id == id))
+        .collect::<Vec<_>>();
+    match holders[..] {
+        [route] => Ok(route),
+        [] => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "PFTL-Uniswap export packet is unavailable",
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "more than one route holds this export packet, name one with --route-id: {}",
+                holders
+                    .iter()
+                    .map(|route| route.route_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
 fn build_pftl_uniswap_receipt_witness(
     options: PftlUniswapReceiptWitnessOptions,
 ) -> io::Result<PftlUniswapReceiptProofWitnessV1> {
@@ -505,17 +544,9 @@ fn build_pftl_uniswap_receipt_witness(
     let ledger = store.read_ledger()?;
     let blocks = store.read_blocks()?;
 
-    let stored_route = ledger
-        .pftl_uniswap_routes
-        .iter()
-        .find(|route| route.export_packets.contains_key(&options.packet_hash))
-        .cloned()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "PFTL-Uniswap export packet is unavailable",
-            )
-        })?;
+    let stored_route =
+        pftl_uniswap_route_with_export(&ledger, &options.packet_hash, options.route_id.as_deref())?
+            .clone();
     // A replayed route shows the packet as it left. The stored one says whether
     // it was minted or refunded since, and a settled export needs no new proof.
     let status = &stored_route.export_packets[&options.packet_hash].status;

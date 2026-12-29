@@ -2110,6 +2110,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                 flag_value(flags, "--prior-checkpoint").ok_or("missing --prior-checkpoint")?;
             let witness = pftl_uniswap_receipt_witness(PftlUniswapReceiptWitnessOptions {
                 data_dir: PathBuf::from(data_dir),
+                route_id: flag_value(flags, "--route-id").map(str::to_string),
                 packet_hash: packet_hash.to_string(),
                 prior_checkpoint_block_id: prior_checkpoint_block_id.to_string(),
             })
@@ -2133,6 +2134,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                 (Some(packet_hash), None) => {
                     pftl_uniswap_export_proof_input(PftlUniswapExportProofInputOptions {
                         data_dir,
+                        route_id: flag_value(flags, "--route-id").map(str::to_string),
                         packet_hash: packet_hash.to_string(),
                         prior_checkpoint_block_id,
                         base_route_config_digest: flag_value(flags, "--base-route-config")
