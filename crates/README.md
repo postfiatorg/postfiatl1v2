@@ -59,6 +59,6 @@ All 31 Rust workspace crates inherit the shared `[workspace.lints]` table from t
 
 These three directories under `crates/` are Solidity/Foundry projects and are not Cargo workspace members:
 
-- `crates/ethereum-contracts/` contains NAVCoin contracts, the A651 controller and [legacy vaults](../deployments/README.md#legacy-evm-vaults-and-a651).
+- `crates/ethereum-contracts/` contains NAVCoin contracts and [legacy vaults](../deployments/README.md#legacy-evm-vaults-and-a651). The deployed [A651 controller](../docs/navcoins/uniswap-pool.md#related-contracts) source is absent from this repository.
 - `crates/pft-token-contracts/` contains the PFT ERC-20 token and Base lock contracts.
 - `crates/arc-sp1-contracts/` tests the pinned SP1 verifier and gateway with Solidity 0.8.20.

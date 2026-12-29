@@ -112,7 +112,7 @@ The plan composes existing code rather than authorizing a replacement:
 - scripts/a666-pfusdc-reserve-demo.py already builds and verifies the narrow reserve, subscription, entitlement-release, fresh-NAV, route-advance, and redemption sequence.
 - scripts/test-a666-pfusdc-reserve-demo.py is the focused offline test for that driver.
 - scripts/a666-build-live-nav-mark-ops.py and scripts/a666-build-route-epoch-advance.py build the existing maintenance operations.
-- docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md and docs/specs/pfusdc-arc-tier4-spec-20260828.md define the proof-verified Arc bridge boundary.
+- The [Arc MVP testnet specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md) and [Arc Tier 4 specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-tier4-spec-20260828.md) define the proof-verified Arc bridge boundary.
 - python/postfiat_rpc/testnet_path.py remains the user-facing status source; it must continue to report Z3 as OPEN until the final operator decision.
 
 The current demo driver hardcodes the Ethereum route ID and production identities. *2026-10-07:* no longer; since `90fbc5da` (G3) it requires explicit route and source identities.
