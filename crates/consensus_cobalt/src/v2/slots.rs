@@ -477,6 +477,10 @@ impl<'a> SlotsEngine<'a> {
         self.state.ratified.len() as u64 + 1
     }
 
+    pub fn used_through(&self) -> u64 {
+        self.state.used_through
+    }
+
     pub fn pending(&self) -> &BTreeSet<Pair> {
         &self.state.pending
     }

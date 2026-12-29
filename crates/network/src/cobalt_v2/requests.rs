@@ -81,14 +81,23 @@ impl Requests {
         self.portion.as_ref().map(|(p, _)| p.request().clone())
     }
 
+    pub fn note_peer_activity(&mut self, now: Instant) {
+        if let Some((_, last)) = &mut self.portion {
+            *last = now;
+        }
+        // The last byte of a portion starts a fresh window for every single.
+        for (_, last) in &mut self.singles {
+            *last = now;
+        }
+    }
+
     pub fn expired(&self, now: Instant, timeout: Duration) -> bool {
+        if let Some((_, last)) = &self.portion {
+            return now.duration_since(*last) >= timeout;
+        }
         self.singles
             .front()
-            .is_some_and(|(_, sent_at)| now.duration_since(*sent_at) >= timeout)
-            || self
-                .portion
-                .as_ref()
-                .is_some_and(|(_, last)| now.duration_since(*last) >= timeout)
+            .is_some_and(|(_, last)| now.duration_since(*last) >= timeout)
     }
 
     pub fn queue(
@@ -157,7 +166,6 @@ impl Requests {
         peer: ValidatorId,
         peer_key: &PublicKey,
         keys: &BTreeMap<ValidatorId, Box<PublicKey>>,
-        now: Instant,
     ) -> io::Result<Reply> {
         let code = kind(frame, &local.chain);
         if code == Some(31)
@@ -166,9 +174,7 @@ impl Requests {
                 .as_ref()
                 .is_some_and(|(p, _)| !p.awaiting_header())
         {
-            let (open, last) = self.portion.as_mut().ok_or(ErrorKind::InvalidData)?;
-            // Only progress on this portion extends its deadline.
-            *last = now;
+            let (open, _) = self.portion.as_mut().ok_or(ErrorKind::InvalidData)?;
             // Authenticate the original envelope here. The agreement engine
             // applies its own coin group checks before using a point.
             open.receive(

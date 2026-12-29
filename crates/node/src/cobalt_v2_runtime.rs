@@ -294,6 +294,7 @@ pub type CommitHook<'a> = Box<dyn FnMut(&CobaltV2Snapshot, &[Outbound]) + 'a>;
 
 struct Peer {
     id: ValidatorId,
+    resuming: bool,
     // Requests still owed, and completed attempts (including DONT-HAVE)
     // to skip until the next retry interval.
     open: BTreeSet<SingleTarget>,
@@ -316,6 +317,7 @@ pub struct CobaltV2Node<'a> {
     key_count: usize,
     check: CheckCoinKey<'a>,
     chain: Vec<u8>,
+    genesis_first_time: u64,
     max_clock_jump_ms: u64,
     confirmed_clock_until: u64,
     pending_tick_target: Option<u64>,
@@ -366,6 +368,7 @@ impl<'a> CobaltV2Node<'a> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let chain = config.view.chain.encode();
+        let genesis_first_time = config.genesis.first_time;
         let (store, mut engine, sends, loaded_keys) = if fresh {
             let engine = SlotsEngine::new(
                 config.view,
@@ -418,6 +421,7 @@ impl<'a> CobaltV2Node<'a> {
             store,
             check,
             chain,
+            genesis_first_time,
             max_clock_jump_ms: config.max_clock_jump_ms,
             confirmed_clock_until: 0,
             pending_tick_target: None,
@@ -438,7 +442,10 @@ impl<'a> CobaltV2Node<'a> {
             traffic: Traffic::default(),
             after_commit_before_send: None,
         };
-        if fresh || !sends.is_empty() || node.engine.known_keys().len() != loaded_keys {
+        if fresh
+            || sends.iter().any(|s| s.recipient.is_none())
+            || node.engine.known_keys().len() != loaded_keys
+        {
             node.commit(sends, 0)?;
         } else {
             let keys = node.engine.known_keys();
@@ -539,10 +546,11 @@ impl<'a> CobaltV2Node<'a> {
     }
     pub fn tick(&mut self, now_ms: u64) -> io::Result<()> {
         self.running()?;
-        if self
+        let last = self
             .engine
             .last_own_check_time()
-            .is_some_and(|last| now_ms > last.saturating_add(self.max_clock_jump_ms))
+            .unwrap_or(self.genesis_first_time);
+        if now_ms > last.saturating_add(self.max_clock_jump_ms)
             && now_ms > self.confirmed_clock_until
         {
             return Err(io::Error::new(
@@ -599,6 +607,7 @@ impl<'a> CobaltV2Node<'a> {
             || proposed.number <= current.number
             || proposed.first_slot <= current.first_slot
             || proposed.first_slot <= self.engine.lowest_unratified_slot()
+            || proposed.first_slot <= self.engine.used_through()
         {
             return Err(invalid(Error::InvalidView));
         }
@@ -664,8 +673,9 @@ impl<'a> CobaltV2Node<'a> {
     }
 
     fn refresh_members(&mut self) {
-        self.transport
-            .set_view_members(self.engine.active_view_members());
+        let members = self.engine.active_view_members();
+        self.transport.set_view_members(members.clone());
+        self.retain_cursors(members);
         self.retain_connected();
         self.missing_keys.extend(self.engine.missing_view_keys());
     }
@@ -726,7 +736,20 @@ impl<'a> CobaltV2Node<'a> {
         let before = self.peers.len();
         self.peers
             .retain(|&addr, peer| self.transport.peer_id(addr) == Some(peer.id.0));
-        self.traffic.disconnects += (before - self.peers.len()) as u64;
+        if self.peers.len() != before {
+            self.traffic.disconnects += (before - self.peers.len()) as u64;
+            self.retain_cursors(self.engine.active_view_members());
+        }
+    }
+
+    fn retain_cursors(&mut self, mut members: BTreeSet<ValidatorId>) {
+        members.extend(
+            self.transport
+                .peers()
+                .filter_map(|a| self.transport.peer_id(a).map(ValidatorId)),
+        );
+        self.interrupted_portions
+            .retain(|id, _| members.contains(id));
     }
 
     // A cursor belongs to a validator, not its last socket. Install the
@@ -749,8 +772,6 @@ impl<'a> CobaltV2Node<'a> {
                     fresh = Some(self.engine.get_messages_request().map_err(invalid)?);
                 }
                 entry.insert(fresh.as_ref().unwrap().clone());
-            } else {
-                self.traffic.resumed_portions += 1;
             }
             self.send_cursor(addr)?;
         }
@@ -761,14 +782,18 @@ impl<'a> CobaltV2Node<'a> {
         if self.transport.has_open_portion(addr) {
             return Ok(());
         }
-        if let Some(frame) = self.interrupted_portions.get(&self.peers[&addr].id) {
-            enqueue(
+        let peer = self.peers.get_mut(&addr).unwrap();
+        if let Some(frame) = self.interrupted_portions.get(&peer.id) {
+            if enqueue(
                 &mut self.transport,
                 &mut self.traffic,
                 addr,
                 frame,
                 self.chain.len(),
-            )?;
+            )? && std::mem::take(&mut peer.resuming)
+            {
+                self.traffic.resumed_portions += 1;
+            }
         }
         Ok(())
     }
@@ -800,6 +825,13 @@ impl<'a> CobaltV2Node<'a> {
         }
         let mut targets = BTreeSet::new();
         if let Some(change) = &self.pending_view {
+            // A relay outside both lists also needs a directory key for
+            // its outer VIEW signature. Any eligible peer can supply it.
+            for peer in self.peers.values() {
+                if !self.engine.known_keys().contains_key(&peer.id) {
+                    targets.insert(SingleTarget::Key(peer.id.0));
+                }
+            }
             for &id in &change.frontier {
                 if !self.engine.known_keys().contains_key(&id) {
                     targets.insert(SingleTarget::Key(id.0));
@@ -812,19 +844,23 @@ impl<'a> CobaltV2Node<'a> {
         if targets.is_empty() {
             return Ok(());
         }
-        for addr in self.peers.keys().copied().collect::<Vec<_>>() {
-            let signer = self.peers[&addr].id;
-            if self.pending_view.is_some() && !self.engine.known_keys().contains_key(&signer) {
-                // Even a relay outside both lists must first supply a
-                // directory key for its outer VIEW signature.
-                self.single(addr, SingleTarget::Key(signer.0))?;
-            }
+        let mut peers: Vec<_> = self
+            .peers
+            .keys()
+            .map(|&a| (self.transport.has_open_portion(a), a))
+            .collect();
+        peers.sort_unstable();
+        let mut on_idle = BTreeSet::new();
+        for (busy, addr) in peers {
             for &target in &targets {
                 let peer = &self.peers[&addr];
                 if peer.open.len() >= MAX_OPEN_SINGLES {
                     break;
                 }
-                if peer.open.contains(&target) || peer.answered.contains(&target) {
+                if (busy && on_idle.contains(&target))
+                    || peer.open.contains(&target)
+                    || peer.answered.contains(&target)
+                {
                     continue;
                 }
                 // We need the envelope signer's key as well as the owner key.
@@ -836,6 +872,9 @@ impl<'a> CobaltV2Node<'a> {
                 if !self.single(addr, target)? {
                     break;
                 }
+            }
+            if !busy {
+                on_idle.extend(self.peers[&addr].open.iter().copied());
             }
         }
         Ok(())
@@ -852,7 +891,7 @@ impl<'a> CobaltV2Node<'a> {
             return Ok(());
         }
         // Rotate past unanswered texts so an unavailable prefix cannot
-        // starve the rest of the queue. Prefer direct mentioners to relays.
+        // starve the rest of the queue. Prefer idle peers, then direct mentioners.
         let after = self.last_text;
         for (&digest, sources) in needed
             .iter()
@@ -873,10 +912,16 @@ impl<'a> CobaltV2Node<'a> {
                     self.engine.known_keys().contains_key(&p.id)
                         && self.engine.trusts_in_any_view(p.id)
                 })
-                .map(|(&addr, p)| (!sources.contains(&p.id), addr))
+                .map(|(&addr, p)| {
+                    (
+                        self.transport.has_open_portion(addr),
+                        !sources.contains(&p.id),
+                        addr,
+                    )
+                })
                 .collect();
             candidates.sort();
-            for (_, addr) in candidates {
+            for (_, _, addr) in candidates {
                 if self.single(addr, target)? {
                     self.in_flight_texts.insert(digest, addr);
                     self.last_text = Some(digest);
@@ -923,8 +968,10 @@ impl<'a> CobaltV2Node<'a> {
         let mut new = Vec::new();
         for addr in self.transport.peers() {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.peers.entry(addr) {
+                let id = ValidatorId(self.transport.peer_id(addr).unwrap());
                 entry.insert(Peer {
-                    id: ValidatorId(self.transport.peer_id(addr).unwrap()),
+                    id,
+                    resuming: self.interrupted_portions.contains_key(&id),
                     open: BTreeSet::new(),
                     answered: BTreeSet::new(),
                     answers: VecDeque::new(),
@@ -1105,7 +1152,8 @@ impl<'a> CobaltV2Node<'a> {
             return self.ignored();
         }
         let keys = self.engine.known_keys();
-        if code != 27 && !keys.contains_key(&sender) {
+        // The transport matched DONT-HAVE and verified it with the session peer's key.
+        if !matches!(code, 25 | 27) && !keys.contains_key(&sender) {
             if self.engine.trusts_in_any_view(sender) {
                 self.missing_keys.insert(sender);
             }
@@ -1482,18 +1530,49 @@ mod tests {
         .unwrap();
         let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         // Leave the first peer's GET-KEY unanswered across the next dial.
-        for remote in [signer(2), signer(3)] {
+        for i in [2, 3] {
+            let remote = signer(i);
             let (mut client, first) = peer(&mut node, &remote);
             let second = next_request(&mut node, &mut client);
-            let decode = |request: ReceivedFrame| {
+            let decode = |request: &ReceivedFrame| {
                 Message::decode(&request.frame, Some(&owner.public_key), &check)
                     .unwrap()
                     .body
             };
-            assert_eq!(decode(second), MessageBody::GetKey(missing));
+            assert_eq!(decode(&second), MessageBody::GetKey(missing));
             assert!(
-                matches!(decode(first), MessageBody::GetMessages { senders, .. } if senders.is_empty())
+                matches!(decode(&first), MessageBody::GetMessages { senders, .. } if senders.is_empty())
             );
+            assert_eq!(node.interrupted_portions.len(), 1);
+            if i == 3 {
+                use postfiat_consensus_cobalt::v2::wire::DontHaveRequest;
+                assert!(!node.engine.known_keys().contains_key(&id(&remote)));
+                let answer = MessageBody::DontHave(DontHaveRequest::GetKey(missing));
+                client
+                    .try_send_answer(&second, &encoded(&remote, 0, answer))
+                    .unwrap();
+                drive_until(|| {
+                    client.poll().unwrap();
+                    node.poll().unwrap();
+                    node.traffic.received.contains_key(&25)
+                });
+                assert_eq!(node.traffic.unsolicited, 0);
+                let addr = client.local_addr().unwrap();
+                let empty = portion_header(&owner, &remote, &first, 0, 0);
+                client.try_send_answer(&first, &empty).unwrap();
+                drive_until(|| {
+                    client.poll().unwrap();
+                    node.poll().unwrap();
+                    !node.transport.has_open_portion(addr)
+                });
+                // Hold the only queue entry through two attempts to sync.
+                assert!(node.single(addr, SingleTarget::Key(id(&remote).0)).unwrap());
+                let before = node.traffic.backpressure;
+                node.sync(&[addr]).unwrap();
+                node.sync(&[addr]).unwrap();
+                assert_eq!(node.traffic.backpressure, before + 2);
+                assert_eq!(node.traffic.resumed_portions, 0);
+            }
         }
     }
 
@@ -1767,8 +1846,12 @@ mod tests {
             Err(Error::InconsistentLog)
         );
 
-        let node = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let mut node = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
         assert_eq!(node.engine().stored_state(), state);
+        let proposed =
+            TrustView::new(chain, id0, 2, 9, make_cfg().view.subsets().to_vec()).unwrap();
+        assert!(node.prepare_view_change(proposed).is_err());
+        assert!(node.pending_view.is_none());
     }
 
     #[test]
@@ -2026,8 +2109,13 @@ mod tests {
         let owner = signer(1);
         let mut node =
             CobaltV2Node::create_new(dir.path(), config(&owner), &owner, &check).unwrap();
-        node.tick(2 * STEP).unwrap();
         let jump = 3 * STEP + DEFAULT_MAX_CLOCK_JUMP_MS;
+        assert_eq!(
+            node.tick(jump).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(node.engine.last_own_check_time(), None);
+        node.tick(2 * STEP).unwrap();
         assert_eq!(
             node.tick(jump).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
@@ -2126,6 +2214,177 @@ mod tests {
         }
     }
 
+    fn portion_header(
+        owner: &SignatureKeyPair,
+        remote: &SignatureKeyPair,
+        request: &ReceivedFrame,
+        count: u32,
+        more: u8,
+    ) -> Vec<u8> {
+        let msg = Message::decode(&request.frame, Some(&owner.public_key), &check).unwrap();
+        encoded(
+            remote,
+            0,
+            MessageBody::Portion {
+                request_digest: msg.digest().unwrap(),
+                count,
+                more,
+            },
+        )
+    }
+
+    #[test]
+    fn idle_relay_gets_key_view_and_text_ahead_of_busy_source() {
+        use MessageBody::*;
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, a, b) = (signer(1), signer(2), signer(4));
+        let mut cfg = remote_config(&owner, &a);
+        cfg.known_keys
+            .push(b.public_key.as_slice().try_into().unwrap());
+        let singleton = |who| EssentialSubset::new(vec![who], 0, 1).unwrap();
+        cfg.view = TrustView::new(
+            cfg.view.chain,
+            id(&owner),
+            1,
+            1,
+            vec![singleton(id(&a)), singleton(id(&b))],
+        )
+        .unwrap();
+        let missing = id(&signer(5));
+        let proposed = TrustView::new(
+            cfg.view.chain.clone(),
+            id(&owner),
+            2,
+            2,
+            vec![singleton(missing)],
+        )
+        .unwrap();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let (mut busy, first) = peer(&mut node, &a);
+        let (mut idle, second) = peer(&mut node, &b);
+        let empty = portion_header(&owner, &b, &second, 0, 0);
+        idle.try_send_answer(&second, &empty).unwrap();
+        drive_until(|| {
+            idle.poll().unwrap();
+            node.poll().unwrap();
+            !node.transport.has_open_portion(idle.local_addr().unwrap())
+        });
+        node.prepare_view_change(proposed).unwrap();
+        let digest = Digest([8; 48]);
+        busy.try_send(
+            first.addr,
+            &encoded(
+                &a,
+                0,
+                Check {
+                    time: 2 * STEP,
+                    pairs: vec![(1, digest)],
+                },
+            ),
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        drive_until(|| {
+            node.poll().unwrap();
+            for event in busy.poll().unwrap() {
+                assert!(!matches!(
+                    kind(&event.frame, node.chain.len()),
+                    20 | 22 | 26
+                ));
+            }
+            for event in idle.poll().unwrap() {
+                let msg = Message::decode(&event.frame, Some(&owner.public_key), &check).unwrap();
+                seen.push(msg.body);
+            }
+            seen.contains(&GetKey(missing))
+                && seen.contains(&GetView(id(&a)))
+                && seen.contains(&GetAmendment(digest))
+        });
+        let addr = busy.local_addr().unwrap();
+        assert!(node.transport.has_open_portion(addr));
+        assert!(node.peers[&addr].open.is_empty());
+    }
+
+    #[test]
+    fn only_peer_answers_single_after_an_eleven_second_portion() {
+        use MessageBody::*;
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, remote, other) = (signer(1), signer(2), signer(4));
+        let mut cfg = remote_config(&owner, &remote);
+        cfg.sync_interval = Duration::from_secs(60);
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let (mut client, first) = peer(&mut node, &remote);
+        let header = portion_header(&owner, &remote, &first, 1, 0);
+        node.missing_keys.insert(id(&other));
+        let single = next_request(&mut node, &mut client);
+        assert_eq!(
+            Message::decode(&single.frame, None, &check).unwrap().body,
+            GetKey(id(&other))
+        );
+        let addr = client.local_addr().unwrap();
+        let vote = encoded(
+            &remote,
+            1,
+            BinaryFinish {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+        );
+        for (frame, code) in [(header, 31), (vote, 12)] {
+            std::thread::sleep(Duration::from_millis(5_500));
+            node.poll().unwrap();
+            assert!(node.transport.has_open_portion(addr));
+            client.try_send_answer(&first, &frame).unwrap();
+            drive_until(|| {
+                client.poll().unwrap();
+                node.poll().unwrap();
+                node.traffic.received.contains_key(&code)
+            });
+        }
+        assert!(!node.transport.has_open_portion(addr));
+        let answer = Key(Box::new(other.public_key.as_slice().try_into().unwrap()));
+        client
+            .try_send_answer(&single, &encoded(&remote, 0, answer))
+            .unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.engine.known_keys().contains_key(&id(&other))
+        });
+        assert_eq!(node.traffic.disconnects, 0);
+    }
+
+    #[test]
+    fn directed_text_retry_on_reopen_keeps_the_existing_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, remote) = (signer(1), signer(2));
+        let cfg = || remote_config(&owner, &remote);
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg(), &owner, &check).unwrap();
+        let vote = encoded(
+            &remote,
+            1,
+            MessageBody::ValueInit {
+                round: 1,
+                value: Value {
+                    time: 2 * STEP,
+                    amendment_digest: Digest([4; 48]),
+                },
+            },
+        );
+        node.change(|e| e.receive(&vote)).unwrap();
+        drop(node);
+        let path = dir.path().join("cobalt-v2.snapshot");
+        let epoch = std::time::SystemTime::UNIX_EPOCH;
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(epoch)
+            .unwrap();
+        let mut node = CobaltV2Node::open_existing(dir.path(), cfg(), &owner, &check).unwrap();
+        assert!(!node.engine.retry_amendment_requests().unwrap().is_empty());
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), epoch);
+    }
+
     #[test]
     fn slot_mark_is_repeated_byte_for_byte_before_keys_on_reconnect() {
         let dir = tempfile::tempdir().unwrap();
@@ -2143,18 +2402,7 @@ mod tests {
                 bit: true,
             },
         );
-        let header = |req: &ReceivedFrame| {
-            let m = Message::decode(&req.frame, Some(&owner.public_key), &check).unwrap();
-            encoded(
-                &remote,
-                0,
-                MessageBody::Portion {
-                    request_digest: m.digest().unwrap(),
-                    count: 1,
-                    more: 1,
-                },
-            )
-        };
+        let header = |req: &ReceivedFrame| portion_header(&owner, &remote, req, 1, 1);
         client.try_send_answer(&first, &header(&first)).unwrap();
         client
             .try_send_answer(&first, &vote.encode(Some(&remote)).unwrap())
@@ -2179,6 +2427,7 @@ mod tests {
         node.missing_keys.insert(ValidatorId([42; 32]));
         let (_new, request) = peer(&mut node, &remote);
         assert_eq!(request.frame, second.frame);
+        assert_eq!(node.traffic.resumed_portions, 1);
     }
 
     #[test]
@@ -2361,6 +2610,7 @@ mod tests {
         assert_eq!(node.peers().count(), 1);
         node.prune_finalized().unwrap();
         assert_eq!(node.peers().count(), 0);
+        assert!(node.interrupted_portions.is_empty());
         assert!(node.engine.trusts_in_any_view(id(&remote)));
         assert!(!node.engine.active_view_members().contains(&id(&remote)));
         assert!(node.engine.missing_amendment_requests().is_empty());

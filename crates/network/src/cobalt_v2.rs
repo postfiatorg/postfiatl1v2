@@ -339,22 +339,24 @@ impl Peer {
     }
 
     fn read_once(&mut self, now: Instant, buf: &mut [u8; QUANTUM]) -> io::Result<Option<Vec<u8>>> {
-        if let Some(frame) = self.first.take() {
-            return Ok(Some(frame));
-        }
         let before = self.incoming.len();
-        let frame = self.incoming.read_with_limit(
-            &mut self.stream,
-            &mut self.session,
-            buf,
-            COBALT_V2_MAX_FRAME_BYTES,
-        )?;
-        if frame.is_some() {
+        let frame = match self.first.take() {
+            Some(frame) => Some(frame),
+            None => self.incoming.read_with_limit(
+                &mut self.stream,
+                &mut self.session,
+                buf,
+                COBALT_V2_MAX_FRAME_BYTES,
+            )?,
+        };
+        if frame.is_some() || before != self.incoming.len() {
             self.last_read = now;
-            self.frame_started = None;
-        } else if before != self.incoming.len() {
-            self.frame_started.get_or_insert(now);
-            self.last_read = now;
+            self.requests.note_peer_activity(now);
+            if frame.is_some() {
+                self.frame_started = None;
+            } else {
+                self.frame_started.get_or_insert(now);
+            }
         }
         Ok(frame)
     }
@@ -620,7 +622,7 @@ impl<'a> CobaltV2Transport<'a> {
             if h.expired(now, self.config.handshake_timeout) {
                 return false;
             }
-            match h.advance(&self.local, &mut self.scratch) {
+            match h.advance(&self.local, &mut self.scratch, now) {
                 Ok(Some(peer)) => ready.push((addr, peer)),
                 Ok(None) => {}
                 Err(_) => return false,
@@ -868,7 +870,8 @@ impl<'a> CobaltV2Transport<'a> {
         let mut received = Vec::new();
         let mut disconnected = Vec::new();
         for (&addr, p) in &mut self.peers {
-            let read_limit = if p.incoming.len() > 0 {
+            let in_frame = p.incoming.len() > 0;
+            let read_limit = if in_frame {
                 self.config.timeout
             } else {
                 self.config.idle_timeout
@@ -887,7 +890,8 @@ impl<'a> CobaltV2Transport<'a> {
                     .map_or(0, |q| q.wire.len().saturating_sub(PREFIX + TAG_BYTES));
                 now.duration_since(started) >= frame_total_timeout(self.config.timeout, declared)
             });
-            if p.requests.expired(now, self.config.timeout)
+            // COB-5 (1) governs a partial frame, including a requested one.
+            if (!in_frame && p.requests.expired(now, self.config.timeout))
                 || now.duration_since(p.last_read) >= read_limit
                 || read_total_expired
                 || write_total_expired
@@ -912,7 +916,7 @@ impl<'a> CobaltV2Transport<'a> {
                         p.first_received.get_or_insert(now);
                         let Ok(reply) =
                             p.requests
-                                .consume(&frame, &self.local, p.id, &p.key, &self.keys, now)
+                                .consume(&frame, &self.local, p.id, &p.key, &self.keys)
                         else {
                             disconnected.push(addr);
                             break;

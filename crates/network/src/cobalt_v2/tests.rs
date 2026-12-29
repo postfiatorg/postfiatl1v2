@@ -520,15 +520,16 @@ fn get_messages(i: usize) -> Message {
     )
 }
 fn portion(i: usize, request: &Message, count: u32) -> Vec<u8> {
-    message(
-        i,
-        0,
-        MessageBody::Portion {
+    Message {
+        chain: request.chain.clone(),
+        sender: Id(id(i)),
+        slot: 0,
+        body: MessageBody::Portion {
             request_digest: request.digest().unwrap(),
             count,
             more: 0,
         },
-    )
+    }
     .encode(Some(key(i)))
     .unwrap()
 }
@@ -1085,6 +1086,53 @@ fn invalid_confirmations_never_displace_a_member() {
 }
 
 #[test]
+fn large_confirmation_has_both_idle_and_total_deadlines() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    let remote = a.connect(b.local_addr().unwrap()).unwrap();
+    let start = Instant::now();
+    until(|| {
+        b.poll_at(start).unwrap();
+        a.poll_at(start).unwrap();
+        a.peer_id(remote).is_some()
+    });
+    let mut request = get_messages(0);
+    let MessageBody::GetMessages { senders, .. } = &mut request.body else {
+        unreachable!()
+    };
+    *senders = (0..4000u32)
+        .map(|i| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&i.to_be_bytes());
+            Id(bytes)
+        })
+        .collect();
+    let frame = request.encode(Some(key(0))).unwrap();
+    let peer = a.peers.get_mut(&remote).unwrap();
+    let wire = peer.session.seal(&frame).unwrap();
+    let timeout = b.config.handshake_timeout;
+    let at = |s| start + Duration::from_secs(s);
+    peer.stream.write_all(&wire[..PREFIX + 1]).unwrap();
+    until(|| {
+        b.poll_at(at(2)).unwrap();
+        !b.pending.values().next().unwrap().expired(at(11), timeout)
+    });
+    assert!(b.pending.values().next().unwrap().expired(at(12), timeout));
+    peer.stream
+        .write_all(&wire[PREFIX + 1..PREFIX + 2])
+        .unwrap();
+    until(|| {
+        b.poll_at(at(8)).unwrap();
+        !b.pending.values().next().unwrap().expired(at(12), timeout)
+    });
+    // Just over 128 KiB declared, hence a 13s total deadline even with progress.
+    assert!(b.pending.values().next().unwrap().expired(at(13), timeout));
+    peer.stream.write_all(&wire[PREFIX + 2..]).unwrap();
+    until(|| b.poll_at(at(11)).unwrap().iter().any(|e| e.frame == frame));
+    assert!(b.pending.is_empty());
+}
+
+#[test]
 fn quiet_connection_expires_at_45_seconds() {
     let mut a = server(0, TransportConfig::default());
     let mut b = server(1, TransportConfig::default());
@@ -1510,7 +1558,7 @@ fn answer_confirmation(
 }
 
 #[test]
-fn unanswered_requests_expire_even_with_unrelated_traffic() {
+fn silent_requests_expire_at_ten_seconds() {
     for body in [
         MessageBody::GetView(Id(id(0))),
         MessageBody::GetAmendment(Digest([3; 48])),
@@ -1526,15 +1574,90 @@ fn unanswered_requests_expire_even_with_unrelated_traffic() {
         let sent = Instant::now();
         a.poll_at(sent).unwrap();
         until(|| b.poll().unwrap().iter().any(|e| e.frame == frame));
-        b.try_send(other, &vote(1, 1)).unwrap();
-        let early = sent + Duration::from_millis(9_999);
-        until(|| {
-            b.poll().unwrap();
-            !a.poll_at(early).unwrap().is_empty()
-        });
-        assert_eq!(a.peer_id(remote), Some(id(1)));
-        a.poll_at(sent + Duration::from_secs(10)).unwrap();
-        assert_eq!(a.peer_id(remote), None);
+        assert_idle_deadline(&mut a, remote, sent);
+    }
+}
+
+fn assert_idle_deadline(a: &mut CobaltV2Transport<'_>, addr: SocketAddr, last: Instant) {
+    a.poll_at(last + Duration::from_millis(9_999)).unwrap();
+    assert_eq!(a.peer_id(addr), Some(id(1)));
+    a.poll_at(last + Duration::from_secs(10)).unwrap();
+    assert_eq!(a.peer_id(addr), None);
+}
+
+fn deliver_at(
+    a: &mut CobaltV2Transport<'_>,
+    b: &mut CobaltV2Transport<'_>,
+    addr: SocketAddr,
+    frame: &[u8],
+    now: Instant,
+) -> ReceivedFrame {
+    b.try_send(addr, frame).unwrap();
+    let mut got = None;
+    until(|| {
+        b.poll().unwrap();
+        got = a.poll_at(now).unwrap().pop();
+        got.is_some()
+    });
+    let got = got.unwrap();
+    assert_eq!(got.frame, frame);
+    got
+}
+
+#[test]
+fn peer_activity_restarts_singles_and_a_stalled_portion_expires_between_frames() {
+    for behind_portion in [false, true] {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        // The confirmation itself is an unanswered GET-KEY.
+        let (remote, other) = connect(&mut a, &mut b);
+        let sent = Instant::now();
+        let frame = if behind_portion {
+            let request = get_messages(0);
+            a.try_send(remote, &request.encode(Some(key(0))).unwrap())
+                .unwrap();
+            a.poll_at(sent).unwrap();
+            portion(1, &request, 1)
+        } else {
+            vote(1, 1)
+        };
+        let last = sent + Duration::from_secs(9);
+        deliver_at(&mut a, &mut b, other, &frame, last);
+        assert_idle_deadline(&mut a, remote, last);
+    }
+}
+
+#[test]
+fn single_behind_fifteen_second_portion_gets_ten_seconds_after_completion() {
+    for answer in [false, true] {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let (remote, other) = connect(&mut a, &mut b);
+        answer_confirmation(&mut a, &mut b, other);
+        let request = get_messages(0);
+        a.try_send(remote, &request.encode(Some(key(0))).unwrap())
+            .unwrap();
+        a.try_send(remote, &confirmation(&a)).unwrap();
+        let start = Instant::now();
+        a.poll_at(start).unwrap();
+        a.poll_at(start).unwrap();
+        let at = |s| start + Duration::from_secs(s);
+        deliver_at(&mut a, &mut b, other, &portion(1, &request, 1), at(7));
+        a.poll_at(at(10)).unwrap();
+        assert!(a.has_open_portion(remote));
+        assert!(deliver_at(&mut a, &mut b, other, &vote(1, 1), at(15)).portion_complete);
+        if answer {
+            let body = MessageBody::Key(Box::new(key(0).public_key.as_slice().try_into().unwrap()));
+            let reply = message(1, 0, body).encode(None).unwrap();
+            assert_eq!(
+                deliver_at(&mut a, &mut b, other, &reply, at(24)).answered,
+                Some(SingleTarget::Key(id(0)))
+            );
+            a.poll_at(at(35)).unwrap();
+            assert_eq!(a.peer_id(remote), Some(id(1)));
+        } else {
+            assert_idle_deadline(&mut a, remote, at(15));
+        }
     }
 }
 
@@ -1570,12 +1693,47 @@ fn frame_total_timeout_allows_large_slow_frame_and_drops_trickle_past_budget() {
         Duration::from_secs(10 + 1024)
     );
 
-    // 1. A 131,072-byte frame taking 11.5s (> 10s, <= 12s budget) completes.
-    let mut a = server(0, TransportConfig::default());
-    let mut b = server(1, TransportConfig::default());
+    // Seven chain ID bytes and 2,256 ordered values give exactly 128 KiB.
+    use postfiat_consensus_cobalt::v2::{slots::CHECK_INTERVAL_MS, wire::Value};
+    let chain = Chain::new("portion", [0; 48], 2).unwrap();
+    let bind = |i| {
+        CobaltV2Transport::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            TransportConfig::default(),
+            chain.encode(),
+            key(i),
+            BTreeSet::<ValidatorId>::new(),
+        )
+        .unwrap()
+    };
+    let mut a = bind(0);
+    let mut b = bind(1);
     let (remote, other) = connect(&mut a, &mut b);
-    answer_confirmation(&mut a, &mut b, other);
-    let large = frame(&vec![0x5a; 131_072]);
+    let request = Message {
+        chain: chain.clone(),
+        ..get_messages(1)
+    };
+    b.try_send(other, &request.encode(Some(key(1))).unwrap())
+        .unwrap();
+    until(|| {
+        b.poll().unwrap();
+        !a.poll().unwrap().is_empty()
+    });
+    let header = portion(0, &request, 1);
+    assert!(!deliver_at(&mut b, &mut a, remote, &header, Instant::now()).portion_complete);
+    let values = (1..=2256)
+        .map(|i| Value {
+            amendment_digest: Digest([1; 48]),
+            time: i * CHECK_INTERVAL_MS,
+        })
+        .collect();
+    let large = Message {
+        chain,
+        ..message(0, 1, MessageBody::ValueCont { round: 0, values })
+    }
+    .encode(Some(key(0)))
+    .unwrap();
+    assert_eq!(large.len() - PREFIX, 131_072);
     let sealed = a
         .peers
         .get_mut(&remote)
@@ -1623,11 +1781,14 @@ fn frame_total_timeout_allows_large_slow_frame_and_drops_trickle_past_budget() {
     let mut got = None;
     until(|| {
         for e in b.poll_at(finish).unwrap() {
+            assert!(e.requested && e.portion_complete && e.next_request.is_none());
             got = Some(e.frame);
         }
         got.is_some()
     });
     assert_eq!(got.unwrap(), large);
+    assert!(!b.has_open_portion(other));
+    assert_eq!(b.peer_id(other), Some(id(0)));
 
     // 2. A small frame trickling 1 byte every 2s never hits the 10s stall
     //    limit, yet is dropped once total frame time exceeds 10s + len/65536.
@@ -1722,8 +1883,7 @@ fn replayed_old_hello_never_closes_existing_connection() {
         a.poll().unwrap();
         b.poll().unwrap().iter().any(|e| e.frame == msg)
     });
-    let start = b.pending.values().next().unwrap().start;
-    b.poll_at(start + Duration::from_secs(10)).unwrap();
+    b.poll_at(Instant::now() + Duration::from_secs(10)).unwrap();
     assert!(b.pending.is_empty());
     assert_eq!(b.peer_id(live), Some(id(0)));
 }

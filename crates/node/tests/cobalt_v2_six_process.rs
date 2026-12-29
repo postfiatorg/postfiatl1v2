@@ -2,6 +2,7 @@
 //! directory traffic between validators crosses real loopback TCP streams.
 use postfiat_consensus_cobalt::v2::{
     slots::{GenesisConfig, RuleCatalog, SettingRule, StoredState, CHECK_INTERVAL_MS as STEP},
+    view::{SharedSubsetImpact, ViewLinkImpact, ViewStatus},
     wire::{
         Amendment, AmendmentBody, Chain, CoinKey, Digest, EssentialSubset, Message, MessageBody,
         PublicKey, TrustView, ValidatorId, Value,
@@ -50,20 +51,25 @@ fn chain() -> Chain {
     Chain::new("step-5b", [0x70; 48], 2).unwrap()
 }
 
-fn view(i: usize, first: u64, changed: bool) -> TrustView {
+// Validators 1 and 3 start trusting the liar before 0 and 2 stop.
+// Validator 3 drops honest member 4 for slots 4..=8, then restores it.
+const CHANGE: [u64; LIAR] = [7, 5, 6, 4, 3];
+const RESTORE: u64 = 9;
+
+fn view(i: usize, first: u64) -> TrustView {
     let subset = |indices: Vec<usize>| {
         let mut members: Vec<_> = indices.into_iter().map(id).collect();
         members.sort();
         let q = members.len() as u16 - 1;
         EssentialSubset::new(members, 1, q).unwrap()
     };
-    // All share an honest core, but choose different additional subsets.
-    let mut subsets = vec![subset((0..5).collect())];
-    if i < LIAR {
-        subsets.push(subset((0..5).filter(|&j| j != (i + 1) % 5).collect()));
+    let removed = i == 3 && first == CHANGE[3];
+    let mut subsets = vec![subset((0..4).collect())];
+    if !removed {
+        subsets.push(subset((0..5).collect()));
     }
-    if (i.is_multiple_of(2) && i < LIAR) != changed || i == 6 {
-        subsets.push(subset((0..6).collect()));
+    if (i.is_multiple_of(2) && i < LIAR) != (first > 1) || i == 6 {
+        subsets.push(subset((0..6).filter(|&j| !removed || j != 4).collect()));
     }
     TrustView::new(chain(), id(i), first, first, subsets).unwrap()
 }
@@ -216,14 +222,54 @@ struct Run {
     // One listener per slot lets the liar identify the slot even when
     // the victim repeats an interrupted request for an earlier prefix.
     adversary: Vec<SocketAddr>,
-    change_at: u64,
     interrupt: Option<(u64, String)>,
+}
+
+fn check_report(
+    node: &CobaltV2Node<'_>,
+    old: &TrustView,
+    new: &TrustView,
+    report: &[ViewLinkImpact],
+) {
+    let shared = |local: &TrustView, peer: &TrustView| {
+        local
+            .subsets()
+            .iter()
+            .filter(|s| peer.subsets().contains(s))
+            .map(|s| SharedSubsetImpact {
+                subset: s.clone(),
+                liar_limit: 1,
+                fail_limit: 1,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(report.len(), LIAR + 1);
+    for i in 0..=LIAR {
+        let row = report.iter().find(|r| r.peer == id(i)).unwrap();
+        let known = i != LIAR;
+        if known {
+            let peer = node.engine().signed_views()[&id(i)].view();
+            assert_eq!(row.status, ViewStatus::Known);
+            assert_eq!(row.old_shared, shared(old, peer));
+            assert_eq!(
+                row.new_shared,
+                shared(new, if id(i) == new.owner { new } else { peer })
+            );
+        } else {
+            assert_eq!(row.status, ViewStatus::Unknown);
+            assert!(row.old_shared.is_empty() && row.new_shared.is_empty());
+        }
+        assert_eq!((row.old_linked, row.new_linked), (known, known));
+        assert_eq!((row.old_fully_linked, row.new_fully_linked), (known, known));
+        assert!(!row.link_lost && !row.full_link_lost);
+    }
 }
 
 struct Driver {
     run: Run,
     entered: u64,
-    prepared: Option<Instant>,
+    prepared: Option<TrustView>,
+    attack_connected: bool,
     coin_due: Option<Instant>,
 }
 
@@ -261,9 +307,18 @@ impl Driver {
                     if !archive.join(snapshot).exists() {
                         fs::hard_link(cfg.dir.join(snapshot), archive.join(snapshot)).unwrap();
                     }
+                    let dropping = cfg.i == 3 && end == 3;
+                    if dropping {
+                        assert!(!node.engine().view_for_slot(4).trusts(id(4)));
+                        assert!(node.engine().active_view_members().contains(&id(4)));
+                    }
                     self.note(cfg, end, "pruning");
                     node.prune_finalized().unwrap();
                     assert!(node.engine().is_pruned(end));
+                    if dropping {
+                        assert!(!node.engine().active_view_members().contains(&id(4)));
+                        assert!(node.engine().trusts_in_any_view(id(4)));
+                    }
                 }
             }
         }
@@ -279,18 +334,22 @@ impl Driver {
                 node.tick(time - STEP).unwrap();
             }
             if let Some(&addr) = self.run.adversary.get((k - 1) as usize) {
+                self.attack_connected = false;
                 node.connect(addr, Some(id(LIAR))).unwrap();
             }
             self.note(cfg, k, "sync");
-            if self.run.change_at == k && node.engine().view_for_slot(u64::MAX).first_slot == 1 {
-                let proposed = view(cfg.i, k + 1, true);
+            if !self.run.adversary.is_empty()
+                && (k + 1 == CHANGE[cfg.i] || (cfg.i == 3 && k + 1 == RESTORE))
+                && node.engine().view_for_slot(u64::MAX).first_slot < k + 1
+            {
+                let proposed = view(cfg.i, k + 1);
                 assert_ne!(
                     proposed.trusted_list(),
                     node.engine().view_for_slot(k).trusted_list()
                 );
                 node.control(Control::PrepareViewChange(proposed.encode()))
                     .unwrap();
-                self.prepared = Some(Instant::now());
+                self.prepared = Some(proposed);
                 self.note(cfg, k, "discovery");
             }
             let previous = node.engine().slot_state().previous;
@@ -307,26 +366,32 @@ impl Driver {
             // both cases, including a replay after the process was killed.
             self.note(cfg, k, "approving");
         }
-        if let Some(prepared) = self.prepared {
+        if let Some(proposed) = &self.prepared {
+            if !(0..LIAR).all(|i| node.engine().signed_views().contains_key(&id(i))) {
+                return;
+            }
             let report = node
                 .control(Control::ViewChangeReport)
                 .unwrap()
                 .view_change_report
                 .unwrap();
-            if prepared.elapsed() < Duration::from_millis(100)
-                || (node.engine().signed_views().len() < 2
-                    && prepared.elapsed() < Duration::from_secs(2))
-            {
-                return;
-            }
-            assert!(report.len() >= LIAR);
-            let old = node.engine().view_for_slot(k).trusted_list();
+            let old = node.engine().view_for_slot(k);
+            check_report(node, old, proposed, &report);
+            let old = old.trusted_list();
             node.control(Control::ConfirmViewChange).unwrap();
-            assert!(old.is_subset(&node.engine().active_view_members()));
+            let active = node.engine().active_view_members();
+            assert!(old.is_subset(&active));
+            assert!(proposed.trusted_list().is_subset(&active));
             self.prepared = None;
         }
-        // No parent scheduling: local READY and binary/value transitions
-        // alone determine when this process ticks and uses the fixture coins.
+        // Let the liar finish its exchange before ticking for this slot.
+        if let Some(&addr) = self.run.adversary.get((k - 1) as usize) {
+            let connected = node.peers().any(|(a, _)| a == addr);
+            self.attack_connected |= connected;
+            if connected || !self.attack_connected {
+                return;
+            }
+        }
         // In the deterministic crash fixture, use the four incoming
         // CHECKs as the local trigger for the crashing signer's first tick.
         // Both competing ACCEPTs then belong to one durable batch.
@@ -387,9 +452,9 @@ impl Driver {
 // The sixth process uses the real transport and the same signing scheme.
 // Each connection gets a valid initial request, then one side of every
 // equivocation. A false signed PORTION closes the session.
-fn lies(signer: &SignatureKeyPair, k: u64, bit: bool) -> Vec<Vec<u8>> {
+fn lies(k: u64, previous: Digest, bit: bool) -> Vec<Message> {
     use MessageBody::*;
-    let a = proposal(k, START, 50 + u64::from(bit));
+    let a = proposal(k, previous, 50 + u64::from(bit));
     let amendment_digest = a.digest().unwrap();
     let time = (2 * k - 1) * STEP;
     let value = Value {
@@ -397,8 +462,14 @@ fn lies(signer: &SignatureKeyPair, k: u64, bit: bool) -> Vec<Vec<u8>> {
         time,
     };
     let proposer = id(LIAR);
-    [
-        (0, GetKey(id(LIAR))),
+    let round = u32::from(matches!(k, 3 | 8));
+    let honest = |fee| Value {
+        amendment_digest: proposal(k, previous, fee).digest().unwrap(),
+        time,
+    };
+    let mut values = vec![value, honest(k)];
+    values.sort();
+    let mut votes = vec![
         (k, Init(a)),
         (
             k,
@@ -428,72 +499,72 @@ fn lies(signer: &SignatureKeyPair, k: u64, bit: bool) -> Vec<Vec<u8>> {
                 time,
             },
         ),
-        (k, ValueElect { round: 0, value }),
-        (
-            k,
-            ValueCont {
-                round: 0,
-                values: vec![value],
-            },
-        ),
+        (k, ValueInit { round: 1, value }),
+        (k, ValueElect { round, value }),
+        (k, ValueCont { round, values }),
         (
             k,
             BinaryInit {
-                cob10_round: 0,
-                round: 0,
+                cob10_round: round,
+                round,
                 bit,
             },
         ),
         (
             k,
             BinaryAux {
-                cob10_round: 0,
-                round: 0,
+                cob10_round: round,
+                round,
                 bit,
             },
         ),
         (
             k,
             BinaryConf {
-                cob10_round: 0,
-                round: 0,
+                cob10_round: round,
+                round,
                 set: postfiat_consensus_cobalt::v2::binary::BitSet::singleton(bit),
             },
         ),
+        // Binary FINISH always carries wire round zero.
         (
             k,
             BinaryFinish {
-                cob10_round: 0,
+                cob10_round: round,
                 round: 0,
                 bit,
             },
         ),
-        (k, ValueFinish { round: 0, value }),
-        // A response to this trailing request proves the remote processed
-        // all preceding votes, before we break the portion exchange.
-        (0, GetKey(id(0))),
-        (
-            0,
-            Portion {
-                request_digest: Digest([0xff; 48]),
-                count: 0,
-                more: 0,
-            },
-        ),
-    ]
-    .into_iter()
-    .map(|(slot, body)| signed(signer, slot, body))
-    .collect()
+        (k, ValueFinish { round, value }),
+    ];
+    if round == 1 {
+        // COB-10 step 3 requires two entries that can both become valid.
+        let mut values = vec![honest(k), honest(k + 10)];
+        values.sort();
+        votes.push((k, ValueCont { round: 0, values }));
+    }
+    votes
+        .into_iter()
+        .map(|(slot, body)| Message {
+            chain: chain(),
+            sender: proposer,
+            slot,
+            body,
+        })
+        .collect()
 }
 
 struct Adversary<'a> {
     socket: CobaltV2Transport<'a>,
-    sides: [Vec<Vec<u8>>; 2],
+    slot: u64,
+    signer: &'a SignatureKeyPair,
+    waiting: BTreeMap<SocketAddr, usize>,
+    sides: Option<[Vec<Vec<u8>>; 2]>,
     delivered: BTreeSet<usize>,
 }
 
 impl<'a> Adversary<'a> {
-    fn new(k: u64, signer: &'a SignatureKeyPair) -> Self {
+    fn new(slot: u64, signer: &'a SignatureKeyPair) -> Self {
         let socket = CobaltV2Transport::bind(
             "127.0.0.1:0".parse().unwrap(),
             TransportConfig::default(),
@@ -504,7 +575,10 @@ impl<'a> Adversary<'a> {
         .unwrap();
         Self {
             socket,
-            sides: [lies(signer, k, false), lies(signer, k, true)],
+            slot,
+            signer,
+            waiting: BTreeMap::new(),
+            sides: None,
             delivered: BTreeSet::new(),
         }
     }
@@ -512,18 +586,64 @@ impl<'a> Adversary<'a> {
     fn poll(&mut self) {
         for event in self.socket.poll().unwrap() {
             let i = (0..LIAR).find(|i| id(*i).0 == event.peer_id).unwrap();
-            let (corrupt, votes) = self.sides[usize::from(i > 1)].split_last().unwrap();
-            if event.frame[4 + chain().encode().len() + 40] == 24 {
-                for frame in votes {
-                    self.socket.try_send(event.addr, frame).unwrap();
+            let code = event.frame[4 + chain().encode().len() + 40];
+            if code == 24 {
+                self.waiting.insert(event.addr, i);
+                if i == 0 && self.sides.is_none() {
+                    // Learn the actual parent from the proposer's signed INIT.
+                    let request = MessageBody::GetMessages {
+                        first_slot: self.slot,
+                        first_time: 0,
+                        senders: vec![],
+                        start: 0,
+                        mark: Digest([0; 48]),
+                    };
+                    self.socket
+                        .try_send(event.addr, &signed(self.signer, 0, request))
+                        .unwrap();
                 }
-                continue;
+            } else if i == 0 && code == 1 && self.sides.is_none() {
+                let msg = Message::decode(&event.frame, Some(&public()[0]), &fixture).unwrap();
+                let MessageBody::Init(a) = msg.body else {
+                    unreachable!()
+                };
+                assert_eq!(a.slot, self.slot);
+                self.sides = Some([false, true].map(|bit| {
+                    let mut frames = vec![signed(self.signer, 0, MessageBody::GetKey(id(LIAR)))];
+                    frames.extend(
+                        lies(self.slot, a.previous, bit)
+                            .into_iter()
+                            .map(|m| m.encode(Some(self.signer)).unwrap()),
+                    );
+                    frames.push(signed(self.signer, 0, MessageBody::GetKey(id(0))));
+                    frames
+                }));
+            } else if event.answered == Some(SingleTarget::Key(id(0).0)) {
+                // The trailing KEY reply is a barrier for the preceding votes.
+                let corrupt = MessageBody::Portion {
+                    request_digest: Digest([0xff; 48]),
+                    count: 0,
+                    more: 0,
+                };
+                self.socket
+                    .try_send(event.addr, &signed(self.signer, 0, corrupt))
+                    .unwrap();
+                self.delivered.insert(i);
             }
-            if event.answered != Some(SingleTarget::Key(id(0).0)) {
-                continue;
+        }
+        // Start both sides together so a late dialer doesn't first learn
+        // the opposite vote through another validator's periodic sync.
+        if self.delivered.is_empty() && self.socket.peers().count() < LIAR {
+            return;
+        }
+        if let Some(sides) = &self.sides {
+            for (addr, i) in std::mem::take(&mut self.waiting) {
+                if self.socket.peer_id(addr).is_some() {
+                    for frame in &sides[usize::from(i > 1)] {
+                        self.socket.try_send(addr, frame).unwrap();
+                    }
+                }
             }
-            self.socket.try_send(event.addr, corrupt).unwrap();
-            self.delivered.insert(i);
         }
     }
 }
@@ -646,6 +766,7 @@ fn cobalt_v2_child_worker() {
                     run,
                     entered: 0,
                     prepared: None,
+                    attack_connected: false,
                     coin_due: None,
                 });
                 node.status(0)
@@ -666,13 +787,24 @@ fn cobalt_v2_child_worker() {
             }
             Ok(Request::VerifyAttack) => {
                 assert_eq!(attacks.len(), SLOTS as usize);
-                for (slot, a) in attacks.iter().enumerate() {
-                    assert!(
-                        a.delivered.iter().any(|i| *i <= 1) && a.delivered.iter().any(|i| *i > 1),
-                        "slot {} {:?}",
-                        slot + 1,
-                        a.delivered
-                    );
+                for a in &attacks {
+                    for side in [false, true] {
+                        assert!(
+                            a.delivered.iter().any(|&i| {
+                                let first = if i == 3 && a.slot >= RESTORE {
+                                    RESTORE
+                                } else if a.slot >= CHANGE[i] {
+                                    CHANGE[i]
+                                } else {
+                                    1
+                                };
+                                (i > 1) == side && view(i, first).trusts(id(LIAR))
+                            }),
+                            "slot {} side {side} delivered {:?}",
+                            a.slot,
+                            a.delivered
+                        );
+                    }
                     assert_eq!(a.socket.peers().count(), 0);
                 }
                 node.status(0)
@@ -834,7 +966,7 @@ impl Cluster {
                 .unwrap()
                 .encode()
             } else {
-                view(i, 1, false).encode()
+                view(i, 1).encode()
             },
             resume: false,
             interval_ms,
@@ -1048,13 +1180,19 @@ fn plain(slots: u64) -> Vec<Run> {
         Run {
             slots,
             adversary: vec![],
-            change_at: 0,
             interrupt: None
         };
         LIAR
     ]
 }
 
+/// Loopback process fixture. The parent supplies peer lists and deterministic
+/// kill points. Workers use seeded keys, shortened `sync_interval` (1–3s where
+/// accelerated), `portion_max_bytes = 680_000`, preset virtual clock ticks and
+/// deterministic proposals. The attack run synchronizes the two sides before
+/// ticking. Coins come from a scripted oracle until STEP 6. Workers call `mark_block_final`
+/// unilaterally until STEP 7. The crash test uses a deterministic post-fsync,
+/// pre-dispatch exit hook. These tests cover neither live coins nor block finality.
 #[test]
 fn six_processes_stagger_views_survive_external_kills_and_bootstrap_a_seventh() {
     let mut c = Cluster::new(3_000, false, false);
@@ -1077,7 +1215,6 @@ fn six_processes_stagger_views_survive_external_kills_and_bootstrap_a_seventh() 
     let mut runs = plain(SLOTS);
     for (j, &i) in order.iter().enumerate() {
         runs[i].adversary = adversary.clone();
-        runs[i].change_at = j as u64 + 2;
         runs[i].interrupt = Some((2 * j as u64 + 1, phases[j].to_owned()));
     }
     c.run(runs);
@@ -1143,6 +1280,7 @@ fn six_processes_stagger_views_survive_external_kills_and_bootstrap_a_seventh() 
     newcomer(&mut c, &expected);
     let mut changes = BTreeSet::new();
     let mut seen_lies = BTreeSet::new();
+    let mut step_three = BTreeSet::new();
     for i in 0..LIAR {
         let disk = c.stop_and_load(i);
         let archives: Vec<_> = [3, 7, SLOTS]
@@ -1152,8 +1290,12 @@ fn six_processes_stagger_views_survive_external_kills_and_bootstrap_a_seventh() 
         let mut history: Vec<_> = archives.iter().collect();
         history.extend([&killed[&i], &disk]);
         check_history(i, &history);
-        assert_eq!(disk.views.len(), 2);
-        assert_ne!(disk.views[0].trusted_list(), disk.views[1].trusted_list());
+        let mut installed = vec![view(i, 1), view(i, CHANGE[i])];
+        if i == 3 {
+            installed.push(view(i, RESTORE));
+            assert!(disk.views[2].trusts(id(4)));
+        }
+        assert_eq!(disk.views, installed);
         assert!(changes.insert(disk.views[1].first_slot));
         assert_eq!(disk.pruned_slots.len(), SLOTS as usize);
         assert_eq!(disk.retained_texts.len(), SLOTS as usize);
@@ -1167,16 +1309,49 @@ fn six_processes_stagger_views_survive_external_kills_and_bootstrap_a_seventh() 
                 let offset = 4 + chain().encode().len();
                 if frame[offset..offset + 32] == id(LIAR).0 {
                     let msg = Message::decode(&frame, Some(&public()[LIAR]), &fixture).unwrap();
-                    seen_lies.insert((msg.slot, msg.body.type_code()));
+                    // CHECK is on wire slot zero. Its signed pairs bind it to k.
+                    seen_lies.insert((i > 1, msg.digest().unwrap()));
+                } else if frame[offset..offset + 32] == id(i).0
+                    && matches!(frame[offset + 40], 9 | 10)
+                {
+                    let msg = Message::decode(&frame, Some(&public()[i]), &fixture).unwrap();
+                    match msg.body {
+                        MessageBody::ValueCont { round: 0, values } if values.len() >= 2 => {
+                            step_three.insert((i, msg.slot, 9));
+                        }
+                        MessageBody::BinaryInit {
+                            cob10_round: 0,
+                            round: 0,
+                            bit: false,
+                        } => {
+                            step_three.insert((i, msg.slot, 10));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
     }
+    let mut previous = START;
     for k in 1..=SLOTS {
-        assert!(
-            seen_lies.contains(&(k, 1)),
-            "missing signed lie in slot {k}"
-        );
+        for side in [false, true] {
+            let mut types = BTreeSet::new();
+            for msg in lies(k, previous, side) {
+                let code = msg.body.type_code();
+                assert!(
+                    seen_lies.contains(&(side, msg.digest().unwrap())),
+                    "missing signed type {code} in slot {k} on side {side}"
+                );
+                types.insert(code);
+            }
+            assert_eq!(types, (1..=13).collect());
+            if matches!(k, 3 | 8) {
+                assert!((0..LIAR).any(|i| (i > 1) == side
+                    && step_three.contains(&(i, k, 9))
+                    && step_three.contains(&(i, k, 10))));
+            }
+        }
+        previous = Digest(expected.ratified[&k].0.as_slice().try_into().unwrap());
     }
     c.processes[LIAR].stop();
 }
