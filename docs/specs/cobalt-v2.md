@@ -106,7 +106,7 @@ Nobody can enforce this, because every operator chooses alone. The proof follows
 **COB-5. Sending.**
 
 1. Every message is signed, except types 26 and 27 (Appendix A). It goes to everybody who listens to the sender, and all get the same one. The exceptions are requests and their answers, which go to one validator.
-2. A validator writes a message to disk before sending it. After a restart it loads its messages and carries on. It never sends a message that contradicts one on disk. When it computes `est` (COB-8 step 6, COB-10 step 5), it writes it to disk with the coin before it goes on, and does not compute it again.
+2. A validator writes a message to disk before sending it. In COB-8 step 6 and COB-10 step 5 it writes the coin, `est` and any resulting messages to disk in one piece before sending any of them. After a restart it loads what it wrote and carries on. It never computes `est` again for that round or sends a message that contradicts one on disk.
 3. A receiver asks with GET-MESSAGES when it connects, and every 10 seconds while it is waiting for something. It names the lowest slot it has not ratified and the first T for which it is not complete (COB-16). This also confirms everything before.
 4. The answer is all stored messages from there on as they were signed, also those of other senders that the receiver names. They are kept until COB-19 lets them go.
 
@@ -147,7 +147,7 @@ The rest runs in rounds r = 0, 1, 2 and so on. `est` is the validator's current 
 3. On strong support for INIT(v, r), it adds v to `values`. If it has not sent an AUX in this round, it sends AUX(v, r).
 4. It looks for q members in every subset whose AUX of this round carries a bit that is in `values`. These bits need not be equal. Once it has them, it sends CONF(`values`, r).
 5. It looks for q members in every subset whose CONF of this round names only bits that are in `values`. The sets need not be equal. Once it has them, it takes the coin s of this round (COB-9) and waits for it.
-6. It looks at `values` as it is when the coin arrives. If `values` holds both bits, `est` becomes s. If it holds a single bit v, `est` becomes v. If that v equals s, the validator also sends FINISH(v), unless it has already sent a FINISH.
+6. It looks at `values` as it is when the coin arrives. If `values` holds both bits, `est` becomes s. If it holds a single bit v, `est` becomes v. If that v equals s and the validator has not yet sent a FINISH, it writes FINISH(v) with the coin and `est` (COB-5 (2)), then sends it.
 7. It starts round r + 1 with step 1.
 
 *What holds, proved in Lean for any coin whatever:* linked validators never get different results (`Binary.consistency`), and what an unblocked validator gets is a bit that some unblocked validator put in (`Binary.validity`). The run ends with probability 1 (theorem 24). A coin that somebody can predict costs time, never safety.
@@ -201,7 +201,7 @@ The signatures are BLS12-381 threshold signatures. A quantum computer could pred
 5. **If question r is answered with 0,** the validator does the following, one after the other:
    - It waits for a CONT(C, r) as in step 3 and sends CONT(`values`, r). It sends it again whenever `values` grows. After a restart it sends a CONT only if its set contains the last one it sent in this round.
    - It waits until some set C, whose entries are all in `values`, has strong support for CONT(C, r).
-   - It takes the coin s, computes `est` and sends INIT(`est`, r + 1).
+   - It takes the coin s and computes `est`. It writes s, `est` and INIT(`est`, r + 1) together (COB-5 (2)), then sends the INIT.
 6. **Pass on.** It also sends INIT(A, r + 1) on weak support for that message, or when a value A with a lower rank than `est` joins `values`. It sends each such message once.
 7. **Next round.** On strong support for INIT(A, r + 1), it adds A to the `values` of round r + 1 and starts that round with step 1. It may do so before question r is answered. This is safe, because only the first round answered with 1 gives the result (step 4).
 
@@ -380,7 +380,7 @@ The Lean theorems are in [`formal/lean/cobalt-v2`](https://github.com/postfiator
 | COB-2 numbers | 2, (1) to (3) | `L/scp/QuorumSetUtils.cpp` · `checkSanity`. `R/app/misc/detail/ValidatorList.cpp` · `calculateQuorum` | `C/trust_graph_governance.rs` · `validate_essential_subset` | `C/tests.rs` · `validates_essential_subset_math_from_cobalt_paper` | `quorums_share_honest` |
 | COB-3 support | 4, lemmas 1, 2 | `L/scp/LocalNode.cpp` · `isQuorum`, `isVBlocking` | `C/trust_graph_governance.rs` · `has_strong_support`, `has_weak_support` | `C/tests.rs` · `evaluates_strong_and_weak_support_against_local_view`, `linked_views_cannot_have_disjoint_strong_support_outside_fault_bound` | `linked_no_contradiction`, `Run.strong_gives_weak` |
 | COB-4 which view | left open | One view for each round: `R/app/misc/NetworkOPs.cpp` · `beginConsensus`. Check of links: `L/herder/QuorumIntersectionCheckerImpl.cpp` | Base: `C/trust_graph_governance.rs` · `analyze_trust_graph` | as COB-1 | `Changing.one_order`, `times_rise`, `nothing_missing`, `no_due_change_missed`, `same_rules`, `meets_of_overlap`, `two_of_six`, `newcomer_not_misled` |
-| COB-5 sending | 2 | State on disk: `L/herder/HerderImpl.cpp` · `persistSCPState`, `restoreSCPState`. Asking again: `getMoreSCPState`. 10 seconds: `L/herder/Herder.cpp` · `OUT_OF_SYNC_RECOVERY_TIMER` | To build | none | assumed: messages arrive |
+| COB-5 sending | 2 | State on disk: `L/herder/HerderImpl.cpp` · `persistSCPState`, `restoreSCPState`. Writing the coin, estimate and messages together is our rule. Asking again: `getMoreSCPState`. 10 seconds: `L/herder/Herder.cpp` · `OUT_OF_SYNC_RECOVERY_TIMER` | To build | none | assumed: messages arrive. Disk writes are outside the model |
 | COB-6 runs | 4.2.2, 4.3.2 | `L/overlay/ItemFetcher.cpp` | Base: message types in `C/core_types.rs` | none | in the model |
 | COB-7 broadcast | 4.2, theorems 8, 10 | `L/scp/Slot.cpp` · `federatedAccept`, `federatedRatify` (a similar vote) | Base: `C/rbc_abba_mvba.rs` · `evaluate_rbc_echo_support_signed`, `rbc_ready_allowed_from_echo`, `rbc_accept_allowed_from_ready` | `C/tests.rs` · `evaluates_rbc_echo_and_ready_support_against_local_view` | `Broadcast.consistency`, `reliability`, `democracy`, `validity`, `censorship_resilience` |
 | COB-8 yes or no | 4.3, theorem 24 | none | Base: `C/rbc_abba_mvba.rs` · `evaluate_abba_aux_support_signed` | `C/tests.rs` · `evaluates_abba_support_and_finish_consistency_against_local_view` | `Binary.consistency`, `validity`, `finish_same`. The end: by the paper |
@@ -473,6 +473,8 @@ Types 4 and 20 to 27 have slot 0, and so has type 15 for the start (COB-21). The
 - W (u64) and D (u64).
 
 **How often (COB-20).** From each sender the receiver counts one ECHO and one READY in each broadcast run, and one ACCEPT for each amendment and time. In each round it counts one of types 7, 8, 11 and 13, and one of types 6 and 10 for each value. Of type 9 it counts a set only if, compared with every set already counted from this sender in this round, one contains the other. The sets of an honest sender always fit, in whatever order they arrive. There is one of type 12 for each run of COB-8, one CHECK for each T, one of type 15 for each coin, key and subset, and one of type 16 for each coin and key. Types 15 and 16 count only for a coin key that is on the list for their slot (COB-9 (b)), and type 15 only with a subset that block C names for this key. For a slot that the receiver has not reached yet, it stores them only for keys of block C.
+
+The messages written with the coin and `est` (COB-5 (2)) are FINISH of type 12 in COB-8 step 6 and INIT of type 6 in COB-10 step 5.
 
 FINISH of type 12 is sent once in a run, with round 0. The tag of a coin is the digest, with `postfiat.cobalt.coin.v2`, of Chain, slot (u64), round of COB-10 (u32), and round of COB-8 (u32), or 4,294,967,295 for the coin of COB-10 itself. No round of COB-8 has this number.
 

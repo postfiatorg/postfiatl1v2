@@ -53,3 +53,35 @@ assert (by_bytes, by_work, 10 * min(by_bytes, by_work)) == (35, 30, 300)
 assert 2_000_000 // 28075 == 71 and 71 * 6 <= 4096
 assert (ceil(300 / 71), 5 * ceil(300 / 71), 5 * ceil(300 / 30)) == (5, 25, 50)   # blocks of a closing
 ```
+
+**What the block signs (FPAY-20, Appendix A).** The list of pairs has its own length. It leaves the size of each certificate unchanged.
+
+```python
+from hashlib import sha3_384
+
+def contents(pairs):
+    return len(pairs).to_bytes(2, "big") + b"".join(paid + votes for paid, votes in pairs)
+
+def digest(pairs):
+    return sha3_384(b"postfiat.fastpay.contents.v2\0" + contents(pairs)).digest()
+
+a, b, c = [(bytes([i]) * 48, bytes([i + 1]) * 48) for i in (1, 3, 5)]
+assert contents([]) == b"\x00\x00"
+assert contents([a]) == b"\x00\x01" + a[0] + a[1]
+assert len(contents([a, b, c])) == 290
+assert digest([a, b, c]) != digest([b, a, c])
+```
+
+**Why an exit fits (FPAY-32, FPAY-33).** At the largest allowed total, Carol exits to a new account as in part 9. The fund already includes the 8,800 paid for her coin.
+
+```python
+limit = 2**64
+other_coins = 14_975_012 + 5_975_012
+elsewhere = 1_000_000  # PFT in escrow, in atoms
+balances = limit - 1 - elsewhere - other_coins - 4_000_000 - 26_576
+before = balances + elsewhere + other_coins + 4_000_000 + 26_576
+assert before < limit and before + 1 == limit
+credit = 4_000_000 + 8_712 - 16_100
+assert credit == 3_992_612
+assert balances + credit + elsewhere + other_coins + (26_576 - 8_712) == before - 16_100
+```
