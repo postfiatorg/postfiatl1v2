@@ -227,8 +227,8 @@ Limits of the record:
   another lock on the same inputs, a case the proof below does not cover.
   Keep the input entries as they are and refuse every
   order that closes at or below the pruned height (step 2 of the issue). For
-  votes and cancel attestations that is enough
-  ([proof](../../formal/lean/fastpay-v3/FastPayV3/SignerRecord.lean)).
+  votes and cancel attestations that is enough (proof:
+  `formal/lean/fastpay-v3/FastPayV3/SignerRecord.lean`).
   Acknowledgements and fence statuses are outside the proof. They name only
   the lock id, so the signer could not tell that a pruned lock had closed.
   Unless those requests start to carry the order, as the issue assumes, keep
