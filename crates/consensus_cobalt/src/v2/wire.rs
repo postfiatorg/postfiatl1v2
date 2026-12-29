@@ -17,6 +17,38 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEMBERS: usize = 1_000;
 pub type PublicKey = [u8; ML_DSA_87_PUBLIC_KEY_BYTES];
 
+/// The signer and peer directory are shared across all fixed-view runs.
+pub(super) type Keyring = std::sync::Arc<std::collections::BTreeMap<ValidatorId, Box<PublicKey>>>;
+
+pub(super) fn keyring(
+    owner: ValidatorId,
+    signer: &SignatureKeyPair,
+    known_keys: &[PublicKey],
+) -> Result<Keyring, Error> {
+    use std::collections::BTreeMap;
+    if signer.scheme != MlDsa87 || ValidatorId::from_public_key(&signer.public_key)? != owner {
+        return Err(Error::WrongSigner);
+    }
+    if signer.private_key.len() != signer.scheme.private_key_len() {
+        return Err(Error::InvalidKey);
+    }
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        owner,
+        Box::new(
+            signer
+                .public_key
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::InvalidKey)?,
+        ),
+    );
+    for key in known_keys {
+        keys.insert(ValidatorId::from_public_key(key)?, Box::new(*key));
+    }
+    Ok(keys.into())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Length,
@@ -29,6 +61,8 @@ pub enum Error {
     InvalidBit,
     InvalidBitSet,
     InvalidValueSet,
+    InvalidTime,
+    InvalidGenesis,
     InvalidRound,
     UnexpectedCoin,
     ConflictingInput,
@@ -462,7 +496,7 @@ fn split_signature(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 /// the BLS12-381 library is agreed in #925. Reject keys if unavailable.
 pub type CheckCoinKey<'a> = &'a dyn Fn(&[u8; 96]) -> bool;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CoinKey([u8; 96]);
 
 impl CoinKey {
@@ -630,6 +664,14 @@ pub enum MessageBody {
         proposer: ValidatorId,
         amendment_digest: Digest,
     },
+    Check {
+        time: u64,
+        pairs: Vec<(u64, Digest)>,
+    },
+    Accept {
+        amendment_digest: Digest,
+        time: u64,
+    },
     ValueInit {
         round: u32,
         value: Value,
@@ -676,6 +718,8 @@ impl MessageBody {
             Self::Init(_) => 1,
             Self::Echo { .. } => 2,
             Self::Ready { .. } => 3,
+            Self::Check { .. } => 4,
+            Self::Accept { .. } => 5,
             Self::ValueInit { .. } => 6,
             Self::ValueElect { .. } => 7,
             Self::ValueFinish { .. } => 8,
@@ -704,6 +748,23 @@ impl Message {
         match &self.body {
             Init(a) | Amendment(a) if a.chain != self.chain => Err(Error::WrongChain),
             Init(a) if a.slot != self.slot => Err(Error::WrongSlot),
+            Check { time, .. } | Accept { time, .. }
+                if *time == 0 || !time.is_multiple_of(super::slots::CHECK_INTERVAL_MS) =>
+            {
+                Err(Error::InvalidTime)
+            }
+            Check { pairs, .. } if self.slot == 0 => {
+                if pairs.len() > u16::MAX as usize {
+                    return Err(Error::Length);
+                }
+                if pairs.iter().any(|(k, _)| *k == 0) {
+                    return Err(Error::WrongSlot);
+                }
+                if !pairs.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(Error::InvalidValueSet);
+                }
+                Ok(())
+            }
             ValueInit { round: 0, .. } => Err(Error::InvalidRound),
             ValueCont { values, .. } if self.slot > 0 => Value::check_cont(&self.chain, values),
             BinaryFinish { round, .. } if *round != 0 => Err(Error::InvalidRound),
@@ -715,6 +776,7 @@ impl Message {
             Init(_)
             | Echo { .. }
             | Ready { .. }
+            | Accept { .. }
             | ValueInit { .. }
             | ValueElect { .. }
             | ValueFinish { .. }
@@ -749,6 +811,21 @@ impl Message {
             } => {
                 out.extend_from_slice(&proposer.0);
                 out.extend_from_slice(&amendment_digest.0);
+            }
+            MessageBody::Check { time, pairs } => {
+                out.extend_from_slice(&time.to_be_bytes());
+                out.extend_from_slice(&(pairs.len() as u16).to_be_bytes());
+                for (slot, digest) in pairs {
+                    out.extend_from_slice(&slot.to_be_bytes());
+                    out.extend_from_slice(&digest.0);
+                }
+            }
+            MessageBody::Accept {
+                amendment_digest,
+                time,
+            } => {
+                out.extend_from_slice(&amendment_digest.0);
+                out.extend_from_slice(&time.to_be_bytes());
             }
             MessageBody::ValueInit { round, value }
             | MessageBody::ValueElect { round, value }
@@ -843,7 +920,7 @@ impl<'a> ParsedFrame<'a> {
         let sender = ValidatorId(r.array()?);
         let slot = r.u64()?;
         let kind = r.byte()?;
-        if !matches!(kind, 1..=3 | 6..=13 | 22 | 23) {
+        if !matches!(kind, 1..=13 | 22 | 23) {
             return Err(Error::UnsupportedType(kind));
         }
         let (payload, signature) = split_signature(bytes)?;
@@ -873,6 +950,22 @@ impl<'a> ParsedFrame<'a> {
                     }
                 }
             }
+            4 => {
+                let time = fields.u64()?;
+                let count = usize::from(fields.u16()?);
+                if count > fields.0.len() / (8 + 48) {
+                    return Err(Error::Length);
+                }
+                let mut pairs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    pairs.push((fields.u64()?, Digest(fields.array()?)));
+                }
+                MessageBody::Check { time, pairs }
+            }
+            5 => MessageBody::Accept {
+                amendment_digest: Digest(fields.array()?),
+                time: fields.u64()?,
+            },
             6..=8 => {
                 let round = fields.u32()?;
                 let value = Value::read(&mut fields)?;
