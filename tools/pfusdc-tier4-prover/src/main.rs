@@ -2,7 +2,6 @@ use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use pfusdc_arc_ingress_program::{verify_arc_ingress_witness_v2, ArcIngressWitnessV2};
 use postfiat_pfusdc_proofs::{verify_checkpoint_witness_v1, verify_egress_witness_v1};
 use postfiat_types::{
     vault_bridge_deposit_evidence_root, vault_bridge_deposit_id, vault_bridge_route_binding,
@@ -16,11 +15,7 @@ use sp1_sdk::{Elf, HashableKey, ProveRequest, Prover, ProverClient, ProvingKey, 
 const EGRESS_ELF: Elf = Elf::Static(include_bytes!(
     "../../../programs/pfusdc-egress/elf/pfusdc-egress-program"
 ));
-const ARC_INGRESS_ELF: Elf = Elf::Static(include_bytes!(
-    "../../../programs/pfusdc-arc-ingress/elf/pfusdc-arc-ingress-program"
-));
 
-mod arc_ingress_capture;
 mod egress_audit;
 mod egress_identity;
 use egress_identity::EgressRelease;
@@ -55,48 +50,8 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Capture and natively verify one finalized Arc direct-deposit witness.
-    ArcIngressCapture(arc_ingress_capture::ArcIngressCaptureArgs),
-    /// Capture and verify one live Arc validator-set change from historical state.
-    ArcValidatorTransitionCapture(arc_ingress_capture::ArcValidatorTransitionCaptureArgs),
-    /// Re-verify an authenticated Arc validator transition fixture, optionally against public RPC.
-    ArcValidatorTransitionVerify(arc_ingress_capture::ArcValidatorTransitionVerifyArgs),
-    /// Run deterministic security-field mutations against an Arc witness.
-    ArcIngressAudit {
-        #[arg(long)]
-        witness: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-    },
     /// Run the bounded consensus/exit mutation matrix against a captured egress witness.
     EgressAudit(egress_audit::EgressAuditArgs),
-    /// Execute or Groth16-prove a canonical Arc ingress witness.
-    ArcIngress {
-        #[arg(long)]
-        witness: PathBuf,
-        #[arg(long)]
-        output_dir: PathBuf,
-        #[arg(long)]
-        prove: bool,
-    },
-    /// Execute or Groth16-prove a deposit-free Arc header witness.
-    ArcHeaderSync {
-        #[arg(long)]
-        witness: PathBuf,
-        #[arg(long)]
-        output_dir: PathBuf,
-        #[arg(long)]
-        prove: bool,
-    },
-    /// Execute or Groth16-prove a finalized Arc deposit cancellation witness.
-    ArcRefund {
-        #[arg(long)]
-        witness: PathBuf,
-        #[arg(long)]
-        output_dir: PathBuf,
-        #[arg(long)]
-        prove: bool,
-    },
     /// Execute or Groth16-prove a canonical PFTL egress witness.
     Egress {
         /// Frozen ELF for the selected verifier release. Default: embedded pfETH ELF.
@@ -137,30 +92,7 @@ async fn main() -> Result<()> {
         Command::DepositEvidenceInfo { evidence, output } => {
             deposit_evidence_info(evidence, output)
         }
-        Command::ArcIngressCapture(capture) => arc_ingress_capture::capture(capture).await,
-        Command::ArcValidatorTransitionCapture(capture) => {
-            arc_ingress_capture::capture_validator_transition(capture).await
-        }
-        Command::ArcValidatorTransitionVerify(verify) => {
-            arc_ingress_capture::verify_validator_transition(verify).await
-        }
-        Command::ArcIngressAudit { witness, output } => arc_ingress_audit(witness, output),
         Command::EgressAudit(audit) => egress_audit::audit(audit),
-        Command::ArcIngress {
-            witness,
-            output_dir,
-            prove,
-        } => prove_arc_ingress(witness, output_dir, prove).await,
-        Command::ArcHeaderSync {
-            witness,
-            output_dir,
-            prove,
-        } => prove_arc_recovery(witness, output_dir, prove, true).await,
-        Command::ArcRefund {
-            witness,
-            output_dir,
-            prove,
-        } => prove_arc_recovery(witness, output_dir, prove, false).await,
         Command::Egress {
             elf,
             egress_release,
@@ -206,169 +138,6 @@ fn deposit_evidence_info(evidence_path: PathBuf, output: Option<PathBuf>) -> Res
     Ok(())
 }
 
-fn arc_ingress_audit(witness_path: PathBuf, output: PathBuf) -> Result<()> {
-    let bytes = fs::read(&witness_path)
-        .with_context(|| format!("read Arc ingress witness {}", witness_path.display()))?;
-    let witness: ArcIngressWitnessV2 = serde_json::from_slice(&bytes)
-        .with_context(|| format!("decode Arc ingress witness {}", witness_path.display()))?;
-    verify_arc_ingress_witness_v2(&witness)
-        .map_err(|error| anyhow::anyhow!("baseline Arc witness rejected: {}", error.code()))?;
-    let mut results = Vec::new();
-    let mut check = |name: &str, mutated: ArcIngressWitnessV2, expected: &str| -> Result<()> {
-        let error = verify_arc_ingress_witness_v2(&mutated)
-            .expect_err("security mutation unexpectedly verified");
-        anyhow::ensure!(
-            error.code() == expected,
-            "mutation {name} returned {}, expected {expected}",
-            error.code()
-        );
-        results.push(serde_json::json!({
-            "mutation": name,
-            "accepted": false,
-            "error_code": error.code(),
-        }));
-        Ok(())
-    };
-
-    let mut forged = witness.clone();
-    forged.signatures[0].signature[0] ^= 1;
-    check("forged_signature", forged, "ARC_INGRESS_INVALID_SIGNATURE")?;
-
-    let mut subquorum = witness.clone();
-    subquorum.signatures.truncate(1);
-    check("subquorum", subquorum, "ARC_INGRESS_SUB_QUORUM")?;
-
-    let mut receipt = witness.clone();
-    let last = receipt
-        .encoded_receipt
-        .last_mut()
-        .context("baseline receipt is empty")?;
-    *last ^= 1;
-    check("mutated_receipt", receipt, "ARC_INGRESS_RECEIPT_PROOF")?;
-
-    let mut wrong_log = witness.clone();
-    wrong_log.amount_atoms = wrong_log
-        .amount_atoms
-        .checked_add(1)
-        .context("amount mutation overflow")?;
-    check(
-        "wrong_log_fields",
-        wrong_log,
-        "ARC_INGRESS_DEPOSIT_MISMATCH",
-    )?;
-
-    let mut stale_set = witness.clone();
-    stale_set.validator_set_commitment_in[0] ^= 1;
-    check(
-        "stale_validator_set_commitment",
-        stale_set,
-        "ARC_INGRESS_VALIDATOR_SET_COMMITMENT_MISMATCH",
-    )?;
-
-    let mut wrong_rotation_account = witness.clone();
-    let account_proof_byte = wrong_rotation_account
-        .validator_registry_proof
-        .as_mut()
-        .context("baseline omitted validator registry proof")?
-        .registry_account
-        .proof_nodes
-        .first_mut()
-        .context("registry account proof is empty")?
-        .first_mut()
-        .context("registry account proof node is empty")?;
-    *account_proof_byte ^= 1;
-    check(
-        "wrong_rotation_account_proof",
-        wrong_rotation_account,
-        "ARC_INGRESS_ROTATION_ACCOUNT_PROOF",
-    )?;
-
-    let mut wrong_rotation_storage = witness.clone();
-    let storage_proof_byte = wrong_rotation_storage
-        .validator_registry_proof
-        .as_mut()
-        .context("baseline omitted validator registry proof")?
-        .storage_proofs
-        .first_mut()
-        .context("registry storage proofs are empty")?
-        .proof_nodes
-        .first_mut()
-        .context("storage proof is empty")?
-        .first_mut()
-        .context("storage proof node is empty")?;
-    *storage_proof_byte ^= 1;
-    check(
-        "wrong_rotation_storage_proof",
-        wrong_rotation_storage,
-        "ARC_INGRESS_ROTATION_STORAGE_PROOF",
-    )?;
-
-    let mut wrong_rotation_slot = witness.clone();
-    wrong_rotation_slot
-        .validator_registry_proof
-        .as_mut()
-        .context("baseline omitted validator registry proof")?
-        .storage_proofs
-        .first_mut()
-        .context("registry storage proofs are empty")?
-        .key[0] ^= 1;
-    check(
-        "wrong_rotation_storage_slot",
-        wrong_rotation_slot,
-        "ARC_INGRESS_ROTATION_STORAGE_LAYOUT",
-    )?;
-
-    let mut reordered_rotation = witness.clone();
-    anyhow::ensure!(
-        reordered_rotation.next_validators.len() > 1,
-        "rotation fixture needs at least two validators"
-    );
-    reordered_rotation.next_validators.swap(0, 1);
-    check(
-        "reordered_rotation_set",
-        reordered_rotation,
-        "ARC_INGRESS_ROTATION_STORAGE_LAYOUT",
-    )?;
-
-    let mut zero_power_rotation = witness.clone();
-    zero_power_rotation.next_validators[0].voting_power = 0;
-    check(
-        "zero_power_rotation_set",
-        zero_power_rotation,
-        "ARC_INGRESS_ROTATION_STORAGE_LAYOUT",
-    )?;
-
-    let mut duplicate_rotation = witness.clone();
-    duplicate_rotation.next_validators[1] = duplicate_rotation.next_validators[0].clone();
-    check(
-        "duplicate_rotation_validator",
-        duplicate_rotation,
-        "ARC_INGRESS_ROTATION_STORAGE_LAYOUT",
-    )?;
-
-    let mut asserted_rotation = witness;
-    asserted_rotation.validator_registry_proof = None;
-    check(
-        "unauthenticated_rotation",
-        asserted_rotation,
-        "ARC_INGRESS_ROTATION_PROOF_UNAVAILABLE",
-    )?;
-
-    let report = serde_json::json!({
-        "schema": "postfiat.pfusdc.arc_ingress_negative_suite.v1",
-        "witness": witness_path,
-        "baseline_accepted": true,
-        "results": results,
-        "replay_scope": "PFTL state transition; deposit_id replay is not a stateless guest property",
-    });
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&output, serde_json::to_vec_pretty(&report)?)?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
-}
-
 fn route_profile_info(profile_path: PathBuf, output: Option<PathBuf>) -> Result<()> {
     let bytes = fs::read(&profile_path)
         .with_context(|| format!("read route profile {}", profile_path.display()))?;
@@ -395,146 +164,12 @@ fn route_profile_info(profile_path: PathBuf, output: Option<PathBuf>) -> Result<
     Ok(())
 }
 
-async fn prove_arc_recovery(
-    path: PathBuf,
-    output: PathBuf,
-    prove: bool,
-    header: bool,
-) -> Result<()> {
-    #[cfg(debug_assertions)]
-    anyhow::ensure!(!prove, "Groth16 proving requires a --release build");
-    let input = fs::read(path)?;
-    let (elf, values, cbor) = if header {
-        let witness = serde_json::from_slice(&input)?;
-        let values = pfusdc_arc_ingress_program::verify_arc_header_sync_v1(&witness)
-            .map_err(|e| anyhow::anyhow!("{}", e.code()))?;
-        (
-            Elf::Static(include_bytes!(
-                "../../../programs/pfusdc-arc-ingress/elf/pfusdc-arc-header-sync"
-            )),
-            values,
-            serde_cbor::to_vec(&witness)?,
-        )
-    } else {
-        let witness = serde_json::from_slice(&input)?;
-        let values =
-            postfiat_pfusdc_proofs::verify_arc_refund_v1(&witness).map_err(anyhow::Error::msg)?;
-        (
-            Elf::Static(include_bytes!(
-                "../../../programs/pfusdc-egress/elf/pfusdc-arc-refund"
-            )),
-            values,
-            serde_cbor::to_vec(&witness)?,
-        )
-    };
-    let client = ProverClient::from_env().await;
-    let mut stdin = SP1Stdin::new();
-    stdin.write_vec(cbor);
-    let (executed, _) = client.execute(elf.clone(), stdin.clone()).await?;
-    anyhow::ensure!(
-        executed.to_vec() == values,
-        "Arc recovery statement mismatch"
-    );
-    fs::create_dir_all(&output)?;
-    fs::write(output.join("public-values.bin"), &values)?;
-    if prove {
-        let pk = client.setup(elf).await?;
-        let proof = client.prove(&pk, stdin).groth16().await?;
-        client.verify(&proof, pk.verifying_key(), None)?;
-        anyhow::ensure!(
-            proof.public_values.to_vec() == values,
-            "Arc proof output mismatch"
-        );
-        fs::write(output.join("proof-calldata.bin"), proof.bytes())?;
-    }
-    Ok(())
-}
-
-async fn prove_arc_ingress(witness_path: PathBuf, output_dir: PathBuf, prove: bool) -> Result<()> {
-    #[cfg(debug_assertions)]
-    if prove {
-        anyhow::bail!("Groth16 proving requires a --release build");
-    }
-    let witness_bytes = fs::read(&witness_path)
-        .with_context(|| format!("read Arc ingress witness {}", witness_path.display()))?;
-    let witness: ArcIngressWitnessV2 = serde_json::from_slice(&witness_bytes)
-        .with_context(|| format!("decode Arc ingress witness {}", witness_path.display()))?;
-    let expected = verify_arc_ingress_witness_v2(&witness).map_err(|error| {
-        anyhow::anyhow!("native Arc ingress verification failed: {}", error.code())
-    })?;
-    let expected_public_values = expected.canonical_bytes();
-    let mut stdin = SP1Stdin::new();
-    stdin.write_vec(serde_cbor::to_vec(&witness).context("encode Arc ingress witness as CBOR")?);
-    let client = ProverClient::from_env().await;
-    let started = Instant::now();
-    let (executed_public_values, report) = client.execute(ARC_INGRESS_ELF, stdin.clone()).await?;
-    let executed = executed_public_values.to_vec();
-    anyhow::ensure!(
-        executed == expected_public_values,
-        "SP1 Arc ingress output differs from native canonical public values"
-    );
-    fs::create_dir_all(&output_dir)?;
-    fs::write(output_dir.join("public-values.bin"), &executed)?;
-    fs::write(
-        output_dir.join("public-values.sha3-384"),
-        hex::encode(Sha3_384::digest(&executed)),
-    )?;
-    fs::write(
-        output_dir.join("execute-report.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "schema": "postfiat.pfusdc.arc_ingress_execute_report.v1",
-            "witness": witness_path,
-            "elapsed_ms": started.elapsed().as_millis(),
-            "instruction_count": report.total_instruction_count(),
-            "public_values_bytes": executed.len(),
-        }))?,
-    )?;
-    println!(
-        "Arc ingress witness executed: {} cycles in {} ms",
-        report.total_instruction_count(),
-        started.elapsed().as_millis()
-    );
-    if prove {
-        let setup_started = Instant::now();
-        let pk = client.setup(ARC_INGRESS_ELF).await?;
-        let proof = client.prove(&pk, stdin).groth16().await?;
-        client.verify(&proof, pk.verifying_key(), None)?;
-        anyhow::ensure!(
-            proof.public_values.to_vec() == expected_public_values,
-            "verified Arc ingress proof contains unexpected public values"
-        );
-        fs::write(output_dir.join("proof.bin"), bincode::serialize(&proof)?)?;
-        fs::write(output_dir.join("proof-calldata.bin"), proof.bytes())?;
-        fs::write(
-            output_dir.join("proof-report.json"),
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "schema": "postfiat.pfusdc.arc_ingress_proof_report.v1",
-                "program_vkey": pk.verifying_key().bytes32(),
-                "proof_mode": "groth16",
-                "setup_and_prove_ms": setup_started.elapsed().as_millis(),
-                "proof_bytes": proof.bytes().len(),
-                "public_values_bytes": proof.public_values.to_vec().len(),
-            }))?,
-        )?;
-        println!(
-            "verified Arc ingress Groth16 proof; vkey {}",
-            pk.verifying_key().bytes32()
-        );
-    }
-    Ok(())
-}
-
 async fn program_info(output: Option<PathBuf>) -> Result<()> {
     let client = ProverClient::from_env().await;
-    let arc_ingress = client.setup(ARC_INGRESS_ELF).await?;
     let egress = client.setup(EGRESS_ELF).await?;
     let document = serde_json::json!({
         "schema": "postfiat.pfusdc.tier4_program_info.v1",
         "sp1_sdk_version": "6.3.1",
-        "arc_ingress": {
-            "elf_sha256": hex::encode(Sha256::digest(&*ARC_INGRESS_ELF)),
-            "program_vkey": arc_ingress.verifying_key().bytes32(),
-        },
         "egress": {
             "elf_sha256": hex::encode(Sha256::digest(&*EGRESS_ELF)),
             "program_vkey": egress.verifying_key().bytes32(),
@@ -753,10 +388,14 @@ async fn prove_checkpoint(
 }
 
 #[test]
-fn only_shared_and_arc_prover_commands_remain() {
+fn only_egress_prover_commands_remain() {
     use clap::CommandFactory;
     let cli = Args::command();
     for name in [
+        "arc-ingress",
+        "arc-ingress-audit",
+        "arc-refund",
+        "arc-header-sync",
         "ingress",
         "ingress-capture",
         "ingress-audit",
@@ -772,15 +411,7 @@ fn only_shared_and_arc_prover_commands_remain() {
         assert!(cli.find_subcommand(name).is_none(), "{name}");
         assert!(cli.find_subcommand(format!("{name}-capture")).is_none());
     }
-    for name in [
-        "program-info",
-        "arc-ingress",
-        "arc-ingress-capture",
-        "arc-refund",
-        "arc-header-sync",
-        "egress",
-        "checkpoint",
-    ] {
+    for name in ["program-info", "egress", "checkpoint"] {
         assert!(cli.find_subcommand(name).is_some(), "{name}");
     }
 }

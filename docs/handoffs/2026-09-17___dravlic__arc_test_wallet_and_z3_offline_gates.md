@@ -74,7 +74,7 @@ Z3 work submitted no transaction or signature and made no fleet or candidate cha
   executes at most one step; attempt markers prevent automatic retries.
   Dry-run prints commands and writes an unverifiable skeleton. Execution
   fails closed when Arc tooling is absent: **main has no Arc commands; use
-  the qualified lineage**. The [dry-run sheet](../runbooks/z3-cycle-dry-run.md)
+  the qualified lineage**. The [dry-run sheet](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/runbooks/z3-cycle-dry-run.md)
   supplies ordered commands, operator placeholders, read-backs, and hard stops.
   Recorded tests: cycle/composition 32 passed; full Python suite 567 passed,
   3 skipped, 103 subtests; driver 25 passed. The operator reran the Z3 and
@@ -140,7 +140,7 @@ Z3 work submitted no transaction or signature and made no fleet or candidate cha
 
 - [Z3 plan](../plans/active/z3-navcoin-roundtrip-plan.md),
   [Arc MVP specification](https://github.com/postfiatorg/postfiatl1v2/blob/81a5a38c/docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md),
-  [dry-run command sheet](../runbooks/z3-cycle-dry-run.md).
+  [dry-run command sheet](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/runbooks/z3-cycle-dry-run.md).
 - Tests: [reserve driver](https://github.com/postfiatorg/postfiatl1v2/blob/81a5a38c/scripts/test-a666-pfusdc-reserve-demo.py),
   [cycle verifier](https://github.com/postfiatorg/postfiatl1v2/blob/81a5a38c/python/tests/test_z3_cycle.py),
   [composition](https://github.com/postfiatorg/postfiatl1v2/blob/81a5a38c/python/tests/test_z3_composition.py),

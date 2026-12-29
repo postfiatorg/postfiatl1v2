@@ -47,7 +47,7 @@ performed for this completion pass.
 | E4 | Namespaced nonce, no admin custody | **LOCAL COMPLETE** | contract storage and Foundry nonce-slot test |
 | E5 | Mainnet and Arbitrum implementation deployment | **LIVE EVIDENCE COMPLETE** | Ethereum `0x0c51DB40B16691319E027Ae7E1fb71A8D4F2b8bA`; Arbitrum `0xf56aB47F7D720c96145E1404E2630954F6b2F16A` |
 | E6 | External review before relying on a reviewed release | **EXTERNAL GATE** | Exact manifest binds `ExitExecutorV1`, WETH vault, finality verifier and both guests; `external-review.json` is `PENDING`; existing ExitExecutor is explicitly unreviewed v1 and must be redeployed after review |
-| E7 | WETH vault with pfETH scaling and route-bound proof release | **LOCAL COMPLETE** | `WETHBridgeVaultL1.sol`; 6 tests in `WETHBridgeVaultL1.t.sol` |
+| E7 | WETH vault with pfETH scaling and route-bound proof release | **LOCAL COMPLETE** | [`WETHBridgeVaultL1.sol`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/crates/ethereum-contracts/src/WETHBridgeVaultL1.sol); 6 tests in [`WETHBridgeVaultL1.t.sol`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/crates/ethereum-contracts/test/WETHBridgeVaultL1.t.sol) |
 | E8 | Exact `1 pfETH atom = 10^9 WETH wei` and u64 aggregate conservation | **LOCAL COMPLETE** | contract constants/tests and ingress guest |
 | E9 | CREATE2 same-address convenience | **OPTIONAL PHASE 2** | explicitly optional; deterministic nonce-based predicted addresses are packaged |
 
@@ -100,7 +100,7 @@ performed for this completion pass.
 
 | ID | Requirement | Status | Concrete evidence |
 | --- | --- | --- | --- |
-| A1 | WETH-specific Ethereum ingress guest, slot-3 policy, tests and vkey | **LOCAL COMPLETE** | `programs/pfeth-eth-mainnet-ingress`; shared verifier in `programs/pfusdc-eth-mainnet-ingress/src/lib.rs`; vkey in package |
+| A1 | WETH-specific Ethereum ingress guest, slot-3 policy, tests and vkey | **LOCAL COMPLETE** | [`programs/pfeth-eth-mainnet-ingress`](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfeth-eth-mainnet-ingress); shared verifier in `programs/pfusdc-eth-mainnet-ingress/src/lib.rs`; vkey in package |
 | A2 | PFETH asset id, precision, route and execution selection | **LOCAL COMPLETE** | `crates/types` and `crates/execution` changes plus focused tests |
 | A3 | Deploy WETH-bound `PFTLFinalityVerifierV1` | **LOCAL COMPLETE package / EXTERNAL GATE live** | deterministic init code and predicted address in deployment package; review/fresh checkpoint/funds required |
 | A4 | Deploy `WETHBridgeVaultL1` | **LOCAL COMPLETE package / EXTERNAL GATE live** | deterministic init code, predicted address and runtime-hash readback check |
@@ -169,7 +169,7 @@ live return flow.
 - `cargo test -p postfiat-execution --locked` — **190 passed**.
 - `scripts/test-proof-public-input-inventory` — **PASS**, 7 systems,
   150 public fields, 93 source hashes.
-- `scripts/test-pfeth-eth-mainnet-package` — **PASS**, deterministic package,
+- [`scripts/test-pfeth-eth-mainnet-package`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/scripts/test-pfeth-eth-mainnet-package) — **PASS**, deterministic package,
   review/checkpoint gates enforced, zero live transactions.
 - StakeHub focused shielded-exit and dashboard suite — **173 passed**.
 - StakeHub Python compileall — **PASS**.

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -113,6 +114,44 @@ class RouteEpochAdvanceTests(unittest.TestCase):
             capture_output=True,
             check=False,
         )
+
+    def test_route_epoch_builder_uses_explicit_profile_and_remaining_capacity(self) -> None:
+        fixtures = runpy.run_path(str(PROGRAM.with_name("test-a666-pfusdc-reserve-demo.py")))
+        status = fixtures["route"](
+            paused=True,
+            issue_capacity_remaining_atoms=10**9,
+            redeem_capacity_remaining_atoms=2 * 10**9,
+            max_nav_age_blocks=256,
+        )
+        nav = fixtures["nav"](epoch=status["pricing_nav_epoch"] + 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "route.json").write_text(json.dumps(status))
+            (root / "nav.json").write_text(json.dumps(nav))
+            (root / "identities.json").write_text(json.dumps(fixtures["IDENTITIES"]))
+            # This offline builder checks only that the path exists.
+            (root / "placeholder").touch()
+            result = subprocess.run(
+                [
+                    sys.executable, str(PROGRAM.resolve()),
+                    "--route-status", "route.json",
+                    "--nav-manifest", "nav.json",
+                    "--identities", "identities.json",
+                    "--operator", fixtures["SUBSCRIBER"],
+                    "--issuer-key-file", "placeholder",
+                    "--valid-from-height", "10",
+                    "--output-dir", "built",
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads((root / "built/route-epoch-advance-manifest.json").read_text())
+            request = json.loads((root / "built/route-epoch-advance.ops.json").read_text())
+        self.assertEqual(request["operations"][0]["operation"]["operator"], fixtures["SUBSCRIBER"])
+        self.assertEqual(manifest["next_policy"]["issue_capacity_atoms"], 10**9)
+        self.assertEqual(manifest["next_policy"]["redeem_capacity_atoms"], 2 * 10**9)
 
     def test_paused_live_route_can_advance_during_migration(self) -> None:
         result = self.run_builder(route(paused=True))

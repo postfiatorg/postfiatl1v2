@@ -109,7 +109,7 @@ Public address: `0xC75Bf05Ce82d6f4b6139dd9446D6De5F5994a4CB`.
 | eth_getTransactionReceipt(faucet transaction) | **status 1** (`0x1`), block **62549207** (`0x3ba6cd7`) | `2026-09-17T11:18:26.546444Z` |
 | Faucet rate limit documented in repository | No numeric rate limit found in main or the cited candidate’s Arc documentation; unknown. The MVP spec asks that limits be recorded. | `2026-09-17T11:19:51.711071Z`–`2026-09-17T11:19:51.812468Z` |
 
-Faucet transaction: `0x96ef5060b64f2811b531a0b3cb0f8cedab59caee7cd76fd0a49ecd9c8ed95c75`. Its receipt contains both the native `20000000000000000000` and system-token `20000000` transfer representations to this wallet. They represent the same 20 USDC, not additive funds; native gas expenditure draws on that balance. The read-back agrees with the user’s 09:58Z balance. The faucet was not visited or called. Repository limit reference: [Arc MVP specification, USDC conformance](../specs/pfusdc-arc-mvp-testnet-spec-20260828.md).
+Faucet transaction: `0x96ef5060b64f2811b531a0b3cb0f8cedab59caee7cd76fd0a49ecd9c8ed95c75`. Its receipt contains both the native `20000000000000000000` and system-token `20000000` transfer representations to this wallet. They represent the same 20 USDC, not additive funds; native gas expenditure draws on that balance. The read-back agrees with the user’s 09:58Z balance. The faucet was not visited or called. Repository limit reference: [Arc MVP specification, USDC conformance](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md).
 
 ## Operator inputs still missing for G1/G4
 
