@@ -2,6 +2,30 @@ import { sha3_384DomainHex } from './evm.js';
 import { isValidAddress } from './utils.js';
 import { parseAccountResult } from './rpc-client.js';
 
+// Keep ML-DSA off the initial wallet load. Only locally verified decisions
+// can pass this identity check. JSON from storage or an RPC cannot.
+const verifiedDecisions = new WeakSet();
+
+export async function verifiedFastPayDecision(signedOrder, committee, response, tip) {
+  if (!response?.result?.answers?.length) return null;
+  const { verifyFastPayFence } = await import('./fastpay-fence.js');
+  const decision = verifyFastPayFence(signedOrder, committee, response, tip);
+  if (decision) verifiedDecisions.add(decision);
+  return decision;
+}
+
+export function isVerifiedFastPayDecision(result) {
+  return verifiedDecisions.has(result);
+}
+
+export function fastPayStatusLabel(result) {
+  if (isVerifiedFastPayDecision(result)) return result.status === 'confirmed' ? 'final' : 'cancelled';
+  const status = typeof result === 'string' ? result : result?.status;
+  if (status === 'finalized') return 'accepted by validators, on its way';
+  if (['expired', 'retired'].includes(status)) return status;
+  return 'pending';
+}
+
 export function looksLikePublicKeyHex(value) {
   const text = String(value || '').trim();
   return text.length >= 128 && text.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(text);
