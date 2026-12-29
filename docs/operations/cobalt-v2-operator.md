@@ -44,6 +44,14 @@ Each view member has one reserved place. A newly confirmed member connection rep
 
 Keep every slot proof and the Cobalt public keys of its signers forever. Once a final block lists the amendment, other slot messages can go after ratification and the validator's own ACCEPT. Retain the winning text, value and round for each pruned slot. Never reopen that slot for agreement, even if some peer votes are missing. Keep later matching proof votes from members of any of your installed views. The original slot view still governs ratification. CHECKs through the final Z can go only once the listings match local ratifications in both directions through Z. Keep the highest pruned local CHECK time.
 
+## Monitoring clocks and blocks
+
+Keep each validator synchronized to independent time sources. Inspect `BlockStatus` (`remaining_block_time_ms`, `first_incomplete`, `clock_offset_ms`) alongside `Status`:
+
+- **Clock drift:** alert if `clock_offset_ms` drifts more than five seconds in either direction from peers, or if `first_incomplete.check_signers` shows fewer than five timely CHECKs for the current mark, before block votes or due rule changes stall.
+- **Incomplete CHECK marks:** a non-`None` `first_incomplete` (`time_ms`, `check_signers`, `blocking_slot`) together with `remaining_block_time_ms` shows why Z cannot yet advance (`blocking_slot` is the lowest unratified slot named by CHECKs). Restore peer reachability or clock sync before `remaining_block_time_ms` reaches zero.
+- **Unknown changes (COB-18):** when a ratified rule switch or setting exceeds the running binary's capabilities, `CobaltV2BlockNode::may_vote` returns `VoteOutcome::AbstainUnknownChange` listing each `UnknownAmendmentReport` (`slot`, `time_ms`, `change`) in slot order, with the first report's `slot` identifying the first unsupported slot. Upgrade before the due rule switch arrives or the change takes effect.
+
 ## Before a holder leaves
 
 Check that each coin key remains reachable through unblocked validators that listen to its unblocked dealer or to at least **t + 1** unblocked holders of the same sharing. Every coin needs every listed key.

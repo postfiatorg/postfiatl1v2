@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use postfiat_consensus_cobalt::v2::{
@@ -265,6 +265,14 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
+    pub(crate) fn coin_key_check<'a>(&self, check: CheckCoinKey<'a>) -> CheckCoinKey<'a> {
+        if self.coin.is_some() {
+            &postfiat_consensus_cobalt::v2::wire::check_cobalt_coin_key
+        } else {
+            check
+        }
+    }
+
     pub fn new(bind: SocketAddr, view: TrustView, genesis: GenesisConfig) -> Self {
         Self {
             initial_now_ms: None,
@@ -323,8 +331,34 @@ struct PortionCursor {
     stored_any: bool,
 }
 
+// A slow validator discards CHECKs more than two minutes ahead (COB-20).
+// Keep just one verified mark per trusted signer for diagnostics. Never
+// persist these samples or feed them back into agreement or catch-up.
+#[derive(Default)]
+struct PeerMarks {
+    latest: BTreeMap<ValidatorId, (u64, Instant)>,
+}
+
+impl PeerMarks {
+    const MAX_AGE: Duration = Duration::from_secs(120);
+
+    fn observe(&mut self, view: &TrustView, sender: ValidatorId, t: u64) {
+        if sender == view.owner || !view.trusts(sender) {
+            return;
+        }
+        if self
+            .latest
+            .get(&sender)
+            .is_none_or(|&(last, seen)| t > last || seen.elapsed() > Self::MAX_AGE)
+        {
+            self.latest.insert(sender, (t, Instant::now()));
+        }
+    }
+}
+
 pub struct CobaltV2Node<'a> {
     engine: SlotsEngine<'a>,
+    peer_marks: PeerMarks,
     store: CobaltV2DiskStore,
     transport: CobaltV2Transport<'a>,
     peers: BTreeMap<SocketAddr, Peer>,
@@ -361,7 +395,21 @@ impl<'a> CobaltV2Node<'a> {
         signer: &'a SignatureKeyPair,
         check: CheckCoinKey<'a>,
     ) -> io::Result<Self> {
-        Self::start(data_dir.into(), config, signer, check, true)
+        Self::create_new_with(data_dir.into(), config, signer, check, |_| Ok(()))
+    }
+
+    /// The block adapter holds the same first-start reservation while it
+    /// publishes the start anchor, before the runtime claims this identity.
+    pub(crate) fn create_new_with(
+        data_dir: PathBuf,
+        config: NodeConfig,
+        signer: &'a SignatureKeyPair,
+        check: CheckCoinKey<'a>,
+        prepare: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let store = CobaltV2DiskStore::create_new(&data_dir)?;
+        prepare(&data_dir)?;
+        Self::start(store, config, signer, check, true)
     }
 
     pub fn open_existing(
@@ -370,11 +418,17 @@ impl<'a> CobaltV2Node<'a> {
         signer: &'a SignatureKeyPair,
         check: CheckCoinKey<'a>,
     ) -> io::Result<Self> {
-        Self::start(data_dir.into(), config, signer, check, false)
+        Self::start(
+            CobaltV2DiskStore::open_existing(data_dir)?,
+            config,
+            signer,
+            check,
+            false,
+        )
     }
 
     fn start(
-        data_dir: PathBuf,
+        store: CobaltV2DiskStore,
         config: NodeConfig,
         signer: &'a SignatureKeyPair,
         check: CheckCoinKey<'a>,
@@ -383,15 +437,11 @@ impl<'a> CobaltV2Node<'a> {
         if config.sync_interval.is_zero() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let check: CheckCoinKey<'a> = if config.coin.is_some() {
-            &postfiat_consensus_cobalt::v2::wire::check_cobalt_coin_key
-        } else {
-            check
-        };
+        let check = config.coin_key_check(check);
         let chain = config.view.chain.encode();
         let genesis_first_time = config.genesis.first_time;
         let now_ms = config.initial_now_ms.unwrap_or(genesis_first_time);
-        let (store, mut engine, mut sends, loaded_keys) = if fresh {
+        let (mut engine, mut sends, loaded_keys) = if fresh {
             let mut engine = SlotsEngine::new(
                 config.view,
                 signer,
@@ -401,9 +451,8 @@ impl<'a> CobaltV2Node<'a> {
             )
             .map_err(invalid)?;
             engine.advance_time(now_ms);
-            (None, engine, Vec::new(), 0)
+            (engine, Vec::new(), 0)
         } else {
-            let store = CobaltV2DiskStore::open_existing(&data_dir)?;
             let snapshot = store.load_existing()?.ok_or(io::ErrorKind::NotFound)?;
             let state = decode_snapshot(snapshot, check).map_err(invalid)?;
             let loaded_keys = state.known_keys.len();
@@ -423,7 +472,7 @@ impl<'a> CobaltV2Node<'a> {
                 now_ms,
             )
             .map_err(invalid)?;
-            (Some(store), engine, sends, loaded_keys)
+            (engine, sends, loaded_keys)
         };
         if let Some(coin) = config.coin {
             let view = engine.view_for_slot(1);
@@ -450,14 +499,11 @@ impl<'a> CobaltV2Node<'a> {
             signer,
             engine.active_view_members(),
         )?;
-        // A new lock marks this identity as used. Finish all configuration
-        // and coin checks before creating it, so a failed setup is retryable.
-        let store = match store {
-            Some(existing) => existing,
-            None => CobaltV2DiskStore::create_new(data_dir)?,
-        };
+        // Only the first snapshot claims a new identity. Configuration,
+        // coin loading and binding failures leave the reservation retryable.
         let mut node = Self {
             engine,
+            peer_marks: PeerMarks::default(),
             store,
             check,
             chain,
@@ -521,7 +567,7 @@ impl<'a> CobaltV2Node<'a> {
         self.peers.iter().map(|(&addr, p)| (addr, p.id))
     }
 
-    fn running(&self) -> io::Result<()> {
+    pub(crate) fn running(&self) -> io::Result<()> {
         if self.halted {
             return Err(io::Error::other("Cobalt v2 commit failed, reload required"));
         }
@@ -728,6 +774,7 @@ impl<'a> CobaltV2Node<'a> {
 
     fn refresh_members(&mut self) {
         let members = self.engine.active_view_members();
+        self.peer_marks.latest.retain(|id, _| members.contains(id));
         self.transport.set_view_members(members.clone());
         self.retain_cursors(members);
         self.retain_connected();
@@ -1023,7 +1070,14 @@ impl<'a> CobaltV2Node<'a> {
     /// vote or answer can leave this cycle until the entire batch is durable.
     pub fn poll(&mut self) -> io::Result<()> {
         self.running()?;
-        let incoming = self.transport.poll_for(&self.engine)?;
+        let view = self
+            .engine
+            .view_for_slot(self.engine.lowest_unratified_slot());
+        let incoming = self
+            .transport
+            .poll_for_with_check_times(&self.engine, |id, t| {
+                self.peer_marks.observe(view, ValidatorId(id), t);
+            })?;
         self.retain_connected();
         let mut new = Vec::new();
         for addr in self.transport.peers() {
@@ -1196,10 +1250,16 @@ impl<'a> CobaltV2Node<'a> {
             return Ok(false);
         }
         if received.deferred_charge {
-            if self
+            if let Some(msg) = self
                 .engine
-                .drops_future_gossip(ValidatorId(received.peer_id), frame)
+                .discarded_gossip(ValidatorId(received.peer_id), frame)
             {
+                if let MessageBody::Check { time, .. } = msg.body {
+                    let view = self
+                        .engine
+                        .view_for_slot(self.engine.lowest_unratified_slot());
+                    self.peer_marks.observe(view, msg.sender, time);
+                }
                 return Ok(false);
             }
             self.charge(&received, PeerCharge::Valid)?;
@@ -1501,6 +1561,44 @@ impl CobaltV2Node<'_> {
         self.status(self.engine.last_check_t().unwrap_or(0))
     }
 
+    /// Estimate local time minus the median latest CHECK of a strict majority
+    /// of distinct peers in the open slot's view. Ignore marks more than two
+    /// minutes behind X. Out-of-window observations also expire on receipt age.
+    pub(crate) fn clock_offset_ms(&self, now_ms: u64) -> Option<i64> {
+        if now_ms == 0 {
+            return None;
+        }
+        let view = self
+            .engine
+            .view_for_slot(self.engine.lowest_unratified_slot());
+        let mut peers = view.trusted_list();
+        peers.remove(&view.owner);
+        let since = now_ms.saturating_sub(PeerMarks::MAX_AGE.as_millis() as u64);
+        let observed = self
+            .peer_marks
+            .latest
+            .iter()
+            .filter_map(|(&id, &(t, seen))| {
+                (t >= since && seen.elapsed() <= PeerMarks::MAX_AGE).then_some((id, t))
+            });
+        let mut latest = BTreeMap::<ValidatorId, u64>::new();
+        for (id, t) in self.engine.check_times_since(since).chain(observed) {
+            if peers.contains(&id) {
+                let entry = latest.entry(id).or_default();
+                *entry = (*entry).max(t);
+            }
+        }
+        if latest.len() <= peers.len() / 2 {
+            return None;
+        }
+        let mut times: Vec<_> = latest.into_values().collect();
+        times.sort_unstable();
+        let median = times[(times.len() - 1) / 2].midpoint(times[times.len() / 2]);
+        let offset = i128::from(now_ms) - i128::from(median);
+        Some(offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+    }
+
+    /// `through` is the requested COB-16 completeness target, not local time.
     pub fn status(&self, through: u64) -> io::Result<Status> {
         self.running()?;
         let e = &self.engine;

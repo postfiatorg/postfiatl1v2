@@ -865,17 +865,29 @@ impl<'a> CobaltV2Transport<'a> {
     /// Apply the COB-20 window to non-coin member gossip. Unsolicited
     /// SHARE and COIN always pay the ordinary point, even when discarded.
     pub fn poll_for(&mut self, engine: &SlotsEngine<'_>) -> io::Result<Vec<ReceivedFrame>> {
-        self.poll_inner(Instant::now(), Some(engine))
+        self.poll_for_with_check_times(engine, |_, _| {})
+    }
+
+    /// Observe the signer and T of verified CHECKs that may fall outside
+    /// the local log window, from both discarded gossip and signed portions.
+    /// Observation never changes admission or charging.
+    pub fn poll_for_with_check_times(
+        &mut self,
+        engine: &SlotsEngine<'_>,
+        mut observe: impl FnMut(ValidatorId, u64),
+    ) -> io::Result<Vec<ReceivedFrame>> {
+        self.poll_inner(Instant::now(), Some(engine), &mut observe)
     }
 
     fn poll_at(&mut self, now: Instant) -> io::Result<Vec<ReceivedFrame>> {
-        self.poll_inner(now, None)
+        self.poll_inner(now, None, &mut |_, _| {})
     }
 
     fn poll_inner(
         &mut self,
         now: Instant,
         engine: Option<&SlotsEngine<'_>>,
+        observe: &mut dyn FnMut(ValidatorId, u64),
     ) -> io::Result<Vec<ReceivedFrame>> {
         self.stranger_charges
             .retain(|_, (_, seen)| now.duration_since(*seen) < STRANGER_MEMORY);
@@ -955,7 +967,13 @@ impl<'a> CobaltV2Transport<'a> {
                                 complete,
                                 next,
                                 checked,
-                            } => (None, complete, next.map(|m| *m), Some(checked)),
+                            } => {
+                                let msg = checked.message();
+                                if let MessageBody::Check { time, .. } = msg.body {
+                                    observe(msg.sender.0, time);
+                                }
+                                (None, complete, next.map(|m| *m), Some(checked))
+                            }
                             Reply::Coin(checked) => (None, false, None, Some(checked)),
                             Reply::Other => (None, false, None, None),
                         };
@@ -963,14 +981,18 @@ impl<'a> CobaltV2Transport<'a> {
                         if member
                             && !requested
                             && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13))
-                            && engine.is_some_and(|n| {
-                                n.drops_future_gossip(
+                        {
+                            if let Some(msg) = engine.and_then(|n| {
+                                n.discarded_gossip(
                                     postfiat_consensus_cobalt::v2::wire::ValidatorId(p.id),
                                     &frame,
                                 )
-                            })
-                        {
-                            continue;
+                            }) {
+                                if let MessageBody::Check { time, .. } = msg.body {
+                                    observe(msg.sender.0, time);
+                                }
+                                continue;
+                            }
                         }
                         let resuming =
                             member && requests::is_portion_resume(&frame, &self.local.chain);
