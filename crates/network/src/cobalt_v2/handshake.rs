@@ -5,7 +5,29 @@ use postfiat_crypto_provider::{
 
 const CONTEXT: &[u8] = b"postfiat.cobalt.v2";
 const TAG: &[u8] = b"postfiat.cobalt.handshake.v2\0";
+const ROLE_CLIENT: u8 = 1;
+const ROLE_SERVER: u8 = 2;
 const INIT: usize = ML_DSA_87_PUBLIC_KEY_BYTES + 32;
+
+fn transcript(
+    chain: &[u8],
+    role: u8,
+    signer_id: &ValidatorId,
+    peer_id: &ValidatorId,
+    signer_nonce: &[u8],
+    peer_nonce: &[u8],
+) -> Vec<u8> {
+    [
+        TAG,
+        chain,
+        &[role],
+        signer_id,
+        peer_id,
+        signer_nonce,
+        peer_nonce,
+    ]
+    .concat()
+}
 
 pub(super) struct Identity<'a> {
     pub chain: Vec<u8>,
@@ -90,15 +112,30 @@ impl Handshake {
         if id == local.id {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        let (cn, sn, ci, si) = if self.client {
-            (self.nonce.as_slice(), nonce, local.id, id)
+        let (my_role, peer_role) = if self.client {
+            (ROLE_CLIENT, ROLE_SERVER)
         } else {
-            (nonce, self.nonce.as_slice(), id, local.id)
+            (ROLE_SERVER, ROLE_CLIENT)
         };
-        let transcript = [TAG, local.chain.as_slice(), cn, sn, &ci, &si].concat();
-        self.outgoing = signature::sign(MlDsa87, &local.signer.private_key, CONTEXT, &transcript)
-            .map_err(invalid)?;
-        self.remote = Some((id, Arc::new(key.try_into().map_err(invalid)?), transcript));
+        let mine = transcript(
+            local.chain.as_slice(),
+            my_role,
+            &local.id,
+            &id,
+            &self.nonce,
+            nonce,
+        );
+        let theirs = transcript(
+            local.chain.as_slice(),
+            peer_role,
+            &id,
+            &local.id,
+            nonce,
+            &self.nonce,
+        );
+        self.outgoing =
+            signature::sign(MlDsa87, &local.signer.private_key, CONTEXT, &mine).map_err(invalid)?;
+        self.remote = Some((id, Arc::new(key.try_into().map_err(invalid)?), theirs));
         self.incoming.resize(ML_DSA_87_SIGNATURE_BYTES, 0);
         self.read = 0;
         self.written = 0;

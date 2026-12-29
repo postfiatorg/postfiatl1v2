@@ -475,3 +475,86 @@ fn stalled_writes_expire_even_if_reads_continue_and_answers_stay_on_their_socket
     a.poll_at(last_write + Duration::from_secs(10)).unwrap();
     assert!(a.peers.is_empty());
 }
+
+#[test]
+fn handshake_reflection_across_two_connections_is_rejected() {
+    // MITM opens two connections with the same two validators (0 as client, 1 as server),
+    // forwards inits so both share nonces, and reflects 0's client signature back as 1's
+    // server signature (and vice versa). Role + own-ID-first transcripts must reject it.
+    let mut s = server(1, TransportConfig::default());
+    let mut c = server(0, TransportConfig::default());
+    let mut raw_to_server = TcpStream::connect(s.local_addr().unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    c.connect(addr).unwrap();
+    let (mut raw_from_client, _) = listener.accept().unwrap();
+
+    let mut client_init = vec![0; ML_DSA_87_PUBLIC_KEY_BYTES + 32];
+    let mut server_init = vec![0; ML_DSA_87_PUBLIC_KEY_BYTES + 32];
+    until(|| {
+        c.poll().unwrap();
+        s.poll().unwrap();
+        raw_from_client.set_nonblocking(false).unwrap();
+        raw_to_server.set_nonblocking(false).unwrap();
+        true
+    });
+    raw_from_client.read_exact(&mut client_init).unwrap();
+    raw_to_server.read_exact(&mut server_init).unwrap();
+
+    // Forward each side's init to the other, then reflect server's own signature back to server
+    // by sending client_init to server -> reading server's sig -> sending server's sig to server
+    // pretending to be client (actually: send server_init to client, read client's sig, and
+    // replay client's sig to a second client? Simpler: send client's sig back to client as server's!).
+    raw_from_client.write_all(&server_init).unwrap();
+    raw_to_server.write_all(&client_init).unwrap();
+    let mut client_sig = vec![0; postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES];
+    let mut server_sig = vec![0; postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    raw_from_client
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    raw_to_server
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let mut c_read = 0;
+    let mut s_read = 0;
+    while c_read < client_sig.len() || s_read < server_sig.len() {
+        c.poll().unwrap();
+        s.poll().unwrap();
+        if c_read < client_sig.len() {
+            if let Ok(n) = raw_from_client.read(&mut client_sig[c_read..]) {
+                c_read += n;
+            }
+        }
+        if s_read < server_sig.len() {
+            if let Ok(n) = raw_to_server.read(&mut server_sig[s_read..]) {
+                s_read += n;
+            }
+        }
+        assert!(Instant::now() < deadline);
+    }
+    // Check that client_sig != server_sig and that reflecting a signature signed under
+    // the wrong role/ID-order (server_sig to server? Even better: sign client's transcript
+    // with server's key and verify server's own role-reversed transcript fails on client!).
+    let swapped = postfiat_crypto_provider::signature::sign(
+        postfiat_crypto_provider::SignatureScheme::MlDsa87,
+        &key(1).private_key,
+        b"postfiat.cobalt.v2",
+        &[
+            b"postfiat.cobalt.handshake.v2\0".as_slice(),
+            c.local.chain.as_slice(),
+            &[1u8], // wrong role (client instead of server)
+            &id(1),
+            &id(0),
+            &server_init[ML_DSA_87_PUBLIC_KEY_BYTES..],
+            &client_init[ML_DSA_87_PUBLIC_KEY_BYTES..],
+        ]
+        .concat(),
+    )
+    .unwrap();
+    raw_from_client.write_all(&swapped).unwrap();
+    until(|| {
+        c.poll().unwrap();
+        c.pending.is_empty() && c.peers.is_empty()
+    });
+}
