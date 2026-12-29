@@ -2,7 +2,7 @@
 //! the payload and signature, never the length itself.
 
 use postfiat_crypto_provider::{
-    hash_bytes, sha3_256_bytes, signature, SignatureError, SignatureKeyPair,
+    hash_bytes, sha3_256_bytes, sha3_384_bytes, signature, SignatureError, SignatureKeyPair,
     SignatureScheme::MlDsa87, ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES,
 };
 
@@ -20,6 +20,7 @@ pub type PublicKey = [u8; ML_DSA_87_PUBLIC_KEY_BYTES];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Length,
+    MessageTooLarge,
     TrailingBytes,
     InvalidAscii,
     InvalidSubset,
@@ -27,6 +28,7 @@ pub enum Error {
     InvalidAction,
     InvalidBit,
     InvalidBitSet,
+    InvalidValueSet,
     InvalidRound,
     UnexpectedCoin,
     ConflictingInput,
@@ -131,6 +133,51 @@ impl Digest {
                 .try_into()
                 .expect("SHA3-384 output width"),
         )
+    }
+}
+
+/// Appendix A. Derived order is the lexicographic order of the 56 wire bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Value {
+    pub amendment_digest: Digest,
+    pub time: u64,
+}
+
+impl Value {
+    const WIDTH: usize = 56;
+
+    pub fn encode(&self) -> [u8; Self::WIDTH] {
+        let mut bytes = [0; Self::WIDTH];
+        bytes[..48].copy_from_slice(&self.amendment_digest.0);
+        bytes[48..].copy_from_slice(&self.time.to_be_bytes());
+        bytes
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            amendment_digest: Digest(r.array()?),
+            time: r.u64()?,
+        })
+    }
+
+    /// COB-10 uses an untagged digest, compared most significant byte first.
+    pub fn rank(&self, coin: &[u8; 48]) -> [u8; 48] {
+        let mut bytes = [0; Self::WIDTH + 48];
+        bytes[..Self::WIDTH].copy_from_slice(&self.encode());
+        bytes[Self::WIDTH..].copy_from_slice(coin);
+        sha3_384_bytes(&bytes)
+    }
+
+    pub(super) fn check_cont(chain: &Chain, values: &[Self]) -> Result<(), Error> {
+        // Bound the entire signed message before allocating its payload.
+        let fixed = chain.encode().len() + 32 + 8 + 1 + 4 + 4 + ML_DSA_87_SIGNATURE_BYTES;
+        if values.len() > (MAX_MESSAGE_BYTES - fixed) / Self::WIDTH {
+            return Err(Error::MessageTooLarge);
+        }
+        if !values.windows(2).all(|w| w[0] < w[1]) {
+            return Err(Error::InvalidValueSet);
+        }
+        Ok(())
     }
 }
 
@@ -583,6 +630,22 @@ pub enum MessageBody {
         proposer: ValidatorId,
         amendment_digest: Digest,
     },
+    ValueInit {
+        round: u32,
+        value: Value,
+    },
+    ValueElect {
+        round: u32,
+        value: Value,
+    },
+    ValueFinish {
+        round: u32,
+        value: Value,
+    },
+    ValueCont {
+        round: u32,
+        values: Vec<Value>,
+    },
     BinaryInit {
         cob10_round: u32,
         round: u32,
@@ -613,6 +676,10 @@ impl MessageBody {
             Self::Init(_) => 1,
             Self::Echo { .. } => 2,
             Self::Ready { .. } => 3,
+            Self::ValueInit { .. } => 6,
+            Self::ValueElect { .. } => 7,
+            Self::ValueFinish { .. } => 8,
+            Self::ValueCont { .. } => 9,
             Self::BinaryInit { .. } => 10,
             Self::BinaryAux { .. } => 11,
             Self::BinaryFinish { .. } => 12,
@@ -637,6 +704,8 @@ impl Message {
         match &self.body {
             Init(a) | Amendment(a) if a.chain != self.chain => Err(Error::WrongChain),
             Init(a) if a.slot != self.slot => Err(Error::WrongSlot),
+            ValueInit { round: 0, .. } => Err(Error::InvalidRound),
+            ValueCont { values, .. } if self.slot > 0 => Value::check_cont(&self.chain, values),
             BinaryFinish { round, .. } if *round != 0 => Err(Error::InvalidRound),
             BinaryInit { round, .. } | BinaryAux { round, .. } | BinaryConf { round, .. }
                 if *round == u32::MAX =>
@@ -646,6 +715,9 @@ impl Message {
             Init(_)
             | Echo { .. }
             | Ready { .. }
+            | ValueInit { .. }
+            | ValueElect { .. }
+            | ValueFinish { .. }
             | BinaryInit { .. }
             | BinaryAux { .. }
             | BinaryFinish { .. }
@@ -677,6 +749,19 @@ impl Message {
             } => {
                 out.extend_from_slice(&proposer.0);
                 out.extend_from_slice(&amendment_digest.0);
+            }
+            MessageBody::ValueInit { round, value }
+            | MessageBody::ValueElect { round, value }
+            | MessageBody::ValueFinish { round, value } => {
+                out.extend_from_slice(&round.to_be_bytes());
+                out.extend_from_slice(&value.encode());
+            }
+            MessageBody::ValueCont { round, values } => {
+                out.extend_from_slice(&round.to_be_bytes());
+                out.extend_from_slice(&(values.len() as u32).to_be_bytes());
+                for value in values {
+                    out.extend_from_slice(&value.encode());
+                }
             }
             MessageBody::BinaryInit {
                 cob10_round,
@@ -758,7 +843,7 @@ impl<'a> ParsedFrame<'a> {
         let sender = ValidatorId(r.array()?);
         let slot = r.u64()?;
         let kind = r.byte()?;
-        if !matches!(kind, 1..=3 | 10..=13 | 22 | 23) {
+        if !matches!(kind, 1..=3 | 6..=13 | 22 | 23) {
             return Err(Error::UnsupportedType(kind));
         }
         let (payload, signature) = split_signature(bytes)?;
@@ -787,6 +872,27 @@ impl<'a> ParsedFrame<'a> {
                         amendment_digest,
                     }
                 }
+            }
+            6..=8 => {
+                let round = fields.u32()?;
+                let value = Value::read(&mut fields)?;
+                match kind {
+                    6 => MessageBody::ValueInit { round, value },
+                    7 => MessageBody::ValueElect { round, value },
+                    _ => MessageBody::ValueFinish { round, value },
+                }
+            }
+            9 => {
+                let round = fields.u32()?;
+                let count = fields.u32()? as usize;
+                if count > fields.0.len() / Value::WIDTH {
+                    return Err(Error::Length);
+                }
+                let mut values = Vec::with_capacity(count);
+                for _ in 0..count {
+                    values.push(Value::read(&mut fields)?);
+                }
+                MessageBody::ValueCont { round, values }
             }
             10..=12 => {
                 let cob10_round = fields.u32()?;
