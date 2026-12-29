@@ -831,6 +831,24 @@ impl Recovery {
             }
             run.resume_round(round, &mut step)?;
         }
+        // COB-19 (3). A complete proof can decide before any live relay.
+        // Only the questions in its prefix and the winning FINISH are due.
+        if let Some((value, deciding)) = run.result {
+            for (&round, question) in run.questions.range_mut(..=deciding) {
+                step.sent.extend(
+                    question
+                        .resume_sends()
+                        .into_iter()
+                        .map(|m| m.into_body(round)),
+                );
+            }
+            run.rounds.get_mut(&deciding).unwrap().finish(
+                run.view.owner,
+                deciding,
+                value,
+                &mut step,
+            );
+        }
         Ok((run, step.sent))
     }
 }

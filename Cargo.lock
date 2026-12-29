@@ -3602,7 +3602,9 @@ dependencies = [
 name = "postfiat-network"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "hmac 0.12.1",
+ "postfiat-consensus-cobalt",
  "postfiat-crypto-provider",
  "serde",
  "serde_json",

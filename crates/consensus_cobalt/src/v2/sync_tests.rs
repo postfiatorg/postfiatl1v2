@@ -8,8 +8,8 @@ fn cursor(first_slot: u64, first_time: u64, senders: Vec<ValidatorId>) -> Messag
     GetMessages {
         first_slot,
         first_time,
-        first_slot_have: vec![0; senders.len()],
-        responder_have: 0,
+        start: 0,
+        mark: Digest([0; 48]),
         senders,
     }
 }
@@ -29,7 +29,8 @@ fn appendix_a_sync_layout_unsigned_keys_and_fixed_engine_isolation() {
     for id in &senders {
         fields.extend(id.0);
     }
-    fields.extend([0x10, 0, 0, 0x10, 0x08, 0x80]);
+    fields.push(1);
+    fields.extend(START.0);
     let offset = 4 + chain().encode().len() + 32 + 8;
     for (kind, body, bytes) in [
         (20, GetView(owner), owner.0.to_vec()),
@@ -40,8 +41,8 @@ fn appendix_a_sync_layout_unsigned_keys_and_fixed_engine_isolation() {
                 first_slot: 7,
                 first_time: STEP,
                 senders: senders.clone(),
-                first_slot_have: vec![0x1000, 0x10],
-                responder_have: 0x880,
+                start: 1,
+                mark: START,
             },
             fields.clone(),
         ),
@@ -50,8 +51,8 @@ fn appendix_a_sync_layout_unsigned_keys_and_fixed_engine_isolation() {
             DontHave(Request::GetMessages {
                 first_slot: 7,
                 first_time: STEP,
-                first_slot_have: vec![0x1000, 0x10],
-                responder_have: 0x880,
+                start: 1,
+                mark: START,
                 senders,
             }),
             [vec![24], fields].concat(),
@@ -71,6 +72,15 @@ fn appendix_a_sync_layout_unsigned_keys_and_fixed_engine_isolation() {
             DontHave(Request::GetAmendment(START)),
             [vec![22], START.0.to_vec()].concat(),
         ),
+        (
+            31,
+            Portion {
+                request_digest: START,
+                count: 0x102,
+                more: 1,
+            },
+            [START.0.as_slice(), &[0, 0, 1, 2, 1]].concat(),
+        ),
         (26, GetKey(owner), owner.0.to_vec()),
         (27, Key(Box::new(six().public[2])), six().public[2].to_vec()),
     ] {
@@ -80,7 +90,7 @@ fn appendix_a_sync_layout_unsigned_keys_and_fixed_engine_isolation() {
             slot: 0,
             body,
         };
-        let signed = kind < 26;
+        let signed = !matches!(kind, 26 | 27);
         let encoded = msg.encode(signed.then_some(&six().keys[1])).unwrap();
         let key = signed.then_some(six().public[1].as_slice());
         assert_eq!(encoded[offset], kind);
@@ -131,8 +141,8 @@ fn cursor_and_dont_have_reject_noncanonical_fields() {
             DontHave(Request::GetMessages {
                 first_slot: k,
                 first_time: t,
-                first_slot_have: vec![0; peers.len()],
-                responder_have: 0,
+                start: 0,
+                mark: Digest([0; 48]),
                 senders: peers,
             }),
         ] {
@@ -312,15 +322,15 @@ fn asymmetric_requests_are_stateless_and_sync_only_requested_agreement_mail() {
         expected.sort_by_key(|f| {
             let m = parse(f).unwrap();
             if let Check { time, .. } = m.body {
-                (true, time, m.sender)
+                (true, time, m.digest().unwrap())
             } else {
-                (false, m.slot, m.sender)
+                (false, m.slot, m.digest().unwrap())
             }
         });
         assert!(!expected.is_empty());
         assert!(out.iter().all(|o| o.recipient == Some(ids[5])));
         assert_eq!(
-            out.into_iter().map(|o| o.frame).collect::<Vec<_>>(),
+            out.into_iter().skip(1).map(|o| o.frame).collect::<Vec<_>>(),
             expected
         );
         *bytes.last_mut().unwrap() ^= 1;
@@ -544,8 +554,14 @@ fn proof_suffices_and_agrees_after_pruning_with_a_newcomer_and_a_view_change() {
     peers.sort();
     assert_eq!(read(5, &get).body, cursor(1, STEP, peers));
     let mut mail = source.receive(&get).unwrap();
-    assert_eq!(mail.len(), 32);
-    mail.extend(source.receive(&get).unwrap());
+    assert_eq!(
+        read(0, &mail.remove(0).frame).body,
+        Portion {
+            request_digest: read(5, &get).digest().unwrap(),
+            count: 35,
+            more: 0
+        }
+    );
     assert_eq!(mail.len(), 35);
     assert!(mail
         .iter()
@@ -709,7 +725,7 @@ fn pruned_second_round_never_reopens_with_missing_peer_mail() {
     n.mark_block_final(STEP, [(1, va)]).unwrap();
     n.prune_finalized().unwrap();
     let snapshot = n.stored_state();
-    assert_eq!(snapshot.pruned_slots, BTreeMap::from([(1, va)]));
+    assert_eq!(snapshot.pruned_slots, BTreeMap::from([(1, (va, 1))]));
     assert_eq!(
         snapshot.retained_texts,
         BTreeMap::from([(va.amendment_digest, a.clone())])
@@ -803,8 +819,8 @@ fn late_proofs_serve_a_different_view_before_and_after_pruning() {
         let first = source
             .receive(&slow.get_messages_request_for(ids[0]).unwrap())
             .unwrap();
-        assert_eq!(first.len(), 6);
-        for m in first {
+        assert_eq!(first.len(), if prune { 7 } else { 8 });
+        for m in first.into_iter().skip(1) {
             slow.receive(&m.frame).unwrap();
         }
         assert!(slow.ratified().is_empty());
@@ -820,24 +836,14 @@ fn late_proofs_serve_a_different_view_before_and_after_pruning() {
         }
         let (mut source, _) = restore(0, &source.stored_state()).unwrap();
         let request = slow.get_messages_request_for(ids[0]).unwrap();
-        let GetMessages {
-            senders,
-            first_slot_have,
-            responder_have,
-            ..
-        } = read(4, &request).body
-        else {
-            panic!()
-        };
-        assert_eq!(responder_have, 0x890);
-        assert_eq!(
-            first_slot_have[senders.binary_search(&ids[1]).unwrap()],
-            0x890
-        );
         let last = source.receive(&request).unwrap();
-        assert_eq!(last.len(), 3);
-        for m in last {
-            assert_eq!(parse(&m.frame).unwrap().sender, ids[5]);
+        assert_eq!(
+            last.iter()
+                .filter(|m| parse(&m.frame).unwrap().sender == ids[5])
+                .count(),
+            3
+        );
+        for m in last.into_iter().skip(1) {
             slow.receive(&m.frame).unwrap();
         }
         assert_eq!(slow.ratified()[&1], v);
@@ -879,12 +885,17 @@ fn many_questions_and_checks_cross_portions_without_skips() {
         source.receive(&frame(i, 0, check(STEP, &[]))).unwrap();
     }
     let mut seen = BTreeSet::new();
-    for _ in 0..3 {
+    let mut request = read(5, &slow.get_messages_request().unwrap());
+    loop {
         let portion = source
-            .receive(&slow.get_messages_request_for(six().ids[0]).unwrap())
+            .answer_get_messages_with_limit(&request, 150_000)
             .unwrap();
-        assert!(!portion.is_empty() && portion.len() <= 32);
-        for o in portion {
+        let mut open = sync::OpenPortion::new(request, six().ids[0]).unwrap();
+        for (i, o) in portion.into_iter().enumerate() {
+            receive_part(&mut open, &o.frame).unwrap();
+            if i == 0 {
+                continue;
+            }
             let m = parse(&o.frame).unwrap();
             assert!(seen.insert(o.frame.clone()));
             if matches!(m.body, Check { .. }) {
@@ -892,8 +903,13 @@ fn many_questions_and_checks_cross_portions_without_skips() {
             }
             slow.receive(&o.frame).unwrap();
         }
+        assert!(open.complete());
+        let Some(next) = open.next_request() else {
+            break;
+        };
+        request = next;
     }
-    assert_eq!(seen.len(), 90);
+    assert_eq!(seen.len(), source.stored_messages().len());
     assert_eq!(slow.ratified()[&1], v);
     assert!(slow.is_complete_up_to(STEP));
 }
@@ -975,7 +991,7 @@ fn report_uses_one_actual_shared_subset_including_for_self() {
 }
 
 #[test]
-fn zero_first_slot_and_unused_have_bits_are_noncanonical() {
+fn zero_first_slot_and_invalid_cursor_are_noncanonical() {
     let mut v = uniform(1);
     assert_eq!(
         TrustView::new(chain(), v.owner, v.number, 0, v.subsets().to_vec()),
@@ -987,14 +1003,11 @@ fn zero_first_slot_and_unused_have_bits_are_noncanonical() {
     let bad = frame(1, 0, View(v.sign(&six().keys[1]).unwrap()));
     assert_eq!(n.receive(&bad), Err(Error::InvalidView));
     assert!(!n.signed_views().contains_key(&six().ids[1]));
-    for bit in [3, 13, 14, 15] {
+    for (offset, byte) in [(49, 3), (49, 255), (48, 1), (1, 255)] {
         let mut bad = frame(1, 0, cursor(1, 0, vec![six().ids[0]]));
         let end = bad.len() - ML_DSA_87_SIGNATURE_BYTES;
-        for offset in [end - 2, end - 4] {
-            bad[offset..offset + 2].copy_from_slice(&(1u16 << bit).to_be_bytes());
-            assert_eq!(parse(&bad), Err(Error::InvalidValueSet));
-            bad[offset..offset + 2].fill(0);
-        }
+        bad[end - offset] = byte;
+        assert_eq!(parse(&bad), Err(Error::InvalidValueSet));
     }
 }
 
@@ -1059,7 +1072,8 @@ fn one_oversize_cont_portion_does_not_hide_the_next_cont_or_checks() {
         })
         .collect();
     let large = frame(1, 1, ValueCont { round: 0, values });
-    assert!(large.len() > sync::DEFAULT_GET_MESSAGES_PORTION_BYTES);
+    let limit = 4 * 1024 * 1024;
+    assert!(large.len() > limit);
     let next = frame(
         1,
         1,
@@ -1072,16 +1086,333 @@ fn one_oversize_cont_portion_does_not_hide_the_next_cont_or_checks() {
     for f in [&check_frame, &large, &next] {
         assert!(source.receive(f).unwrap().is_empty());
     }
-    let request = slow.get_messages_request_for(six().ids[0]).unwrap();
-    let first = source.receive(&request).unwrap();
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0].frame, large);
-    slow.receive(&first[0].frame).unwrap();
-    let second = source
-        .receive(&slow.get_messages_request_for(six().ids[0]).unwrap())
-        .unwrap();
-    assert_eq!(
-        second.into_iter().map(|o| o.frame).collect::<Vec<_>>(),
-        [next, check_frame]
+    let mut request = read(5, &slow.get_messages_request().unwrap());
+    let mut got = Vec::new();
+    loop {
+        let mut open = sync::OpenPortion::new(request.clone(), six().ids[0]).unwrap();
+        let out = source
+            .answer_get_messages_with_limit(&request, limit)
+            .unwrap();
+        for (i, o) in out.iter().enumerate() {
+            receive_part(&mut open, &o.frame).unwrap();
+            if i > 0 {
+                if o.frame == large {
+                    assert_eq!(out.len(), 2);
+                }
+                slow.receive(&o.frame).unwrap();
+                got.push(o.frame.clone());
+            }
+        }
+        let Some(next) = open.next_request() else {
+            break;
+        };
+        request = next;
+    }
+    let mut expected = [large, next];
+    expected.sort_by_key(|f| parse(f).unwrap().digest().unwrap());
+    assert_eq!(got[..2], expected);
+    assert_eq!(got[2], check_frame);
+}
+
+fn receive_part(open: &mut sync::OpenPortion, frame: &[u8]) -> Result<(), Error> {
+    open.receive(
+        frame,
+        &six().public[0],
+        |id| {
+            six()
+                .ids
+                .iter()
+                .position(|i| *i == id)
+                .map(|i| &six().public[i])
+        },
+        &|_| true,
+    )
+}
+
+fn open_request(request: &Message, count: u32, more: u8) -> sync::OpenPortion {
+    let mut open = sync::OpenPortion::new(request.clone(), six().ids[0]).unwrap();
+    let header = frame(
+        0,
+        0,
+        Portion {
+            request_digest: request.digest().unwrap(),
+            count,
+            more,
+        },
     );
+    receive_part(&mut open, &header).unwrap();
+    open
+}
+
+#[test]
+fn one_slot_in_two_portions_survives_restart_and_pruning() {
+    let mut source = node(0, uniform(0));
+    let mut previous = START;
+    let mut listed = Vec::new();
+    for k in 1..7 {
+        let a = fee(k, previous, k);
+        previous = a.digest().unwrap();
+        let v = val(&a, k * STEP);
+        source.propose(a).unwrap();
+        proof(&mut source, k, v);
+        listed.push((k, v));
+    }
+    let mut votes = [
+        frame(5, 7, finish(false)),
+        frame(5, 7, BinaryMessage::Finish { bit: true }.into_body(1)),
+    ];
+    votes.sort_by_key(|f| parse(f).unwrap().digest().unwrap());
+    for f in votes.iter().rev() {
+        source.receive(f).unwrap();
+    }
+    let request = read(4, &frame(4, 0, cursor(7, STEP, vec![six().ids[5]])));
+    let first = source
+        .answer_get_messages_with_limit(&request, votes[0].len() - 4)
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[1].frame, votes[0]);
+    let mut open = sync::OpenPortion::new(request.clone(), six().ids[0]).unwrap();
+    for f in first {
+        receive_part(&mut open, &f.frame).unwrap();
+    }
+    let next = open.next_request().unwrap();
+    assert_eq!(
+        next.body,
+        GetMessages {
+            first_slot: 7,
+            first_time: STEP,
+            senders: vec![six().ids[5]],
+            start: 1,
+            mark: parse(&votes[0]).unwrap().digest().unwrap()
+        }
+    );
+
+    let (mut source, _) = restore(0, &source.stored_state()).unwrap();
+    let a = fee(7, previous, 7);
+    let v = val(&a, 7 * STEP);
+    source.propose(a.clone()).unwrap();
+    for body in [
+        finish(false),
+        BinaryMessage::Finish { bit: true }.into_body(1),
+        ValueFinish { round: 1, value: v },
+        accept(v),
+    ] {
+        for i in 1..=4 {
+            source.receive(&frame(i, 7, body.clone())).unwrap();
+        }
+    }
+    listed.push((7, v));
+    source.mark_block_final(7 * STEP, listed).unwrap();
+    source.prune_finalized().unwrap();
+    let snapshot = source.stored_state();
+    assert_eq!(snapshot.pruned_slots[&7], (v, 1));
+    assert_eq!(snapshot.retained_texts[&v.amendment_digest], a);
+    let (mut source, _) = restore(0, &snapshot).unwrap();
+    let second = source
+        .receive(&next.encode(Some(&six().keys[4])).unwrap())
+        .unwrap();
+    let mut open = sync::OpenPortion::new(next, six().ids[0]).unwrap();
+    for f in &second {
+        receive_part(&mut open, &f.frame).unwrap();
+    }
+    assert!(open.complete() && open.next_request().is_none());
+    assert!(second.iter().any(|f| f.frame == votes[1]));
+    assert!(!second.iter().any(|f| f.frame == votes[0]));
+}
+
+#[test]
+fn check_cursor_uses_digest_then_later_times_and_empty_header() {
+    let mut source = node(0, uniform(0));
+    let mut senders = six().ids[1..=2].to_vec();
+    senders.sort();
+    let mut checks = [frame(2, 0, check(STEP, &[])), frame(1, 0, check(STEP, &[]))];
+    checks.sort_by_key(|f| parse(f).unwrap().digest().unwrap());
+    let later = frame(1, 0, check(2 * STEP, &[]));
+    for f in [&later, &checks[1], &checks[0]] {
+        source.receive(f).unwrap();
+    }
+    let req = read(5, &frame(5, 0, cursor(3, 0, senders.clone())));
+    let exact = checks.iter().map(|f| f.len() - 4).sum();
+    let first = source.answer_get_messages_with_limit(&req, exact).unwrap();
+    assert_eq!(first.len(), 3);
+    let first = source
+        .answer_get_messages_with_limit(&req, exact - 1)
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[1].frame, checks[0]);
+    let mut open = sync::OpenPortion::new(req, six().ids[0]).unwrap();
+    for f in first {
+        receive_part(&mut open, &f.frame).unwrap();
+    }
+    let next = open.next_request().unwrap();
+    assert_eq!(
+        next.body,
+        GetMessages {
+            first_slot: 3,
+            first_time: STEP,
+            senders,
+            start: 2,
+            mark: parse(&checks[0]).unwrap().digest().unwrap()
+        }
+    );
+    source.receive(&frame(1, 3, finish(true))).unwrap();
+    let second = source
+        .receive(&next.encode(Some(&six().keys[5])).unwrap())
+        .unwrap();
+    assert_eq!(second.len(), 3);
+    assert_eq!(second[1].frame, checks[1]);
+    assert_eq!(second[2].frame, later);
+    let mut open = sync::OpenPortion::new(next, six().ids[0]).unwrap();
+    for f in second {
+        receive_part(&mut open, &f.frame).unwrap();
+    }
+    assert!(open.complete() && open.next_request().is_none());
+
+    let empty = frame(5, 0, cursor(4, 3 * STEP, vec![]));
+    let response = source.receive(&empty).unwrap();
+    assert_eq!(response.len(), 1);
+    let mut open = sync::OpenPortion::new(read(5, &empty), six().ids[0]).unwrap();
+    assert_eq!(
+        read(0, &response[0].frame).body,
+        Portion {
+            request_digest: open.request().digest().unwrap(),
+            count: 0,
+            more: 0
+        }
+    );
+    receive_part(&mut open, &response[0].frame).unwrap();
+    assert!(open.complete() && open.next_request().is_none());
+    assert!(receive_part(&mut open, &later).is_err());
+}
+
+#[test]
+fn portion_rejects_bad_header_vote_order_range_and_signatures() {
+    let req = read(5, &frame(5, 0, cursor(7, STEP, vec![six().ids[1]])));
+    let header = Portion {
+        request_digest: req.digest().unwrap(),
+        count: 2,
+        more: 1,
+    };
+    let mut bad_sig = frame(0, 0, header.clone());
+    *bad_sig.last_mut().unwrap() ^= 1;
+    let mut zero = frame(0, 0, header.clone());
+    let end = zero.len() - ML_DSA_87_SIGNATURE_BYTES;
+    zero[end - 5..end - 1].fill(0);
+    assert_eq!(parse(&zero), Err(Error::InvalidValueSet));
+    let mut invalid_more = frame(0, 0, header.clone());
+    invalid_more[end - 1] = 2;
+    assert_eq!(parse(&invalid_more), Err(Error::InvalidValueSet));
+    for bad in [
+        bad_sig,
+        zero,
+        invalid_more,
+        frame(1, 0, header.clone()),
+        frame(
+            0,
+            0,
+            Portion {
+                request_digest: START,
+                count: 2,
+                more: 1,
+            },
+        ),
+    ] {
+        let mut open = sync::OpenPortion::new(req.clone(), six().ids[0]).unwrap();
+        assert!(receive_part(&mut open, &bad).is_err());
+    }
+    let mut votes = [
+        frame(1, 7, finish(false)),
+        frame(1, 7, BinaryMessage::Finish { bit: true }.into_body(1)),
+    ];
+    votes.sort_by_key(|f| parse(f).unwrap().digest().unwrap());
+    let mut bad_vote = votes[0].clone();
+    *bad_vote.last_mut().unwrap() ^= 1;
+    for bad in [
+        frame(1, 6, finish(true)),
+        frame(2, 7, finish(true)),
+        frame(0, 0, header),
+        bad_vote,
+    ] {
+        let mut open = open_request(&req, 2, 1);
+        assert!(receive_part(&mut open, &bad).is_err());
+    }
+    for bad in &votes {
+        let mut open = open_request(&req, 2, 1);
+        receive_part(&mut open, &votes[1]).unwrap();
+        assert_eq!(open.next_request(), Some(req.clone()));
+        assert!(receive_part(&mut open, bad).is_err());
+        let mut open = open_request(&req, 1, 1);
+        receive_part(&mut open, &votes[1]).unwrap();
+        let mut resumed = open_request(&open.next_request().unwrap(), 1, 0);
+        assert!(receive_part(&mut resumed, bad).is_err());
+    }
+    let mut open = open_request(&req, 2, 0);
+    receive_part(&mut open, &frame(0, 0, check(STEP, &[]))).unwrap();
+    assert!(receive_part(&mut open, &votes[0]).is_err());
+}
+
+#[test]
+fn portion_rejects_two_legal_plaintexts_exceeding_64_mib_together() {
+    let request = read(5, &frame(5, 0, cursor(1, 0, vec![])));
+    let mut open = open_request(&request, 2, 0);
+    let count = sync::DEFAULT_GET_MESSAGES_PORTION_BYTES / 2 / 56;
+    let make = |slot| {
+        frame(
+            0,
+            slot,
+            ValueCont {
+                round: 0,
+                values: (0..count)
+                    .map(|i| Value {
+                        time: i as u64,
+                        amendment_digest: START,
+                    })
+                    .collect(),
+            },
+        )
+    };
+    receive_part(&mut open, &make(1)).unwrap();
+    assert_eq!(
+        receive_part(&mut open, &make(2)),
+        Err(Error::MessageTooLarge)
+    );
+    assert_eq!(open.next_request(), Some(request));
+}
+
+#[test]
+fn archived_coin_envelopes_are_ordered_and_authenticated_in_portions() {
+    let mut stored = node(0, uniform(0)).stored_state();
+    for body in [
+        Share {
+            tag: START,
+            key: coin_key(0),
+            subset: START,
+            place: 1,
+            share: [1; 48],
+        },
+        Coin {
+            tag: START,
+            key: coin_key(0),
+            signature: [2; 48],
+        },
+    ] {
+        stored.stored_frames.push(frame(1, 1, body.clone()));
+        let signed = stored.stored_frames.last().unwrap();
+        assert_eq!(
+            Message::decode(signed, Some(&six().public[1]), &|bytes| bytes
+                == coin_key(0).as_bytes())
+            .unwrap()
+            .body,
+            body
+        );
+    }
+    let (mut source, _) = restore(0, &stored).unwrap();
+    let request = frame(5, 0, cursor(1, 0, vec![six().ids[1]]));
+    let out = source.receive(&request).unwrap();
+    assert_eq!(out.len(), 3);
+    let mut open = sync::OpenPortion::new(read(5, &request), six().ids[0]).unwrap();
+    for f in out {
+        receive_part(&mut open, &f.frame).unwrap();
+    }
+    assert!(open.complete());
 }

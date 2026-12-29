@@ -37,8 +37,7 @@ pub struct CobaltV2Snapshot {
     pub slots_with_valid_value: BTreeSet<u64>,
     pub final_block_z: Option<u64>,
     pub listed_amendments: BTreeMap<u64, ([u8; 48], u64)>,
-    pub pruned_slots: BTreeMap<u64, Value>,
-    pub pruned_rounds: BTreeMap<u64, u32>,
+    pub pruned_slots: BTreeMap<u64, (Value, u32)>,
     pub pruned_checks_through: Option<u64>,
     pub last_pruned_check: Option<u64>,
 }
@@ -156,12 +155,8 @@ impl CobaltV2Snapshot {
             out.extend_from_slice(&time.to_be_bytes());
         }
         // Count followed by strictly increasing (slot, digest, time, round).
-        if self.pruned_rounds.len() != self.pruned_slots.len() {
-            return Err(invalid_snapshot());
-        }
         put_u32(out, self.pruned_slots.len())?;
-        for (&slot, value) in &self.pruned_slots {
-            let round = self.pruned_rounds.get(&slot).ok_or_else(invalid_snapshot)?;
+        for (&slot, (value, round)) in &self.pruned_slots {
             if slot == 0
                 || self.listed_amendments.get(&slot) != Some(&(value.amendment_digest, value.time))
             {
@@ -236,7 +231,6 @@ impl CobaltV2Snapshot {
             listed_amendments.insert(slot, (read_digest(&mut input)?, read_u64(&mut input)?));
         }
         let mut pruned_slots = BTreeMap::new();
-        let mut pruned_rounds = BTreeMap::new();
         for _ in 0..read_u32(&mut input)? {
             let slot = read_u64(&mut input)?;
             let amendment_digest = read_digest(&mut input)?;
@@ -251,12 +245,14 @@ impl CobaltV2Snapshot {
             }
             pruned_slots.insert(
                 slot,
-                Value {
-                    amendment_digest,
-                    time,
-                },
+                (
+                    Value {
+                        amendment_digest,
+                        time,
+                    },
+                    read_u32(&mut input)? as u32,
+                ),
             );
-            pruned_rounds.insert(slot, read_u32(&mut input)? as u32);
         }
         let pruned_checks_through = read_opt_u64(&mut input)?;
         let last_pruned_check = read_opt_u64(&mut input)?;
@@ -277,7 +273,6 @@ impl CobaltV2Snapshot {
             final_block_z,
             listed_amendments,
             pruned_slots,
-            pruned_rounds,
             pruned_checks_through,
             last_pruned_check,
         })
@@ -497,20 +492,25 @@ mod tests {
             pruned_slots: BTreeMap::from([
                 (
                     1,
-                    Value {
-                        amendment_digest: [0; 48],
-                        time: 15_000,
-                    },
+                    (
+                        Value {
+                            amendment_digest: [0; 48],
+                            time: 15_000,
+                        },
+                        0,
+                    ),
                 ),
                 (
                     0x102,
-                    Value {
-                        amendment_digest: [0xff; 48],
-                        time: 30_000,
-                    },
+                    (
+                        Value {
+                            amendment_digest: [0xff; 48],
+                            time: 30_000,
+                        },
+                        0x01020304,
+                    ),
                 ),
             ]),
-            pruned_rounds: BTreeMap::from([(1, 0), (0x102, 0x01020304)]),
             used_through: 0x0102_0304_0506_0708,
             pending: vec![(0x1234, [0xab; 48]), (0x1234, [0xcd; 48])],
             slots_with_valid_value: BTreeSet::from([0x102, 1]),

@@ -112,7 +112,10 @@ impl SlotState {
         if g.first_time == 0 || !g.first_time.is_multiple_of(CHECK_INTERVAL_MS) {
             return Err(Error::InvalidTime);
         }
-        if g.initial_validators.is_empty() || g.initial_coin_keys.is_empty() {
+        if g.initial_validators.is_empty()
+            || g.initial_validators.len() > 255
+            || g.initial_coin_keys.is_empty()
+        {
             return Err(Error::InvalidGenesis);
         }
         let mut validator_keys = BTreeSet::new();
@@ -154,7 +157,8 @@ impl SlotState {
             // A block key belongs to one validator only.
             AmendmentBody::Validator { id, action } => match action {
                 ValidatorAction::Add(pk) => {
-                    !self.validators.contains_key(id)
+                    self.validators.len() < 255
+                        && !self.validators.contains_key(id)
                         && !self.validators.values().any(|existing| existing == pk)
                 }
                 ValidatorAction::Replace(pk) => {
@@ -235,8 +239,7 @@ pub struct StoredState {
     /// Texts whose original INIT or AMENDMENT envelope was compacted.
     pub retained_texts: BTreeMap<Digest, Amendment>,
     /// Local decisions survive loss of any or all peer envelopes.
-    pub pruned_slots: BTreeMap<u64, Value>,
-    pub pruned_rounds: BTreeMap<u64, u32>,
+    pub pruned_slots: BTreeMap<u64, (Value, u32)>,
     pub pruned_checks_through: Option<u64>,
     pub last_pruned_check: Option<u64>,
     pub stored_frames: Vec<Vec<u8>>,
@@ -264,8 +267,7 @@ struct State<'a> {
     views: Vec<Arc<TrustView>>,
     signed_views: Arc<BTreeMap<ValidatorId, SignedTrustView>>,
     retained_texts: BTreeSet<Digest>,
-    pruned_slots: BTreeMap<u64, Value>,
-    pruned_rounds: BTreeMap<u64, u32>,
+    pruned_slots: BTreeMap<u64, (Value, u32)>,
     pruned_checks_through: Option<u64>,
     last_pruned_check: Option<u64>,
     used_through: u64,
@@ -294,7 +296,6 @@ pub struct SlotsEngine<'a> {
     state: State<'a>,
     frames: Vec<Vec<u8>>,
     checks: BTreeMap<u64, Checks>,
-    pages: sync::Pages,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
 }
 
@@ -333,7 +334,6 @@ impl<'a> SlotsEngine<'a> {
                 signed_views: Arc::new(BTreeMap::from([(view.owner, signed)])),
                 retained_texts: BTreeSet::new(),
                 pruned_slots: BTreeMap::new(),
-                pruned_rounds: BTreeMap::new(),
                 pruned_checks_through: None,
                 last_pruned_check: None,
                 views: vec![Arc::new(view)],
@@ -354,7 +354,6 @@ impl<'a> SlotsEngine<'a> {
             },
             frames: Vec::new(),
             checks: BTreeMap::new(),
-            pages: Default::default(),
             proof_senders: BTreeMap::new(),
         })
     }
@@ -374,7 +373,6 @@ impl<'a> SlotsEngine<'a> {
             state: self.state.clone(),
             frames: Vec::new(),
             checks: BTreeMap::new(),
-            pages: Default::default(),
             proof_senders: BTreeMap::new(),
         };
         // Copy only the times touched by a CHECK or ACCEPT. The history
@@ -429,7 +427,6 @@ impl<'a> SlotsEngine<'a> {
                 .map(|&d| (d, self.state.texts[&d].as_ref().clone()))
                 .collect(),
             pruned_slots: self.state.pruned_slots.clone(),
-            pruned_rounds: self.state.pruned_rounds.clone(),
             pruned_checks_through: self.state.pruned_checks_through,
             last_pruned_check: self.state.last_pruned_check,
             stored_frames: self.frames.clone(),
@@ -514,7 +511,10 @@ impl<'a> SlotsEngine<'a> {
     }
 
     pub fn is_valid(&self, k: u64, value: Value) -> bool {
-        self.state.pruned_slots.get(&k) == Some(&value)
+        self.state
+            .pruned_slots
+            .get(&k)
+            .is_some_and(|&(v, _)| v == value)
             || self
                 .state
                 .slots
@@ -1454,8 +1454,8 @@ impl<'a> SlotsEngine<'a> {
                 continue;
             }
             let msg = engine.verify(parsed)?;
-            if let Some(&winner) = stored.pruned_slots.get(&msg.slot) {
-                if !sync::proves(&msg.body, winner, stored.pruned_rounds[&msg.slot]) {
+            if let Some(&(winner, round)) = stored.pruned_slots.get(&msg.slot) {
+                if !sync::proves(&msg.body, winner, round) {
                     return Err(Error::InconsistentLog);
                 }
                 if engine.record_proof(&msg) {
@@ -1482,7 +1482,7 @@ impl<'a> SlotsEngine<'a> {
                 || stored
                     .pruned_slots
                     .get(&a.slot)
-                    .is_none_or(|v| v.amendment_digest != d)
+                    .is_none_or(|(v, _)| v.amendment_digest != d)
             {
                 return Err(Error::InconsistentLog);
             }
@@ -1675,6 +1675,9 @@ impl<'a> SlotsEngine<'a> {
                 .insert(self.check_amendment(a)?, a.clone())
                 .is_none()),
             Amendment(_) | GetAmendment(_) => Err(Error::InconsistentLog),
+            // Retain authenticated coin envelopes for catch-up. Only the
+            // caller's supplied coin decisions enter the agreement run.
+            Share { .. } | Coin { .. } => Ok(true),
             _ => store
                 .values
                 .entry(k)

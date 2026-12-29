@@ -4,10 +4,10 @@
 use super::{SlotsEngine, StoredState, CHECK_INTERVAL_MS};
 use crate::v2::broadcast::Outbound;
 use crate::v2::wire::{
-    DontHaveRequest, Error, Message, MessageBody, ParsedFrame, PublicKey, SignedTrustView,
-    ValidatorId, Value,
+    CheckCoinKey, Digest, DontHaveRequest, Error, Message, MessageBody, ParsedFrame, PublicKey,
+    SignedTrustView, ValidatorId, Value, MAX_MESSAGE_BYTES,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use MessageBody::*;
 
@@ -36,18 +36,188 @@ pub(super) fn proves(body: &MessageBody, winner: Value, r: u32) -> bool {
     }
 }
 
-pub const DEFAULT_GET_MESSAGES_PORTION_BYTES: usize = 4 * 1024 * 1024;
-pub const DEFAULT_GET_MESSAGES_PORTION_FRAMES: usize = 32;
+pub const DEFAULT_GET_MESSAGES_PORTION_BYTES: usize = MAX_MESSAGE_BYTES;
 
-// Several rounds may share a single (sender, type) bit, and CHECKs
-// have no bitmap. Remember the last sent position for repeat requests.
-// This is a bounded, disposable delivery hint, never consensus state.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Position {
-    Slot(u64, ValidatorId, u8, u32, usize),
-    Check(u64, ValidatorId),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Position {
+    Slot(u64, Digest),
+    Check(u64, Digest),
 }
-pub(super) type Pages = BTreeMap<ValidatorId, (u64, u64, Position)>;
+
+// Both ends apply the same ordered range. A mark need not still be present
+// in the answerer's log after a prune or a restart.
+fn position(
+    request: &Message,
+    answerer: ValidatorId,
+    m: &Message,
+) -> Result<Option<Position>, Error> {
+    let GetMessages {
+        first_slot,
+        first_time,
+        senders,
+        start,
+        mark,
+    } = &request.body
+    else {
+        return Err(Error::UnsupportedType(request.body.type_code()));
+    };
+    if m.sender != answerer && senders.binary_search(&m.sender).is_err() {
+        return Ok(None);
+    }
+    let pos = match m.body {
+        Check { time, .. } if time >= *first_time => Position::Check(time, m.digest()?),
+        _ if matches!(m.body.type_code(), 1..=3 | 5..=13 | 15 | 16) && m.slot >= *first_slot => {
+            Position::Slot(m.slot, m.digest()?)
+        }
+        _ => return Ok(None),
+    };
+    let after = match start {
+        0 => true,
+        1 => pos > Position::Slot(*first_slot, *mark),
+        2 => pos > Position::Check(*first_time, *mark),
+        _ => return Err(Error::InvalidValueSet),
+    };
+    Ok(after.then_some(pos))
+}
+
+/// One authenticated GET-MESSAGES exchange. Keep the original request for
+/// retry until the last promised message passes every check.
+pub struct OpenPortion {
+    request: Message,
+    digest: Digest,
+    answerer: ValidatorId,
+    remaining: Option<u32>,
+    more: bool,
+    last: Option<Position>,
+    bytes: usize,
+}
+
+impl OpenPortion {
+    pub fn new(request: Message, answerer: ValidatorId) -> Result<Self, Error> {
+        if !matches!(request.body, GetMessages { .. }) {
+            return Err(Error::UnsupportedType(request.body.type_code()));
+        }
+        Ok(Self {
+            digest: request.digest()?,
+            request,
+            answerer,
+            remaining: None,
+            more: false,
+            last: None,
+            bytes: 0,
+        })
+    }
+
+    pub fn request(&self) -> &Message {
+        &self.request
+    }
+    pub fn awaiting_header(&self) -> bool {
+        self.remaining.is_none()
+    }
+    pub fn complete(&self) -> bool {
+        self.remaining == Some(0)
+    }
+
+    /// Any error terminates this connection. A forwarded vote always needs
+    /// its original signer's key, regardless of the answerer's identity.
+    pub fn receive<'a>(
+        &mut self,
+        frame: &[u8],
+        answerer_key: &PublicKey,
+        lookup: impl FnOnce(ValidatorId) -> Option<&'a PublicKey>,
+        check: CheckCoinKey<'_>,
+    ) -> Result<(), Error> {
+        let parsed = ParsedFrame::parse(frame, check)?;
+        let m = &parsed.message;
+        if m.chain != self.request.chain {
+            return Err(Error::WrongChain);
+        }
+        match self.remaining {
+            None => {
+                let Portion {
+                    request_digest,
+                    count,
+                    more,
+                } = m.body
+                else {
+                    return Err(Error::UnsupportedType(m.body.type_code()));
+                };
+                if m.sender != self.answerer {
+                    return Err(Error::WrongSigner);
+                }
+                parsed.verify(answerer_key)?;
+                if request_digest != self.digest {
+                    return Err(Error::InconsistentLog);
+                }
+                // Even the smallest signed message must include its signature.
+                if count as usize
+                    > MAX_MESSAGE_BYTES / postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES
+                {
+                    return Err(Error::MessageTooLarge);
+                }
+                self.remaining = Some(count);
+                self.more = more == 1;
+            }
+            Some(0) => return Err(Error::InconsistentLog),
+            Some(n) => {
+                let bytes = self.bytes + frame.len() - 4;
+                if bytes > MAX_MESSAGE_BYTES {
+                    return Err(Error::MessageTooLarge);
+                }
+                let pos =
+                    position(&self.request, self.answerer, m)?.ok_or(Error::InvalidValueSet)?;
+                if Some(pos) <= self.last {
+                    return Err(Error::InvalidValueSet);
+                }
+                let key = if m.sender == self.answerer {
+                    answerer_key
+                } else {
+                    lookup(m.sender).ok_or(Error::WrongSigner)?
+                };
+                parsed.verify(key)?;
+                self.bytes = bytes;
+                self.last = Some(pos);
+                self.remaining = Some(n - 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Repeat an interrupted request verbatim. Only a complete portion
+    /// with More set can move the cursor.
+    pub fn next_request(&self) -> Option<Message> {
+        if !self.complete() {
+            return Some(self.request.clone());
+        }
+        if !self.more {
+            return None;
+        }
+        let mut next = self.request.clone();
+        let GetMessages {
+            first_slot,
+            first_time,
+            start,
+            mark,
+            ..
+        } = &mut next.body
+        else {
+            unreachable!()
+        };
+        match self.last? {
+            Position::Slot(k, d) => {
+                *start = 1;
+                *first_slot = k;
+                *mark = d;
+            }
+            Position::Check(t, d) => {
+                *start = 2;
+                *first_time = t;
+                *mark = d;
+            }
+        }
+        Some(next)
+    }
+}
 
 impl SlotsEngine<'_> {
     pub fn signed_views(&self) -> &BTreeMap<ValidatorId, SignedTrustView> {
@@ -83,20 +253,17 @@ impl SlotsEngine<'_> {
         {
             return Err(Error::InconsistentLog);
         }
-        if stored.pruned_rounds.keys().ne(stored.pruned_slots.keys())
-            || stored.pruned_slots.iter().any(|(k, v)| {
-                stored.listed_amendments.get(k) != Some(v)
-                    || stored
-                        .retained_texts
-                        .get(&v.amendment_digest)
-                        .is_none_or(|a| a.slot != *k)
-                    || stored.stored_coins.contains_key(k)
-            })
-        {
+        if stored.pruned_slots.iter().any(|(k, (v, _))| {
+            stored.listed_amendments.get(k) != Some(v)
+                || stored
+                    .retained_texts
+                    .get(&v.amendment_digest)
+                    .is_none_or(|a| a.slot != *k)
+                || stored.stored_coins.contains_key(k)
+        }) {
             return Err(Error::InconsistentLog);
         }
         self.state.pruned_slots = stored.pruned_slots.clone();
-        self.state.pruned_rounds = stored.pruned_rounds.clone();
         self.state.pruned_checks_through = stored.pruned_checks_through;
         self.state.last_pruned_check = stored.last_pruned_check;
         self.state.last_check_t = stored.last_pruned_check;
@@ -109,7 +276,7 @@ impl SlotsEngine<'_> {
         self.get_messages_request_for(self.owner())
     }
 
-    pub fn get_messages_request_for(&self, peer: ValidatorId) -> Result<Vec<u8>, Error> {
+    pub fn get_messages_request_for(&self, _peer: ValidatorId) -> Result<Vec<u8>, Error> {
         let first_slot = self.lowest_unratified_slot();
         let first_time = self.first_incomplete_time().ok_or(Error::InvalidTime)?;
         let mut peers = self.view(first_slot).trusted_list();
@@ -127,73 +294,66 @@ impl SlotsEngine<'_> {
             }
         }
         peers.remove(&self.owner());
-        // A set bit promises we need no more of that type from the
-        // sender. Ballots, CONTs and votes in different rounds can repeat.
-        // Leave them unmasked and page by position. For proofs, only mark
-        // a complete sequence of binary questions and the corresponding
-        // winning FINISH / ACCEPT, never a losing value's ACCEPT.
-        let listed = self.state.listed_amendments.get(&first_slot);
-        let mut have = BTreeMap::<ValidatorId, u16>::new();
-        let mut questions = BTreeMap::<ValidatorId, BTreeSet<u32>>::new();
-        let mut last = BTreeMap::new();
-        let mut finishes = BTreeMap::new();
-        let mut accepts = BTreeSet::new();
-        for frame in &self.frames {
-            let m = ParsedFrame::parse_run(frame, self.check)?.message;
-            if m.slot != first_slot || m.sender == self.owner() {
-                continue;
-            }
-            match m.body {
-                BinaryFinish {
-                    cob10_round, bit, ..
-                } => {
-                    questions.entry(m.sender).or_default().insert(cob10_round);
-                    if bit {
-                        last.insert(m.sender, cob10_round);
-                    }
-                }
-                ValueFinish { round, value } => {
-                    finishes.insert((m.sender, round), value);
-                }
-                Accept {
-                    amendment_digest,
-                    time,
-                } => {
-                    let v = Value {
-                        amendment_digest,
-                        time,
-                    };
-                    accepts.insert((m.sender, v));
-                    if Some(&v) == listed {
-                        *have.entry(m.sender).or_default() |= 1 << 4;
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (id, r) in last {
-            if questions[&id].range(..=r).count() as u64 == u64::from(r) + 1 {
-                let mask = have.entry(id).or_default();
-                *mask |= 1 << 11;
-                if let Some(&v) = finishes
-                    .get(&(id, r))
-                    .filter(|v| listed.is_none_or(|w| w == *v))
-                {
-                    *mask |= 1 << 7;
-                    if accepts.contains(&(id, v)) {
-                        *mask |= 1 << 4;
-                    }
-                }
-            }
-        }
-        let mask = |id: &ValidatorId| have.get(id).copied().unwrap_or_default();
         self.request(GetMessages {
             first_slot,
             first_time,
-            first_slot_have: peers.iter().map(mask).collect(),
-            responder_have: mask(&peer),
             senders: peers.into_iter().collect(),
+            start: 0,
+            mark: Digest([0; 48]),
         })
+    }
+
+    /// Answer a previously authenticated request. Count only the signed
+    /// plaintexts. A single legal message may exceed a smaller test budget.
+    pub fn answer_get_messages_with_limit(
+        &self,
+        request: &Message,
+        portion_max_bytes: usize,
+    ) -> Result<Vec<Outbound>, Error> {
+        if request.chain != self.state.views[0].chain {
+            return Err(Error::WrongChain);
+        }
+        if !matches!(request.body, GetMessages { .. }) {
+            return Err(Error::UnsupportedType(request.body.type_code()));
+        }
+        let request_digest = request.digest()?;
+        let limit = portion_max_bytes.min(MAX_MESSAGE_BYTES);
+        let mut ordered = BTreeMap::new();
+        let mut bytes = 0;
+        let mut omitted = None;
+        for frame in &self.frames {
+            let m = ParsedFrame::parse_run(frame, self.check)?.message;
+            let Some(pos) = position(request, self.owner(), &m)? else {
+                continue;
+            };
+            // Keep the earliest contiguous prefix only. Once a tail item is
+            // removed, later insertions must not jump over it.
+            if omitted.is_some_and(|first| pos >= first) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = ordered.entry(pos) {
+                entry.insert(frame);
+                bytes += frame.len() - 4;
+                while bytes > limit && ordered.len() > 1 {
+                    let (cut, removed) = ordered.pop_last().unwrap();
+                    bytes -= removed.len() - 4;
+                    omitted = Some(cut);
+                }
+            }
+        }
+        let recipient = Some(request.sender);
+        let header = Portion {
+            request_digest,
+            count: ordered.len() as u32,
+            more: u8::from(omitted.is_some()),
+        };
+        let mut out = Vec::with_capacity(ordered.len() + 1);
+        out.push(self.outgoing(recipient, 0, header)?);
+        out.extend(ordered.into_values().map(|frame| Outbound {
+            recipient,
+            frame: frame.clone(),
+        }));
+        Ok(out)
     }
 
     pub fn get_view_request(&self, owner: ValidatorId) -> Result<Vec<u8>, Error> {
@@ -292,93 +452,11 @@ impl SlotsEngine<'_> {
                 || DontHave(DontHaveRequest::GetAmendment(d)),
                 |a| Amendment(a.clone()),
             ),
-            GetMessages {
-                first_slot,
-                first_time,
-                senders,
-                first_slot_have,
-                responder_have,
-            } => {
-                let resume = self
-                    .pages
-                    .remove(&sender)
-                    .filter(|(k, t, _)| (*k, *t) == (first_slot, first_time))
-                    .map(|(_, _, pos)| pos);
-                // Keep only a portion plus one lookahead, even for a long
-                // history. Wrap if a changed bitmap hid the remaining tail.
-                let mut ordered = BTreeMap::new();
-                let mut earlier = BTreeMap::new();
-                for (index, frame) in self.frames.iter().enumerate() {
-                    let m = ParsedFrame::parse_run(frame, self.check)?.message;
-                    let mask = match senders.binary_search(&m.sender) {
-                        Ok(i) => first_slot_have[i],
-                        Err(_) if m.sender == self.owner() => 0,
-                        Err(_) => continue,
-                    } | if m.sender == self.owner() {
-                        responder_have
-                    } else {
-                        0
-                    };
-                    let code = m.body.type_code();
-                    let pos = match m.body {
-                        Check { time, .. } if time >= first_time => Position::Check(time, m.sender),
-                        _ if matches!(code, 1..=3 | 5..=13) && m.slot >= first_slot => {
-                            if m.slot == first_slot && mask & (1 << (code - 1)) != 0 {
-                                continue;
-                            }
-                            if let Some((v, r)) = self.decision(m.slot) {
-                                if !self.proof_vote(&m, v, r) {
-                                    continue;
-                                }
-                                // All responders order proof votes identically,
-                                // independent of when their own votes were sent.
-                                let (k, kind, q) = Self::proof_key(&m);
-                                // FINISH questions first, then the value FINISH
-                                // and finally ACCEPT. This lets a receiver set
-                                // complete proof bits even at page boundaries.
-                                Position::Slot(k, m.sender, u8::MAX - kind, q, index)
-                            } else {
-                                Position::Slot(m.slot, m.sender, 0, 0, index)
-                            }
-                        }
-                        _ => continue,
-                    };
-                    let candidates = if Some(pos) <= resume {
-                        &mut earlier
-                    } else {
-                        &mut ordered
-                    };
-                    candidates.insert(pos, frame);
-                    if candidates.len() > DEFAULT_GET_MESSAGES_PORTION_FRAMES + 1 {
-                        candidates.pop_last();
-                    }
-                }
-                if ordered.is_empty() {
-                    ordered = earlier;
-                }
-                let mut out = Vec::new();
-                let mut bytes = 0;
-                let mut last = None;
-                for (pos, frame) in ordered {
-                    if out.len() == DEFAULT_GET_MESSAGES_PORTION_FRAMES
-                        || (!out.is_empty()
-                            && bytes + frame.len() > DEFAULT_GET_MESSAGES_PORTION_BYTES)
-                    {
-                        if self.pages.len() >= 1024 {
-                            self.pages.pop_first();
-                        }
-                        self.pages
-                            .insert(sender, (first_slot, first_time, last.unwrap()));
-                        break;
-                    }
-                    last = Some(pos);
-                    bytes += frame.len();
-                    out.push(Outbound {
-                        recipient: Some(sender),
-                        frame: frame.clone(),
-                    });
-                }
-                return Ok(out);
+            GetMessages { .. } => {
+                return self.answer_get_messages_with_limit(
+                    &parsed.message,
+                    DEFAULT_GET_MESSAGES_PORTION_BYTES,
+                )
             }
             View(signed) => {
                 let v = signed.view();
@@ -402,7 +480,7 @@ impl SlotsEngine<'_> {
         self.state
             .pruned_slots
             .get(&k)
-            .map(|&v| (v, self.state.pruned_rounds[&k]))
+            .copied()
             .or_else(|| self.value_run(k)?.result())
     }
 
@@ -547,8 +625,7 @@ impl SlotsEngine<'_> {
                 continue;
             };
             let (_, round) = self.decision(k).ok_or(Error::InconsistentLog)?;
-            snapshot.pruned_slots.insert(k, v);
-            snapshot.pruned_rounds.insert(k, round);
+            snapshot.pruned_slots.insert(k, (v, round));
             snapshot
                 .retained_texts
                 .insert(v.amendment_digest, text.clone());
@@ -573,8 +650,8 @@ impl SlotsEngine<'_> {
                 }
                 Amendment(a) => fetched.push((snapshot.stored_frames.len(), a.slot, a.digest()?)),
                 _ => {
-                    if let Some(&v) = snapshot.pruned_slots.get(&msg.slot) {
-                        if !self.proof_vote(&msg, v, snapshot.pruned_rounds[&msg.slot]) {
+                    if let Some(&(v, round)) = snapshot.pruned_slots.get(&msg.slot) {
+                        if !self.proof_vote(&msg, v, round) {
                             continue;
                         }
                     } else {

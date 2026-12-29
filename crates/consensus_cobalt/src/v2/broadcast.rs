@@ -443,7 +443,9 @@ impl<'a> BroadcastEngine<'a> {
         }
         let mut out = Vec::new();
         for (b, action) in due {
-            out.push(engine.broadcast(b, action)?);
+            let send = engine.broadcast(b, action, None)?;
+            engine.stored_messages.push(send.frame.clone());
+            out.push(send);
         }
         for (digest, peers) in peer_senders {
             if !engine.amendments.contains_key(&digest) {
@@ -480,14 +482,19 @@ impl<'a> BroadcastEngine<'a> {
         })
     }
 
-    fn broadcast(&mut self, b: Ballot, action: Action) -> Result<Outbound, Error> {
+    fn broadcast(
+        &self,
+        b: Ballot,
+        action: Action,
+        proposal: Option<&Amendment>,
+    ) -> Result<Outbound, Error> {
         let Ballot {
             proposer,
             slot,
             amendment_digest,
         } = b;
         let body = match action {
-            Action::Init(_) => MessageBody::Init(self.amendments[&amendment_digest].clone()),
+            Action::Init(_) => MessageBody::Init(proposal.ok_or(Error::InconsistentLog)?.clone()),
             Action::Echo(_) => MessageBody::Echo {
                 proposer,
                 amendment_digest,
@@ -498,9 +505,7 @@ impl<'a> BroadcastEngine<'a> {
             },
             _ => return Err(Error::InconsistentLog),
         };
-        let out = self.outgoing(None, slot, body)?;
-        self.stored_messages.push(out.frame.clone());
-        Ok(out)
+        self.outgoing(None, slot, body)
     }
 
     fn check_amendment(&self, a: &Amendment) -> Result<Digest, Error> {
@@ -528,28 +533,37 @@ impl<'a> BroadcastEngine<'a> {
             slot: a.slot,
             amendment_digest,
         };
+        let (run, out) = self.stage(b, Action::Propose, Some(&a))?;
         self.remember(amendment_digest, a);
-        self.advance(b, Action::Propose, None)
+        if let Some(run) = run {
+            self.commit(b, run, &out);
+        }
+        Ok(out)
     }
 
     /// An operator decision for exactly this amendment, across proposers.
     /// The caller determines eligibility for support outside COB-7.
     pub fn support(&mut self, a: Amendment) -> Result<Vec<Outbound>, Error> {
         let digest = self.check_amendment(&a)?;
-        if !self.supported_amendments.insert(digest) {
+        if self.supported_amendments.contains(&digest) {
             return Ok(Vec::new());
         }
-        let slot = a.slot;
-        self.remember(digest, a);
-        let ballots: Vec<_> = self
+        let mut staged = Vec::new();
+        for &b in self
             .runs
             .keys()
-            .filter(|b| b.slot == slot && b.amendment_digest == digest)
-            .copied()
-            .collect();
+            .filter(|b| b.slot == a.slot && b.amendment_digest == digest)
+        {
+            staged.push((b, self.stage(b, Action::Support, None)?));
+        }
+        self.supported_amendments.insert(digest);
+        self.remember(digest, a);
         let mut out = Vec::new();
-        for b in ballots {
-            out.extend(self.advance(b, Action::Support, None)?);
+        for (b, (run, sends)) in staged {
+            if let Some(run) = run {
+                self.commit(b, run, &sends);
+            }
+            out.extend(sends);
         }
         Ok(out)
     }
@@ -563,10 +577,12 @@ impl<'a> BroadcastEngine<'a> {
     ) -> Result<Vec<Outbound>, Error> {
         let (run, due) =
             BroadcastRun::from_stored_messages(self.view.clone(), b.proposer, votes, &[])?;
-        self.runs.insert(b, run);
-        due.into_iter()
-            .map(|(action, ())| self.broadcast(b, action))
-            .collect()
+        let out = due
+            .into_iter()
+            .map(|(action, ())| self.broadcast(b, action, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.commit(b, run, &out);
+        Ok(out)
     }
 
     // A withdrawal changes future ECHO eligibility. Signed votes stand.
@@ -594,7 +610,25 @@ impl<'a> BroadcastEngine<'a> {
         action: Action,
         received: Option<&[u8]>,
     ) -> Result<Vec<Outbound>, Error> {
-        let run = self.runs.entry(b).or_insert_with(|| {
+        let (run, out) = self.stage(b, action, None)?;
+        if let Some(run) = run {
+            if let Some(frame) = received {
+                self.stored_messages.push(frame.to_vec());
+            }
+            self.commit(b, run, &out);
+        }
+        Ok(out)
+    }
+
+    // A transition counts our own votes immediately. Publish it only once
+    // every corresponding envelope has been signed and verified.
+    fn stage(
+        &self,
+        b: Ballot,
+        action: Action,
+        proposal: Option<&Amendment>,
+    ) -> Result<(Option<BroadcastRun<()>>, Vec<Outbound>), Error> {
+        let mut run = self.runs.get(&b).cloned().unwrap_or_else(|| {
             let mut run = BroadcastRun::new(self.view.clone(), b.proposer);
             if self.supported_amendments.contains(&b.amendment_digest) {
                 run.support.insert(());
@@ -602,16 +636,18 @@ impl<'a> BroadcastEngine<'a> {
             run
         });
         let transition = run.apply(action, ())?;
-        if transition.changed {
-            if let Some(frame) = received {
-                self.stored_messages.push(frame.to_vec());
-            }
-        }
-        transition
+        let sends = transition
             .sent
             .into_iter()
-            .map(|sent| self.broadcast(b, sent))
-            .collect()
+            .map(|sent| self.broadcast(b, sent, proposal))
+            .collect::<Result<_, _>>()?;
+        Ok((transition.changed.then_some(run), sends))
+    }
+
+    fn commit(&mut self, b: Ballot, run: BroadcastRun<()>, out: &[Outbound]) {
+        self.runs.insert(b, run);
+        self.stored_messages
+            .extend(out.iter().map(|send| send.frame.clone()));
     }
 
     fn verify(&self, parsed: ParsedFrame<'_>) -> Result<Message, Error> {
@@ -684,19 +720,27 @@ impl<'a> BroadcastEngine<'a> {
                 let (b, action) = Ballot::from_message(&msg)?;
                 let digest = b.amendment_digest;
                 if let MessageBody::Init(a) = msg.body {
+                    let out = self.advance(b, action, Some(frame))?;
                     self.remember(digest, a);
-                } else if self
+                    return Ok(out);
+                }
+                if self
                     .amendments
                     .get(&digest)
                     .is_some_and(|a| a.slot != b.slot)
                 {
                     return Err(Error::WrongSlot);
                 }
-                let mut out = self.advance(b, action, Some(frame))?;
                 // COB-6 (4) applies even to duplicate votes and accepted ballots.
-                if !self.amendments.contains_key(&digest) {
+                let request = if self.amendments.contains_key(&digest) {
+                    None
+                } else {
+                    Some(self.outgoing(Some(sender), 0, MessageBody::GetAmendment(digest))?)
+                };
+                let mut out = self.advance(b, action, Some(frame))?;
+                if let Some(request) = request {
                     self.requested.entry(digest).or_default().insert(b.slot);
-                    out.push(self.outgoing(Some(sender), 0, MessageBody::GetAmendment(digest))?);
+                    out.push(request);
                 }
                 Ok(out)
             }

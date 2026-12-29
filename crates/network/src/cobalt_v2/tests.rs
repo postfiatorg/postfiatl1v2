@@ -1,4 +1,7 @@
 use super::*;
+use aws_lc_rs::kem;
+use postfiat_consensus_cobalt::v2::wire::{Chain, Digest, ValidatorId as Id};
+use postfiat_crypto_provider::sha3_384_bytes;
 use postfiat_crypto_provider::{sha3_256_bytes, signature, SignatureScheme::MlDsa87};
 use std::io::Cursor;
 use std::sync::OnceLock;
@@ -58,9 +61,11 @@ fn frame(bytes: &[u8]) -> Vec<u8> {
 fn key(i: usize) -> &'static SignatureKeyPair {
     static KEYS: OnceLock<Vec<SignatureKeyPair>> = OnceLock::new();
     &KEYS.get_or_init(|| {
-        (0..5)
+        let mut keys: Vec<_> = (0..5)
             .map(|i| signature::keygen_from_seed(MlDsa87, &[i; 32]).unwrap())
-            .collect()
+            .collect();
+        keys.sort_by_key(|k| sha3_256_bytes(&k.public_key));
+        keys
     })[i]
 }
 
@@ -101,12 +106,20 @@ fn connect(
     until(|| {
         a.poll().unwrap();
         b.poll().unwrap();
-        a.peer_id(remote) == Some(b.local.id) && b.peers.values().any(|p| p.id == a.local.id)
+        a.peer_id(remote) == Some(b.local.id)
     });
-    let other = b
-        .peers()
-        .find(|&x| b.peer_id(x) == Some(a.local.id))
-        .unwrap();
+    a.try_send(remote, &frame(b"confirm")).unwrap();
+    let mut other = None;
+    until(|| {
+        a.poll().unwrap();
+        for e in b.poll().unwrap() {
+            assert_eq!(e.frame, frame(b"confirm"));
+            assert_eq!(e.peer_id, a.local.id);
+            other = Some(e.addr);
+        }
+        other.is_some()
+    });
+    let other = other.unwrap();
     (remote, other)
 }
 
@@ -161,54 +174,47 @@ fn sixty_four_silent_handshakes_and_full_stranger_pool_cannot_displace_members()
             .unwrap();
         let mut received = Vec::new();
         socket.read_to_end(&mut received).unwrap();
-        assert_eq!(received.len(), ML_DSA_87_PUBLIC_KEY_BYTES + 32);
+        assert!(received.is_empty());
     }
     assert_eq!(b.peer_id(other), Some(id(1)));
     b.set_view_members(BTreeSet::<ValidatorId>::new());
     assert_eq!(b.peers.len(), 1);
 }
 
+// Build the Appendix A transcript independently of the transport.
+fn record(i: usize, role: u8, parent: &[u8], material: &[u8]) -> Vec<u8> {
+    let random = [0xa5; 32];
+    let bytes = [
+        b"postfiat.cobalt.handshake.v2\0".as_slice(),
+        &[0; 53],
+        &[role],
+        &id(i),
+        &random,
+        parent,
+        material,
+    ]
+    .concat();
+    let sig = signature::sign(MlDsa87, &key(i).private_key, b"postfiat.cobalt.v2", &bytes).unwrap();
+    [key(i).public_key.as_slice(), &random, material, &sig].concat()
+}
+
 #[test]
 fn wrong_key_and_bad_handshake_signature_never_deliver_frames() {
-    for wrong_key in [false, true] {
+    let dk = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).unwrap();
+    let ek = dk.encapsulation_key().unwrap().key_bytes().unwrap();
+    for case in 0..5 {
         let mut b = server(0, TransportConfig::default());
-        let mut stream = TcpStream::connect(b.local_addr().unwrap()).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        b.poll().unwrap();
-        let mut init = [0; ML_DSA_87_PUBLIC_KEY_BYTES + 32];
-        stream.read_exact(&mut init).unwrap();
-        let nonce = [5; 32];
-        stream.write_all(&key(1).public_key).unwrap();
-        stream.write_all(&nonce).unwrap();
-        until(|| {
-            assert!(b.poll().unwrap().is_empty());
-            b.pending.values().any(|p| !p.silent() && !p.client)
-        });
-        b.poll().unwrap();
-        let transcript = [
-            b"postfiat.cobalt.handshake.v2\0".as_slice(),
-            &[0; 53],
-            &nonce,
-            &init[ML_DSA_87_PUBLIC_KEY_BYTES..],
-            &id(1),
-            &id(0),
-        ]
-        .concat();
-        let signer = if wrong_key { key(2) } else { key(1) };
-        let mut sig = signature::sign(
-            MlDsa87,
-            &signer.private_key,
-            b"postfiat.cobalt.v2",
-            &transcript,
-        )
-        .unwrap();
-        if !wrong_key {
-            sig[10] ^= 1;
+        let mut raw = TcpStream::connect(b.local_addr().unwrap()).unwrap();
+        let mut hello = record(1, 0, &[], ek.as_ref());
+        assert_eq!(hello.len(), 8819);
+        match case {
+            0 => hello[..2592].copy_from_slice(&key(2).public_key),
+            1 => hello[8818] ^= 1,
+            2 => hello = record(1, 1, &[], ek.as_ref()),
+            3 => hello = record(1, 0, &[], &[255; 1568]),
+            _ => hello = record(0, 0, &[], ek.as_ref()),
         }
-        stream.write_all(&sig).unwrap();
-        stream.write_all(&frame(b"must not reach node")).unwrap();
+        raw.write_all(&hello).unwrap();
         until(|| {
             assert!(b.poll().unwrap().is_empty());
             b.pending.is_empty()
@@ -299,7 +305,7 @@ fn unrequested_flood_and_invalid_signatures_drop_only_their_connection() {
         0,
         TransportConfig {
             charges: PeerChargeConfig {
-                drop_threshold: 3,
+                drop_threshold: 4,
                 decay_per_sec: 0,
                 ..Default::default()
             },
@@ -358,37 +364,28 @@ fn answer_bytes_charge_asker_and_requested_duplicates_are_free() {
     let mut a = server(0, TransportConfig::default());
     let mut b = server(1, TransportConfig::default());
     let (remote, other) = connect(&mut a, &mut b);
-    let envelope = |sender: usize, slot: u64, kind: u8, fields: &[u8]| {
-        frame(
-            &[
-                [0u8; 53].as_slice(),
-                &id(sender),
-                &slot.to_be_bytes(),
-                &[kind],
-                fields,
-                &[0; postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES],
-            ]
-            .concat(),
-        )
-    };
-    let request = envelope(
-        0,
-        0,
-        24,
-        &[1u64.to_be_bytes().as_slice(), &[0; 12]].concat(),
-    );
-    let reply = envelope(1, 1, 5, &[1; 56]);
+    let request = get_messages(0);
+    let header = portion(1, &request, 32);
+    let answers: Vec<_> = (1..=32).map(|slot| vote(1, slot)).collect();
     for _ in 0..17 {
-        a.try_send(remote, &request).unwrap();
+        a.try_send(remote, &request.encode(Some(key(0))).unwrap())
+            .unwrap();
         let mut received = None;
         until(|| {
             a.poll().unwrap();
             received = b.poll().unwrap().pop();
             received.is_some()
         });
-        for _ in 0..32 {
-            b.try_send_answer(received.as_ref().unwrap(), &reply)
-                .unwrap();
+        let received = received.unwrap();
+        b.try_send_answer(&received, &header).unwrap();
+        assert_eq!(
+            b.try_send(other, &frame(b"interleaved"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        for reply in &answers {
+            b.try_send_answer(&received, reply).unwrap();
         }
         let mut count = 0;
         until(|| {
@@ -398,11 +395,11 @@ fn answer_bytes_charge_asker_and_requested_duplicates_are_free() {
                 assert_eq!(a.charge(&event, Duplicate).unwrap(), Keep);
                 count += 1;
             }
-            count == 32
+            count == 33
         });
         assert_eq!(a.peers[&remote].charges.score, 0);
     }
-    b.try_send(other, &reply).unwrap();
+    b.try_send(other, &answers[0]).unwrap();
     until(|| {
         b.poll().unwrap();
         a.poll().unwrap().iter().any(|e| !e.requested)
@@ -458,12 +455,9 @@ fn stalled_writes_expire_even_if_reads_continue_and_answers_stay_on_their_socket
     // more send space. Measure the deadline from the actual last write.
     for _ in 0..128 {
         now += Duration::from_millis(50);
-        b.peers
-            .get_mut(&other)
-            .unwrap()
-            .stream
-            .write_all(&frame(b"ping"))
-            .unwrap();
+        let peer = b.peers.get_mut(&other).unwrap();
+        let ping = peer.session.seal(&frame(b"ping")).unwrap();
+        peer.stream.write_all(&ping).unwrap();
         until(|| !a.poll_at(now).unwrap().is_empty());
         let p = &a.peers[&remote];
         if p.last_read > p.last_write.unwrap() {
@@ -476,85 +470,467 @@ fn stalled_writes_expire_even_if_reads_continue_and_answers_stay_on_their_socket
     assert!(a.peers.is_empty());
 }
 
-#[test]
-fn handshake_reflection_across_two_connections_is_rejected() {
-    // MITM opens two connections with the same two validators (0 as client, 1 as server),
-    // forwards inits so both share nonces, and reflects 0's client signature back as 1's
-    // server signature (and vice versa). Role + own-ID-first transcripts must reject it.
-    let mut s = server(1, TransportConfig::default());
-    let mut c = server(0, TransportConfig::default());
-    let mut raw_to_server = TcpStream::connect(s.local_addr().unwrap()).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    c.connect(addr).unwrap();
-    let (mut raw_from_client, _) = listener.accept().unwrap();
-
-    let mut client_init = vec![0; ML_DSA_87_PUBLIC_KEY_BYTES + 32];
-    let mut server_init = vec![0; ML_DSA_87_PUBLIC_KEY_BYTES + 32];
-    until(|| {
-        c.poll().unwrap();
-        s.poll().unwrap();
-        raw_from_client.set_nonblocking(false).unwrap();
-        raw_to_server.set_nonblocking(false).unwrap();
-        true
-    });
-    raw_from_client.read_exact(&mut client_init).unwrap();
-    raw_to_server.read_exact(&mut server_init).unwrap();
-
-    // Forward each side's init to the other, then reflect server's own signature back to server
-    // by sending client_init to server -> reading server's sig -> sending server's sig to server
-    // pretending to be client (actually: send server_init to client, read client's sig, and
-    // replay client's sig to a second client? Simpler: send client's sig back to client as server's!).
-    raw_from_client.write_all(&server_init).unwrap();
-    raw_to_server.write_all(&client_init).unwrap();
-    let mut client_sig = vec![0; postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES];
-    let mut server_sig = vec![0; postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    raw_from_client
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
-    raw_to_server
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
-    let mut c_read = 0;
-    let mut s_read = 0;
-    while c_read < client_sig.len() || s_read < server_sig.len() {
-        c.poll().unwrap();
-        s.poll().unwrap();
-        if c_read < client_sig.len() {
-            if let Ok(n) = raw_from_client.read(&mut client_sig[c_read..]) {
-                c_read += n;
-            }
-        }
-        if s_read < server_sig.len() {
-            if let Ok(n) = raw_to_server.read(&mut server_sig[s_read..]) {
-                s_read += n;
-            }
-        }
-        assert!(Instant::now() < deadline);
+fn message(i: usize, slot: u64, body: MessageBody) -> Message {
+    Message {
+        chain: Chain::decode(&[0; 53]).unwrap(),
+        sender: Id(id(i)),
+        slot,
+        body,
     }
-    // Check that client_sig != server_sig and that reflecting a signature signed under
-    // the wrong role/ID-order (server_sig to server? Even better: sign client's transcript
-    // with server's key and verify server's own role-reversed transcript fails on client!).
-    let swapped = postfiat_crypto_provider::signature::sign(
-        postfiat_crypto_provider::SignatureScheme::MlDsa87,
-        &key(1).private_key,
-        b"postfiat.cobalt.v2",
-        &[
-            b"postfiat.cobalt.handshake.v2\0".as_slice(),
-            c.local.chain.as_slice(),
-            &[1u8], // wrong role (client instead of server)
-            &id(1),
-            &id(0),
-            &server_init[ML_DSA_87_PUBLIC_KEY_BYTES..],
-            &client_init[ML_DSA_87_PUBLIC_KEY_BYTES..],
-        ]
-        .concat(),
+}
+fn vote(i: usize, slot: u64) -> Vec<u8> {
+    message(
+        i,
+        slot,
+        MessageBody::BinaryFinish {
+            cob10_round: 0,
+            round: 0,
+            bit: true,
+        },
     )
-    .unwrap();
-    raw_from_client.write_all(&swapped).unwrap();
+    .encode(Some(key(i)))
+    .unwrap()
+}
+fn get_messages(i: usize) -> Message {
+    message(
+        i,
+        0,
+        MessageBody::GetMessages {
+            first_slot: 1,
+            first_time: 0,
+            senders: vec![],
+            start: 0,
+            mark: Digest([0; 48]),
+        },
+    )
+}
+fn portion(i: usize, request: &Message, count: u32) -> Vec<u8> {
+    message(
+        i,
+        0,
+        MessageBody::Portion {
+            request_digest: request.digest().unwrap(),
+            count,
+            more: 0,
+        },
+    )
+    .encode(Some(key(i)))
+    .unwrap()
+}
+
+#[test]
+fn handshake_reflection_wrong_role_and_wrong_parent_are_rejected() {
+    for case in 0..3 {
+        let mut c = server(0, TransportConfig::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        c.connect(listener.local_addr().unwrap()).unwrap();
+        let (mut raw, _) = listener.accept().unwrap();
+        raw.set_nonblocking(true).unwrap();
+        let mut hello = [0; 8819];
+        let mut read = 0;
+        until(|| {
+            c.poll().unwrap();
+            read += read_some(&mut raw, &mut hello[read..]).unwrap();
+            read == hello.len()
+        });
+        assert_eq!(&hello[..2592], &key(0).public_key);
+        let bytes = [
+            b"postfiat.cobalt.handshake.v2\0".as_slice(),
+            &[0; 53],
+            &[0],
+            &id(0),
+            &hello[2592..4192],
+        ]
+        .concat();
+        signature::verify(
+            MlDsa87,
+            &hello[..2592],
+            b"postfiat.cobalt.v2",
+            &bytes,
+            &hello[4192..],
+        )
+        .unwrap();
+        let mut parent = sha3_384_bytes(&bytes);
+        let ek = kem::EncapsulationKey::new(&kem::ML_KEM_1024, &hello[2624..4192]).unwrap();
+        let (ct, _) = ek.encapsulate().unwrap();
+        if case == 1 {
+            parent[0] ^= 1;
+        }
+        let reply = if case == 2 {
+            hello.to_vec()
+        } else {
+            record(1, u8::from(case != 0), &parent, ct.as_ref())
+        };
+        raw.write_all(&reply).unwrap();
+        until(|| {
+            assert!(c.poll().unwrap().is_empty());
+            c.pending.is_empty()
+        });
+        assert!(c.peers.is_empty());
+    }
+}
+
+#[test]
+fn expected_identity_and_first_protected_frame_are_required() {
+    for expected in [id(1), id(2)] {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let remote = a
+            .connect_expected(b.local_addr().unwrap(), expected)
+            .unwrap();
+        until(|| {
+            b.poll().unwrap();
+            a.poll().unwrap();
+            a.dials.is_empty() && a.pending.is_empty()
+        });
+        assert!(b.peers.is_empty());
+        if expected == id(2) {
+            assert!(a.peer_id(remote).is_none());
+            until(|| {
+                b.poll().unwrap();
+                b.pending.is_empty()
+            });
+        } else {
+            assert_eq!(a.peer_id(remote), Some(id(1)));
+            let now = Instant::now();
+            b.poll_at(now + Duration::from_secs(9)).unwrap();
+            assert_eq!(b.pending.len(), 1);
+            b.poll_at(now + Duration::from_secs(10)).unwrap();
+            assert!(b.pending.is_empty());
+        }
+        assert!(b.peers.is_empty());
+    }
+}
+
+#[test]
+fn ciphertext_length_tag_and_sequence_fail_closed() {
+    for case in 0..5 {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let (remote, _) = connect(&mut a, &mut b);
+        let peer = a.peers.get_mut(&remote).unwrap();
+        if case == 4 {
+            peer.session.set_send_counter(u64::MAX);
+            assert!(a.try_send(remote, &frame(b"overflow")).is_err());
+            assert!(a.peers.is_empty());
+        } else {
+            if case == 3 {
+                peer.session.set_send_counter(10);
+            }
+            let mut wire = peer.session.seal(&frame(b"protected")).unwrap();
+            assert_eq!(wire.len(), 4 + 9 + 16);
+            assert_eq!(wire[..4], 9u32.to_be_bytes());
+            assert_ne!(&wire[4..13], b"protected");
+            match case {
+                0 => wire[4] ^= 1,
+                1 => wire[3] -= 1,
+                2 => *wire.last_mut().unwrap() ^= 1,
+                _ => {}
+            }
+            peer.stream.write_all(&wire).unwrap();
+        }
+        until(|| {
+            assert!(b.poll().unwrap().is_empty());
+            b.peers.is_empty()
+        });
+    }
+    assert_eq!(COBALT_V2_MAX_WIRE_BYTES, 67_108_884);
+}
+
+#[test]
+fn member_replacement_waits_for_confirmation_and_keeps_one_place() {
+    let mut b = server(
+        1,
+        TransportConfig {
+            max_strangers: 0,
+            ..Default::default()
+        },
+    );
+    b.set_view_members(BTreeSet::from([id(0)]));
+    let mut a = server(0, TransportConfig::default());
+    let (_, old) = connect(&mut a, &mut b);
+    let mut replacement = server(0, TransportConfig::default());
+    let remote = replacement.connect(b.local_addr().unwrap()).unwrap();
     until(|| {
-        c.poll().unwrap();
-        c.pending.is_empty() && c.peers.is_empty()
+        b.poll().unwrap();
+        replacement.poll().unwrap();
+        replacement.peer_id(remote).is_some()
+    });
+    assert_eq!(b.peer_id(old), Some(id(0)));
+    replacement.try_send(remote, &frame(b"replace")).unwrap();
+    until(|| {
+        replacement.poll().unwrap();
+        let events = b.poll().unwrap();
+        assert_eq!(b.peers.len(), 1);
+        events.iter().any(|e| e.frame == frame(b"replace"))
+    });
+    assert!(b.peer_id(old).is_none());
+    until(|| {
+        a.poll().unwrap();
+        a.peers.is_empty()
+    });
+}
+
+#[test]
+fn simultaneous_dial_keeps_lower_ids_dial_in_both_completion_orders() {
+    assert!(id(0) < id(1));
+    for first in [0, 1] {
+        let mut nodes = [
+            server(0, TransportConfig::default()),
+            server(1, TransportConfig::default()),
+        ];
+        let addresses = nodes.each_ref().map(|p| p.local_addr().unwrap());
+        for i in 0..2 {
+            nodes[i].set_view_members(BTreeSet::from([id(1 - i)]));
+            nodes[i]
+                .connect_expected(addresses[1 - i], id(1 - i))
+                .unwrap();
+        }
+        until(|| {
+            for p in &mut nodes {
+                p.poll().unwrap();
+            }
+            nodes[0].peer_id(addresses[1]).is_some() && nodes[1].peer_id(addresses[0]).is_some()
+        });
+        for i in [first, 1 - first] {
+            if nodes[i].peer_id(addresses[1 - i]).is_some() {
+                nodes[i]
+                    .try_send(addresses[1 - i], &frame(b"first"))
+                    .unwrap();
+            }
+            for _ in 0..5 {
+                for p in &mut nodes {
+                    p.poll().unwrap();
+                }
+            }
+        }
+        until(|| {
+            for p in &mut nodes {
+                p.poll().unwrap();
+            }
+            nodes
+                .iter()
+                .all(|p| p.pending.is_empty() && p.peers.len() == 1)
+        });
+        assert_eq!(nodes[0].peer_id(addresses[1]), Some(id(1)));
+        assert_eq!(nodes[1].peer_id(addresses[0]), None);
+        assert_eq!(nodes[1].peers.values().next().unwrap().id, id(0));
+    }
+}
+
+#[test]
+fn r7_directional_keys_and_nonces_match_independent_vectors() {
+    // Generated separately with SHA384, HKDF and AESGCM in Python cryptography.
+    let secret: Vec<u8> = (0..32).collect();
+    let digest = std::array::from_fn(|i| i as u8);
+    for (client, expected) in [
+        (
+            true,
+            [
+                "f3be8c86050763aae31b091aace1ed9f43eca2",
+                "6886c0ccfdfd55e2ef5000a9b6ba80d7421c28",
+            ],
+        ),
+        (
+            false,
+            [
+                "c34da9d215d1d9425a33f1fa388a73fa9fa132",
+                "739e69eedd096b065b67c783fd79e618a8e329",
+            ],
+        ),
+    ] {
+        let mut session = Session::new(&secret, &digest, client).unwrap();
+        for expected in expected {
+            let encrypted = session.seal(&frame(b"abc")).unwrap();
+            assert_eq!(
+                postfiat_crypto_provider::bytes_to_hex(&encrypted[4..]),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn only_one_request_can_open_and_bad_portions_disconnect() {
+    for case in 0..5 {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let (remote, other) = connect(&mut a, &mut b);
+        let request = get_messages(0);
+        let bytes = request.encode(Some(key(0))).unwrap();
+        a.try_send(remote, &bytes).unwrap();
+        assert_eq!(
+            a.try_send(remote, &bytes).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        until(|| {
+            a.poll().unwrap();
+            !b.poll().unwrap().is_empty()
+        });
+        assert_eq!(
+            a.try_send(remote, &bytes).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        let mut header = portion(1, &request, 1);
+        match case {
+            0 => *header.last_mut().unwrap() ^= 1,
+            1 => header = portion(1, &get_messages(2), 1),
+            _ => {}
+        }
+        b.try_send(other, &header).unwrap();
+        if case >= 2 {
+            let mut bad = vote(1, 1);
+            match case {
+                2 => *bad.last_mut().unwrap() ^= 1,
+                3 => bad = vote(2, 1),
+                _ => bad = frame(b"interruption"),
+            }
+            b.try_send(other, &bad).unwrap();
+        }
+        until(|| {
+            b.poll().unwrap();
+            for event in a.poll().unwrap() {
+                assert!(case >= 2 && event.frame == header);
+            }
+            a.peers.is_empty()
+        });
+    }
+}
+
+#[test]
+fn over_budget_members_resume_after_delay_while_strangers_drop() {
+    for member in [true, false] {
+        let config = TransportConfig {
+            charges: PeerChargeConfig {
+                drop_threshold: 2,
+                bytes_per_point: 1024,
+                decay_per_sec: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, config);
+        if member {
+            b.set_view_members(BTreeSet::from([id(0)]));
+        }
+        let (remote, other) = connect(&mut a, &mut b);
+        let mut request = get_messages(0);
+        if let MessageBody::GetMessages { start, mark, .. } = &mut request.body {
+            *start = 1;
+            *mark = Digest([1; 48]);
+        }
+        a.try_send(remote, &request.encode(Some(key(0))).unwrap())
+            .unwrap();
+        let mut received = None;
+        until(|| {
+            a.poll().unwrap();
+            received = b.poll().unwrap().pop();
+            received.is_some()
+        });
+        let received = received.unwrap();
+        let header = portion(1, &request, 1);
+        let result = b.try_send_answer(&received, &header);
+        if member {
+            result.unwrap();
+            let reply = vote(1, 2);
+            b.try_send_answer(&received, &reply).unwrap();
+            let ready = b.peers[&other].outgoing.back().unwrap().not_before;
+            b.poll().unwrap();
+            assert_eq!(b.peers[&other].outgoing.len(), 2);
+            let mut answers = Vec::new();
+            until(|| {
+                b.poll_at(ready).unwrap();
+                answers.extend(a.poll().unwrap().into_iter().map(|event| event.frame));
+                answers.len() == 2
+            });
+            assert_eq!(answers, [header, reply]);
+            assert_eq!(b.charge_drops(), 0);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+            assert_eq!(b.charge_drops(), 1);
+            assert!(b.peers.is_empty());
+        }
+    }
+}
+
+#[test]
+fn unsolicited_and_invalid_single_answers_close_connection() {
+    use postfiat_consensus_cobalt::v2::wire::{
+        Amendment, AmendmentBody, DontHaveRequest, EssentialSubset, TrustView,
+    };
+    let chain = Chain::decode(&[0; 53]).unwrap();
+    let amendment = Amendment {
+        chain: chain.clone(),
+        slot: 1,
+        previous: Digest([0; 48]),
+        body: AmendmentBody::Setting {
+            name: "fee".into(),
+            value: 1,
+        },
+    };
+    let view = TrustView::new(
+        chain.clone(),
+        Id(id(1)),
+        1,
+        1,
+        vec![EssentialSubset::new(vec![Id(id(1))], 0, 1).unwrap()],
+    )
+    .unwrap()
+    .sign(key(1))
+    .unwrap();
+    let unsolicited = [
+        message(1, 0, MessageBody::View(view))
+            .encode(Some(key(1)))
+            .unwrap(),
+        message(1, 0, MessageBody::Amendment(amendment.clone()))
+            .encode(Some(key(1)))
+            .unwrap(),
+        message(
+            1,
+            0,
+            MessageBody::DontHave(DontHaveRequest::GetKey(Id(id(2)))),
+        )
+        .encode(Some(key(1)))
+        .unwrap(),
+        message(
+            1,
+            0,
+            MessageBody::Key(Box::new(key(2).public_key.as_slice().try_into().unwrap())),
+        )
+        .encode(None)
+        .unwrap(),
+    ];
+    for reply in unsolicited {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let (_, other) = connect(&mut a, &mut b);
+        b.try_send(other, &reply).unwrap();
+        until(|| {
+            b.poll().unwrap();
+            assert!(a.poll().unwrap().is_empty());
+            a.peers.is_empty()
+        });
+    }
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    let (remote, other) = connect(&mut a, &mut b);
+    let req = message(0, 0, MessageBody::GetAmendment(amendment.digest().unwrap()))
+        .encode(Some(key(0)))
+        .unwrap();
+    a.try_send(remote, &req).unwrap();
+    until(|| {
+        a.poll().unwrap();
+        !b.poll().unwrap().is_empty()
+    });
+    let mut bad = message(1, 0, MessageBody::Amendment(amendment))
+        .encode(Some(key(1)))
+        .unwrap();
+    *bad.last_mut().unwrap() ^= 1;
+    b.try_send(other, &bad).unwrap();
+    until(|| {
+        b.poll().unwrap();
+        assert!(a.poll().unwrap().is_empty());
+        a.peers.is_empty()
     });
 }

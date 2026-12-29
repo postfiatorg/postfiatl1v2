@@ -13,14 +13,17 @@ Safety across a change assumes healthy validators cannot be misled, are linked i
 
 ## Connecting
 
-The Cobalt handshake proves possession of the ML-DSA-87 key on this chain. A peer has ten seconds to finish. View members have reserved places. A newcomer can request views, amendment texts and signed messages on its authenticated connection. Its connection key expires with the connection and grants no voting trust. An active transfer can take longer than ten seconds provided bytes keep moving.
+The handshake authenticates each peer’s ML-DSA-87 identity on this chain and establishes AES-256-GCM session keys with ML-KEM-1024. Allow ten seconds for the handshake. The dialer must then send its first protected frame within ten seconds to confirm the connection. Later transfers may take longer while bytes keep moving.
+
+Each view member has one reserved place. A newly confirmed member connection replaces its predecessor. If both peers dial at once, keep the lower ID’s dial. A connection key authenticates requests and grants no voting trust.
 
 ## After a pause or disk loss
 
 - **Check the snapshot first.** Only a fresh validator may start without a snapshot. If an existing ID has no snapshot, follow the disk loss procedure. Stop on an unreadable snapshot, a bad checksum or an unsupported format. This step uses snapshot format 4.
 - **Disk intact.** Reload stored messages and coin decisions. Ask for messages on connection and every ten seconds while waiting, starting with the lowest unratified slot and first incomplete CHECK time. Send skipped CHECKs in order. A clock jump into the future silences the validator until that time. If the wait is too long, return with a new ID.
 - **Disk lost.** Stop using the old ID. Continuing could contradict an earlier signature. Return with a new Cobalt key and ID, which other operators add to their views. The returning validator gets no new coin key. Count a holder that lost its disk as lost.
-- **Catching up.** Ask each peer for successive portions of at most 32 frames or 4 MiB. A single larger frame travels alone. Send the next request with the updated first slot, missing CHECK time and first-slot bitmap. The responder sends slots in order, then CHECKs by time and signer. Read the final blocks and verify each slot's ACCEPT and FINISH messages with the validator's own view. Its first view counts for earlier slots. Fetch missing signer keys and amendment texts. Continue sending the required ACCEPT and FINISH messages even for listed slots. A new validator's first CHECK time must follow the last final Z and every CHECK time on disk, and be at or after the first T of COB-21.
+- **Catching up.** Keep one GET-MESSAGES open per connection. The signed PORTION header gives the request digest, message count and whether more follow. Verify the original signers and read exactly that many messages, up to 64 MiB of plaintext. Slots come first, then CHECKs by time. Within each slot or time, digests must increase. If more follow, resume immediately after the last verified digest using Start 1 for a slot or Start 2 for a CHECK. Keep the same senders. If interrupted, repeat the entire request with its original mark.
+- **Verifying proofs.** Read the final blocks and verify each slot's ACCEPT and FINISH messages with the validator's own view. Its first view counts for earlier slots. Fetch missing signer keys and amendment texts. Continue sending the required ACCEPT and FINISH messages even for listed slots. A new validator's first CHECK time must follow the last final Z and every CHECK time on disk, and be at or after the first T of COB-21.
 
 **Report the problem and do not vote** if too few proof signers count under the local view, a listed amendment cannot be ratified, or a ratified amendment with T ≤ Z is missing from the blocks. Block signatures alone cannot establish ratification. Agreement with earlier validators depends on a chain of ratifiers linked from one to the next.
 

@@ -655,7 +655,7 @@ fn appendix_a_check_accept_and_round_zero_proof() {
             wrong[offset..offset + 8].copy_from_slice(&time.to_be_bytes());
             assert_eq!(parse(&wrong), Err(Error::InvalidTime));
         }
-        for reserved in [14, 15, 16, 17, 18, 19, 28, 29, 30] {
+        for reserved in [14, 17, 18, 19, 28, 29, 30] {
             let mut bad = bytes.clone();
             bad[pos] = reserved;
             assert_eq!(parse(&bad), Err(Error::UnsupportedType(reserved)));
@@ -2402,3 +2402,29 @@ fn cob_19_pruned_ready_on_final_listed_slot_recovers_cleanly() {
 
 #[path = "sync_tests.rs"]
 mod sync_tests;
+
+#[test]
+fn cob_11_validator_limit_allows_replacement_and_removal_at_capacity() {
+    use ValidatorAction::*;
+    let mut g = genesis();
+    g.initial_validators = (0..255u8)
+        .map(|i| {
+            let mut pk = six().public[2];
+            pk[0] = i;
+            (super::wire::ValidatorId([i; 32]), Box::new(pk))
+        })
+        .collect();
+    let build =
+        |config| SlotsEngine::new(uniform(0), &six().keys[0], &six().public, config, &|_| true);
+    let n = build(g.clone()).unwrap();
+    let existing = *g.initial_validators.keys().next().unwrap();
+    let new = six().ids[5];
+    let eligible =
+        |id, action| n.eligible(&change(1, START, AmendmentBody::Validator { id, action }));
+    assert_eq!(n.slot_state().validators.len(), 255);
+    assert!(!eligible(new, Add(Box::new(six().public[3]))));
+    assert!(eligible(existing, Replace(Box::new(six().public[3]))));
+    assert!(eligible(existing, Remove));
+    g.initial_validators.insert(new, Box::new(six().public[3]));
+    assert!(matches!(build(g), Err(Error::InvalidGenesis)));
+}

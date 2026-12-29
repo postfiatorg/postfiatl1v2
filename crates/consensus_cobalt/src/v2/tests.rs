@@ -625,7 +625,7 @@ fn appendix_a_refuses_malformed_views_frames_signatures_and_reserved_types() {
 
     let bytes = vote(0, ballot(0, &change(12)), false);
     let type_pos = 4 + chain().encode().len() + 32 + 8;
-    for kind in [0, 14, 15, 16, 17, 18, 19, 28, 29, 30, 255] {
+    for kind in [0, 14, 17, 18, 19, 28, 29, 30, 32, 255] {
         let mut bad = bytes.clone();
         bad[type_pos] = kind;
         assert_eq!(
@@ -2432,4 +2432,26 @@ fn cob_3_trust_graph_engine_key_preconditions_and_coin_key_flags() {
         BroadcastEngine::new(uniform(0), &bad_priv, &six().public, &fixture_key).err(),
         Some(Error::InvalidKey)
     );
+}
+
+#[test]
+fn review_failed_ready() {
+    // The public key matches our view but signing with the wrong private
+    // key fails verification. Two READYs would trigger our own relay.
+    let mut bad = signature::keygen_from_seed(MlDsa87, &[1; 32]).unwrap();
+    bad.public_key.clone_from(&six().keys[0].public_key);
+    let mut n = BroadcastEngine::new(uniform(0), &bad, &six().public, &fixture_key).unwrap();
+    let a = change(7);
+    let b = ballot(1, &a);
+    n.receive(&frame(1, 7, MessageBody::Init(a))).unwrap();
+    n.receive(&vote(1, b, true)).unwrap();
+    let before = n.stored_messages().to_vec();
+    for i in [2, 2, 3, 4] {
+        assert!(matches!(
+            n.receive(&vote(i, b, true)),
+            Err(Error::Signature(_))
+        ));
+        assert!(!n.accepted(b));
+        assert_eq!(n.stored_messages(), before);
+    }
 }

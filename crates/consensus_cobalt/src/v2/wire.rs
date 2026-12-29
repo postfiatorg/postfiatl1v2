@@ -674,24 +674,19 @@ pub enum DontHaveRequest {
         first_slot: u64,
         first_time: u64,
         senders: Vec<ValidatorId>,
-        first_slot_have: Vec<u16>,
-        responder_have: u16,
+        start: u8,
+        mark: Digest,
     },
     GetKey(ValidatorId),
 }
 
-// Appendix A (24, also echoed by 25), big endian:
-// first_slot:u64 | first_time:u64 | n:u16 | n * id:32 | n * have:u16 | responder_have:u16.
-// Bit (type - 1) suppresses that sender's type in the first slot only.
-// CHECK has slot zero. Types 14–16 are not served by this agreement engine.
-const SLOT_TYPES: u16 = 0x1ff7;
-
+// The same cursor is used in a request and its DONT-HAVE echo.
 fn check_cursor(
     slot: u64,
     time: u64,
     ids: &[ValidatorId],
-    have: &[u16],
-    responder: u16,
+    start: u8,
+    mark: Digest,
 ) -> Result<(), Error> {
     if slot == 0 {
         return Err(Error::WrongSlot);
@@ -699,14 +694,10 @@ fn check_cursor(
     if !time.is_multiple_of(super::slots::CHECK_INTERVAL_MS) {
         return Err(Error::InvalidTime);
     }
-    if ids.len() > usize::from(u16::MAX) || ids.len() != have.len() {
+    if ids.len() > usize::from(u16::MAX) {
         return Err(Error::Length);
     }
-    if !ids.windows(2).all(|w| w[0] < w[1])
-        || have
-            .iter()
-            .chain([&responder])
-            .any(|m| m & !SLOT_TYPES != 0)
+    if !ids.windows(2).all(|w| w[0] < w[1]) || start > 2 || (start == 0 && mark != Digest([0; 48]))
     {
         return Err(Error::InvalidValueSet);
     }
@@ -718,20 +709,18 @@ fn write_cursor(
     slot: u64,
     time: u64,
     ids: &[ValidatorId],
-    have: &[u16],
-    responder: u16,
+    start: u8,
+    mark: Digest,
 ) -> Result<(), Error> {
-    check_cursor(slot, time, ids, have, responder)?;
-    let count = ids.len() as u16;
+    check_cursor(slot, time, ids, start, mark)?;
     out.extend_from_slice(&slot.to_be_bytes());
     out.extend_from_slice(&time.to_be_bytes());
-    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&(ids.len() as u16).to_be_bytes());
     for id in ids {
         out.extend_from_slice(&id.0);
     }
-    for mask in have.iter().chain([&responder]) {
-        out.extend_from_slice(&mask.to_be_bytes());
-    }
+    out.push(start);
+    out.extend_from_slice(&mark.0);
     Ok(())
 }
 
@@ -744,28 +733,22 @@ impl DontHaveRequest {
                 let first_slot = r.u64()?;
                 let first_time = r.u64()?;
                 let count = usize::from(r.u16()?);
-                if count * 34 + 2 > r.0.len() {
+                if count * 32 + 49 > r.0.len() {
                     return Err(Error::Length);
                 }
                 let mut senders = Vec::with_capacity(count);
                 for _ in 0..count {
                     senders.push(ValidatorId(r.array()?));
                 }
-                let first_slot_have = (0..count).map(|_| r.u16()).collect::<Result<Vec<_>, _>>()?;
-                let responder_have = r.u16()?;
-                check_cursor(
-                    first_slot,
-                    first_time,
-                    &senders,
-                    &first_slot_have,
-                    responder_have,
-                )?;
+                let start = r.byte()?;
+                let mark = Digest(r.array()?);
+                check_cursor(first_slot, first_time, &senders, start, mark)?;
                 Self::GetMessages {
                     first_slot,
                     first_time,
                     senders,
-                    first_slot_have,
-                    responder_have,
+                    start,
+                    mark,
                 }
             }
             26 => Self::GetKey(ValidatorId(r.array()?)),
@@ -787,18 +770,11 @@ impl DontHaveRequest {
                 first_slot,
                 first_time,
                 senders,
-                first_slot_have,
-                responder_have,
+                start,
+                mark,
             } => {
                 out.push(24);
-                write_cursor(
-                    out,
-                    *first_slot,
-                    *first_time,
-                    senders,
-                    first_slot_have,
-                    *responder_have,
-                )?;
+                write_cursor(out, *first_slot, *first_time, senders, *start, *mark)?;
             }
             Self::GetKey(id) => {
                 out.push(26);
@@ -865,6 +841,23 @@ pub enum MessageBody {
         round: u32,
         set: BitSet,
     },
+    Share {
+        tag: Digest,
+        key: CoinKey,
+        subset: Digest,
+        place: u16,
+        share: [u8; 48],
+    },
+    Coin {
+        tag: Digest,
+        key: CoinKey,
+        signature: [u8; 48],
+    },
+    Portion {
+        request_digest: Digest,
+        count: u32,
+        more: u8,
+    },
     GetView(ValidatorId),
     View(SignedTrustView),
     GetAmendment(Digest),
@@ -873,8 +866,8 @@ pub enum MessageBody {
         first_slot: u64,
         first_time: u64,
         senders: Vec<ValidatorId>,
-        first_slot_have: Vec<u16>,
-        responder_have: u16,
+        start: u8,
+        mark: Digest,
     },
     DontHave(DontHaveRequest),
     GetKey(ValidatorId),
@@ -897,6 +890,9 @@ impl MessageBody {
             Self::BinaryAux { .. } => 11,
             Self::BinaryFinish { .. } => 12,
             Self::BinaryConf { .. } => 13,
+            Self::Share { .. } => 15,
+            Self::Coin { .. } => 16,
+            Self::Portion { .. } => 31,
             Self::GetView(_) => 20,
             Self::View(_) => 21,
             Self::GetAmendment(_) => 22,
@@ -948,7 +944,10 @@ impl Message {
             {
                 Err(Error::InvalidRound)
             }
-            Init(_)
+            Share { place: 0, .. } => Err(Error::InvalidValueSet),
+            Share { .. }
+            | Coin { .. }
+            | Init(_)
             | Echo { .. }
             | Ready { .. }
             | Accept { .. }
@@ -965,7 +964,11 @@ impl Message {
             }
             View(v) if v.view().chain != self.chain => Err(Error::WrongChain),
             Key(pk) if self.slot == 0 => Ok(signature::validate_public_key(MlDsa87, pk.as_ref())?),
-            GetView(_)
+            Portion { count, more, .. } if *more > 1 || (*count == 0 && *more == 1) => {
+                Err(Error::InvalidValueSet)
+            }
+            Portion { .. }
+            | GetView(_)
             | View(_)
             | GetAmendment(_)
             | Amendment(_)
@@ -1055,6 +1058,37 @@ impl Message {
                 out.extend_from_slice(&round.to_be_bytes());
                 out.push(*set as u8);
             }
+            MessageBody::Share {
+                tag,
+                key,
+                subset,
+                place,
+                share,
+            } => {
+                out.extend(tag.0);
+                out.extend(key.as_bytes());
+                out.extend(subset.0);
+                out.extend(place.to_be_bytes());
+                out.extend(share);
+            }
+            MessageBody::Coin {
+                tag,
+                key,
+                signature,
+            } => {
+                out.extend(tag.0);
+                out.extend(key.as_bytes());
+                out.extend(signature);
+            }
+            MessageBody::Portion {
+                request_digest,
+                count,
+                more,
+            } => {
+                out.extend(request_digest.0);
+                out.extend(count.to_be_bytes());
+                out.push(*more);
+            }
             MessageBody::GetView(id) | MessageBody::GetKey(id) => out.extend_from_slice(&id.0),
             MessageBody::View(v) => out.extend(v.encode()),
             MessageBody::GetAmendment(d) => out.extend_from_slice(&d.0),
@@ -1062,16 +1096,9 @@ impl Message {
                 first_slot,
                 first_time,
                 senders,
-                first_slot_have,
-                responder_have,
-            } => write_cursor(
-                &mut out,
-                *first_slot,
-                *first_time,
-                senders,
-                first_slot_have,
-                *responder_have,
-            )?,
+                start,
+                mark,
+            } => write_cursor(&mut out, *first_slot, *first_time, senders, *start, *mark)?,
             MessageBody::DontHave(request) => request.write(&mut out)?,
             MessageBody::Key(pk) => out.extend_from_slice(pk.as_ref()),
         }
@@ -1151,7 +1178,9 @@ impl<'a> ParsedFrame<'a> {
         let sender = ValidatorId(r.array()?);
         let slot = r.u64()?;
         let kind = r.byte()?;
-        if !matches!(kind, 1..=13 | 20..=27) || (fixed && matches!(kind, 20 | 21 | 24..=27)) {
+        if !matches!(kind, 1..=13 | 15 | 16 | 20..=27 | 31)
+            || (fixed && matches!(kind, 20 | 21 | 24..=27 | 31))
+        {
             return Err(Error::UnsupportedType(kind));
         }
         let (payload, signature) = if matches!(kind, 26 | 27) {
@@ -1253,6 +1282,23 @@ impl<'a> ParsedFrame<'a> {
                 round: fields.u32()?,
                 set: BitSet::try_from(fields.byte()?)?,
             },
+            15 => MessageBody::Share {
+                tag: Digest(fields.array()?),
+                key: CoinKey::new(fields.array()?, check)?,
+                subset: Digest(fields.array()?),
+                place: fields.u16()?,
+                share: fields.array()?,
+            },
+            16 => MessageBody::Coin {
+                tag: Digest(fields.array()?),
+                key: CoinKey::new(fields.array()?, check)?,
+                signature: fields.array()?,
+            },
+            31 => MessageBody::Portion {
+                request_digest: Digest(fields.array()?),
+                count: fields.u32()?,
+                more: fields.byte()?,
+            },
             20 | 22 | 24 | 26 => match DontHaveRequest::read(kind, &mut fields)? {
                 DontHaveRequest::GetView(id) => MessageBody::GetView(id),
                 DontHaveRequest::GetAmendment(d) => MessageBody::GetAmendment(d),
@@ -1260,14 +1306,14 @@ impl<'a> ParsedFrame<'a> {
                     first_slot,
                     first_time,
                     senders,
-                    first_slot_have,
-                    responder_have,
+                    start,
+                    mark,
                 } => MessageBody::GetMessages {
                     first_slot,
                     first_time,
                     senders,
-                    first_slot_have,
-                    responder_have,
+                    start,
+                    mark,
                 },
                 DontHaveRequest::GetKey(id) => MessageBody::GetKey(id),
             },
