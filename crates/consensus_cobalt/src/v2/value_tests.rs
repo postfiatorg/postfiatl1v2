@@ -511,6 +511,12 @@ fn cob_5_step_2_never_finishes_after_own_elect_in_round_0_and_1() {
             Some(&[b].into())
         );
         assert_eq!(restarted.run(SLOT).unwrap().last_cont_sent(round), None);
+        if round == 0 {
+            assert_eq!(
+                restarted.stored_valid_values().get(&SLOT),
+                Some(&[b].into())
+            );
+        }
 
         // Now `a` arrives first and 5 peers elect `a`. Because `values`
         // started with `{b}` from own ELECT(b, round), step 2 sees `{a, b}`

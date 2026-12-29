@@ -5,13 +5,15 @@ use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use postfiat_crypto_provider::{SignatureKeyPair, SignatureScheme};
+use postfiat_crypto_provider::SignatureKeyPair;
 
 use super::binary::{self, BinaryMessage, BinaryRun, CoinDecision};
 pub use super::broadcast::Outbound;
 use super::view::Validators;
 pub use super::wire::Value;
-use super::wire::{Error, Message, MessageBody, ParsedFrame, PublicKey, TrustView, ValidatorId};
+use super::wire::{
+    keyring, Error, Keyring, Message, MessageBody, ParsedFrame, PublicKey, TrustView, ValidatorId,
+};
 use MessageBody::{ValueCont, ValueElect, ValueFinish, ValueInit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -738,13 +740,13 @@ impl StoredQuestion {
     }
 }
 
-struct Recovery {
+pub(super) struct Recovery {
     run: ValueRun,
     questions: BTreeMap<u32, StoredQuestion>,
 }
 
 impl Recovery {
-    fn new(view: Arc<TrustView>) -> Self {
+    pub(super) fn new(view: Arc<TrustView>) -> Self {
         Self {
             run: ValueRun::new(view),
             questions: BTreeMap::new(),
@@ -755,7 +757,7 @@ impl Recovery {
         self.run.rounds.entry(0).or_default().values.extend(values);
     }
 
-    fn load(&mut self, sender: ValidatorId, body: MessageBody) -> Result<bool, Error> {
+    pub(super) fn load(&mut self, sender: ValidatorId, body: MessageBody) -> Result<bool, Error> {
         if sender != self.run.view.owner && !self.run.view.trusts(sender) {
             return Err(Error::InconsistentLog);
         }
@@ -769,6 +771,10 @@ impl Recovery {
             .or_default()
             .votes
             .insert((sender, vote)))
+    }
+
+    fn load_binary_coin(&mut self, round: u32, d: CoinDecision) {
+        self.questions.entry(round).or_default().coins.push(d);
     }
 
     fn load_coin(&mut self, d: ValueCoinDecision) -> Result<(), Error> {
@@ -826,10 +832,11 @@ impl Recovery {
 /// One COB-10 run per slot. The caller provides the fixed view, keys,
 /// delivery, COB-14 validity and both kinds of coin. Persist all additions
 /// to the four stores in one transaction before dispatching any sends.
+#[derive(Clone)]
 pub struct ValueEngine<'a> {
     view: Arc<TrustView>,
     signer: &'a SignatureKeyPair,
-    keys: BTreeMap<ValidatorId, Box<PublicKey>>,
+    keys: Keyring,
     runs: BTreeMap<u64, ValueRun>,
     stored_messages: Vec<Vec<u8>>,
     stored_valid_values: BTreeMap<u64, BTreeSet<Value>>,
@@ -846,29 +853,16 @@ impl<'a> ValueEngine<'a> {
         known_keys: &[PublicKey],
     ) -> Result<Self, Error> {
         let view = view.into();
-        if signer.scheme != SignatureScheme::MlDsa87
-            || ValidatorId::from_public_key(&signer.public_key)? != view.owner
-        {
-            return Err(Error::WrongSigner);
-        }
-        if signer.private_key.len() != signer.scheme.private_key_len() {
-            return Err(Error::InvalidKey);
-        }
-        let mut keys = BTreeMap::new();
-        keys.insert(
-            view.owner,
-            Box::new(
-                signer
-                    .public_key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::InvalidKey)?,
-            ),
-        );
-        for key in known_keys {
-            keys.insert(ValidatorId::from_public_key(key)?, Box::new(*key));
-        }
-        Ok(Self {
+        let keys = keyring(view.owner, signer, known_keys)?;
+        Ok(Self::with_keys(view, signer, keys))
+    }
+
+    pub(super) fn with_keys(
+        view: Arc<TrustView>,
+        signer: &'a SignatureKeyPair,
+        keys: Keyring,
+    ) -> Self {
+        Self {
             view,
             signer,
             keys,
@@ -879,7 +873,11 @@ impl<'a> ValueEngine<'a> {
             stored_value_coins: Vec::new(),
             #[cfg(test)]
             staged_clones: 0,
-        })
+        }
+    }
+
+    pub(super) fn take_stored_messages(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.stored_messages)
     }
 
     pub fn run(&self, slot: u64) -> Option<&ValueRun> {
@@ -953,7 +951,7 @@ impl<'a> ValueEngine<'a> {
         }
         for &(slot, round, d) in stored_binary_coins {
             let store = slots.get_mut(&slot).ok_or(Error::InconsistentLog)?;
-            store.questions.entry(round).or_default().coins.push(d);
+            store.load_binary_coin(round, d);
         }
         for &(slot, d) in stored_value_coins {
             slots
@@ -963,16 +961,21 @@ impl<'a> ValueEngine<'a> {
         }
         let mut out = Vec::new();
         for (slot, store) in slots {
-            let (run, due) = store.resume()?;
-            for body in due {
-                out.push(engine.sign(slot, body)?);
-            }
-            engine.runs.insert(slot, run);
+            out.extend(engine.resume_slot(slot, store)?);
         }
         engine
             .stored_messages
             .extend(out.iter().map(|o| o.frame.clone()));
         engine.stored_valid_values.clone_from(stored_valid_values);
+        for (&slot, run) in &engine.runs {
+            if !run.valid_values().is_empty() {
+                engine
+                    .stored_valid_values
+                    .entry(slot)
+                    .or_default()
+                    .extend(run.valid_values().iter().copied());
+            }
+        }
         engine
             .stored_binary_coins
             .extend_from_slice(stored_binary_coins);
@@ -980,6 +983,45 @@ impl<'a> ValueEngine<'a> {
             .stored_value_coins
             .extend_from_slice(stored_value_coins);
         Ok((engine, out))
+    }
+
+    fn resume_slot(&mut self, slot: u64, store: Recovery) -> Result<Vec<Outbound>, Error> {
+        let (run, due) = store.resume()?;
+        let out = due
+            .into_iter()
+            .map(|body| self.sign(slot, body))
+            .collect::<Result<_, _>>()?;
+        self.runs.insert(slot, run);
+        Ok(out)
+    }
+
+    pub(super) fn restore_slot(
+        &mut self,
+        slot: u64,
+        mut store: Recovery,
+        valid: &BTreeSet<Value>,
+        binary: &[(u32, CoinDecision)],
+        value: &[ValueCoinDecision],
+    ) -> Result<Vec<Outbound>, Error> {
+        store.load_valid_values(valid);
+        for &(round, d) in binary {
+            store.load_binary_coin(round, d);
+        }
+        for &d in value {
+            store.load_coin(d)?;
+        }
+        let out = self.resume_slot(slot, store)?;
+        let restored_valid = self.runs[&slot].valid_values().clone();
+        if !restored_valid.is_empty() {
+            self.stored_valid_values.insert(slot, restored_valid);
+        }
+        self.stored_binary_coins
+            .extend(binary.iter().map(|&(r, d)| (slot, r, d)));
+        self.stored_value_coins
+            .extend(value.iter().map(|&d| (slot, d)));
+        self.stored_messages
+            .extend(out.iter().map(|o| o.frame.clone()));
+        Ok(out)
     }
 
     fn sign(&self, slot: u64, body: MessageBody) -> Result<Outbound, Error> {
@@ -1123,6 +1165,15 @@ impl<'a> ValueEngine<'a> {
             return Ok(Vec::new());
         }
         let msg = self.verify(parsed)?;
+        self.authenticated(msg, frame)
+    }
+
+    pub(super) fn authenticated(
+        &mut self,
+        msg: Message,
+        frame: &[u8],
+    ) -> Result<Vec<Outbound>, Error> {
+        let sender = msg.sender;
         if let Some(run) = self.runs.get(&msg.slot) {
             if run.would_ignore(sender, &msg.body)? {
                 return Ok(Vec::new());

@@ -1,0 +1,1552 @@
+//! COB-4 (1–3), COB-11–16. The caller supplies millisecond times, coin
+//! decisions and finality. Persist the entire StoredState before dispatch.
+//! Peer mail can be incomplete, so it cannot be the only record of local
+//! decisions, view use or COB-14 progress.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use postfiat_crypto_provider::{signature, SignatureKeyPair, SignatureScheme::MlDsa87};
+
+use super::binary::CoinDecision;
+pub use super::broadcast::Outbound;
+use super::broadcast::{Action, Ballot, BroadcastEngine};
+use super::value::{Recovery, ValueCoinDecision, ValueEngine, ValueRun};
+use super::view::Validators;
+use super::wire::{
+    keyring, Amendment, AmendmentBody, CheckCoinKey, CoinKey, Digest, Error, Keyring, Message,
+    MessageBody, ParsedFrame, PublicKey, TrustView, ValidatorAction, ValidatorId, Value,
+};
+
+/// Appendix A: times are u64 in milliseconds; COB-14 ticks every 15 seconds.
+pub const CHECK_INTERVAL_MS: u64 = 15_000;
+type Pair = (u64, Digest);
+type Checks = BTreeMap<ValidatorId, Arc<[Pair]>>;
+
+/// A setting can be introduced by one switch and widened by another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingRule {
+    pub initial: u64,
+    pub min: u64,
+    pub max: u64,
+    pub required_switch: Option<String>,
+    /// Switch name and inclusive bounds while enabled.
+    pub widened: Option<(String, u64, u64)>,
+}
+
+/// Closed set of effects. Names are opaque. A switch can enable a setting
+/// or widen its bounds. Neither table can express a validator restriction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleCatalog {
+    pub switches: BTreeMap<String, bool>,
+    pub settings: BTreeMap<String, SettingRule>,
+}
+
+impl RuleCatalog {
+    fn validate(&self) -> Result<(), Error> {
+        for name in self.switches.keys().chain(self.settings.keys()) {
+            if !name.is_ascii() || name.len() > u8::MAX as usize {
+                return Err(Error::InvalidGenesis);
+            }
+        }
+        for rule in self.settings.values() {
+            if rule.min > rule.max
+                || rule
+                    .required_switch
+                    .as_ref()
+                    .is_some_and(|s| !self.switches.contains_key(s))
+                || rule.widened.as_ref().is_some_and(|(s, lo, hi)| {
+                    !self.switches.contains_key(s) || *lo > rule.min || *hi < rule.max
+                })
+                || !rule.in_range(rule.initial, &self.switches)
+            {
+                return Err(Error::InvalidGenesis);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SettingRule {
+    fn in_range(&self, value: u64, switches: &BTreeMap<String, bool>) -> bool {
+        let (lo, hi) = match &self.widened {
+            Some((name, lo, hi)) if switches.get(name) == Some(&true) => (*lo, *hi),
+            _ => (self.min, self.max),
+        };
+        (lo..=hi).contains(&value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenesisConfig {
+    pub start_digest: Digest,
+    pub first_time: u64,
+    /// Keys for signing blocks, indexed by Cobalt ID.
+    pub initial_validators: BTreeMap<ValidatorId, Box<PublicKey>>,
+    pub initial_coin_keys: BTreeSet<(ValidatorId, CoinKey)>,
+    pub catalog: RuleCatalog,
+}
+
+/// The COB-11 projection through a contiguous prefix of ratified texts.
+/// This state is for judging proposals, independent of block application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotState {
+    pub applied_through: u64,
+    pub previous: Digest,
+    pub validators: BTreeMap<ValidatorId, Box<PublicKey>>,
+    pub coin_keys: BTreeSet<(ValidatorId, CoinKey)>,
+    pub switches: BTreeMap<String, bool>,
+    pub settings: BTreeMap<String, u64>,
+    pub rules_known: bool,
+}
+
+impl SlotState {
+    fn start(g: &GenesisConfig, check: CheckCoinKey<'_>) -> Result<Self, Error> {
+        if g.first_time == 0 || !g.first_time.is_multiple_of(CHECK_INTERVAL_MS) {
+            return Err(Error::InvalidTime);
+        }
+        if g.initial_validators.is_empty() || g.initial_coin_keys.is_empty() {
+            return Err(Error::InvalidGenesis);
+        }
+        let mut validator_keys = BTreeSet::new();
+        for pk in g.initial_validators.values() {
+            signature::validate_public_key(MlDsa87, pk.as_ref())?;
+            if !validator_keys.insert(pk.as_ref()) {
+                return Err(Error::InvalidGenesis);
+            }
+        }
+        let mut keys = BTreeSet::new();
+        for (_, key) in &g.initial_coin_keys {
+            if !keys.insert(key) {
+                return Err(Error::InvalidGenesis);
+            }
+            if !check(key.as_bytes()) {
+                return Err(Error::InvalidKey);
+            }
+        }
+        g.catalog.validate()?;
+        Ok(Self {
+            applied_through: 0,
+            previous: g.start_digest,
+            validators: g.initial_validators.clone(),
+            coin_keys: g.initial_coin_keys.clone(),
+            switches: g.catalog.switches.clone(),
+            settings: g
+                .catalog
+                .settings
+                .iter()
+                .map(|(n, r)| (n.clone(), r.initial))
+                .collect(),
+            rules_known: true,
+        })
+    }
+
+    fn eligible(&self, catalog: &RuleCatalog, body: &AmendmentBody) -> bool {
+        match body {
+            // COB-11: this arm never consults any rule or setting.
+            // A block key belongs to one validator only.
+            AmendmentBody::Validator { id, action } => match action {
+                ValidatorAction::Add(pk) => {
+                    !self.validators.contains_key(id)
+                        && !self.validators.values().any(|existing| existing == pk)
+                }
+                ValidatorAction::Replace(pk) => {
+                    self.validators.contains_key(id)
+                        && !self.validators.values().any(|existing| existing == pk)
+                }
+                ValidatorAction::Remove => {
+                    self.validators.len() > 1 && self.validators.contains_key(id)
+                }
+            },
+            AmendmentBody::RemoveCoinKey { dealer, key } => {
+                self.coin_keys.len() > 1 && self.coin_keys.contains(&(*dealer, key.clone()))
+            }
+            AmendmentBody::RuleSwitch { name, enabled } => {
+                self.rules_known && self.switches.get(name).is_some_and(|old| old != enabled)
+            }
+            AmendmentBody::Setting { name, value } => {
+                self.rules_known
+                    && catalog.settings.get(name).is_some_and(|r| {
+                        r.required_switch
+                            .as_ref()
+                            .is_none_or(|s| self.switches.get(s) == Some(&true))
+                            && r.in_range(*value, &self.switches)
+                            && self.settings.get(name) != Some(value)
+                    })
+            }
+        }
+    }
+
+    // Support is never a condition for applying the result. Even an old
+    // program can keep tracking committee and coin-key changes exactly.
+    fn apply(&mut self, digest: Digest, a: &Amendment) {
+        match &a.body {
+            AmendmentBody::Validator { id, action } => match action {
+                ValidatorAction::Add(pk) | ValidatorAction::Replace(pk) => {
+                    self.validators.insert(*id, pk.clone());
+                }
+                ValidatorAction::Remove => {
+                    self.validators.remove(id);
+                }
+            },
+            AmendmentBody::RemoveCoinKey { dealer, key } => {
+                self.coin_keys.remove(&(*dealer, key.clone()));
+            }
+            AmendmentBody::RuleSwitch { name, enabled } => {
+                if let Some(old) = self.switches.get_mut(name) {
+                    *old = *enabled;
+                } else {
+                    self.rules_known = false;
+                }
+            }
+            AmendmentBody::Setting { name, value } => {
+                if let Some(old) = self.settings.get_mut(name) {
+                    *old = *value;
+                } else {
+                    self.rules_known = false;
+                }
+            }
+        }
+        self.previous = digest;
+        self.applied_through = a.slot;
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ValueCoins {
+    pub binary: Vec<(u32, CoinDecision)>,
+    pub value: Vec<ValueCoinDecision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredState {
+    pub views: Vec<TrustView>,
+    /// Highest slot whose view is fixed by local use (COB-4).
+    pub used_through: u64,
+    pub stored_frames: Vec<Vec<u8>>,
+    pub stored_coins: BTreeMap<u64, ValueCoins>,
+    pub operator_yeses: Vec<Amendment>,
+    /// COB-14 P survives even if the peer READYs are missing.
+    pub pending: BTreeSet<Pair>,
+    /// Once a slot has a valid value, it can never re-enter P.
+    pub slots_with_valid_value: BTreeSet<u64>,
+    pub final_block_z: Option<u64>,
+    pub listed_amendments: BTreeMap<u64, Value>,
+}
+
+#[derive(Clone)]
+struct Slot<'a> {
+    broadcast: BroadcastEngine<'a>,
+    value: ValueEngine<'a>,
+    accepts: BTreeMap<Value, Validators>,
+    valid: BTreeSet<Value>,
+    has_valid_value: bool,
+}
+
+#[derive(Clone)]
+struct State<'a> {
+    views: Vec<Arc<TrustView>>,
+    used_through: u64,
+    // Mail from a former member can count again under a later view.
+    archived_through: u64,
+    slots: BTreeMap<u64, Rc<Slot<'a>>>,
+    texts: BTreeMap<Digest, Arc<Amendment>>,
+    yeses: BTreeMap<Digest, Arc<Amendment>>,
+    requested: BTreeMap<Digest, BTreeSet<u64>>,
+    pending: BTreeSet<Pair>,
+    last_check_t: Option<u64>,
+    ratified: BTreeMap<u64, Value>,
+    projection: Arc<SlotState>,
+    final_block_z: Option<u64>,
+    listed_amendments: BTreeMap<u64, Value>,
+}
+
+pub struct SlotsEngine<'a> {
+    genesis: Arc<GenesisConfig>,
+    signer: &'a SignatureKeyPair,
+    keys: Keyring,
+    check: CheckCoinKey<'a>,
+    state: State<'a>,
+    frames: Vec<Vec<u8>>,
+    checks: BTreeMap<u64, Checks>,
+}
+
+impl<'a> SlotsEngine<'a> {
+    pub fn new(
+        view: TrustView,
+        signer: &'a SignatureKeyPair,
+        known_keys: &[PublicKey],
+        genesis: GenesisConfig,
+        check: CheckCoinKey<'a>,
+    ) -> Result<Self, Error> {
+        if view.first_slot == 0 {
+            return Err(Error::InvalidView);
+        }
+        let keys = keyring(view.owner, signer, known_keys)?;
+        let projection = Arc::new(SlotState::start(&genesis, check)?);
+        Ok(Self {
+            genesis: Arc::new(genesis),
+            signer,
+            keys,
+            check,
+            state: State {
+                views: vec![Arc::new(view)],
+                used_through: 0,
+                archived_through: 0,
+                slots: BTreeMap::new(),
+                texts: BTreeMap::new(),
+                yeses: BTreeMap::new(),
+                requested: BTreeMap::new(),
+                pending: BTreeSet::new(),
+                last_check_t: None,
+                ratified: BTreeMap::new(),
+                projection,
+                final_block_z: None,
+                listed_amendments: BTreeMap::new(),
+            },
+            frames: Vec::new(),
+            checks: BTreeMap::new(),
+        })
+    }
+
+    // Stage changes until all resulting sends have been signed. Signed
+    // history stays outside the copy. Only touched runs need a private copy.
+    fn stage(
+        &mut self,
+        change: impl FnOnce(&mut Self, &BTreeMap<u64, Checks>) -> Result<Vec<Outbound>, Error>,
+    ) -> Result<Vec<Outbound>, Error> {
+        let mut next = Self {
+            genesis: self.genesis.clone(),
+            signer: self.signer,
+            keys: self.keys.clone(),
+            check: self.check,
+            state: self.state.clone(),
+            frames: Vec::new(),
+            checks: BTreeMap::new(),
+        };
+        // Copy only the times touched by a CHECK or ACCEPT. The history
+        // may contain many more times than active slots.
+        let out = change(&mut next, &self.checks)?;
+        self.checks.extend(next.checks);
+        self.state = next.state;
+        self.frames.extend(next.frames);
+        Ok(out)
+    }
+
+    pub fn stored_messages(&self) -> &[Vec<u8>] {
+        &self.frames
+    }
+
+    pub fn stored_coins(&self) -> BTreeMap<u64, ValueCoins> {
+        self.state
+            .slots
+            .iter()
+            .filter_map(|(&k, slot)| {
+                let binary = slot.value.stored_binary_coins();
+                let value = slot.value.stored_value_coins();
+                if binary.is_empty() && value.is_empty() {
+                    return None;
+                }
+                Some((
+                    k,
+                    ValueCoins {
+                        binary: binary.iter().map(|&(_, r, d)| (r, d)).collect(),
+                        value: value.iter().map(|&(_, d)| d).collect(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub fn stored_state(&self) -> StoredState {
+        StoredState {
+            views: self
+                .state
+                .views
+                .iter()
+                .map(|v| v.as_ref().clone())
+                .collect(),
+            used_through: self.state.used_through,
+            stored_frames: self.frames.clone(),
+            stored_coins: self.stored_coins(),
+            operator_yeses: self
+                .state
+                .yeses
+                .values()
+                .map(|a| a.as_ref().clone())
+                .collect(),
+            pending: self.state.pending.clone(),
+            slots_with_valid_value: self
+                .state
+                .slots
+                .iter()
+                .filter_map(|(&k, slot)| slot.has_valid_value.then_some(k))
+                .collect(),
+            final_block_z: self.state.final_block_z,
+            listed_amendments: self.state.listed_amendments.clone(),
+        }
+    }
+
+    pub fn slot_state(&self) -> &SlotState {
+        &self.state.projection
+    }
+
+    pub fn ratified(&self) -> &BTreeMap<u64, Value> {
+        &self.state.ratified
+    }
+
+    pub fn lowest_unratified_slot(&self) -> u64 {
+        self.state.ratified.len() as u64 + 1
+    }
+
+    pub fn pending(&self) -> &BTreeSet<Pair> {
+        &self.state.pending
+    }
+
+    pub fn last_check_t(&self) -> Option<u64> {
+        self.state.last_check_t
+    }
+
+    pub fn amendment(&self, digest: Digest) -> Option<&Amendment> {
+        self.state.texts.get(&digest).map(AsRef::as_ref)
+    }
+
+    fn view(&self, k: u64) -> &Arc<TrustView> {
+        let views = &self.state.views;
+        &views[views
+            .partition_point(|v| v.first_slot <= k)
+            .saturating_sub(1)]
+    }
+
+    pub fn view_for_slot(&self, k: u64) -> &TrustView {
+        self.view(k)
+    }
+
+    fn owner(&self) -> ValidatorId {
+        self.state.views[0].owner
+    }
+
+    fn slot(&mut self, k: u64) -> &mut Slot<'a> {
+        let view = self.view(k).clone();
+        Rc::make_mut(self.state.slots.entry(k).or_insert_with(|| {
+            Rc::new(Slot {
+                broadcast: BroadcastEngine::with_keys(
+                    view.clone(),
+                    self.signer,
+                    self.keys.clone(),
+                    self.check,
+                ),
+                value: ValueEngine::with_keys(view, self.signer, self.keys.clone()),
+                accepts: BTreeMap::new(),
+                valid: BTreeSet::new(),
+                has_valid_value: false,
+            })
+        }))
+    }
+
+    pub fn value_run(&self, k: u64) -> Option<&ValueRun> {
+        self.state.slots.get(&k)?.value.run(k)
+    }
+
+    pub fn is_valid(&self, k: u64, value: Value) -> bool {
+        self.state
+            .slots
+            .get(&k)
+            .is_some_and(|s| s.valid.contains(&value))
+    }
+
+    pub fn accepted(&self, ballot: Ballot) -> bool {
+        self.state
+            .slots
+            .get(&ballot.slot)
+            .is_some_and(|s| s.broadcast.accepted(ballot))
+    }
+
+    fn outgoing(
+        &self,
+        recipient: Option<ValidatorId>,
+        slot: u64,
+        body: MessageBody,
+    ) -> Result<Outbound, Error> {
+        let msg = Message {
+            chain: self.state.views[0].chain.clone(),
+            sender: self.owner(),
+            slot,
+            body,
+        };
+        Ok(Outbound {
+            recipient,
+            frame: msg.encode(Some(self.signer))?,
+        })
+    }
+
+    fn sent(&mut self, k: u64, out: &[Outbound]) {
+        if !out.is_empty() {
+            self.state.used_through = self.state.used_through.max(k);
+        }
+    }
+
+    fn collect(&mut self, k: u64, out: &[Outbound]) {
+        self.sent(k, out);
+        let slot = self.slot(k);
+        let broadcast = slot.broadcast.take_stored_messages();
+        let value = slot.value.take_stored_messages();
+        self.frames.extend(broadcast);
+        self.frames.extend(value);
+    }
+
+    fn check_amendment(&self, a: &Amendment) -> Result<Digest, Error> {
+        if a.chain != self.state.views[0].chain {
+            return Err(Error::WrongChain);
+        }
+        if let AmendmentBody::RemoveCoinKey { key, .. } = &a.body {
+            if !(self.check)(key.as_bytes()) {
+                return Err(Error::InvalidKey);
+            }
+        }
+        a.digest()
+    }
+
+    /// COB-13 conditions 1 and 2. A missing lower text leaves the projection
+    /// behind the ratified prefix, so even a correct previous digest must wait.
+    pub fn eligible(&self, a: &Amendment) -> bool {
+        a.slot == self.lowest_unratified_slot()
+            && self.check_amendment(a).is_ok()
+            && self.fits_projection(a)
+    }
+
+    fn fits_projection(&self, a: &Amendment) -> bool {
+        let state = self.slot_state();
+        state.applied_through + 1 == a.slot
+            && a.previous == state.previous
+            && state.eligible(&self.genesis.catalog, &a.body)
+    }
+
+    pub fn supports(&self, a: &Amendment) -> bool {
+        self.state.slots.get(&a.slot).is_some_and(|slot| {
+            slot.broadcast
+                .supported_amendments()
+                .any(|supported| supported == a)
+        })
+    }
+
+    pub fn propose(&mut self, a: Amendment) -> Result<Vec<Outbound>, Error> {
+        let digest = self.check_amendment(&a)?;
+        self.stage(|engine, _| {
+            let k = a.slot;
+            let b = Ballot {
+                proposer: engine.owner(),
+                slot: k,
+                amendment_digest: digest,
+            };
+            let mut out = engine.slot(k).broadcast.propose(a.clone())?;
+            engine.collect(k, &out);
+            engine.note_accepted(b);
+            engine.remember(digest, a);
+            engine.advance_prefix(&mut out)?;
+            Ok(out)
+        })
+    }
+
+    /// A yes is bound to the whole amendment, including its parent and slot.
+    /// An early decision can become effective only when its context is known.
+    pub fn operator_yes(&mut self, a: Amendment) -> Result<Vec<Outbound>, Error> {
+        let digest = self.check_amendment(&a)?;
+        if self.state.ratified.contains_key(&a.slot) || self.state.yeses.contains_key(&digest) {
+            return Ok(Vec::new());
+        }
+        self.stage(|engine, _| {
+            let a = Arc::new(a);
+            engine.state.texts.insert(digest, a.clone());
+            engine.state.yeses.insert(digest, a);
+            engine.state.requested.remove(&digest);
+            let mut out = Vec::new();
+            engine.activate_yes(digest, &mut out)?;
+            Ok(out)
+        })
+    }
+
+    /// COB-13. Withdraw an open decision across all proposers. Any ECHO
+    /// already sent remains on disk and continues to count.
+    pub fn operator_withdraw_yes(&mut self, digest: Digest) -> Result<(), Error> {
+        let Some(a) = self.state.yeses.get(&digest) else {
+            if self
+                .state
+                .ratified
+                .values()
+                .any(|v| v.amendment_digest == digest)
+            {
+                return Err(Error::WrongSlot);
+            }
+            return Ok(());
+        };
+        let k = a.slot;
+        if self.state.ratified.contains_key(&k) {
+            return Err(Error::WrongSlot);
+        }
+        self.state.yeses.remove(&digest);
+        if let Some(slot) = self.state.slots.get_mut(&k) {
+            Rc::make_mut(slot)
+                .broadcast
+                .withdraw_support_for_digest(k, digest);
+        }
+        Ok(())
+    }
+
+    fn activate_yes(&mut self, digest: Digest, out: &mut Vec<Outbound>) -> Result<(), Error> {
+        let a = self.state.yeses[&digest].clone();
+        if self.supports(&a) || !self.fits_projection(&a) {
+            return Ok(());
+        }
+        let k = a.slot;
+        let sends = self.slot(k).broadcast.support(a.as_ref().clone())?;
+        self.collect(k, &sends);
+        if self.state.slots[&k].broadcast.accepted_digest(digest) {
+            self.note_pair(k, digest);
+        }
+        out.extend(sends);
+        Ok(())
+    }
+
+    fn remember(&mut self, d: Digest, a: Amendment) {
+        self.state.requested.remove(&d);
+        self.state.texts.insert(d, Arc::new(a));
+    }
+
+    fn note_accepted(&mut self, b: Ballot) {
+        if self.accepted(b) {
+            self.state.used_through = self.state.used_through.max(b.slot);
+            self.note_pair(b.slot, b.amendment_digest);
+        }
+    }
+
+    fn slot_has_valid_value(&self, k: u64) -> bool {
+        self.state
+            .slots
+            .get(&k)
+            .is_some_and(|slot| slot.has_valid_value)
+    }
+
+    fn note_pair(&mut self, k: u64, digest: Digest) {
+        if !self.slot_has_valid_value(k) && !self.state.ratified.contains_key(&k) {
+            self.state.pending.insert((k, digest));
+        }
+    }
+
+    // A result needs no text. Application advances separately, in order,
+    // including when a previously requested text is the only new input.
+    fn advance_prefix(&mut self, out: &mut Vec<Outbound>) -> Result<(), Error> {
+        let before = self.lowest_unratified_slot();
+        let applied = self.slot_state().applied_through;
+        loop {
+            let k = self.lowest_unratified_slot();
+            let Some((v, _)) = self.value_run(k).and_then(ValueRun::result) else {
+                break;
+            };
+            self.state.ratified.insert(k, v);
+            self.state.pending.retain(|&(slot, _)| slot != k);
+            self.state
+                .yeses
+                .retain(|d, a| a.slot != k || *d == v.amendment_digest);
+            self.slot(k)
+                .broadcast
+                .void_losing_support(v.amendment_digest);
+        }
+        while let Some(v) = self
+            .state
+            .ratified
+            .get(&(self.slot_state().applied_through + 1))
+        {
+            let d = v.amendment_digest;
+            // Restore any surviving operator decision in its original
+            // context for late INITs. It has no bearing on ratification or
+            // application, which both proceed without local support.
+            if self.state.yeses.contains_key(&d) {
+                self.activate_yes(d, out)?;
+            }
+            let Some(a) = self.state.texts.get(&d) else {
+                break;
+            };
+            if a.slot != self.slot_state().applied_through + 1 {
+                break;
+            }
+            Arc::make_mut(&mut self.state.projection).apply(d, a);
+        }
+        let applied_after = self.slot_state().applied_through;
+        for (&rk, &rv) in self.state.ratified.range((applied_after + 1)..) {
+            let d = rv.amendment_digest;
+            if self.amendment(d).is_none() {
+                self.state.requested.entry(d).or_default().insert(rk);
+            }
+        }
+        let k = self.lowest_unratified_slot();
+        if k != before {
+            // COB-4 (2–3): CHECKs now count under the new lowest open
+            // view. That choice must survive losing the preceding proof.
+            self.state.used_through = self.state.used_through.max(k);
+        }
+        if k != before || applied != self.slot_state().applied_through {
+            self.activate_slot(k, out)?;
+        }
+        Ok(())
+    }
+
+    fn activate_slot(&mut self, k: u64, out: &mut Vec<Outbound>) -> Result<(), Error> {
+        let approvals: Vec<_> = self
+            .state
+            .yeses
+            .iter()
+            .filter_map(|(&d, a)| (a.slot == k).then_some(d))
+            .collect();
+        for d in approvals {
+            self.activate_yes(d, out)?;
+        }
+        Ok(())
+    }
+
+    // COB-9 (b). The caller cannot take a coin while a predecessor's
+    // removal might still be unknown. FINISH proofs can always arrive.
+    fn can_take_coin(&self, k: u64) -> bool {
+        k == self.lowest_unratified_slot() && self.slot_state().applied_through + 1 == k
+    }
+
+    pub fn awaiting_binary_coins(&self, k: u64) -> Vec<(u32, u32)> {
+        self.value_run(k)
+            .filter(|_| self.can_take_coin(k))
+            .map(ValueRun::awaiting_binary_coins)
+            .unwrap_or_default()
+    }
+
+    pub fn awaiting_value_coins(&self, k: u64) -> Vec<u32> {
+        self.value_run(k)
+            .filter(|_| self.can_take_coin(k))
+            .map(ValueRun::awaiting_value_coins)
+            .unwrap_or_default()
+    }
+
+    pub fn deliver_binary_coin(
+        &mut self,
+        k: u64,
+        value_round: u32,
+        binary_round: u32,
+        bit: bool,
+    ) -> Result<Vec<Outbound>, Error> {
+        self.deliver_coin(k, |v| {
+            v.supply_binary_coin(k, value_round, binary_round, bit)
+        })
+    }
+
+    pub fn deliver_value_coin(
+        &mut self,
+        k: u64,
+        round: u32,
+        coin: [u8; 48],
+    ) -> Result<Vec<Outbound>, Error> {
+        self.deliver_coin(k, |v| v.supply_value_coin(k, round, coin))
+    }
+
+    fn deliver_coin(
+        &mut self,
+        k: u64,
+        apply: impl FnOnce(&mut ValueEngine<'a>) -> Result<Vec<Outbound>, Error>,
+    ) -> Result<Vec<Outbound>, Error> {
+        if !self.can_take_coin(k) {
+            return Err(Error::UnexpectedCoin);
+        }
+        self.stage(|engine, _| {
+            let before_open = engine.lowest_unratified_slot();
+            let mut out = apply(&mut engine.slot(k).value)?;
+            engine.collect(k, &out);
+            engine.advance_prefix(&mut out)?;
+            let mut asked = BTreeSet::new();
+            engine.request_missing_ratified_texts(
+                before_open..engine.lowest_unratified_slot(),
+                None,
+                &mut asked,
+                &mut out,
+            )?;
+            Ok(out)
+        })
+    }
+
+    fn request_missing_ratified_texts(
+        &mut self,
+        slots: impl IntoIterator<Item = u64>,
+        peer: Option<ValidatorId>,
+        asked: &mut BTreeSet<Digest>,
+        out: &mut Vec<Outbound>,
+    ) -> Result<(), Error> {
+        for rk in slots {
+            let Some(&v) = self.state.ratified.get(&rk) else {
+                continue;
+            };
+            let d = v.amendment_digest;
+            if self.amendment(d).is_some() {
+                continue;
+            }
+            self.state.requested.entry(d).or_default().insert(rk);
+            if !asked.insert(d) {
+                continue;
+            }
+            if let Some(sender) = peer {
+                out.push(self.outgoing(Some(sender), 0, MessageBody::GetAmendment(d))?);
+            } else {
+                let owner = self.owner();
+                for target in self.view(rk).trusted_list() {
+                    if target != owner {
+                        out.push(self.outgoing(Some(target), 0, MessageBody::GetAmendment(d))?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mark_block_final(
+        &mut self,
+        z: u64,
+        listed: impl IntoIterator<Item = (u64, Value)>,
+    ) -> Result<(), Error> {
+        if !z.is_multiple_of(CHECK_INTERVAL_MS)
+            || self.state.final_block_z.is_some_and(|old| z < old)
+        {
+            return Err(Error::InvalidTime);
+        }
+        let mut additions = BTreeMap::new();
+        for (k, v) in listed {
+            if k == 0 {
+                return Err(Error::WrongSlot);
+            }
+            if v.time < self.genesis.first_time
+                || !v.time.is_multiple_of(CHECK_INTERVAL_MS)
+                || v.time > z
+            {
+                return Err(Error::InvalidTime);
+            }
+            if self
+                .state
+                .listed_amendments
+                .get(&k)
+                .is_some_and(|old| *old != v)
+                || additions.insert(k, v).is_some_and(|old| old != v)
+            {
+                return Err(Error::InconsistentLog);
+            }
+        }
+        self.state.listed_amendments.extend(additions);
+        self.state.final_block_z = Some(z);
+        self.state.used_through = self.state.used_through.max(self.lowest_unratified_slot());
+        Ok(())
+    }
+
+    fn first_after(&self, z: Option<u64>) -> Option<u64> {
+        match z {
+            Some(t) if t >= self.genesis.first_time => t.checked_add(CHECK_INTERVAL_MS),
+            _ => Some(self.genesis.first_time),
+        }
+    }
+
+    pub fn is_complete_up_to(&self, z: u64) -> bool {
+        z.is_multiple_of(CHECK_INTERVAL_MS) && self.first_incomplete_through(z).is_none()
+    }
+
+    /// First CHECK time still needed under COB-16, or None if even the
+    /// last representable interval is covered.
+    pub fn first_incomplete_time(&self) -> Option<u64> {
+        self.first_incomplete_through(u64::MAX)
+    }
+
+    fn first_incomplete_through(&self, z: u64) -> Option<u64> {
+        let open = self.lowest_unratified_slot();
+        let view = self.view(open);
+        let covered = self.state.final_block_z.filter(|_| {
+            self.state
+                .listed_amendments
+                .iter()
+                .all(|(k, v)| self.state.ratified.get(k) == Some(v))
+        });
+        let mut next = self.first_after(covered);
+        while let Some(t) = next.filter(|&t| t <= z) {
+            let Some(checks) = self.checks.get(&t) else {
+                return Some(t);
+            };
+            // A contiguous prefix and sorted pairs make the highest slot
+            // sufficient. Each subset may choose its own q complete senders.
+            let complete = checks
+                .iter()
+                .filter_map(|(&sender, pairs)| {
+                    pairs
+                        .last()
+                        .is_none_or(|&(k, _)| k < open)
+                        .then_some(sender)
+                })
+                .collect();
+            if !view.has_strong_support(&complete) {
+                return Some(t);
+            }
+            next = t.checked_add(CHECK_INTERVAL_MS);
+        }
+        None
+    }
+
+    pub fn tick(&mut self, now: u64) -> Result<Vec<Outbound>, Error> {
+        // COB-14 / COB-19 (3): skip times already on disk or covered by a final block.
+        let floor = match (self.state.last_check_t, self.state.final_block_z) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let mut next = self.first_after(floor);
+        if next.is_none_or(|t| t > now) {
+            return Ok(Vec::new());
+        }
+        self.stage(|engine, checks| {
+            let mut out = Vec::new();
+            while let Some(time) = next.filter(|&t| t <= now) {
+                let pairs: Vec<_> = engine.state.pending.iter().copied().collect();
+                let send = engine.outgoing(
+                    None,
+                    0,
+                    MessageBody::Check {
+                        time,
+                        pairs: pairs.clone(),
+                    },
+                )?;
+                engine.frames.push(send.frame.clone());
+                out.push(send);
+                if let Some(previous) = checks.get(&time) {
+                    engine.checks.insert(time, previous.clone());
+                }
+                engine.record_check(engine.owner(), time, &pairs, false)?;
+                engine.evaluate_check(time, &pairs, &mut out)?;
+                next = time.checked_add(CHECK_INTERVAL_MS);
+            }
+            let mut asked = BTreeSet::new();
+            let start = engine.slot_state().applied_through + 1;
+            let end = engine.lowest_unratified_slot();
+            engine.request_missing_ratified_texts(start..end, None, &mut asked, &mut out)?;
+            Ok(out)
+        })
+    }
+
+    fn record_check(
+        &mut self,
+        sender: ValidatorId,
+        time: u64,
+        pairs: &[Pair],
+        restoring: bool,
+    ) -> Result<bool, Error> {
+        let checks = self.checks.entry(time).or_default();
+        if let Some(old) = checks.get(&sender) {
+            if restoring && old.as_ref() != pairs {
+                return Err(Error::InconsistentLog);
+            }
+            return Ok(false);
+        }
+        checks.insert(sender, pairs.into());
+        self.state.used_through = self.state.used_through.max(self.lowest_unratified_slot());
+        if sender == self.owner() {
+            self.state.last_check_t = Some(time.max(self.state.last_check_t.unwrap_or(0)));
+            // Only our own CHECK names slots we already accepted under their views;
+            // a peer's bogus pair must never block future COB-4 (3) view changes.
+            if let Some(&(k, _)) = pairs.last() {
+                self.state.used_through = self.state.used_through.max(k);
+            }
+        }
+        Ok(true)
+    }
+
+    fn evaluate_check(
+        &mut self,
+        time: u64,
+        pairs: &[Pair],
+        out: &mut Vec<Outbound>,
+    ) -> Result<(), Error> {
+        for &(k, amendment_digest) in pairs {
+            self.evaluate_stamp(
+                k,
+                Value {
+                    amendment_digest,
+                    time,
+                },
+                out,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn active(&self, k: u64) -> bool {
+        !self.state.ratified.get(&k).is_some_and(|v| {
+            self.state.listed_amendments.get(&k) == Some(v)
+                && self
+                    .state
+                    .slots
+                    .get(&k)
+                    .and_then(|s| s.accepts.get(v))
+                    .is_some_and(|ids| ids.contains(&self.owner()))
+        })
+    }
+
+    fn named(&self, k: u64, v: Value) -> bool {
+        self.checks.get(&v.time).is_some_and(|checks| {
+            let senders = checks
+                .iter()
+                .filter_map(|(&sender, pairs)| {
+                    pairs
+                        .binary_search(&(k, v.amendment_digest))
+                        .is_ok()
+                        .then_some(sender)
+                })
+                .collect();
+            self.view(k).has_strong_support(&senders)
+        })
+    }
+
+    // COB-14 (2–4). Only this triple can gain support. An ACCEPT may be
+    // due even if we never accepted a broadcast, or our own time is behind.
+    fn evaluate_stamp(&mut self, k: u64, v: Value, out: &mut Vec<Outbound>) -> Result<(), Error> {
+        if !self.active(k) {
+            return Ok(());
+        }
+        let owner = self.owner();
+        let view = self.view(k).clone();
+        let votes = self.state.slots.get(&k).and_then(|s| s.accepts.get(&v));
+        if !votes.is_some_and(|s| s.contains(&owner))
+            && (votes.is_some_and(|s| view.has_weak_support(s)) || self.named(k, v))
+        {
+            let send = self.outgoing(
+                None,
+                k,
+                MessageBody::Accept {
+                    amendment_digest: v.amendment_digest,
+                    time: v.time,
+                },
+            )?;
+            self.slot(k).accepts.entry(v).or_default().insert(owner);
+            self.state.used_through = self.state.used_through.max(k);
+            self.frames.push(send.frame.clone());
+            out.push(send);
+        }
+        if !self.is_valid(k, v)
+            && self
+                .state
+                .slots
+                .get(&k)
+                .and_then(|s| s.accepts.get(&v))
+                .is_some_and(|ids| view.has_strong_support(ids))
+        {
+            let slot = self.slot(k);
+            slot.valid.insert(v);
+            slot.has_valid_value = true;
+            self.state.pending.retain(|&(slot, _)| slot != k);
+            let sends = self.slot(k).value.add_valid_value(k, v)?;
+            self.collect(k, &sends);
+            out.extend(sends);
+            self.advance_prefix(out)?;
+        }
+        Ok(())
+    }
+
+    // CHECK has no slot. An earlier view still matters while it can
+    // enable an ACCEPT. Later installed views may need these CHECKs too.
+    fn listens(&self, msg: &Message) -> bool {
+        match msg.body {
+            MessageBody::GetAmendment(_) => self.keys.contains_key(&msg.sender),
+            MessageBody::Check { .. } => {
+                let open = self.lowest_unratified_slot();
+                self.view(open).trusts(msg.sender)
+                    || self
+                        .state
+                        .views
+                        .iter()
+                        .any(|v| v.first_slot > open && v.trusts(msg.sender))
+                    || (1..open).any(|k| self.active(k) && self.view(k).trusts(msg.sender))
+            }
+            MessageBody::Amendment(_) => self.state.views.iter().any(|v| v.trusts(msg.sender)),
+            _ => self.view(msg.slot).trusts(msg.sender),
+        }
+    }
+
+    fn verify(&self, parsed: ParsedFrame<'_>) -> Result<Message, Error> {
+        let msg = &parsed.message;
+        if msg.chain != self.state.views[0].chain {
+            return Err(Error::WrongChain);
+        }
+        match msg.body {
+            MessageBody::Check { time, .. } | MessageBody::Accept { time, .. }
+                if time < self.genesis.first_time =>
+            {
+                return Err(Error::InvalidTime)
+            }
+            _ => {}
+        }
+        let key = self.keys.get(&msg.sender).ok_or(Error::WrongSigner)?;
+        parsed.verify(key.as_ref())?;
+        Ok(parsed.message)
+    }
+
+    pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
+        let parsed = ParsedFrame::parse(frame, self.check)?;
+        if parsed.message.sender == self.owner() || !self.listens(&parsed.message) {
+            return Ok(Vec::new());
+        }
+        let msg = self.verify(parsed)?;
+        if let MessageBody::GetAmendment(d) = msg.body {
+            return match self.amendment(d) {
+                Some(a) => Ok(vec![self.outgoing(
+                    Some(msg.sender),
+                    0,
+                    MessageBody::Amendment(a.clone()),
+                )?]),
+                None => Ok(Vec::new()),
+            };
+        }
+        self.stage(|engine, checks| {
+            if let MessageBody::Check { time, .. } | MessageBody::Accept { time, .. } = msg.body {
+                if let Some(previous) = checks.get(&time) {
+                    engine.checks.insert(time, previous.clone());
+                }
+            }
+            engine.authenticated(msg, frame)
+        })
+    }
+
+    fn authenticated(&mut self, msg: Message, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
+        use MessageBody::*;
+        let sender = msg.sender;
+        let k = msg.slot;
+        let before_open = self.lowest_unratified_slot();
+        let mut out = Vec::new();
+        let mentions = references(&msg);
+        match &msg.body {
+            Init(_) | Echo { .. } | Ready { .. } => {
+                let (b, action) = Ballot::from_message(&msg)?;
+                if let Init(a) = msg.body {
+                    self.remember(b.amendment_digest, a);
+                } else if self
+                    .amendment(b.amendment_digest)
+                    .is_some_and(|a| a.slot != k)
+                {
+                    return Err(Error::WrongSlot);
+                }
+                out = self.slot(k).broadcast.advance(b, action, Some(frame))?;
+                self.collect(k, &out);
+                self.note_accepted(b);
+                self.advance_prefix(&mut out)?;
+            }
+            Amendment(a) => {
+                let d = a.digest()?;
+                if self.amendment(d).is_some() {
+                    return Ok(out);
+                }
+                if !self
+                    .state
+                    .requested
+                    .get(&d)
+                    .is_some_and(|slots| slots.contains(&a.slot))
+                {
+                    return Err(Error::WrongAmendment);
+                }
+                self.remember(d, a.clone());
+                self.frames.push(frame.to_vec());
+                self.advance_prefix(&mut out)?;
+            }
+            Check { time, pairs } => {
+                if !self.record_check(sender, *time, pairs, false)? {
+                    return Ok(out);
+                }
+                self.frames.push(frame.to_vec());
+                self.evaluate_check(*time, pairs, &mut out)?;
+            }
+            Accept {
+                amendment_digest,
+                time,
+            } => {
+                let v = Value {
+                    amendment_digest: *amendment_digest,
+                    time: *time,
+                };
+                if !self.active(k) || !self.slot(k).accepts.entry(v).or_default().insert(sender) {
+                    return Ok(out);
+                }
+                self.frames.push(frame.to_vec());
+                self.evaluate_stamp(k, v, &mut out)?;
+            }
+            _ => {
+                out = self.slot(k).value.authenticated(msg, frame)?;
+                if self.state.slots[&k].value.stored_messages().is_empty() {
+                    return Ok(out);
+                }
+                self.collect(k, &out);
+                self.advance_prefix(&mut out)?;
+            }
+        }
+        let mut asked = BTreeSet::new();
+        for (slot, d) in mentions {
+            if self.amendment(d).is_none() {
+                self.state.requested.entry(d).or_default().insert(slot);
+                if asked.insert(d) {
+                    out.push(self.outgoing(Some(sender), 0, GetAmendment(d))?);
+                }
+            }
+        }
+        let end = self.lowest_unratified_slot();
+        self.request_missing_ratified_texts(
+            (before_open..end).chain(std::iter::once(k)),
+            Some(sender),
+            &mut asked,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    fn check_view(&self, v: &TrustView) -> Result<(), Error> {
+        let last = self.state.views.last().unwrap();
+        if v.chain != last.chain
+            || v.owner != last.owner
+            || v.first_slot <= last.first_slot
+            || v.number <= last.number
+        {
+            return Err(Error::InvalidView);
+        }
+        Ok(())
+    }
+
+    /// COB-4 (3). Only peer mail can have arrived for an unused slot.
+    /// Rebind that mail to the new subsets before counting another vote.
+    /// Returns newly enabled sends along with the change of view.
+    pub fn install_view(&mut self, view: TrustView) -> Result<Vec<Outbound>, Error> {
+        self.check_view(&view)?;
+        let first = view.first_slot;
+        if first <= self.lowest_unratified_slot() || first <= self.state.used_through {
+            return Err(Error::InvalidView);
+        }
+        let buffered = self.state.archived_through >= first
+            || self.state.slots.range(first..).next().is_some()
+            || self.checks.values().any(|checks| {
+                checks
+                    .values()
+                    .any(|pairs| pairs.last().is_some_and(|p| p.0 >= first))
+            });
+        if !buffered {
+            self.state.views.push(Arc::new(view));
+            return Ok(Vec::new());
+        }
+        let mut snapshot = self.stored_state();
+        snapshot.views.push(view);
+        let (engine, sends) = Self::from_stored_state(
+            self.genesis.as_ref().clone(),
+            self.signer,
+            &self.keys.values().map(|pk| **pk).collect::<Vec<_>>(),
+            &snapshot,
+            self.check,
+        )?;
+        *self = engine;
+        Ok(sends)
+    }
+
+    /// COB-5 (2). No rule is evaluated by replaying frames in arrival
+    /// order. Rebuild the vote tables first, then resume each fixed run.
+    pub fn from_stored_state(
+        genesis: GenesisConfig,
+        signer: &'a SignatureKeyPair,
+        known_keys: &[PublicKey],
+        stored: &StoredState,
+        check: CheckCoinKey<'a>,
+    ) -> Result<(Self, Vec<Outbound>), Error> {
+        let (first, rest) = stored.views.split_first().ok_or(Error::InvalidView)?;
+        let mut engine = Self::new(first.clone(), signer, known_keys, genesis, check)?;
+        for v in rest {
+            engine.check_view(v)?;
+            engine.state.views.push(Arc::new(v.clone()));
+        }
+        if stored.stored_coins.contains_key(&0) {
+            return Err(Error::WrongSlot);
+        }
+        if let Some(z) = stored.final_block_z {
+            engine.mark_block_final(z, stored.listed_amendments.iter().map(|(&k, &v)| (k, v)))?;
+        } else if !stored.listed_amendments.is_empty() {
+            return Err(Error::InconsistentLog);
+        }
+        for a in &stored.operator_yeses {
+            let digest = engine.check_amendment(a)?;
+            let a = Arc::new(a.clone());
+            engine.state.texts.insert(digest, a.clone());
+            engine.state.yeses.insert(digest, a);
+        }
+        let mut store = StoredVotes::default();
+        for frame in &stored.stored_frames {
+            let parsed = ParsedFrame::parse(frame, check)?;
+            let msg = &parsed.message;
+            // Before rebuilding the ratified prefix all views are active,
+            // so CHECKs from any previously installed view survive recovery.
+            if msg.sender != engine.owner() && !engine.listens(msg) {
+                // Future mail can predate a change of view. Archive it
+                // without counting it or soliciting any further messages.
+                if !engine
+                    .state
+                    .views
+                    .iter()
+                    .any(|v| v.first_slot <= msg.slot && v.trusts(msg.sender))
+                {
+                    return Err(Error::InconsistentLog);
+                }
+                let msg = engine.verify(parsed)?;
+                engine.state.archived_through = engine.state.archived_through.max(msg.slot);
+                engine.frames.push(frame.clone());
+                continue;
+            }
+            let msg = engine.verify(parsed)?;
+            if engine.load(msg, &mut store)? {
+                engine.frames.push(frame.clone());
+            }
+        }
+        for &k in &stored.slots_with_valid_value {
+            if k == 0 {
+                return Err(Error::InconsistentLog);
+            }
+            engine.slot(k).has_valid_value = true;
+            engine.state.used_through = engine.state.used_through.max(k);
+        }
+        // Only live responses require an outstanding request. The peer
+        // frame which prompted a stored fetch may have been lost.
+        for (d, a) in store.fetched {
+            engine.remember(d, a);
+        }
+
+        // Seed COB-10 from stored strong ACCEPTs before resuming the run.
+        // A newly enabled relay cannot justify a recorded coin decision.
+        for k in engine.state.slots.keys().copied().collect::<Vec<_>>() {
+            let view = engine.view(k).clone();
+            let slot = engine.slot(k);
+            for (&v, ids) in &slot.accepts {
+                if view.has_strong_support(ids) {
+                    slot.valid.insert(v);
+                }
+            }
+            if !slot.valid.is_empty() {
+                store.values.entry(k).or_insert_with(|| Recovery::new(view));
+            }
+        }
+        if stored
+            .stored_coins
+            .keys()
+            .any(|k| !store.values.contains_key(k))
+        {
+            return Err(Error::InconsistentLog);
+        }
+        let mut out = Vec::new();
+        for (k, votes) in store.values {
+            let slot = engine.slot(k);
+            let empty = ValueCoins::default();
+            let coins = stored.stored_coins.get(&k).unwrap_or(&empty);
+            let sends =
+                slot.value
+                    .restore_slot(k, votes, &slot.valid, &coins.binary, &coins.value)?;
+            // Our round-zero ELECT and CONT also witness validity even
+            // when the peer ACCEPTs that enabled them are gone.
+            slot.valid.extend(slot.value.run(k).unwrap().valid_values());
+            slot.has_valid_value |= !slot.valid.is_empty();
+            engine.collect(k, &sends);
+            out.extend(sends);
+        }
+        for &(k, d) in &stored.pending {
+            if k == 0 || engine.slot_has_valid_value(k) {
+                return Err(Error::InconsistentLog);
+            }
+            engine.state.pending.insert((k, d));
+            engine.state.used_through = engine.state.used_through.max(k);
+        }
+        engine.state.used_through = engine.state.used_through.max(stored.used_through);
+        for (b, votes) in store.broadcast {
+            if engine
+                .amendment(b.amendment_digest)
+                .is_some_and(|a| a.slot != b.slot)
+            {
+                if votes.contains(&(Action::Echo(engine.owner()), ())) {
+                    return Err(Error::InconsistentLog);
+                }
+                continue;
+            }
+            let sends = engine.slot(b.slot).broadcast.restore_ballot(b, &votes)?;
+            engine.collect(b.slot, &sends);
+            engine.note_accepted(b);
+            out.extend(sends);
+        }
+        engine.advance_prefix(&mut out)?;
+        engine.validate_own_checks(&stored.pending)?;
+        for (k, v) in store.stamps {
+            engine.evaluate_stamp(k, v, &mut out)?;
+        }
+        engine.activate_slot(engine.lowest_unratified_slot(), &mut out)?;
+        let mut asked = BTreeSet::new();
+        for (d, peers) in &store.peers {
+            if engine.amendment(*d).is_none() {
+                asked.insert(*d);
+                for &sender in peers {
+                    out.push(engine.outgoing(Some(sender), 0, MessageBody::GetAmendment(*d))?);
+                }
+            } else {
+                engine.state.requested.remove(d);
+            }
+        }
+        let start = engine.slot_state().applied_through + 1;
+        let end = engine.lowest_unratified_slot();
+        engine.request_missing_ratified_texts(start..end, None, &mut asked, &mut out)?;
+        Ok((engine, out))
+    }
+
+    // Own CHECK history is monotonic: pairs in an active slot never vanish
+    // until the slot gains a valid value or is ratified, after which that
+    // slot can never reappear in a later CHECK or in P.
+    fn validate_own_checks(&self, stored_pending: &BTreeSet<Pair>) -> Result<(), Error> {
+        let owner = self.owner();
+        let mut prev: Option<&[Pair]> = None;
+        let mut dropped = BTreeSet::new();
+        for checks in self.checks.values() {
+            let Some(pairs) = checks.get(&owner) else {
+                continue;
+            };
+            if let Some(prev_pairs) = prev {
+                for &(k, _) in pairs.iter() {
+                    if dropped.contains(&k) {
+                        return Err(Error::InconsistentLog);
+                    }
+                }
+                for &(k, d) in prev_pairs {
+                    let slot_kept = pairs.iter().any(|&(s, _)| s == k);
+                    if slot_kept {
+                        if pairs.binary_search(&(k, d)).is_err() {
+                            return Err(Error::InconsistentLog);
+                        }
+                    } else {
+                        dropped.insert(k);
+                        if !self.slot_has_valid_value(k) && !self.state.ratified.contains_key(&k) {
+                            return Err(Error::InconsistentLog);
+                        }
+                    }
+                }
+            }
+            prev = Some(pairs.as_ref());
+        }
+        if dropped
+            .iter()
+            .any(|&k| stored_pending.iter().any(|&(s, _)| s == k))
+        {
+            return Err(Error::InconsistentLog);
+        }
+        if let Some(last) = prev {
+            for &(k, d) in last {
+                if !self.state.pending.contains(&(k, d))
+                    && !self.slot_has_valid_value(k)
+                    && !self.state.ratified.contains_key(&k)
+                {
+                    return Err(Error::InconsistentLog);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, msg: Message, store: &mut StoredVotes) -> Result<bool, Error> {
+        use MessageBody::*;
+        let sender = msg.sender;
+        let k = msg.slot;
+        let own = sender == self.owner();
+        if own {
+            self.state.used_through = self.state.used_through.max(k);
+        } else {
+            for (slot, d) in references(&msg) {
+                self.state.requested.entry(d).or_default().insert(slot);
+                store.peers.entry(d).or_default().insert(sender);
+            }
+        }
+        match &msg.body {
+            Init(_) | Echo { .. } | Ready { .. } => {
+                let (b, action) = Ballot::from_message(&msg)?;
+                let votes = store.broadcast.entry(b).or_default();
+                if votes.contains(&(action, ())) {
+                    return Ok(false);
+                }
+                votes.push((action, ()));
+                if let Init(a) = msg.body {
+                    self.state.texts.insert(b.amendment_digest, Arc::new(a));
+                }
+                Ok(true)
+            }
+            Check { time, pairs } => {
+                if !self.record_check(sender, *time, pairs, true)? {
+                    return Ok(false);
+                }
+                store
+                    .stamps
+                    .extend(pairs.iter().map(|&(k, amendment_digest)| {
+                        (
+                            k,
+                            Value {
+                                amendment_digest,
+                                time: *time,
+                            },
+                        )
+                    }));
+                Ok(true)
+            }
+            Accept {
+                amendment_digest,
+                time,
+            } => {
+                let v = Value {
+                    amendment_digest: *amendment_digest,
+                    time: *time,
+                };
+                store.stamps.insert((k, v));
+                Ok(self.slot(k).accepts.entry(v).or_default().insert(sender))
+            }
+            Amendment(a) if !own => Ok(store
+                .fetched
+                .insert(self.check_amendment(a)?, a.clone())
+                .is_none()),
+            Amendment(_) | GetAmendment(_) => Err(Error::InconsistentLog),
+            _ => store
+                .values
+                .entry(k)
+                .or_insert_with(|| Recovery::new(self.view(k).clone()))
+                .load(sender, msg.body),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StoredVotes {
+    broadcast: BTreeMap<Ballot, Vec<(Action, ())>>,
+    values: BTreeMap<u64, Recovery>,
+    stamps: BTreeSet<(u64, Value)>,
+    peers: BTreeMap<Digest, Validators>,
+    fetched: BTreeMap<Digest, Amendment>,
+}
+
+// COB-6 (4) applies across families. A digest can be named for several
+// slots before the first authenticated copy of its text arrives.
+fn references(msg: &Message) -> Vec<Pair> {
+    use MessageBody::*;
+    match &msg.body {
+        Echo {
+            amendment_digest, ..
+        }
+        | Ready {
+            amendment_digest, ..
+        }
+        | Accept {
+            amendment_digest, ..
+        } => vec![(msg.slot, *amendment_digest)],
+        Check { pairs, .. } => pairs.clone(),
+        ValueInit { value, .. } | ValueElect { value, .. } | ValueFinish { value, .. } => {
+            vec![(msg.slot, value.amendment_digest)]
+        }
+        ValueCont { values, .. } => values
+            .iter()
+            .map(|v| (msg.slot, v.amendment_digest))
+            .collect(),
+        _ => Vec::new(),
+    }
+}

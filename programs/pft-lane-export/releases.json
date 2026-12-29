@@ -1019,6 +1019,38 @@
       "program_vkey": "0x007b5c4fca9340584e035df7c1d95874a66ae0d34d05aa9212581a50de24a33e",
       "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261229",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "1213e9f9009ace013b2f24acd0884eb7a4ca9f38",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Cobalt steps 1 to 3 (#926, #927 and #929) changed crates/consensus_cobalt, and #926 also changed crates/crypto_provider. The lane export program links both crates.",
+      "runs": [
+        {
+          "run_id": 52462522801,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "1213e9f9009ace013b2f24acd0884eb7a4ca9f38",
+          "artifact_id": 18120218975,
+          "artifact_digest": "sha256:c330cf7a3be6fd1bc94953044ed20aed22bb52c17e66264236832a5ea1bff203"
+        },
+        {
+          "run_id": 52473746616,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "1213e9f9009ace013b2f24acd0884eb7a4ca9f38",
+          "artifact_id": 18125591521,
+          "artifact_digest": "sha256:3489563e8f594580804f929d80a16e356616a908f4d4ffc436a7ba0171ffe5a2"
+        }
+      ],
+      "elf_sha256": "50954801e60d1951653ffc33a762a4b32e40a587e287974a9c8a9fa04d2d8a50",
+      "program_vkey": "0x0086c01de6fd885a81c611013401036453bac804332d74b38802d43ee5718caa",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

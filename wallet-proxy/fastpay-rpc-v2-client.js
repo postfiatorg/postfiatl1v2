@@ -8,6 +8,9 @@ const tls = require('node:tls');
 const { isIP } = require('node:net');
 const { parseJsonWithBigInts } = require('./json-exact');
 const utf8 = new TextDecoder('utf-8', { fatal: true });
+const ERROR_MESSAGE_FIELD = 3;
+const TRANSPORT_DETAIL_BYTES = 1024;
+const INTERNAL_PATH = /^\/| [`'"]\/| \/(?:home|var|tmp)\/|[a-zA-Z]:\\/;
 
 function varint(value) {
   if (!(typeof value === 'bigint' || Number.isSafeInteger(value)) || value < 0 || value > 0xffffffffffffffffn) {
@@ -117,6 +120,7 @@ function fields(buf) {
       return bytes;
     },
     text(i) { return utf8.decode(this.bytes(i)); },
+    optionalText(i) { return out.has(i) ? this.text(i) : ''; },
     hex(i, length = 48) {
       const b = this.bytes(i);
       if (b.length !== length) throw Error('invalid response length');
@@ -125,12 +129,21 @@ function fields(buf) {
   };
 }
 
+function refusalMessage(msg, status) {
+  const message = msg.optionalText(ERROR_MESSAGE_FIELD);
+  if (!message) return 'FastPay v2 status ' + status;
+  if (INTERNAL_PATH.test(message)) return 'request failed';
+  if (Buffer.byteLength(message) <= TRANSPORT_DETAIL_BYTES) return message;
+  const bytes = Buffer.alloc(TRANSPORT_DETAIL_BYTES);
+  return bytes.toString('utf8', 0, bytes.write(message));
+}
+
 function decodeResponse(buf, id, method, validator, signatureBytes) {
   const msg = fields(buf);
   const status = Number(msg.uint(2));
   // Pre-dispatch failures (including rate limits) carry request_id = 0.
   if (msg.uint(1) !== BigInt(id) && !(status && msg.uint(1) === 0n)) throw Error('wrong FastPay response id');
-  if (status) return { status };
+  if (status) return { status, message: refusalMessage(msg, status) };
   const result = fields(msg.bytes(method === 1 ? 4 : 5));
   const validator_id = result.text(method === 1 ? 1 : 8);
   if (validator_id !== validator) throw Error('wrong FastPay validator');
@@ -350,7 +363,7 @@ function createClient(fleet, env = process.env, read = fs.readFileSync) {
         return !sign && first.status === 3 ? send(3) : first;
       });
       return { id, version: 'postfiat-local-rpc-v1', ok: !reply.status, result: reply.result ?? null, events: [],
-        error: reply.status ? { code: method + '_failed', message: 'FastPay v2 status ' + reply.status } : null };
+        error: reply.status ? { code: method + '_failed', message: reply.message } : null };
     },
   };
 }

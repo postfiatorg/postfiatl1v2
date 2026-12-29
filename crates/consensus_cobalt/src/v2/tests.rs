@@ -153,6 +153,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
         if path.ends_with("tests.rs")
             || path.ends_with("binary_tests.rs")
             || path.ends_with("value_tests.rs")
+            || path.ends_with("slots_tests.rs")
         {
             continue;
         }
@@ -192,7 +193,6 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
             "timestamp",
             "Block",
             "block::",
-            "block_",
             "include!(",
             "include_str!(",
             "include_bytes!(",
@@ -200,6 +200,11 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
         ] {
             assert!(!code.contains(banned), "{path:?} contains {banned}");
         }
+        // COB-14 and COB-16 take final block metadata as explicit inputs.
+        let code = code
+            .replace("mark_block_final", "")
+            .replace("final_block_z", "");
+        assert!(!code.contains("block_"), "{path:?} contains block_");
         checked.insert(path.file_name().unwrap().to_str().unwrap().to_owned());
     }
     assert_eq!(
@@ -208,6 +213,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
             "binary.rs",
             "broadcast.rs",
             "mod.rs",
+            "slots.rs",
             "value.rs",
             "view.rs",
             "wire.rs"
@@ -618,7 +624,7 @@ fn appendix_a_refuses_malformed_views_frames_signatures_and_reserved_types() {
     let bytes = vote(0, ballot(0, &change(12)), false);
     let type_pos = 4 + chain().encode().len() + 32 + 8;
     for kind in [
-        0, 4, 5, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30, 255,
+        0, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30, 255,
     ] {
         let mut bad = bytes.clone();
         bad[type_pos] = kind;
