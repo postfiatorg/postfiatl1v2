@@ -24,8 +24,8 @@ We now ship FastPay and Cobalt as their papers describe them. Both specification
 |---|---|---:|---|
 | [FastPay v2](../specs/fastpay-v2.md) | [#918](https://github.com/postfiatorg/postfiatl1v2/pull/918), [#928](https://github.com/postfiatorg/postfiatl1v2/pull/928), [#931](https://github.com/postfiatorg/postfiatl1v2/pull/931) | 88.3 | merged |
 | [Cobalt v2](../specs/cobalt-v2.md) | [#923](https://github.com/postfiatorg/postfiatl1v2/pull/923), [#928](https://github.com/postfiatorg/postfiatl1v2/pull/928), [#931](https://github.com/postfiatorg/postfiatl1v2/pull/931) | 86.7 | merged |
-| Shared block header, encrypted Cobalt connections, catching up | [#938](https://github.com/postfiatorg/postfiatl1v2/pull/938) | 88.0 and 85.7 | checks running |
-| Solana bridge across the start of FastPay | [#937](https://github.com/postfiatorg/postfiatl1v2/pull/937) | 84.0 | checks running |
+| Shared block header, encrypted Cobalt connections, catching up | [#938](https://github.com/postfiatorg/postfiatl1v2/pull/938) | 88.0 and 85.7 | merged |
+| Solana bridge across the start of FastPay | [#937](https://github.com/postfiatorg/postfiatl1v2/pull/937) | 84.0 | merged |
 
 The bar is 83. The order is always the same: specification, score, check against the paper, Lean, and only then code. An independent model reads every build step.
 
