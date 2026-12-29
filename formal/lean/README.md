@@ -20,6 +20,8 @@ package-local definition by SHA-256 in `lean-check.toml`.
 | **FastPay v3** | `formal/lean/fastpay-v3/` | No | `fastpay-v3/lean-check.toml` | `lean-models` |
 | **Bridge Finality** | `formal/lean/bridge-finality/` | No | `bridge-finality/lean-check.toml` | `lean-models` |
 | **NAVCoin Vault** | `formal/lean/navcoin-vault/` | No | `navcoin-vault/lean-check.toml` | `lean-models` |
+| **Cobalt core** | `formal/lean/cobalt-v2/` | No | `cobalt-v2/lean-check.toml` | `lean-models` |
+| **Cobalt never stuck, XRP example 9** | `formal/lean/cobalt-not-stuck/` | No | `cobalt-not-stuck/lean-check.toml` | `lean-models` |
 | **FastPay v2** | `formal/lean/fastpay-epoch/` | No | `fastpay-epoch/lean-check.toml` | `lean-models` |
 | **PFSH02 / PFSH03** | `formal/lean/PFSH02/` (root `lakefile.toml`) | Yes (`v4.20.0`) | `PFSH02/lean-check.toml` | `lean-pfsh02-mathlib` (Gate 9) |
 

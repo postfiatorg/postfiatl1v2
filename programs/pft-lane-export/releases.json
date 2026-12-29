@@ -987,6 +987,38 @@
       "program_vkey": "0x00609aa2b5b6f974acd647727789f35d27070fd7c1c891becdb689a296200ea1",
       "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261228",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "94c646f8d5d78326f53bfbe6d4aad1f0712c04f5",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Linked guest dependencies changed in #906, #908, #898, #896 and #909",
+      "runs": [
+        {
+          "run_id": 52386245662,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "94c646f8d5d78326f53bfbe6d4aad1f0712c04f5",
+          "artifact_id": 18088414568,
+          "artifact_digest": "sha256:bc16f2d6d2a60d4ee9257bb720f0f2739c9235555f8391f4a48f669bf105cba9"
+        },
+        {
+          "run_id": 52400269974,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "94c646f8d5d78326f53bfbe6d4aad1f0712c04f5",
+          "artifact_id": 18096220395,
+          "artifact_digest": "sha256:06fa9f0b579914af4a9d96316e484705973044c5998d8113bb73f48e13dbff1e"
+        }
+      ],
+      "elf_sha256": "76c834f0a635a888355fa190f467a56975c6d882793f9eef48a25150a2dfb90e",
+      "program_vkey": "0x007b5c4fca9340584e035df7c1d95874a66ae0d34d05aa9212581a50de24a33e",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
