@@ -1,5 +1,7 @@
 # Live Cobalt Deployment and XRPL Liveness Research Specification
 
+> **[Cobalt](../specs/cobalt-v2.md) replaces this document** as the definition of the protocol. It is kept as history.
+
 Status: locked — text-improvement average 91.40/100 (GPT 94.00, Fable 89.20, GLM 91.00)
 Scored content SHA-256: `b490936e96679fffe108dacfee80691b7395b473ed7772767118dca25cce9f33`
 Date: 2026-08-22
