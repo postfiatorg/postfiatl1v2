@@ -850,12 +850,13 @@ mod pftl_uniswap_export_receipt_tests {
                 .get_mut(&first.packet_hash())
                 .expect("packet")
                 .status = PFTL_UNISWAP_EXPORT_STATUS_DESTINATION_CONSUMED.to_string();
-            let (at, listed) = if settled_first {
-                (0, "another-route, export-receipt-route")
+            ledger.pftl_uniswap_routes.push(other);
+            let listed = if settled_first {
+                ledger.pftl_uniswap_routes.reverse();
+                "another-route, export-receipt-route"
             } else {
-                (1, "export-receipt-route, another-route")
+                "export-receipt-route, another-route"
             };
-            ledger.pftl_uniswap_routes.insert(at, other);
             store.write_ledger(&ledger).expect("write ledger");
             let prior_v1 = net.block(bought + 1).header.block_hash;
             let prior_v2 = net.block(bought).header.block_hash;

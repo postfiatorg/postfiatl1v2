@@ -120,7 +120,7 @@
     "crates/types/src/market_nav_asset_types.rs": "1c22798cb8ae3a06a059e4a732122b8e2449919ecc9f48e653bfe4c76f9e7da5",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8116f6be97d14ad162f4a260b80a40c36a22a22416aec0f8887579f7635c6028",
-    "crates/node/src/execution_actions.rs": "83458b981a05fef574e0c74547b843979a46d875f44039b04aa047eee85f4799",
+    "crates/node/src/execution_actions.rs": "44db5b3d4a1842cde52519cd5281dcd90061a574317793cd4aa33770d2559781",
     "crates/bridge/src/ethereum_beacon.rs": "e0dc853b98aaec35c6765455ad696b0c1b43b0a7121a885db3da6e3b318c1cbb",
     "crates/execution/src/ethereum_beacon.rs": "c86f0bb5d1bfc3bd69fe6c5c6016ae0d369a6b080ec6ba4b6d4c7fc689f58843"
   },
@@ -1645,6 +1645,14 @@
     "scope": "FastPay host consensus only. Proof inputs, guest programs and verifying keys are unchanged.",
     "sources": {
       "crates/node/src/execution_actions.rs": "Schedule and resolve the governed strict vote height for certificate verification and replay."
+    }
+  },
+  "export_proof_input_source_refresh": {
+    "date": "2026-12-29",
+    "branch": "nav/export-proof-input",
+    "scope": "Re-pin of execution_actions.rs for the NAVCoin export proof input (PR #893). No proof statement, public-value layout, route policy, guest or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Adds transparent_batch_through, which copies a batch up to one named transaction in the order its block runs, and its test. Only the two export commands, pftl-uniswap-receipt-witness and pftl-uniswap-export-proof-input, reach it. No existing function changed."
     }
   }
 }
