@@ -106,6 +106,33 @@ class Pricing(unittest.TestCase):
         self.assertGreaterEqual(lines["C"]["low"], max(lines["A"]["high"], lines["B"]["high"]))
         self.assertAlmostEqual(packet["share_at_penalty"], 0.5)
 
+    def test_the_penalty_counts_a_quoted_venue_that_fell_back_to_the_model(self):
+        snapshot = copy.deepcopy(SNAPSHOT)
+        for put in snapshot["puts"]:
+            if put["coin"] == "HYPE":
+                put["open_interest_usd"] = 10
+        lines = price(("A", "hyperliquid", "exchange", 1), ("B", "unheard-of", "exchange", 1), snapshot=snapshot)["holdings"]
+        self.assertEqual([l["method"] for l in lines], ["model", "penalty"])
+        self.assertGreaterEqual(lines[1]["low"], lines[0]["high"])
+
+    def test_a_quote_that_cannot_be_is_never_used(self):
+        for change in ({"bid": 0.50, "ask": 0.30}, {"bid": 0.0}, {"ask": float("inf")}, {"bid": float("nan")}, {"strike": -30.0}, {"days": 200.0}):
+            snapshot = copy.deepcopy(SNAPSHOT)
+            for put in snapshot["puts"]:
+                if put["name"] == "HYPE_USDC-26MAR27-30-P":
+                    put.update(change)
+            line = price(("Perps", "hyperliquid", "exchange", 1), snapshot=snapshot)["holdings"][0]
+            self.assertNotIn("HYPE_USDC-26MAR27-30-P", line["basis"], change)
+            self.assertLessEqual(line["low"], line["high"])
+
+    def test_a_chance_too_small_to_see_does_not_divide_by_zero(self):
+        snapshot = copy.deepcopy(SNAPSHOT)
+        snapshot["closes"]["BNB"] = {t: 600.0 * (1.001 if i % 2 else 1.0) for i, t in enumerate(sorted(snapshot["closes"]["BNB"], key=int))}
+        line = price(("A", "binance", "exchange", 1), snapshot=snapshot)["holdings"][0]
+        self.assertEqual(line["method"], "model")
+        self.assertTrue(0 <= line["low"] <= line["high"] < 1e-6)
+        self.assertEqual("market_share_low" in line, line["low"] > 0)
+
     def test_not_covered_gives_no_total_and_never_zero(self):
         packet = price(("Account", "schwab", "exchange", 1), ("On chain", "", "on_chain", 1))
         self.assertIsNone(packet["charge_high"])

@@ -56,7 +56,7 @@ def implied_vol(price, forward, strike, years, rate):
 def hazard(price, strike, years, rate):
     """Section 5.2, zero recovery: Q = P(K) / (K DF), then -ln(1 - Q) / T. A yearly rate."""
     chance = price / (strike * math.exp(-rate * years))
-    return -math.log(max(1 - chance, 1e-9)) / years
+    return -math.log1p(-min(chance, 1 - 1e-9)) / years  # log1p keeps a chance too small to show in 1 - chance
 
 
 def model_hazard(vol, share, years, rate):
@@ -168,9 +168,17 @@ def take_snapshot(method):
 
 # --- pricing -----------------------------------------------------------------------------------------------------
 
+def possible(put, method):
+    """The same test for a saved and a live quote: finite positive prices, a bid no higher than the ask, an expiry in the window."""
+    first, last = method["expiry_window_days"]
+    prices = [put[k] for k in ("strike", "forward", "bid", "ask", "days")]
+    return (all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in prices)
+            and put["bid"] <= put["ask"] and first <= put["days"] <= last)
+
+
 def usable_puts(puts, coin, method):
     """Puts of the expiry nearest the tenor that pass the gates, lowest strike first."""
-    gates, mine = method["gates"], [p for p in puts if p["coin"] == coin]
+    gates, mine = method["gates"], [p for p in puts if p["coin"] == coin and possible(p, method)]
     if not mine:
         return []
     days = min((p["days"] for p in mine), key=lambda d: abs(d - method["tenor_days"]))
@@ -268,10 +276,17 @@ class Market:
                 out[coin] = {"quotes": len(puts), "under": under}
         return out
 
+    def priced(self, venue):
+        """A venue's range and how it was found: its own quote, else the model. A holding and the penalty both ask here."""
+        found = self.quoted(venue["claim"]) if venue["method"] == "quoted" else None
+        if found:
+            return found, "quoted"
+        return (self.model(venue["claim"]) if venue["claim"] in self.forecast else None), "model"
+
     def penalty(self):
         """Never better than the worst figure this snapshot can price (section 5.4)."""
         seen = [r["high"] for c in self.puts for r in [self.quoted(c)] if r]
-        seen += [r["high"] for v in self.method["venues"].values() if v["method"] == "model" for r in [self.model(v["claim"])] if r]
+        seen += [r["high"] for v in self.method["venues"].values() if v["method"] != "not_covered" for r in [self.priced(v)[0]] if r]
         if not seen:
             raise ValueError("no quote passed the gates, so there is nothing to set a penalty from")
         return max(seen)
@@ -296,20 +311,17 @@ def price_coin(coin, snapshot, method):
         elif venue and venue["method"] == "not_covered":
             line.update(method="not covered", basis=venue["why"])
         else:
-            found = None if venue is None else (market.quoted(venue["claim"]) if venue["method"] == "quoted" else None)
-            how = "quoted"
-            if venue and not found and venue["claim"] in market.forecast:
-                found, how = market.model(venue["claim"]), "model"
+            found, how = market.priced(venue) if venue else (None, "")
             if found:
                 line.update(method=how, low=found["low"] * loss, high=found["high"] * loss, basis=found["basis"])
-                if found["market"] is not None:
+                if found["market"] is not None and found["low"] > 0:  # a share of a zero charge means nothing
                     line.update(market_share_low=min(1.0, found["market"] / found["high"]),
                                 market_share_high=min(1.0, found["market"] / found["low"]),
                                 net_low=max(0.0, found["low"] - found["market"]) * loss,
                                 net_high=max(0.0, found["high"] - found["market"]) * loss)
             else:
                 rate = market.penalty() * loss
-                line.update(method="penalty", low=rate, high=rate, basis="nothing to price this venue with, so it gets the worst figure priced today")
+                line.update(method="penalty", low=rate, high=rate, basis="nothing to price this venue with, so it gets the worst figure in these quotes")
         lines.append(line)
     priced = [l for l in lines if l["method"] != "not covered"]
     venues = {}
@@ -345,7 +357,8 @@ def show(packet):
     if packet["charge_low"] is None:
         print(f"\nWhole coin: no figure. {packet['share_not_covered']:.1%} of it sits where this tool cannot price the risk. That is not zero risk.")
     else:
-        print(f"\nWhole coin: {span(packet['charge_low'], packet['charge_high'])} a year for venue failure alone, at today's prices. The real risk can be higher.")
+        print(f"\nWhole coin: {span(packet['charge_low'], packet['charge_high'])} a year, from quotes of {packet['quotes_taken_at']}.")
+        print("It is what a deep put on the venue's own token costs. Ordinary price moves are in it too, and the real risk can be higher.")
     print(f"Venue concentration {packet['venue_concentration']:.2f} (1.00 is a single venue).")
     under = packet["model_under_real_ask"]
     print("Model check, puts it prices under the real ask: "
@@ -386,7 +399,7 @@ def fetch_inputs(method, cache):
     first, last = seconds(r["from"]) - 31 * DAY, seconds(r["to"])
     cache.mkdir(parents=True, exist_ok=True)
     coins = r["claims"] + method["market_coins"]
-    closes, jobs = {c: {} for c in coins}, [(c, m, cache) for c in coins for m in months(first, last)]
+    closes, jobs = {c: {} for c in coins}, [(c, m, cache) for c in coins for m in months(first, last - 1)]  # `to` itself is not replayed
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for coin, rows in pool.map(archived_month, jobs):
             closes[coin].update(rows)

@@ -171,7 +171,7 @@
     "weight": 0.45
    },
    {
-    "basis": "nothing to price this venue with, so it gets the worst figure priced today",
+    "basis": "nothing to price this venue with, so it gets the worst figure in these quotes",
     "high": 0.10247968069400412,
     "low": 0.10247968069400412,
     "method": "penalty",

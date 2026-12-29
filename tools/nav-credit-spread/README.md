@@ -24,7 +24,8 @@ Ethereum spot           2.2%  0.0%            -                 none: held on ch
 Aave on Arbitrum        2.0%  0.0%            -                 none: held on chain, no venue to fail; protocol risk is not counted
 Monero                  0.2%  0.0%            -                 none: held on chain, no venue to fail; protocol risk is not counted
 
-Whole coin: 2.9% to 3.9% a year for venue failure alone, at today's prices. The real risk can be higher.
+Whole coin: 2.9% to 3.9% a year, from quotes of 2026-12-25T04:20Z.
+It is what a deep put on the venue's own token costs. Ordinary price moves are in it too, and the real risk can be higher.
 Venue concentration 0.39 (1.00 is a single venue).
 Model check, puts it prices under the real ask: BTC 2 of 5, ETH 1 of 3, SOL 2 of 3, HYPE 1 of 2. The post asks for this to be rare.
 Methodology bfa2a47b1a52857b, snapshot ff470ed2a49cb5cc
@@ -33,10 +34,11 @@ Example: half on Binance: holdings of invented for this example, quotes of 2026-
 
 holding               weight  yearly charge   crash risk in it  method
 Margin on Binance      45.0%  3.1% to 5.0%    100%              model: BNB volatility 59% times a premium of 1.32 to 1.44
-Unnamed exchange       10.0%  10.2%           -                 penalty: nothing to price this venue with, so it gets the worst figure priced today
+Unnamed exchange       10.0%  10.2%           -                 penalty: nothing to price this venue with, so it gets the worst figure in these quotes
 Coins on chain         45.0%  0.0%            -                 none: held on chain, no venue to fail; protocol risk is not counted
 
-Whole coin: 2.4% to 3.3% a year for venue failure alone, at today's prices. The real risk can be higher.
+Whole coin: 2.4% to 3.3% a year, from quotes of 2026-12-25T04:20Z.
+It is what a deep put on the venue's own token costs. Ordinary price moves are in it too, and the real risk can be higher.
 Venue concentration 0.21 (1.00 is a single venue).
 Model check, puts it prices under the real ask: BTC 2 of 5, ETH 1 of 3, SOL 2 of 3, HYPE 1 of 2. The post asks for this to be rare.
 Methodology bfa2a47b1a52857b, snapshot ff470ed2a49cb5cc
@@ -59,7 +61,7 @@ Methodology bfa2a47b1a52857b, snapshot ff470ed2a49cb5cc
 | Method | When | Figure |
 |---|---|---|
 | `quoted` | Hyperliquid, from HYPE puts on Deribit | bid to ask of the highest strike at or under half the price that passes the gates |
-| `model` | Binance, whose token has no independent options market, and Hyperliquid when its quotes fail the gates | a range, from the lowest to the highest premium that real deep puts carry today |
+| `model` | Binance, whose token has no independent options market, and Hyperliquid when its quotes fail the gates | a range, from the lowest to the highest premium that real deep puts carry in the snapshot |
 | `penalty` | any venue the methodology does not list | the worst figure priced in the same run, so an unknown venue never looks better than a known one |
 | `not covered` | Coinbase, Interactive Brokers, Schwab | none. Their stock options are quoted, but no keyless source was found |
 
