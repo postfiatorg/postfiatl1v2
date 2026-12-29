@@ -223,7 +223,7 @@ A validator refuses support for any of these changes to the block committee:
 
 - adding a validator already on the list,
 - changing or removing a validator that is not on the list,
-- using the same block key again, or
+- giving a new or existing validator a block key that any validator on the list already holds, or
 - removing the last validator.
 
 For all these checks it uses the rules and the committee as they stand once **all** amendments of the slots below have taken effect. No block matters for this. These checks belong to the support of a proposal. Nobody checks them again on an amendment in a block. All other steps of COB-7 to COB-17 run as usual, also for a change that the validator does not know or support. No switch or setting may limit which changes of validators are allowed. The list in the program must not hold such a name, and step 2 of COB-13 then keeps it out. Nobody can make such a change in any other way, and undoing one takes a new amendment.
@@ -286,7 +286,7 @@ W and D are fixed at the start:
 3. A validator votes for the block only if it is complete up to Z and has the same list, times included. For a new block, the proposer names the latest Z that step 1 allows and up to which it is complete itself. A block that the block consensus makes it propose again keeps its X, Z and list.
 4. A block applies the changes that take effect in it by COB-15. Rule switches and settings then hold for the whole block. Changes for the next committee and for FastPay count at the end of the block, after its Ready and End words (FPAY-24). A signature kind that a rule switch retires is retired at the height of the block in which the switch takes effect (FPAY-23).
 5. A change of the block committee, of a block key or of a FastPay setting is then carried out at the next handover that can still take it. A change that takes effect in a handover block counts for the epoch after the one that this block opens. The old committee signs up to the handover, and the new one after it. No height belongs to both ([FastPay](fastpay-v2.md), FPAY-23, 24 and 27).
-6. X, Z and the list (in block C the start content) are fields of the block, not transactions. So a handover block carries them too, and they do not count for the limits of FPAY-20. The list is not optional, so a limit could stop the blocks. It stays short by itself: an amendment has at most 2,799 bytes, and in a strongly connected network no two get the same time T (`Slots.times_rise`). So for each minute that Z moves on, at most four can come in.
+6. The block votes cover X, Z and the digest of the list, including the times T (Appendix A). In block C they cover the digest of the start content in place of the list. A handover block carries these fields too. They are outside the transaction limits of FPAY-20. The list is not optional, so a limit could stop the blocks. It stays short by itself: an amendment has at most 2,799 bytes, and in a strongly connected network no two get the same time T (`Slots.times_rise`). So for each minute that Z moves on, at most four can come in.
 
 *What holds* in a strongly connected network, if at least one healthy validator of it voted for each block: no block misses a rule switch that is due, because T + W + D ≤ X means T ≤ Z (`Blocks.no_due_change_missed`). The signature of a new validator never counts for the block that admits it, or for an earlier one (`Replay.not_its_own_admission`). The same holds for one that was removed and comes back (`Replay.not_its_own_return`).
 
@@ -327,20 +327,21 @@ One order and full knowledge are in COB-15 and COB-16. Besides them (paper 2, 4.
 
 ## 7. Start
 
-**COB-21. Start.** Cobalt starts at a handover of [FastPay](fastpay-v2.md), never before FastPay runs. The governance in force until then decides on it.
+**COB-21. Start.** Cobalt starts at a handover of [FastPay](fastpay-v2.md), never before FastPay runs. More than two thirds of the running validators must sign the decision to start Cobalt.
 
 1. **The start content** holds the first validators, the first list of coin keys, W and D. For each validator it holds the Cobalt key, the block key, the name it has in the ledger until then, and its first trust view. For each coin key it names the subsets to which it was dealt, each once and with one commitment.
 2. **The shares come first.** Operators agree to the decision only after this: for each key, at least 2t + 1 members of one of the own subsets of every validator have each shown that they hold a share that fits the commitment. Each does so with a SHARE for the start (Appendix A), signed with its own Cobalt key, because the dealer could sign with every share. On `postfiat-testnet-1` all six show it for every key. A member that loses its share before C counts as faulty, and operators should know that before they agree.
 3. **The decision** carries the whole start content. A block may hold it only if a FastPay epoch is running at the start of the block and the content passes these checks, which need nothing but the block and the ledger:
-   - The names and block keys are those of the committee that the decision changes (step 4).
+   - The names and block keys are those of the committee that the decision changes (step 4). All block keys differ.
    - The content and each view name this chain. Each view names its validator as the owner, counts from slot 1, has sound numbers (COB-2) and is signed with the Cobalt key beside it.
    - Every subset of a coin key has sound numbers, its commitment has t + 1 points, and the first of them is the coin key. The dealer is one of the validators.
    - W and D are multiples of 15 seconds, each at least 15 seconds, and together less than the time of the block.
 4. **The committee carries the start.** Like every decision under FPAY-24, this one changes the next committee, or the one after it if the next one can no longer change. It gives the members of that committee their Cobalt IDs as member IDs, and it notes the digest of the start content beside the committee in the ledger. The root contains the IDs but not the digest. A newer decision on the start of the same committee replaces both. One that changes its validators or block keys takes both away: the members return to their former IDs ([FPAY-33](fastpay-v2.md#8-start-and-questions-to-validators)), and the start has to be decided anew.
-5. **Block C** is the handover block that opens the epoch of a committee with such a digest. It carries the start content as a field and is valid only if this has that digest. Later committees keep the IDs but have no digest. In the table of FPAY-4, the former and the new ID of a member count as the same member. So from block C on, a member of the running committee keeps its last quote under the new ID, and for everybody else the table holds as it stands. As Z the block names the last multiple of 15 seconds that is not later than X_C − W, where X_C is its time.
+5. **Block C** is the handover block that opens the epoch of a committee with such a digest. It carries the start content and is valid only if its digest matches the one in the ledger. The old committee signs C. Its header names the new committee as the one that signs C + 1. Later committees keep the IDs but have no digest. In the table of FPAY-4, the former and the new ID of a member count as the same member. So from block C on, a member of the running committee keeps its last quote under the new ID, and for everybody else the table holds as it stands. As Z the block names the last multiple of 15 seconds that is not later than X_C − W, where X_C is its time.
 6. The first slot is 1. In its place for the amendment before stands the ID of block C, over which the committee signs. The first T is the first multiple of 15 seconds after X_C.
 7. The six validators of `postfiat-testnet-1` start with one subset of all six, with t = 1 and q = 5.
-8. From C on, validators, rules and settings change only through COB-17. The key that decided before has no effect any more. An older decision that has not taken effect by C lapses and has to be proposed anew.
+8. From C on, validators, rules and settings change only through COB-17. An older decision that has not taken effect by C lapses and has to be proposed anew.
+9. From C on, the committee in the ledger is the only list of block validators. The old emergency key, link key, council keys and proofs of the old validator records have no effect. Block validators open connections to one another with their block keys. Members of the running, next and proposed committees can catch up on blocks. Always check blocks before C with the old records.
 
 *Why:* without the digest in the ledger, whoever proposes block C could put in Cobalt keys of its own.
 
@@ -348,7 +349,7 @@ One order and full knowledge are in COB-15 and COB-16. Besides them (paper 2, 4.
 
 More of them are on the [page with the checks](cobalt-v2-history.md#further-examples).
 
-**A change of a price.** Six validators, one shared subset, t = 1, q = 5. Validator 1 proposes A for slot 7 at 12:00:03. Validators 1 to 5 support it at first. Validator 6 never does.
+**A change of a price outside FastPay.** Six validators, one shared subset, t = 1, q = 5. All earlier switches are in force. Validator 1 proposes A for slot 7 at 12:00:03. Validators 1 to 5 support it at first. Validator 6 never does.
 
 | Time | What happens |
 | --- | --- |
@@ -356,7 +357,7 @@ More of them are on the [page with the checks](cobalt-v2-history.md#further-exam
 | 12:00:04 | Everybody has five ECHO, which is strong support. All six send READY, also validator 6. Everybody has strong support and accepts |
 | 12:00:15 | All send CHECK({(A, 7)}, 12:00:15). After five of them each sends ACCEPT(A, 7, 12:00:15). After five of these, (A, 12:00:15) is the valid value |
 | 12:00:16 | ELECT, then FINISH(A). The yes-or-no run ends with 1. A is ratified for slot 7 |
-| 12:02:15 | W is two minutes. From now on a block may name Z = 12:00:15. The first one that does lists A, and A takes effect in it |
+| 12:02:15 | W is two minutes. The first block with Z at or after 12:00:15 lists A. Its header covers the time 12:00:15 with A. The price takes effect in that block |
 
 **Blocks wait for Cobalt.** W is two minutes and D 15 minutes. Everybody is complete up to 12:00:00. The Cobalt messages of validators 5 and 6 get lost from 12:00:16 on, but both still sign blocks.
 
@@ -395,17 +396,17 @@ The Lean theorems are in [`formal/lean/cobalt-v2`](https://github.com/postfiator
 | COB-8 yes or no | 4.3, theorem 24 | none | Base: `C/rbc_abba_mvba.rs` · `evaluate_abba_aux_support_signed` | `C/tests.rs` · `evaluates_abba_support_and_finish_consistency_against_local_view` | `Binary.consistency`, `validity`, `finish_same`. The end: by the paper |
 | COB-9 coin | 4.1, appendix B, end of appendix A | Threshold signatures: Sui `crates/sui-core/src/epoch/randomness.rs` · `generate_randomness` | To build. `abba_common_coin` refuses live use | none | `Coin.same_coin`, `coin_agrees`, `rank_coin_agrees`, `gets_signature`, `keys_answer`, `start_key_answers`, `unblocked_gets_coin`, `Slots.same_below`, `Keys.book_same`, `removed_key_never_returns`, `last_key_stays`, `leaving_is_safe`. That good shares combine is assumed |
 | COB-10 value | 4.4.2, theorem 30 | Restoring `values` is our rule | To build. Replaces `build_mvba_valid_input_set` | none | `Value.consistency`, `validity`, `finish_same`. The end: by the paper |
-| COB-11 amendments | 1, 2. The checks on validator changes are ours | One validator at a time: `X/protocol` · `ttUNL_MODIFY`. List of names: `X/protocol/detail/features.macro` | Base: `types/src/shielded_bridge_governance.rs` · `GovernanceState` | none | none |
+| COB-11 amendments | 1, 2. The checks on membership and block keys are ours | One validator at a time: `X/protocol` · `ttUNL_MODIFY`. List of names: `X/protocol/detail/features.macro` | Base: `types/src/shielded_bridge_governance.rs` · `GovernanceState` | none | none |
 | COB-12 slots | 4.4.1 | none | Base: `C/dabc_registry.rs` · `ratify_dabc_amendment` | `C/tests.rs` · `ratifies_dabc_amendments_as_linear_parent_hash_chain` | `Slots.one_order` |
 | COB-13 support | 4.2.4, 4.5.1. Taking back a yes is our rule | `R/app/misc/detail/AmendmentTable.cpp` · `AmendmentVote`, `persistVote` | To build | none | `Slots.ratified_context`, `no_replay`, `supported_with_yes`, `democracy`, `operators_decide` cover a past yes. Withdrawal is outside the model |
 | COB-14 time stamp | 4.5.1, proposition 31 | none | Base: `C/dabc_registry.rs` · `build_dabc_full_knowledge_check` | none | `Slots.valid_reaches_all`, `valid_finite` |
 | COB-15 ratifying | 4.5.1, theorem 37 | W: `X/consensus/ConsensusParms.h` · `ledgerAbandonConsensus`. First record, then wait: `src/libxrpl/tx/transactors/system/Change.cpp` · `tfGotMajority`. D: `X/protocol/SystemParameters.h` · `kDefaultAmendmentMajorityTime`. At least 15 minutes: `R/core/detail/Config.cpp` | To build | none | `Slots.agreement`, `times_rise`, `Blocks.effect_in_order` |
 | COB-16 complete | 4.5, lemma 33, propositions 35, 36 | none | To build. Base: `C/dabc_registry.rs` · `build_dabc_full_knowledge_checkpoint_signed` | none | `Slots.nothing_missing`, `Blocks.covers` |
-| COB-17 blocks | 2, last paragraph on full knowledge | A change is written into the ledger: `X/protocol` · `ttAMENDMENT` | To build. Block time: `node/src/block_clock.rs` | none | `Blocks.no_due_change_missed`, `same_rules` (rule switches), `one_per_slot`, `slots_rise`, `voter_knows`, `not_before_wait`, `Blocks.all_judge_alike`, `vote_uses_only`, `Replay.not_its_own_admission`, `not_its_own_return` |
+| COB-17 blocks | 2, last paragraph on full knowledge. The header is ours (FPAY-20) | A change is written into the ledger: `X/protocol` · `ttAMENDMENT` | To build. Block time: `node/src/block_clock.rs` | none | `Blocks.no_due_change_missed`, `same_rules` (rule switches), `one_per_slot`, `slots_rise`, `voter_knows`, `not_before_wait`, `Blocks.all_judge_alike`, `vote_uses_only`, `Replay.not_its_own_admission`, `not_its_own_return` |
 | COB-18 unknown change | left open | `R/app/misc/NetworkOPs.cpp` · `setAmendmentBlocked` | To build | none | none |
 | COB-19 catching up | 2 (messages arrive) | `L/herder/HerderImpl.cpp` · `getMoreSCPState`, `sendSCPStateToPeer` | Base: `node/src/cobalt_shadow.rs` · `catch_up_signed_history` | `node/src/cobalt_shadow_tests.rs` · `signed_history_catch_up_refuses_gap_then_converges` | `Slots.proof_agrees`, `proof_suffices`, `Coin.ratifier_signs`, `Replay.went_along`, `replay_right`, `replay_right_voted` |
 | COB-20 floods | 4.2.2. Whom to answer is our rule | Points: `R/overlay/detail/PeerImp.cpp` · `charge`. `X/resource/Tuning.h` · `kDropThreshold`. 64 MB: `R/overlay/Message.h` · `kMaximumMessageSize` | To build | none | CONT sets: `Floods.honest_conts_fit`, `honest_all_count`, `restart_fits` |
-| COB-21 start | appendix B, "decent initial setup" | none | To build | none | `Blocks.can_go_on`, `start_leaves_time` |
+| COB-21 start | appendix B, "decent initial setup". The decision, keys and access to blocks are ours | FPAY-27 handover | To build | none | Timing only: `Blocks.can_go_on`, `start_leaves_time` |
 <!-- cobalt-rules v2 end -->
 
 All rules together, with six validators and one liar: `Example.all_ratify`, `all_may_vote`, `liar_fails`. Not getting stuck, and the comparison with XRP: [`formal/lean/cobalt-not-stuck`](https://github.com/postfiatorg/postfiatl1v2/tree/main/formal/lean/cobalt-not-stuck), `Example9`.
@@ -473,7 +474,7 @@ Types 4 and 20 to 27 have slot 0, and so has type 15 for the start (COB-21). The
 
 **Curve.** Points are compressed, numbers big-endian. The 48 bytes of the coin's tag are hashed to G1 with the domain tag `BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_`. A signed share is that point times f(i). The commitment is the coefficients of f, from c_0 to c_t, each times the base point G of G2. So its first point is c_0 × G = p. The public share of member i is Σ_l i^l × (c_l × G), which is f(i) × G. From t + 1 signed shares the signature of p follows by Lagrange's formula for the value at 0. The SHARE for the start (COB-21) is a message of type 15 with slot 0. Its tag is the digest `postfiat.cobalt.start.v2` of Chain and the public key.
 
-**The block** gets one new field, Z (u64), and the list of amendments: count (u16), then for each its time T (u64) and the amendment. **Block C** (COB-21) has instead of the list the start content.
+**Blocks** use the [one header in FastPay, Appendix A](fastpay-v2.md#block-header). At the handover that starts Cobalt (COB-21), the Cobalt flag first reads 1. The block carries the start content below and the header gives its digest. Each later block carries the list in slot order, even when empty. Its count (u16) comes first, then for each entry its T (u64) and the full amendment above. The header covers the digest of these exact bytes.
 
 **Start content** `postfiat.cobalt.start-content.v2`: Chain, then
 
