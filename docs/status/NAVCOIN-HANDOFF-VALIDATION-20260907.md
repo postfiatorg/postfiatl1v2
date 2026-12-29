@@ -13,7 +13,7 @@ These checks ran against the consolidated `handoff/navcoin-cobalt-local-20260907
 | `cargo test -p postfiat-execution ingress --lib` | 3 passed, including real Arc proof verification/mutations and pfETH source selection |
 | `forge test --root crates/ethereum-contracts --match-contract 'WETHBridgeVaultL1Test\|ExitExecutorV1Test'` | 19 passed |
 | `scripts/test-proof-public-input-inventory` | PASS: 7 systems, 150 public fields, 93 source hashes |
-| `scripts/test-pfeth-eth-mainnet-package` | PASS after building the node and Solidity artifacts |
+| [`scripts/test-pfeth-eth-mainnet-package`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/scripts/test-pfeth-eth-mainnet-package) | PASS after building the node and Solidity artifacts |
 | Focused Python `test_tasknode_unl*.py` and `test_cobalt*.py` | 130 passed, 34 subtests passed |
 | StakeHub native round-trip, governed reserves, dashboard, reserve proof and `test_shielded_exit*.py` | 469 passed, 4 skipped; two dependency deprecation warnings |
 | StakeHub CLI `--help` | PASS |

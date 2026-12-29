@@ -52,7 +52,7 @@ that a feature's rules are active. See [Network Status](../status/network-status
 ## Core Crates
 
 Every Rust workspace crate has a local `README.md` (`crates/README.md` lists all
-32 crates plus the three Forge Solidity contract directories).
+31 crates plus the three Forge Solidity contract directories).
 
 | Crate | Role |
 | --- | --- |
@@ -78,7 +78,7 @@ Every Rust workspace crate has a local `README.md` (`crates/README.md` lists all
 
 Arrows point from a crate to the local crate it depends on (normal
 dependencies in each `Cargo.toml` on `main`, checked on 7 December 2026).
-Test harnesses and models (`cobalt_*`, `fastswap_model`, `arc-conformance`,
+Test harnesses and models (`cobalt_*`, `fastswap_model`,
 `fastpay-prototype`), contract packages (`arc-sp1-contracts`, `pft-token-contracts`)
 and `wallet_wasm` (browser wallet core: depends on `crypto_provider`, `execution`,
 `rpc_sdk` and `types`) are omitted for readability.

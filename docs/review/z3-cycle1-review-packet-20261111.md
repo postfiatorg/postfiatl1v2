@@ -6,7 +6,7 @@ Everything here was read or run on 2026-11-11 between 10:00 and 10:13Z on main `
 
 ## 1. What one cycle does, in order
 
-One funded test wallet owns the whole cycle. The [dry run](#6-g3-tests-and-dry-run-today) prints 39 commands, each behind its own stop; 14 sign on PFTL, 2 on Arc ([command sheet](../runbooks/z3-cycle-dry-run.md), [plan, controlling scope](../plans/active/z3-navcoin-roundtrip-plan.md#controlling-scope)).
+One funded test wallet owns the whole cycle. The [dry run](#6-g3-tests-and-dry-run-today) prints 39 commands, each behind its own stop; 14 sign on PFTL, 2 on Arc ([command sheet](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/runbooks/z3-cycle-dry-run.md), [plan, controlling scope](../plans/active/z3-navcoin-roundtrip-plan.md#controlling-scope)).
 
 | Stage | Steps | What happens |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ One funded test wallet owns the whole cycle. The [dry run](#6-g3-tests-and-dry-r
 | Redemption | 26–28 | `pftl_uniswap_primary_redeem` into the same Arc series |
 | Burn | 29–31 | `vault_bridge_burn_to_redeem` of the redeemed pfUSDC |
 | Release on Arc | 32–37 | Egress witness and proof, `withdrawWithProof` on Arc, replay check (must revert), settlement on PFTL |
-| Seal | 38–39 | Build and verify the ten-section cycle packet (`python/postfiat_rpc/z3_cycle.py`) |
+| Seal | 38–39 | Build and verify the ten-section cycle packet ([`python/postfiat_rpc/z3_cycle.py`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/python/postfiat_rpc/z3_cycle.py)) |
 
 ## 2. Amounts and cap
 
@@ -119,6 +119,8 @@ Waiting rows, all owned by the other lane (answers of 2026-10-20 in the [inputs]
 Also waiting: the PFTL signer keys, which stay on the other lane's host where cycle 1 signs (2026-09-22, answered 2026-10-20).
 
 ## 6. G3 tests and dry run today
+
+The [archived test suite](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/python/tests) and [command wrapper](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/scripts/z3-cycle-dry-run.py) accompany this record.
 
 | Command (main `69c6c2e3`) | Result |
 | --- | --- |
