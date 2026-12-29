@@ -8,6 +8,10 @@ import struct
 _SIGNATURE_LENGTH = {1: 3309, 2: 4627, 3: 29792, 4: 29792}
 # Compact scheme tag and SignatureScheme::public_key_len of each vote scheme.
 _VOTE_SCHEME = {"ML-DSA-65": (1, 1952), "ML-DSA-87": (2, 2592), "SLH-DSA-SHA2-256s": (3, 64)}
+# The node picks the block format from genesis and says so in the registry schema
+# (compact_registry_response). A profile chain never votes with ML-DSA-65.
+_ORDINARY, _PROFILE = "postfiat-validators-v1", "postfiat-validators-v2"
+_SCHEMES = {_ORDINARY: ("ML-DSA-65",), _PROFILE: ("ML-DSA-87", "SLH-DSA-SHA2-256s")}
 
 
 def compact_records(certificate, kind, names, root):
@@ -73,9 +77,12 @@ def compact_voters(certificate, kind, registry, height):
         raise ValueError("registry is for another height")
     records = registry["validators"]
     names = [r["node_id"] for r in records]
+    schema = registry.get("schema")
+    if schema not in _SCHEMES:
+        raise ValueError("unsupported validator registry schema")
     # A validator profile names one scheme for each epoch. Older chains vote with ML-DSA-65.
-    scheme = registry.get("vote_scheme", "ML-DSA-65")
-    if scheme not in _VOTE_SCHEME:
+    scheme = registry.get("vote_scheme", "ML-DSA-65" if schema == _ORDINARY else None)
+    if scheme not in _SCHEMES[schema]:
         raise ValueError("unsupported compact vote scheme")
     vote_tag, key_bytes = _VOTE_SCHEME[scheme]
     if any(r["algorithm_id"] != scheme or len(r["public_key_hex"]) != 2 * key_bytes for r in records):
@@ -100,8 +107,12 @@ def block_voters(header, registry, height):
     both must agree, as in check_precommit_reference of the node.
     """
     certificate = header["certificate"]
-    if "precommit" not in certificate:
+    if registry.get("schema") != _PROFILE:
+        if "precommit" in certificate:
+            raise ValueError("block certificate names a precommit but the chain has no validator profile")
         return compact_voters(certificate, 1, registry, height)
+    if "precommit" not in certificate:
+        raise ValueError("block certificate of a validator profile chain names no precommit")
     if "votes" in certificate or "vote_set" in certificate:
         raise ValueError("ambiguous block certificate")
     if not header.get("consensus_v2_commit"):
@@ -111,6 +122,10 @@ def block_voters(header, registry, height):
         raise ValueError("block certificate names a precommit but the commit has none")
     voters = compact_voters(qc, 3, registry, height)
     names = [r["node_id"] for r in registry["validators"]]
+    # Python takes [False, True, 2.0] for [0, 1, 2]. The node reads integers only.
+    positions = certificate["precommit"].get("signer_positions")
+    if type(positions) is not list or any(type(p) is not int for p in positions):
+        raise ValueError("signer positions must be integers")
     reference = {"certificate_id": qc["certificate_id"], "signer_positions": [names.index(v) for v in voters]}
     if (certificate["precommit"] != reference or header["certificate_id"] != qc["certificate_id"]
             or certificate["registry_root"] != registry["registry_root"]
@@ -131,6 +146,8 @@ def compact_at(status, height):
 
 
 def accepting_voters(client, height, certificate, header=None):
+    if header is not None and header["certificate"] != certificate:
+        raise ValueError("the header carries another certificate")
     status = client.status()
     if compact_at(status, height):
         registry = client.validators(height)

@@ -63,11 +63,68 @@ def node(blocks):
     return client
 
 
-@pytest.mark.parametrize("scheme", SCHEMES)
+@pytest.mark.parametrize("scheme", ["ML-DSA-87", "SLH-DSA-SHA2-256s"])
 def test_votes_of_every_scheme_are_read_through_the_precommit(scheme):
     header, registry = profile_block(scheme=scheme)
     voters = accepting_voters(node([(header, registry)]), 8, header["certificate"], header)
     assert voters == {NAMES[p] for p in SIGNERS}
+
+
+def test_a_profile_chain_does_not_vote_with_ml_dsa_65():
+    header, registry = profile_block(scheme="ML-DSA-65")
+    with pytest.raises(ValueError, match="unsupported compact vote scheme"):
+        block_voters(header, registry, 8)
+
+
+def ordinary_block():
+    """The same block on a chain without a profile: the certificate carries its own ML-DSA-65 votes."""
+    header, registry = profile_block(scheme="ML-DSA-65")
+    registry["schema"] = "postfiat-validators-v1"
+    del registry["vote_scheme"]
+    del header["certificate"]["precommit"]
+    header["certificate"]["vote_set"] = vote_set(1, "01" * 48, SIGNERS, *SCHEMES["ML-DSA-65"][::2])
+    return header, registry
+
+
+def test_an_ordinary_block_keeps_its_direct_votes():
+    assert block_voters(*ordinary_block(), 8) == [NAMES[p] for p in SIGNERS]
+
+
+def test_direct_votes_on_a_profile_chain_are_refused():
+    header, registry = profile_block()
+    del header["certificate"]["precommit"]
+    header["certificate"]["vote_set"] = vote_set(1, "01" * 48, SIGNERS, *SCHEMES["ML-DSA-87"][::2])
+    for commit in (header["consensus_v2_commit"], None):
+        header["consensus_v2_commit"] = commit
+        with pytest.raises(ValueError, match="names no precommit"):
+            block_voters(header, registry, 8)
+
+
+def test_a_reference_on_an_ordinary_chain_is_refused():
+    header, _ = profile_block(scheme="ML-DSA-65")
+    _, registry = ordinary_block()
+    with pytest.raises(ValueError, match="no validator profile"):
+        block_voters(header, registry, 8)
+
+
+@pytest.mark.parametrize("schema", [None, "postfiat-validators-v3"])
+def test_an_unknown_registry_schema_is_refused(schema):
+    header, registry = ordinary_block()
+    registry["schema"] = schema
+    with pytest.raises(ValueError, match="registry schema"):
+        block_voters(header, registry, 8)
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_a_header_with_another_certificate_is_refused(same):
+    header, registry = profile_block()
+    certificate = copy.deepcopy(header["certificate"])
+    if not same:
+        certificate["precommit"]["signer_positions"] = [0, 1, 2, 3, 5]
+        with pytest.raises(ValueError, match="carries another certificate"):
+            accepting_voters(node([(header, registry)]), 8, certificate, header)
+    else:
+        assert len(accepting_voters(node([(header, registry)]), 8, certificate, header)) == 5
 
 
 def test_a_block_before_activation_cannot_name_a_precommit():
@@ -85,6 +142,9 @@ def positions(value):
 REFUSED = {
     "position of a validator that did not vote": (positions([0, 1, 2, 3, 5]), "differs from its precommit"),
     "one position missing": (positions([0, 1, 2, 4]), "differs from its precommit"),
+    "a position given as a boolean": (positions([False, True, 2, 4, 5]), "must be integers"),
+    "a position given as a float": (positions([0, 1, 2.0, 4, 5]), "must be integers"),
+    "no list of positions": (positions(None), "must be integers"),
     "positions out of order": (positions([1, 0, 2, 4, 5]), "differs from its precommit"),
     "unknown field in the reference": (lambda c, q, r, h: c["precommit"].update(extra=1), "differs from its precommit"),
     "another precommit": (lambda c, q, r, h: c["precommit"].update(certificate_id="04" * 48), "differs from its precommit"),
@@ -107,7 +167,7 @@ REFUSED = {
     "a scheme no validator votes with": (lambda c, q, r, h: r.update(vote_scheme="SLH-DSA-SHAKE-256s"), "unsupported"),
     "a key of another scheme": (lambda c, q, r, h: r["validators"][3].update(algorithm_id="ML-DSA-65"), "registry"),
     "a key of the wrong size": (lambda c, q, r, h: r["validators"][3].update(public_key_hex="00" * 1952), "registry"),
-    "a profile registry that names no scheme": (lambda c, q, r, h: r.pop("vote_scheme"), "registry"),
+    "a profile registry that names no scheme": (lambda c, q, r, h: r.pop("vote_scheme"), "unsupported"),
 }
 
 
