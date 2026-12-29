@@ -147,7 +147,9 @@ fn write_name(out: &mut Vec<u8>, name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ValidatorId(pub [u8; 32]);
 
 impl From<ValidatorId> for [u8; 32] {
@@ -316,11 +318,24 @@ impl Chain {
 }
 
 /// Constructed only with the sound numbers of COB-2 and canonical membership.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EssentialSubset {
     members: Vec<ValidatorId>,
     t: u16,
     q: u16,
+}
+
+impl<'de> serde::Deserialize<'de> for EssentialSubset {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Fields {
+            members: Vec<ValidatorId>,
+            t: u16,
+            q: u16,
+        }
+        let fields = Fields::deserialize(d)?;
+        Self::new(fields.members, fields.t, fields.q).map_err(serde::de::Error::custom)
+    }
 }
 
 impl EssentialSubset {

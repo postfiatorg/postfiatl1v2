@@ -26,6 +26,8 @@ pub use sync::SlotProof;
 
 /// Appendix A: times are u64 in milliseconds; COB-14 ticks every 15 seconds.
 pub const CHECK_INTERVAL_MS: u64 = 15_000;
+pub const MAX_CHECKS_PER_BATCH: usize = 64;
+pub const DEFAULT_MAX_CLOCK_JUMP_MS: u64 = 24 * 60 * 60 * 1_000;
 pub const MAX_FUTURE_SLOTS: u64 = 8;
 pub const MAX_FUTURE_CHECK_MS: u64 = 120_000;
 pub const MAX_GET_AMENDMENTS_PER_STEP: usize = 8;
@@ -483,6 +485,14 @@ impl<'a> SlotsEngine<'a> {
         self.state.last_check_t
     }
 
+    pub fn last_own_check_time(&self) -> Option<u64> {
+        self.state.last_check_t.max(self.state.last_pruned_check)
+    }
+
+    pub fn is_pruned(&self, slot: u64) -> bool {
+        self.state.pruned_slots.contains_key(&slot)
+    }
+
     pub fn amendment(&self, digest: Digest) -> Option<&Amendment> {
         self.state.texts.get(&digest).map(AsRef::as_ref)
     }
@@ -879,8 +889,38 @@ impl<'a> SlotsEngine<'a> {
         }
     }
 
+    /// All missing texts, with trusted sources that mentioned each digest.
+    /// A ratified value needs no further evidence to request its text.
+    pub fn missing_amendment_requests(&self) -> BTreeMap<Digest, Vec<ValidatorId>> {
+        let mut needed = BTreeMap::new();
+        for (&digest, slots) in &self.state.requested {
+            let mut active = false;
+            let mut sources = Validators::new();
+            for &slot in slots {
+                if self.is_pruned(slot) {
+                    continue;
+                }
+                active = true;
+                if self
+                    .ratified()
+                    .get(&slot)
+                    .is_some_and(|v| v.amendment_digest == digest)
+                {
+                    sources.extend(self.view(slot).trusted_list());
+                } else if let Some(ids) = self.state.mentioners.get(&(slot, digest)) {
+                    sources.extend(ids);
+                }
+            }
+            if active {
+                sources.remove(&self.owner());
+                needed.insert(digest, sources.into_iter().collect());
+            }
+        }
+        needed
+    }
+
     /// Retry a bounded batch even when there is no new CHECK to send.
-    pub fn missing_amendment_requests(&mut self) -> Result<Vec<Outbound>, Error> {
+    pub fn retry_amendment_requests(&mut self) -> Result<Vec<Outbound>, Error> {
         let mut out = Vec::new();
         self.retry_texts(false, &mut out)?;
         Ok(out)
@@ -1046,16 +1086,31 @@ impl<'a> SlotsEngine<'a> {
     }
 
     pub fn tick(&mut self, now: u64) -> Result<Vec<Outbound>, Error> {
+        let (mut out, _) = self.tick_batch(now, usize::MAX)?;
+        self.request_missing_ratified_texts(&mut out)?;
+        Ok(out)
+    }
+
+    /// Emit a prefix of the skipped CHECKs. The caller schedules text retries
+    /// independently so a no-op tick need not sign or persist anything.
+    pub fn tick_batch(
+        &mut self,
+        now: u64,
+        max_checks: usize,
+    ) -> Result<(Vec<Outbound>, bool), Error> {
         self.advance_time(now);
         // COB-14 / COB-19 (3): skip times already on disk or covered by a final block.
-        let floor = match (self.state.last_check_t, self.state.final_block_z) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        let floor = self.last_own_check_time().max(self.state.final_block_z);
         let mut next = self.first_after(floor);
-        self.stage(|engine, checks| {
+        if next.is_none_or(|t| t > now) {
+            return Ok((Vec::new(), false));
+        }
+        let out = self.stage(|engine, checks| {
             let mut out = Vec::new();
-            while let Some(time) = next.filter(|&t| t <= now) {
+            for _ in 0..max_checks {
+                let Some(time) = next.filter(|&t| t <= now) else {
+                    break;
+                };
                 let pairs: Vec<_> = engine.state.pending.iter().copied().collect();
                 let send = engine.outgoing(
                     None,
@@ -1074,9 +1129,9 @@ impl<'a> SlotsEngine<'a> {
                 engine.evaluate_check(time, &pairs, &mut out)?;
                 next = time.checked_add(CHECK_INTERVAL_MS);
             }
-            engine.request_missing_ratified_texts(&mut out)?;
             Ok(out)
-        })
+        })?;
+        Ok((out, next.is_some_and(|t| t <= now)))
     }
 
     fn record_check(
@@ -1198,7 +1253,7 @@ impl<'a> SlotsEngine<'a> {
         Ok(())
     }
 
-    fn trusts_in_any_view(&self, id: ValidatorId) -> bool {
+    pub fn trusts_in_any_view(&self, id: ValidatorId) -> bool {
         self.state.views.iter().any(|v| v.trusts(id))
     }
 
@@ -1250,13 +1305,17 @@ impl<'a> SlotsEngine<'a> {
         if msg.chain != self.state.views[0].chain {
             return Err(Error::WrongChain);
         }
-        match msg.body {
-            MessageBody::Check { time, .. } | MessageBody::Accept { time, .. }
-                if time < self.genesis.first_time =>
-            {
-                return Err(Error::InvalidTime)
-            }
-            _ => {}
+        let invalid = |t: u64| t < self.genesis.first_time || !t.is_multiple_of(CHECK_INTERVAL_MS);
+        let invalid_time = match &msg.body {
+            MessageBody::Check { time, .. } | MessageBody::Accept { time, .. } => invalid(*time),
+            MessageBody::ValueInit { value, .. }
+            | MessageBody::ValueElect { value, .. }
+            | MessageBody::ValueFinish { value, .. } => invalid(value.time),
+            MessageBody::ValueCont { values, .. } => values.iter().any(|v| invalid(v.time)),
+            _ => false,
+        };
+        if invalid_time {
+            return Err(Error::InvalidTime);
         }
         let key = self.keys.get(&msg.sender).ok_or(Error::WrongSigner)?;
         parsed.verify(key.as_ref())?;
@@ -1273,6 +1332,12 @@ impl<'a> SlotsEngine<'a> {
             && self
                 .decision(msg.slot)
                 .is_some_and(|(value, round)| sync::proves(&msg.body, value, round));
+        if (!late && self.is_pruned(msg.slot))
+            || matches!(msg.body, MessageBody::Check { time, .. }
+                if self.state.pruned_checks_through.is_some_and(|z| time <= z))
+        {
+            return Ok(Vec::new());
+        }
         if late {
             if msg.sender != self.owner() && !self.trusts_in_any_view(msg.sender) {
                 return Ok(Vec::new());
@@ -1291,10 +1356,7 @@ impl<'a> SlotsEngine<'a> {
         if late {
             return self.late_proof(&msg, frame);
         }
-        if msg.slot != 0 && !self.active(msg.slot)
-            || matches!(msg.body, MessageBody::Check { time, .. }
-            if self.state.pruned_checks_through.is_some_and(|z| time <= z))
-        {
+        if msg.slot != 0 && !self.active(msg.slot) {
             return Ok(Vec::new());
         }
         self.stage(|engine, checks| {
@@ -1644,7 +1706,7 @@ impl<'a> SlotsEngine<'a> {
         for (pair, sender) in store.mentions {
             engine.mention(pair, sender);
         }
-        out.extend(engine.missing_amendment_requests()?);
+        out.extend(engine.retry_amendment_requests()?);
         Ok((engine, out))
     }
 

@@ -13,7 +13,8 @@ use postfiat_consensus_cobalt::v2::{
     wire::{Message, MessageBody},
 };
 use postfiat_crypto_provider::{SignatureKeyPair, ML_DSA_87_PUBLIC_KEY_BYTES};
-use requests::{Request, Requests};
+use requests::{Reply, Request, Requests};
+pub use requests::{SingleTarget, MAX_OPEN_SINGLES};
 use session::{FrameReader, Session, TAG_BYTES};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
@@ -197,6 +198,8 @@ pub struct ReceivedFrame {
     pub peer_key: Arc<PublicKey>,
     pub frame: Vec<u8>,
     pub requested: bool,
+    pub answered: Option<SingleTarget>,
+    pub portion_complete: bool,
     /// Present only on the last verified frame of a non-final portion.
     pub next_request: Option<Message>,
     delivery: Arc<()>,
@@ -223,6 +226,8 @@ struct Queued {
     wire: Vec<u8>,
     request: Option<Request>,
     not_before: Instant,
+    // Keep replies outstanding until the last byte is written.
+    answer_end: Option<u8>,
 }
 
 type StrangerCharges = BTreeMap<IpAddr, (PeerChargeTracker, Instant)>;
@@ -313,7 +318,7 @@ impl Peer {
             if self.written == frame.len() {
                 self.queued_bytes -= frame.len();
                 if let Some(request) = self.outgoing.pop_front().unwrap().request {
-                    self.requests.sent(request);
+                    self.requests.sent(request, now);
                 }
                 self.written = 0;
                 self.last_write = self.outgoing.front().map(|_| now);
@@ -414,7 +419,7 @@ impl<'a> CobaltV2Transport<'a> {
                     PeerCharge::Requested,
                     now,
                     self.start,
-                    Some((&mut self.stranger_charges, addr.ip())),
+                    Some((&mut self.stranger_charges, addr.ip().to_canonical())),
                 );
                 return false;
             }
@@ -447,6 +452,28 @@ impl<'a> CobaltV2Transport<'a> {
     }
     pub fn peer_id(&self, addr: SocketAddr) -> Option<ValidatorId> {
         self.peers.get(&addr).map(|p| p.id)
+    }
+
+    pub fn open_portion_request(&self, addr: SocketAddr) -> Option<Message> {
+        self.peers.get(&addr)?.requests.open_portion_request()
+    }
+
+    /// Completed replies still waiting to leave the socket. A partially
+    /// queued portion is also present in the node's answer queue.
+    pub fn queued_answers(&self, addr: SocketAddr) -> (usize, bool) {
+        let Some(peer) = self.peers.get(&addr) else {
+            return (0, false);
+        };
+        let mut singles = 0;
+        let mut portion = peer.answering.is_some();
+        for code in peer.outgoing.iter().filter_map(|q| q.answer_end) {
+            if code == 24 {
+                portion = true
+            } else {
+                singles += 1
+            }
+        }
+        (singles, portion)
     }
 
     /// Includes requests queued for writing and those awaiting a reply.
@@ -511,7 +538,7 @@ impl<'a> CobaltV2Transport<'a> {
                     PeerCharge::Requested,
                     now,
                     self.start,
-                    Some((&mut self.stranger_charges, addr.ip())),
+                    Some((&mut self.stranger_charges, addr.ip().to_canonical())),
                 );
             }
         }
@@ -591,7 +618,9 @@ impl<'a> CobaltV2Transport<'a> {
             let member = self.view_members.contains(&id);
             let mut charges = PeerChargeTracker::new(self.config.charges);
             if !member {
-                if let Some(&(previous, seen)) = self.stranger_charges.get(&addr.ip()) {
+                if let Some(&(previous, seen)) =
+                    self.stranger_charges.get(&addr.ip().to_canonical())
+                {
                     if now.duration_since(seen) < STRANGER_MEMORY {
                         charges = previous;
                         let ms = now.duration_since(self.start).as_millis() as u64;
@@ -728,7 +757,7 @@ impl<'a> CobaltV2Transport<'a> {
                 cost,
                 now,
                 self.start,
-                (!member).then_some((&mut self.stranger_charges, addr.ip())),
+                (!member).then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
             ) == ChargeResult::ShouldDrop
             {
                 self.peers.remove(&addr);
@@ -750,6 +779,9 @@ impl<'a> CobaltV2Transport<'a> {
             wire,
             request,
             not_before,
+            answer_end: answer
+                .filter(|_| peer.answering.is_none())
+                .and_then(|a| requests::kind(&a.frame, &self.local.chain)),
         });
         peer.last_write.get_or_insert(now);
         Ok(())
@@ -781,7 +813,10 @@ impl<'a> CobaltV2Transport<'a> {
             event,
             Instant::now(),
             self.start,
-            stranger.then_some((&mut self.stranger_charges, received.addr.ip())),
+            stranger.then_some((
+                &mut self.stranger_charges,
+                received.addr.ip().to_canonical(),
+            )),
         );
         if result == ChargeResult::ShouldDrop {
             self.peers.remove(&received.addr);
@@ -822,7 +857,8 @@ impl<'a> CobaltV2Transport<'a> {
             } else {
                 self.config.idle_timeout
             };
-            if now.duration_since(p.last_read) >= read_limit
+            if p.requests.expired(now, self.config.timeout)
+                || now.duration_since(p.last_read) >= read_limit
                 || p.last_write
                     .is_some_and(|t| now.duration_since(t) >= self.config.timeout)
                 || p.write_once(now).is_err()
@@ -830,64 +866,95 @@ impl<'a> CobaltV2Transport<'a> {
                 disconnected.push(addr);
                 continue;
             }
-            match p.read_once(now, &mut self.scratch) {
-                Ok(Some(frame)) => {
-                    p.received_from_peer = true;
-                    let Ok((requested, next_request)) =
-                        p.requests
-                            .consume(&frame, &self.local, p.id, &p.key, &self.keys)
-                    else {
-                        disconnected.push(addr);
-                        continue;
-                    };
-                    if !requested
-                        && matches!(
-                            requests::kind(&frame, &self.local.chain),
-                            Some(1..=13 | 15 | 16)
-                        )
-                        && engine.is_some_and(|n| {
-                            n.drops_future_gossip(
-                                postfiat_consensus_cobalt::v2::wire::ValidatorId(p.id),
-                                &frame,
-                            )
-                        })
-                    {
-                        continue;
-                    }
-                    let member = self.view_members.contains(&p.id);
-                    let resuming = member && requests::is_portion_resume(&frame, &self.local.chain);
-                    if resuming {
-                        p.member_answers.charge(PeerCharge::Valid, ms);
-                    }
-                    let charge = if requested || resuming {
-                        PeerCharge::Requested
-                    } else {
-                        PeerCharge::Valid
-                    };
-                    if p.meter(
-                        charge,
-                        now,
-                        self.start,
-                        (!member).then_some((&mut self.stranger_charges, addr.ip())),
-                    ) == ChargeResult::ShouldDrop
-                    {
-                        self.charge_drops += 1;
-                        disconnected.push(addr);
-                        continue;
-                    }
-                    received.push(ReceivedFrame {
-                        addr,
-                        peer_id: p.id,
-                        peer_key: p.key.clone(),
-                        frame,
-                        requested,
-                        next_request,
-                        delivery: Arc::new(()),
-                        connection: p.connection.clone(),
-                    });
+            // Drain a bounded burst of small votes when a validator is
+            // consuming them as one atomic batch. Leave headers, requests
+            // and large frames as individual turns for fairness.
+            let mut budget = QUANTUM;
+            for _ in 0..8 {
+                let mut read = p.read_once(now, &mut self.scratch);
+                if engine.is_some() && matches!(read, Ok(None)) && p.incoming.len() == PREFIX {
+                    read = p.read_once(now, &mut self.scratch);
                 }
-                Ok(None) => {}
-                Err(_) => disconnected.push(addr),
+                match read {
+                    Ok(Some(frame)) => {
+                        p.received_from_peer = true;
+                        let Ok(reply) =
+                            p.requests
+                                .consume(&frame, &self.local, p.id, &p.key, &self.keys, now)
+                        else {
+                            disconnected.push(addr);
+                            break;
+                        };
+                        let requested = !matches!(reply, Reply::Other);
+                        let (answered, portion_complete, next_request) = match reply {
+                            Reply::Single(target) => (Some(target), false, None),
+                            Reply::Portion { complete, next } => (None, complete, next.map(|m| *m)),
+                            Reply::Other => (None, false, None),
+                        };
+                        if !requested
+                            && matches!(
+                                requests::kind(&frame, &self.local.chain),
+                                Some(1..=13 | 15 | 16)
+                            )
+                            && engine.is_some_and(|n| {
+                                n.drops_future_gossip(
+                                    postfiat_consensus_cobalt::v2::wire::ValidatorId(p.id),
+                                    &frame,
+                                )
+                            })
+                        {
+                            continue;
+                        }
+                        let member = self.view_members.contains(&p.id);
+                        let resuming =
+                            member && requests::is_portion_resume(&frame, &self.local.chain);
+                        if resuming {
+                            p.member_answers.charge(PeerCharge::Valid, ms);
+                        }
+                        let charge = if requested || resuming {
+                            PeerCharge::Requested
+                        } else {
+                            PeerCharge::Valid
+                        };
+                        if p.meter(
+                            charge,
+                            now,
+                            self.start,
+                            (!member)
+                                .then_some((&mut self.stranger_charges, addr.ip().to_canonical())),
+                        ) == ChargeResult::ShouldDrop
+                        {
+                            self.charge_drops += 1;
+                            disconnected.push(addr);
+                            break;
+                        }
+                        budget = budget.saturating_sub(frame.len());
+                        let drain = engine.is_some()
+                            && !portion_complete
+                            && budget > 0
+                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13));
+                        received.push(ReceivedFrame {
+                            addr,
+                            peer_id: p.id,
+                            peer_key: p.key.clone(),
+                            frame,
+                            requested,
+                            answered,
+                            portion_complete,
+                            next_request,
+                            delivery: Arc::new(()),
+                            connection: p.connection.clone(),
+                        });
+                        if !drain {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        disconnected.push(addr);
+                        break;
+                    }
+                }
             }
         }
         for addr in disconnected {

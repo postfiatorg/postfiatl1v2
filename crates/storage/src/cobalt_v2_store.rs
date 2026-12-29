@@ -304,9 +304,30 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
 
 impl CobaltV2DiskStore {
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::lock(root.into(), false)
+    }
+
+    /// Reserve a never-used directory atomically, even across concurrent starts.
+    pub fn create_new(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
+        if root.join(SNAPSHOT).try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Self::lock(root, true)
+    }
+
+    pub fn open_existing(root: impl Into<PathBuf>) -> io::Result<Self> {
+        let root = root.into();
+        if !root.join(SNAPSHOT).try_exists()? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Self::lock(root, false)
+    }
+
+    fn lock(root: PathBuf, fresh: bool) -> io::Result<Self> {
         ensure_directory(&root)?;
         let lock = File::options()
+            .create_new(fresh)
             .create(true)
             .truncate(false)
             .write(true)
@@ -319,7 +340,9 @@ impl CobaltV2DiskStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        store.load_existing()?;
+        if store.load_existing()?.is_some() && fresh {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         Ok(store)
     }
 

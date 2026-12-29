@@ -240,6 +240,8 @@ fn slow_maximum_frame_resets_both_timers_and_stalled_partial_read_expires() {
     let mut a = server(0, TransportConfig::default());
     let mut b = server(1, TransportConfig::default());
     let (remote, other) = connect(&mut a, &mut b);
+    // This test isolates write progress from the request deadline.
+    answer_confirmation(&mut a, &mut b, other);
     let data = frame(&vec![0xa5; COBALT_V2_MAX_FRAME_BYTES]);
     a.try_send(remote, &data).unwrap();
     assert_eq!(
@@ -1486,4 +1488,72 @@ fn discarded_future_gossip_does_not_spend_the_connection_budget() {
         received.iter().any(|e| e.frame == boundary)
     });
     assert_eq!(b.peers[&other].charges.score, 2000);
+}
+
+fn answer_confirmation(
+    a: &mut CobaltV2Transport<'_>,
+    b: &mut CobaltV2Transport<'_>,
+    other: SocketAddr,
+) {
+    let response = message(
+        1,
+        0,
+        MessageBody::Key(Box::new(key(0).public_key.as_slice().try_into().unwrap())),
+    )
+    .encode(None)
+    .unwrap();
+    b.try_send(other, &response).unwrap();
+    until(|| {
+        b.poll().unwrap();
+        a.poll().unwrap().iter().any(|e| e.requested)
+    });
+}
+
+#[test]
+fn unanswered_requests_expire_even_with_unrelated_traffic() {
+    for body in [
+        MessageBody::GetView(Id(id(0))),
+        MessageBody::GetAmendment(Digest([3; 48])),
+        MessageBody::GetKey(Id(id(2))),
+        get_messages(0).body,
+    ] {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let (remote, other) = connect(&mut a, &mut b);
+        answer_confirmation(&mut a, &mut b, other);
+        let frame = message(0, 0, body).encode(Some(key(0))).unwrap();
+        a.try_send(remote, &frame).unwrap();
+        let sent = Instant::now();
+        a.poll_at(sent).unwrap();
+        until(|| b.poll().unwrap().iter().any(|e| e.frame == frame));
+        b.try_send(other, &vote(1, 1)).unwrap();
+        let early = sent + Duration::from_millis(9_999);
+        until(|| {
+            b.poll().unwrap();
+            !a.poll_at(early).unwrap().is_empty()
+        });
+        assert_eq!(a.peer_id(remote), Some(id(1)));
+        a.poll_at(sent + Duration::from_secs(10)).unwrap();
+        assert_eq!(a.peer_id(remote), None);
+    }
+}
+
+#[test]
+fn mapped_ipv4_and_ipv4_share_a_single_stranger_budget_for_sixty_seconds() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    let (_, addr) = connect(&mut a, &mut b);
+    let alias = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), addr.port());
+    assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    // Present the connected stranger as a dual-stack listener would see it.
+    let peer = b.peers.remove(&addr).unwrap();
+    b.peers.insert(alias, peer);
+    b.disconnect(alias);
+    assert_eq!(b.stranger_charges.len(), 1);
+    let (score, seen) = b.stranger_charges[&addr.ip()];
+    assert!(score.score > 0);
+    b.poll_at(seen + Duration::from_secs(59)).unwrap();
+    assert!(b.stranger_charges.contains_key(&addr.ip()));
+    b.poll_at(seen + Duration::from_secs(60)).unwrap();
+    assert!(b.stranger_charges.is_empty());
 }

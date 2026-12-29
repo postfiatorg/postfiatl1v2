@@ -9,16 +9,22 @@ use std::time::{Duration, Instant};
 
 use postfiat_consensus_cobalt::v2::{
     binary::CoinDecision,
-    slots::{GenesisConfig, Outbound, SlotsEngine, StoredState, ValueCoins, CHECK_INTERVAL_MS},
+    slots::{
+        GenesisConfig, Outbound, SlotsEngine, StoredState, ValueCoins, DEFAULT_MAX_CLOCK_JUMP_MS,
+        MAX_CHECKS_PER_BATCH,
+    },
+    sync::DEFAULT_GET_MESSAGES_PORTION_BYTES,
     value::ValueCoinDecision,
+    view::{view_change_report, ViewLinkImpact},
     wire::{
-        Amendment, CheckCoinKey, Digest, DontHaveRequest, Error, Message, MessageBody, PublicKey,
-        SignedTrustView, TrustView, ValidatorId, Value,
+        Amendment, CheckCoinKey, Digest, Error, PublicKey, SignedTrustView, TrustView, ValidatorId,
+        Value,
     },
 };
 use postfiat_crypto_provider::{sha3_256_bytes, SignatureKeyPair, ML_DSA_87_SIGNATURE_BYTES};
 use postfiat_network::cobalt_v2::{
-    ChargeResult, CobaltV2Transport, PeerCharge, ReceivedFrame, TransportConfig,
+    ChargeResult, CobaltV2Transport, PeerCharge, ReceivedFrame, SingleTarget, TransportConfig,
+    MAX_OPEN_SINGLES,
 };
 use postfiat_storage::cobalt_v2_store::{CobaltV2DiskStore, CobaltV2Snapshot, Value as DiskValue};
 use serde::{Deserialize, Serialize};
@@ -235,7 +241,14 @@ pub fn decode_snapshot(
     })
 }
 
+pub const NEVER_RESTORE_OLD_STORE_WARNING: &str =
+    "Never restore an older Cobalt store or backup under the same validator ID.";
+pub const MAX_IN_FLIGHT_TEXTS: usize = 8;
+
 pub struct NodeConfig {
+    pub initial_now_ms: Option<u64>,
+    pub max_clock_jump_ms: u64,
+    pub portion_max_bytes: usize,
     pub bind: SocketAddr,
     pub transport: TransportConfig,
     pub sync_interval: Duration,
@@ -247,6 +260,9 @@ pub struct NodeConfig {
 impl NodeConfig {
     pub fn new(bind: SocketAddr, view: TrustView, genesis: GenesisConfig) -> Self {
         Self {
+            initial_now_ms: None,
+            max_clock_jump_ms: DEFAULT_MAX_CLOCK_JUMP_MS,
+            portion_max_bytes: DEFAULT_GET_MESSAGES_PORTION_BYTES,
             bind,
             view,
             genesis,
@@ -269,17 +285,26 @@ pub struct Traffic {
     pub charge_drops: u64,
     pub disconnects: u64,
     pub backpressure: u64,
+    pub resumed_portions: u64,
+    pub continued_portions: u64,
+    pub peak_text_fetches: usize,
 }
 
 pub type CommitHook<'a> = Box<dyn FnMut(&CobaltV2Snapshot, &[Outbound]) + 'a>;
 
 struct Peer {
     id: ValidatorId,
-    // Retry a blocked GET-MESSAGES (initial or continuation) before
-    // any periodic request can start a fresh exchange.
-    resume: Option<Vec<u8>>,
+    // Requests still owed, and completed attempts (including DONT-HAVE)
+    // to skip until the next retry interval.
+    open: BTreeSet<SingleTarget>,
+    answered: BTreeSet<SingleTarget>,
     // Keep the authenticated request with each reply until it is queued.
     answers: VecDeque<(ReceivedFrame, VecDeque<Outbound>)>,
+}
+
+struct PendingViewChange {
+    proposed: TrustView,
+    frontier: BTreeSet<ValidatorId>,
 }
 
 pub struct CobaltV2Node<'a> {
@@ -291,38 +316,76 @@ pub struct CobaltV2Node<'a> {
     key_count: usize,
     check: CheckCoinKey<'a>,
     chain: Vec<u8>,
-    first_time: u64,
+    max_clock_jump_ms: u64,
+    confirmed_clock_until: u64,
+    pending_tick_target: Option<u64>,
+    portion_max_bytes: usize,
+    pending_view: Option<PendingViewChange>,
+    interrupted_portions: BTreeMap<ValidatorId, Vec<u8>>,
     interval: Duration,
     last_sync: Instant,
     halted: bool,
     // Only frames already authenticated and stored are safe to skip.
     stored: BTreeSet<[u8; 32]>,
     missing_keys: BTreeSet<ValidatorId>,
-    missing_texts: BTreeMap<Digest, Vec<u8>>,
+    in_flight_texts: BTreeMap<Digest, SocketAddr>,
+    last_text: Option<Digest>,
     traffic: Traffic,
     /// Called synchronously after directory fsync, before any batch dispatch.
     pub after_commit_before_send: Option<CommitHook<'a>>,
 }
 
 impl<'a> CobaltV2Node<'a> {
-    pub fn open(
+    /// Only for a new identity. Never roll back a previously used signing log.
+    pub fn create_new(
         data_dir: impl Into<PathBuf>,
         config: NodeConfig,
         signer: &'a SignatureKeyPair,
         check: CheckCoinKey<'a>,
     ) -> io::Result<Self> {
+        Self::start(data_dir.into(), config, signer, check, true)
+    }
+
+    pub fn open_existing(
+        data_dir: impl Into<PathBuf>,
+        config: NodeConfig,
+        signer: &'a SignatureKeyPair,
+        check: CheckCoinKey<'a>,
+    ) -> io::Result<Self> {
+        Self::start(data_dir.into(), config, signer, check, false)
+    }
+
+    fn start(
+        data_dir: PathBuf,
+        config: NodeConfig,
+        signer: &'a SignatureKeyPair,
+        check: CheckCoinKey<'a>,
+        fresh: bool,
+    ) -> io::Result<Self> {
         if config.sync_interval.is_zero() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let data_dir = data_dir.into();
-        // The store creates its persistent lock file on first open. It
-        // survives snapshot loss, including after a clean shutdown.
-        let existing = data_dir.join("cobalt-v2.lock").try_exists()?;
-        let store = CobaltV2DiskStore::open(data_dir)?;
         let chain = config.view.chain.encode();
-        let first_time = config.genesis.first_time;
-        let (engine, sends) = if let Some(snapshot) = store.load_existing()? {
+        let (store, mut engine, sends, loaded_keys) = if fresh {
+            let engine = SlotsEngine::new(
+                config.view,
+                signer,
+                &config.known_keys,
+                config.genesis,
+                check,
+            )
+            .map_err(invalid)?;
+            (
+                CobaltV2DiskStore::create_new(data_dir)?,
+                engine,
+                Vec::new(),
+                0,
+            )
+        } else {
+            let store = CobaltV2DiskStore::open_existing(data_dir)?;
+            let snapshot = store.load_existing()?.ok_or(io::ErrorKind::NotFound)?;
             let state = decode_snapshot(snapshot, check).map_err(invalid)?;
+            let loaded_keys = state.known_keys.len();
             if state
                 .views
                 .first()
@@ -330,45 +393,37 @@ impl<'a> CobaltV2Node<'a> {
             {
                 return Err(invalid(Error::InvalidView));
             }
-            SlotsEngine::from_stored_state(
+            let (engine, sends) = SlotsEngine::from_stored_state(
                 config.genesis,
                 signer,
                 &config.known_keys,
                 &state,
                 check,
             )
-            .map_err(invalid)?
-        } else if existing {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "missing Cobalt v2 snapshot for existing validator",
-            ));
-        } else {
-            (
-                SlotsEngine::new(
-                    config.view,
-                    signer,
-                    &config.known_keys,
-                    config.genesis,
-                    check,
-                )
-                .map_err(invalid)?,
-                Vec::new(),
-            )
+            .map_err(invalid)?;
+            (store, engine, sends, loaded_keys)
         };
+        if let Some(now) = config.initial_now_ms {
+            engine.advance_time(now);
+        }
         let transport = CobaltV2Transport::bind(
             config.bind,
             config.transport,
             chain.clone(),
             signer,
-            engine.view_for_slot(u64::MAX).trusted_list(),
+            engine.active_view_members(),
         )?;
         let mut node = Self {
             engine,
             store,
             check,
             chain,
-            first_time,
+            max_clock_jump_ms: config.max_clock_jump_ms,
+            confirmed_clock_until: 0,
+            pending_tick_target: None,
+            pending_view: None,
+            portion_max_bytes: config.portion_max_bytes,
+            interrupted_portions: BTreeMap::new(),
             transport,
             peers: BTreeMap::new(),
             signer,
@@ -378,13 +433,29 @@ impl<'a> CobaltV2Node<'a> {
             halted: false,
             stored: BTreeSet::new(),
             missing_keys: BTreeSet::new(),
-            missing_texts: BTreeMap::new(),
+            in_flight_texts: BTreeMap::new(),
+            last_text: None,
             traffic: Traffic::default(),
             after_commit_before_send: None,
         };
-        // Recovered broadcasts are now in the log served on connection.
-        // Directed fetches also need to survive until peers are attached.
-        node.commit(sends, 0, None)?;
+        if fresh || !sends.is_empty() || node.engine.known_keys().len() != loaded_keys {
+            node.commit(sends, 0)?;
+        } else {
+            let keys = node.engine.known_keys();
+            node.transport
+                .set_known_keys(keys.values().map(Box::as_ref))?;
+            node.key_count = keys.len();
+            node.stored.extend(
+                node.engine
+                    .stored_messages()
+                    .iter()
+                    .map(|b| sha3_256_bytes(b)),
+            );
+            node.fill_text_window()?;
+        }
+        if fresh {
+            eprintln!("{NEVER_RESTORE_OLD_STORE_WARNING}");
+        }
         Ok(node)
     }
 
@@ -397,8 +468,8 @@ impl<'a> CobaltV2Node<'a> {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.transport.local_addr()
     }
-    pub fn peers(&self) -> impl Iterator<Item = (SocketAddr, Option<ValidatorId>)> + '_ {
-        self.peers.iter().map(|(&addr, p)| (addr, Some(p.id)))
+    pub fn peers(&self) -> impl Iterator<Item = (SocketAddr, ValidatorId)> + '_ {
+        self.peers.iter().map(|(&addr, p)| (addr, p.id))
     }
 
     fn running(&self) -> io::Result<()> {
@@ -413,17 +484,17 @@ impl<'a> CobaltV2Node<'a> {
         apply: impl FnOnce(&mut SlotsEngine<'a>) -> Result<Vec<Outbound>, Error>,
     ) -> io::Result<()> {
         self.running()?;
-        let start = self.engine.stored_messages().len();
+        // Operator changes and coin decisions can be durable even without a
+        // broadcast. Keep this comparison off the poll and tick hot paths.
+        let before = self.engine.stored_state();
         let sends = apply(&mut self.engine).map_err(invalid)?;
-        self.commit(sends, start, None)
+        if sends.is_empty() && before == self.engine.stored_state() {
+            return Ok(());
+        }
+        self.commit(sends, before.stored_frames.len())
     }
 
-    fn commit(
-        &mut self,
-        sends: Vec<Outbound>,
-        start: usize,
-        source: Option<SocketAddr>,
-    ) -> io::Result<()> {
+    fn commit(&mut self, sends: Vec<Outbound>, start: usize) -> io::Result<()> {
         self.halted = true;
         let snapshot = encode_snapshot(self.engine.stored_state()).map_err(invalid)?;
         self.store.commit(&snapshot)?;
@@ -437,13 +508,20 @@ impl<'a> CobaltV2Node<'a> {
             hook(&snapshot, &sends);
         }
         self.halted = false;
+        // Continuations have priority over newly generated agreement traffic.
+        for addr in self.peers.keys().copied().collect::<Vec<_>>() {
+            self.send_cursor(addr)?;
+        }
         self.stored
             .extend(snapshot.frames[start..].iter().map(|b| sha3_256_bytes(b)));
-        self.missing_texts
-            .retain(|d, _| self.engine.amendment(*d).is_none());
+        // The engine's directed outputs are text hints. Only the fetch
+        // window below may turn them into requests on a live connection.
         for send in sends {
-            self.dispatch(send, source)?;
+            if send.recipient.is_none() {
+                self.broadcast(&send.frame)?;
+            }
         }
+        self.fill_text_window()?;
         Ok(())
     }
 
@@ -460,7 +538,46 @@ impl<'a> CobaltV2Node<'a> {
         })
     }
     pub fn tick(&mut self, now_ms: u64) -> io::Result<()> {
-        self.change(|e| e.tick(now_ms))
+        self.running()?;
+        if self
+            .engine
+            .last_own_check_time()
+            .is_some_and(|last| now_ms > last.saturating_add(self.max_clock_jump_ms))
+            && now_ms > self.confirmed_clock_until
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "clock jump exceeds limit; operator confirmation required",
+            ));
+        }
+        let start = self.engine.stored_messages().len();
+        let sends = self.tick_step(now_ms)?;
+        if sends.is_empty() {
+            return Ok(());
+        }
+        self.commit(sends, start)
+    }
+
+    fn tick_step(&mut self, now_ms: u64) -> io::Result<Vec<Outbound>> {
+        let target = self.pending_tick_target.unwrap_or(0).max(now_ms);
+        let (sends, more) = self
+            .engine
+            .tick_batch(target, MAX_CHECKS_PER_BATCH)
+            .map_err(invalid)?;
+        self.pending_tick_target = more.then_some(target);
+        Ok(sends)
+    }
+
+    pub fn advance_time(&mut self, now_ms: u64) -> io::Result<()> {
+        self.running()?;
+        self.engine.advance_time(now_ms);
+        Ok(())
+    }
+
+    pub fn confirm_clock_jump(&mut self, now_ms: u64) -> io::Result<()> {
+        self.running()?;
+        self.confirmed_clock_until = self.confirmed_clock_until.max(now_ms);
+        Ok(())
     }
     pub fn deliver_binary_coin(
         &mut self,
@@ -474,14 +591,85 @@ impl<'a> CobaltV2Node<'a> {
     pub fn deliver_value_coin(&mut self, slot: u64, round: u32, coin: [u8; 48]) -> io::Result<()> {
         self.change(|e| e.deliver_value_coin(slot, round, coin))
     }
+    pub fn prepare_view_change(&mut self, proposed: TrustView) -> io::Result<()> {
+        self.running()?;
+        let current = self.engine.view_for_slot(u64::MAX);
+        if proposed.chain != current.chain
+            || proposed.owner != current.owner
+            || proposed.number <= current.number
+            || proposed.first_slot <= current.first_slot
+            || proposed.first_slot <= self.engine.lowest_unratified_slot()
+        {
+            return Err(invalid(Error::InvalidView));
+        }
+        let frontier = &current.trusted_list() | &proposed.trusted_list();
+        self.pending_view = Some(PendingViewChange { proposed, frontier });
+        self.expand_frontier();
+        self.discover()
+    }
+
+    fn expand_frontier(&mut self) {
+        let Some(change) = &mut self.pending_view else {
+            return;
+        };
+        let mut todo = change.frontier.clone();
+        while let Some(id) = todo.pop_first() {
+            if let Some(v) = self.engine.signed_views().get(&id) {
+                for member in v.view().trusted_list() {
+                    if change.frontier.insert(member) {
+                        todo.insert(member);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn view_change_report(&self) -> io::Result<Option<Vec<ViewLinkImpact>>> {
+        self.running()?;
+        let Some(change) = &self.pending_view else {
+            return Ok(None);
+        };
+        let views: Vec<_> = self
+            .engine
+            .signed_views()
+            .values()
+            .map(|v| v.view().clone())
+            .collect();
+        view_change_report(
+            self.engine.view_for_slot(u64::MAX),
+            &change.proposed,
+            &views,
+        )
+        .map(Some)
+        .map_err(invalid)
+    }
+
+    pub fn confirm_view_change(&mut self) -> io::Result<()> {
+        let proposed = self
+            .pending_view
+            .as_ref()
+            .ok_or_else(|| invalid(Error::InvalidView))?
+            .proposed
+            .clone();
+        self.install_view(proposed)
+    }
+
     pub fn install_view(&mut self, view: TrustView) -> io::Result<()> {
         self.running()?;
-        let members = view.trusted_list();
         let sends = self.engine.install_view(view).map_err(invalid)?;
-        self.transport.set_view_members(members);
-        self.retain_connected();
-        self.replace_log(sends)
+        self.pending_view = None;
+        self.refresh_members();
+        self.replace_log(sends)?;
+        self.discover()
     }
+
+    fn refresh_members(&mut self) {
+        self.transport
+            .set_view_members(self.engine.active_view_members());
+        self.retain_connected();
+        self.missing_keys.extend(self.engine.missing_view_keys());
+    }
+
     pub fn mark_block_final(
         &mut self,
         z: u64,
@@ -490,11 +678,18 @@ impl<'a> CobaltV2Node<'a> {
         self.change(|e| {
             e.mark_block_final(z, listed)?;
             Ok(Vec::new())
-        })
+        })?;
+        self.refresh_members();
+        Ok(())
     }
     pub fn prune_finalized(&mut self) -> io::Result<()> {
         self.running()?;
+        let before = self.engine.stored_state();
         self.engine.prune_finalized().map_err(invalid)?;
+        self.refresh_members();
+        if self.engine.stored_state() == before {
+            return Ok(());
+        }
         self.replace_log(Vec::new())
     }
 
@@ -502,7 +697,19 @@ impl<'a> CobaltV2Node<'a> {
         self.stored.clear();
         // Already promised portions must finish even across pruning or
         // view changes. Their signed frames are owned by the answer queue.
-        self.commit(sends, 0, None)
+        self.commit(sends, 0)
+    }
+
+    pub fn disconnect(&mut self, addr: SocketAddr) {
+        self.transport.disconnect(addr);
+        self.retain_connected();
+    }
+
+    pub fn open_portion_request(
+        &self,
+        addr: SocketAddr,
+    ) -> Option<postfiat_consensus_cobalt::v2::wire::Message> {
+        self.transport.open_portion_request(addr)
     }
 
     pub fn connect(&mut self, addr: SocketAddr, id: Option<ValidatorId>) -> io::Result<()> {
@@ -522,52 +729,165 @@ impl<'a> CobaltV2Node<'a> {
         self.traffic.disconnects += (before - self.peers.len()) as u64;
     }
 
+    // A cursor belongs to a validator, not its last socket. Install the
+    // next cursor before trying to write it, including under backpressure.
     fn sync(&mut self, peers: &[SocketAddr]) -> io::Result<()> {
         if peers.is_empty() {
             return Ok(());
         }
-        // Every newly authenticated socket needs its own requests, even
-        // when another peer already owes us a key for the same view.
-        for id in self.engine.missing_view_keys() {
-            if self.missing_keys.len() >= 256 {
-                break;
-            }
-            self.missing_keys.insert(id);
-        }
-        for &id in &self.missing_keys {
-            let get = self.engine.get_key_request(id).map_err(invalid)?;
-            for &addr in peers {
-                enqueue(
-                    &mut self.transport,
-                    &mut self.traffic,
-                    addr,
-                    &get,
-                    self.chain.len(),
-                )?;
-            }
-        }
-        // The engine omits forwarded senders until their keys arrive.
-        let frame = self.engine.get_messages_request().map_err(invalid)?;
+        self.missing_keys.extend(self.engine.missing_view_keys());
+        let mut fresh = None;
         for &addr in peers {
-            if self.peers[&addr].resume.is_some() || self.transport.has_open_portion(addr) {
+            if self.transport.has_open_portion(addr) {
                 continue;
             }
-            if !self.queue(addr, &frame)? {
-                // A small queue may already be full of GET-KEY requests.
-                self.peers.get_mut(&addr).unwrap().resume = Some(frame.clone());
+            let id = self.peers[&addr].id;
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.interrupted_portions.entry(id)
+            {
+                if fresh.is_none() {
+                    fresh = Some(self.engine.get_messages_request().map_err(invalid)?);
+                }
+                entry.insert(fresh.as_ref().unwrap().clone());
+            } else {
+                self.traffic.resumed_portions += 1;
             }
-            for frame in self.missing_texts.values() {
-                if !enqueue(
-                    &mut self.transport,
-                    &mut self.traffic,
-                    addr,
-                    frame,
-                    self.chain.len(),
-                )? {
+            self.send_cursor(addr)?;
+        }
+        Ok(())
+    }
+
+    fn send_cursor(&mut self, addr: SocketAddr) -> io::Result<()> {
+        if self.transport.has_open_portion(addr) {
+            return Ok(());
+        }
+        if let Some(frame) = self.interrupted_portions.get(&self.peers[&addr].id) {
+            enqueue(
+                &mut self.transport,
+                &mut self.traffic,
+                addr,
+                frame,
+                self.chain.len(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn single(&mut self, addr: SocketAddr, target: SingleTarget) -> io::Result<bool> {
+        let peer = &self.peers[&addr];
+        if peer.open.len() >= MAX_OPEN_SINGLES
+            || peer.open.contains(&target)
+            || peer.answered.contains(&target)
+        {
+            return Ok(false);
+        }
+        let frame = match target {
+            SingleTarget::Key(id) => self.engine.get_key_request(ValidatorId(id)),
+            SingleTarget::View(id) => self.engine.get_view_request(ValidatorId(id)),
+            SingleTarget::Amendment(d) => self.engine.get_amendment_request(Digest(d)),
+        }
+        .map_err(invalid)?;
+        if !self.queue(addr, &frame)? {
+            return Ok(false);
+        }
+        self.peers.get_mut(&addr).unwrap().open.insert(target);
+        Ok(true)
+    }
+
+    fn discover(&mut self) -> io::Result<()> {
+        if self.peers.is_empty() {
+            return Ok(());
+        }
+        let mut targets = BTreeSet::new();
+        if let Some(change) = &self.pending_view {
+            for &id in &change.frontier {
+                if !self.engine.known_keys().contains_key(&id) {
+                    targets.insert(SingleTarget::Key(id.0));
+                } else if id != change.proposed.owner {
+                    targets.insert(SingleTarget::View(id.0));
+                }
+            }
+        }
+        targets.extend(self.missing_keys.iter().map(|id| SingleTarget::Key(id.0)));
+        if targets.is_empty() {
+            return Ok(());
+        }
+        for addr in self.peers.keys().copied().collect::<Vec<_>>() {
+            let signer = self.peers[&addr].id;
+            if self.pending_view.is_some() && !self.engine.known_keys().contains_key(&signer) {
+                // Even a relay outside both lists must first supply a
+                // directory key for its outer VIEW signature.
+                self.single(addr, SingleTarget::Key(signer.0))?;
+            }
+            for &target in &targets {
+                let peer = &self.peers[&addr];
+                if peer.open.len() >= MAX_OPEN_SINGLES {
+                    break;
+                }
+                if peer.open.contains(&target) || peer.answered.contains(&target) {
+                    continue;
+                }
+                // We need the envelope signer's key as well as the owner key.
+                if matches!(target, SingleTarget::View(_))
+                    && !self.engine.known_keys().contains_key(&peer.id)
+                {
+                    continue;
+                }
+                if !self.single(addr, target)? {
                     break;
                 }
             }
         }
+        Ok(())
+    }
+
+    fn fill_text_window(&mut self) -> io::Result<()> {
+        let needed = self.engine.missing_amendment_requests();
+        self.in_flight_texts
+            .retain(|d, addr| needed.contains_key(d) && self.peers.contains_key(addr));
+        for peer in self.peers.values_mut() {
+            peer.answered.retain(|target| !matches!(target, SingleTarget::Amendment(d) if !needed.contains_key(&Digest(*d))));
+        }
+        if needed.is_empty() || self.peers.is_empty() {
+            return Ok(());
+        }
+        // Rotate past unanswered texts so an unavailable prefix cannot
+        // starve the rest of the queue. Prefer direct mentioners to relays.
+        let after = self.last_text;
+        for (&digest, sources) in needed
+            .iter()
+            .filter(|(d, _)| Some(**d) > after)
+            .chain(needed.iter().filter(|(d, _)| Some(**d) <= after))
+        {
+            if self.in_flight_texts.len() == MAX_IN_FLIGHT_TEXTS {
+                break;
+            }
+            if self.in_flight_texts.contains_key(&digest) {
+                continue;
+            }
+            let target = SingleTarget::Amendment(digest.0);
+            let mut candidates: Vec<_> = self
+                .peers
+                .iter()
+                .filter(|(_, p)| {
+                    self.engine.known_keys().contains_key(&p.id)
+                        && self.engine.trusts_in_any_view(p.id)
+                })
+                .map(|(&addr, p)| (!sources.contains(&p.id), addr))
+                .collect();
+            candidates.sort();
+            for (_, addr) in candidates {
+                if self.single(addr, target)? {
+                    self.in_flight_texts.insert(digest, addr);
+                    self.last_text = Some(digest);
+                    break;
+                }
+            }
+        }
+        self.traffic.peak_text_fetches = self
+            .traffic
+            .peak_text_fetches
+            .max(self.in_flight_texts.len());
         Ok(())
     }
 
@@ -594,43 +914,8 @@ impl<'a> CobaltV2Node<'a> {
         Ok(())
     }
 
-    // Agreement broadcasts are also recoverable through GET-MESSAGES. A
-    // forwarded vote's signer need not be the TCP neighbor that relayed it.
-    fn dispatch(&mut self, send: Outbound, source: Option<SocketAddr>) -> io::Result<()> {
-        let Some(id) = send.recipient else {
-            return self.broadcast(&send.frame);
-        };
-        // Directed output from the state machine (outside sync replies)
-        // is GET-AMENDMENT. Retain the signed request until the text arrives.
-        let owner = self.engine.view_for_slot(1).owner;
-        let key = self.engine.known_keys()[&owner].as_slice();
-        let MessageBody::GetAmendment(digest) = Message::decode(&send.frame, Some(key), self.check)
-            .map_err(invalid)?
-            .body
-        else {
-            return Err(invalid(Error::InconsistentLog));
-        };
-        if self
-            .missing_texts
-            .insert(digest, send.frame.clone())
-            .is_some()
-        {
-            return Ok(());
-        }
-        let direct = self
-            .peers
-            .iter()
-            .find_map(|(&addr, p)| (p.id == id).then_some(addr));
-        if let Some(addr) = direct.or(source) {
-            self.queue(addr, &send.frame)?;
-        } else {
-            self.broadcast(&send.frame)?;
-        }
-        Ok(())
-    }
-
-    /// Service all live connections once. Retries use monotonic time,
-    /// independent of a fast, stopped or rewound CHECK clock.
+    /// Service peers between batches of skipped CHECKs. No locally generated
+    /// vote or answer can leave this cycle until the entire batch is durable.
     pub fn poll(&mut self) -> io::Result<()> {
         self.running()?;
         let incoming = self.transport.poll_for(&self.engine)?;
@@ -640,40 +925,57 @@ impl<'a> CobaltV2Node<'a> {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.peers.entry(addr) {
                 entry.insert(Peer {
                     id: ValidatorId(self.transport.peer_id(addr).unwrap()),
-                    resume: None,
+                    open: BTreeSet::new(),
+                    answered: BTreeSet::new(),
                     answers: VecDeque::new(),
                 });
                 new.push(addr);
             }
         }
-        // The dialer's first protected frame confirms the listener's session.
+        // Both sides must send the interrupted or fresh cursor first.
         self.sync(&new)?;
+        let mut dirty = false;
+        let mut pending_sends = Vec::new();
         for received in incoming {
-            if self.peers.contains_key(&received.addr) {
+            if !self.peers.contains_key(&received.addr) {
+                continue;
+            }
+            let id = ValidatorId(received.peer_id);
+            if received.portion_complete {
                 if let Some(next) = &received.next_request {
                     let frame = next.encode(Some(self.signer)).map_err(invalid)?;
-                    if !self.queue(received.addr, &frame)? {
-                        self.peers.get_mut(&received.addr).unwrap().resume = Some(frame);
-                    }
+                    self.interrupted_portions.insert(id, frame);
+                    self.traffic.continued_portions += 1;
+                } else {
+                    self.interrupted_portions.remove(&id);
                 }
-                self.receive(received)?;
             }
+            if let Some(target) = received.answered {
+                let p = self.peers.get_mut(&received.addr).unwrap();
+                p.open.remove(&target);
+                p.answered.insert(target);
+                if let SingleTarget::Amendment(d) = target {
+                    self.in_flight_texts.remove(&Digest(d));
+                }
+            }
+            dirty |= self.receive(received, &mut pending_sends)?;
+            // A later local error must not expose an uncommitted prefix.
+            self.halted = dirty || !pending_sends.is_empty();
+        }
+        // receive already indexed each new frame for same-batch duplicates.
+        let start = self.engine.stored_messages().len();
+        if let Some(target) = self.pending_tick_target {
+            pending_sends.extend(self.tick_step(target)?);
         }
         self.retain_connected();
-        for (&addr, peer) in &mut self.peers {
-            if let Some(frame) = &peer.resume {
-                if enqueue(
-                    &mut self.transport,
-                    &mut self.traffic,
-                    addr,
-                    frame,
-                    self.chain.len(),
-                )? {
-                    peer.resume = None;
-                }
+        if dirty || !pending_sends.is_empty() {
+            self.commit(pending_sends, start)?;
+        } else {
+            for addr in self.peers.keys().copied().collect::<Vec<_>>() {
+                self.send_cursor(addr)?;
             }
-            // Admit the header and its entire ordered answer as space allows.
-            // On WouldBlock leave the first unsent frame at the front.
+        }
+        for peer in self.peers.values_mut() {
             while let Some((request, page)) = peer.answers.front_mut() {
                 if !send_answer(
                     &mut self.transport,
@@ -693,6 +995,9 @@ impl<'a> CobaltV2Node<'a> {
         self.retain_connected();
         if self.last_sync.elapsed() >= self.interval {
             self.last_sync = Instant::now();
+            for peer in self.peers.values_mut() {
+                peer.answered.clear();
+            }
             let retry: Vec<_> = self
                 .peers
                 .keys()
@@ -701,6 +1006,8 @@ impl<'a> CobaltV2Node<'a> {
                 .collect();
             self.sync(&retry)?;
         }
+        self.fill_text_window()?;
+        self.discover()?;
         self.traffic.charge_drops = self.transport.charge_drops();
         Ok(())
     }
@@ -721,192 +1028,139 @@ impl<'a> CobaltV2Node<'a> {
 
     // The transport already metered this frame, including the exemption
     // for requested answers. Count ignored mail without a second charge.
-    fn ignored(&mut self) -> io::Result<()> {
+    fn ignored(&mut self) -> io::Result<bool> {
         self.traffic.unsolicited += 1;
-        Ok(())
+        Ok(false)
     }
 
-    fn request_key(&mut self, id: ValidatorId) -> io::Result<()> {
-        if self.missing_keys.len() >= 256 || !self.missing_keys.insert(id) {
-            return Ok(());
-        }
-        let frame = self.engine.get_key_request(id).map_err(invalid)?;
-        self.broadcast(&frame)
-    }
-
-    fn receive(&mut self, received: ReceivedFrame) -> io::Result<()> {
-        use MessageBody::*;
+    fn receive(&mut self, received: ReceivedFrame, sends: &mut Vec<Outbound>) -> io::Result<bool> {
         let addr = received.addr;
         let frame = &received.frame;
-        // The public wire decoder needs a key first. Peek only to select
-        // keys, never to bind a socket to an unauthenticated sender.
         let Some(header) = frame
             .get(4..)
             .and_then(|b| b.strip_prefix(self.chain.as_slice()))
             .filter(|h| h.len() >= 41)
         else {
-            return self.charge(&received, PeerCharge::Malformed);
+            self.charge(&received, PeerCharge::Malformed)?;
+            return Ok(false);
         };
         let sender = ValidatorId(header[..32].try_into().unwrap());
+        let slot = u64::from_be_bytes(header[32..40].try_into().unwrap());
         let code = header[40];
         if matches!(code, 20..=27) && sender.0 != received.peer_id {
-            return self.charge(&received, PeerCharge::Malformed);
+            self.charge(&received, PeerCharge::Malformed)?;
+            return Ok(false);
         }
         if code == 31 {
-            // OpenPortion already verified and consumed the signed header.
             *self.traffic.received.entry(code).or_default() += 1;
-            return Ok(());
+            return Ok(false);
         }
         if matches!(code, 20 | 22 | 24 | 26) {
             let pending = &self.peers[&addr].answers;
-            // Keep one portion and a bounded number of single replies.
-            if pending.len() >= 64
-                || (code == 24
-                    && pending
-                        .iter()
-                        .any(|(r, _)| kind(&r.frame, self.chain.len()) == 24))
+            let (queued, draining) = self.transport.queued_answers(addr);
+            let portions = pending
+                .iter()
+                .filter(|(r, _)| kind(&r.frame, self.chain.len()) == 24)
+                .count();
+            if (code == 24 && (draining || portions != 0))
+                || (code != 24 && queued + pending.len() - portions >= MAX_OPEN_SINGLES)
             {
-                return Ok(());
+                self.transport.disconnect(addr);
+                return Ok(false);
             }
-            // Only requests may use the ephemeral handshake key. Never
-            // add it to the validator directory or use it for votes.
-            let answers = match self.engine.receive_authenticated_request(
+            match self.engine.receive_request_with_limit(
                 frame,
-                ValidatorId(received.peer_id),
+                sender,
                 &received.peer_key,
+                self.portion_max_bytes,
             ) {
-                Ok(out) => out,
-                Err(Error::Signature(_)) => {
-                    return self.charge(&received, PeerCharge::BadSignature)
+                Ok(out) if !out.is_empty() => {
+                    *self.traffic.received.entry(code).or_default() += 1;
+                    self.peers
+                        .get_mut(&addr)
+                        .unwrap()
+                        .answers
+                        .push_back((received, out.into()));
                 }
-                Err(_) => return self.charge(&received, PeerCharge::Malformed),
-            };
-            *self.traffic.received.entry(code).or_default() += 1;
-            if !answers.is_empty() {
-                self.peers
-                    .get_mut(&addr)
-                    .unwrap()
-                    .answers
-                    .push_back((received, answers.into()));
+                result => {
+                    let event = if matches!(result, Err(Error::Signature(_))) {
+                        PeerCharge::BadSignature
+                    } else {
+                        PeerCharge::Malformed
+                    };
+                    self.charge(&received, event)?;
+                    self.transport.disconnect(addr);
+                }
             }
-            return Ok(());
+            return Ok(false);
         }
-        let signed = code != 27;
+
+        // Peek only for cheap rejection and key selection. The engine is
+        // the authoritative parser and signature verifier for agreement.
         if matches!(code, 1..=13 | 23) && self.stored.contains(&sha3_256_bytes(frame)) {
-            return self.charge(&received, PeerCharge::Duplicate);
+            self.charge(&received, PeerCharge::Duplicate)?;
+            return Ok(false);
+        }
+        if self.engine.is_pruned(slot) && !matches!(code, 5 | 8 | 12) {
+            return self.ignored();
         }
         let keys = self.engine.known_keys();
-        let key = keys.get(&sender).map(|pk| pk.as_slice());
-        let owner = if code == 21 {
-            // Remove the envelope signature before reading the signed view.
-            let Some(view) = header
-                .get(41..header.len().saturating_sub(ML_DSA_87_SIGNATURE_BYTES))
-                .and_then(|bytes| unsigned_view(bytes).ok())
-            else {
-                return self.charge(&received, PeerCharge::Malformed);
-            };
-            view.owner
-        } else {
-            sender
-        };
-        let owner_key = keys.get(&owner).map(|pk| pk.as_slice());
-        let msg = match Message::decode_with_view_key(frame, key, owner_key, self.check) {
-            Ok(m) => m,
-            Err(Error::WrongSigner) if key.is_none() => {
-                let slot = u64::from_be_bytes(header[32..40].try_into().unwrap());
-                let slot = if slot == 0 {
-                    self.engine.lowest_unratified_slot()
-                } else {
-                    slot
-                };
-                if !self.engine.view_for_slot(slot).trusts(sender)
-                    && !self.engine.view_for_slot(u64::MAX).trusts(sender)
-                {
-                    return self.ignored();
-                }
-                return self.request_key(sender);
+        if code != 27 && !keys.contains_key(&sender) {
+            if self.engine.trusts_in_any_view(sender) {
+                self.missing_keys.insert(sender);
             }
-            Err(Error::WrongSigner) if owner_key.is_none() => return self.request_key(owner),
-            Err(Error::Signature(_)) if signed => {
-                return self.charge(&received, PeerCharge::BadSignature)
-            }
-            Err(_) => return self.charge(&received, PeerCharge::Malformed),
-        };
-        *self.traffic.received.entry(code).or_default() += 1;
-        let invalid_time = |t: u64| t < self.first_time || !t.is_multiple_of(CHECK_INTERVAL_MS);
-        match &msg.body {
-            Check { time, .. } | Accept { time, .. } if invalid_time(*time) => {
-                return self.charge(&received, PeerCharge::Malformed)
-            }
-            ValueInit { value, .. } | ValueElect { value, .. } | ValueFinish { value, .. }
-                if invalid_time(value.time) =>
-            {
-                return self.charge(&received, PeerCharge::Malformed)
-            }
-            ValueCont { values, .. } if values.iter().any(|v| invalid_time(v.time)) => {
-                return self.charge(&received, PeerCharge::Malformed)
-            }
-            Key(pk) => {
-                let id = ValidatorId::from_public_key(pk.as_ref()).map_err(invalid)?;
-                if keys.contains_key(&id) {
-                    return self.charge(&received, PeerCharge::Duplicate);
-                }
-                if !self.missing_keys.contains(&id) {
-                    return self.ignored();
-                }
-            }
-            Amendment(a)
-                if !self
-                    .missing_texts
-                    .contains_key(&a.digest().map_err(invalid)?) =>
-            {
-                return self.ignored()
-            }
-            DontHave(request) => {
-                let expected = match request {
-                    DontHaveRequest::GetKey(id) => self.missing_keys.contains(id),
-                    DontHaveRequest::GetAmendment(d) => self.missing_texts.contains_key(d),
-                    DontHaveRequest::GetMessages { .. } => true,
-                    DontHaveRequest::GetView(_) => false,
-                };
-                if !expected {
-                    return self.ignored();
-                }
-            }
-            View(v)
-                if self
-                    .engine
-                    .signed_views()
-                    .get(&v.view().owner)
-                    .is_some_and(|old| old.view().number >= v.view().number) =>
-            {
-                return self.charge(&received, PeerCharge::Duplicate)
-            }
-            _ => {}
+            return self.ignored();
         }
+        let mut prior_view = None;
+        if let Some(SingleTarget::View(id)) = received.answered {
+            let owner = ValidatorId(id);
+            if code == 21 && !keys.contains_key(&owner) {
+                self.missing_keys.insert(owner);
+                return Ok(false);
+            }
+            prior_view = self
+                .engine
+                .signed_views()
+                .get(&owner)
+                .map(|s| s.view().number);
+        }
+        let key_count = keys.len();
         let start = self.engine.stored_messages().len();
         let out = match self.engine.receive(frame) {
             Ok(out) => out,
             Err(Error::WrongAmendment | Error::ConflictingInput | Error::ConflictingProposal) => {
-                return self.ignored()
+                return self.ignored();
             }
-            Err(Error::Signature(_)) => return self.charge(&received, PeerCharge::BadSignature),
-            Err(_) => return self.charge(&received, PeerCharge::Malformed),
+            Err(err) => {
+                let event = if matches!(err, Error::Signature(_)) {
+                    PeerCharge::BadSignature
+                } else {
+                    PeerCharge::Malformed
+                };
+                self.charge(&received, event)?;
+                return Ok(false);
+            }
         };
-        match msg.body {
-            DontHave(_) => Ok(()),
-            Key(pk) => {
-                let id = ValidatorId::from_public_key(pk.as_ref()).map_err(invalid)?;
-                if !self.engine.known_keys().contains_key(&id) {
-                    return self.ignored();
-                }
-                self.missing_keys.remove(&id);
-                self.commit(out, start, Some(addr))
-            }
-            View(_) => self.commit(out, start, Some(addr)),
-            _ if start == self.engine.stored_messages().len() && out.is_empty() => self.ignored(),
-            _ => self.commit(out, start, Some(addr)),
+        *self.traffic.received.entry(code).or_default() += 1;
+        let keys_changed = self.engine.known_keys().len() != key_count;
+        if keys_changed {
+            self.missing_keys
+                .retain(|id| !self.engine.known_keys().contains_key(id));
         }
+        let view_changed = matches!(received.answered, Some(SingleTarget::View(id))
+            if code == 21 && self.engine.signed_views().get(&ValidatorId(id)).map(|s| s.view().number) != prior_view);
+        if view_changed {
+            self.expand_frontier();
+        }
+        let added = &self.engine.stored_messages()[start..];
+        let dirty = !added.is_empty() || keys_changed || view_changed;
+        if !dirty && out.is_empty() && code != 25 {
+            self.traffic.unsolicited += 1;
+        }
+        // Include newly authenticated frames in duplicate checks in this batch.
+        self.stored.extend(added.iter().map(|f| sha3_256_bytes(f)));
+        sends.extend(out);
+        Ok(dirty)
     }
 }
 
@@ -980,9 +1234,14 @@ pub enum Control {
     Propose(Vec<u8>),
     OperatorYes(Vec<u8>),
     OperatorWithdrawYes(Vec<u8>),
+    AdvanceTime(u64),
+    ConfirmClockJump(u64),
     Tick(u64),
     BinaryCoin(u64, u32, u32, bool),
     ValueCoin(u64, u32, Vec<u8>),
+    PrepareViewChange(Vec<u8>),
+    ViewChangeReport,
+    ConfirmViewChange,
     InstallView(Vec<u8>),
     /// Final Z and each listed (slot, amendment digest, time).
     MarkBlockFinal(u64, Vec<(u64, Vec<u8>, u64)>),
@@ -1003,6 +1262,7 @@ pub struct Projection {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
+    pub view_change_report: Option<Vec<ViewLinkImpact>>,
     pub address: SocketAddr,
     pub connections: usize,
     pub known_keys: usize,
@@ -1034,11 +1294,18 @@ impl CobaltV2Node<'_> {
                 self.operator_yes(Amendment::decode(&bytes, self.check).map_err(invalid)?)?
             }
             OperatorWithdrawYes(bytes) => self.operator_withdraw_yes(control_digest(bytes)?)?,
+            AdvanceTime(now) => self.advance_time(now)?,
+            ConfirmClockJump(now) => self.confirm_clock_jump(now)?,
             Tick(now) => self.tick(now)?,
             BinaryCoin(k, q, r, bit) => self.deliver_binary_coin(k, q, r, bit)?,
             ValueCoin(k, r, coin) => {
                 self.deliver_value_coin(k, r, coin.try_into().map_err(|_| invalid(Error::Length))?)?
             }
+            PrepareViewChange(bytes) => {
+                self.prepare_view_change(TrustView::decode(&bytes).map_err(invalid)?)?
+            }
+            ViewChangeReport => {}
+            ConfirmViewChange => self.confirm_view_change()?,
             InstallView(bytes) => self.install_view(TrustView::decode(&bytes).map_err(invalid)?)?,
             MarkBlockFinal(z, entries) => {
                 let listed = entries
@@ -1067,6 +1334,7 @@ impl CobaltV2Node<'_> {
         let state = e.slot_state();
         let open = e.lowest_unratified_slot();
         Ok(Status {
+            view_change_report: self.view_change_report()?,
             address: self.local_addr()?,
             connections: self.peers.len(),
             known_keys: e.known_keys().len(),
@@ -1106,7 +1374,9 @@ impl CobaltV2Node<'_> {
 mod tests {
     use super::*;
     use postfiat_consensus_cobalt::v2::slots::{RuleCatalog, CHECK_INTERVAL_MS as STEP};
-    use postfiat_consensus_cobalt::v2::wire::{AmendmentBody, Chain, CoinKey, EssentialSubset};
+    use postfiat_consensus_cobalt::v2::wire::{
+        AmendmentBody, Chain, CoinKey, EssentialSubset, Message, MessageBody,
+    };
     use postfiat_crypto_provider::{signature, SignatureScheme::MlDsa87};
 
     fn signer(i: u8) -> SignatureKeyPair {
@@ -1183,8 +1453,10 @@ mod tests {
     fn lost_snapshot_cannot_restart_an_existing_validator_as_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let owner = signer(1);
-        let open = || CobaltV2Node::open(dir.path(), config(&owner), &owner, &check);
-        let mut node = open().unwrap();
+        let open = || CobaltV2Node::open_existing(dir.path(), config(&owner), &owner, &check);
+        assert_eq!(open().err().unwrap().kind(), io::ErrorKind::NotFound);
+        let mut node =
+            CobaltV2Node::create_new(dir.path(), config(&owner), &owner, &check).unwrap();
         node.tick(2 * STEP).unwrap();
         drop(node);
         let snapshot = dir.path().join("cobalt-v2.snapshot");
@@ -1208,7 +1480,7 @@ mod tests {
             vec![EssentialSubset::new(vec![missing], 0, 1).unwrap()],
         )
         .unwrap();
-        let mut node = CobaltV2Node::open(dir.path(), cfg, &owner, &check).unwrap();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         // Leave the first peer's GET-KEY unanswered across the next dial.
         for remote in [signer(2), signer(3)] {
             let (mut client, first) = peer(&mut node, &remote);
@@ -1218,9 +1490,9 @@ mod tests {
                     .unwrap()
                     .body
             };
-            assert_eq!(decode(first), MessageBody::GetKey(missing));
+            assert_eq!(decode(second), MessageBody::GetKey(missing));
             assert!(
-                matches!(decode(second), MessageBody::GetMessages { senders, .. } if senders.is_empty())
+                matches!(decode(first), MessageBody::GetMessages { senders, .. } if senders.is_empty())
             );
         }
     }
@@ -1254,7 +1526,7 @@ mod tests {
             pairs: vec![],
         });
         let frame = vote.encode(Some(&remote)).unwrap();
-        let mut node = CobaltV2Node::open(dir.path(), cfg, &owner, &check).unwrap();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         let (mut client, first) = peer(&mut node, &remote);
         let answer = |client: &mut CobaltV2Transport<'_>, request: &ReceivedFrame, count, more| {
             let query = Message::decode(&request.frame, Some(&owner.public_key), &check).unwrap();
@@ -1321,7 +1593,7 @@ mod tests {
         cfg.transport.queue_depth = 1;
         let id = cfg.view.owner;
         let chain = cfg.view.chain.clone();
-        let mut node = CobaltV2Node::open(dir.path(), cfg, &owner, &check).unwrap();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         node.tick(5 * STEP).unwrap();
         let (mut client, first) = peer(&mut node, &remote);
         let sender = ValidatorId::from_public_key(&remote.public_key).unwrap();
@@ -1370,7 +1642,7 @@ mod tests {
         let owner = signer(1);
         let mut cfg = config(&owner);
         cfg.transport.charges.drop_threshold = 0;
-        let mut node = CobaltV2Node::open(dir.path(), cfg, &owner, &check).unwrap();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         let remote = signer(2);
         let (mut stream, request) = peer(&mut node, &remote);
         stream
@@ -1391,7 +1663,8 @@ mod tests {
     fn failed_commit_sends_nothing_and_requires_reload() {
         let owner = signer(1);
         let dir = tempfile::tempdir().unwrap();
-        let mut node = CobaltV2Node::open(dir.path(), config(&owner), &owner, &check).unwrap();
+        let mut node =
+            CobaltV2Node::create_new(dir.path(), config(&owner), &owner, &check).unwrap();
         let remote = signer(2);
         let (mut socket, _) = peer(&mut node, &remote);
         let old = node.store.load().unwrap();
@@ -1409,7 +1682,8 @@ mod tests {
             assert!(socket.poll().unwrap().is_empty());
             assert!(Instant::now() < end);
         }
-        let mut node = CobaltV2Node::open(dir.path(), config(&owner), &owner, &check).unwrap();
+        let mut node =
+            CobaltV2Node::open_existing(dir.path(), config(&owner), &owner, &check).unwrap();
         assert_eq!(node.engine().last_check_t(), None);
         node.tick(2 * STEP).unwrap();
         assert_eq!(node.engine().last_check_t(), Some(2 * STEP));
@@ -1436,7 +1710,7 @@ mod tests {
             cfg
         };
         let dir = tempfile::tempdir().unwrap();
-        let mut node = CobaltV2Node::open(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
         let mut state = node.engine().stored_state();
         let chain = node.engine().view_for_slot(1).chain.clone();
         let sender = node.engine().view_for_slot(1).owner;
@@ -1493,7 +1767,7 @@ mod tests {
             Err(Error::InconsistentLog)
         );
 
-        let node = CobaltV2Node::open(dir.path(), make_cfg(), &owner, &check).unwrap();
+        let node = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
         assert_eq!(node.engine().stored_state(), state);
     }
 
@@ -1501,12 +1775,12 @@ mod tests {
     fn control_persists_withdrawal_and_checks_digests_before_finality() {
         let owner = signer(1);
         let dir = tempfile::tempdir().unwrap();
-        let open = || {
+        let make_cfg = || {
             let mut cfg = config(&owner);
             cfg.genesis.catalog.switches.insert("fee".into(), false);
-            CobaltV2Node::open(dir.path(), cfg, &owner, &check).unwrap()
+            cfg
         };
-        let mut node = open();
+        let mut node = CobaltV2Node::create_new(dir.path(), make_cfg(), &owner, &check).unwrap();
         let a = Amendment {
             chain: node.engine().view_for_slot(1).chain.clone(),
             slot: 1,
@@ -1538,7 +1812,7 @@ mod tests {
             .unwrap();
         drop(node);
 
-        let node = open();
+        let node = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
         let state = node.engine().stored_state();
         assert!(state.operator_yeses.is_empty());
         assert!(!node.engine().supports(&a));
@@ -1585,8 +1859,10 @@ mod tests {
     fn immediate_and_periodic_sync_on_both_ends_without_clock_ticks() {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (signer(1), signer(2));
-        let mut left = CobaltV2Node::open(dir.path().join("a"), config(&a), &a, &check).unwrap();
-        let mut right = CobaltV2Node::open(dir.path().join("b"), config(&b), &b, &check).unwrap();
+        let mut left =
+            CobaltV2Node::create_new(dir.path().join("a"), config(&a), &a, &check).unwrap();
+        let mut right =
+            CobaltV2Node::create_new(dir.path().join("b"), config(&b), &b, &check).unwrap();
         assert_eq!(left.interval, Duration::from_secs(10));
         left.connect(right.local_addr().unwrap(), None).unwrap();
         let end = Instant::now() + Duration::from_secs(5);
@@ -1633,7 +1909,7 @@ mod tests {
         )
         .unwrap();
         let chain = cfg.view.chain.clone();
-        let mut node = CobaltV2Node::open(dir.path(), cfg, &owner, &check).unwrap();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         let (mut socket, request) = peer(&mut node, &remote);
         let old = node.store.load().unwrap();
         let mut wrong = chain.clone();
@@ -1689,5 +1965,557 @@ mod tests {
         }
         assert_eq!(node.traffic.malformed, 2);
         assert_eq!(node.store.load().unwrap(), old);
+    }
+    fn id(key: &SignatureKeyPair) -> ValidatorId {
+        ValidatorId::from_public_key(&key.public_key).unwrap()
+    }
+
+    fn remote_config(owner: &SignatureKeyPair, remote: &SignatureKeyPair) -> NodeConfig {
+        let mut cfg = config(owner);
+        cfg.known_keys
+            .push(remote.public_key.as_slice().try_into().unwrap());
+        cfg.view = TrustView::new(
+            cfg.view.chain,
+            id(owner),
+            1,
+            1,
+            vec![EssentialSubset::new(vec![id(remote)], 0, 1).unwrap()],
+        )
+        .unwrap();
+        cfg
+    }
+
+    fn message(key: &SignatureKeyPair, slot: u64, body: MessageBody) -> Message {
+        Message {
+            chain: Chain::new("node", [1; 48], 2).unwrap(),
+            sender: id(key),
+            slot,
+            body,
+        }
+    }
+
+    fn encoded(key: &SignatureKeyPair, slot: u64, body: MessageBody) -> Vec<u8> {
+        message(key, slot, body).encode(Some(key)).unwrap()
+    }
+
+    fn drive_until(mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !f() {
+            assert!(Instant::now() < end);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn first_start_refuses_either_store_file_and_existing_requires_snapshot() {
+        let owner = signer(1);
+        for name in ["cobalt-v2.snapshot", "cobalt-v2.lock"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), b"existing").unwrap();
+            let err = CobaltV2Node::create_new(dir.path(), config(&owner), &owner, &check)
+                .err()
+                .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"existing");
+        }
+    }
+
+    #[test]
+    fn clock_confirmation_is_bounded_and_poll_drains_sixty_four_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = signer(1);
+        let mut node =
+            CobaltV2Node::create_new(dir.path(), config(&owner), &owner, &check).unwrap();
+        node.tick(2 * STEP).unwrap();
+        let jump = 3 * STEP + DEFAULT_MAX_CLOCK_JUMP_MS;
+        assert_eq!(
+            node.tick(jump).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(node.store.load().unwrap().frames.len(), 1);
+        node.control(Control::ConfirmClockJump(jump)).unwrap();
+        assert!(node.tick(jump + 1).is_err());
+        node.tick(jump).unwrap();
+        assert_eq!(node.engine.last_own_check_time(), Some(66 * STEP));
+        node.poll().unwrap();
+        assert_eq!(node.store.load().unwrap().frames.len(), 129);
+        assert_eq!(node.pending_tick_target, Some(jump));
+        // Finality can cover the rest of the gap without signing 5,000 checks.
+        node.mark_block_final(jump - STEP, []).unwrap();
+        node.poll().unwrap();
+        assert_eq!(node.engine.last_own_check_time(), Some(jump));
+        assert_eq!(node.pending_tick_target, None);
+        node.prune_finalized().unwrap();
+        assert_eq!(node.engine.last_own_check_time(), Some(jump));
+    }
+
+    #[test]
+    fn supplied_time_admits_checks_before_tick_and_poll_commits_only_one_batch() {
+        use std::{cell::Cell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, a, b) = (signer(1), signer(2), signer(4));
+        for fresh in [true, false] {
+            let mut cfg = remote_config(&owner, &a);
+            cfg.known_keys
+                .push(b.public_key.as_slice().try_into().unwrap());
+            let mut ids = vec![id(&a), id(&b)];
+            ids.sort();
+            cfg.view = TrustView::new(
+                cfg.view.chain,
+                id(&owner),
+                1,
+                1,
+                vec![EssentialSubset::new(ids, 0, 2).unwrap()],
+            )
+            .unwrap();
+            let time = if fresh { 100 * STEP } else { 300 * STEP };
+            cfg.initial_now_ms = Some(time);
+            let mut node = if fresh {
+                CobaltV2Node::create_new(dir.path(), cfg, &owner, &check)
+            } else {
+                CobaltV2Node::open_existing(dir.path(), cfg, &owner, &check)
+            }
+            .unwrap();
+            let (mut left, l) = peer(&mut node, &a);
+            let (mut right, r) = peer(&mut node, &b);
+            let commits = Rc::new(Cell::new(0));
+            let count = commits.clone();
+            node.after_commit_before_send = Some(Box::new(move |_, _| count.set(count.get() + 1)));
+            for (client, addr, key) in [(&mut left, l.addr, &a), (&mut right, r.addr, &b)] {
+                let frame = encoded(
+                    key,
+                    0,
+                    MessageBody::Check {
+                        time,
+                        pairs: vec![],
+                    },
+                );
+                client.try_send(addr, &frame).unwrap();
+                client.poll().unwrap();
+            }
+            let before = node.engine.stored_messages().len();
+            drive_until(|| {
+                node.poll().unwrap();
+                node.engine.stored_messages().len() == before + 2
+            });
+            assert_eq!(commits.get(), 1);
+            assert_eq!(node.engine.last_own_check_time(), None);
+            node.control(Control::AdvanceTime(time + 100 * STEP))
+                .unwrap();
+            left.try_send(
+                l.addr,
+                &encoded(
+                    &a,
+                    0,
+                    MessageBody::Check {
+                        time: time + 100 * STEP + STEP,
+                        pairs: vec![],
+                    },
+                ),
+            )
+            .unwrap();
+            drive_until(|| {
+                left.poll().unwrap();
+                node.poll().unwrap();
+                node.engine.stored_messages().len() == before + 3
+            });
+            assert_eq!(commits.get(), 2);
+            node.tick(STEP).unwrap();
+            node.poll().unwrap();
+            assert_eq!(commits.get(), 2);
+        }
+    }
+
+    #[test]
+    fn slot_mark_is_repeated_byte_for_byte_before_keys_on_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, remote) = (signer(1), signer(2));
+        let mut node =
+            CobaltV2Node::create_new(dir.path(), remote_config(&owner, &remote), &owner, &check)
+                .unwrap();
+        let (mut client, first) = peer(&mut node, &remote);
+        let vote = message(
+            &remote,
+            1,
+            MessageBody::BinaryFinish {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+        );
+        let header = |req: &ReceivedFrame| {
+            let m = Message::decode(&req.frame, Some(&owner.public_key), &check).unwrap();
+            encoded(
+                &remote,
+                0,
+                MessageBody::Portion {
+                    request_digest: m.digest().unwrap(),
+                    count: 1,
+                    more: 1,
+                },
+            )
+        };
+        client.try_send_answer(&first, &header(&first)).unwrap();
+        client
+            .try_send_answer(&first, &vote.encode(Some(&remote)).unwrap())
+            .unwrap();
+        let second = next_request(&mut node, &mut client);
+        assert!(
+            matches!(Message::decode(&second.frame,Some(&owner.public_key),&check).unwrap().body,
+            MessageBody::GetMessages{start:1,mark,..} if mark==vote.digest().unwrap())
+        );
+        client.try_send_answer(&second, &header(&second)).unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.traffic.received[&31] == 2
+        });
+        drop(client);
+        drive_until(|| {
+            node.poll().unwrap();
+            node.peers.is_empty()
+        });
+        assert_eq!(node.interrupted_portions[&id(&remote)], second.frame);
+        node.missing_keys.insert(ValidatorId([42; 32]));
+        let (_new, request) = peer(&mut node, &remote);
+        assert_eq!(request.frame, second.frame);
+    }
+
+    #[test]
+    fn view_preparation_gets_keys_before_views_follows_links_and_reports_unknown_leaves() {
+        use postfiat_consensus_cobalt::v2::{view::ViewStatus, wire::DontHaveRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, relay, other, leaf) = (signer(1), signer(2), signer(4), signer(5));
+        let cfg = remote_config(&owner, &relay);
+        let chain = cfg.view.chain.clone();
+        let singleton = |id| EssentialSubset::new(vec![id], 0, 1).unwrap();
+        let proposed =
+            TrustView::new(chain.clone(), id(&owner), 2, 2, vec![singleton(id(&other))]).unwrap();
+        let old = cfg.view.subsets()[0].clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let (mut client, _) = peer(&mut node, &relay);
+        node.control(Control::PrepareViewChange(proposed.encode()))
+            .unwrap();
+        assert_eq!(node.engine.view_for_slot(2).number, 1);
+        let mut seen = Vec::new();
+        drive_until(|| {
+            node.poll().unwrap();
+            for request in client.poll().unwrap() {
+                let m = Message::decode(&request.frame, Some(&owner.public_key), &check).unwrap();
+                let reply = match &m.body {
+                    MessageBody::GetKey(who) if *who == id(&other) => {
+                        MessageBody::Key(Box::new(other.public_key.as_slice().try_into().unwrap()))
+                    }
+                    MessageBody::GetKey(who) if *who == id(&leaf) => {
+                        MessageBody::DontHave(DontHaveRequest::GetKey(*who))
+                    }
+                    MessageBody::GetView(who) => {
+                        assert!(node.engine.known_keys().contains_key(who));
+                        let (key, subs) = if *who == id(&relay) {
+                            (&relay, vec![old.clone()])
+                        } else {
+                            assert_eq!(*who, id(&other));
+                            assert!(seen.contains(&MessageBody::GetKey(*who)));
+                            (&other, vec![singleton(id(&other)), singleton(id(&leaf))])
+                        };
+                        MessageBody::View(
+                            TrustView::new(chain.clone(), *who, 1, 1, subs)
+                                .unwrap()
+                                .sign(key)
+                                .unwrap(),
+                        )
+                    }
+                    _ => panic!("unexpected request {:?}", m.body),
+                };
+                seen.push(m.body);
+                client
+                    .try_send_answer(&request, &encoded(&relay, 0, reply))
+                    .unwrap();
+            }
+            node.traffic.received.contains_key(&25)
+        });
+        let report = node
+            .control(Control::ViewChangeReport)
+            .unwrap()
+            .view_change_report
+            .unwrap();
+        assert_eq!(report[0].peer, id(&relay));
+        assert!(report[0].link_lost);
+        assert_eq!(report[0].old_shared[0].liar_limit, 0);
+        assert_eq!(report[0].old_shared[0].fail_limit, 0);
+        assert!(report.iter().any(|p| p.peer == id(&other) && p.new_linked));
+        assert!(report
+            .iter()
+            .any(|p| p.peer == id(&leaf) && p.status == ViewStatus::Unknown));
+        assert!(!seen.contains(&MessageBody::GetView(id(&leaf))));
+        node.control(Control::ConfirmViewChange).unwrap();
+        assert_eq!(node.engine.view_for_slot(2), &proposed);
+        assert!(node.view_change_report().unwrap().is_none());
+    }
+
+    #[test]
+    fn twelve_missing_texts_refill_the_window_and_prune_forgets_losers() {
+        use MessageBody::*;
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, remote) = (signer(1), signer(2));
+        let mut cfg = remote_config(&owner, &remote);
+        cfg.transport.max_strangers = 0;
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        node.install_view(
+            TrustView::new(
+                chain.clone(),
+                id(&owner),
+                2,
+                2,
+                vec![EssentialSubset::new(vec![id(&owner)], 0, 1).unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (mut client, first) = peer(&mut node, &remote);
+        let texts: BTreeMap<_, _> = (0..12)
+            .map(|i| {
+                let a = postfiat_consensus_cobalt::v2::wire::Amendment {
+                    chain: chain.clone(),
+                    slot: 1,
+                    previous: Digest([7; 48]),
+                    body: AmendmentBody::RuleSwitch {
+                        name: format!("flag{i}"),
+                        enabled: true,
+                    },
+                };
+                (a.digest().unwrap(), a)
+            })
+            .collect();
+        let pairs = texts.keys().map(|&d| (1, d)).collect();
+        client
+            .try_send(
+                first.addr,
+                &encoded(
+                    &remote,
+                    0,
+                    Check {
+                        time: 2 * STEP,
+                        pairs,
+                    },
+                ),
+            )
+            .unwrap();
+        let mut seen = BTreeSet::new();
+        drive_until(|| {
+            node.poll().unwrap();
+            assert!(node.in_flight_texts.len() <= 8);
+            for request in client.poll().unwrap() {
+                if let GetAmendment(d) =
+                    Message::decode(&request.frame, Some(&owner.public_key), &check)
+                        .unwrap()
+                        .body
+                {
+                    assert!(seen.insert(d));
+                    client
+                        .try_send_answer(
+                            &request,
+                            &encoded(&remote, 0, Amendment(texts[&d].clone())),
+                        )
+                        .unwrap();
+                }
+            }
+            seen.len() == 12 && node.in_flight_texts.is_empty()
+        });
+        assert_eq!(node.traffic.peak_text_fetches, 8);
+        assert!(texts.keys().all(|d| node.engine.amendment(*d).is_some()));
+        let loser = Digest([55; 48]);
+        let value = Value {
+            amendment_digest: *texts.keys().next().unwrap(),
+            time: 2 * STEP,
+        };
+        for body in [
+            Echo {
+                proposer: id(&remote),
+                amendment_digest: loser,
+            },
+            ValueFinish { round: 0, value },
+            BinaryFinish {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+            Accept {
+                amendment_digest: value.amendment_digest,
+                time: value.time,
+            },
+        ] {
+            client
+                .try_send(first.addr, &encoded(&remote, 1, body))
+                .unwrap();
+        }
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.engine.ratified().contains_key(&1)
+        });
+        assert!(node.in_flight_texts.contains_key(&loser));
+        node.mark_block_final(value.time, [(1, value)]).unwrap();
+        assert!(node.engine.active_view_members().contains(&id(&remote)));
+        assert_eq!(node.peers().count(), 1);
+        node.prune_finalized().unwrap();
+        assert_eq!(node.peers().count(), 0);
+        assert!(node.engine.trusts_in_any_view(id(&remote)));
+        assert!(!node.engine.active_view_members().contains(&id(&remote)));
+        assert!(node.engine.missing_amendment_requests().is_empty());
+        assert!(node.in_flight_texts.is_empty());
+        assert!(node.engine.retry_amendment_requests().unwrap().is_empty());
+    }
+
+    #[test]
+    fn check_from_an_intermediate_view_triggers_key_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, relay, other) = (signer(1), signer(2), signer(4));
+        let cfg = remote_config(&owner, &relay);
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let (mut client, first) = peer(&mut node, &relay);
+        for (slot, who) in [(2, id(&other)), (3, id(&owner))] {
+            node.install_view(
+                TrustView::new(
+                    chain.clone(),
+                    id(&owner),
+                    slot,
+                    slot,
+                    vec![EssentialSubset::new(vec![who], 0, 1).unwrap()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        // Isolate receive-triggered discovery from the installation scan.
+        node.missing_keys.clear();
+        let vote = encoded(
+            &other,
+            0,
+            MessageBody::Check {
+                time: 2 * STEP,
+                pairs: vec![],
+            },
+        );
+        client.try_send(first.addr, &vote).unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.missing_keys.contains(&id(&other))
+        });
+        assert!(!node.engine.known_keys().contains_key(&id(&other)));
+    }
+
+    #[test]
+    fn intermediate_view_keys_beyond_256_are_paced_and_replenished() {
+        use postfiat_consensus_cobalt::v2::wire::DontHaveRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, remote) = (signer(1), signer(2));
+        let cfg = remote_config(&owner, &remote);
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let ids: Vec<_> = (0u32..260)
+            .map(|n| {
+                let mut id = [0; 32];
+                id[..4].copy_from_slice(&n.to_be_bytes());
+                ValidatorId(id)
+            })
+            .collect();
+        node.install_view(
+            TrustView::new(
+                chain.clone(),
+                id(&owner),
+                2,
+                2,
+                vec![EssentialSubset::new(ids.clone(), 1, 259).unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        node.install_view(
+            TrustView::new(
+                chain,
+                id(&owner),
+                3,
+                3,
+                vec![EssentialSubset::new(vec![id(&owner)], 0, 1).unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (mut client, first) = peer(&mut node, &remote);
+        assert_eq!(node.missing_keys.len(), 260);
+        assert_eq!(kind(&first.frame, node.chain.len()), 24);
+        let mut seen = BTreeSet::new();
+        drive_until(|| {
+            node.poll().unwrap();
+            assert!(node.peers.values().next().unwrap().open.len() <= 64);
+            for request in client.poll().unwrap() {
+                let MessageBody::GetKey(who) =
+                    Message::decode(&request.frame, None, &check).unwrap().body
+                else {
+                    panic!()
+                };
+                assert!(seen.insert(who));
+                let answer = MessageBody::DontHave(DontHaveRequest::GetKey(who));
+                client
+                    .try_send_answer(&request, &encoded(&remote, 0, answer))
+                    .unwrap();
+            }
+            seen.len() == ids.len()
+        });
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn answerer_closes_on_single_overflow_or_a_second_undrained_portion() {
+        for single in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (owner, remote) = (signer(1), signer(2));
+            let mut node =
+                CobaltV2Node::create_new(dir.path(), config(&owner), &owner, &check).unwrap();
+            let (mut client, first) = peer(&mut node, &remote);
+            let addr = client.local_addr().unwrap();
+            let get_key = encoded(&remote, 0, MessageBody::GetKey(id(&owner)));
+            let get_messages = encoded(
+                &remote,
+                0,
+                MessageBody::GetMessages {
+                    first_slot: 1,
+                    first_time: 2 * STEP,
+                    senders: vec![],
+                    start: 0,
+                    mark: Digest([0; 48]),
+                },
+            );
+            let limit = if single { 64 } else { 1 };
+            for n in 0..=limit {
+                // Exercise the receiving half independently of the sending
+                // transport's own quota. Substitute the extra signed request
+                // on a genuine delivery, leaving the answer queue undrained.
+                client
+                    .try_send(
+                        first.addr,
+                        if n == limit { &get_messages } else { &get_key },
+                    )
+                    .unwrap();
+                drive_until(|| {
+                    client.poll().unwrap();
+                    let Some(mut delivery) = node.transport.poll().unwrap().pop() else {
+                        return false;
+                    };
+                    delivery.frame = if single {
+                        get_key.clone()
+                    } else {
+                        get_messages.clone()
+                    };
+                    assert!(!node.receive(delivery, &mut Vec::new()).unwrap());
+                    true
+                });
+                assert_eq!(node.transport.peer_id(addr).is_some(), n < limit);
+            }
+        }
     }
 }

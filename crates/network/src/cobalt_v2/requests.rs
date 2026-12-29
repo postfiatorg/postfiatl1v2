@@ -50,8 +50,10 @@ pub(super) fn is_portion_resume(frame: &[u8], chain: &[u8]) -> bool {
         && matches!(body[start], 1 | 2)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SingleTarget {
+pub const MAX_OPEN_SINGLES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SingleTarget {
     View(ValidatorId),
     Amendment([u8; 48]),
     Key(ValidatorId),
@@ -64,15 +66,29 @@ pub(super) enum Request {
 
 #[derive(Default)]
 pub(super) struct Requests {
-    portion: Option<OpenPortion>,
+    portion: Option<(OpenPortion, Instant)>,
     queued: bool,
-    singles: VecDeque<SingleTarget>,
+    singles: VecDeque<(SingleTarget, Instant)>,
     queued_singles: usize,
 }
 
 impl Requests {
     pub fn has_open_portion(&self) -> bool {
         self.queued || self.portion.is_some()
+    }
+
+    pub fn open_portion_request(&self) -> Option<Message> {
+        self.portion.as_ref().map(|(p, _)| p.request().clone())
+    }
+
+    pub fn expired(&self, now: Instant, timeout: Duration) -> bool {
+        self.singles
+            .front()
+            .is_some_and(|(_, sent_at)| now.duration_since(*sent_at) >= timeout)
+            || self
+                .portion
+                .as_ref()
+                .is_some_and(|(_, last)| now.duration_since(*last) >= timeout)
     }
 
     pub fn queue(
@@ -99,7 +115,7 @@ impl Requests {
                 Ok(Some(Request::Messages(Box::new(open))))
             }
             Some(&kind @ (20 | 22 | 26)) => {
-                if self.singles.len() + self.queued_singles >= 64 {
+                if self.singles.len() + self.queued_singles >= MAX_OPEN_SINGLES {
                     return Err(ErrorKind::WouldBlock.into());
                 }
                 let request = Message::decode(
@@ -121,15 +137,15 @@ impl Requests {
         }
     }
 
-    pub fn sent(&mut self, request: Request) {
+    pub fn sent(&mut self, request: Request, now: Instant) {
         match request {
             Request::Messages(open) => {
                 self.queued = false;
-                self.portion = Some(*open);
+                self.portion = Some((*open, now));
             }
             Request::Single(target) => {
                 self.queued_singles -= 1;
-                self.singles.push_back(target);
+                self.singles.push_back((target, now));
             }
         }
     }
@@ -141,10 +157,18 @@ impl Requests {
         peer: ValidatorId,
         peer_key: &PublicKey,
         keys: &BTreeMap<ValidatorId, Box<PublicKey>>,
-    ) -> io::Result<(bool, Option<Message>)> {
+        now: Instant,
+    ) -> io::Result<Reply> {
         let code = kind(frame, &local.chain);
-        if code == Some(31) || self.portion.as_ref().is_some_and(|p| !p.awaiting_header()) {
-            let open = self.portion.as_mut().ok_or(ErrorKind::InvalidData)?;
+        if code == Some(31)
+            || self
+                .portion
+                .as_ref()
+                .is_some_and(|(p, _)| !p.awaiting_header())
+        {
+            let (open, last) = self.portion.as_mut().ok_or(ErrorKind::InvalidData)?;
+            // Only progress on this portion extends its deadline.
+            *last = now;
             // Authenticate the original envelope here. The agreement engine
             // applies its own coin group checks before using a point.
             open.receive(
@@ -161,7 +185,10 @@ impl Requests {
             } else {
                 None
             };
-            return Ok((true, next));
+            return Ok(Reply::Portion {
+                complete: self.portion.is_none(),
+                next: next.map(Box::new),
+            });
         }
         if matches!(code, Some(21 | 23 | 25 | 27)) {
             let header = frame[PREFIX..]
@@ -203,11 +230,20 @@ impl Requests {
             let pos = self
                 .singles
                 .iter()
-                .position(|&t| t == target)
+                .position(|&(t, _)| t == target)
                 .ok_or(ErrorKind::InvalidData)?;
             self.singles.remove(pos);
-            return Ok((true, None));
+            return Ok(Reply::Single(target));
         }
-        Ok((false, None))
+        Ok(Reply::Other)
     }
+}
+
+pub(super) enum Reply {
+    Other,
+    Single(SingleTarget),
+    Portion {
+        complete: bool,
+        next: Option<Box<Message>>,
+    },
 }
