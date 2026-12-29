@@ -11,6 +11,10 @@ const { createClient, encodeFrame, decodeResponse, field, fields } = require('./
 const { create } = require('./rpc-routing');
 const { boundedRead } = require('./admission');
 
+const STATUS_INVALID_INPUT = 1;
+const ERROR_MESSAGE_FIELD = 3;
+const TRANSPORT_DETAIL_BYTES = 1024;
+const TOO_EARLY = 'FastPay v3 transfer admission failed: NotYetValid';
 const raw = v => Buffer.from(v, 'hex');
 function responseBody(ack) {
   const d = ack.domain;
@@ -59,6 +63,7 @@ async function main() {
   const unknownOrderCodes = [];
   const held = [];
   let holdVotes = false;
+  let voteRefusal;
   const nextVote = async () => {
     const until = Date.now() + 2500;
     while (!held.length) {
@@ -85,7 +90,9 @@ async function main() {
         unknownOrderCodes.push(code);
         const invalid = code === 3 && buf.equals(encodeFrame(body.uint(1), code, 'v5', wrongOwner));
         if (!invalid) assert(buf.equals(encodeFrame(body.uint(1), code, 'v5', cert)));
-        result = code === 2 ? field(2, 3) : invalid ? field(2, 1) : field(5, responseBody(acks[5]));
+        result = code === 2 ? field(2, 3) : invalid ? field(2, STATUS_INVALID_INPUT) : field(5, responseBody(acks[5]));
+      } else if (code === 1 && voteRefusal) {
+        result = Buffer.concat([field(2, STATUS_INVALID_INPUT), field(ERROR_MESSAGE_FIELD, voteRefusal)]);
       } else {
         codes.push(code);
         assert(buf.equals(encodeFrame(body.uint(1), code, 'v0', code === 1 ? signed : cert)));
@@ -117,7 +124,9 @@ async function main() {
           schema: 'postfiat-fastpay-recovery-committee-v1', active: true,
           committee: { committee_epoch: 1, quorum: 1, validators: [{ validator_id: 'v0' }] },
         } : votes[1];
-      const response = JSON.stringify({ id: request.id, ok: true, result }) + '\n';
+      const response = JSON.stringify(request.method === 'owned_sign_v3' && voteRefusal
+        ? { id: request.id, ok: false, result: null, error: { code: 'owned_sign_v3_failed', message: voteRefusal } }
+        : { id: request.id, ok: true, result }) + '\n';
       expected.push([Buffer.byteLength(line), Buffer.byteLength(response)]);
       socket.end(response);
     });
@@ -160,6 +169,18 @@ async function main() {
     assert.deepEqual(logged.map(r => [r.upload_bytes, r.download_bytes]), expected);
     assert.deepEqual(logged.map(r => r.code), [1, undefined, 2, 3, 2]);
     assert(logged.every(r => r.lock_id === signed.order.recovery.lock_id && r.exchanges === 1));
+
+    voteRefusal = TOO_EARLY;
+    const early = await send('v0');
+    assert.equal(early.ok, false);
+    assert.equal(early.result, null);
+    assert.deepEqual(early.error, (await send('v1')).error);
+    voteRefusal = 'Cannot open /var/lib/validator';
+    assert.equal((await send('v0')).error.message, 'request failed');
+    const prefix = 'x'.repeat(TRANSPORT_DETAIL_BYTES - 1);
+    voteRefusal = prefix + 'é';
+    assert.equal((await send('v0')).error.message, prefix);
+    voteRefusal = null;
 
     assert(!cert.votes.some(vote => vote.validator_id === 'v5'));
     const refused = await send('v5', wrongOwner);
