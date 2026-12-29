@@ -236,9 +236,7 @@ impl Ballot {
                 proposer,
                 amendment_digest,
             } => (*proposer, *amendment_digest, Action::Ready(sender)),
-            MessageBody::GetAmendment(_) | MessageBody::Amendment(_) => {
-                return Err(Error::InconsistentLog)
-            }
+            _ => return Err(Error::InconsistentLog),
         };
         Ok((
             Self {
@@ -588,6 +586,10 @@ impl<'a> BroadcastEngine<'a> {
             return Err(Error::WrongChain);
         }
         let sender = parsed.message.sender;
+        let kind = parsed.message.body.type_code();
+        if matches!(kind, 10..=13) {
+            return Err(Error::UnsupportedType(kind));
+        }
         let key = self.keys.get(&sender).ok_or(Error::WrongSigner)?;
         parsed.verify(key.as_ref())?;
         Ok(parsed.message)
@@ -665,6 +667,7 @@ impl<'a> BroadcastEngine<'a> {
                 }
                 Ok(out)
             }
+            body => Err(Error::UnsupportedType(body.type_code())),
         }
     }
 }

@@ -1,0 +1,838 @@
+//! COB-8 and Binary.lean. One fixed view per validator. The caller supplies
+//! the coin bit independently at each validator, only after step 5.
+
+use std::collections::{btree_map::Entry, BTreeMap};
+use std::sync::Arc;
+
+use postfiat_crypto_provider::{SignatureKeyPair, SignatureScheme};
+
+pub use super::broadcast::Outbound;
+use super::view::Validators;
+use super::wire::{Error, Message, MessageBody, ParsedFrame, PublicKey, TrustView, ValidatorId};
+
+/// A nonempty set of confirmed bits, with the Appendix A CONF encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BitSet {
+    Zero = 1,
+    One = 2,
+    Both = 3,
+}
+
+impl TryFrom<u8> for BitSet {
+    type Error = Error;
+
+    fn try_from(byte: u8) -> Result<Self, Error> {
+        match byte {
+            1 => Ok(Self::Zero),
+            2 => Ok(Self::One),
+            3 => Ok(Self::Both),
+            _ => Err(Error::InvalidBitSet),
+        }
+    }
+}
+
+impl BitSet {
+    pub fn singleton(bit: bool) -> Self {
+        if bit {
+            Self::One
+        } else {
+            Self::Zero
+        }
+    }
+
+    pub fn contains(self, bit: bool) -> bool {
+        Self::singleton(bit).is_subset_of(self)
+    }
+
+    pub fn is_subset_of(self, other: Self) -> bool {
+        self == other || other.has_both()
+    }
+
+    pub fn single_bit(self) -> Option<bool> {
+        match self {
+            Self::Zero => Some(false),
+            Self::One => Some(true),
+            Self::Both => None,
+        }
+    }
+
+    pub fn has_both(self) -> bool {
+        self == Self::Both
+    }
+}
+
+/// Authenticated deliveries and local sends within one run. FINISH is
+/// run-wide. Only the wire representation carries its fixed zero round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryMessage {
+    Init { round: u32, bit: bool },
+    Aux { round: u32, bit: bool },
+    Conf { round: u32, set: BitSet },
+    Finish { bit: bool },
+}
+
+use BinaryMessage::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoinDecision {
+    pub round: u32,
+    pub coin: bool,
+    pub est: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Transition {
+    pub changed: bool,
+    pub sent: Vec<BinaryMessage>,
+    pub decision: Option<CoinDecision>,
+}
+
+type Votes<T> = BTreeMap<ValidatorId, T>;
+
+// Ignore a second vote live. In an unordered store, conflicting versions
+// cannot tell us which one counted.
+fn record<T: Eq>(votes: &mut Votes<T>, sender: ValidatorId, vote: T) -> Result<bool, Error> {
+    match votes.entry(sender) {
+        Entry::Vacant(entry) => {
+            entry.insert(vote);
+            Ok(true)
+        }
+        Entry::Occupied(entry) if *entry.get() == vote => Ok(false),
+        Entry::Occupied(_) => Err(Error::InconsistentLog),
+    }
+}
+
+fn senders<T: Copy>(votes: &Votes<T>, matches: impl Fn(T) -> bool) -> Validators {
+    votes
+        .iter()
+        .filter_map(|(&id, &v)| matches(v).then_some(id))
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Round {
+    inits: [Validators; 2],
+    aux: Votes<bool>,
+    conf: Votes<BitSet>,
+    values: Option<BitSet>,
+    // Until entry, the vote tables enforce COB-20 only. Retain arrival
+    // order so the first confirmation still triggers AUX on entry.
+    buffered: Vec<(ValidatorId, BinaryMessage)>,
+}
+
+impl Round {
+    fn record(&mut self, sender: ValidatorId, message: BinaryMessage) -> Result<bool, Error> {
+        match message {
+            Init { bit, .. } => Ok(self.inits[usize::from(bit)].insert(sender)),
+            Aux { bit, .. } => record(&mut self.aux, sender, bit),
+            Conf { set, .. } => record(&mut self.conf, sender, set),
+            Finish { .. } => unreachable!("FINISH belongs to the run"),
+        }
+    }
+
+    fn confirmed(&self, view: &TrustView) -> Option<BitSet> {
+        match self
+            .inits
+            .each_ref()
+            .map(|ids| view.has_strong_support(ids))
+        {
+            [false, false] => None,
+            [true, false] => Some(BitSet::Zero),
+            [false, true] => Some(BitSet::One),
+            [true, true] => Some(BitSet::Both),
+        }
+    }
+
+    fn aux_quorum(&self, view: &TrustView, set: BitSet) -> bool {
+        view.has_strong_support(&senders(&self.aux, |b| set.contains(b)))
+    }
+
+    // Both bits may have been sent, but the second INIT requires a relay
+    // quorum from peers. It cannot replace the initial estimate.
+    fn validate_sends(&self, view: &TrustView, est: bool) -> Result<(), Error> {
+        let me = view.owner;
+        let other = &self.inits[usize::from(!est)];
+        if other.contains(&me) {
+            let mut peers = other.clone();
+            peers.remove(&me);
+            if !self.inits[usize::from(est)].contains(&me) || !view.has_weak_support(&peers) {
+                return Err(Error::InconsistentLog);
+            }
+        }
+        if let Some(&bit) = self.aux.get(&me) {
+            if !self.values.is_some_and(|values| values.contains(bit)) {
+                return Err(Error::InconsistentLog);
+            }
+        }
+        if let Some(&set) = self.conf.get(&me) {
+            if !self.values.is_some_and(|values| set.is_subset_of(values))
+                || !self.aux.get(&me).is_some_and(|&bit| set.contains(bit))
+                || !self.aux_quorum(view, set)
+            {
+                return Err(Error::InconsistentLog);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_coin(
+        &self,
+        view: &TrustView,
+        d: CoinDecision,
+        sent_finish: bool,
+    ) -> Result<(), Error> {
+        let values = self.values.ok_or(Error::InconsistentLog)?;
+        if !values.contains(d.est) || !self.ready(view) {
+            return Err(Error::InconsistentLog);
+        }
+        // A singleton still on disk must also have been a singleton at
+        // step 6. A matching coin required a FINISH in that atomic write
+        // unless the validator had already sent its one FINISH.
+        if values.single_bit() == Some(d.coin) && !sent_finish {
+            return Err(Error::InconsistentLog);
+        }
+        // Late INITs can grow values. If est differs from the coin,
+        // step 5 must have held with just that singleton at the time.
+        if d.est != d.coin && !self.conf_quorum(view, BitSet::singleton(d.est)) {
+            return Err(Error::InconsistentLog);
+        }
+        Ok(())
+    }
+
+    /// Steps 2–4 in dependency order. Each local send counts immediately
+    /// in subsets containing the owner. Step 5 is checked in `Round::ready`.
+    fn evaluate(&mut self, view: &TrustView, round: u32, sent: &mut Vec<BinaryMessage>) {
+        let me = view.owner;
+        for bit in [false, true] {
+            let inits = &mut self.inits[usize::from(bit)];
+            if !inits.contains(&me) && view.has_weak_support(inits) {
+                inits.insert(me);
+                sent.push(Init { round, bit });
+            }
+        }
+        self.values = self.confirmed(view);
+        if let Some(set) = self.values {
+            if let Entry::Vacant(entry) = self.aux.entry(me) {
+                // Live delivery confirms one bit first. On recovery either
+                // bit is legal if both are confirmed and no AUX was stored.
+                let bit = set == BitSet::One;
+                entry.insert(bit);
+                sent.push(Aux { round, bit });
+            }
+            if !self.conf.contains_key(&me) && self.aux_quorum(view, set) {
+                self.conf.insert(me, set);
+                sent.push(Conf { round, set });
+            }
+        }
+    }
+
+    fn ready(&self, view: &TrustView) -> bool {
+        self.values
+            .is_some_and(|values| self.conf_quorum(view, values))
+    }
+
+    fn conf_quorum(&self, view: &TrustView, values: BitSet) -> bool {
+        self.conf
+            .get(&view.owner)
+            .is_some_and(|s| s.is_subset_of(values))
+            && view.has_strong_support(&senders(&self.conf, |s| s.is_subset_of(values)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryRun {
+    view: Arc<TrustView>,
+    input: Option<bool>,
+    current: Option<u32>,
+    rounds: BTreeMap<u32, Round>,
+    finishes: Votes<bool>,
+    decisions: Vec<CoinDecision>,
+    output: Option<bool>,
+}
+
+impl BinaryRun {
+    pub fn new(view: impl Into<Arc<TrustView>>) -> Self {
+        Self {
+            view: view.into(),
+            input: None,
+            current: None,
+            rounds: BTreeMap::new(),
+            finishes: Votes::new(),
+            decisions: Vec::new(),
+            output: None,
+        }
+    }
+
+    pub fn current_round(&self) -> Option<u32> {
+        self.current
+    }
+
+    pub fn values(&self, round: u32) -> Option<BitSet> {
+        self.rounds.get(&round)?.values
+    }
+
+    pub fn decisions(&self) -> &[CoinDecision] {
+        &self.decisions
+    }
+
+    pub fn finish(&self, sender: ValidatorId) -> Option<bool> {
+        self.finishes.get(&sender).copied()
+    }
+
+    pub fn output(&self) -> Option<bool> {
+        self.output
+    }
+
+    pub fn awaiting_coin(&self) -> Option<u32> {
+        self.current
+            .filter(|r| self.output.is_none() && self.rounds[r].ready(&self.view))
+    }
+
+    /// Install all authenticated messages, including our own, before
+    /// evaluating any rule. Only sends missing from the store are returned.
+    pub fn from_stored_messages(
+        view: impl Into<Arc<TrustView>>,
+        messages: &[(ValidatorId, BinaryMessage)],
+        input: Option<bool>,
+        coins: &[CoinDecision],
+    ) -> Result<(Self, Vec<BinaryMessage>), Error> {
+        let mut run = Self::new(view);
+        run.input = input;
+        run.decisions.extend_from_slice(coins);
+        for &(sender, msg) in messages {
+            run.load_message(sender, msg)?;
+        }
+        let sent = run.resume()?;
+        Ok((run, sent))
+    }
+
+    fn load_message(&mut self, sender: ValidatorId, msg: BinaryMessage) -> Result<bool, Error> {
+        let own = sender == self.view.owner;
+        if !own && !self.view.trusts(sender) {
+            return Err(Error::InconsistentLog);
+        }
+        match msg {
+            Finish { bit } => record(&mut self.finishes, sender, bit),
+            Init { round, .. } | Aux { round, .. } | Conf { round, .. } => {
+                let future = self.input.is_none() || round as usize > self.decisions.len();
+                if round == u32::MAX || (own && future) {
+                    return Err(Error::InconsistentLog);
+                }
+                let state = self.rounds.entry(round).or_default();
+                let changed = state.record(sender, msg)?;
+                if changed && future {
+                    state.buffered.push((sender, msg));
+                }
+                Ok(changed)
+            }
+        }
+    }
+
+    fn resume(&mut self) -> Result<Vec<BinaryMessage>, Error> {
+        self.decisions.sort_unstable_by_key(|d| d.round);
+        for (index, d) in self.decisions.iter().enumerate() {
+            if self.input.is_none() || d.round as usize != index || d.round == u32::MAX {
+                return Err(Error::InconsistentLog);
+            }
+        }
+
+        // FINISH is run-wide. A stored coin never triggers step 6 again.
+        let me = self.view.owner;
+        let sent_finish = self.finishes.contains_key(&me);
+        let mut sent = Vec::new();
+        for bit in [false, true] {
+            self.evaluate_finish(bit, false, &mut sent);
+            if self.output.is_some() {
+                break;
+            }
+        }
+        let Some(input) = self.input else {
+            return Ok(sent);
+        };
+        let estimates = std::iter::once(input).chain(self.decisions.iter().map(|d| d.est));
+        for (index, est) in estimates.enumerate() {
+            let round = index as u32;
+            let decision = self.decisions.get(index);
+            // A terminal coin skips step 7, even in the last legal round.
+            if self.output.is_some() && decision.is_none() && index > 0 {
+                let entered = self
+                    .rounds
+                    .get(&round)
+                    .is_some_and(|s| s.inits.iter().any(|ids| ids.contains(&me)));
+                if !entered {
+                    break;
+                }
+            }
+            if round == u32::MAX {
+                return Err(Error::InconsistentLog);
+            }
+            self.current = Some(round);
+            let state = self.rounds.entry(round).or_default();
+            // Check the votes on disk before any rule can manufacture
+            // a missing local CONF or complete a quorum.
+            state.values = state.confirmed(&self.view);
+            state.validate_sends(&self.view, est)?;
+            if let Some(&d) = decision {
+                state.validate_coin(&self.view, d, sent_finish)?;
+            }
+            if self.output.is_none() {
+                if state.inits[usize::from(est)].insert(me) {
+                    sent.push(Init { round, bit: est });
+                }
+                state.evaluate(&self.view, round, &mut sent);
+            }
+        }
+        Ok(sent)
+    }
+
+    pub fn input(&mut self, bit: bool) -> Result<Transition, Error> {
+        let mut step = Transition::default();
+        if let Some(old) = self.input {
+            return if old == bit {
+                Ok(step)
+            } else {
+                Err(Error::ConflictingInput)
+            };
+        }
+        if self.output.is_some() {
+            return Ok(step);
+        }
+        self.input = Some(bit);
+        step.changed = true;
+        self.enter(0, bit, &mut step.sent);
+        Ok(step)
+    }
+
+    // Steps 1 and 7, COB-6 (3). No future delivery can trigger a rule
+    // until the initial estimate for that round has been sent.
+    fn enter(&mut self, round: u32, est: bool, sent: &mut Vec<BinaryMessage>) {
+        self.current = Some(round);
+        let state = self.rounds.entry(round).or_default();
+        let buffered = std::mem::take(state).buffered;
+        let init = Init { round, bit: est };
+        state.inits[usize::from(est)].insert(self.view.owner);
+        sent.push(init);
+        state.evaluate(&self.view, round, sent);
+        for (sender, msg) in buffered {
+            state
+                .record(sender, msg)
+                .expect("buffer holds only first votes");
+            state.evaluate(&self.view, round, sent);
+        }
+    }
+
+    pub fn receive(
+        &mut self,
+        sender: ValidatorId,
+        msg: BinaryMessage,
+    ) -> Result<Transition, Error> {
+        let mut step = Transition::default();
+        if self.output.is_some() || sender == self.view.owner || !self.view.trusts(sender) {
+            return Ok(step);
+        }
+        match msg {
+            Finish { bit } => {
+                step.changed = record(&mut self.finishes, sender, bit).unwrap_or(false);
+                if step.changed {
+                    self.evaluate_finish(bit, false, &mut step.sent);
+                }
+            }
+            Init { round, .. } | Aux { round, .. } | Conf { round, .. } => {
+                if round == u32::MAX {
+                    return Err(Error::InvalidRound);
+                }
+                let state = self.rounds.entry(round).or_default();
+                step.changed = state.record(sender, msg).unwrap_or(false);
+                if step.changed {
+                    if self.current.is_none_or(|r| round > r) {
+                        state.buffered.push((sender, msg));
+                    } else {
+                        // COB-6 (2) includes rounds whose coin is already recorded.
+                        state.evaluate(&self.view, round, &mut step.sent);
+                    }
+                }
+            }
+        }
+        Ok(step)
+    }
+
+    // Binary.rule finish and output, including a proof with no local input.
+    fn evaluate_finish(&mut self, bit: bool, from_coin: bool, sent: &mut Vec<BinaryMessage>) {
+        let mut support = senders(&self.finishes, |b| b == bit);
+        let me = self.view.owner;
+        if (from_coin || self.view.has_weak_support(&support))
+            && record(&mut self.finishes, me, bit).unwrap_or(false)
+        {
+            sent.push(Finish { bit });
+            support.insert(me);
+        }
+        if self.view.has_strong_support(&support) {
+            self.output = Some(bit);
+        }
+    }
+
+    /// Step 6 uses the values confirmed when the coin arrives.
+    pub fn supply_coin(&mut self, round: u32, coin: bool) -> Result<Transition, Error> {
+        if self.awaiting_coin() != Some(round) {
+            return Err(Error::UnexpectedCoin);
+        }
+        let values = self.values(round).ok_or(Error::UnexpectedCoin)?;
+        let est = values.single_bit().unwrap_or(coin);
+        self.advance(CoinDecision { round, coin, est }, values)
+    }
+
+    fn advance(&mut self, d: CoinDecision, values: BitSet) -> Result<Transition, Error> {
+        self.decisions.push(d);
+        let mut step = Transition {
+            changed: true,
+            decision: Some(d),
+            sent: Vec::new(),
+        };
+        if !values.has_both() && d.est == d.coin {
+            self.evaluate_finish(d.est, true, &mut step.sent);
+        }
+        if self.output.is_none() {
+            if d.round >= u32::MAX - 1 {
+                self.decisions.pop();
+                // Undo only a newly generated FINISH. A prior vote is immutable.
+                if !step.sent.is_empty() {
+                    self.finishes.remove(&self.view.owner);
+                }
+                return Err(Error::InvalidRound);
+            }
+            self.enter(d.round + 1, d.est, &mut step.sent);
+        }
+        Ok(step)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BinaryRunKey {
+    pub slot: u64,
+    pub cob10_round: u32,
+}
+
+impl BinaryMessage {
+    pub fn into_body(self, cob10_round: u32) -> MessageBody {
+        match self {
+            Init { round, bit } => MessageBody::BinaryInit {
+                cob10_round,
+                round,
+                bit,
+            },
+            Aux { round, bit } => MessageBody::BinaryAux {
+                cob10_round,
+                round,
+                bit,
+            },
+            Conf { round, set } => MessageBody::BinaryConf {
+                cob10_round,
+                round,
+                set,
+            },
+            Finish { bit } => MessageBody::BinaryFinish {
+                cob10_round,
+                round: 0,
+                bit,
+            },
+        }
+    }
+
+    pub(super) fn from_body(body: &MessageBody) -> Result<(u32, Self), Error> {
+        match *body {
+            MessageBody::BinaryInit {
+                cob10_round,
+                round,
+                bit,
+            } => Ok((cob10_round, Init { round, bit })),
+            MessageBody::BinaryAux {
+                cob10_round,
+                round,
+                bit,
+            } => Ok((cob10_round, Aux { round, bit })),
+            MessageBody::BinaryConf {
+                cob10_round,
+                round,
+                set,
+            } => Ok((cob10_round, Conf { round, set })),
+            MessageBody::BinaryFinish {
+                cob10_round,
+                round: 0,
+                bit,
+            } => Ok((cob10_round, Finish { bit })),
+            _ => Err(Error::UnsupportedType(body.type_code())),
+        }
+    }
+}
+
+/// Signed COB-8 runs in one fixed view. The caller persists the new
+/// messages, inputs and coin decisions in one transaction before dispatch.
+/// A stored FINISH is the only record of a FINISH sent by step 6.
+pub struct BinaryEngine<'a> {
+    view: Arc<TrustView>,
+    signer: &'a SignatureKeyPair,
+    keys: BTreeMap<ValidatorId, Box<PublicKey>>,
+    runs: BTreeMap<BinaryRunKey, BinaryRun>,
+    stored_messages: Vec<Vec<u8>>,
+    stored_inputs: BTreeMap<BinaryRunKey, bool>,
+    stored_coins: Vec<(BinaryRunKey, CoinDecision)>,
+}
+
+impl<'a> BinaryEngine<'a> {
+    pub fn new(
+        view: impl Into<Arc<TrustView>>,
+        signer: &'a SignatureKeyPair,
+        known_keys: &[PublicKey],
+    ) -> Result<Self, Error> {
+        let view = view.into();
+        if signer.scheme != SignatureScheme::MlDsa87
+            || ValidatorId::from_public_key(&signer.public_key)? != view.owner
+        {
+            return Err(Error::WrongSigner);
+        }
+        if signer.private_key.len() != signer.scheme.private_key_len() {
+            return Err(Error::InvalidKey);
+        }
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            view.owner,
+            Box::new(
+                signer
+                    .public_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::InvalidKey)?,
+            ),
+        );
+        for key in known_keys {
+            keys.insert(ValidatorId::from_public_key(key)?, Box::new(*key));
+        }
+        Ok(Self {
+            view,
+            signer,
+            keys,
+            runs: BTreeMap::new(),
+            stored_messages: Vec::new(),
+            stored_inputs: BTreeMap::new(),
+            stored_coins: Vec::new(),
+        })
+    }
+
+    pub fn run(&self, key: BinaryRunKey) -> Option<&BinaryRun> {
+        self.runs.get(&key)
+    }
+
+    pub fn awaiting_coin(&self, key: BinaryRunKey) -> Option<u32> {
+        self.run(key)?.awaiting_coin()
+    }
+
+    pub fn output(&self, key: BinaryRunKey) -> Option<bool> {
+        self.run(key)?.output()
+    }
+
+    pub fn stored_messages(&self) -> &[Vec<u8>] {
+        &self.stored_messages
+    }
+
+    pub fn stored_inputs(&self) -> &BTreeMap<BinaryRunKey, bool> {
+        &self.stored_inputs
+    }
+
+    pub fn stored_coins(&self) -> &[(BinaryRunKey, CoinDecision)] {
+        &self.stored_coins
+    }
+
+    /// Verify every stored signature, including our own. Keep the first
+    /// frame for each vote verbatim, even if it was signed more than once.
+    pub fn from_stored_messages(
+        view: impl Into<Arc<TrustView>>,
+        signer: &'a SignatureKeyPair,
+        known_keys: &[PublicKey],
+        stored_frames: &[Vec<u8>],
+        stored_inputs: &BTreeMap<BinaryRunKey, bool>,
+        stored_coins: &[(BinaryRunKey, CoinDecision)],
+    ) -> Result<(Self, Vec<Outbound>), Error> {
+        let mut engine = Self::new(view, signer, known_keys)?;
+        for (&key, &bit) in stored_inputs {
+            if key.slot == 0 {
+                return Err(Error::WrongSlot);
+            }
+            let mut run = BinaryRun::new(engine.view.clone());
+            run.input = Some(bit);
+            engine.runs.insert(key, run);
+        }
+        for &(key, d) in stored_coins {
+            let run = engine.runs.get_mut(&key).ok_or(Error::InconsistentLog)?;
+            run.decisions.push(d);
+        }
+        for frame in stored_frames {
+            let parsed = ParsedFrame::parse(frame, &|_| false)?;
+            let sender = parsed.message.sender;
+            if sender != engine.view.owner && !engine.view.trusts(sender) {
+                return Err(Error::InconsistentLog);
+            }
+            let (key, vote) = engine.verify(parsed)?;
+            let run = engine
+                .runs
+                .entry(key)
+                .or_insert_with(|| BinaryRun::new(engine.view.clone()));
+            if run.load_message(sender, vote)? {
+                engine.stored_messages.push(frame.clone());
+            }
+        }
+        engine.stored_inputs.clone_from(stored_inputs);
+        engine.stored_coins.extend_from_slice(stored_coins);
+        let mut due = Vec::new();
+        for (&key, run) in &mut engine.runs {
+            due.extend(run.resume()?.into_iter().map(|msg| (key, msg)));
+        }
+        let mut out = Vec::new();
+        for (key, msg) in due {
+            let send = engine.sign(key, msg)?;
+            engine.stored_messages.push(send.frame.clone());
+            out.push(send);
+        }
+        Ok((engine, out))
+    }
+
+    pub fn input(&mut self, key: BinaryRunKey, bit: bool) -> Result<Vec<Outbound>, Error> {
+        if key.slot == 0 {
+            return Err(Error::WrongSlot);
+        }
+        self.apply(key, None, |run| run.input(bit))
+    }
+
+    pub fn supply_coin(
+        &mut self,
+        key: BinaryRunKey,
+        round: u32,
+        coin: bool,
+    ) -> Result<Vec<Outbound>, Error> {
+        self.apply(key, None, |run| run.supply_coin(round, coin))
+    }
+
+    fn sign(&self, key: BinaryRunKey, msg: BinaryMessage) -> Result<Outbound, Error> {
+        let message = Message {
+            chain: self.view.chain.clone(),
+            sender: self.view.owner,
+            slot: key.slot,
+            body: msg.into_body(key.cob10_round),
+        };
+        Ok(Outbound {
+            recipient: None,
+            frame: message.encode(Some(self.signer))?,
+        })
+    }
+
+    // Stage the transition until all sends have been signed and verified.
+    // A signing failure cannot consume a vote or leave a partial coin write.
+    fn apply(
+        &mut self,
+        key: BinaryRunKey,
+        received: Option<&[u8]>,
+        change: impl FnOnce(&mut BinaryRun) -> Result<Transition, Error>,
+    ) -> Result<Vec<Outbound>, Error> {
+        let mut run = self
+            .runs
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| BinaryRun::new(self.view.clone()));
+        let step = change(&mut run)?;
+        if !step.changed {
+            return Ok(Vec::new());
+        }
+        let out = step
+            .sent
+            .into_iter()
+            .map(|msg| self.sign(key, msg))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(frame) = received {
+            self.stored_messages.push(frame.to_vec());
+        }
+        if let Some(d) = step.decision {
+            self.stored_coins.push((key, d));
+        }
+        if let Some(bit) = run.input {
+            self.stored_inputs.insert(key, bit);
+        }
+        self.stored_messages
+            .extend(out.iter().map(|o| o.frame.clone()));
+        self.runs.insert(key, run);
+        Ok(out)
+    }
+
+    fn verify(&self, parsed: ParsedFrame<'_>) -> Result<(BinaryRunKey, BinaryMessage), Error> {
+        let msg = &parsed.message;
+        if msg.chain != self.view.chain {
+            return Err(Error::WrongChain);
+        }
+        let (cob10_round, vote) = BinaryMessage::from_body(&msg.body)?;
+        let public = self.keys.get(&msg.sender).ok_or(Error::WrongSigner)?;
+        parsed.verify(public.as_ref())?;
+        Ok((
+            BinaryRunKey {
+                slot: msg.slot,
+                cob10_round,
+            },
+            vote,
+        ))
+    }
+
+    pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
+        let parsed = ParsedFrame::parse(frame, &|_| false)?;
+        let sender = parsed.message.sender;
+        if sender == self.view.owner || !self.view.trusts(sender) {
+            return Ok(Vec::new());
+        }
+        let (key, vote) = self.verify(parsed)?;
+        self.apply(key, Some(frame), |run| run.receive(sender, vote))
+    }
+}
+
+// Set up the boundary directly instead of executing four billion rounds.
+#[test]
+fn cob_8_last_round_can_finish_but_cannot_enter_the_reserved_round() {
+    use super::tests::{six, subset, uniform, view};
+
+    let me = six().ids[0];
+    let mut run = BinaryRun::new(view(me, vec![subset(&[me], 0, 1)]));
+    let round = u32::MAX - 1;
+    run.enter(round, true, &mut Vec::new());
+    assert_eq!(run.values(round), Some(BitSet::One));
+    assert_eq!(run.awaiting_coin(), Some(round));
+    let before = run.clone();
+    assert_eq!(run.supply_coin(round, false), Err(Error::InvalidRound));
+    assert_eq!(run, before);
+    let step = run.supply_coin(round, true).unwrap();
+    assert_eq!(step.sent, [Finish { bit: true }]);
+    assert_eq!(run.output(), Some(true));
+    assert_eq!(run.current_round(), Some(round));
+    assert_eq!(
+        run.decisions(),
+        &[CoinDecision {
+            round,
+            coin: true,
+            est: true
+        }]
+    );
+
+    // A new FINISH without strong support must also be rolled back.
+    let mut run = BinaryRun::new(uniform(0));
+    run.enter(round, true, &mut Vec::new());
+    for &peer in &six().ids[1..=4] {
+        for msg in [
+            Init { round, bit: true },
+            Aux { round, bit: true },
+            Conf {
+                round,
+                set: BitSet::One,
+            },
+        ] {
+            run.receive(peer, msg).unwrap();
+        }
+    }
+    let before = run.clone();
+    assert_eq!(run.supply_coin(round, true), Err(Error::InvalidRound));
+    assert_eq!(run, before);
+}
