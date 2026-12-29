@@ -60,9 +60,8 @@ pub enum PrivateActionState {
     Accepted,
     Rejected,
     Unknown,
-    /// Set only by the operator command `private-action-resolve --abandon`
-    /// while the batch is not on chain; a resubmit of the same bytes
-    /// supersedes it with a fresh record.
+    /// An unincluded reservation released by the service or operator.
+    /// A resubmission can supersede it with a fresh record.
     Abandoned,
 }
 
@@ -304,7 +303,7 @@ fn pending(state: PrivateActionState) -> bool {
 
 pub(super) const MAX_PENDING_BYTES_PER_PEER: usize = PRIVATE_ACTION_MAX_JSON_BYTES;
 pub(super) const MAX_PENDING_BYTES: usize = 8 * PRIVATE_ACTION_MAX_JSON_BYTES;
-const PQ_QUEUE_LIFETIME_BLOCKS: u64 = 64;
+const QUEUE_LIFETIME_BLOCKS: u64 = 64;
 
 /// The append-only, fsync'd admission log. The last line for an intent is its
 /// current record.
@@ -524,7 +523,7 @@ impl PrivateActionAdmissionStore {
                 return Ok(Some(existing));
             }
         }
-        // The same bytes after an operator abandonment reserve again under the same
+        // The same bytes after abandonment reserve again under the same
         // intent; the indexes keep pointing at that intent and the abandoned
         // record stays in the log.
         let supersedes_abandoned = self.get(&request.intent_id).is_some_and(|existing| {
@@ -1314,8 +1313,8 @@ pub fn private_action_receipt(
     drop(store);
     let mut record = record;
     // Read-only: the chain is authoritative for an included batch even before
-    // the round service records it.
-    if record.outcome.is_none() {
+    // the round service records it or if a reservation was previously released.
+    if record.outcome.is_none() || record.state == PrivateActionState::Abandoned {
         if let Some((inclusion, receipts)) =
             private_action_chain_inclusion(data_dir, &record.batch_id)?
         {
@@ -1404,18 +1403,118 @@ fn queued_batch(
     Ok(batch)
 }
 
+// Read the durable non-PQ action without expanding the public submission
+// allowlist. PQ payments do not use payer-sequence release.
+fn reserved_payer(action_json: &str) -> Option<(String, u64)> {
+    use ShieldedAction::*;
+    let action = serde_json::from_str::<ShieldedAction>(action_json).ok()?;
+    match action {
+        PqPaymentV1(_) => None,
+        AssetOrchardIngressV2(p) => {
+            let tx = p.burn_transaction.unsigned;
+            Some((tx.source, tx.sequence))
+        }
+        _ => {
+            let fee = fee_schedule_v1::asset_metrics(&action)?.1?;
+            Some((fee.fee_payer.clone(), fee.sequence))
+        }
+    }
+}
+
+fn queue_expiry_reason(pq: bool) -> (&'static str, &'static str) {
+    let code = if pq {
+        "pq_queue_expired"
+    } else {
+        "private_action_queue_expired"
+    };
+    (code, "queue lifetime elapsed")
+}
+
+// Share one committed view across ambiguous attempts in this service pass.
+// Expiry needs only the tip. Read the block ledger (without speculative
+// effects) only for payers, and check its root only for a consumed sequence.
+struct UnknownView {
+    genesis: Genesis,
+    tip: ChainTipState,
+    ledger: Option<std::sync::Arc<LedgerState>>,
+    pinned: Option<bool>,
+}
+
+impl UnknownView {
+    fn read(disk: &NodeStore) -> io::Result<Self> {
+        let genesis = disk.read_genesis()?;
+        let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(disk, &genesis)?;
+        Ok(Self {
+            genesis,
+            tip,
+            ledger: None,
+            pinned: None,
+        })
+    }
+
+    fn release_reason(
+        &mut self,
+        disk: &NodeStore,
+        record: &PrivateActionRecord,
+    ) -> io::Result<Option<(&'static str, &'static str)>> {
+        // The inclusion scan cannot rule out a batch in pruned history.
+        if self.tip.history_base_height > record.received_height {
+            return Ok(None);
+        }
+        let pq = record.domain.pool_id == postfiat_types::pq_payment::POOL_ID;
+        if self.tip.height.saturating_sub(record.received_height) >= QUEUE_LIFETIME_BLOCKS {
+            return Ok(Some(queue_expiry_reason(pq)));
+        }
+        if pq {
+            return Ok(None);
+        }
+        let Some((payer, sequence)) = reserved_payer(&record.action_json) else {
+            return Ok(None);
+        };
+        let ledger = match &self.ledger {
+            Some(ledger) => ledger,
+            None => self.ledger.insert(disk.read_block_ledger()?),
+        };
+        // The ledger stores the last consumed sequence. During a commit it
+        // can already contain this batch's debit before the block is visible.
+        if ledger.account(&payer).is_none_or(|a| a.sequence < sequence) {
+            return Ok(None);
+        }
+        let pinned = match self.pinned {
+            Some(pinned) => pinned,
+            None => {
+                let matched = match lifecycle_queries::replicated_state_root_of_parts(
+                    disk,
+                    &self.genesis,
+                    &disk.read_governance()?,
+                    ledger,
+                    &disk.read_shielded()?,
+                    &disk.read_bridge()?,
+                ) {
+                    Ok(root) => root == self.tip.state_root,
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => false,
+                    Err(error) => return Err(error),
+                };
+                *self.pinned.insert(matched)
+            }
+        };
+        Ok(pinned.then_some((
+            "private_action_sequence_consumed",
+            "payer sequence already consumed on chain",
+        )))
+    }
+}
+
 /// One pass of the round service.
 ///
-/// 1. `dispatched` records (a crash mid-round) are reconciled from the chain by
-///    batch id and never dispatched again: included → accepted/rejected,
-///    absent → `unknown`, which stays pending until the batch appears on
-///    chain or its PQ reservation expires.
-/// 2. `queued` records whose batch is already on chain (another validator
-///    proposed it) are reconciled without a round.
-/// 3. The oldest other `queued` record is re-verified at the current state;
-///    a failure is a final rejection with the execution's code. Otherwise,
-///    if `is_local_proposer` holds, it is written `dispatched` (fsync'd) and
-///    the exact reserved batch is handed to `dispatch`; the result is written.
+/// 1. Settle included batches from their receipts. An interrupted `dispatched`
+///    record becomes `unknown` and is never dispatched again.
+/// 2. Release unincluded `unknown` reservations after 64 blocks or, for non-PQ
+///    actions, when the committed ledger shows the payer sequence was consumed.
+/// 3. Process the oldest `queued` record with retained history since receipt.
+///    The same 64-block lifetime applies. A failed verification at a settled
+///    tip is a final rejection. If this node is the proposer, persist
+///    `dispatched` before handing the exact verified batch to `dispatch`.
 pub fn private_action_service_step<P, D>(
     data_dir: &Path,
     mut is_local_proposer: P,
@@ -1452,8 +1551,9 @@ where
         })
         .cloned()
         .collect::<Vec<_>>();
-    let mut next = None;
-    let mut unknown_tip = None;
+    let mut queued = Vec::new();
+    let disk = NodeStore::new(data_dir);
+    let mut unknown_view = None;
     for record in pending {
         if let Some((inclusion, receipts)) =
             private_action_chain_inclusion(data_dir, &record.batch_id)?
@@ -1465,38 +1565,22 @@ where
             )?);
             continue;
         }
-        // Never redispatch an ambiguous attempt. After its PQ lifetime
-        // expires, check inclusion again at the observed tip before release.
+        // Never redispatch an ambiguous attempt. Inclusion wins even if
+        // the batch itself consumed the sequence or landed at expiry.
         if record.state == PrivateActionState::Unknown {
-            if record.domain.pool_id == postfiat_types::pq_payment::POOL_ID {
-                let tip = match &unknown_tip {
-                    Some(tip) => tip,
-                    None => {
-                        let disk = NodeStore::new(data_dir);
-                        unknown_tip.insert(read_chain_tip_or_reconstruct_for_genesis_read_only(
-                            &disk,
-                            &disk.read_genesis()?,
-                        )?)
-                    }
-                };
-                if tip.height.saturating_sub(record.received_height) >= PQ_QUEUE_LIFETIME_BLOCKS {
-                    if let Some((inclusion, receipts)) =
-                        private_action_chain_inclusion(data_dir, &record.batch_id)?
-                    {
-                        steps.push(finish(
-                            &mut store,
-                            record,
-                            included_outcome(inclusion, &receipts),
-                        )?);
-                    } else {
-                        steps.push(release_reservation(
-                            &mut store,
-                            record,
-                            "pq_queue_expired",
-                            "queue lifetime elapsed",
-                        )?);
-                    }
-                }
+            let view = match &mut unknown_view {
+                Some(view) => view,
+                None => unknown_view.insert(UnknownView::read(&disk)?),
+            };
+            if let Some(reason) = view.release_reason(&disk, &record)? {
+                steps.extend(release_reservation(
+                    &mut store,
+                    record,
+                    reason,
+                    &disk,
+                    &view.genesis,
+                    &view.tip,
+                )?);
             }
             continue;
         }
@@ -1513,18 +1597,22 @@ where
             });
             continue;
         }
-        let older = next.as_ref().is_none_or(|current: &PrivateActionRecord| {
-            record.received_height < current.received_height
-        });
-        if older {
-            next = Some(record);
-        }
+        queued.push(record);
     }
-    let Some(record) = next else {
+    if queued.is_empty() {
         return Ok(steps);
-    };
+    }
     drop(store);
     let state = read_finalized_admission_state(data_dir)?;
+    // An older record whose inclusion history was pruned must neither be
+    // dispatched nor prevent other queued records from making progress.
+    let Some(record) = queued
+        .into_iter()
+        .filter(|record| state.tip.history_base_height <= record.received_height)
+        .min_by_key(|record| record.received_height)
+    else {
+        return Ok(steps);
+    };
     let batch = queued_batch(&record, &state.genesis);
     let verdict = match &batch {
         Ok(batch) => verify_private_batch(&state, batch),
@@ -1543,36 +1631,40 @@ where
         .tip_height
         .checked_add(1)
         .ok_or_else(|| refused("height_overflow", "candidate height overflow"))?;
-    if record.domain.pool_id == postfiat_types::pq_payment::POOL_ID
+    if pq
         && (!pinned
-            || read_chain_tip_or_reconstruct_for_genesis_read_only(
-                &NodeStore::new(data_dir),
-                &state.genesis,
-            )? != state.tip)
+            || read_chain_tip_or_reconstruct_for_genesis_read_only(&disk, &state.genesis)?
+                != state.tip)
     {
         return Ok(steps);
     }
-    let release =
-        if pq && next_height.saturating_sub(record.received_height) > PQ_QUEUE_LIFETIME_BLOCKS {
-            Some(("pq_queue_expired", "queue lifetime elapsed"))
-        } else if verdict
-            .as_ref()
-            .is_err_and(|e| e.to_string() == "pq_settlement_inactive")
-        {
-            Some(("pq_settlement_inactive", "resubmit after activation"))
-        } else if verdict
-            .as_ref()
-            .is_err_and(|e| e.to_string() == "pq_exit_frozen")
-        {
-            Some((
-                "pq_exit_frozen",
-                "resubmit after emergency exit freeze expires",
-            ))
-        } else {
-            None
-        };
-    if let Some((code, message)) = release {
-        steps.push(release_reservation(&mut store, record, code, message)?);
+    let release = if next_height.saturating_sub(record.received_height) > QUEUE_LIFETIME_BLOCKS {
+        Some(queue_expiry_reason(pq))
+    } else if verdict
+        .as_ref()
+        .is_err_and(|e| e.to_string() == "pq_settlement_inactive")
+    {
+        Some(("pq_settlement_inactive", "resubmit after activation"))
+    } else if verdict
+        .as_ref()
+        .is_err_and(|e| e.to_string() == "pq_exit_frozen")
+    {
+        Some((
+            "pq_exit_frozen",
+            "resubmit after emergency exit freeze expires",
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = release {
+        steps.extend(release_reservation(
+            &mut store,
+            record,
+            reason,
+            &disk,
+            &state.genesis,
+            &state.tip,
+        )?);
         return Ok(steps);
     }
     let verified = match verdict {
@@ -1653,12 +1745,38 @@ where
     Ok(steps)
 }
 
+#[cfg(test)]
+type BeforeRelease = fn(&Path, &PrivateActionRecord);
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_RELEASE_LOCK: std::cell::Cell<Option<BeforeRelease>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn release_reservation(
     store: &mut PrivateActionAdmissionStore,
     mut record: PrivateActionRecord,
-    code: &str,
-    message: &str,
-) -> io::Result<PrivateActionServiceStep> {
+    (code, message): (&str, &str),
+    disk: &NodeStore,
+    genesis: &Genesis,
+    tip: &ChainTipState,
+) -> io::Result<Option<PrivateActionServiceStep>> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RELEASE_LOCK.take() {
+        hook(disk.data_dir(), &record);
+    }
+    // A commit may publish the block before the tip. Check inclusion first
+    // and hold the commit lock through the admission log write.
+    let _lease = disk.transactional_store_lease()?;
+    let _commit_lock = disk.lock_ordered_commit()?;
+    if let Some((inclusion, receipts)) =
+        private_action_chain_inclusion(disk.data_dir(), &record.batch_id)?
+    {
+        return finish(store, record, included_outcome(inclusion, &receipts)).map(Some);
+    }
+    if read_chain_tip_or_reconstruct_for_genesis_read_only(disk, genesis)? != *tip {
+        return Ok(None);
+    }
     let step = PrivateActionServiceStep {
         intent_id: record.intent_id.clone(),
         batch_id: record.batch_id.clone(),
@@ -1669,7 +1787,7 @@ fn release_reservation(
     record.state = step.to;
     record.outcome = Some(refused_outcome(code.into(), message.into()));
     store.write(record)?;
-    Ok(step)
+    Ok(Some(step))
 }
 
 fn refused_outcome(code: String, message: String) -> PrivateActionOutcome {

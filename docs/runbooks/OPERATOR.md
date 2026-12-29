@@ -93,6 +93,8 @@ Run `route-renewer` beside each block signer as a protected timer job under the 
 
 Point `store` at the running validator's local finalized store after H. Use a separate protected journal per seat. Run on every new finalized tip while work is outstanding. The signer, assembly and check paths read a stable tip without replaying history. Retry on a tip change. Keep the journal across restarts. The collector compares the unsigned batches from five seats, saves the votes in seat order and assembles for the next inclusion height. Repeat assembly and check if inclusion moves.
 
+Wait for the ledger to authenticate the new epoch through the handoff proof before running `route-renewer`, even if both observers already show it.
+
 ```bash
 mkdir -m 700 -p renewal-journal
 jq -n '{store:"tip",vote_key:"vote.json",journal:"renewal-journal",sources:["bank-a","bank-b"]}' > renewal-config.json

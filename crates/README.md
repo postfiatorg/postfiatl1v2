@@ -1,8 +1,8 @@
 # Rust Workspace Crates
 
-This directory holds the 32 Rust workspace crates for Post Fiat L1 (`postfiatl1v2`), plus three Foundry Solidity contract directories (`ethereum-contracts/`, `pft-token-contracts/`, `arc-sp1-contracts/`) that are built separately with Forge rather than Cargo.
+This directory holds the 31 Rust workspace crates for Post Fiat L1 (`postfiatl1v2`), plus three Foundry Solidity contract directories (`ethereum-contracts/`, `pft-token-contracts/`, `arc-sp1-contracts/`) that are built separately with Forge rather than Cargo.
 
-All 32 Rust workspace crates inherit the shared `[workspace.lints]` table from the repository root `Cargo.toml` and follow `rustfmt.toml` (Rust 2021, 100-column width).
+All 31 Rust workspace crates inherit the shared `[workspace.lints]` table from the repository root `Cargo.toml` and follow `rustfmt.toml` (Rust 2021, 100-column width).
 
 ## Core Protocol Crates
 
@@ -45,7 +45,6 @@ All 32 Rust workspace crates inherit the shared `[workspace.lints]` table from t
 
 | Crate | Package | Role |
 | --- | --- | --- |
-| [`arc-conformance`](arc-conformance/README.md) | `arc-conformance` | External conformance fixture capture and receipt checks |
 | [`bench_harness`](bench_harness/README.md) | `postfiat-bench` | Throughput and storage corpus benchmark runner |
 | [`fuzz_harness`](fuzz_harness/README.md) | `postfiat-fuzz` | Seeded fuzzing harness for protocol invariants |
 | [`fastpay-prototype`](fastpay-prototype/README.md) | `postfiat-fastpay-prototype` | Standalone FastPay owned-value safety and cancellation model |
@@ -60,6 +59,6 @@ All 32 Rust workspace crates inherit the shared `[workspace.lints]` table from t
 
 These three directories under `crates/` are Solidity/Foundry projects and are not Cargo workspace members:
 
-- `crates/ethereum-contracts/`: Ethereum pfUSDC vault, verifier, and controller contracts.
-- `crates/pft-token-contracts/`: PFT ERC-20 token and Base lock contracts.
-- `crates/arc-sp1-contracts/`: SP1 verifier and ARC settlement contracts.
+- `crates/ethereum-contracts/` contains NAVCoin contracts and [legacy vaults](../deployments/README.md#legacy-evm-vaults-and-a651). The deployed [A651 controller](../docs/navcoins/uniswap-pool.md#related-contracts) source is absent from this repository.
+- `crates/pft-token-contracts/` contains the PFT ERC-20 token and Base lock contracts.
+- `crates/arc-sp1-contracts/` tests the pinned SP1 verifier and gateway with Solidity 0.8.20.

@@ -78,6 +78,7 @@ mod fastpay_pruning {
             committee_epoch: 7,
             policy: &policy(),
             quorum: net.committee.quorum,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = net.ledger.clone();
@@ -164,6 +165,7 @@ mod fastpay_pruning {
             committee_epoch: 7,
             policy: &policy(),
             quorum: net.committee.quorum,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
 
@@ -374,6 +376,7 @@ mod fastpay_pruning {
             committee_epoch: 7,
             policy: &policy(),
             quorum: net.committee.quorum,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         assert_eq!(
@@ -460,6 +463,7 @@ mod fastpay_pruning {
             committee_epoch: 7,
             policy: &policy(),
             quorum: net.committee.quorum,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let rules = post().with_fastpay_redemption_v1_activation_height(Some(94));

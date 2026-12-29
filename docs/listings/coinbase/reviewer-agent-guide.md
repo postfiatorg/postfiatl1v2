@@ -115,7 +115,7 @@ for the cryptographic boundary.
 
 ## 4. Crate map
 
-The root [Cargo.toml](../../../Cargo.toml) lists 28 workspace members. Two
+The root [Cargo.toml](../../../Cargo.toml) lists 31 workspace members. Three
 more directories under `crates/` are Foundry (Solidity) packages, not Rust
 crates. `programs/*`, `tools/*` and `third_party/fips204` are excluded from
 the workspace. `third_party/halo2_proofs` replaces crates.io `halo2_proofs`
@@ -123,8 +123,7 @@ through `[patch.crates-io]`.
 
 | Directory | Package | What it is | Notable targets |
 |---|---|---|---|
-| `arc-conformance` | `arc-conformance` | Golden-fixture checks for the Arc testnet (chain 5,042,002): Ed25519 commit certificates, validator registry, receipt-trie proofs. Its `address_from_public_key` derives EVM addresses, not PFTL addresses. | bins `capture`, `capture_receipts` |
-| `arc-sp1-contracts` | — (Foundry) | Pins the SP1 v6.1.0 Groth16 verifier and gateway for Arc (solc 0.8.20). | `test/`, `script/` |
+| `arc-sp1-contracts` | — (Foundry) | Pins the SP1 v6.1.0 Groth16 verifier and gateway for Arc (solc 0.8.20). | `test/` |
 | `bench_harness` | `postfiat-bench` | Internal benchmark and acceptance harness: ML-DSA signing, ordering, execution, storage, bridge. | `postfiat-bench`, `postfiat-storage-corpus-batches` |
 | `bridge` | `postfiat-bridge` | Bridge state machine, witness attestations, Ethereum receipt and checkpoint verification. | — |
 | `cobalt_adversarial_oracle` | `postfiat-cobalt-adversarial-oracle` | Second, independent Cobalt E1 oracle and corpus generator; depends on no PFTL crate. | bin of the same name |

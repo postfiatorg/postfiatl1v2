@@ -11,11 +11,8 @@ import {
   pollOwnedObjectsTotal,
   rpcErrorMessage,
 } from '../lib/rpc-client.js';
-import {
-  loadFastPayRecoveries,
-  removeFastPayRecovery,
-  saveFastPayRecovery,
-} from '../lib/fastpay-recovery-store.js';
+import { fastPayStatusLabel } from '../lib/fastpay.js';
+import { useFastPayRecovery } from './FastPayRecovery.jsx';
 import { createFastpayInventory } from '../lib/fastpay-inventory.js';
 
 function formatUsdE8(value) {
@@ -40,13 +37,10 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
   const [publishError, setPublishError] = useState('');
   const [publishSuccess, setPublishSuccess] = useState('');
   const [rpcError, setRpcError] = useState('');
-  const [fastpayBalance, setFastpayBalance] = useState(null);
-  const [fastpayObjects, setFastpayObjects] = useState([]);
+  const [inventoryObjects, setInventoryObjects] = useState(null);
   const [fastpayStatus, setFastpayStatus] = useState('loading');
   const [fastpayError, setFastpayError] = useState('');
   const [fastpayRefreshing, setFastpayRefreshing] = useState(false);
-  const [fastpayRecoveries, setFastpayRecoveries] = useState([]);
-  const [fastpayRecoveryBusy, setFastpayRecoveryBusy] = useState('');
   const [assets, setAssets] = useState([]);
   const [navByAssetId, setNavByAssetId] = useState({});
   const [refreshing, setRefreshing] = useState(false);
@@ -64,8 +58,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
 
   const publishFastpay = useCallback(({ status, snapshot, error }) => {
     if (status === 'ok') {
-      setFastpayBalance(snapshot.totalValue ?? snapshot.total_value ?? 0);
-      setFastpayObjects(Array.isArray(snapshot.objects) ? snapshot.objects : []);
+      setInventoryObjects(snapshot.objects ?? []);
     }
     setFastpayStatus(status);
     setFastpayError(error);
@@ -82,24 +75,9 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     return () => fastpayInventory.dispose();
   }, [fastpayInventory]);
 
-  const refreshFastpayRecoveries = useCallback(() => {
-    if (!publicKeyHex || typeof window === 'undefined') {
-      setFastpayRecoveries([]);
-      return;
-    }
-    try {
-      setFastpayRecoveries(loadFastPayRecoveries(window.localStorage, publicKeyHex));
-    } catch (error) {
-      setFastpayError(`FastPay recovery store is unreadable: ${error.message}`);
-    }
-  }, [publicKeyHex]);
-
-  useEffect(() => refreshFastpayRecoveries(), [refreshFastpayRecoveries]);
-
   const fetchFastpayBalance = useCallback(async ({ showLoading = true, retry = false } = {}) => {
     if (!publicKeyHex) {
-      setFastpayBalance(null);
-      setFastpayObjects([]);
+      setInventoryObjects(null);
       setFastpayStatus('missing_public_key');
       setFastpayError('');
       return { totalValue: 0, objects: [] };
@@ -154,6 +132,10 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     ]);
   }, [rpc, address, fetchFastpayBalance]);
 
+  const recovery = useFastPayRecovery(publicKeyHex, chainCapabilities?.read_only ? null : txBuilder, fetchAccount);
+  const fastpayObjects = recovery.available(inventoryObjects);
+  const fastpayBalance = fastpayObjects.reduce((sum, coin) => sum + BigInt(coin.value ?? coin.amount ?? 0), 0n);
+
   useEffect(() => {
     if (!visible || !liveSnapshot) return;
     if (liveSnapshot.address && address && liveSnapshot.address.toLowerCase() !== address.toLowerCase()) return;
@@ -179,7 +161,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
 
     if (liveSnapshot.owned) {
       fastpayInventory.applyFeed(liveSnapshot.owned);
-    } else if (liveSnapshot.owned_error && fastpayBalance === null) {
+    } else if (liveSnapshot.owned_error && inventoryObjects === null) {
       setFastpayStatus('error');
       setFastpayError(`FastPay balance unavailable: ${humanRpcErrorMessage(liveSnapshot.owned_error)}`);
     }
@@ -190,7 +172,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         : (liveSnapshot.assets.assets || []);
       setAssets(items);
     }
-  }, [visible, liveSnapshot, address, publicKeyHex, balance, fastpayBalance, fastpayInventory]);
+  }, [visible, liveSnapshot, address, publicKeyHex, balance, inventoryObjects, fastpayInventory]);
 
   const openWrap = (mode = 'wrap') => {
     setFastpaySheetMode(mode);
@@ -331,8 +313,13 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         validators,
         reviewedQuote,
       );
-      setWrapSuccess(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'} for ${formatBalance(atoms)} PFT to Account. ${result.votes?.length || 0} validator votes collected.`);
-      onCopy(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'}`);
+      const label = fastPayStatusLabel(result);
+      const message = `FastPay unwrap ${label} for ${formatBalance(atoms)} PFT to Account.`;
+      if (result.storageWarning) recovery.retain(result.recovery, result.storageWarning);
+      else recovery.setNotice(result.cert?.order?.recovery ? '' : message);
+      if (label === 'final') setWrapSuccess(message);
+      else closeWrap();
+      onCopy(`FastPay unwrap ${label}`);
       setWrapAmt('');
       await Promise.allSettled([
         fetchFastpayBalance({ showLoading: false }),
@@ -340,41 +327,17 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
       ]);
     } catch (e) {
       if (e?.code === 'fastpay_recovery_pending' && e.recovery) {
-        try {
-          saveFastPayRecovery(window.localStorage, publicKeyHex, e.recovery);
-          refreshFastpayRecoveries();
-          setWrapError(`FastPay recovery pending: ${e.message}. Do not resubmit; use the recovery action on this screen.`);
-        } catch (storageError) {
-          setWrapError(`FastPay recovery pending, but the record could not be saved: ${storageError.message}. Do not resubmit.`);
-        }
+        closeWrap();
+        recovery.retain(e.recovery, e.storageWarning);
+      } else if (e?.code === 'fastpay_not_sent') {
+        closeWrap();
+        recovery.setNotice(<>{e.message} <button className="pf-ghost" onClick={() => go('send')}>Use normal payment</button></>);
       } else {
         setWrapError('Unwrap error: ' + e.message);
       }
     } finally {
       setFastpayRefreshing(false);
       setWrapBusy(false);
-    }
-  };
-
-  const handleFastpayRecovery = async (record) => {
-    setFastpayError('');
-    setFastpayRecoveryBusy(record.lock_id);
-    try {
-      const result = await txBuilder.recoverFastPay(record.pending);
-      if (result.status === 'confirmed_by_recovery' || result.status === 'confirmed' || result.status === 'cancelled') {
-        removeFastPayRecovery(window.localStorage, record.lock_id);
-      }
-      setWrapSuccess(
-        result.status === 'certificate_revealed'
-          ? `Recovery certificate accepted. Final decision becomes available at height ${result.next_action_height}.`
-          : `FastPay recovery completed: ${result.status}. Receipt: ${result.receipt?.code || 'already finalized'}.`,
-      );
-      refreshFastpayRecoveries();
-      await Promise.allSettled([fetchFastpayBalance({ showLoading: false }), fetchAccount()]);
-    } catch (error) {
-      setFastpayError(`FastPay recovery remains pending: ${error.message}`);
-    } finally {
-      setFastpayRecoveryBusy('');
     }
   };
 
@@ -628,25 +591,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         <div className="pf-notice">The network is still processing recent transactions.</div>
       )}
       {rpcError && <div className="pf-error">{rpcError}</div>}
-      {fastpayRecoveries.map(record => (
-        <div className="pf-card" key={record.lock_id} style={{ marginTop: 14, display: 'grid', gap: 10, borderColor: 'var(--warning)' }}>
-          <div style={{ fontSize: 14, fontWeight: 600 }}>FastPay recovery pending</div>
-          <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.5 }}>
-            This payment did not obtain a cryptographically verified apply quorum. Do not resend it.
-            The wallet retained the signed recovery record and will either confirm the certified payment or cancel the abandoned lock on chain.
-          </div>
-          <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--dim)' }}>
-            Lock {truncateMiddle(record.lock_id, 18)}
-          </div>
-          <button
-            className="pf-primary"
-            onClick={() => handleFastpayRecovery(record)}
-            disabled={!!fastpayRecoveryBusy}
-          >
-            {fastpayRecoveryBusy === record.lock_id ? 'Checking recovery…' : 'Continue FastPay recovery'}
-          </button>
-        </div>
-      ))}
+      {recovery.notices}
 
       {/* most useful balances */}
       <div className="pf-stats">
@@ -686,6 +631,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
             <div className="pf-card" style={{ padding: '6px 18px' }}>
               {[
                 ...issuedAssetRows,
+                ...(fastpayEnabled ? [['Available FastPay', fastpayKnown ? `${fastpayBalanceLabel} PFT` : fastpayBalanceLabel, 'Excludes pending payments']] : []),
                 ['PFT', rpcError && !accountKnown ? 'Unavailable' : `${accountBalanceLabel} PFT`, rpcError ? 'Balance unavailable' : 'PFTL network fees'],
               ].map(([k, v, note], i, arr) => (
                 <div key={i} className="pf-row" style={{ padding: '14px 0', borderBottom: i < arr.length - 1 ? '1px solid var(--border-soft)' : 'none' }}>
@@ -751,7 +697,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
                 <span className="pf-rv">{rpcError && !accountKnown ? 'Unavailable' : `${accountBalanceLabel} PFT`}</span>
               </div>
               <div className="pf-row">
-                <span className="pf-rk">FastPay balance</span>
+                <span className="pf-rk">Available FastPay</span>
                 <span className="pf-rv">{fastpayStatus === 'ok' ? `${formatBalance(fastpayBalance)} PFT` : fastpayStatus === 'error' ? 'Unavailable' : '…'}</span>
               </div>
               {fastpayStatus === 'error' && fastpayError && (

@@ -1,3 +1,4 @@
+require('./isolated-test-home');
 async function withEnvAsync(updates, fn) {
   const previous = {};
   for (const key of Object.keys(updates)) {

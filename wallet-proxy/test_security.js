@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+require('./isolated-test-home');
 /**
  * PostFiat Chrome Wallet — Security Test Suite (S1-S7)
  * 

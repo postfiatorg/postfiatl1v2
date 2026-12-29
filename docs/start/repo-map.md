@@ -5,7 +5,7 @@ evidence reports.
 
 ## Crates
 
-The workspace contains 32 Rust crates (all inheriting `[workspace.lints]` from
+The workspace contains 31 Rust crates (all inheriting `[workspace.lints]` from
 root `Cargo.toml`, each with its own `README.md`; see `crates/README.md` in the
 repository) plus three standalone Foundry Solidity directories:
 
@@ -40,7 +40,6 @@ crates/
   wallet_wasm/            WASM wallet core for browser and extension wallets
 
   # Harnesses, models, and independent oracles
-  arc-conformance/        conformance fixture capture and receipt checks
   bench_harness/          throughput and storage corpus benchmarks
   fuzz_harness/           seeded invariant fuzzing harness
   fastpay-prototype/      FastPay safety and cancellation prototype
@@ -54,7 +53,7 @@ crates/
   # Non-Rust Foundry Solidity contract directories (built with Forge, not Cargo)
   ethereum-contracts/     Ethereum pfUSDC vault, verifier, and controller contracts
   pft-token-contracts/    PFT ERC-20 token and Base lock contracts
-  arc-sp1-contracts/      SP1 verifier and ARC settlement contracts
+  arc-sp1-contracts/      SP1 verifier and gateway tests
 ```
 
 Outside `crates/`: `programs/` holds the SP1 proof programs (guests), `solana/`

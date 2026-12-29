@@ -1,13 +1,9 @@
 fn certificate_at_bound(
     unwrap: bool,
 ) -> (postfiat_types::FastPayCertificateV1, Vec<(String, String)>) {
-    use postfiat_crypto_provider::{
-        bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context,
-    };
+    use postfiat_crypto_provider::{bytes_to_hex, ml_dsa_65_keygen_from_seed};
     use postfiat_types::*;
 
-    let owner = ml_dsa_65_keygen_from_seed(&[200; 32]);
-    let owner_pubkey_hex = bytes_to_hex(&owner.public_key);
     let validators = (0..MAX_FASTPAY_RECOVERY_VALIDATORS)
         .map(|i| {
             (
@@ -46,6 +42,21 @@ fn certificate_at_bound(
         protocol_version: 3,
         registry_id: "815244a0a64d8f5959bc09ea9658ad7ee7facd0a855552146124bb64221032176648a6c4dc9ac5712b7278180045a8fe".into(),
     };
+    (signed_v3_certificate(unwrap, domain, &validators), public_keys)
+}
+
+fn signed_v3_certificate(
+    unwrap: bool,
+    domain: postfiat_types::OwnedCertificateDomain,
+    validators: &[(String, postfiat_crypto_provider::MlDsa65KeyPair)],
+) -> postfiat_types::FastPayCertificateV1 {
+    use postfiat_crypto_provider::{
+        bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context,
+    };
+    use postfiat_types::*;
+
+    let owner = ml_dsa_65_keygen_from_seed(&[200; 32]);
+    let owner_pubkey_hex = bytes_to_hex(&owner.public_key);
     let recovery = FastPayOrderRecoveryV1 {
         owner_key_epoch: None,
         schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
@@ -62,7 +73,7 @@ fn certificate_at_bound(
     let sign = |key: &[u8], bytes: &[u8], context: &[u8]| {
         bytes_to_hex(&ml_dsa_65_sign_with_context(key, bytes, context).unwrap())
     };
-    let certificate = if unwrap {
+    if unwrap {
         let mut order = OwnedUnwrapOrderV3 {
             domain,
             recovery,
@@ -116,8 +127,135 @@ fn certificate_at_bound(
                 })
                 .collect(),
         })
+    }
+}
+
+#[test]
+fn fastpay_strict_votes_activation_boundary() {
+    use postfiat_types::{FastPayCertificateV1, FastPayProfileRules};
+
+    let validators = recovery_validator_keys();
+    let keys = validators
+        .iter()
+        .map(|(id, key)| (id.clone(), postfiat_crypto_provider::bytes_to_hex(&key.public_key)))
+        .collect::<Vec<_>>();
+    let domain = domain();
+    let policy = policy();
+    let h = 105;
+    let unset = AssetExecutionCompatibility::strict();
+    let scheduled = unset.with_fastpay_strict_votes_v1_activation_height(Some(h));
+    for unwrap in [false, true] {
+        let mut cert = signed_v3_certificate(unwrap, domain.clone(), &validators);
+        // Well-formed signature from the wrong voter, after three valid votes.
+        match &mut cert {
+            FastPayCertificateV1::Transfer(c) => c.votes[3].signature_hex = c.votes[0].signature_hex.clone(),
+            FastPayCertificateV1::Unwrap(c) => c.votes[3].signature_hex = c.votes[0].signature_hex.clone(),
+        }
+        for profile_rules in [FastPayProfileRules::LEGACY, FastPayProfileRules::COMPACT] {
+            let verify = |rules: AssetExecutionCompatibility, height| {
+                let context = FastPayRecoveryVerificationContext {
+                    validator_public_keys: &keys,
+                    expected_domain: &domain,
+                    committee_epoch: 7,
+                    policy: &policy,
+                    quorum: 3,
+                    strict_votes: rules.fastpay_strict_votes_v1_active_at(height),
+                    profile_rules,
+                };
+                match &cert {
+                    FastPayCertificateV1::Transfer(c) => verify_owned_transfer_certificate_v3_with_owner_profile(
+                        c, context, height, OwnedAccountAuthority::Legacy,
+                    ),
+                    FastPayCertificateV1::Unwrap(c) => verify_owned_unwrap_certificate_v3_with_owner_profile(
+                        c, context, height, OwnedAccountAuthority::Legacy,
+                    ),
+                }
+            };
+            assert_eq!(verify(unset, h), Ok(3));
+            assert_eq!(verify(scheduled, h - 1), Ok(3));
+            for height in [h, h + 1] {
+                assert_eq!(verify(scheduled, height), Err(OwnedTransferError::InvalidRecovery));
+            }
+        }
+    }
+}
+
+#[test]
+fn fastpay_strict_votes_check_lengths_and_hex_even_after_quorum() {
+    use postfiat_crypto_provider::SignatureScheme;
+    let (cert, keys) = signed_certificate("bad-vote");
+    let bytes = owned_transfer_v3_signing_bytes(&cert.order);
+    let mut votes = cert.votes.into_iter().map(|v| (v.validator_id, v.signature_hex)).collect::<Vec<_>>();
+    let check = |keys: &[(String, String)], votes: &[(String, String)]| {
+        let verify = |strict| verify_fastpay_votes_v3(
+            strict, SignatureScheme::MlDsa65, &bytes, OWNED_TRANSFER_CONTEXT_V3, keys, votes,
+        );
+        assert_eq!(verify(false), Ok(3));
+        assert_eq!(verify(true), Err(OwnedTransferError::InvalidRecovery));
     };
-    (certificate, public_keys)
+    let mut pks = keys.clone();
+    let sig = votes[3].1.clone();
+    let invalid = |s: &str| [s[2..].to_owned(), format!("{s}00"), format!("zz{}", &s[2..])];
+    for bad in invalid(&keys[3].1) {
+        pks[3].1 = bad;
+        check(&pks, &votes);
+    }
+    for bad in invalid(&sig) {
+        votes[3].1 = bad;
+        check(&keys, &votes);
+    }
+}
+
+#[test]
+fn fastpay_strict_votes_confirm_uses_reveal_height_but_redeem_uses_block_height() {
+    use crate::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility as execute;
+    use postfiat_types::*;
+
+    let (mut cert, keys) = signed_certificate("cross-height");
+    cert.votes[3].signature_hex = cert.votes[0].signature_hex.clone();
+    let mut parent = ledger_with_input(&cert);
+    parent.fastpay_recovery_committees.push(
+        FastPayRecoveryCommitteeV1::from_public_keys(
+            domain().chain_id, domain().genesis_hash, 3, 7, 90, 110, keys,
+        ).unwrap(),
+    );
+    let h = cert.order.recovery.recovery_closes_at_height - 1;
+    let decision = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: recovery_request(&cert, h + 1),
+        },
+    };
+    let reveal = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(cert),
+        },
+    };
+    for v2 in [None, Some(1)] {
+        let rules = AssetExecutionCompatibility::strict()
+            .with_fastpay_recovery_v2_activation_height(v2)
+            .with_fastpay_strict_votes_v1_activation_height(Some(h));
+        let mut ledger = parent.clone();
+        let rejected = execute(&mut ledger, &reveal, h, rules);
+        assert!(!rejected.accepted, "{rejected:?}");
+        assert_eq!(ledger, parent);
+        let recorded = execute(&mut ledger, &reveal, h - 1, rules);
+        assert!(recorded.accepted, "{recorded:?}");
+        assert_eq!(ledger.fastpay_recovery_reveals[0].revealed_at_height, h - 1);
+        // A stored body claiming admission at activation must be rechecked strictly.
+        let mut late = ledger.clone();
+        late.fastpay_recovery_reveals[0].revealed_at_height = h;
+        let rejected = execute(&mut late, &decision, h + 1, rules);
+        assert!(rejected.message.contains("InvalidRecovery"), "{rejected:?}");
+
+        let redemption = rules.with_fastpay_redemption_v1_activation_height(Some(h));
+        let rejected = execute(&mut ledger, &reveal, h + 1, redemption);
+        assert!(rejected.message.contains("InvalidRecovery"), "{rejected:?}");
+        let historical = redemption.with_fastpay_strict_votes_v1_activation_height(None);
+        let redeemed = execute(&mut ledger.clone(), &reveal, h + 1, historical);
+        assert!(redeemed.accepted, "{redeemed:?}");
+        let confirmed = execute(&mut ledger, &decision, h + 1, rules);
+        assert_eq!(confirmed.code, "fastpay_recovery_confirmed", "{confirmed:?}");
+    }
 }
 
 fn assert_certificate_bound(unwrap: bool) {
@@ -130,6 +268,7 @@ fn assert_certificate_bound(unwrap: bool) {
         committee_epoch: 7,
         policy: &policy,
         quorum: FastPayRecoveryCommitteeV1::expected_quorum(public_keys.len()).unwrap(),
+        strict_votes: false,
         profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
     };
     let apply = |ledger: &mut LedgerState, certificate: &FastPayCertificateV1| match certificate {
@@ -396,6 +535,7 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
         committee_epoch: 7,
         policy: &policy,
         quorum: 3,
+        strict_votes: false,
         profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
     };
     for (key, epoch) in [(&old, 1), (&replacement, 2)] {
@@ -575,6 +715,7 @@ mod certified_epoch_tests {
             committee_epoch: 7,
             policy: &policy,
             quorum: committee.quorum,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         assert_eq!(committee.quorum, 5);

@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // P0-WALLET-BRIDGE-DEST-01: the relay must obtain every money-destination
 // field from authenticated chain state and reject wallet/event substitution.

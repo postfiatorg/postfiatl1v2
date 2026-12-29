@@ -2140,6 +2140,8 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
         quorum: capabilities.quorum,
         // A client check without a chain height: the largest bound; the
         // node applies the bound of its height.
+        // Capabilities do not carry the governed strict-vote height.
+        strict_votes: false,
         profile_rules: postfiat_types::FastPayProfileRules::COMPACT,
     };
     let verified_votes = match operation {

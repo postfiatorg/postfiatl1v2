@@ -174,6 +174,7 @@ export async function connect({ proxy, port, trace, dryRun = false }) {
         const name = /^[a-z][a-z0-9_]{0,62}$/.test(code) ? code : 'unknown';
         const failure = new Failure(method + ' failed (' + name + ')');
         failure.code = name;
+        failure.tooEarly = /\bNotYetValid\b/.test(reply.error?.message);
         throw failure;
       }
       return reply.result;

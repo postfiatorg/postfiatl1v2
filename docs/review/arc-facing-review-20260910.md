@@ -67,10 +67,10 @@ Focused baselines were green before repair:
    [`pfusdc-eth-mainnet-ingress`](../../programs/pfusdc-eth-mainnet-ingress/src/lib.rs)
    line 294 and
    [`eth-l1-mainnet-fast-lane-p0`](../../tools/eth-l1-mainnet-fast-lane-p0/src/main.rs)
-   line 974 pin epoch `411648`. The shared ingress verifier at
-   [`pfusdc-ingress`](../../programs/pfusdc-ingress/src/lib.rs) line 341 and its
+   line 974 pin epoch `411648`. The retired Arbitrum ingress verifier at
+   [`pfusdc-ingress`](https://github.com/postfiatorg/postfiatl1v2/blob/df04e570bd5b744554422d59ded662fd6a6186e8/programs/pfusdc-ingress/src/lib.rs) line 341 and its
    Tier-4 capture helper at
-   [`ingress_capture.rs`](../../tools/pfusdc-tier4-prover/src/ingress_capture.rs)
+   [`ingress_capture.rs`](https://github.com/postfiatorg/postfiatl1v2/blob/df04e570bd5b744554422d59ded662fd6a6186e8/tools/pfusdc-tier4-prover/src/ingress_capture.rs)
    line 910 pin `411392`. The mismatch is source-visible even though both paths
    now select the same Fulu fork version after the later epoch.
 

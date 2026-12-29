@@ -204,7 +204,7 @@ Scan codes are defined in the [scan section](#secret-and-forbidden-field-scan).
 
 ## Secret and forbidden-field scan
 
-**Forbidden-field list.** The plan names no field list. It requires redaction-safe artifacts and bars private keys and key material from evidence. The [NRRS specification](../deferred-plans/NAVCOIN-RESERVE-REDEMPTION-SYSTEM-SPEC-20260730.md#234-privacy) requires a "private evidence forbidden-field scan" in section 23.4 but names no fields. The operational list used was the Z3 cycle verifier's `SECRET` field-name rule in `python/postfiat_rpc/z3_cycle.py`. It covers private key, secret key, password, mnemonic, seed phrase, keystore, ciphertext, crypto and key file.
+**Forbidden-field list.** The plan names no field list. It requires redaction-safe artifacts and bars private keys and key material from evidence. The [NRRS specification](../deferred-plans/NAVCOIN-RESERVE-REDEMPTION-SYSTEM-SPEC-20260730.md#234-privacy) requires a "private evidence forbidden-field scan" in section 23.4 but names no fields. The operational list used was the Z3 cycle verifier's `SECRET` field-name rule in [`python/postfiat_rpc/z3_cycle.py`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/python/postfiat_rpc/z3_cycle.py). It covers private key, secret key, password, mnemonic, seed phrase, keystore, ciphertext, crypto and key file.
 
 **Method.**
 

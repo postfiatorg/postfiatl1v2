@@ -54,6 +54,8 @@ jobs:
           cargo test --locked --release --no-fail-fast -p postfiat-types -p postfiat-rpc-sdk \
             --features new-devnet-accounts,postfiat-types/keyed-ledger,postfiat-types/test-second-release \
             --lib --test cli_owned_objects
+      - name: Check FastPay strict vote activation and recovery
+        run: cargo test --locked --release -p postfiat-execution --lib -- fastpay_strict_votes
       - name: Check selected node tests with root accounts
         env:
           RUST_TEST_THREADS: "2"
@@ -61,6 +63,10 @@ jobs:
         shell: bash
         run: |
           tests=(
+            tests::fastpay_account_epoch::keyed_mixed_fastpay_suffix_survives_restart_and_minority_omission
+            tests::fastpay_account_epoch::keyed_root_account_declined_whole_offer_uses_identity_rollback
+            tests::fastpay_account_epoch::keyed_root_account_voter_checks_each_fastpay_certificate_once
+            tests::fastpay_account_epoch::fastpay_strict_votes_direct_apply_across_activation
             tests::appointed_profile_native_note_action_preserves_account_balances
             tests::mempool_admission_pending_view::debug_note_relay_preserves_an_appointed_accounts_balance_and_counters
             tests::mempool_admission_pending_view::root_controls_use_the_existing_mempool_and_block_executor
@@ -106,8 +112,13 @@ jobs:
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- keyed_commit_burns_a_recovery_confirmed_issued_transfer_fee
       - name: Recovery and direct FastPay receipts are pinned
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- recovery_and_direct_fastpay_receipts_are_pinned
-      - name: Governance receipt count on an engine chain without a root key
+      - name: Live and replay parity at registry activation on a root-key engine chain
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- live_and_replay_execution_parity_at_registry_activation
+      - name: Root-key engine mempool, vote-order, and compact-fence coverage
+        run: |
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- mempool_transfers_update_the_engine_tip_and_replay
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- tests::fastpay_vote_order::
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- fastpay_compact_fence_budget_and_two_node_restore
       - name: Admission cost and ordering improvement
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
       - name: FastPay root-profile limits and compact recovery filings
@@ -142,7 +153,7 @@ jobs:
       - name: Keyed ledger lock order
         run: |
           cargo test --locked -p postfiat-storage --features ledger-engine,admission-work-counts,block-work-counts,test-ledger-faults --lib -- cached_fence_read_and_committing_checkpoint_install_both_finish
-          cargo test --locked -p postfiat-node --features keyed-ledger --lib -- block_commit_checkpoint_install_and_fence_read_both_finish
+          cargo test --locked -p postfiat-node --features new-devnet-accounts --lib -- block_commit_checkpoint_install_and_fence_read_both_finish
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --features postfiat-state-engine/work-counts --locked -- -D warnings
 
@@ -296,8 +307,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20.20.2"
+          cache: npm
+          cache-dependency-path: wallet-proxy/package-lock.json
+      - name: Install wallet-proxy dependencies
+        # wallet-proxy's modules let fastpay_proxy_settlement drive five live proxies against six local validators.
+        run: npm ci --prefix wallet-proxy
       - name: Validator block loop tests, alone on one thread
         run: |
+          cargo build --release --locked -p postfiat-node --bin postfiat-node
+          export POSTFIAT_NODE_BIN="$PWD/target/release/postfiat-node"
           cargo test --release --locked -p postfiat-node --bin postfiat-node \
             validator_loop::tests -- --include-ignored --test-threads=1 --nocapture
       - name: Validator set changes on a real-transport network, alone
@@ -372,8 +393,10 @@ jobs:
       - name: cargo test
         run: |
           cargo test --workspace --exclude postfiat-node --features postfiat-crypto-provider/admission-work-counts,postfiat-storage/admission-work-counts,postfiat-storage/block-work-counts,postfiat-storage/test-ledger-faults --locked --no-fail-fast -- --skip pq_ \
+            --skip owned_transfer_recovery_tests::fastpay_strict_votes \
             --skip tests::fail_fast_dos_rejects_bad_sig_bad_pow_and_aborts_siblings
           cargo test --locked --manifest-path tools/tasknode-validator-binding/Cargo.toml
+          cargo test --manifest-path third_party/fips204/Cargo.toml --lib
       - name: Fail-fast timing test of the PQ verifier, optimized and alone
         # Its bounds are milliseconds for rejecting a bad payment. They are a
         # property of the optimized verifier, so it runs in a release build.

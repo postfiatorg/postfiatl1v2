@@ -18,7 +18,7 @@ Source files read for the compatibility trace:
 - `crates/execution/src/nav_vault_asset_execution.rs`, `pftl_source_settlement.rs`, `issued_asset_ledger_helpers.rs`, `nft_escrow_asset_execution.rs`, `nav_sp1_verifier.rs`, `pftl_uniswap_ethereum_verification.rs`, `market_nav_execution_tests.rs`, and `core_asset_execution_tests.rs`.
 - `crates/node/src/vault_bridge_workflows.rs`, `state_commitment.rs`, `market_bridge.rs`, and `execution_actions.rs`.
 - `scripts/a666-pfusdc-reserve-demo.py`, `scripts/test-a666-pfusdc-reserve-demo.py`, `scripts/a666-build-live-nav-mark-ops.py`, `scripts/a666-build-route-epoch-advance.py`, and `python/postfiat_rpc/testnet_path.py`.
-- `docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md` and `docs/specs/pfusdc-arc-tier4-spec-20260828.md`; the frozen files below and the release-repair proof identity record.
+- [`docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md) and [`docs/specs/pfusdc-arc-tier4-spec-20260828.md`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-tier4-spec-20260828.md); the frozen files below and the release-repair proof identity record.
 
 All candidate links pin the full candidate commit. Archived readbacks are evidence of their recorded state, not current state or Z3 authorization.
 

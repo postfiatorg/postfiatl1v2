@@ -116,7 +116,7 @@ unknown voters and installation over retained V1 state.
 **File and line at `15126ac3`:**
 [`crates/types/src/pfusdc_tier4_types.rs:309`](https://github.com/postfiatorg/postfiatl1v2/blob/15126ac3408f3afe58cf4e4ed4c31d00efa04366/crates/types/src/pfusdc_tier4_types.rs#L309).
 Supporting paths: `crates/execution/src/nav_vault_asset_execution.rs:1404` and
-`programs/pfusdc-arc-ingress/src/lib.rs:245`.
+[`programs/pfusdc-arc-ingress/src/lib.rs:245`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfusdc-arc-ingress/src/lib.rs#L245).
 
 **Condition:** two distinct valid vault deposits occur in the same finalized
 Arc block, or a newer deposit is submitted before an older unclaimed deposit.

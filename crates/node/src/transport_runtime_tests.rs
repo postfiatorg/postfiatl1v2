@@ -5,6 +5,16 @@ mod bounded_accept_tests {
     use std::sync::mpsc;
 
     #[test]
+    fn proposal_failure_preserves_would_block_across_transport() {
+        use std::io::{Error, ErrorKind};
+        let retry = proposal_failure("proposal failed", Error::new(ErrorKind::WouldBlock, "tip moved"));
+        assert!(retry.contains("WouldBlock: tip moved"), "{retry}");
+        assert!(retry.contains("refresh the parent and retry"), "{retry}");
+        let refused = proposal_failure("proposal failed", Error::new(ErrorKind::InvalidData, "invalid fence"));
+        assert_eq!(refused, "proposal failed: invalid fence");
+    }
+
+    #[test]
     fn limits_and_deadlines() {
         let worker = thread::spawn(|| Err("storage_writer_busy".to_string()));
         assert!(join_transport_worker(worker, false).is_ok());

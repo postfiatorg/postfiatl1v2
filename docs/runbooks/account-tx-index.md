@@ -18,9 +18,8 @@ a reset, snapshot restore or validator upgrade.
 
 ## How reads work
 
-`account_tx` is a read-only public RPC method for account history: transparent
-transactions, including `payment_v2` memo contents, and transparent credits
-from shielded withdrawals. Row fields are documented in
+`account_tx` returns transparent transactions, public effects of shielded
+batches and confirmed FastPay effects from every block kind. Row fields are documented in
 `docs/rpc/account-history.md`.
 It reads an account's rows from its chunk files when `account_tx_index_meta.json`
 matches the local chain/genesis/protocol/tip. If the disk metadata is absent,
@@ -121,10 +120,12 @@ block; the metadata is written last, so reads use the archive scan until then.
 ## Upgrade Backfill
 
 Use the schema of the installed binary. In `crates/node/src/account_tx_disk_index.rs`,
-index schema `postfiat-account-tx-index-v8` (disk index
-`postfiat-account-tx-disk-index-v8`, account files
-`postfiat-account-tx-account-head-v8` and `postfiat-account-tx-account-chunk-v8`)
-records FastPay asset IDs and resolves independent object keys.
+index schema `postfiat-account-tx-index-v9` (disk index
+`postfiat-account-tx-disk-index-v9`, account files
+`postfiat-account-tx-account-head-v9` and `postfiat-account-tx-account-chunk-v9`)
+includes FastPay payments anchored by governance and bridge blocks. A v8
+index can match the chain tip while missing those payments.
+v8 recorded FastPay asset IDs and resolved independent object keys.
 v7 added Solana deposit credits and withdrawal roles on root-account chains.
 v6 added confirmed FastPay v3 effects and v5 added public PQ deposits and exit credits.
 v4 changed attribution of the
@@ -139,16 +140,21 @@ postfiat-node account-tx-index-build --data-dir "$DATA"
 postfiat-node account-tx-index-status --data-dir "$DATA"
 ```
 
-An older index (v1 through v7) is never read or extended, so this build re-reads
-every retained block and writes the v8 files. For a v1 index that also
+An older index (v1 through v8) is never read or extended, so this build re-reads
+every retained block and writes the v9 files. For a v1 index that also
 backfills memo contents and historical shielded withdrawals. Before the
 rebuild, status reports `index_usable: false` with
 `unsupported account_tx index schema` (and `disk_index_reason` with the disk
 schema), commits leave the old files as they are, and reads use the bounded
-archive scan (`index_used: false`), which already returns the current rows.
-After it, status reports both indexes usable and reads return
-`index_used: true`. The build removes the old shard files. Rows for history
-pruned below the retained base are not rebuilt.
+archive scan (`index_used: false`, scanning at most 512 retained blocks), which
+already returns the current rows. After the build completes, check
+`account_tx_index_status` immediately to confirm `index_usable` and
+`disk_index_usable` are `true`, both lag counters are `0`, and both indexed tip
+heights match `current_tip_height`: any blocks committed while the build was
+running leave the index behind the tip again, and later commits will skip
+appending across the gap until `account-tx-index-build` is run again to catch it
+up. Once caught up, reads return `index_used: true`. The build removes the old
+shard files. Rows for history pruned below the retained base are not rebuilt.
 
 ### Rebuild and verify a validator generation
 
@@ -164,7 +170,7 @@ cargo build --locked --release -p postfiat-storage --bin postfiat-storage-verify
 sha256sum target/release/postfiat-storage-verify
 ```
 
-The schema checks below assume the v8 build. On each validator, run as
+The schema checks below assume the v9 build. On each validator, run as
 the service account with its existing data directory.
 Set `NODE` to the deployed validator executable, `VERIFY` to the maintenance
 executable and `DATA` to that validator's data directory. Set `EVIDENCE` to
@@ -188,8 +194,8 @@ jq -e --arg c "$CHAIN" --arg g "$GENESIS" --arg n "$VALIDATOR" \
 "$NODE" status --data-dir "$DATA" > "$EVIDENCE/after.json"
 date -u +%FT%TZ > "$EVIDENCE/end-utc"
 
-jq -e '.schema == "postfiat-account-tx-index-v8"' "$DATA/account_tx_index.json"
-jq -e '.schema == "postfiat-account-tx-disk-index-v8"' "$DATA/account_tx_index_meta.json"
+jq -e '.schema == "postfiat-account-tx-index-v9"' "$DATA/account_tx_index.json"
+jq -e '.schema == "postfiat-account-tx-disk-index-v9"' "$DATA/account_tx_index_meta.json"
 jq -e -n --slurpfile before "$EVIDENCE/before.json" --slurpfile after "$EVIDENCE/after.json" \
   --slurpfile i "$EVIDENCE/index-status.json" --slurpfile v "$EVIDENCE/integrity.json" '
   $after[0] as $a | $i[0] as $i | $v[0] as $v |
@@ -218,8 +224,9 @@ target/debug/postfiat-node account-tx-index-build \
 ```
 
 The local build report includes the aggregate and disk metadata paths, indexed
-height range, indexed transparent and shielded block and row counts, account
-count, shard count, tip hash, `index_usable`, and `disk_index_usable`.
+height range, block and row counts, account count, shard count, tip hash,
+`index_usable`, and `disk_index_usable`. The block count includes transparent
+and shielded batches plus any other block carrying FastPay effects.
 
 ## Check
 

@@ -1,6 +1,10 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('assert');
+const { once } = require('node:events');
+const { randomUUID } = require('node:crypto');
+const WebSocket = require('ws');
 const fs = require('fs');
 const net = require('net');
 const os = require('os');
@@ -22,6 +26,7 @@ function loadFreshProxy(envOverrides) {
     proxy,
     restore() {
       proxy.closeUpstreamRpcConnections();
+      process.off('exit', proxy.closeFastpayCertificateOutbox);
       proxy.closeFastpayCertificateOutbox();
       for (const [key, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[key];
@@ -82,6 +87,7 @@ async function startStubFleet(validatorIds, handler) {
           const request = JSON.parse(buffer.slice(0, newline));
           buffer = buffer.slice(newline + 1);
           const reply = handler(validatorId, request);
+          if (reply === null) continue;
           const write = () => {
             socket.write(`${JSON.stringify({
               version: 'postfiat-local-rpc-v1',
@@ -108,6 +114,79 @@ async function startStubFleet(validatorIds, handler) {
       await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
     },
   };
+}
+
+async function testFirstVoteWithSilentValidators() {
+  const ids = Array.from({ length: 25 }, (_, i) => `validator-${i}`);
+  const silent = new Set([ids[3], ids[11]]);
+  const late = ids[20];
+  const otherTip = ids[24];
+  const origin = 'https://wallet.example.test';
+  const auth = randomUUID();
+  const report = committeeReport(1, ids);
+  const { quorum, committee_epoch } = report.committee;
+  const order = { recovery: { committee_epoch, lock_id: 'first' } };
+  const order_json = JSON.stringify({ order });
+  let started, received;
+  const statuses = [];
+  const stub = await startStubFleet(ids, (validator_id, { method, params }) => {
+    if (method === 'status') statuses.push(validator_id);
+    if (silent.has(validator_id)) return null;
+    if (method === 'fastpay_recovery_committee') return { result: report };
+    if (method === 'status') {
+      return { delayMs: validator_id === late ? 300 : 0, result: {
+        validator_id, block_height: 10, block_tip_hash: validator_id === otherTip ? 'other' : 'tip', state_root: 'root',
+      } };
+    }
+    if (method === 'owned_apply_v3') {
+      assert.notStrictEqual(validator_id, otherTip);
+      return { result: { schema: 'postfiat-fastpay-apply-ack-v1', committee_epoch,
+        validator_id, lock_id: order.recovery.lock_id, signature_hex: 'bb' } };
+    }
+    assert.strictEqual(method, 'owned_sign_v3');
+    received = performance.now();
+    assert.strictEqual(validator_id, params.validator_id);
+    return { result: { validator_id, signature_hex: 'aa' } };
+  });
+  const loaded = loadFreshProxy({
+    RPC_FLEET: stub.fleetEnv, ALLOWED_ORIGINS: origin, WALLET_PROXY_API_TOKEN: auth,
+    FASTPAY_ROUTE_WARMUP_ENABLED: 'false', ENABLE_UPSTREAM_KEEPALIVE: 'true',
+  });
+  const { proxy } = loaded;
+  let ws;
+  try {
+    proxy.server.listen(0, '127.0.0.1');
+    await once(proxy.server, 'listening');
+    ws = new WebSocket(`ws://127.0.0.1:${proxy.server.address().port}`, { origin });
+    await once(ws, 'open');
+    assert.strictEqual(statuses.length, 0);
+    const request = { version: 'postfiat-local-rpc-v1', id: 'first', method: 'owned_sign_v3',
+      params: { validator_id: ids[0], order_json }, proxy_auth_token: auth };
+    started = performance.now();
+    ws.send(JSON.stringify(request));
+    const [data] = await once(ws, 'message', { signal: AbortSignal.timeout(12000) });
+    const reply = JSON.parse(data);
+    assert.strictEqual(reply.result?.validator_id, ids[0]);
+    const elapsed = Math.round(received - started);
+    console.log(`FastPay first vote received with 2 of 25 validators silent: ${elapsed} ms`);
+    assert.ok(elapsed < 1000, 'first vote waited for silent validators');
+    assert.ok(reply.proxy_route.converged_count >= quorum);
+    const votes = ids.filter(id => !silent.has(id)).slice(0, quorum).map(validator_id => ({ validator_id }));
+    const { result } = await proxy.broadcastFastpayMutation({
+      id: 'apply', method: 'owned_apply_v3', params: { cert_json: JSON.stringify({ order, votes }) },
+    });
+    assert.strictEqual(result.apply_acknowledgements.length, quorum);
+    assert.ok(performance.now() - started < 1000, 'certificate waited for silent validators');
+    const route = validator_id => proxy.chooseOwnedVoteEndpoint({ params: { validator_id, order_json } }, request.method);
+    assert.strictEqual((await route(late)).endpoint.validatorId, late);
+    await assert.rejects(route(otherTip), /not in the converged majority/);
+    assert.deepStrictEqual(statuses.sort(), [...ids].sort());
+  } finally {
+    ws?.terminate();
+    proxy.server.close();
+    loaded.restore();
+    await stub.close();
+  }
 }
 
 async function testFleetLargerThanCommittee() {
@@ -1126,6 +1205,7 @@ async function testStrictCommitteeEpochValidationAndActiveFlag() {
 }
 
 async function main() {
+  await testFirstVoteWithSilentValidators();
   await testFleetLargerThanCommittee();
   await testFleetSmallerAndShiftedFromCommittee();
   await testEpochRotationAndUnknownEpochFailClosed();

@@ -500,8 +500,32 @@ fn nav_asset_lifecycle_finalizes_mints_redeems_and_halts() {
     assert_eq!(receipt.code, "nav_asset_halted");
 }
 
-#[test]
-fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
+fn assert_arbitrum_ingress_closed(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    tx: &SignedAssetTransaction,
+    activation: u64,
+    code: &str,
+) {
+    let rules = AssetExecutionCompatibility::strict()
+        .with_arbitrum_bridge_retirement_v1_activation_height(Some(activation));
+    for height in [activation, activation + 1] {
+        let mut trial = ledger.clone();
+        let rejected =
+            execute_asset_transaction_with_compatibility(genesis, &mut trial, tx, height, rules);
+        assert!(!rejected.accepted);
+        assert_eq!(rejected.code, code);
+        assert_eq!(&trial, ledger);
+    }
+}
+
+fn minted_vault_bridge_burn_fixture() -> (
+    Genesis,
+    LedgerState,
+    MlDsa65KeyPair,
+    MlDsa65KeyPair,
+    SignedAssetTransaction,
+) {
     let genesis = fixture_genesis("postfiat-local");
     let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
     let holder_key = ml_dsa_65_keygen().expect("holder keygen");
@@ -648,6 +672,9 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
             expires_at_height: 1_000,
             bridge_deposit_evidence: Some(bridge_evidence.clone()),
         }),
+    );
+    assert_arbitrum_ingress_closed(
+        &genesis, &ledger, &receipt_submit, 6, "arbitrum_bridge_receipt_retired",
     );
     assert!(execute_asset_transaction(&genesis, &mut ledger, &receipt_submit, 6).accepted);
     let receipt_id = ledger.vault_bridge_receipts[0].receipt_id.clone();
@@ -888,6 +915,9 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
             },
         ),
     );
+    assert_arbitrum_ingress_closed(
+        &genesis, &ledger, &mint, 14, "arbitrum_bridge_mint_retired",
+    );
     assert!(execute_asset_transaction(&genesis, &mut ledger, &mint, 14).accepted);
     assert_eq!(
         ledger
@@ -932,7 +962,23 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
                 .to_string(),
         }),
     );
-    // An open Solana exit over the whole Solana custody leaves this Ethereum burn,
+    (genesis, ledger, issuer_key, holder_key, burn_to_redeem)
+}
+
+#[test]
+fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
+    let (genesis, mut ledger, issuer_key, holder_key, burn_to_redeem) =
+        minted_vault_bridge_burn_fixture();
+    let holder = fixture_address(&holder_key.public_key);
+    let issuer = fixture_address(&issuer_key.public_key);
+    let bucket = &ledger.vault_bridge_bucket_states[0];
+    let asset_id = bucket.asset_id.clone();
+    let bucket_id = bucket.bucket_id.clone();
+    let policy_hash = bucket.policy_hash.clone();
+    let counted_value = bucket.counted_value_atoms;
+    let reserve_packet_hash = ledger.nav_assets[0].finalized_reserve_packet_hash.clone();
+
+    // An open Solana exit over the whole Solana custody leaves this Arbitrum burn,
     // its redemption and its packet bytes exactly as they are without it.
     let mut with_solana_exit = ledger.clone();
     let mut exit_compatibility = AssetExecutionCompatibility::strict()
@@ -2136,6 +2182,387 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
         &values,
     )
     .is_err());
+}
+
+#[test]
+fn arbitrum_retirement_preserves_signed_replay_and_allows_existing_profile_bindings() {
+    use AssetTransactionOperation as Op;
+    let genesis = fixture_genesis("postfiat-local");
+    let key = ml_dsa_65_keygen().unwrap();
+    let issuer = fixture_address(&key.public_key);
+    let asset = AssetDefinition::new(&genesis.chain_id, &issuer, "PFUSDC", 1, 6).unwrap();
+    let evidence = vault_bridge_evidence(10, "91");
+    let policy = "42".repeat(48);
+    let historical = AssetExecutionCompatibility::strict();
+    let scheduled = historical.with_arbitrum_bridge_retirement_v1_activation_height(Some(10));
+
+    for kind in [
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1,
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
+        NAV_PROFILE_VERIFIER_MULTI_FETCH,
+    ] {
+        let observer = kind == NAV_PROFILE_VERIFIER_MULTI_FETCH;
+        let mut ledger = LedgerState::new_with_assets(
+            vec![fixture_account(
+                issuer.clone(),
+                100_000,
+                Some(fixture_public(&key)),
+            )],
+            vec![asset.clone()],
+            vec![],
+        );
+        let register = NavProfileRegisterOperation {
+            registrant: issuer.clone(),
+            verifier_kind: kind.into(),
+            source_class: format!("vault_bridge:{}", evidence.source_domain()),
+            max_snapshot_age_blocks: 100,
+            max_epoch_gap_blocks: 100,
+            min_attestations: u64::from(observer),
+            bridge_observer_min_confirmations: u64::from(observer),
+            valuation_policy_hash: if observer {
+                policy.clone()
+            } else {
+                "42".repeat(32)
+            },
+            vault_bridge_route_policy_hash: policy.clone(),
+            sp1_program_vkey: if observer {
+                String::new()
+            } else {
+                format!("0x{}", "66".repeat(32))
+            },
+            sp1_proof_encoding: if observer {
+                String::new()
+            } else {
+                NAV_SP1_PROOF_ENCODING_GROTH16.into()
+            },
+            max_proof_bytes: 4096,
+            max_public_values_bytes: 16384,
+            challenge_window_blocks: 0,
+            settle_deadline_blocks: 0,
+            min_challenge_bond: 0,
+            tolerance_bp: 0,
+            public_values_schema: String::new(),
+            source_manifest_hash: String::new(),
+            valuation_unit_id: String::new(),
+            max_observation_span_blocks: 0,
+            allow_controlled_sources: false,
+        };
+        let binding = NavAssetRegisterOperation {
+            issuer: issuer.clone(),
+            asset_id: asset.asset_id.clone(),
+            reserve_operator: issuer.clone(),
+            proof_profile: register.to_profile().unwrap().profile_id,
+            valuation_unit: "SOURCE_UNIT".into(),
+            redemption_account: issuer.clone(),
+        };
+        let mut deposit = vault_bridge_stage1_propose_operation(
+            asset.asset_id.clone(),
+            policy.clone(),
+            evidence.clone(),
+        );
+        deposit.proposer = issuer.clone();
+        if !observer {
+            deposit.source_proof_kind = kind.into();
+            deposit.source_proof_bytes = vec![1];
+            deposit.source_public_values = vec![2];
+            deposit.source_proof_hash = postfiat_types::pfusdc_ingress_proof_hash_v1(&[1]);
+            deposit.source_public_values_hash =
+                postfiat_types::pfusdc_ingress_public_values_hash_v1(&[2]);
+        }
+        deposit.validate().unwrap();
+        for (seq, tx_kind, op, code) in [
+            (
+                1,
+                NAV_PROFILE_REGISTER_TRANSACTION_KIND,
+                Op::NavProfileRegister(register),
+                Some("arbitrum_bridge_profile_retired"),
+            ),
+            (
+                2,
+                NAV_ASSET_REGISTER_TRANSACTION_KIND,
+                Op::NavAssetRegister(binding),
+                None,
+            ),
+            (
+                3,
+                VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND,
+                Op::VaultBridgeDepositPropose(deposit),
+                Some("arbitrum_bridge_deposit_retired"),
+            ),
+        ] {
+            let tx = signed_asset_transaction_with_minimum_fee(
+                &genesis, &ledger, &key, tx_kind, seq, op,
+            );
+            if let Some(code) = code {
+                assert_arbitrum_ingress_closed(&genesis, &ledger, &tx, 10, code);
+            } else {
+                for height in [10, 11] {
+                    let mut trial = ledger.clone();
+                    let result = execute_asset_transaction_with_compatibility(
+                        &genesis, &mut trial, &tx, height, scheduled,
+                    );
+                    assert!(result.accepted, "{kind}: {result:?}");
+                    assert_eq!(
+                        trial.nav_asset(&asset.asset_id).unwrap().proof_profile,
+                        ledger.nav_proof_profiles[0].profile_id
+                    );
+                }
+            }
+            let mut replay = ledger.clone();
+            let old = execute_asset_transaction_with_compatibility(
+                &genesis,
+                &mut ledger,
+                &tx,
+                9,
+                historical,
+            );
+            let restored = execute_asset_transaction_with_replay_compatibility(
+                &genesis,
+                &mut replay,
+                &tx,
+                9,
+                scheduled,
+            );
+            // The observer deposit was admissible. Dummy SP1 bytes must still fail verification.
+            assert_eq!(old.accepted, seq < 3 || observer, "{kind}: {old:?}");
+            if let Some(code) = code {
+                assert_ne!(old.code, code);
+            }
+            assert_eq!(
+                serde_json::to_vec(&(&ledger, old)).unwrap(),
+                serde_json::to_vec(&(replay, restored)).unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+fn arbitrum_retirement_allows_rebinding_to_disambiguate_a_pinned_exit() {
+    let (genesis, mut ledger, issuer_key, holder_key, burn) = minted_vault_bridge_burn_fixture();
+    let bucket = &ledger.vault_bridge_bucket_states[0];
+    let asset_id = bucket.asset_id.clone();
+    let issuer = fixture_address(&issuer_key.public_key);
+    let original = &ledger.nav_proof_profiles[0];
+    let arb_id = original.profile_id.clone();
+    // Two pre-existing Arbitrum profiles share the source and bucket policy.
+    let mut sibling = original.clone();
+    sibling.bridge_observer_min_confirmations += 1;
+    let sibling = sibling
+        .with_vault_bridge_route_policy_hash(&bucket.policy_hash)
+        .unwrap();
+    let mut eth = original.clone();
+    eth.source_class = eth.source_class.replace(":42161:", ":1:");
+    let eth = eth
+        .with_vault_bridge_route_policy_hash("b4".repeat(48))
+        .unwrap();
+    let eth_id = eth.profile_id.clone();
+    ledger.nav_proof_profiles.extend([sibling, eth]);
+
+    let rules = AssetExecutionCompatibility::strict()
+        .with_arbitrum_bridge_retirement_v1_activation_height(Some(15));
+    let apply = |ledger: &mut LedgerState, tx: &SignedAssetTransaction, height| {
+        execute_asset_transaction_with_compatibility(&genesis, ledger, tx, height, rules)
+    };
+    let bind = |ledger: &mut LedgerState, profile: &str, sequence, height| {
+        let tx = signed_asset_transaction_with_minimum_fee(
+            &genesis,
+            ledger,
+            &issuer_key,
+            NAV_ASSET_REGISTER_TRANSACTION_KIND,
+            sequence,
+            AssetTransactionOperation::NavAssetRegister(NavAssetRegisterOperation {
+                issuer: issuer.clone(),
+                asset_id: asset_id.clone(),
+                reserve_operator: issuer.clone(),
+                proof_profile: profile.into(),
+                valuation_unit: "SOURCE_UNIT".into(),
+                redemption_account: issuer.clone(),
+            }),
+        );
+        let result = apply(ledger, &tx, height);
+        assert!(result.accepted, "{result:?}");
+        assert_eq!(ledger.nav_asset(&asset_id).unwrap().proof_profile, profile);
+    };
+    bind(&mut ledger, &eth_id, 9, 16);
+    let before = ledger.clone();
+    let rejected = apply(&mut ledger, &burn, 17);
+    assert!(!rejected.accepted);
+    assert_eq!(rejected.code, "ambiguous_vault_bridge_pinned_profile");
+    assert_eq!(ledger, before);
+
+    bind(&mut ledger, &arb_id, 10, 18);
+    let result = apply(&mut ledger, &burn, 19);
+    assert!(result.accepted, "{result:?}");
+    assert_eq!(ledger.vault_bridge_bucket_states[0].outstanding_vault_bridge_atoms, 4_000_000);
+    let exit = &ledger.vault_bridge_redemptions[0];
+    assert_eq!(exit.withdrawal_packet.source_chain_id, 42_161);
+    assert_eq!(exit.amount_atoms, 1_000_000);
+    let (settlement_receipt_hash, observation) =
+        withdrawal_attestation_for_redemption(exit, &holder_key);
+    let settle = signed_asset_transaction_with_minimum_fee(
+        &genesis,
+        &ledger,
+        &issuer_key,
+        VAULT_BRIDGE_REDEEM_SETTLE_TRANSACTION_KIND,
+        11,
+        AssetTransactionOperation::VaultBridgeRedeemSettle(VaultBridgeRedeemSettleOperation {
+            issuer_or_redemption_account: issuer,
+            asset_id,
+            redemption_id: exit.redemption_id.clone(),
+            settlement_receipt_hash,
+            settled_atoms: exit.amount_atoms,
+            withdrawal_observations: vec![observation],
+        }),
+    );
+    let result = apply(&mut ledger, &settle, 20);
+    assert!(result.accepted, "{result:?}");
+    assert_eq!(
+        ledger.vault_bridge_redemptions[0].state,
+        VAULT_BRIDGE_REDEMPTION_STATE_SETTLED
+    );
+    assert_eq!(ledger.vault_bridge_bucket_states[0].redemption_queue_atoms, 0);
+    ledger.validate_asset_state(&genesis.chain_id).unwrap();
+}
+
+#[test]
+fn arbitrum_retirement_preserves_pinned_burn_execution_and_replay() {
+    let genesis = fixture_genesis("postfiat-local");
+    let (mut ledger, key, issuer, asset_id, _) = vault_bridge_stage2_redemption_fixture();
+    let owner = fixture_address(&key.public_key);
+    let mut line = TrustLine::new(&owner, &issuer, &asset_id, 100, 0).unwrap();
+    line.balance = 100;
+    ledger.trustlines.push(line);
+    let nav = &mut ledger.nav_assets[0];
+    nav.finalized_epoch = 1;
+    nav.finalized_reserve_packet_hash = "c4".repeat(48);
+    nav.nav_per_unit = VAULT_BRIDGE_UNIT;
+
+    // Keep the active Arbitrum profile while adding a pinned Ethereum bucket.
+    let arb = &ledger.vault_bridge_bucket_states[0];
+    let arb_id = arb.bucket_id.clone();
+    let domain = arb.source_domain.replace(":42161:", ":1:");
+    let mut eth = VaultBridgeBucketState::new(&asset_id, &domain, "b4".repeat(48), 10).unwrap();
+    eth.gross_receipt_atoms = 100;
+    eth.counted_value_atoms = 100;
+    eth.outstanding_vault_bridge_atoms = 100;
+    let eth_id = eth.bucket_id.clone();
+    ledger.nav_proof_profiles.push(
+        NavProofProfile::new(
+            &issuer,
+            NAV_PROFILE_VERIFIER_MULTI_FETCH,
+            format!("vault_bridge:{domain}"),
+            100,
+            0,
+            100,
+            0,
+            0,
+            1,
+            0,
+            &eth.policy_hash,
+            "",
+            "",
+            0,
+            0,
+        )
+        .unwrap(),
+    );
+    ledger.vault_bridge_bucket_states.push(eth);
+    let burn = |bucket_id: &str, chain: u64| {
+        signed_asset_transaction_with_minimum_fee(
+            &genesis,
+            &ledger,
+            &key,
+            VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND,
+            1,
+            AssetTransactionOperation::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+                venue: None,
+                owner: owner.clone(),
+                issuer: issuer.clone(),
+                asset_id: asset_id.clone(),
+                bucket_id: bucket_id.into(),
+                amount_atoms: 10,
+                epoch: 1,
+                reserve_packet_hash: "c4".repeat(48),
+                destination_ref: format!(
+                    "evm-erc20:{chain}:0x4444444444444444444444444444444444444444"
+                ),
+            }),
+        )
+    };
+    let historical = AssetExecutionCompatibility::strict();
+    let scheduled = historical.with_arbitrum_bridge_retirement_v1_activation_height(Some(13));
+    assert_eq!(
+        historical.arbitrum_bridge_retirement_v1_activation_height,
+        None
+    );
+    for (bucket_id, chain) in [(&arb_id, 42_161), (&eth_id, 1)] {
+        let tx = burn(bucket_id, chain);
+        for height in [12, 13, 14] {
+            let mut original = ledger.clone();
+            let old = execute_asset_transaction_with_compatibility(
+                &genesis,
+                &mut original,
+                &tx,
+                height,
+                historical,
+            );
+            assert!(old.accepted, "{old:?}");
+            let mut trial = ledger.clone();
+            let result = execute_asset_transaction_with_compatibility(
+                &genesis, &mut trial, &tx, height, scheduled,
+            );
+            assert_eq!(result, old);
+            assert_eq!(trial, original);
+            let mut replay = ledger.clone();
+            let restored = execute_asset_transaction_with_replay_compatibility(
+                &genesis,
+                &mut replay,
+                &tx,
+                height,
+                scheduled,
+            );
+            assert_eq!(restored, old);
+            assert_eq!(replay, original);
+        }
+    }
+    // Open exits still require the destination to match the pinned bucket.
+    for tx in [
+        burn(&arb_id, 1),
+        burn(&eth_id, 42_161),
+        burn(&eth_id, 421_614),
+    ] {
+        let mut trial = ledger.clone();
+        let rejected =
+            execute_asset_transaction_with_compatibility(&genesis, &mut trial, &tx, 13, scheduled);
+        assert_eq!(rejected.code, "bad_vault_bridge_redemption");
+        assert_eq!(trial, ledger);
+    }
+}
+
+#[test]
+fn arbitrum_retirement_covers_direct_receipts_and_leaves_arc_admission_alone() {
+    let evidence = vault_bridge_evidence(7, "31");
+    let receipt = AssetTransactionOperation::VaultBridgeReceiptSubmit(VaultBridgeReceiptSubmitOperation {
+        operator: "operator".into(),
+        asset_id: "ab".repeat(48),
+        source_domain: evidence.source_domain(),
+        source_asset: evidence.source_asset_ref(),
+        claim_type: VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT.into(),
+        amount_atoms: evidence.amount_atoms,
+        source_tx_or_attestation: evidence.source_tx_or_attestation(),
+        finality_ref: evidence.finality_ref(),
+        vault_id: evidence.vault_id(),
+        policy_hash: "42".repeat(48),
+        expires_at_height: 100,
+        bridge_deposit_evidence: Some(evidence),
+    });
+    let (_, ledger, arc) = arc_real_proof_propose_fixture();
+    assert_eq!(
+        arbitrum_bridge_retirement_rejection(&ledger, &receipt).unwrap().0,
+        "arbitrum_bridge_receipt_retired"
+    );
+    let proposal = AssetTransactionOperation::VaultBridgeDepositPropose(arc);
+    assert!(arbitrum_bridge_retirement_rejection(&ledger, &proposal).is_none());
 }
 
 /// The one live Arc deposit with a real Groth16 proof, ready to propose on a
@@ -3371,7 +3798,7 @@ fn lane_c_ethereum_finality_claim_credits_spendable_directly_and_skips_bonded_es
     ledger.asset_definitions.push(asset.clone());
     ledger.nav_proof_profiles.push(profile);
     ledger.nav_assets.push(nav_asset);
-    ledger.vault_bridge_deposits.push(deposit);
+    ledger.vault_bridge_deposits.push(deposit.clone());
 
     let unclaimed_ledger = ledger.clone();
 
@@ -3678,7 +4105,25 @@ fn vault_bridge_challenged_bridge_deposit_cannot_be_counted() {
 
 #[test]
 fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
+    run_nav_subscription_vault_bridge(AssetExecutionCompatibility::strict());
+}
+
+#[test]
+fn arbitrum_retirement_allows_navcoin_mint_before_and_redemption_after_activation() {
+    let rules = AssetExecutionCompatibility::strict()
+        .with_arbitrum_bridge_retirement_v1_activation_height(Some(13));
+    assert!(!rules.arbitrum_bridge_retirement_v1_active(12)); // Mint
+    assert!(rules.arbitrum_bridge_retirement_v1_active(15)); // Redeem
+    run_nav_subscription_vault_bridge(rules);
+}
+
+fn run_nav_subscription_vault_bridge(rules: AssetExecutionCompatibility) {
     let genesis = fixture_genesis("postfiat-local");
+    let execute = |ledger: &mut LedgerState, tx: &SignedAssetTransaction, height| {
+        let result =
+            execute_asset_transaction_with_compatibility(&genesis, ledger, tx, height, rules);
+        assert!(result.accepted, "height {height}: {result:?}");
+    };
     let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
     let subscriber_key = ml_dsa_65_keygen().expect("subscriber keygen");
     let issuer = fixture_address(&issuer_key.public_key);
@@ -4049,7 +4494,8 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
             },
         ),
     );
-    assert!(execute_asset_transaction(&genesis, &mut ledger, &allocate, 11).accepted);
+    assert!(retired_bucket(&ledger, &bucket_id));
+    execute(&mut ledger, &allocate, 11);
     assert_eq!(ledger.vault_bridge_allocations.len(), 1);
     let allocation_id = ledger.vault_bridge_allocations[0].allocation_id.clone();
     assert_eq!(
@@ -4087,7 +4533,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
             settlement_amount_atoms: 5_000_000,
         }),
     );
-    assert!(execute_asset_transaction(&genesis, &mut ledger, &mint, 12).accepted);
+    execute(&mut ledger, &mint, 12);
     assert_eq!(
         ledger
             .trustline_for_account_asset(&subscriber, &nav_asset_id)
@@ -4096,22 +4542,24 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
         5_000_000
     );
     assert_eq!(ledger.vault_bridge_allocations[0].retired_at_height, 12);
-    ledger.vault_bridge_allocations[0].consumer_id =
-        nav_subscription_recipient_consumer_id(&nav_asset_id, &subscriber);
-    ledger.vault_bridge_allocations[0].allocation_id = vault_bridge_allocation_id(
-        &genesis.chain_id,
-        &ledger.vault_bridge_allocations[0].receipt_id,
-        &ledger.vault_bridge_allocations[0].asset_id,
-        &ledger.vault_bridge_allocations[0].bucket_id,
-        ledger.vault_bridge_allocations[0].amount_atoms,
-        &ledger.vault_bridge_allocations[0].purpose,
-        &ledger.vault_bridge_allocations[0].consumer_id,
-    )
-    .expect("recipient-scoped allocation id");
+    // Keep the original allocation intact across retirement. The historical
+    // case also exercises a recipient-scoped subscription.
+    if rules.arbitrum_bridge_retirement_v1_activation_height.is_none() {
+        let allocation = &mut ledger.vault_bridge_allocations[0];
+        allocation.consumer_id = nav_subscription_recipient_consumer_id(&nav_asset_id, &subscriber);
+        allocation.allocation_id = vault_bridge_allocation_id(
+            &genesis.chain_id,
+            &allocation.receipt_id,
+            &allocation.asset_id,
+            &allocation.bucket_id,
+            allocation.amount_atoms,
+            &allocation.purpose,
+            &allocation.consumer_id,
+        )
+        .expect("recipient-scoped allocation id");
+        allocation.validate().unwrap();
+    }
     let allocation_id = ledger.vault_bridge_allocations[0].allocation_id.clone();
-    ledger.vault_bridge_allocations[0]
-        .validate()
-        .expect("recipient-scoped retired nav subscription allocation is valid");
 
     let settlement_trust = signed_asset_transaction_with_minimum_fee(
         &genesis,
@@ -4129,7 +4577,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
             reserve_paid: TRUSTLINE_STATE_EXPANSION_FEE,
         }),
     );
-    assert!(execute_asset_transaction(&genesis, &mut ledger, &settlement_trust, 12).accepted);
+    execute(&mut ledger, &settlement_trust, 12);
 
     let nav_reserve_packet_hash_2 = "ac".repeat(48);
     let nav_reserve_submit_2 = signed_asset_transaction_with_minimum_fee(
@@ -4156,7 +4604,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
             sp1_public_values: Vec::new(),
         }),
     );
-    assert!(execute_asset_transaction(&genesis, &mut ledger, &nav_reserve_submit_2, 13).accepted);
+    execute(&mut ledger, &nav_reserve_submit_2, 13);
 
     let nav_finalize_2 = signed_asset_transaction_with_minimum_fee(
         &genesis,
@@ -4171,7 +4619,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
             reserve_packet_hash: nav_reserve_packet_hash_2.clone(),
         }),
     );
-    assert!(execute_asset_transaction(&genesis, &mut ledger, &nav_finalize_2, 14).accepted);
+    execute(&mut ledger, &nav_finalize_2, 14);
 
     let redeem = signed_asset_transaction_with_minimum_fee(
         &genesis,
@@ -4188,7 +4636,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
             reserve_packet_hash: nav_reserve_packet_hash_2.clone(),
         }),
     );
-    assert!(execute_asset_transaction(&genesis, &mut ledger, &redeem, 15).accepted);
+    execute(&mut ledger, &redeem, 15);
     let redemption_id = ledger.nav_redemptions[0].redemption_id.clone();
     assert_eq!(
         ledger
@@ -4239,8 +4687,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
                 &mut ledger,
                 tx,
                 16,
-                AssetExecutionCompatibility::strict()
-                    .with_navcoin_vault_safety_v1_activation_height(activation),
+                rules.with_navcoin_vault_safety_v1_activation_height(activation),
             )
         };
         for activation in [None, Some(17)] {
@@ -4272,7 +4719,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
             settlement_amount_atoms: 5_000_005,
         }),
     );
-    assert!(execute_asset_transaction(&genesis, &mut ledger, &settle, 16).accepted);
+    execute(&mut ledger, &settle, 16);
     assert_eq!(
         ledger.nav_redemptions[0].state,
         NAV_REDEMPTION_STATE_SETTLED
@@ -4322,7 +4769,9 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
             settlement_amount_atoms: 5_000_005,
         }),
     );
-    let receipt = execute_asset_transaction(&genesis, &mut ledger, &reused_allocation_mint, 17);
+    let receipt = execute_asset_transaction_with_compatibility(
+        &genesis, &mut ledger, &reused_allocation_mint, 17, rules,
+    );
     assert!(!receipt.accepted);
     assert_eq!(receipt.code, "vault_bridge_allocation_amount_mismatch");
     ledger

@@ -6,6 +6,25 @@ fn proof(key: &SignatureKeyPair, context: &[u8], bytes: &[u8]) -> String {
 }
 
 #[test]
+fn ledger_engine_accepts_a_registered_root_profile() {
+    mod registrations {
+        use crate as postfiat_types;
+        include!("../../test_support/validator_registrations.rs");
+    }
+    let mut genesis = Genesis::new("engine-profile");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    registrations::register(&mut genesis).unwrap();
+    genesis.validate().unwrap();
+    assert_eq!(
+        Genesis::from_json(&genesis.to_json().unwrap()).unwrap(),
+        genesis
+    );
+}
+
+#[test]
 fn registrations_rotation_and_retirement_follow_effective_heights() {
     let active = keygen(ACTIVE).unwrap();
     let emergency = keygen(EMERGENCY).unwrap();

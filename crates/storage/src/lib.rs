@@ -30,6 +30,7 @@ use postfiat_types::{
 use serde::{Deserialize, Serialize};
 
 pub mod backend_mode;
+pub mod cobalt_v2_store;
 #[cfg(feature = "ledger-engine")]
 mod engine_anchor;
 pub mod fastswap_store;
@@ -2957,12 +2958,31 @@ fn merge_appended_block(blocks: &mut BlockLog, block: BlockRecord) -> io::Result
     Ok(())
 }
 
+/// A new, independently authorized batch can repeat a committed amendment ID.
+/// Replay consumes one literal receipt per block. Only this exact zero-fee
+/// governance pair may append a rejection after an acceptance.
+pub fn rejected_amendment_replay(previous: &Receipt, next: &Receipt) -> bool {
+    previous.accepted
+        && next.code == "duplicate_amendment"
+        && *previous == Receipt::accepted(&previous.tx_id, "governance amendment applied")
+        && *next
+            == Receipt::rejected(
+                &previous.tx_id,
+                "duplicate_amendment",
+                "governance amendment already applied",
+            )
+}
+
 fn merge_appended_receipt(receipts: &mut Vec<Receipt>, receipt: Receipt) -> io::Result<()> {
     if let Some(existing) = receipts
         .iter_mut()
         .find(|existing| existing.tx_id == receipt.tx_id)
     {
         if existing == &receipt {
+            return Ok(());
+        }
+        if rejected_amendment_replay(existing, &receipt) {
+            receipts.push(receipt);
             return Ok(());
         }
         // A rejected governance operation can be retried with the same stable
@@ -3464,6 +3484,26 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn receipt_append_log_keeps_repeated_amendment_rejections_in_order() {
+        let accepted = Receipt::accepted("amendment", "governance amendment applied");
+        let duplicate = Receipt::rejected(
+            "amendment",
+            "duplicate_amendment",
+            "governance amendment already applied",
+        );
+        let mut rows = vec![accepted.clone()];
+        merge_appended_receipt(&mut rows, duplicate.clone()).unwrap();
+        merge_appended_receipt(&mut rows, duplicate.clone()).unwrap();
+        assert_eq!(rows, [accepted, duplicate.clone(), duplicate.clone()]);
+
+        let mut payment = vec![Receipt::accepted("amendment", "transfer applied")];
+        assert!(merge_appended_receipt(&mut payment, duplicate.clone()).is_err());
+        let mut conflict = duplicate;
+        conflict.fee_burned = 1;
+        assert!(merge_appended_receipt(&mut rows, conflict).is_err());
     }
 
     #[test]

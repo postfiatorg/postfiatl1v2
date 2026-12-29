@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // The fleet majority for owned_objects groups validators by the object view
 // and the returned page: equal answers at different heights agree; the same

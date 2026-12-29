@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "crates/arc-conformance",
     "crates/bench_harness",
     "crates/bridge",
     "crates/cobalt_adversarial_oracle",
@@ -32,12 +31,10 @@ members = [
     "crates/storage",
     "crates/types",
     "crates/wallet_wasm",
-    "tools/pftl-ingress-groth16-verify",
 ]
 exclude = [
     "tools/pft-binius-shielded-pq/rust-prover",
     "programs/pfusdc-egress",
-    "programs/pfusdc-ingress",
     "programs/pfusdc-sol-ingress",
     "programs/pftl-uniswap-receipt",
     "third_party/imbl-sized-chunks",
@@ -98,6 +95,11 @@ halo2_proofs = { path = "third_party/halo2_proofs" }
 opt-level = 3
 
 [profile.test.package.fips204]
+opt-level = 3
+
+# Registered engine fixtures sign the root and validator registrations before
+# exercising timed checkpoint and vote paths.
+[profile.test.package.fips205]
 opt-level = 3
 
 [profile.test.package.keccak]

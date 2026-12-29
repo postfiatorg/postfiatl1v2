@@ -31,11 +31,6 @@ const ETH_STAGES = new Set([
     'capturing_state_proof', 'proving', 'verifying', 'growing_backed_cap',
     'claiming', 'accepted', 'failed',
 ]);
-const ARBITRUM_STAGES = new Set([
-    'queued', 'confirming_deposit', 'waiting_for_arbitrum_finality',
-    'capturing_state_proof', 'proving', 'verifying', 'growing_backed_cap',
-    'claiming', 'accepted', 'failed',
-]);
 // Deposit amounts are consensus u64 values. There is deliberately no smaller
 // operator-configurable or route-specific business cap: every amount the
 // protocol can represent must be relayable after the vault accepts it.
@@ -55,10 +50,6 @@ const ROUTE_PROFILES = new Map([
     ['ethereum-mainnet-usdc-v1', {
         source_chain_id: 1,
         source_proof_kind: 'sp1-ethereum-finality-v1',
-    }],
-    ['arbitrum-one-usdc-v1', {
-        source_chain_id: 42161,
-        source_proof_kind: 'sp1-arbitrum-bonded-v1',
     }],
 ]);
 
@@ -154,8 +145,12 @@ function routeConfigFromEnvironment(env) {
     return parsed;
 }
 
+function configuredRouteId(raw) {
+    return String(raw?.route_id || '').trim().toLowerCase();
+}
+
 function normalizeRoute(raw) {
-    const routeId = String(raw?.route_id || '').trim().toLowerCase();
+    const routeId = configuredRouteId(raw);
     const sourceChainId = positiveInteger(raw?.source_chain_id, 0);
     const proofKind = String(raw?.source_proof_kind || '').trim();
     const programVkey = String(raw?.program_vkey || '').trim().toLowerCase();
@@ -196,7 +191,6 @@ function normalizeRoute(raw) {
         && (programVkey === SEPOLIA_P0_PROGRAM_VKEY || manifestHash === SEPOLIA_P0_MANIFEST_HASH)) {
         throw new Error('Sepolia P0 verifier identity cannot authorize the Ethereum mainnet route');
     }
-    const ethereum = proofKind === 'sp1-ethereum-finality-v1';
     const driverBin = validatePinnedFile(
         driverBinRaw, String(raw.driver_sha256 || '').toLowerCase(), 'bridge driver',
     );
@@ -228,7 +222,7 @@ function normalizeRoute(raw) {
         readiness_sha256: String(raw.readiness_sha256 || raw.driver_sha256).toLowerCase(),
         pinned_files: pinnedFiles,
         cwd: path.resolve(String(raw.cwd || process.cwd())),
-        stages: ethereum ? ETH_STAGES : ARBITRUM_STAGES,
+        stages: ETH_STAGES,
         readiness_timeout_ms: positiveInteger(
             raw.readiness_timeout_ms, 60_000, 1_000, MAX_READINESS_TIMEOUT_MS,
             `bridge route ${routeId} readiness_timeout_ms`,
@@ -267,11 +261,18 @@ function create(runtime = {}, options = {}) {
     const root = path.resolve(options.root || env.TRUSTLESS_BRIDGE_JOB_ROOT
         || path.join(os.homedir(), '.postfiat', 'wallet-proxy-8080', 'bridge-jobs-v2'));
     const routeRows = options.routes || routeConfigFromEnvironment(env);
-    const routes = new Map(routeRows.map((row) => {
-        const normalized = normalizeRoute(row);
-        return [normalized.route_id, normalized];
-    }));
-    if (routes.size !== routeRows.length) throw new Error('duplicate trustless bridge route_id');
+    const warn = options.warn || console.warn;
+    const routes = new Map();
+    for (const row of routeRows) {
+        // A legacy config can still name drivers and artifacts that have been removed.
+        if (configuredRouteId(row) === 'arbitrum-one-usdc-v1') {
+            warn('Skipping retired trustless bridge route arbitrum-one-usdc-v1. Remove it from the route configuration.');
+            continue;
+        }
+        const route = normalizeRoute(row);
+        if (routes.has(route.route_id)) throw new Error('duplicate trustless bridge route_id');
+        routes.set(route.route_id, route);
+    }
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const jobsRoot = path.join(root, 'jobs');
     fs.mkdirSync(jobsRoot, { recursive: true, mode: 0o700 });

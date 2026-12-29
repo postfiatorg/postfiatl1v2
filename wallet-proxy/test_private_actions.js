@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // W-1 segment S2: the gateway's private action routes against two stub
 // validators implementing private_action_submit / private_action_receipt.

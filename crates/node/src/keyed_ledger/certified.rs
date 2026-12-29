@@ -238,12 +238,13 @@ pub(super) fn execute(
                 Some(&view.wrapped()),
             )?,
         };
-        postfiat_execution::checkpoint_nav_cutoff(
+        postfiat_execution::checkpoint_nav_cutoff_with_governance(
             &mut ledger,
             parent.shielded.asset_orchard_balances(),
             view.height(),
             &root,
             gate,
+            Some(&post.governance),
         );
     }
     let parent_numbered_count =
