@@ -160,7 +160,8 @@ and rebuild both backup files from them.
 
    Nothing you type is shown. It prints the address if the words are right and
    an error if they are not. If it stops before asking, do not type the words:
-   the shell would show and save them.
+   the shell would show and save them. If typing stays hidden after Ctrl-C, run
+   `stty echo`.
 
 3. Only after that check passes, delete `words.txt`.
 

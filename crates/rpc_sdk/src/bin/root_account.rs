@@ -237,7 +237,9 @@ fn ask(prompt: &str) -> Result<Zeroizing<String>, String> {
     struct Shown<'a>(std::io::StdinLock<'a>, Termios);
     impl Drop for Shown<'_> {
         fn drop(&mut self) {
-            let _ = tcsetattr(&self.0, OptionalActions::Now, &self.1);
+            // Flush drops pasted lines after the first. The shell would show
+            // them, run them and save them.
+            let _ = tcsetattr(&self.0, OptionalActions::Flush, &self.1);
         }
     }
     let failed = |e| format!("cannot hide what you type: {e}");
@@ -257,11 +259,14 @@ fn ask(prompt: &str) -> Result<Zeroizing<String>, String> {
     let mut line = Zeroizing::new([0u8; 4096]);
     let read = rustix::io::read(&shown.0, &mut line[..])
         .map_err(|e| format!("cannot read the words or passphrase: {e}"))?;
+    // The terminal cuts a longer line but keeps its end, so a full buffer is
+    // the only sign of it.
+    if read == line.len() {
+        return Err("the line is too long for a terminal, use a file".into());
+    }
     let text = std::str::from_utf8(&line[..read])
         .map_err(|_| "the words and passphrase must be UTF-8 text")?;
-    let text = text
-        .strip_suffix('\n')
-        .ok_or("nothing was typed, or the line is too long for a terminal")?;
+    let text = text.strip_suffix('\n').ok_or("nothing was typed")?;
     Ok(Zeroizing::new(text.into()))
 }
 #[cfg(not(unix))]

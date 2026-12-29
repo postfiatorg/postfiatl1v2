@@ -364,6 +364,20 @@ fn an_exact_passphrase_file_keeps_what_the_line_option_drops() {
     refused(&both, "give one passphrase file");
 }
 
+/// Bytes the terminal would hand to the next program that reads it.
+#[cfg(target_os = "linux")]
+fn waiting(side: &std::fs::File) -> u64 {
+    // Outside line mode, so that a line without its end counts too.
+    use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
+    let before = tcgetattr(side).unwrap();
+    let mut raw = before.clone();
+    raw.local_modes.remove(LocalModes::ICANON);
+    tcsetattr(side, OptionalActions::Now, &raw).unwrap();
+    let bytes = rustix::io::ioctl_fionread(side).unwrap();
+    tcsetattr(side, OptionalActions::Now, &before).unwrap();
+    bytes
+}
+
 /// Runs the command on a terminal, answers each question, and returns the
 /// output with all that the terminal showed.
 #[cfg(target_os = "linux")]
@@ -407,12 +421,23 @@ fn at_a_terminal(dir: &Dir, args: &[&str], answers: &[&str]) -> (Output, String)
             errors.push(byte[0]);
         }
         assert!(!echo(), "typing is hidden once the question shows");
-        writeln!(main, "{answer}").unwrap();
+        // In one write, as a paste arrives. The command may be done after the
+        // first line, and nothing may follow it then.
+        main.write_all(format!("{answer}\n").as_bytes()).unwrap();
     }
-    asked.read_to_end(&mut errors).unwrap();
+    let start = errors.len();
+    let mut byte = [0];
+    while asked.read(&mut byte).unwrap() == 1 {
+        errors.push(byte[0]);
+        if errors[start..].ends_with(b"shown: ") {
+            child.kill().unwrap();
+            panic!("a question more than expected");
+        }
+    }
     let mut output = child.wait_with_output().unwrap();
     output.stderr = errors;
     assert!(echo(), "the terminal is as it was");
+    assert_eq!(waiting(&side), 0, "nothing typed is left for the shell");
     // A last mark, so that reading what the terminal showed cannot block.
     writeln!(&side, "<end>").unwrap();
     let mut shown = Vec::new();
@@ -469,9 +494,20 @@ fn a_terminal_asks_when_ready_and_never_shows_the_words() {
         hidden(&shown, 0);
     }
 
-    // A new wallet asks for its passphrase twice.
-    let create = ["new-words", "new-root", "new-day", "--passphrase-file", "-"];
+    // Words pasted one to a line: the first line is refused, the rest is dropped.
+    let lines = case.phrase.replace(' ', "\n");
     let before = dir.names();
+    let (output, shown) = run(&dir, "verify-phrase", &["-", address], &[&lines]);
+    dir.refused(&output, "expected 24 words, found 1", &before);
+    assert!(!shown.contains("abandon"), "{shown}");
+
+    // A terminal cuts a long line without a sign. That must not name a wallet.
+    let create = ["new-words", "new-root", "new-day", "--passphrase-file", "-"];
+    let long = "x".repeat(5000);
+    let (output, _) = run(&dir, "create-phrase", &create, &[&long]);
+    dir.refused(&output, "too long for a terminal", &before);
+
+    // A new wallet asks for its passphrase twice.
     let (output, shown) = run(&dir, "create-phrase", &create, &["TREZOR", "TREZ0R"]);
     dir.refused(&output, "the two passphrases differ", &before);
     hidden(&shown, 2);
