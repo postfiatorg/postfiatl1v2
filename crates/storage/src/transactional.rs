@@ -5078,6 +5078,7 @@ fn validate_receipt_history(
         ));
     }
     let mut previous: Option<&StoredReceiptOccurrenceV1> = None;
+    let mut seen_accepted = false;
     for occurrence in &history.occurrences {
         if occurrence.finalized_height == 0 {
             return Err(StorageError::new(
@@ -5089,7 +5090,8 @@ fn validate_receipt_history(
         if let Some(previous) = previous {
             if occurrence.finalized_height <= previous.finalized_height
                 || (occurrence.receipt != previous.receipt
-                    && (previous.receipt.accepted || !occurrence.receipt.accepted)
+                    && (seen_accepted || previous.receipt.accepted || !occurrence.receipt.accepted)
+                    && !super::rejected_amendment_replay(&previous.receipt, &occurrence.receipt)
                     && !(previous.domain_edit && occurrence.domain_edit))
             {
                 return Err(StorageError::new(
@@ -5098,6 +5100,7 @@ fn validate_receipt_history(
                 ));
             }
         }
+        seen_accepted |= occurrence.receipt.accepted;
         previous = Some(occurrence);
     }
     Ok(())
@@ -5114,8 +5117,10 @@ fn validate_receipt_transition(
             "receipt occurrence history is empty",
         )
     })?;
+    let seen_accepted = history.occurrences.iter().any(|o| o.receipt.accepted);
     if previous.receipt == *receipt
-        || (!previous.receipt.accepted && receipt.accepted)
+        || (!seen_accepted && !previous.receipt.accepted && receipt.accepted)
+        || super::rejected_amendment_replay(&previous.receipt, receipt)
         || (previous.domain_edit && domain_edit)
     {
         return Ok(());
@@ -7229,6 +7234,70 @@ mod tests {
                 .ordered_batch_count,
             1
         );
+    }
+
+    #[test]
+    fn receipt_history_keeps_the_rejection_after_a_committed_amendment() {
+        let accepted = Receipt::accepted("amendment", "governance amendment applied");
+        let duplicate = Receipt::rejected(
+            "amendment",
+            "duplicate_amendment",
+            "governance amendment already applied",
+        );
+        let mut history = StoredReceiptHistoryV1 {
+            schema: STORED_RECEIPT_HISTORY_SCHEMA.to_owned(),
+            occurrences: vec![StoredReceiptOccurrenceV1 {
+                domain_edit: false,
+                finalized_height: 1,
+                receipt: accepted,
+            }],
+        };
+        validate_receipt_transition(&history, &duplicate, false).unwrap();
+        history.occurrences.push(StoredReceiptOccurrenceV1 {
+            domain_edit: false,
+            finalized_height: 2,
+            receipt: duplicate.clone(),
+        });
+        validate_receipt_history("amendment", &history).unwrap();
+        // Repeated duplicate rejection is allowed, but a second acceptance after
+        // `[accepted, duplicate_amendment]` must remain rejected.
+        validate_receipt_transition(&history, &duplicate, false).unwrap();
+        assert!(
+            validate_receipt_transition(&history, &history.occurrences[0].receipt, false).is_err()
+        );
+        let mut bad_reaccept = history.clone();
+        bad_reaccept.occurrences.push(StoredReceiptOccurrenceV1 {
+            domain_edit: false,
+            finalized_height: 3,
+            receipt: history.occurrences[0].receipt.clone(),
+        });
+        assert!(validate_receipt_history("amendment", &bad_reaccept).is_err());
+
+        // Rejected-precondition -> accepted -> duplicate_amendment is valid.
+        let retried = StoredReceiptHistoryV1 {
+            schema: STORED_RECEIPT_HISTORY_SCHEMA.to_owned(),
+            occurrences: vec![
+                StoredReceiptOccurrenceV1 {
+                    domain_edit: false,
+                    finalized_height: 1,
+                    receipt: Receipt::rejected("amendment", "precondition_failed", "wait"),
+                },
+                StoredReceiptOccurrenceV1 {
+                    domain_edit: false,
+                    finalized_height: 2,
+                    receipt: history.occurrences[0].receipt.clone(),
+                },
+                StoredReceiptOccurrenceV1 {
+                    domain_edit: false,
+                    finalized_height: 3,
+                    receipt: duplicate,
+                },
+            ],
+        };
+        validate_receipt_history("amendment", &retried).unwrap();
+
+        history.occurrences[0].receipt.message = "transfer applied".into();
+        assert!(validate_receipt_history("amendment", &history).is_err());
     }
 
     #[test]
