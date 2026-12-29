@@ -9,6 +9,7 @@ include!("dabc_registry.rs");
 include!("internal_validation.rs");
 
 pub mod identity;
+pub mod v2;
 
 /// Z2 step 3 strict entry profile (`SHADOW_ONLY`, not called by consensus).
 pub mod validator_entry_profile;
