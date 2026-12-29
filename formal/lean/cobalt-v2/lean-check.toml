@@ -5,7 +5,7 @@ allow = []
 executables = ["cobalt_v2_check"]
 
 [sources]
-"docs/specs/cobalt-v2.md" = "6936dd50b897d01548351eda1018705abf7a9e6c63c880a5cc991db543ad91e8"
+"docs/specs/cobalt-v2.md" = "f7e54d2e007971815b2eca95b970cf7c0e9774136cf4771e3ddc897358c74d0b"
 
 [theorems]
 "CobaltV2.AtLeast.exists" = "f71d05705641b0ff0c6533dcac3e197050510489f8e08df41b229c7828d48784"
