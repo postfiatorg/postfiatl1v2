@@ -1,15 +1,15 @@
 id = "pfusdc-bridge"
 layer = "bridges"
-stage = "code"  # The withdrawal worker was stopped and the chain had no Ethereum route.
-title = "pfUSDC bridge (Ethereum, Arbitrum, Arc)"
+stage = "code"  # Retired: since 28 December 2026 the bridge supports Solana only.
+title = "Old pfUSDC vaults on Ethereum and Arbitrum"
 kind = "feature"
-core = true
+core = false
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "pfUSDC on Arc: Tier-4 Trustless Bridge Specification"
+summary = "Retired. The records and withdrawal tools stay for the vaults that still hold USDC. The bridge in use is the Solana bridge."
 
 [spec]
-path = "docs/specs/pfusdc-arc-tier4-spec-20260828.md"
+path = "deployments/README.md"
 
 [[proofs]]
 package = "formal/lean/pfusdc-vault"
@@ -70,23 +70,11 @@ checked_by = "tests"
 detail = "These are left out of the written rules. The proofs use unlimited whole numbers."
 
 [code]
-paths = ["crates/pfusdc_proofs", "crates/arc-conformance", "crates/arc-sp1-contracts", "crates/ethereum-contracts", "tools/pftl-ingress-groth16-verify"]
+paths = ["crates/pfusdc_proofs", "crates/arc-sp1-contracts", "crates/ethereum-contracts", "ops/withdraw"]
 keywords = ["pfusdc"]   # source files that name one of these belong to this component
 
 [[docs]]
 path = "docs/pfusdc-issuance-paths-inventory.md"
-
-[[docs]]
-path = "docs/specs/arc-registry-proof-source-options-20260902.md"
-
-[[docs]]
-path = "docs/specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md"
-
-[[docs]]
-path = "docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md"
-
-[[docs]]
-path = "docs/specs/pfusdc-nitro-sendroot-conformance.md"
 
 [[docs]]
 path = "docs/specs/pfusdc-solana-alpenglow-ingress-spec.md"

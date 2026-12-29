@@ -6,7 +6,7 @@ kind = "feature"
 core = false
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "The local funding MVP uses a WETH vault and sponsored exits for Hyperliquid and Lighter. The pfETH route awaits activation on postfiat-testnet-1."
+summary = "Not in use. The WETH vault was removed with the old EVM bridges in December 2026. The exit contract and the designs remain."
 tasks = ["task_7f7126b1ac1299b45a9d96ddfe874497"]
 
 [spec]
@@ -14,7 +14,7 @@ path = "docs/specs/shielded-perp-venue-funding-mvp-spec.md"
 
 [[proofs]]
 package = "formal/lean/weth-vault"
-covers = "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol (constructor, setPaused, depositV2, withdrawWithProof, plus unsolicited direct transfer plainTransferIn — 9-decimal 1e9 wei-per-atom solvency, u64 obligation bound, pause guard, and trace-level deposit/withdrawal/burn replay rejection; does not cover transferOwnership, constructor zero-address checks on token_/finalityVerifier_, ExitExecutorV1.sol, PFTLFinalityVerifierV1.sol, SP1 verifier, or Asset-Orchard circuits)"
+covers = "WETHBridgeVaultL1.sol, a contract removed from main in December 2026 (constructor, setPaused, depositV2, withdrawWithProof, plus unsolicited direct transfer plainTransferIn — 9-decimal 1e9 wei-per-atom solvency, u64 obligation bound, pause guard, and trace-level deposit/withdrawal/burn replay rejection; does not cover transferOwnership, constructor zero-address checks on token_/finalityVerifier_, ExitExecutorV1.sol, PFTLFinalityVerifierV1.sol, SP1 verifier, or Asset-Orchard circuits)"
 
 # What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
 # named here is pinned in the package's lean-check.toml.
@@ -75,7 +75,7 @@ checked_by = "tests"
 detail = "These are left out of the written rules."
 
 [code]
-paths = ["crates/ethereum-contracts/src/WETHBridgeVaultL1.sol", "crates/ethereum-contracts/src/ExitExecutorV1.sol"]
+paths = ["crates/ethereum-contracts/src/ExitExecutorV1.sol"]
 keywords = ["shielded_funding", "shielded-funding"]   # source files that name one of these belong to this component
 
 [[docs]]
