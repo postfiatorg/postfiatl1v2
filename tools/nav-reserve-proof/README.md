@@ -79,7 +79,10 @@ Its exact manifest and profile registration are frozen in
 `qualifications/a666-public-successor-20260802`, and CI replays that
 qualification with the host commit pinned there in `replay-host.json`.
 `qualifications/freshness-and-debt-20260924/candidate-identity.json` pins the
-unregistered successor candidate with the N1, A1, B1 and M1 repairs. Its inputs
+unregistered successor candidate with the N1, A1, B1 and M1 repairs. Copy
+`guest-Cargo.lock` beside it over the guest's `Cargo.lock` before rebuilding
+from its source commit: that commit's own lockfile lacks 18 packages, and the
+build takes their newest release. Its inputs
 are the tracked `manifests/a666` policies;
 `manifests/a666/source-manifest-public-successor.json` and
 `manifests/a666/profile-registration-public-successor.json` are their derived
