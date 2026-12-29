@@ -4,22 +4,27 @@
 
 ## Before confirming a trust view
 
-1. Review the signed views of reachable validators. Compare the old and proposed link reports, starting with lost links and reduced margins. A missing view leaves the link unknown.
-2. Check the shared subsets. A link tolerates up to **t** liars in a shared subset. A full link also needs **q** working members and **t ≤ n − q**. The report shows the largest margin of each kind. The two maxima can come from different subsets.
+1. Review the signed views of reachable validators. Compare the old and proposed link reports, starting with lost safety links, then lost full links, then reduced margins and unknown peers. A missing view leaves the link unknown.
+2. Check the shared subsets. A link tolerates up to **t** liars in a shared subset. A full link also needs **q** working members and **t ≤ n − q**. The report gives **t** and **n − q** for the same shared subset. It prefers a full link, then the largest **t**, then the largest **n − q**. These are capacities assuming all members work honestly.
 3. Coordinate the slot with other operators. If two validators share only one subset, changing it in different slots can break their link. Change in the same slot or keep the old subset alongside the new one until both have changed. With the same **n** and **t** and **q = n − t**, replace at most **n − 3t − 1** members at once. For six members, **t = 1** and **q = 5**, that is two.
 4. Start the new view only at an unused slot. The validator waits for the lowest open slot to be ratified. A slot is already in use if the validator sent a message for it, counted a CHECK or voted on a block with that view. Ask for stored CHECKs from newly named members when the view for the lowest open slot changes.
 
 Safety across a change assumes healthy validators cannot be misled, are linked in each slot and have enough overlap across slots. Each operator chooses independently. The report cannot enforce those conditions. The proof does not cover complete turnover of the group or guarantee that decisions finish across changes.
 
+## Connecting
+
+The Cobalt handshake proves possession of the ML-DSA-87 key on this chain. A peer has ten seconds to finish. View members have reserved places. A newcomer can request views, amendment texts and signed messages on its authenticated connection. Its connection key expires with the connection and grants no voting trust. An active transfer can take longer than ten seconds provided bytes keep moving.
+
 ## After a pause or disk loss
 
+- **Check the snapshot first.** Only a fresh validator may start without a snapshot. If an existing ID has no snapshot, follow the disk loss procedure. Stop on an unreadable snapshot, a bad checksum or an unsupported format. This step uses snapshot format 4.
 - **Disk intact.** Reload stored messages and coin decisions. Ask for messages on connection and every ten seconds while waiting, starting with the lowest unratified slot and first incomplete CHECK time. Send skipped CHECKs in order. A clock jump into the future silences the validator until that time. If the wait is too long, return with a new ID.
 - **Disk lost.** Stop using the old ID. Continuing could contradict an earlier signature. Return with a new Cobalt key and ID, which other operators add to their views. The returning validator gets no new coin key. Count a holder that lost its disk as lost.
-- **Catching up.** Read the final blocks and verify each slot's ACCEPT and FINISH messages with the validator's own view. Its first view counts for earlier slots. Fetch missing signer keys and amendment texts. Continue sending the required ACCEPT and FINISH messages even for listed slots. A new validator's first CHECK time must follow the last final Z and every CHECK time on disk, and be at or after the first T of COB-21.
+- **Catching up.** Ask each peer for successive portions of at most 32 frames or 4 MiB. A single larger frame travels alone. Send the next request with the updated first slot, missing CHECK time and first-slot bitmap. The responder sends slots in order, then CHECKs by time and signer. Read the final blocks and verify each slot's ACCEPT and FINISH messages with the validator's own view. Its first view counts for earlier slots. Fetch missing signer keys and amendment texts. Continue sending the required ACCEPT and FINISH messages even for listed slots. A new validator's first CHECK time must follow the last final Z and every CHECK time on disk, and be at or after the first T of COB-21.
 
 **Report the problem and do not vote** if too few proof signers count under the local view, a listed amendment cannot be ratified, or a ratified amendment with T ≤ Z is missing from the blocks. Block signatures alone cannot establish ratification. Agreement with earlier validators depends on a chain of ratifiers linked from one to the next.
 
-Keep every slot proof and the Cobalt public keys of its signers forever. Once a final block lists the amendment, other slot messages can go after ratification and the validator's own ACCEPT. CHECKs through the final Z can go once the validator has ratified everything listed.
+Keep every slot proof and the Cobalt public keys of its signers forever. Once a final block lists the amendment, other slot messages can go after ratification and the validator's own ACCEPT. Retain the winning text, value and round for each pruned slot. Never reopen that slot for agreement, even if some peer votes are missing. Keep later proof votes from the slot’s view. CHECKs through the final Z can go only once the listings match local ratifications in both directions through Z. Keep the highest pruned local CHECK time.
 
 ## Before a holder leaves
 

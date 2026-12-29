@@ -328,6 +328,12 @@ impl ValueRun {
         Some(&self.rounds.get(&round)?.values)
     }
 
+    pub(super) fn has_finish(&self, round: u32, sender: ValidatorId) -> bool {
+        self.rounds
+            .get(&round)
+            .is_some_and(|r| r.finishes.contains_key(&sender))
+    }
+
     pub fn question(&self, round: u32) -> Option<&BinaryRun> {
         self.questions.get(&round)
     }

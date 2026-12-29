@@ -1,9 +1,19 @@
-//! COB-5 and COB-20 byte transport. The node authenticates and classifies
-//! frames. Peer addresses identify connections, never Cobalt signers.
+//! COB-5 and COB-20. Authenticate the connection, then exchange original
+//! signed frames. A forwarder's identity does not authenticate a vote.
 
-use std::collections::{BTreeMap, VecDeque};
+mod handshake;
+mod requests;
+#[cfg(test)]
+mod tests;
+
+use handshake::{Handshake, Identity};
+use postfiat_crypto_provider::{SignatureKeyPair, ML_DSA_87_PUBLIC_KEY_BYTES};
+use requests::Requests;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const COBALT_V2_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -49,7 +59,8 @@ pub enum PeerCharge {
     Malformed,
     Oversized,
     BadSignature,
-    UnsolicitedRequest,
+    Requested,
+    AnswerBytes(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +79,7 @@ pub struct PeerChargeConfig {
     pub malformed: u64,
     pub oversized: u64,
     pub bad_signature: u64,
-    pub unsolicited_request: u64,
+    pub bytes_per_point: u64,
 }
 
 impl Default for PeerChargeConfig {
@@ -81,7 +92,8 @@ impl Default for PeerChargeConfig {
             malformed: 128,
             oversized: 513,
             bad_signature: 256,
-            unsolicited_request: 32,
+            // A full 64 MiB answer costs about half the burst budget.
+            bytes_per_point: 256 * 1024,
         }
     }
 }
@@ -116,7 +128,12 @@ impl PeerChargeTracker {
             PeerCharge::Malformed => cfg.malformed,
             PeerCharge::Oversized => cfg.oversized,
             PeerCharge::BadSignature => cfg.bad_signature,
-            PeerCharge::UnsolicitedRequest => cfg.unsolicited_request,
+            PeerCharge::Requested => 0,
+            PeerCharge::AnswerBytes(n) => {
+                let cost = (n as u128 * 1000).div_ceil(u128::from(cfg.bytes_per_point.max(1)));
+                self.score = self.score.saturating_add(cost);
+                0
+            }
         };
         self.score = self.score.saturating_add(u128::from(points) * 1000);
         if self.score > u128::from(cfg.drop_threshold) * 1000 {
@@ -129,7 +146,9 @@ impl PeerChargeTracker {
 
 #[derive(Debug, Clone, Copy)]
 pub struct TransportConfig {
-    pub max_peers: usize,
+    pub max_strangers: usize,
+    pub max_handshakes: usize,
+    pub handshake_timeout: Duration,
     pub queue_depth: usize,
     pub max_queued_bytes: usize,
     pub timeout: Duration,
@@ -139,7 +158,9 @@ pub struct TransportConfig {
 impl Default for TransportConfig {
     fn default() -> Self {
         Self {
-            max_peers: 32,
+            max_strangers: 32,
+            max_handshakes: 64,
+            handshake_timeout: Duration::from_secs(10),
             queue_depth: 64,
             max_queued_bytes: COBALT_V2_MAX_FRAME_BYTES + PREFIX,
             timeout: Duration::from_secs(10),
@@ -148,40 +169,77 @@ impl Default for TransportConfig {
     }
 }
 
+/// Appendix A bytes. The network crate has no dependency on agreement.
+pub type ValidatorId = [u8; 32];
+pub type PublicKey = [u8; ML_DSA_87_PUBLIC_KEY_BYTES];
+
+#[derive(Debug)]
+pub struct ReceivedFrame {
+    pub addr: SocketAddr,
+    pub peer_id: ValidatorId,
+    pub peer_key: Arc<PublicKey>,
+    pub frame: Vec<u8>,
+    pub requested: bool,
+    connection: Arc<()>,
+}
+
+fn read_some(stream: &mut TcpStream, bytes: &mut [u8]) -> io::Result<usize> {
+    match stream.read(bytes) {
+        Ok(0) => Err(ErrorKind::UnexpectedEof.into()),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+        result => result,
+    }
+}
+
+fn write_some(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    match stream.write(bytes) {
+        Ok(0) => Err(ErrorKind::WriteZero.into()),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+        result => result,
+    }
+}
+
 struct Peer {
     stream: TcpStream,
+    id: ValidatorId,
+    key: Arc<PublicKey>,
+    connection: Arc<()>,
     charges: PeerChargeTracker,
+    requests: Requests,
     incoming: Vec<u8>,
     target: usize,
-    read_started: Option<Instant>,
+    last_read: Instant,
     outgoing: VecDeque<Vec<u8>>,
     queued_bytes: usize,
     written: usize,
-    write_started: Option<Instant>,
+    last_write: Option<Instant>,
 }
 
 impl Peer {
-    fn write_once(&mut self, now: Instant) -> io::Result<()> {
+    fn write_once(&mut self, now: Instant, local: &Identity<'_>) -> io::Result<()> {
         if let Some(frame) = self.outgoing.front() {
             let end = frame.len().min(self.written + QUANTUM);
-            match self.stream.write(&frame[self.written..end]) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(n) => self.written += n,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                Err(e) => return Err(e),
+            let n = write_some(&mut self.stream, &frame[self.written..end])?;
+            if n > 0 {
+                self.written += n;
+                self.last_write = Some(now);
+                // An ongoing write keeps an idle connection alive, but
+                // cannot hide a stalled partial frame in the other direction.
+                if self.incoming.is_empty() {
+                    self.last_read = now;
+                }
             }
             if self.written == frame.len() {
+                self.requests.sent(frame, local, self.id);
                 self.queued_bytes -= frame.len();
                 self.outgoing.pop_front();
                 self.written = 0;
-                self.write_started = self.outgoing.front().map(|_| now);
+                self.last_write = self.outgoing.front().map(|_| now);
             }
         }
         Ok(())
     }
 
-    // Buffer only bytes actually received. A large advertised length cannot
-    // reserve a large buffer on an idle connection.
     fn read_once(
         &mut self,
         now: Instant,
@@ -189,17 +247,12 @@ impl Peer {
         buf: &mut [u8; QUANTUM],
     ) -> io::Result<Option<Vec<u8>>> {
         let count = (self.target - self.incoming.len()).min(QUANTUM);
-        let n = match self.stream.read(&mut buf[..count]) {
-            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
-            Ok(n) => n,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                return Ok(None)
-            }
-            Err(e) => return Err(e),
-        };
-        self.read_started.get_or_insert(now);
-        // Geometric Vec growth at the 64 MiB boundary would otherwise
-        // double capacity just to hold the four prefix bytes.
+        let n = read_some(&mut self.stream, &mut buf[..count])?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.last_read = now;
+        // Do not allocate for an advertised length until bytes arrive.
         if self.incoming.capacity() >= COBALT_V2_MAX_FRAME_BYTES / 2
             && self.incoming.len() + n > self.incoming.capacity()
         {
@@ -220,25 +273,31 @@ impl Peer {
                         PeerCharge::Oversized
                     };
                     self.charges.charge(cost, ms);
-                    // The stream cannot be resynchronized without reading an
-                    // unbounded body. Close even below the points threshold.
                     return Err(e);
                 }
             }
             return Ok(None);
         }
         self.target = PREFIX;
-        self.read_started = None;
         Ok(Some(std::mem::take(&mut self.incoming)))
     }
 }
 
-/// Cooperative, nonblocking dispatch. Each poll accepts a bounded number of
-/// connections and services every peer once in each direction. No background
-/// threads or unbounded channel. Send and poll use full length-prefixed wire
-/// frames so a stored signature can be forwarded verbatim.
-pub struct CobaltV2Transport {
+struct Dial {
+    start: Instant,
+    worker: JoinHandle<io::Result<TcpStream>>,
+    cancelled: bool,
+}
+
+/// One authenticated connection per identity. Inbound handshakes, outbound
+/// dials and authenticated strangers have separate bounded pools. Each member
+/// has its own place regardless of how many strangers already connected.
+pub struct CobaltV2Transport<'a> {
     listener: TcpListener,
+    local: Identity<'a>,
+    view_members: BTreeSet<ValidatorId>,
+    dials: BTreeMap<SocketAddr, Dial>,
+    pending: BTreeMap<SocketAddr, Handshake>,
     peers: BTreeMap<SocketAddr, Peer>,
     config: TransportConfig,
     start: Instant,
@@ -246,20 +305,32 @@ pub struct CobaltV2Transport {
     charge_drops: u64,
 }
 
-impl CobaltV2Transport {
-    pub fn bind(addr: SocketAddr, config: TransportConfig) -> io::Result<Self> {
-        if config.max_peers == 0
+impl<'a> CobaltV2Transport<'a> {
+    pub fn bind(
+        addr: SocketAddr,
+        config: TransportConfig,
+        chain: impl Into<Vec<u8>>,
+        signer: &'a SignatureKeyPair,
+        view_members: BTreeSet<impl Into<ValidatorId>>,
+    ) -> io::Result<Self> {
+        if config.max_handshakes == 0
             || config.queue_depth == 0
             || config.max_queued_bytes <= PREFIX
             || config.timeout.is_zero()
+            || config.handshake_timeout.is_zero()
         {
             return Err(ErrorKind::InvalidInput.into());
         }
+        let local = Identity::new(chain.into(), signer)?;
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
+            local,
+            view_members: view_members.into_iter().map(Into::into).collect(),
             config,
+            dials: BTreeMap::new(),
+            pending: BTreeMap::new(),
             peers: BTreeMap::new(),
             start: Instant::now(),
             scratch: Box::new([0; QUANTUM]),
@@ -267,87 +338,87 @@ impl CobaltV2Transport {
         })
     }
 
+    pub fn set_view_members(&mut self, members: BTreeSet<impl Into<ValidatorId>>) {
+        self.view_members = members.into_iter().map(Into::into).collect();
+        let mut remaining = self.config.max_strangers;
+        self.peers.retain(|_, p| {
+            if self.view_members.contains(&p.id) {
+                return true;
+            }
+            if remaining == 0 {
+                return false;
+            }
+            remaining -= 1;
+            true
+        });
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
-
     pub fn peers(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         self.peers.keys().copied()
     }
-
-    /// Connect during setup. Live dispatch can also attach a stream connected
-    /// by a separate dialer without waiting on the handshake.
-    pub fn connect(&mut self, addr: SocketAddr) -> io::Result<SocketAddr> {
-        self.attach(TcpStream::connect_timeout(&addr, self.config.timeout)?)
+    pub fn peer_id(&self, addr: SocketAddr) -> Option<ValidatorId> {
+        self.peers.get(&addr).map(|p| p.id)
     }
 
-    pub fn attach(&mut self, stream: TcpStream) -> io::Result<SocketAddr> {
-        let addr = stream.peer_addr()?;
-        if self.peers.len() >= self.config.max_peers || self.peers.contains_key(&addr) {
+    /// std has no nonblocking TCP dial. Keep bounded timeout workers off
+    /// the poll thread and only join finished dials. Cancellation never waits.
+    pub fn connect(&mut self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        if self.dials.len() + self.pending.values().filter(|p| p.client).count()
+            >= self.config.max_handshakes
+            || self.dials.contains_key(&addr)
+            || self.pending.contains_key(&addr)
+            || self.peers.contains_key(&addr)
+        {
             return Err(ErrorKind::WouldBlock.into());
         }
-        stream.set_nonblocking(true)?;
-        stream.set_nodelay(true)?;
-        self.peers.insert(
+        let start = Instant::now();
+        let timeout = self.config.handshake_timeout;
+        let worker = std::thread::Builder::new()
+            .name("cobalt-dial".into())
+            .spawn(move || TcpStream::connect_timeout(&addr, timeout))?;
+        self.dials.insert(
             addr,
-            Peer {
-                stream,
-                charges: PeerChargeTracker::new(self.config.charges),
-                incoming: Vec::new(),
-                target: PREFIX,
-                read_started: None,
-                outgoing: VecDeque::new(),
-                queued_bytes: 0,
-                written: 0,
-                write_started: None,
+            Dial {
+                start,
+                worker,
+                cancelled: false,
             },
         );
         Ok(addr)
     }
 
-    /// WouldBlock applies only to this peer. No bytes are queued on failure.
-    pub fn try_send(&mut self, addr: SocketAddr, frame: &[u8]) -> io::Result<()> {
-        let prefix = frame.get(..PREFIX).ok_or(ErrorKind::UnexpectedEof)?;
-        if body_len(prefix)? != frame.len() - PREFIX {
-            return Err(ErrorKind::InvalidData.into());
+    pub fn disconnect(&mut self, addr: SocketAddr) {
+        if let Some(dial) = self.dials.get_mut(&addr) {
+            dial.cancelled = true;
         }
-        let peer = self.peers.get_mut(&addr).ok_or(ErrorKind::NotConnected)?;
-        if peer.outgoing.len() >= self.config.queue_depth
-            || frame.len() > self.config.max_queued_bytes - peer.queued_bytes
-        {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        peer.queued_bytes += frame.len();
-        peer.outgoing.push_back(frame.to_vec());
-        peer.write_started.get_or_insert_with(Instant::now);
-        Ok(())
+        self.pending.remove(&addr);
+        self.peers.remove(&addr);
     }
 
-    /// Disconnects caused by crossing the charge threshold, either on
-    /// receipt of a complete frame or after classification by the node.
-    pub fn charge_drops(&self) -> u64 {
-        self.charge_drops
-    }
-
-    /// Apply an additional cost after classification by the node. Each frame
-    /// has already paid the basic traffic charge before delivery.
-    pub fn charge(&mut self, addr: SocketAddr, event: PeerCharge) -> io::Result<ChargeResult> {
-        let peer = self.peers.get_mut(&addr).ok_or(ErrorKind::NotConnected)?;
-        let result = peer
-            .charges
-            .charge(event, self.start.elapsed().as_millis() as u64);
-        if result == ChargeResult::ShouldDrop {
-            self.peers.remove(&addr);
-            self.charge_drops += 1;
-        }
-        Ok(result)
-    }
-
-    pub fn poll(&mut self) -> io::Result<Vec<(SocketAddr, Vec<u8>)>> {
-        for _ in 0..self.config.max_peers.min(16) {
+    fn accept(&mut self, now: Instant) -> io::Result<()> {
+        for _ in 0..16 {
             match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = self.attach(stream);
+                Ok((stream, addr)) => {
+                    if self.pending.contains_key(&addr) || self.peers.contains_key(&addr) {
+                        continue;
+                    }
+                    let Ok(h) = Handshake::new(stream, now, false, &self.local) else {
+                        continue;
+                    };
+                    // Prefer an arriving peer over the oldest silent socket.
+                    // Outbound connections never compete with this pool.
+                    let inbound = self.pending.iter().filter(|(_, h)| !h.client);
+                    if inbound.clone().count() >= self.config.max_handshakes {
+                        if let Some((&idle, _)) =
+                            inbound.min_by_key(|(_, h)| (!h.silent(), h.start))
+                        {
+                            self.pending.remove(&idle);
+                        }
+                    }
+                    self.pending.insert(addr, h);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e)
@@ -361,25 +432,185 @@ impl CobaltV2Transport {
                 Err(e) => return Err(e),
             }
         }
-        let now = Instant::now();
+        Ok(())
+    }
+
+    fn authenticate(&mut self, now: Instant) {
+        let finished: Vec<_> = self
+            .dials
+            .iter()
+            .filter_map(|(&addr, d)| d.worker.is_finished().then_some(addr))
+            .collect();
+        for addr in finished {
+            let dial = self.dials.remove(&addr).unwrap();
+            if dial.cancelled || now.duration_since(dial.start) >= self.config.handshake_timeout {
+                continue;
+            }
+            if let Ok(Ok(stream)) = dial.worker.join() {
+                if let Ok(h) = Handshake::new(stream, dial.start, true, &self.local) {
+                    self.pending.insert(addr, h);
+                }
+            }
+        }
+        let mut ready = Vec::new();
+        self.pending.retain(|&addr, h| {
+            if now.duration_since(h.start) >= self.config.handshake_timeout {
+                return false;
+            }
+            match h.advance(&self.local) {
+                Ok(Some((id, key))) => ready.push((addr, id, key)),
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+            true
+        });
+        for (addr, id, key) in ready {
+            let h = self.pending.remove(&addr).unwrap();
+            if self.peers.values().any(|p| p.id == id)
+                || (!self.view_members.contains(&id)
+                    && self
+                        .peers
+                        .values()
+                        .filter(|p| !self.view_members.contains(&p.id))
+                        .count()
+                        >= self.config.max_strangers)
+            {
+                continue;
+            }
+            self.peers.insert(
+                addr,
+                Peer {
+                    stream: h.stream,
+                    id,
+                    key,
+                    connection: Arc::new(()),
+                    charges: PeerChargeTracker::new(self.config.charges),
+                    requests: Requests::default(),
+                    incoming: Vec::new(),
+                    target: PREFIX,
+                    last_read: now,
+                    outgoing: VecDeque::new(),
+                    queued_bytes: 0,
+                    written: 0,
+                    last_write: None,
+                },
+            );
+        }
+    }
+
+    /// Only authenticated sockets can queue frames. WouldBlock never
+    /// consumes a partial frame or charges for an answer not queued.
+    pub fn try_send(&mut self, addr: SocketAddr, frame: &[u8]) -> io::Result<()> {
+        self.enqueue(addr, frame, None)
+    }
+
+    pub fn try_send_answer(&mut self, request: &ReceivedFrame, frame: &[u8]) -> io::Result<()> {
+        self.enqueue(request.addr, frame, Some(&request.connection))
+    }
+
+    fn enqueue(
+        &mut self,
+        addr: SocketAddr,
+        frame: &[u8],
+        answer: Option<&Arc<()>>,
+    ) -> io::Result<()> {
+        let prefix = frame.get(..PREFIX).ok_or(ErrorKind::UnexpectedEof)?;
+        if body_len(prefix)? != frame.len() - PREFIX {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let peer = self.peers.get_mut(&addr).ok_or(ErrorKind::NotConnected)?;
+        if answer.is_some_and(|n| !Arc::ptr_eq(n, &peer.connection)) {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        if peer.outgoing.len() >= self.config.queue_depth
+            || frame.len() > self.config.max_queued_bytes - peer.queued_bytes
+        {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        if answer.is_some()
+            && peer.charges.charge(
+                PeerCharge::AnswerBytes(frame.len()),
+                self.start.elapsed().as_millis() as u64,
+            ) == ChargeResult::ShouldDrop
+        {
+            self.peers.remove(&addr);
+            self.charge_drops += 1;
+            return Err(ErrorKind::ConnectionAborted.into());
+        }
+        peer.queued_bytes += frame.len();
+        peer.outgoing.push_back(frame.to_vec());
+        peer.last_write.get_or_insert_with(Instant::now);
+        Ok(())
+    }
+
+    pub fn charge_drops(&self) -> u64 {
+        self.charge_drops
+    }
+
+    /// Apply the node's classification. Requested duplicates are free.
+    /// Invalid signatures and malformed bodies are always chargeable.
+    pub fn charge(
+        &mut self,
+        received: &ReceivedFrame,
+        event: PeerCharge,
+    ) -> io::Result<ChargeResult> {
+        let peer = self
+            .peers
+            .get_mut(&received.addr)
+            .filter(|p| Arc::ptr_eq(&p.connection, &received.connection))
+            .ok_or(ErrorKind::NotConnected)?;
+        let event = match event {
+            PeerCharge::Valid => PeerCharge::Requested, // already metered at delivery
+            PeerCharge::Duplicate if received.requested => PeerCharge::Requested,
+            other => other,
+        };
+        let result = peer
+            .charges
+            .charge(event, self.start.elapsed().as_millis() as u64);
+        if result == ChargeResult::ShouldDrop {
+            self.peers.remove(&received.addr);
+            self.charge_drops += 1;
+        }
+        Ok(result)
+    }
+
+    pub fn poll(&mut self) -> io::Result<Vec<ReceivedFrame>> {
+        self.poll_at(Instant::now())
+    }
+
+    fn poll_at(&mut self, now: Instant) -> io::Result<Vec<ReceivedFrame>> {
+        self.accept(now)?;
+        self.authenticate(now);
         let ms = now.duration_since(self.start).as_millis() as u64;
         let mut received = Vec::new();
-        self.peers.retain(|&addr, peer| {
-            if [peer.read_started, peer.write_started]
-                .into_iter()
-                .flatten()
-                .any(|t| now.duration_since(t) >= self.config.timeout)
-                || peer.write_once(now).is_err()
+        self.peers.retain(|&addr, p| {
+            if now.duration_since(p.last_read) >= self.config.timeout
+                || p.last_write
+                    .is_some_and(|t| now.duration_since(t) >= self.config.timeout)
+                || p.write_once(now, &self.local).is_err()
             {
                 return false;
             }
-            match peer.read_once(now, ms, &mut self.scratch) {
+            match p.read_once(now, ms, &mut self.scratch) {
                 Ok(Some(frame)) => {
-                    if peer.charges.charge(PeerCharge::Valid, ms) == ChargeResult::ShouldDrop {
+                    let requested = p.requests.consume(&frame, &self.local, p.id);
+                    let charge = if requested {
+                        PeerCharge::Requested
+                    } else {
+                        PeerCharge::Valid
+                    };
+                    if p.charges.charge(charge, ms) == ChargeResult::ShouldDrop {
                         self.charge_drops += 1;
                         return false;
                     }
-                    received.push((addr, frame));
+                    received.push(ReceivedFrame {
+                        addr,
+                        peer_id: p.id,
+                        peer_key: p.key.clone(),
+                        frame,
+                        requested,
+                        connection: p.connection.clone(),
+                    });
                 }
                 Ok(None) => {}
                 Err(_) => return false,
@@ -387,204 +618,5 @@ impl CobaltV2Transport {
             true
         });
         Ok(received)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    fn frame(bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        write_frame(&mut out, bytes).unwrap();
-        out
-    }
-
-    fn server(config: TransportConfig) -> CobaltV2Transport {
-        CobaltV2Transport::bind("127.0.0.1:0".parse().unwrap(), config).unwrap()
-    }
-
-    fn until(mut test: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(5);
-        while !test() {
-            assert!(Instant::now() < end, "transport did not progress");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    #[test]
-    fn framing_is_exact_and_rejects_bad_lengths_before_payload() {
-        let mut bytes = Cursor::new([frame(b"x"), frame(b"two")].concat());
-        assert_eq!(read_frame(&mut bytes).unwrap(), b"x");
-        assert_eq!(read_frame(&mut bytes).unwrap(), b"two");
-        assert!(write_frame(&mut Vec::new(), &[]).is_err());
-        assert_eq!(check_len(64 * 1024 * 1024).unwrap(), 64 * 1024 * 1024);
-        for n in [0, (COBALT_V2_MAX_FRAME_BYTES + 1) as u32, u32::MAX] {
-            let mut input = Cursor::new([n.to_be_bytes(), [1; 4]].concat());
-            assert_eq!(
-                read_frame(&mut input).unwrap_err().kind(),
-                ErrorKind::InvalidData
-            );
-            assert_eq!(input.position(), 4);
-        }
-        for n in 0..7 {
-            assert_eq!(
-                read_frame(&mut &frame(b"abc")[..n]).unwrap_err().kind(),
-                ErrorKind::UnexpectedEof
-            );
-        }
-    }
-
-    #[test]
-    fn decay_is_independent_per_connection_with_subsecond_precision() {
-        use ChargeResult::*;
-        use PeerCharge::*;
-        let cfg = PeerChargeConfig::default();
-        let mut honest = PeerChargeTracker::new(cfg);
-        for i in 0..10000 {
-            assert_eq!(honest.charge(Valid, i * 10), Keep);
-        }
-        let mut liar = PeerChargeTracker::new(cfg);
-        for _ in 0..32 {
-            assert_eq!(liar.charge(Duplicate, 1000), Keep);
-        }
-        assert_eq!(liar.charge(Valid, 0), ShouldDrop);
-        assert_eq!(honest.charge(Valid, 100000), Keep);
-        let mut burst = PeerChargeTracker::new(cfg);
-        assert_eq!(burst.charge(BadSignature, 0), Keep);
-        assert_eq!(burst.charge(Malformed, 0), Keep);
-        assert_eq!(burst.charge(UnsolicitedRequest, 0), Keep);
-        assert_eq!(burst.charge(BadSignature, 4000), Keep);
-        assert_eq!(burst.charge(Oversized, 4000), ShouldDrop);
-    }
-
-    #[test]
-    fn partial_and_flooding_connections_do_not_starve_an_honest_peer() {
-        let mut node = server(TransportConfig {
-            charges: PeerChargeConfig {
-                drop_threshold: 3,
-                decay_per_sec: 0,
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        let addr = node.local_addr().unwrap();
-        let mut slow = TcpStream::connect(addr).unwrap();
-        slow.write_all(&[0, 0]).unwrap();
-        let mut liar = TcpStream::connect(addr).unwrap();
-        liar.write_all(&frame(b"spam").repeat(10)).unwrap();
-        let mut honest = TcpStream::connect(addr).unwrap();
-        write_frame(&mut honest, b"ok").unwrap();
-        let mut spam = 0;
-        let mut good = 0;
-        until(|| {
-            for (peer, f) in node.poll().unwrap() {
-                if peer == liar.local_addr().unwrap() {
-                    spam += 1;
-                } else {
-                    assert_eq!(peer, honest.local_addr().unwrap());
-                    assert_eq!(f, frame(b"ok"));
-                    good += 1;
-                }
-            }
-            good == 1 && spam == 3 && node.peers().count() == 2
-        });
-        assert!(!node.peers().any(|a| a == liar.local_addr().unwrap()));
-        assert_eq!(node.charge_drops(), 1);
-        write_frame(&mut honest, b"still here").unwrap();
-        until(|| node.poll().unwrap() == [(honest.local_addr().unwrap(), frame(b"still here"))]);
-        assert_eq!(
-            node.charge(slow.local_addr().unwrap(), PeerCharge::BadSignature)
-                .unwrap(),
-            ChargeResult::ShouldDrop
-        );
-        assert_eq!(node.charge_drops(), 2);
-        assert_eq!(
-            node.peers().collect::<Vec<_>>(),
-            [honest.local_addr().unwrap()]
-        );
-    }
-
-    #[test]
-    fn bounded_writes_full_duplex_and_oversized_disconnect() {
-        let mut a = server(TransportConfig {
-            queue_depth: 1,
-            ..Default::default()
-        });
-        let mut b = server(TransportConfig::default());
-        let peer = a.connect(b.local_addr().unwrap()).unwrap();
-        let data = frame(&vec![0xa5; QUANTUM * 2 + 1]);
-        a.try_send(peer, &data).unwrap();
-        assert_eq!(
-            a.try_send(peer, &data).unwrap_err().kind(),
-            ErrorKind::WouldBlock
-        );
-        assert!(a.try_send(peer, &data[1..]).is_err());
-        let mut other = None;
-        until(|| {
-            a.poll().unwrap();
-            for (source, f) in b.poll().unwrap() {
-                assert_eq!(f, data);
-                other = Some(source);
-            }
-            other.is_some()
-        });
-        b.try_send(other.unwrap(), &frame(b"answer")).unwrap();
-        until(|| {
-            b.poll().unwrap();
-            a.poll().unwrap() == [(peer, frame(b"answer"))]
-        });
-        let mut bad = TcpStream::connect(a.local_addr().unwrap()).unwrap();
-        bad.write_all(&u32::MAX.to_be_bytes()).unwrap();
-        bad.set_nonblocking(true).unwrap();
-        until(|| {
-            a.poll().unwrap();
-            match bad.read(&mut [0; 1]) {
-                Ok(0) => true,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => false,
-                other => panic!("expected close, got {other:?}"),
-            }
-        });
-        assert_eq!(a.peers().collect::<Vec<_>>(), [peer]);
-        assert_eq!(a.charge_drops(), 0); // prefix errors close unconditionally
-    }
-
-    #[test]
-    fn stalled_queue_and_partial_read_timeout_are_local_to_one_peer() {
-        let max = QUANTUM * 3 + PREFIX;
-        let mut node = server(TransportConfig {
-            max_peers: 2,
-            max_queued_bytes: max,
-            ..Default::default()
-        });
-        let addr = node.local_addr().unwrap();
-        let mut slow = TcpStream::connect(addr).unwrap();
-        let slow_addr = slow.local_addr().unwrap();
-        slow.write_all(&[0]).unwrap();
-        let mut fast = TcpStream::connect(addr).unwrap();
-        fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let fast_addr = fast.local_addr().unwrap();
-        until(|| {
-            node.poll().unwrap();
-            node.peers.len() == 2 && node.peers[&slow_addr].read_started.is_some()
-        });
-        node.try_send(slow_addr, &frame(&vec![1; max - PREFIX]))
-            .unwrap();
-        assert_eq!(
-            node.try_send(slow_addr, &frame(b"full"))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::WouldBlock
-        );
-        node.try_send(fast_addr, &frame(b"independent")).unwrap();
-        node.poll().unwrap();
-        assert_eq!(read_frame(&mut fast).unwrap(), b"independent");
-        assert_eq!(node.peers[&slow_addr].queued_bytes, max);
-        // Advance the partial read to its deadline without a wall-clock sleep.
-        node.peers.get_mut(&slow_addr).unwrap().read_started =
-            Some(Instant::now() - node.config.timeout);
-        node.poll().unwrap();
-        assert_eq!(node.peers().collect::<Vec<_>>(), [fast_addr]);
     }
 }

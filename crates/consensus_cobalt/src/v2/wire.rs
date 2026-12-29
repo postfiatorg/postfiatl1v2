@@ -150,6 +150,12 @@ fn write_name(out: &mut Vec<u8>, name: &str) -> Result<(), Error> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ValidatorId(pub [u8; 32]);
 
+impl From<ValidatorId> for [u8; 32] {
+    fn from(id: ValidatorId) -> Self {
+        id.0
+    }
+}
+
 impl ValidatorId {
     pub fn from_public_key(key: &[u8]) -> Result<Self, Error> {
         signature::validate_public_key(MlDsa87, key)?;
@@ -257,6 +263,12 @@ pub struct Chain {
     chain_id: String,
     pub genesis_hash: [u8; 48],
     pub protocol_version: u32,
+}
+
+impl From<Chain> for Vec<u8> {
+    fn from(chain: Chain) -> Self {
+        chain.encode()
+    }
 }
 
 impl Chain {
@@ -394,7 +406,8 @@ impl TrustView {
         first_slot: u64,
         subsets: Vec<EssentialSubset>,
     ) -> Result<Self, Error> {
-        if subsets.is_empty()
+        if first_slot == 0
+            || subsets.is_empty()
             || subsets.iter().map(|s| s.members.len()).sum::<usize>() > MAX_MEMBERS
         {
             return Err(Error::InvalidView);
@@ -661,34 +674,63 @@ pub enum DontHaveRequest {
         first_slot: u64,
         first_time: u64,
         senders: Vec<ValidatorId>,
+        first_slot_have: Vec<u16>,
+        responder_have: u16,
     },
     GetKey(ValidatorId),
 }
 
-fn check_cursor(slot: u64, time: u64, ids: &[ValidatorId]) -> Result<(), Error> {
+// Appendix A (24, also echoed by 25), big endian:
+// first_slot:u64 | first_time:u64 | n:u16 | n * id:32 | n * have:u16 | responder_have:u16.
+// Bit (type - 1) suppresses that sender's type in the first slot only.
+// CHECK has slot zero. Types 14–16 are not served by this agreement engine.
+const SLOT_TYPES: u16 = 0x1ff7;
+
+fn check_cursor(
+    slot: u64,
+    time: u64,
+    ids: &[ValidatorId],
+    have: &[u16],
+    responder: u16,
+) -> Result<(), Error> {
     if slot == 0 {
         return Err(Error::WrongSlot);
     }
     if !time.is_multiple_of(super::slots::CHECK_INTERVAL_MS) {
         return Err(Error::InvalidTime);
     }
-    if ids.len() > usize::from(u16::MAX) {
+    if ids.len() > usize::from(u16::MAX) || ids.len() != have.len() {
         return Err(Error::Length);
     }
-    if !ids.windows(2).all(|w| w[0] < w[1]) {
+    if !ids.windows(2).all(|w| w[0] < w[1])
+        || have
+            .iter()
+            .chain([&responder])
+            .any(|m| m & !SLOT_TYPES != 0)
+    {
         return Err(Error::InvalidValueSet);
     }
     Ok(())
 }
 
-fn write_cursor(out: &mut Vec<u8>, slot: u64, time: u64, ids: &[ValidatorId]) -> Result<(), Error> {
-    check_cursor(slot, time, ids)?;
+fn write_cursor(
+    out: &mut Vec<u8>,
+    slot: u64,
+    time: u64,
+    ids: &[ValidatorId],
+    have: &[u16],
+    responder: u16,
+) -> Result<(), Error> {
+    check_cursor(slot, time, ids, have, responder)?;
     let count = ids.len() as u16;
     out.extend_from_slice(&slot.to_be_bytes());
     out.extend_from_slice(&time.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
     for id in ids {
         out.extend_from_slice(&id.0);
+    }
+    for mask in have.iter().chain([&responder]) {
+        out.extend_from_slice(&mask.to_be_bytes());
     }
     Ok(())
 }
@@ -702,18 +744,28 @@ impl DontHaveRequest {
                 let first_slot = r.u64()?;
                 let first_time = r.u64()?;
                 let count = usize::from(r.u16()?);
-                if count > r.0.len() / 32 {
+                if count * 34 + 2 > r.0.len() {
                     return Err(Error::Length);
                 }
                 let mut senders = Vec::with_capacity(count);
                 for _ in 0..count {
                     senders.push(ValidatorId(r.array()?));
                 }
-                check_cursor(first_slot, first_time, &senders)?;
+                let first_slot_have = (0..count).map(|_| r.u16()).collect::<Result<Vec<_>, _>>()?;
+                let responder_have = r.u16()?;
+                check_cursor(
+                    first_slot,
+                    first_time,
+                    &senders,
+                    &first_slot_have,
+                    responder_have,
+                )?;
                 Self::GetMessages {
                     first_slot,
                     first_time,
                     senders,
+                    first_slot_have,
+                    responder_have,
                 }
             }
             26 => Self::GetKey(ValidatorId(r.array()?)),
@@ -735,9 +787,18 @@ impl DontHaveRequest {
                 first_slot,
                 first_time,
                 senders,
+                first_slot_have,
+                responder_have,
             } => {
                 out.push(24);
-                write_cursor(out, *first_slot, *first_time, senders)?;
+                write_cursor(
+                    out,
+                    *first_slot,
+                    *first_time,
+                    senders,
+                    first_slot_have,
+                    *responder_have,
+                )?;
             }
             Self::GetKey(id) => {
                 out.push(26);
@@ -812,6 +873,8 @@ pub enum MessageBody {
         first_slot: u64,
         first_time: u64,
         senders: Vec<ValidatorId>,
+        first_slot_have: Vec<u16>,
+        responder_have: u16,
     },
     DontHave(DontHaveRequest),
     GetKey(ValidatorId),
@@ -999,7 +1062,16 @@ impl Message {
                 first_slot,
                 first_time,
                 senders,
-            } => write_cursor(&mut out, *first_slot, *first_time, senders)?,
+                first_slot_have,
+                responder_have,
+            } => write_cursor(
+                &mut out,
+                *first_slot,
+                *first_time,
+                senders,
+                first_slot_have,
+                *responder_have,
+            )?,
             MessageBody::DontHave(request) => request.write(&mut out)?,
             MessageBody::Key(pk) => out.extend_from_slice(pk.as_ref()),
         }
@@ -1188,10 +1260,14 @@ impl<'a> ParsedFrame<'a> {
                     first_slot,
                     first_time,
                     senders,
+                    first_slot_have,
+                    responder_have,
                 } => MessageBody::GetMessages {
                     first_slot,
                     first_time,
                     senders,
+                    first_slot_have,
+                    responder_have,
                 },
                 DontHaveRequest::GetKey(id) => MessageBody::GetKey(id),
             },

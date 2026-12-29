@@ -173,29 +173,39 @@ impl TrustGraph {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewLinkImpact {
     pub peer: ValidatorId,
-    pub view_known: bool,
+    pub status: ViewStatus,
     pub old_liar_margin: Option<usize>,
     pub new_liar_margin: Option<usize>,
     pub old_fail_margin: Option<usize>,
     pub new_fail_margin: Option<usize>,
     pub old_linked: bool,
     pub new_linked: bool,
+    pub old_fully_linked: bool,
+    pub new_fully_linked: bool,
     pub link_lost: bool,
+    pub full_link_lost: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewStatus {
+    Known,
+    Unknown,
 }
 
 fn margins(view: &TrustView, peer: Option<&TrustView>) -> (Option<usize>, Option<usize>) {
-    let shared = view
+    // With no observations of liars or outages, use the same link tests
+    // as TrustGraph with all members working. Prefer a full link, then
+    // maximize t and break ties by spare capacity on that very subset.
+    let best = view
         .subsets()
         .iter()
-        .filter(|s| peer.is_some_and(|p| p.subsets().contains(s)));
-    let liars = shared.clone().map(EssentialSubset::t).max();
-    let failures = shared
-        .filter_map(|s| {
+        .filter(|s| peer.is_some_and(|p| p.subsets().contains(s)))
+        .map(|s| {
             let spare = s.members().len() - s.q();
-            (s.t() <= spare).then_some(spare)
+            (s.t() <= spare, s.t(), spare)
         })
         .max();
-    (liars, failures)
+    best.map_or((None, None), |(_, t, spare)| (Some(t), Some(spare)))
 }
 
 /// Follow the union of both trusted lists through the supplied views. A
@@ -233,32 +243,39 @@ pub fn view_change_report(
             margins(proposed, if own { Some(proposed) } else { other });
         let old_linked = old_liar_margin.is_some();
         let new_linked = new_liar_margin.is_some();
+        let old_fully_linked = old_linked && old_liar_margin <= old_fail_margin;
+        let new_fully_linked = new_linked && new_liar_margin <= new_fail_margin;
         report.push(ViewLinkImpact {
             peer,
-            view_known: own || other.is_some(),
+            status: if own || other.is_some() {
+                ViewStatus::Known
+            } else {
+                ViewStatus::Unknown
+            },
             old_liar_margin,
             new_liar_margin,
             old_fail_margin,
             new_fail_margin,
             old_linked,
             new_linked,
+            old_fully_linked,
+            new_fully_linked,
+            full_link_lost: old_fully_linked && !new_fully_linked,
             link_lost: old_linked && !new_linked,
         });
     }
     report.sort_by_key(|p| {
-        let decreased = [
-            (p.old_liar_margin, p.new_liar_margin),
-            (p.old_fail_margin, p.new_fail_margin),
-        ]
-        .into_iter()
-        .filter_map(|(old, new)| (new < old).then_some(new))
-        .min();
         let priority = if p.link_lost {
-            (0, None)
-        } else if let Some(worst) = decreased {
-            (1, worst)
+            0
+        } else if p.full_link_lost {
+            1
+        } else if p.status == ViewStatus::Unknown
+            || p.new_liar_margin < p.old_liar_margin
+            || p.new_fail_margin < p.old_fail_margin
+        {
+            2
         } else {
-            (2, None)
+            3
         };
         (priority, p.peer)
     });

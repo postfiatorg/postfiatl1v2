@@ -10,8 +10,15 @@ use std::path::{Path, PathBuf};
 
 const SNAPSHOT: &str = "cobalt-v2.snapshot";
 const TEMP: &str = "cobalt-v2.snapshot.tmp";
-const MAGIC: &[u8] = b"PFT-Cobalt-v2\x03";
+const MAGIC: &[u8] = b"PFT-Cobalt-v2\x04";
 const CHECKSUM: usize = 32;
+
+/// Storage representation of an Appendix A value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Value {
+    pub amendment_digest: [u8; 48],
+    pub time: u64,
+}
 
 /// Opaque canonical bytes. Keys and signed views are self-identifying.
 /// Each coin record includes the run, round, coin and frozen estimate.
@@ -30,6 +37,8 @@ pub struct CobaltV2Snapshot {
     pub slots_with_valid_value: BTreeSet<u64>,
     pub final_block_z: Option<u64>,
     pub listed_amendments: BTreeMap<u64, ([u8; 48], u64)>,
+    pub pruned_slots: BTreeMap<u64, Value>,
+    pub pruned_rounds: BTreeMap<u64, u32>,
     pub pruned_checks_through: Option<u64>,
     pub last_pruned_check: Option<u64>,
 }
@@ -146,6 +155,23 @@ impl CobaltV2Snapshot {
             out.extend_from_slice(digest);
             out.extend_from_slice(&time.to_be_bytes());
         }
+        // Count followed by strictly increasing (slot, digest, time, round).
+        if self.pruned_rounds.len() != self.pruned_slots.len() {
+            return Err(invalid_snapshot());
+        }
+        put_u32(out, self.pruned_slots.len())?;
+        for (&slot, value) in &self.pruned_slots {
+            let round = self.pruned_rounds.get(&slot).ok_or_else(invalid_snapshot)?;
+            if slot == 0
+                || self.listed_amendments.get(&slot) != Some(&(value.amendment_digest, value.time))
+            {
+                return Err(invalid_snapshot());
+            }
+            out.extend_from_slice(&slot.to_be_bytes());
+            out.extend_from_slice(&value.amendment_digest);
+            out.extend_from_slice(&value.time.to_be_bytes());
+            out.extend_from_slice(&round.to_be_bytes());
+        }
         put_opt_u64(out, self.pruned_checks_through);
         put_opt_u64(out, self.last_pruned_check);
         Ok(())
@@ -209,6 +235,29 @@ impl CobaltV2Snapshot {
             }
             listed_amendments.insert(slot, (read_digest(&mut input)?, read_u64(&mut input)?));
         }
+        let mut pruned_slots = BTreeMap::new();
+        let mut pruned_rounds = BTreeMap::new();
+        for _ in 0..read_u32(&mut input)? {
+            let slot = read_u64(&mut input)?;
+            let amendment_digest = read_digest(&mut input)?;
+            let time = read_u64(&mut input)?;
+            if slot == 0
+                || pruned_slots
+                    .last_key_value()
+                    .is_some_and(|(&last, _)| slot <= last)
+                || listed_amendments.get(&slot) != Some(&(amendment_digest, time))
+            {
+                return Err(invalid_snapshot());
+            }
+            pruned_slots.insert(
+                slot,
+                Value {
+                    amendment_digest,
+                    time,
+                },
+            );
+            pruned_rounds.insert(slot, read_u32(&mut input)? as u32);
+        }
         let pruned_checks_through = read_opt_u64(&mut input)?;
         let last_pruned_check = read_opt_u64(&mut input)?;
         if !input.is_empty() {
@@ -227,6 +276,8 @@ impl CobaltV2Snapshot {
             slots_with_valid_value,
             final_block_z,
             listed_amendments,
+            pruned_slots,
+            pruned_rounds,
             pruned_checks_through,
             last_pruned_check,
         })
@@ -273,14 +324,19 @@ impl CobaltV2DiskStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        store.load()?;
+        store.load_existing()?;
         Ok(store)
     }
 
     pub fn load(&self) -> io::Result<CobaltV2Snapshot> {
+        Ok(self.load_existing()?.unwrap_or_default())
+    }
+
+    /// Callers resuming an existing validator must refuse a missing file.
+    pub fn load_existing(&self) -> io::Result<Option<CobaltV2Snapshot>> {
         let bytes = match fs::read(self.root.join(SNAPSHOT)) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CobaltV2Snapshot::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         let (data, checksum) = bytes.split_at(
@@ -293,43 +349,35 @@ impl CobaltV2DiskStore {
             return Err(invalid_snapshot());
         }
         CobaltV2Snapshot::decode_binary(data.strip_prefix(MAGIC).ok_or_else(invalid_snapshot)?)
+            .map(Some)
     }
 
     /// Replace every field in one transaction. This is also the compaction
     /// operation after the engine drops obsolete mail under COB-19 (4).
     pub fn commit(&mut self, snapshot: &CobaltV2Snapshot) -> io::Result<()> {
-        let temp = self.root.join(TEMP);
         let mut data = MAGIC.to_vec();
         snapshot.encode_binary(&mut data)?;
         let checksum = Sha3_256::digest(&data);
-        let mut file = File::create_new(&temp)?;
-        file.write_all(&data)?;
-        file.write_all(&checksum)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(temp, self.root.join(SNAPSHOT))?;
-        File::open(&self.root)?.sync_all()
+        self.replace(|file| {
+            file.write_all(&data)?;
+            file.write_all(&checksum)
+        })
     }
 
-    /// Append signed frames and an optional coin decision together. Use
-    /// commit when the same transition also changes other snapshot fields.
-    pub fn commit_batch(
-        &mut self,
-        frames: Vec<Vec<u8>>,
-        coin: Option<(u64, Vec<u8>)>,
-    ) -> io::Result<()> {
-        let mut next = self.load()?;
-        if let Some((slot, decision)) = coin {
-            if slot == 0 || decision.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid coin record",
-                ));
-            }
-            next.coins.entry(slot).or_default().push(decision);
+    fn replace(&self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+        let temp = self.root.join(TEMP);
+        let result = (|| {
+            let mut file = File::create_new(&temp)?;
+            write(&mut file)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, self.root.join(SNAPSHOT))
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
         }
-        next.frames.extend(frames);
-        self.commit(&next)
+        File::open(&self.root)?.sync_all()
     }
 }
 
@@ -363,7 +411,12 @@ mod tests {
     fn torn_temp_is_never_promoted_and_lock_excludes_another_writer() {
         let dir = Directory::new();
         let mut store = dir.open();
-        store.commit_batch(vec![vec![0, 255]], None).unwrap();
+        store
+            .commit(&CobaltV2Snapshot {
+                frames: vec![vec![0, 255]],
+                ..Default::default()
+            })
+            .unwrap();
         let original = store.load().unwrap();
         fs::write(dir.0.join(TEMP), b"torn").unwrap();
         assert!(CobaltV2DiskStore::open(&dir.0).is_err());
@@ -377,24 +430,53 @@ mod tests {
     fn frames_and_coin_are_all_or_nothing() {
         let dir = Directory::new();
         let mut store = dir.open();
-        store.commit_batch(vec![vec![1]], None).unwrap();
-        let before = store.load().unwrap();
-        let frames = vec![vec![2], vec![3, 4]];
-        let coin = Some((3, vec![5, 6]));
+        assert_eq!(store.load_existing().unwrap(), None);
+        let before = CobaltV2Snapshot {
+            frames: vec![vec![1]],
+            ..Default::default()
+        };
+        store.commit(&before).unwrap();
+        assert_eq!(store.load_existing().unwrap().as_ref(), Some(&before));
+        let mut next = before.clone();
+        next.frames.extend([vec![2], vec![3, 4]]);
+        next.coins.insert(3, vec![vec![5, 6]]);
         fs::write(dir.0.join(TEMP), b"interrupted").unwrap();
-        assert!(store.commit_batch(frames.clone(), coin.clone()).is_err());
+        assert!(store.commit(&next).is_err());
+        assert!(!dir.0.join(TEMP).exists());
+        let error = store
+            .replace(|file| {
+                file.write_all(b"partial")?;
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert!(!dir.0.join(TEMP).exists());
         assert_eq!(store.load().unwrap(), before);
-        drop(store);
-        dir.open().commit_batch(frames, coin).unwrap();
-        let after = dir.open().load().unwrap();
+        store.commit(&next).unwrap();
+        let after = store.load_existing().unwrap().unwrap();
         assert_eq!(after.frames, [vec![1], vec![2], vec![3, 4]]);
         assert_eq!(after.coins[&3], [vec![5, 6]]);
     }
 
     #[test]
+    fn old_version_with_valid_checksum_is_not_a_fresh_start() {
+        let dir = Directory::new();
+        let store = dir.open();
+        let mut old = b"PFT-Cobalt-v2\x03".to_vec();
+        CobaltV2Snapshot::default().encode_binary(&mut old).unwrap();
+        let checksum = Sha3_256::digest(&old);
+        old.extend_from_slice(&checksum);
+        fs::write(dir.0.join(SNAPSHOT), old).unwrap();
+        assert_eq!(
+            store.load_existing().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn committed_damage_is_an_error_even_with_a_good_temp() {
         let dir = Directory::new();
-        dir.open().commit_batch(vec![vec![1]], None).unwrap();
+        dir.open().commit(&CobaltV2Snapshot::default()).unwrap();
         let path = dir.0.join(SNAPSHOT);
         let mut bytes = fs::read(&path).unwrap();
         fs::write(dir.0.join(TEMP), &bytes).unwrap();
@@ -412,6 +494,23 @@ mod tests {
     #[test]
     fn local_state_has_a_canonical_big_endian_encoding() {
         let snapshot = CobaltV2Snapshot {
+            pruned_slots: BTreeMap::from([
+                (
+                    1,
+                    Value {
+                        amendment_digest: [0; 48],
+                        time: 15_000,
+                    },
+                ),
+                (
+                    0x102,
+                    Value {
+                        amendment_digest: [0xff; 48],
+                        time: 30_000,
+                    },
+                ),
+            ]),
+            pruned_rounds: BTreeMap::from([(1, 0), (0x102, 0x01020304)]),
             used_through: 0x0102_0304_0506_0708,
             pending: vec![(0x1234, [0xab; 48]), (0x1234, [0xcd; 48])],
             slots_with_valid_value: BTreeSet::from([0x102, 1]),
@@ -443,6 +542,12 @@ mod tests {
         expected.extend([0, 0, 0, 0, 0, 0, 1, 2]);
         expected.extend([0xff; 48]);
         expected.extend([0, 0, 0, 0, 0, 0, 0x75, 0x30]);
+        expected.extend([0, 0, 0, 2]);
+        let pruned = expected.len();
+        expected.extend_from_within(listed..listed + 64);
+        expected.extend([0, 0, 0, 0]);
+        expected.extend_from_within(listed + 64..listed + 128);
+        expected.extend([1, 2, 3, 4]);
         expected.extend([0, 0]); // no pruned CHECKs
         let mut bytes = Vec::new();
         snapshot.encode_binary(&mut bytes).unwrap();
@@ -452,7 +557,7 @@ mod tests {
         for end in 0..bytes.len() {
             assert!(CobaltV2Snapshot::decode_binary(&bytes[..end]).is_err());
         }
-        for (start, width) in [(pairs, 56), (slots, 8), (listed, 64)] {
+        for (start, width) in [(pairs, 56), (slots, 8), (listed, 64), (pruned, 68)] {
             let mut bad = bytes.clone();
             bad[start..start + 2 * width].rotate_left(width);
             assert!(CobaltV2Snapshot::decode_binary(&bad).is_err());

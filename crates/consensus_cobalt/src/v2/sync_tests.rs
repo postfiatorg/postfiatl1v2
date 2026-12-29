@@ -8,6 +8,8 @@ fn cursor(first_slot: u64, first_time: u64, senders: Vec<ValidatorId>) -> Messag
     GetMessages {
         first_slot,
         first_time,
+        first_slot_have: vec![0; senders.len()],
+        responder_have: 0,
         senders,
     }
 }
@@ -27,16 +29,29 @@ fn appendix_a_sync_layout_unsigned_keys_and_fixed_engine_isolation() {
     for id in &senders {
         fields.extend(id.0);
     }
+    fields.extend([0x10, 0, 0, 0x10, 0x08, 0x80]);
     let offset = 4 + chain().encode().len() + 32 + 8;
     for (kind, body, bytes) in [
         (20, GetView(owner), owner.0.to_vec()),
         (21, View(signed.clone()), signed.encode()),
-        (24, cursor(7, STEP, senders.clone()), fields.clone()),
+        (
+            24,
+            GetMessages {
+                first_slot: 7,
+                first_time: STEP,
+                senders: senders.clone(),
+                first_slot_have: vec![0x1000, 0x10],
+                responder_have: 0x880,
+            },
+            fields.clone(),
+        ),
         (
             25,
             DontHave(Request::GetMessages {
                 first_slot: 7,
                 first_time: STEP,
+                first_slot_have: vec![0x1000, 0x10],
+                responder_have: 0x880,
                 senders,
             }),
             [vec![24], fields].concat(),
@@ -116,6 +131,8 @@ fn cursor_and_dont_have_reject_noncanonical_fields() {
             DontHave(Request::GetMessages {
                 first_slot: k,
                 first_time: t,
+                first_slot_have: vec![0; peers.len()],
+                responder_have: 0,
                 senders: peers,
             }),
         ] {
@@ -252,6 +269,7 @@ fn asymmetric_requests_are_stateless_and_sync_only_requested_agreement_mail() {
     let a = fee(1, START, 1);
     let d = a.digest().unwrap();
     n.receive(&frame(1, 1, accept(val(&a, STEP)))).unwrap();
+    n.receive(&frame(2, 1, accept(val(&a, STEP)))).unwrap();
     n.receive(&frame(1, 0, Amendment(a.clone()))).unwrap();
     n.propose(a).unwrap();
     n.tick(2 * STEP).unwrap();
@@ -281,7 +299,7 @@ fn asymmetric_requests_are_stateless_and_sync_only_requested_agreement_mail() {
     ] {
         let mut bytes = frame(5, 0, cursor(k, t, peers.clone()));
         let out = n.receive(&bytes).unwrap();
-        let expected: Vec<_> = snapshot
+        let mut expected: Vec<_> = snapshot
             .stored_frames
             .iter()
             .filter(|f| {
@@ -291,6 +309,14 @@ fn asymmetric_requests_are_stateless_and_sync_only_requested_agreement_mail() {
             })
             .cloned()
             .collect();
+        expected.sort_by_key(|f| {
+            let m = parse(f).unwrap();
+            if let Check { time, .. } = m.body {
+                (true, time, m.sender)
+            } else {
+                (false, m.slot, m.sender)
+            }
+        });
         assert!(!expected.is_empty());
         assert!(out.iter().all(|o| o.recipient == Some(ids[5])));
         assert_eq!(
@@ -335,7 +361,7 @@ fn report_traverses_both_views_orders_losses_and_checks_overlap() {
     let report = view_change_report(&current, &proposed, &known).unwrap();
     assert_eq!(
         report.iter().map(|p| p.peer).collect::<Vec<_>>(),
-        [1, 3, 2, 4, 5, 6, 7, 8, 9, 10].map(id)
+        [1, 3, 2, 5, 6, 8, 9, 4, 7, 10].map(id)
     );
     assert!(report[0].link_lost && report[0].old_linked && !report[0].new_linked);
     assert_eq!(
@@ -344,13 +370,14 @@ fn report_traverses_both_views_orders_losses_and_checks_overlap() {
     );
     assert_eq!(
         (report[1].new_liar_margin, report[1].new_fail_margin),
-        (Some(1), None)
+        (Some(1), Some(0))
     );
     assert_eq!(
         (report[2].new_liar_margin, report[2].new_fail_margin),
         (Some(0), Some(0))
     );
-    assert!(!report[8].view_known);
+    assert!(report[1].old_fully_linked && !report[1].new_fully_linked && report[1].full_link_lost);
+    assert_eq!(report[3].status, crate::v2::view::ViewStatus::Unknown);
     assert_eq!(safe_replacement_bound(&old), Some(2));
     assert!(within_replacement_bound(&old, &subset(&ids[3..9], 1, 5)));
     assert!(!within_replacement_bound(&old, &subset(&ids[4..10], 1, 5)));
@@ -517,6 +544,8 @@ fn proof_suffices_and_agrees_after_pruning_with_a_newcomer_and_a_view_change() {
     peers.sort();
     assert_eq!(read(5, &get).body, cursor(1, STEP, peers));
     let mut mail = source.receive(&get).unwrap();
+    assert_eq!(mail.len(), 32);
+    mail.extend(source.receive(&get).unwrap());
     assert_eq!(mail.len(), 35);
     assert!(mail
         .iter()
@@ -562,13 +591,15 @@ fn proof_suffices_and_agrees_after_pruning_with_a_newcomer_and_a_view_change() {
 }
 
 #[test]
-fn pruning_keeps_active_fetches_and_text_whose_only_reference_was_a_check() {
+fn pruning_keeps_active_fetches_but_drops_text_only_named_by_pruned_checks() {
     let mut n = node(0, uniform(0));
     let a = fee(1, START, 7);
     let b = fee(2, a.digest().unwrap(), 9);
     let d = b.digest().unwrap();
     n.receive(&frame(1, 1, accept(val(&a, STEP)))).unwrap();
+    n.receive(&frame(2, 1, accept(val(&a, STEP)))).unwrap();
     n.receive(&frame(1, 0, check(STEP, &[(2, d)]))).unwrap();
+    n.receive(&frame(2, 0, check(STEP, &[(2, d)]))).unwrap();
     let active = frame(1, 0, Amendment(a.clone()));
     let orphan = frame(1, 0, Amendment(b.clone()));
     n.receive(&active).unwrap();
@@ -578,13 +609,14 @@ fn pruning_keeps_active_fetches_and_text_whose_only_reference_was_a_check() {
     assert!(n.stored_messages().contains(&active));
     assert!(!n.stored_messages().contains(&orphan));
     assert!(restart(&mut n, 0, &mut Schedule(111)).is_empty());
-    assert_eq!(n.amendment(d), Some(&b));
+    assert_eq!(n.amendment(d), None);
+    assert!(n.stored_state().retained_texts.is_empty());
     assert_eq!(n.amendment(a.digest().unwrap()), Some(&a));
     assert!(n
         .receive(&frame(2, 0, check(STEP, &[])))
         .unwrap()
         .is_empty());
-    assert_eq!(n.stored_messages().len(), 2);
+    assert_eq!(n.stored_messages().len(), 4);
 }
 
 #[test]
@@ -597,16 +629,459 @@ fn get_messages_names_active_and_future_views_but_excludes_retired_peers() {
     peers.sort();
     assert_eq!(
         read(0, &n.get_messages_request().unwrap()).body,
-        cursor(1, STEP, peers)
+        cursor(1, STEP, peers.clone())
     );
     let v = val(&fee(1, START, 1), STEP);
     for body in [accept(v), finish(true), ValueFinish { round: 0, value: v }] {
         n.receive(&frame(1, 1, body)).unwrap();
     }
+    // Slot 1 remains active until its final listing and own ACCEPT.
+    assert_eq!(
+        read(0, &n.get_messages_request().unwrap()).body,
+        cursor(2, STEP, peers)
+    );
+    n.mark_block_final(STEP, [(1, v)]).unwrap();
     let mut peers = ids[2..4].to_vec();
     peers.sort();
     assert_eq!(
         read(0, &n.get_messages_request().unwrap()).body,
-        cursor(2, STEP, peers)
+        cursor(2, 2 * STEP, peers)
+    );
+}
+
+#[test]
+fn pruned_second_round_never_reopens_with_missing_peer_mail() {
+    let mut n = node(0, uniform(0));
+    let a = fee(1, START, 1);
+    let b = fee(1, START, 2);
+    let va = val(&a, STEP);
+    let vb = val(&b, STEP);
+    n.tick(STEP).unwrap();
+    for text in [&b, &a] {
+        n.receive(&frame(1, 1, Init(text.clone()))).unwrap();
+        for i in 1..=4 {
+            n.receive(&frame(i, 1, accept(val(text, STEP)))).unwrap();
+        }
+    }
+    for i in 1..=4 {
+        n.receive(&frame(
+            i,
+            1,
+            ValueElect {
+                round: 0,
+                value: va,
+            },
+        ))
+        .unwrap();
+    }
+    let mut values = vec![va, vb];
+    values.sort();
+    let own: Vec<_> = n
+        .stored_messages()
+        .iter()
+        .map(|f| parse(f).unwrap())
+        .filter(|m| m.sender == six().ids[0])
+        .map(|m| m.body)
+        .collect();
+    assert!(own.contains(&ValueElect {
+        round: 0,
+        value: vb
+    }));
+    assert!(own.contains(&ValueCont { round: 0, values }));
+    assert!(own.contains(&BinaryInit {
+        cob10_round: 0,
+        round: 0,
+        bit: false
+    }));
+    for body in [
+        finish(false),
+        ValueFinish {
+            round: 1,
+            value: va,
+        },
+        BinaryMessage::Finish { bit: true }.into_body(1),
+    ] {
+        for i in 1..=4 {
+            n.receive(&frame(i, 1, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(n.value_run(1).unwrap().result(), Some((va, 1)));
+    n.mark_block_final(STEP, [(1, va)]).unwrap();
+    n.prune_finalized().unwrap();
+    let snapshot = n.stored_state();
+    assert_eq!(snapshot.pruned_slots, BTreeMap::from([(1, va)]));
+    assert_eq!(
+        snapshot.retained_texts,
+        BTreeMap::from([(va.amendment_digest, a.clone())])
+    );
+    assert_eq!(snapshot.last_pruned_check, Some(STEP));
+    assert!(n.amendment(vb.amendment_digest).is_none());
+    for all in [false, true] {
+        let mut missing = snapshot.clone();
+        missing.stored_frames.retain(|f| {
+            let m = parse(f).unwrap();
+            if all {
+                m.sender == six().ids[0]
+            } else {
+                !(m.sender == six().ids[4]
+                    && m.body
+                        == ValueFinish {
+                            round: 1,
+                            value: va,
+                        })
+            }
+        });
+        assert_eq!(
+            missing
+                .stored_frames
+                .iter()
+                .filter(|f| parse(f).unwrap().body == accept(va))
+                .count(),
+            if all { 1 } else { 5 }
+        );
+        let (mut recovered, due) = restore(0, &missing).unwrap();
+        assert!(due.is_empty());
+        assert_eq!(recovered.ratified()[&1], va);
+        assert!(recovered.value_run(1).is_none());
+        assert_eq!(recovered.slot_state(), n.slot_state());
+        assert_eq!(recovered.slot_proof(1).unwrap().round, 1);
+        for body in [
+            accept(va),
+            ValueFinish {
+                round: 1,
+                value: va,
+            },
+            finish(false),
+            BinaryMessage::Finish { bit: true }.into_body(1),
+            accept(vb),
+            finish(true),
+            ValueFinish {
+                round: 0,
+                value: va,
+            },
+            Init(b.clone()),
+            ValueElect {
+                round: 0,
+                value: va,
+            },
+        ] {
+            for i in 1..=4 {
+                assert!(recovered
+                    .receive(&frame(i, 1, body.clone()))
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+        assert!(recovered.value_run(1).is_none());
+        assert!(recovered.propose(a.clone()).unwrap().is_empty());
+        assert_eq!(recovered.stored_messages().len(), 20);
+        assert_eq!(recovered.slot_proof(1).unwrap().frames.len(), 20);
+        assert!(restore(0, &recovered.stored_state()).unwrap().1.is_empty());
+    }
+}
+
+#[test]
+fn late_proofs_serve_a_different_view_before_and_after_pruning() {
+    let ids = &six().ids;
+    let a = fee(1, START, 1);
+    let v = val(&a, STEP);
+    for prune in [false, true] {
+        let mut source = node(0, uniform(0));
+        source.propose(a.clone()).unwrap();
+        proof(&mut source, 1, v);
+        assert_eq!(source.ratified()[&1], v);
+        if prune {
+            source.mark_block_final(STEP, [(1, v)]).unwrap();
+            source.prune_finalized().unwrap();
+        }
+        // Observer 4 requires every one of 0, 1, 5. A quorum of the
+        // source's six-member view need not include member 5.
+        let mut slow = node(
+            4,
+            view(ids[4], vec![subset(&[ids[0], ids[1], ids[5]], 0, 3)]),
+        );
+        let first = source
+            .receive(&slow.get_messages_request_for(ids[0]).unwrap())
+            .unwrap();
+        assert_eq!(first.len(), 6);
+        for m in first {
+            slow.receive(&m.frame).unwrap();
+        }
+        assert!(slow.ratified().is_empty());
+        for body in [accept(v), finish(true), ValueFinish { round: 0, value: v }] {
+            let f = frame(5, 1, body);
+            for _ in 0..2 {
+                assert!(source.receive(&f).unwrap().is_empty());
+            }
+            assert_eq!(
+                source.stored_messages().iter().filter(|&x| *x == f).count(),
+                1
+            );
+        }
+        let (mut source, _) = restore(0, &source.stored_state()).unwrap();
+        let request = slow.get_messages_request_for(ids[0]).unwrap();
+        let GetMessages {
+            senders,
+            first_slot_have,
+            responder_have,
+            ..
+        } = read(4, &request).body
+        else {
+            panic!()
+        };
+        assert_eq!(responder_have, 0x890);
+        assert_eq!(
+            first_slot_have[senders.binary_search(&ids[1]).unwrap()],
+            0x890
+        );
+        let last = source.receive(&request).unwrap();
+        assert_eq!(last.len(), 3);
+        for m in last {
+            assert_eq!(parse(&m.frame).unwrap().sender, ids[5]);
+            slow.receive(&m.frame).unwrap();
+        }
+        assert_eq!(slow.ratified()[&1], v);
+    }
+}
+
+#[test]
+fn many_questions_and_checks_cross_portions_without_skips() {
+    let mut source = node(0, uniform(0));
+    let mut slow = node(5, uniform(5));
+    let a = fee(1, START, 1);
+    let v = val(&a, STEP);
+    source.propose(a.clone()).unwrap();
+    for r in 0..=14 {
+        for i in 1..=4 {
+            source
+                .receive(&frame(
+                    i,
+                    1,
+                    BinaryMessage::Finish { bit: r == 14 }.into_body(r),
+                ))
+                .unwrap();
+        }
+    }
+    for body in [
+        ValueFinish {
+            round: 14,
+            value: v,
+        },
+        accept(v),
+    ] {
+        for i in 1..=4 {
+            source.receive(&frame(i, 1, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(source.slot_proof(1).unwrap().frames.len(), 85);
+    source.tick(STEP).unwrap();
+    for i in 1..=4 {
+        source.receive(&frame(i, 0, check(STEP, &[]))).unwrap();
+    }
+    let mut seen = BTreeSet::new();
+    for _ in 0..3 {
+        let portion = source
+            .receive(&slow.get_messages_request_for(six().ids[0]).unwrap())
+            .unwrap();
+        assert!(!portion.is_empty() && portion.len() <= 32);
+        for o in portion {
+            let m = parse(&o.frame).unwrap();
+            assert!(seen.insert(o.frame.clone()));
+            if matches!(m.body, Check { .. }) {
+                assert!(seen.len() > 85);
+            }
+            slow.receive(&o.frame).unwrap();
+        }
+    }
+    assert_eq!(seen.len(), 90);
+    assert_eq!(slow.ratified()[&1], v);
+    assert!(slow.is_complete_up_to(STEP));
+}
+
+#[test]
+fn one_sender_cannot_amplify_text_fetches_and_retries_are_bounded() {
+    let pairs: Vec<_> = (1..=96).map(|i| (1, Digest([i; 48]))).collect();
+    let values = pairs
+        .iter()
+        .map(|&(_, amendment_digest)| Value {
+            amendment_digest,
+            time: STEP,
+        })
+        .collect();
+    for body in [check(STEP, &pairs), ValueCont { round: 0, values }] {
+        let mut n = node(0, uniform(0));
+        let slot = if matches!(body, Check { .. }) { 0 } else { 1 };
+        assert!(n.receive(&frame(1, slot, body.clone())).unwrap().is_empty());
+        assert!(n.missing_amendment_requests().unwrap().is_empty());
+        let (mut n, due) = restore(0, &n.stored_state()).unwrap();
+        assert!(due.is_empty());
+        let out = n.receive(&frame(2, slot, body)).unwrap();
+        assert_eq!(codes(&out), [22; MAX_GET_AMENDMENTS_PER_STEP]);
+        let retry = n.missing_amendment_requests().unwrap();
+        assert_eq!(codes(&retry), [22; MAX_GET_AMENDMENTS_PER_STEP]);
+        assert_ne!(retry, n.missing_amendment_requests().unwrap());
+        assert_eq!(
+            restore(0, &n.stored_state()).unwrap().1.len(),
+            MAX_GET_AMENDMENTS_PER_STEP
+        );
+    }
+    let mut n = node(0, uniform(0));
+    proof(&mut n, 1, val(&fee(1, START, 1), STEP));
+    let out = n.tick(0).unwrap();
+    assert_eq!(codes(&out), [22; 5]);
+}
+
+#[test]
+fn omitted_ratification_prevents_final_coverage_even_with_complete_checks() {
+    let mut n = solo();
+    let a = fee(1, START, 1);
+    ratify_solo(&mut n, &a);
+    assert!(n.is_complete_up_to(STEP));
+    n.mark_block_final(STEP, []).unwrap();
+    assert!(!n.is_complete_up_to(STEP));
+    assert_eq!(n.first_incomplete_time(), Some(STEP));
+    let before = n.stored_state();
+    n.prune_finalized().unwrap();
+    assert_eq!(n.stored_state(), before);
+    assert!(n
+        .stored_messages()
+        .iter()
+        .any(|f| matches!(parse(f).unwrap().body, Check { time: STEP, .. })));
+}
+
+#[test]
+fn report_uses_one_actual_shared_subset_including_for_self() {
+    let ids: Vec<_> = (0..12).map(|i| ValidatorId([i; 32])).collect();
+    let v = view(ids[0], vec![subset(&ids, 2, 10), subset(&ids, 1, 8)]);
+    let mut peer = v.clone();
+    peer.owner = ids[1];
+    let report = view_change_report(&v, &v, &[peer]).unwrap();
+    assert_eq!(report.len(), 12);
+    for id in &ids[..2] {
+        let item = report.iter().find(|p| p.peer == *id).unwrap();
+        assert_eq!(item.status, crate::v2::view::ViewStatus::Known);
+        assert!(
+            item.new_linked && item.old_linked && item.new_fully_linked && item.old_fully_linked
+        );
+        assert_eq!(
+            (item.old_liar_margin, item.old_fail_margin),
+            (Some(2), Some(2))
+        );
+        assert_eq!(
+            (item.new_liar_margin, item.new_fail_margin),
+            (Some(2), Some(2))
+        );
+    }
+}
+
+#[test]
+fn zero_first_slot_and_unused_have_bits_are_noncanonical() {
+    let mut v = uniform(1);
+    assert_eq!(
+        TrustView::new(chain(), v.owner, v.number, 0, v.subsets().to_vec()),
+        Err(Error::InvalidView)
+    );
+    v.first_slot = 0;
+    assert_eq!(TrustView::decode(&v.encode()), Err(Error::InvalidView));
+    let mut n = solo();
+    let bad = frame(1, 0, View(v.sign(&six().keys[1]).unwrap()));
+    assert_eq!(n.receive(&bad), Err(Error::InvalidView));
+    assert!(!n.signed_views().contains_key(&six().ids[1]));
+    for bit in [3, 13, 14, 15] {
+        let mut bad = frame(1, 0, cursor(1, 0, vec![six().ids[0]]));
+        let end = bad.len() - ML_DSA_87_SIGNATURE_BYTES;
+        for offset in [end - 2, end - 4] {
+            bad[offset..offset + 2].copy_from_slice(&(1u16 << bit).to_be_bytes());
+            assert_eq!(parse(&bad), Err(Error::InvalidValueSet));
+            bad[offset..offset + 2].fill(0);
+        }
+    }
+}
+
+#[test]
+fn connection_key_is_scoped_to_requests_and_never_installed() {
+    let ids = &six().ids;
+    let mut n = SlotsEngine::new(
+        view(ids[0], vec![subset(&ids[..1], 0, 1)]),
+        &six().keys[0],
+        &[],
+        genesis(),
+        &|_| true,
+    )
+    .unwrap();
+    let a = fee(1, START, 1);
+    ratify_solo(&mut n, &a);
+    let snapshot = n.stored_state();
+    for body in [
+        GetView(ids[0]),
+        GetAmendment(a.digest().unwrap()),
+        cursor(1, 0, vec![]),
+    ] {
+        let mut f = frame(5, 0, body);
+        assert!(n.receive(&f).unwrap().is_empty());
+        assert_eq!(
+            n.receive_authenticated_request(&f, ids[4], &six().public[5]),
+            Err(Error::WrongSigner)
+        );
+        assert_eq!(
+            n.receive_authenticated_request(&f, ids[5], &six().public[4]),
+            Err(Error::WrongSigner)
+        );
+        let replies = n
+            .receive_authenticated_request(&f, ids[5], &six().public[5])
+            .unwrap();
+        assert!(!replies.is_empty() && replies.iter().all(|r| r.recipient == Some(ids[5])));
+        *f.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            n.receive_authenticated_request(&f, ids[5], &six().public[5]),
+            Err(Error::Signature(_))
+        ));
+    }
+    assert_eq!(
+        n.receive_authenticated_request(
+            &frame(5, 1, accept(val(&a, STEP))),
+            ids[5],
+            &six().public[5]
+        ),
+        Err(Error::UnsupportedType(5))
+    );
+    assert_eq!(n.stored_state(), snapshot);
+}
+
+#[test]
+fn one_oversize_cont_portion_does_not_hide_the_next_cont_or_checks() {
+    let mut source = node(0, uniform(0));
+    let mut slow = node(5, uniform(5));
+    let values: Vec<_> = (1..=75_000)
+        .map(|time| Value {
+            time,
+            amendment_digest: START,
+        })
+        .collect();
+    let large = frame(1, 1, ValueCont { round: 0, values });
+    assert!(large.len() > sync::DEFAULT_GET_MESSAGES_PORTION_BYTES);
+    let next = frame(
+        1,
+        1,
+        ValueCont {
+            round: 1,
+            values: vec![val(&fee(1, START, 1), STEP)],
+        },
+    );
+    let check_frame = frame(1, 0, check(STEP, &[]));
+    for f in [&check_frame, &large, &next] {
+        assert!(source.receive(f).unwrap().is_empty());
+    }
+    let request = slow.get_messages_request_for(six().ids[0]).unwrap();
+    let first = source.receive(&request).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].frame, large);
+    slow.receive(&first[0].frame).unwrap();
+    let second = source
+        .receive(&slow.get_messages_request_for(six().ids[0]).unwrap())
+        .unwrap();
+    assert_eq!(
+        second.into_iter().map(|o| o.frame).collect::<Vec<_>>(),
+        [next, check_frame]
     );
 }

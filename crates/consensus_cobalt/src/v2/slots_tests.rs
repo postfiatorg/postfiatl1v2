@@ -1017,7 +1017,7 @@ fn slots_democracy_late_weak_echo_yes_and_no_replay_even_for_other_proposers() {
                 },
             ))
             .unwrap();
-        assert_eq!(codes(&out), [22]);
+        assert_eq!(codes(&out), if i == 1 { vec![] } else { vec![22] });
     }
     assert_eq!(codes(&n.operator_yes(losing.clone()).unwrap()), [2]);
     assert!(n.supports(&losing));
@@ -1667,10 +1667,14 @@ fn cob_5_fetched_amendment_survives_loss_of_the_requesting_echo() {
             amendment_digest: d,
         },
     );
-    assert_eq!(codes(&n.receive(&echo).unwrap()), [22]);
+    let second = frame(2, 1, parse(&echo).unwrap().body);
+    assert!(n.receive(&echo).unwrap().is_empty());
+    assert_eq!(codes(&n.receive(&second).unwrap()), [22]);
     n.receive(&fetched).unwrap();
     let mut stored = n.stored_state();
-    stored.stored_frames.retain(|raw| raw != &echo);
+    stored
+        .stored_frames
+        .retain(|raw| raw != &echo && raw != &second);
     let (recovered, sends) = restore(0, &stored).unwrap();
     assert!(sends.is_empty());
     assert_eq!(recovered.amendment(d), Some(&b));
@@ -1760,7 +1764,7 @@ fn cob_5_cob_20_authenticate_duplicates_caps_and_recover_with_expanded_keys() {
         n.receive(&frame(2, 0, conflict.clone())),
         Err(Error::WrongSigner)
     );
-    assert_eq!(codes(&n.receive(&bytes).unwrap()), [22]);
+    assert!(n.receive(&bytes).unwrap().is_empty());
     assert!(n.receive(&another).unwrap().is_empty());
     assert!(n
         .receive(&frame(1, 0, conflict.clone()))
@@ -1768,7 +1772,7 @@ fn cob_5_cob_20_authenticate_duplicates_caps_and_recover_with_expanded_keys() {
         .is_empty());
     assert!(matches!(n.receive(&bad), Err(Error::Signature(_))));
     let accept1 = frame(1, 1, vote.clone());
-    assert_eq!(codes(&n.receive(&accept1).unwrap()), [22]);
+    assert!(n.receive(&accept1).unwrap().is_empty());
     assert!(n.receive(&frame(1, 1, vote.clone())).unwrap().is_empty());
     assert_eq!(n.stored_messages(), [bytes.clone(), accept1.clone()]);
     let mut stored = n.stored_state();
@@ -1777,8 +1781,7 @@ fn cob_5_cob_20_authenticate_duplicates_caps_and_recover_with_expanded_keys() {
         .extend([another, frame(1, 1, vote.clone())]);
     let (mut recovered, due) = restore(0, &stored).unwrap();
     assert_eq!(recovered.stored_messages(), [bytes, accept1]);
-    assert_eq!(codes(&due), [22]);
-    assert_eq!(due[0].recipient, Some(six().ids[1]));
+    assert!(due.is_empty());
     assert_eq!(
         codes(&recovered.receive(&frame(2, 1, vote)).unwrap()),
         [5, 22]
@@ -1903,6 +1906,17 @@ fn cob_4_future_fetch_survives_view_change_without_counting_an_old_vote() {
         proposer: ids[4],
         amendment_digest: d,
     };
+    assert!(n
+        .receive(&frame(
+            5,
+            3,
+            Echo {
+                proposer: ids[4],
+                amendment_digest: d
+            }
+        ))
+        .unwrap()
+        .is_empty());
     assert_eq!(codes(&n.receive(&frame(4, 3, vote.clone())).unwrap()), [22]);
     let response = frame(4, 0, Amendment(a.clone()));
     n.receive(&response).unwrap();
@@ -2134,7 +2148,7 @@ fn cob_13_withdraw_yes_and_losing_yes_keep_text_and_fetch_missing_ratified_text(
     let va = val(&a, STEP);
 
     // Concrete run (Init(A) missing):
-    // 1. Peer 2 sends Echo(proposer=1, dA) -> GetAmendment(dA).
+    // 1. One peer alone cannot trigger a text fetch.
     let mut n = node(0, uniform(0));
     let out = n
         .receive(&frame(
@@ -2146,7 +2160,7 @@ fn cob_13_withdraw_yes_and_losing_yes_keep_text_and_fetch_missing_ratified_text(
             },
         ))
         .unwrap();
-    assert_eq!(codes(&out), [22]);
+    assert!(out.is_empty());
 
     // 2. Operator calls operator_yes(A) with Init(A) still missing.
     assert!(n.operator_yes(a.clone()).unwrap().is_empty());
@@ -2222,6 +2236,17 @@ fn cob_13_withdraw_yes_and_losing_yes_keep_text_and_fetch_missing_ratified_text(
     let b = fee(1, START, 2);
     let vb = val(&b, STEP);
     let mut loser = node(0, uniform(0));
+    assert!(loser
+        .receive(&frame(
+            3,
+            1,
+            Echo {
+                proposer: ids[3],
+                amendment_digest: da
+            }
+        ))
+        .unwrap()
+        .is_empty());
     assert_eq!(
         codes(
             &loser
