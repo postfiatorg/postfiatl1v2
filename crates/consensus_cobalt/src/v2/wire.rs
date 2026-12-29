@@ -2,10 +2,9 @@
 //! the payload and (where present) the signature, never the length itself.
 
 use postfiat_crypto_provider::{
-    hash_bytes, signature, SignatureError, SignatureKeyPair, SignatureScheme::MlDsa87,
-    ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES,
+    hash_bytes, sha3_256_bytes, signature, SignatureError, SignatureKeyPair,
+    SignatureScheme::MlDsa87, ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES,
 };
-use sha3::{Digest as _, Sha3_256};
 
 pub const COBALT_SIGNATURE_CONTEXT: &[u8] = b"postfiat.cobalt.v2";
 pub const VIEW_TAG: &str = "postfiat.cobalt.view.v2";
@@ -107,7 +106,7 @@ pub struct ValidatorId(pub [u8; 32]);
 impl ValidatorId {
     pub fn from_public_key(key: &[u8]) -> Result<Self, Error> {
         signature::validate_public_key(MlDsa87, key)?;
-        Ok(Self(Sha3_256::digest(key).into()))
+        Ok(Self(sha3_256_bytes(key)))
     }
 }
 

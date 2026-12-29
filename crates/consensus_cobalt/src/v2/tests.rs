@@ -2,9 +2,9 @@ use super::broadcast::*;
 use super::view::*;
 use super::wire::*;
 use postfiat_crypto_provider::{
-    hex_to_bytes, signature, SignatureKeyPair, SignatureScheme::MlDsa87,
+    hex_to_bytes, sha3_256_bytes, sha3_384_bytes, signature, SignatureKeyPair,
+    SignatureScheme::MlDsa87,
 };
-use sha3::{Digest as _, Sha3_256, Sha3_384};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -211,10 +211,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
 fn appendix_a_sizes_domains_and_signed_round_trips() {
     let key = &six().keys[0];
     let sender = six().ids[0];
-    assert_eq!(
-        sender.0.as_slice(),
-        Sha3_256::digest(&key.public_key).as_slice()
-    );
+    assert_eq!(sender.0, sha3_256_bytes(&key.public_key));
     assert_eq!(key.public_key.len(), 2592);
     let c = chain();
     assert_eq!(c.encode()[0], 18);
@@ -228,7 +225,7 @@ fn appendix_a_sizes_domains_and_signed_round_trips() {
     expected.extend_from_slice(b"\x03\x03fee\x01\x02\x03\x04\x05\x06\x07\x08");
     assert_eq!(a.encode().unwrap(), expected);
     let digest =
-        |tag: &[u8], payload: &[u8]| Digest(Sha3_384::digest([tag, &[0], payload].concat()).into());
+        |tag: &[u8], payload: &[u8]| Digest(sha3_384_bytes(&[tag, &[0], payload].concat()));
     assert_eq!(d, digest(b"postfiat.cobalt.amendment.v2", &expected));
     for ready in [false, true] {
         let bytes = vote(0, ballot(1, &a), ready);
