@@ -150,7 +150,10 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
     let mut checked = BTreeSet::new();
     for file in std::fs::read_dir(dir).unwrap() {
         let path = file.unwrap().path();
-        if path.ends_with("tests.rs") || path.ends_with("binary_tests.rs") {
+        if path.ends_with("tests.rs")
+            || path.ends_with("binary_tests.rs")
+            || path.ends_with("value_tests.rs")
+        {
             continue;
         }
         assert_eq!(path.extension().unwrap(), "rs");
@@ -201,9 +204,16 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
     }
     assert_eq!(
         checked,
-        ["binary.rs", "broadcast.rs", "mod.rs", "view.rs", "wire.rs"]
-            .map(str::to_owned)
-            .into()
+        [
+            "binary.rs",
+            "broadcast.rs",
+            "mod.rs",
+            "value.rs",
+            "view.rs",
+            "wire.rs"
+        ]
+        .map(str::to_owned)
+        .into()
     );
 }
 
@@ -608,7 +618,7 @@ fn appendix_a_refuses_malformed_views_frames_signatures_and_reserved_types() {
     let bytes = vote(0, ballot(0, &change(12)), false);
     let type_pos = 4 + chain().encode().len() + 32 + 8;
     for kind in [
-        0, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30, 255,
+        0, 4, 5, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30, 255,
     ] {
         let mut bad = bytes.clone();
         bad[type_pos] = kind;

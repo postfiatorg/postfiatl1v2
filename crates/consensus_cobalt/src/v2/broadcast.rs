@@ -587,7 +587,7 @@ impl<'a> BroadcastEngine<'a> {
         }
         let sender = parsed.message.sender;
         let kind = parsed.message.body.type_code();
-        if matches!(kind, 10..=13) {
+        if matches!(kind, 6..=13) {
             return Err(Error::UnsupportedType(kind));
         }
         let key = self.keys.get(&sender).ok_or(Error::WrongSigner)?;

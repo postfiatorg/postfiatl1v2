@@ -11,7 +11,7 @@ use super::view::Validators;
 use super::wire::{Error, Message, MessageBody, ParsedFrame, PublicKey, TrustView, ValidatorId};
 
 /// A nonempty set of confirmed bits, with the Appendix A CONF encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum BitSet {
     Zero = 1,
@@ -64,7 +64,7 @@ impl BitSet {
 
 /// Authenticated deliveries and local sends within one run. FINISH is
 /// run-wide. Only the wire representation carries its fixed zero round.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BinaryMessage {
     Init { round: u32, bit: bool },
     Aux { round: u32, bit: bool },
