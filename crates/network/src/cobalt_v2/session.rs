@@ -65,6 +65,10 @@ impl FrameReader {
         self.bytes.len()
     }
 
+    pub fn declared_len(&self) -> Option<usize> {
+        (self.target > 0).then(|| self.target.saturating_sub(PREFIX + TAG_BYTES))
+    }
+
     pub fn read_with_limit(
         &mut self,
         stream: &mut TcpStream,

@@ -36,6 +36,13 @@ fn invalid(_: impl std::fmt::Debug) -> io::Error {
 
 const QUANTUM: usize = 64 * 1024;
 
+/// COB-5 (1): once a frame begins, allow at least timeout (10s) plus 1 second
+/// per 65,536 bytes of declared plaintext length to finish it.
+fn frame_total_timeout(base: Duration, declared_len: usize) -> Duration {
+    let extra_secs = (declared_len as u64).div_ceil(65_536);
+    base.saturating_add(Duration::from_secs(extra_secs))
+}
+
 fn check_len(n: usize) -> io::Result<usize> {
     if !(1..=COBALT_V2_MAX_FRAME_BYTES).contains(&n) {
         return Err(io::Error::new(
@@ -262,7 +269,7 @@ fn meter_stranger(
 
 struct Peer {
     client: bool,
-    received_from_peer: bool,
+    first_received: Option<Instant>,
     confirmed: Instant,
     session: Session,
     first: Option<Vec<u8>>,
@@ -275,10 +282,12 @@ struct Peer {
     charges: PeerChargeTracker,
     requests: Requests,
     incoming: FrameReader,
+    frame_started: Option<Instant>,
     last_read: Instant,
     outgoing: VecDeque<Queued>,
     queued_bytes: usize,
     written: usize,
+    write_started: Option<Instant>,
     last_write: Option<Instant>,
 }
 
@@ -303,6 +312,7 @@ impl Peer {
             if now < queued.not_before {
                 return Ok(());
             }
+            self.write_started.get_or_insert(now);
             let frame = &queued.wire;
             let end = frame.len().min(self.written + QUANTUM);
             let n = write_some(&mut self.stream, &frame[self.written..end])?;
@@ -321,6 +331,7 @@ impl Peer {
                     self.requests.sent(request, now);
                 }
                 self.written = 0;
+                self.write_started = None;
                 self.last_write = self.outgoing.front().map(|_| now);
             }
         }
@@ -338,7 +349,11 @@ impl Peer {
             buf,
             COBALT_V2_MAX_FRAME_BYTES,
         )?;
-        if before != self.incoming.len() || frame.is_some() {
+        if frame.is_some() {
+            self.last_read = now;
+            self.frame_started = None;
+        } else if before != self.incoming.len() {
+            self.frame_started.get_or_insert(now);
             self.last_read = now;
         }
         Ok(frame)
@@ -632,15 +647,14 @@ impl<'a> CobaltV2Transport<'a> {
                 }
             }
             if let Some((&old_addr, old)) = self.peers.iter().find(|(_, p)| p.id == id) {
-                // Opposite directions with overlapping handshakes converge
-                // on the same socket, independent of completion order.
+                // COB-5 (1): only a confirmed handshake reaches here on the listener.
+                // If an inbound dial began before we received a frame on our outbound
+                // connection, treat it as simultaneous and keep the lower ID's dial;
+                // otherwise close the older connection.
                 let simultaneous = old.client != h.client
-                    && (h.start <= old.confirmed || (old.client && !old.received_from_peer));
-                if simultaneous {
-                    if h.client != (self.local.id < id) {
-                        continue;
-                    }
-                } else if !member {
+                    && (h.start <= old.confirmed
+                        || (old.client && old.first_received.is_none_or(|t| h.start < t)));
+                if simultaneous && h.client != (self.local.id < id) {
                     continue;
                 }
                 self.remove_peer(old_addr, now);
@@ -659,7 +673,7 @@ impl<'a> CobaltV2Transport<'a> {
                 Peer {
                     stream: h.stream,
                     client: h.client,
-                    received_from_peer: peer.first.is_some(),
+                    first_received: peer.first.is_some().then_some(now),
                     confirmed: now,
                     id,
                     key: peer.key,
@@ -671,10 +685,12 @@ impl<'a> CobaltV2Transport<'a> {
                     charges,
                     requests: Requests::default(),
                     incoming: FrameReader::default(),
+                    frame_started: None,
                     last_read: now,
                     outgoing: VecDeque::new(),
                     queued_bytes: 0,
                     written: 0,
+                    write_started: None,
                     last_write: None,
                 },
             );
@@ -857,8 +873,24 @@ impl<'a> CobaltV2Transport<'a> {
             } else {
                 self.config.idle_timeout
             };
+            let read_total_expired = p.frame_started.is_some_and(|started| {
+                now.duration_since(started)
+                    >= frame_total_timeout(
+                        self.config.timeout,
+                        p.incoming.declared_len().unwrap_or(0),
+                    )
+            });
+            let write_total_expired = p.write_started.is_some_and(|started| {
+                let declared = p
+                    .outgoing
+                    .front()
+                    .map_or(0, |q| q.wire.len().saturating_sub(PREFIX + TAG_BYTES));
+                now.duration_since(started) >= frame_total_timeout(self.config.timeout, declared)
+            });
             if p.requests.expired(now, self.config.timeout)
                 || now.duration_since(p.last_read) >= read_limit
+                || read_total_expired
+                || write_total_expired
                 || p.last_write
                     .is_some_and(|t| now.duration_since(t) >= self.config.timeout)
                 || p.write_once(now).is_err()
@@ -877,7 +909,7 @@ impl<'a> CobaltV2Transport<'a> {
                 }
                 match read {
                     Ok(Some(frame)) => {
-                        p.received_from_peer = true;
+                        p.first_received.get_or_insert(now);
                         let Ok(reply) =
                             p.requests
                                 .consume(&frame, &self.local, p.id, &p.key, &self.keys, now)
