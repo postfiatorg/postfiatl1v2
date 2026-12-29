@@ -124,6 +124,7 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
         start_digest: Digest([0; 48]),
         first_time: CHECK_INTERVAL_MS,
         initial_validators: BTreeMap::from([(ids[0], Box::new(public[0]))]),
+        initial_coin_subsets: BTreeMap::new(),
         initial_coin_keys: BTreeSet::from([(ids[0], CoinKey::new([0x80; 96], &|_| true).unwrap())]),
         catalog: RuleCatalog::default(),
     };
@@ -296,6 +297,8 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
     let mut pages = [0; 2];
     let mut total = 0;
     let mut fetched = BTreeSet::new();
+    let mut texts = VecDeque::new();
+    let mut in_flight = 0;
     let mut outstanding = 2;
     let mut queues = [VecDeque::new(), VecDeque::new()];
     while outstanding > 0 {
@@ -365,7 +368,7 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
                     pages[i] += 1;
                     continue;
                 }
-                23 => {}
+                23 => in_flight -= 1,
                 1..=13 => total += 1,
                 other => panic!("unexpected response {other}"),
             }
@@ -376,11 +379,21 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
                         .body
                 {
                     if fetched.insert(d) {
-                        client.try_send(remotes[0], &o.frame).unwrap();
+                        texts.push_back(o.frame);
                         outstanding += 1;
                     }
                 }
             }
+        }
+        // The first source is writing 540 consecutive proof frames. Ask
+        // the short-portion source for texts so replies can meet the real
+        // ten-second deadline without interleaving a PORTION.
+        while in_flight < postfiat_node::cobalt_v2_runtime::MAX_IN_FLIGHT_TEXTS {
+            let Some(request) = texts.pop_front() else {
+                break;
+            };
+            client.try_send(remotes[1], &request).unwrap();
+            in_flight += 1;
         }
         if !restarted && slow.lowest_unratified_slot() > SLOTS / 2 {
             assert!(slow.lowest_unratified_slot() <= SLOTS);
@@ -394,6 +407,8 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
         std::thread::yield_now();
     }
     assert!(restarted);
+    assert_eq!(fetched.len(), SLOTS as usize);
+    assert_eq!(in_flight, 0);
     assert_eq!(pages[0], 1);
     assert!(pages[1] > 16);
     assert_eq!(total, 2 * 15 * SLOTS as usize);

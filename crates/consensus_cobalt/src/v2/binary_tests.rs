@@ -1328,16 +1328,33 @@ fn simulate(
                 let finished = node.output().map(|_| node.clone());
                 let step = deliver(node, from, msg);
                 if let Some(previous) = &finished {
-                    assert_eq!(step, Transition::default());
-                    assert_eq!(node, previous);
+                    let sender = six().ids[from];
+                    let matches = matches!(msg, Finish { bit } if Some(bit) == previous.output());
+                    let new_proof =
+                        matches && views[to].trusts(sender) && previous.finish(sender).is_none();
+                    assert_eq!(
+                        step,
+                        Transition {
+                            changed: new_proof,
+                            ..Transition::default()
+                        }
+                    );
+                    if new_proof {
+                        assert_eq!(node.finish(sender), previous.output());
+                        assert_eq!(node.output(), previous.output());
+                        assert_eq!(node.current_round(), previous.current_round());
+                        assert_eq!(node.decisions(), previous.decisions());
+                    } else {
+                        assert_eq!(node, previous);
+                    }
                 }
                 let sends = engine.map(|e| {
                     let count = e.stored_messages().len();
                     let sent = e.receive(bytes.as_deref().unwrap()).unwrap();
-                    if let Some(previous) = &finished {
+                    if finished.is_some() {
                         assert!(sent.is_empty());
-                        assert_eq!(e.stored_messages().len(), count);
-                        assert_eq!(e.run(KEY), Some(previous));
+                        assert_eq!(e.stored_messages().len(), count + usize::from(step.changed));
+                        assert_eq!(e.run(KEY), Some(&*node));
                     }
                     sent
                 });

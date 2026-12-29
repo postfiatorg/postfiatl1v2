@@ -170,14 +170,14 @@ impl TrustGraph {
 
 /// COB-4 (4). Capacity of one shared subset, independent of observations
 /// about which members are currently honest or working.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SharedSubsetImpact {
     pub subset: EssentialSubset,
     pub liar_limit: usize,
     pub fail_limit: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ViewLinkImpact {
     pub peer: ValidatorId,
     pub status: ViewStatus,
@@ -191,7 +191,7 @@ pub struct ViewLinkImpact {
     pub full_link_lost: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ViewStatus {
     Known,
     Unknown,

@@ -327,6 +327,30 @@ impl<'a> BroadcastEngine<'a> {
             .is_some_and(|run| run.accepted().is_some())
     }
 
+    // COB-7 counts votes within one proposer, slot and digest.
+    // ECHO needs weak ECHO or weak READY support; READY needs strong ECHO
+    // or weak READY support (COB-7 steps 3 and 4).
+    pub(super) fn has_echo_support(&self, ballot: Ballot) -> bool {
+        self.runs.get(&ballot).is_some_and(|run| {
+            run.accepted().is_some()
+                || self.view.has_weak_support(&senders(&run.echoes, &()))
+                || self.view.has_weak_support(&senders(&run.readies, &()))
+        })
+    }
+
+    pub(super) fn has_ready_support(&self, ballot: Ballot) -> bool {
+        self.runs.get(&ballot).is_some_and(|run| {
+            run.accepted().is_some()
+                || self.view.has_strong_support(&senders(&run.echoes, &()))
+                || self.view.has_weak_support(&senders(&run.readies, &()))
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+
     pub(super) fn accepted_digest(&self, digest: Digest) -> bool {
         self.runs
             .iter()
@@ -588,6 +612,7 @@ impl<'a> BroadcastEngine<'a> {
     // A withdrawal changes future ECHO eligibility. Signed votes stand.
     pub(super) fn withdraw_support_for_digest(&mut self, slot: u64, digest: Digest) {
         self.supported_amendments.remove(&digest);
+        self.amendments.remove(&digest);
         for (b, run) in &mut self.runs {
             if b.slot == slot && b.amendment_digest == digest {
                 run.support.remove(&());
@@ -597,6 +622,7 @@ impl<'a> BroadcastEngine<'a> {
 
     pub(super) fn void_losing_support(&mut self, winner: Digest) {
         self.supported_amendments.retain(|d| *d == winner);
+        self.amendments.retain(|d, _| *d == winner);
         for (b, run) in &mut self.runs {
             if b.amendment_digest != winner {
                 run.support.clear();

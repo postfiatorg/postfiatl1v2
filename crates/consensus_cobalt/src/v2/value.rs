@@ -302,6 +302,10 @@ pub struct ValueRun {
     view: Arc<TrustView>,
     rounds: BTreeMap<u32, Round>,
     questions: BTreeMap<u32, BinaryRun>,
+    // Buffered peer mail does not advance COB-10. Only joining a value
+    // starts a round (step 7), even when questions complete out of order.
+    current: u32,
+    joined: usize,
     result: Option<(Value, u32)>,
 }
 
@@ -311,8 +315,18 @@ impl ValueRun {
             view: view.into(),
             rounds: BTreeMap::from([(0, Round::default())]),
             questions: BTreeMap::new(),
+            current: 0,
+            joined: 0,
             result: None,
         }
+    }
+
+    pub fn current_round(&self) -> u32 {
+        self.current
+    }
+
+    pub(super) fn joined_count(&self) -> usize {
+        self.joined
     }
 
     pub fn result(&self) -> Option<(Value, u32)> {
@@ -326,6 +340,40 @@ impl ValueRun {
 
     pub fn values(&self, round: u32) -> Option<&BTreeSet<Value>> {
         Some(&self.rounds.get(&round)?.values)
+    }
+
+    pub(super) fn has_init_support(&self, round: u32, value: Value) -> bool {
+        self.rounds
+            .get(&round)
+            .and_then(|r| r.inits.get(&value))
+            .is_some_and(|ids| self.view.has_weak_support(ids))
+    }
+
+    pub(super) fn has_finish_support(&self, round: u32, value: Value) -> bool {
+        self.question(round).and_then(BinaryRun::output) == Some(true)
+            && self.rounds.get(&round).is_some_and(|r| {
+                self.view.has_weak_support(
+                    &r.finishes
+                        .iter()
+                        .filter_map(|(&id, &v)| (v == value).then_some(id))
+                        .collect(),
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_votes(&self, sender: ValidatorId) -> (usize, usize, usize) {
+        (
+            self.rounds.get(&1).map_or(0, |r| r.inits.len()),
+            self.rounds
+                .values()
+                .filter(|r| r.finishes.contains_key(&sender))
+                .count(),
+            self.questions
+                .values()
+                .filter(|q| q.finish(sender).is_some())
+                .count(),
+        )
     }
 
     pub(super) fn has_finish(&self, round: u32, sender: ValidatorId) -> bool {
@@ -356,7 +404,19 @@ impl ValueRun {
             .collect()
     }
 
-    fn is_awaiting_value_coin(&self, round: u32) -> bool {
+    // Strong FINISH can start a binary question before we join the value round.
+    pub(super) fn coin_rounds(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rounds.iter().filter_map(|(&r, state)| {
+            (!state.values.is_empty()
+                || self
+                    .question(r)
+                    .and_then(BinaryRun::current_round)
+                    .is_some())
+            .then_some(r)
+        })
+    }
+
+    pub(super) fn is_awaiting_value_coin(&self, round: u32) -> bool {
         self.result.is_none()
             && self.question(round).and_then(BinaryRun::output) == Some(false)
             && self
@@ -452,6 +512,8 @@ impl ValueRun {
             if !state.values.insert(value) {
                 return Ok(());
             }
+            self.current = self.current.max(round);
+            self.joined += 1;
             if round == 0 {
                 // Late validity alone can complete a proof from a later round.
                 self.check_result();
@@ -501,8 +563,12 @@ impl ValueRun {
     // The engine has already authenticated the frame and checked its wire
     // invariants. Reject live duplicates and conflicts before staging a run.
     fn would_ignore(&self, sender: ValidatorId, body: &MessageBody) -> Result<bool, Error> {
-        if self.result.is_some() {
-            return Ok(true);
+        if let Some((winner, deciding)) = self.result {
+            if !matches!(body, ValueFinish { .. } | MessageBody::BinaryFinish { .. })
+                || !super::sync::proves(body, winner, deciding)
+            {
+                return Ok(true);
+            }
         }
         Ok(match body {
             ValueInit { round, value } => self
@@ -533,7 +599,10 @@ impl ValueRun {
     /// The caller authenticates the sender. The engine below does so for wire frames.
     pub fn receive(&mut self, sender: ValidatorId, body: MessageBody) -> Result<Transition, Error> {
         let mut step = Transition::default();
-        if self.result.is_some() || sender == self.view.owner || !self.view.trusts(sender) {
+        if sender == self.view.owner
+            || !self.view.trusts(sender)
+            || (self.result.is_some() && self.would_ignore(sender, &body)?)
+        {
             return Ok(step);
         }
         let round = if matches!(body.type_code(), 6..=9) {
@@ -560,10 +629,15 @@ impl ValueRun {
             round
         } else {
             let (round, message) = BinaryMessage::from_body(&body)?;
-            step.binary(round, self.question_mut(round).receive(sender, message)?);
+            let question = self.question_mut(round);
+            let closed = question.output().is_some();
+            step.binary(round, question.receive(sender, message)?);
+            if closed {
+                return Ok(step);
+            }
             round
         };
-        if step.changed {
+        if step.changed && self.result.is_none() {
             self.evaluate(round, &mut step)?;
         }
         Ok(step)
@@ -848,6 +922,12 @@ impl Recovery {
                 value,
                 &mut step,
             );
+        }
+        for (&round, state) in &run.rounds {
+            if !state.values.is_empty() {
+                run.current = round;
+                run.joined += state.values.len();
+            }
         }
         Ok((run, step.sent))
     }

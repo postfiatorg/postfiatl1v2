@@ -92,6 +92,8 @@ pub(super) struct Handshake {
     outgoing: Vec<u8>,
     written: usize,
     waiting: Option<Authenticated>,
+    confirm_started: Option<Instant>,
+    last_activity: Instant,
     first: FrameReader,
 }
 
@@ -125,6 +127,8 @@ impl Handshake {
             outgoing,
             written: 0,
             waiting: None,
+            confirm_started: None,
+            last_activity: start,
             first: FrameReader::default(),
         })
     }
@@ -138,7 +142,12 @@ impl Handshake {
     }
 
     pub fn expired(&self, now: Instant, timeout: Duration) -> bool {
-        now.duration_since(self.start) >= timeout
+        let Some(started) = self.confirm_started else {
+            return now.duration_since(self.start) >= timeout;
+        };
+        now.duration_since(self.last_activity) >= timeout
+            || now.duration_since(started)
+                >= frame_total_timeout(timeout, self.first.declared_len().unwrap_or(0))
     }
 
     fn authenticate(&mut self, local: &Identity<'_>) -> io::Result<Authenticated> {
@@ -177,6 +186,7 @@ impl Handshake {
         &mut self,
         local: &Identity<'_>,
         buf: &mut [u8; QUANTUM],
+        now: Instant,
     ) -> io::Result<Option<Authenticated>> {
         if self.written < self.outgoing.len() {
             self.written += write_some(&mut self.stream, &self.outgoing[self.written..])?;
@@ -185,6 +195,12 @@ impl Handshake {
             }
         }
         if let Some(peer) = &mut self.waiting {
+            // The dialer can send its protected request only after our reply.
+            if self.confirm_started.is_none() {
+                self.confirm_started = Some(now);
+                self.last_activity = now;
+            }
+            let before = self.first.len();
             if let Some(frame) = self.first.read_with_limit(
                 &mut self.stream,
                 &mut peer.session,
@@ -194,6 +210,9 @@ impl Handshake {
                 requests::validate_confirmation(&frame, &local.chain, peer.id, &peer.key)?;
                 peer.first = Some(frame);
                 return Ok(self.waiting.take());
+            }
+            if self.first.len() != before {
+                self.last_activity = now;
             }
             return Ok(None);
         }

@@ -15,9 +15,9 @@ use super::broadcast::{Action, Ballot, BroadcastEngine};
 use super::value::{Recovery, ValueCoinDecision, ValueEngine, ValueRun};
 use super::view::Validators;
 use super::wire::{
-    keyring, Amendment, AmendmentBody, CheckCoinKey, CoinKey, Digest, Error, Keyring, Message,
-    MessageBody, ParsedFrame, PublicKey, SignedTrustView, TrustView, ValidatorAction, ValidatorId,
-    Value,
+    keyring, Amendment, AmendmentBody, CheckCoinKey, CoinKey, ContRef, Digest, Error,
+    EssentialSubset, Keyring, Message, MessageBody, ParsedFrame, PublicKey, SignedTrustView,
+    TrustView, ValidatorAction, ValidatorId, Value,
 };
 
 #[path = "sync.rs"]
@@ -26,6 +26,10 @@ pub use sync::SlotProof;
 
 /// Appendix A: times are u64 in milliseconds; COB-14 ticks every 15 seconds.
 pub const CHECK_INTERVAL_MS: u64 = 15_000;
+pub const MAX_CHECKS_PER_BATCH: usize = 64;
+pub const DEFAULT_MAX_CLOCK_JUMP_MS: u64 = 24 * 60 * 60 * 1_000;
+/// COB-20 (4). Provisional signed plaintext budget across all connections.
+pub const MAX_SPECULATIVE_BYTES_PER_SIGNER: usize = 64 * 1024 * 1024;
 pub const MAX_FUTURE_SLOTS: u64 = 8;
 pub const MAX_FUTURE_CHECK_MS: u64 = 120_000;
 pub const MAX_GET_AMENDMENTS_PER_STEP: usize = 8;
@@ -93,6 +97,8 @@ pub struct GenesisConfig {
     /// Keys for signing blocks, indexed by Cobalt ID.
     pub initial_validators: BTreeMap<ValidatorId, Box<PublicKey>>,
     pub initial_coin_keys: BTreeSet<(ValidatorId, CoinKey)>,
+    /// Sharing subsets from the start content, independent of later trust views.
+    pub initial_coin_subsets: BTreeMap<CoinKey, Vec<EssentialSubset>>,
     pub catalog: RuleCatalog,
 }
 
@@ -260,7 +266,10 @@ struct Slot<'a> {
     broadcast: BroadcastEngine<'a>,
     value: ValueEngine<'a>,
     accepts: BTreeMap<Value, Validators>,
+    coin_envelopes: BTreeSet<(ValidatorId, Digest, CoinKey, Option<Digest>)>,
     valid: BTreeSet<Value>,
+    // A broadcast acceptance or any valid time supports the digest.
+    supported: BTreeSet<Digest>,
     has_valid_value: bool,
 }
 
@@ -276,6 +285,8 @@ struct State<'a> {
     // Mail from a former member can count again under a later view.
     archived_through: u64,
     slots: BTreeMap<u64, Rc<Slot<'a>>>,
+    // Only INIT, fetched AMENDMENT and retained proof texts live here.
+    // Operator decisions supply their own text for as long as they survive.
     texts: BTreeMap<Digest, Arc<Amendment>>,
     yeses: BTreeMap<Digest, Arc<Amendment>>,
     requested: BTreeMap<Digest, BTreeSet<u64>>,
@@ -289,6 +300,12 @@ struct State<'a> {
     listed_amendments: BTreeMap<u64, Value>,
 }
 
+#[derive(Default)]
+struct Speculation {
+    used: BTreeMap<ValidatorId, usize>,
+    votes: BTreeMap<u64, Vec<(usize, bool)>>,
+}
+
 pub struct SlotsEngine<'a> {
     now_ms: u64,
     genesis: Arc<GenesisConfig>,
@@ -298,6 +315,8 @@ pub struct SlotsEngine<'a> {
     check: CheckCoinKey<'a>,
     state: State<'a>,
     frames: Vec<Vec<u8>>,
+    speculation: Speculation,
+    log_revision: u64,
     checks: BTreeMap<u64, Checks>,
     proof_senders: BTreeMap<(u64, u8, u32), Validators>,
 }
@@ -357,6 +376,8 @@ impl<'a> SlotsEngine<'a> {
                 listed_amendments: BTreeMap::new(),
             },
             frames: Vec::new(),
+            speculation: Speculation::default(),
+            log_revision: 0,
             checks: BTreeMap::new(),
             proof_senders: BTreeMap::new(),
         })
@@ -377,12 +398,31 @@ impl<'a> SlotsEngine<'a> {
             check: self.check,
             state: self.state.clone(),
             frames: Vec::new(),
+            speculation: Speculation::default(),
+            log_revision: 0,
             checks: BTreeMap::new(),
             proof_senders: BTreeMap::new(),
         };
         // Copy only the times touched by a CHECK or ACCEPT. The history
         // may contain many more times than active slots.
-        let out = change(&mut next, &self.checks)?;
+        let mut out = change(&mut next, &self.checks)?;
+        if let Some(snapshot) = self.update_speculation(&next) {
+            // Rebuild without invalidated or excess mail before committing any
+            // part of this transition, including its secondary indexes.
+            let (mut restored, due) = Self::from_stored_state(
+                self.genesis.as_ref().clone(),
+                self.signer,
+                &[],
+                &snapshot,
+                self.check,
+            )?;
+            restored.advance_time(self.now_ms);
+            restored.requested_keys = std::mem::take(&mut self.requested_keys);
+            restored.log_revision = self.log_revision.wrapping_add(1);
+            *self = restored;
+            out.extend(due);
+            return Ok(out);
+        }
         self.checks.extend(next.checks);
         self.state = next.state;
         self.frames.extend(next.frames);
@@ -396,6 +436,23 @@ impl<'a> SlotsEngine<'a> {
             self.checks.len(),
             self.state.mentioners.len(),
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn envelope_counts(&self, k: u64) -> (usize, usize) {
+        self.state.slots.get(&k).map_or((0, 0), |s| {
+            (s.broadcast.run_count(), s.coin_envelopes.len())
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_valid_values(&mut self, k: u64, values: impl Iterator<Item = Value>) {
+        self.slot(k).valid.extend(values);
+    }
+
+    /// Changes when admission rewrites the log instead of appending to it.
+    pub fn log_revision(&self) -> u64 {
+        self.log_revision
     }
 
     pub fn stored_messages(&self) -> &[Vec<u8>] {
@@ -424,6 +481,10 @@ impl<'a> SlotsEngine<'a> {
     }
 
     pub fn stored_state(&self) -> StoredState {
+        self.snapshot(self.frames.clone())
+    }
+
+    fn snapshot(&self, stored_frames: Vec<Vec<u8>>) -> StoredState {
         StoredState {
             views: self
                 .state
@@ -443,7 +504,7 @@ impl<'a> SlotsEngine<'a> {
             pruned_slots: self.state.pruned_slots.clone(),
             pruned_checks_through: self.state.pruned_checks_through,
             last_pruned_check: self.state.last_pruned_check,
-            stored_frames: self.frames.clone(),
+            stored_frames,
             stored_coins: self.stored_coins(),
             operator_yeses: self
                 .state
@@ -475,6 +536,10 @@ impl<'a> SlotsEngine<'a> {
         self.state.ratified.len() as u64 + 1
     }
 
+    pub fn used_through(&self) -> u64 {
+        self.state.used_through
+    }
+
     pub fn pending(&self) -> &BTreeSet<Pair> {
         &self.state.pending
     }
@@ -483,8 +548,20 @@ impl<'a> SlotsEngine<'a> {
         self.state.last_check_t
     }
 
+    pub fn last_own_check_time(&self) -> Option<u64> {
+        self.state.last_check_t.max(self.state.last_pruned_check)
+    }
+
+    pub fn is_pruned(&self, slot: u64) -> bool {
+        self.state.pruned_slots.contains_key(&slot)
+    }
+
     pub fn amendment(&self, digest: Digest) -> Option<&Amendment> {
-        self.state.texts.get(&digest).map(AsRef::as_ref)
+        self.state
+            .texts
+            .get(&digest)
+            .or_else(|| self.state.yeses.get(&digest))
+            .map(AsRef::as_ref)
     }
 
     fn view(&self, k: u64) -> &Arc<TrustView> {
@@ -514,7 +591,9 @@ impl<'a> SlotsEngine<'a> {
                 ),
                 value: ValueEngine::with_keys(view, self.signer, self.keys.clone()),
                 accepts: BTreeMap::new(),
+                coin_envelopes: BTreeSet::new(),
                 valid: BTreeSet::new(),
+                supported: BTreeSet::new(),
                 has_valid_value: false,
             })
         }))
@@ -644,7 +723,6 @@ impl<'a> SlotsEngine<'a> {
         }
         self.stage(|engine, _| {
             let a = Arc::new(a);
-            engine.state.texts.insert(digest, a.clone());
             engine.state.yeses.insert(digest, a);
             engine.state.requested.remove(&digest);
             let mut out = Vec::new();
@@ -671,13 +749,31 @@ impl<'a> SlotsEngine<'a> {
         if self.state.ratified.contains_key(&k) {
             return Err(Error::WrongSlot);
         }
-        self.state.yeses.remove(&digest);
-        if let Some(slot) = self.state.slots.get_mut(&k) {
-            Rc::make_mut(slot)
-                .broadcast
-                .withdraw_support_for_digest(k, digest);
-        }
+        self.stage(|next, _| {
+            next.remove_yes(k, digest);
+            if let Some(slot) = next.state.slots.get_mut(&k) {
+                Rc::make_mut(slot)
+                    .broadcast
+                    .withdraw_support_for_digest(k, digest);
+            }
+            Ok(Vec::new())
+        })?;
         Ok(())
+    }
+
+    fn remove_yes(&mut self, k: u64, digest: Digest) {
+        self.state.yeses.remove(&digest);
+        // The operator may have supplied the only copy while votes arrived.
+        // Restore the same fetch eligibility that replay would reconstruct.
+        if self.amendment(digest).is_none()
+            && self
+                .state
+                .mentioners
+                .get(&(k, digest))
+                .is_some_and(|ids| self.view(k).has_weak_support(ids))
+        {
+            self.state.requested.entry(digest).or_default().insert(k);
+        }
     }
 
     fn activate_yes(&mut self, digest: Digest, out: &mut Vec<Outbound>) -> Result<(), Error> {
@@ -705,6 +801,7 @@ impl<'a> SlotsEngine<'a> {
 
     fn note_accepted(&mut self, b: Ballot) {
         if self.accepted(b) {
+            self.slot(b.slot).supported.insert(b.amendment_digest);
             self.state.used_through = self.state.used_through.max(b.slot);
             self.note_pair(b.slot, b.amendment_digest);
         }
@@ -737,9 +834,15 @@ impl<'a> SlotsEngine<'a> {
             };
             self.state.ratified.insert(k, v);
             self.state.pending.retain(|&(slot, _)| slot != k);
-            self.state
+            let losing: Vec<_> = self
+                .state
                 .yeses
-                .retain(|d, a| a.slot != k || *d == v.amendment_digest);
+                .iter()
+                .filter_map(|(&d, a)| (a.slot == k && d != v.amendment_digest).then_some(d))
+                .collect();
+            for digest in losing {
+                self.remove_yes(k, digest);
+            }
             if !self.state.pruned_slots.contains_key(&k) {
                 self.slot(k)
                     .broadcast
@@ -758,7 +861,12 @@ impl<'a> SlotsEngine<'a> {
             if self.state.yeses.contains_key(&d) {
                 self.activate_yes(d, out)?;
             }
-            let Some(a) = self.state.texts.get(&d) else {
+            let Some(a) = self
+                .state
+                .texts
+                .get(&d)
+                .or_else(|| self.state.yeses.get(&d))
+            else {
                 break;
             };
             if a.slot != self.slot_state().applied_through + 1 {
@@ -864,7 +972,7 @@ impl<'a> SlotsEngine<'a> {
     fn mention(&mut self, pair: Pair, sender: ValidatorId) {
         let (k, d) = pair;
         if self.too_far_ahead(k)
-            || self.amendment(d).is_some()
+            || self.state.texts.contains_key(&d)
             || self.state.pruned_slots.contains_key(&k)
         {
             return;
@@ -874,13 +982,46 @@ impl<'a> SlotsEngine<'a> {
             return;
         }
         let peers = self.state.mentioners.entry(pair).or_default();
-        if peers.insert(sender) && view.has_weak_support(peers) {
+        if peers.insert(sender)
+            && !self.state.yeses.contains_key(&d)
+            && view.has_weak_support(peers)
+        {
             self.state.requested.entry(d).or_default().insert(k);
         }
     }
 
+    /// All missing texts, with trusted sources that mentioned each digest.
+    /// A ratified value needs no further evidence to request its text.
+    pub fn missing_amendment_requests(&self) -> BTreeMap<Digest, Vec<ValidatorId>> {
+        let mut needed = BTreeMap::new();
+        for (&digest, slots) in &self.state.requested {
+            let mut active = false;
+            let mut sources = Validators::new();
+            for &slot in slots {
+                if self.is_pruned(slot) {
+                    continue;
+                }
+                active = true;
+                if self
+                    .ratified()
+                    .get(&slot)
+                    .is_some_and(|v| v.amendment_digest == digest)
+                {
+                    sources.extend(self.view(slot).trusted_list());
+                } else if let Some(ids) = self.state.mentioners.get(&(slot, digest)) {
+                    sources.extend(ids);
+                }
+            }
+            if active {
+                sources.remove(&self.owner());
+                needed.insert(digest, sources.into_iter().collect());
+            }
+        }
+        needed
+    }
+
     /// Retry a bounded batch even when there is no new CHECK to send.
-    pub fn missing_amendment_requests(&mut self) -> Result<Vec<Outbound>, Error> {
+    pub fn retry_amendment_requests(&mut self) -> Result<Vec<Outbound>, Error> {
         let mut out = Vec::new();
         self.retry_texts(false, &mut out)?;
         Ok(out)
@@ -1042,20 +1183,53 @@ impl<'a> SlotsEngine<'a> {
 
     /// Advance the local time supplied by the caller without emitting CHECKs.
     pub fn advance_time(&mut self, now_ms: u64) {
-        self.now_ms = self.now_ms.max(now_ms);
+        let previous = self.now_ms;
+        self.now_ms = previous.max(now_ms);
+        if previous / CHECK_INTERVAL_MS == self.now_ms / CHECK_INTERVAL_MS {
+            return;
+        }
+        // Time can only release CHECKs. Support changes are handled in stage.
+        if let Some(mut votes) = self.speculation.votes.remove(&0) {
+            for (index, charged) in &mut votes {
+                if *charged {
+                    let frame = &self.frames[*index];
+                    let (_, sender, class) = self.classify_stored(frame);
+                    if class == Some(false) {
+                        *self.speculation.used.get_mut(&sender).unwrap() -= frame.len() - 4;
+                        *charged = false;
+                    }
+                }
+            }
+            self.speculation.votes.insert(0, votes);
+        }
     }
 
     pub fn tick(&mut self, now: u64) -> Result<Vec<Outbound>, Error> {
+        let (mut out, _) = self.tick_batch(now, usize::MAX)?;
+        self.request_missing_ratified_texts(&mut out)?;
+        Ok(out)
+    }
+
+    /// Emit a prefix of the skipped CHECKs. The caller schedules text retries
+    /// independently so a no-op tick need not sign or persist anything.
+    pub fn tick_batch(
+        &mut self,
+        now: u64,
+        max_checks: usize,
+    ) -> Result<(Vec<Outbound>, bool), Error> {
         self.advance_time(now);
         // COB-14 / COB-19 (3): skip times already on disk or covered by a final block.
-        let floor = match (self.state.last_check_t, self.state.final_block_z) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        let floor = self.last_own_check_time().max(self.state.final_block_z);
         let mut next = self.first_after(floor);
-        self.stage(|engine, checks| {
+        if next.is_none_or(|t| t > now) {
+            return Ok((Vec::new(), false));
+        }
+        let out = self.stage(|engine, checks| {
             let mut out = Vec::new();
-            while let Some(time) = next.filter(|&t| t <= now) {
+            for _ in 0..max_checks {
+                let Some(time) = next.filter(|&t| t <= now) else {
+                    break;
+                };
                 let pairs: Vec<_> = engine.state.pending.iter().copied().collect();
                 let send = engine.outgoing(
                     None,
@@ -1074,9 +1248,9 @@ impl<'a> SlotsEngine<'a> {
                 engine.evaluate_check(time, &pairs, &mut out)?;
                 next = time.checked_add(CHECK_INTERVAL_MS);
             }
-            engine.request_missing_ratified_texts(&mut out)?;
             Ok(out)
-        })
+        })?;
+        Ok((out, next.is_some_and(|t| t <= now)))
     }
 
     fn record_check(
@@ -1188,6 +1362,7 @@ impl<'a> SlotsEngine<'a> {
         {
             let slot = self.slot(k);
             slot.valid.insert(v);
+            slot.supported.insert(v.amendment_digest);
             slot.has_valid_value = true;
             self.state.pending.retain(|&(slot, _)| slot != k);
             let sends = self.slot(k).value.add_valid_value(k, v)?;
@@ -1198,7 +1373,7 @@ impl<'a> SlotsEngine<'a> {
         Ok(())
     }
 
-    fn trusts_in_any_view(&self, id: ValidatorId) -> bool {
+    pub fn trusts_in_any_view(&self, id: ValidatorId) -> bool {
         self.state.views.iter().any(|v| v.trusts(id))
     }
 
@@ -1209,20 +1384,328 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn beyond_window(&self, msg: &Message) -> bool {
-        self.too_far_ahead(msg.slot)
+        (self.too_far_ahead(msg.slot) && !self.is_proof(msg))
             || matches!(msg.body, MessageBody::Check { time, .. }
                 if time > self.now_ms.saturating_add(MAX_FUTURE_CHECK_MS))
     }
 
-    /// The transport can discard future gossip before charging a live peer.
-    /// PORTION frames still go through the cursor and signature checks first.
+    fn current_round(&self, k: u64) -> u32 {
+        self.value_run(k).map_or(0, ValueRun::current_round)
+    }
+
+    fn speculative_values(
+        &self,
+        k: u64,
+        round: u32,
+        mut values: impl Iterator<Item = Value>,
+    ) -> bool {
+        if k != self.lowest_unratified_slot() || round > self.current_round(k) {
+            return true;
+        }
+        let Some(slot) = self.state.slots.get(&k) else {
+            return values.next().is_some();
+        };
+        let joined = slot.value.run(k).and_then(|run| run.values(round));
+        values.any(|v| !slot.valid.contains(&v) && !joined.is_some_and(|set| set.contains(&v)))
+    }
+
+    fn supported_pair(&self, (k, d): Pair) -> bool {
+        self.state
+            .ratified
+            .get(&k)
+            .is_some_and(|v| v.amendment_digest == d)
+            || (k == self.lowest_unratified_slot()
+                && self
+                    .state
+                    .slots
+                    .get(&k)
+                    .is_some_and(|s| s.supported.contains(&d)))
+    }
+
+    // Only our records and the exact COB-19 proof of a ratified slot
+    // permanently leave the budget. Everything else can change class.
+    fn speculative(&self, msg: &Message) -> Option<bool> {
+        use MessageBody::*;
+        if msg.sender == self.owner() || self.is_proof(msg) {
+            return None;
+        }
+        let k = msg.slot;
+        let open = self.lowest_unratified_slot();
+        let slot = self.state.slots.get(&k);
+        let run = self.value_run(k);
+        let current = self.current_round(k);
+        let question = |r| run.filter(|_| r <= current).and_then(|run| run.question(r));
+        let supported = match &msg.body {
+            Check { time, pairs } => {
+                *time <= self.now_ms && pairs.iter().all(|&p| self.supported_pair(p))
+            }
+            Amendment(a) => a.digest().is_ok_and(|d| {
+                self.supported_pair((a.slot, d))
+                    || (a.slot == open
+                        && self
+                            .state
+                            .mentioners
+                            .get(&(a.slot, d))
+                            .is_some_and(|ids| self.view(a.slot).has_weak_support(ids)))
+            }),
+            _ if k != open => false,
+            Init(_) | Echo { .. } => Ballot::from_message(msg)
+                .is_ok_and(|(b, _)| slot.is_some_and(|s| s.broadcast.has_echo_support(b))),
+            Ready { .. } => Ballot::from_message(msg)
+                .is_ok_and(|(b, _)| slot.is_some_and(|s| s.broadcast.has_ready_support(b))),
+            Accept {
+                amendment_digest,
+                time,
+            } => {
+                let v = Value {
+                    amendment_digest: *amendment_digest,
+                    time: *time,
+                };
+                run.and_then(ValueRun::result)
+                    .is_some_and(|(winner, _)| v == winner)
+                    || slot
+                        .and_then(|s| s.accepts.get(&v))
+                        .is_some_and(|ids| self.view(k).has_weak_support(ids))
+            }
+            ValueInit { round, value } => {
+                *round <= current.saturating_add(1)
+                    && (self.is_valid(k, *value)
+                        || run.is_some_and(|r| {
+                            r.has_init_support(*round, *value)
+                                || r.values(*round).is_some_and(|vs| vs.contains(value))
+                        }))
+            }
+            ValueElect { round, value } => {
+                !self.speculative_values(k, *round, std::iter::once(*value))
+            }
+            ValueCont { round, values } => {
+                !self.speculative_values(k, *round, values.iter().copied())
+            }
+            ValueFinish { round, value } => {
+                *round <= current
+                    && run.is_some_and(|r| {
+                        r.result().is_some_and(|(winner, _)| winner == *value)
+                            || r.values(*round).is_some_and(|vs| vs.contains(value))
+                            || r.has_finish_support(*round, *value)
+                    })
+            }
+            BinaryInit {
+                cob10_round,
+                round,
+                bit,
+            } => question(*cob10_round).is_some_and(|q| {
+                q.current_round()
+                    .is_some_and(|r| *round <= r.saturating_add(1))
+                    && (*round == 0
+                        || q.values(*round - 1).is_some_and(|vs| vs.contains(*bit))
+                        || q.has_init_support(*round, *bit))
+            }),
+            BinaryAux {
+                cob10_round,
+                round,
+                bit,
+            } => question(*cob10_round)
+                .and_then(|q| q.values(*round))
+                .is_some_and(|vs| vs.contains(*bit)),
+            BinaryConf {
+                cob10_round,
+                round,
+                set,
+            } => question(*cob10_round)
+                .and_then(|q| q.values(*round))
+                .is_some_and(|vs| set.is_subset_of(vs)),
+            BinaryFinish {
+                cob10_round,
+                round,
+                bit,
+            } => question(*cob10_round).is_some_and(|q| {
+                q.output() == Some(*bit) || q.values(*round).is_some_and(|vs| vs.contains(*bit))
+            }),
+            Share { tag, key, .. } | Coin { tag, key, .. } => {
+                self.can_take_coin(k)
+                    && self.slot_state().coin_keys.iter().any(|(_, k)| k == key)
+                    && self.coin_step(k, *tag) == Some(true)
+            }
+            _ => false,
+        };
+        Some(!supported)
+    }
+
+    pub fn speculative_bytes(&self, sender: ValidatorId) -> usize {
+        self.speculation.used.get(&sender).copied().unwrap_or(0)
+    }
+
+    fn over_limit(&self, sender: ValidatorId, frame: &[u8]) -> bool {
+        self.speculative_bytes(sender)
+            .saturating_add(frame.len().saturating_sub(4))
+            > MAX_SPECULATIVE_BYTES_PER_SIGNER
+    }
+
+    // The log owns the bytes. Keep just an offset and its last classification,
+    // never another copy of the values in a CONT.
+    fn classify_stored(&self, frame: &[u8]) -> (u64, ValidatorId, Option<bool>) {
+        if let Some(cont) = ContRef::read(frame, &self.state.views[0].chain) {
+            return (
+                cont.slot,
+                cont.sender,
+                (cont.sender != self.owner())
+                    .then(|| self.speculative_values(cont.slot, cont.round, cont.values())),
+            );
+        }
+        let msg = ParsedFrame::parse_run(frame, self.check)
+            .expect("authenticated log frame")
+            .message;
+        let k = match &msg.body {
+            MessageBody::Amendment(a) => a.slot,
+            _ => msg.slot,
+        };
+        (k, msg.sender, self.speculative(&msg))
+    }
+
+    fn track_frame(&mut self, index: usize) -> bool {
+        let frame = &self.frames[index];
+        if let (slot, sender, Some(charged)) = self.classify_stored(frame) {
+            if charged && self.over_limit(sender, frame) {
+                return false;
+            }
+            self.speculation
+                .votes
+                .entry(slot)
+                .or_default()
+                .push((index, charged));
+            if charged {
+                *self.speculation.used.entry(sender).or_default() += self.frames[index].len() - 4;
+            }
+        }
+        true
+    }
+
+    // A delivery precedes its resulting local sends. Classify that first
+    // frame in the resulting state, together with any older votes that
+    // gained support or ceased to be current. Release bytes before adding.
+    fn update_speculation(&mut self, next: &Self) -> Option<StoredState> {
+        let open = self.lowest_unratified_slot();
+        let new_open = next.lowest_unratified_slot();
+        let first = next.frames.first().map(|f| next.classify_stored(f));
+        let advanced = open != new_open;
+        let progressed = advanced
+            || self.progress(open) != next.progress(open)
+            || self.slot_state().applied_through != next.slot_state().applied_through
+            || next.frames.len() > 1
+            || first.is_some_and(|(k, _, charge)| k == open && charge != Some(true));
+        let mut changes = Vec::new();
+        let mut additions = Vec::new();
+        let mut totals = BTreeMap::new();
+        for (&k, votes) in self.speculation.votes.range(..=new_open) {
+            if k == 0 {
+                if !advanced && self.progress(open).0 == next.progress(open).0 {
+                    continue;
+                }
+            } else if k < open || !progressed {
+                continue;
+            }
+            for (pos, &(index, charged)) in votes.iter().enumerate() {
+                let frame = &self.frames[index];
+                let (_, sender, class) = next.classify_stored(frame);
+                let now_charged = class == Some(true);
+                if charged == now_charged {
+                    continue;
+                }
+                changes.push((k, pos, now_charged));
+                if now_charged {
+                    additions.push((sender, index));
+                } else {
+                    *totals
+                        .entry(sender)
+                        .or_insert_with(|| self.speculative_bytes(sender)) -= frame.len() - 4;
+                }
+            }
+        }
+        if let Some((_, sender, Some(true))) = first {
+            *totals
+                .entry(sender)
+                .or_insert_with(|| self.speculative_bytes(sender)) += next.frames[0].len() - 4;
+        }
+        let mut excess = BTreeSet::new();
+        for (sender, index) in additions {
+            let bytes = self.frames[index].len() - 4;
+            let total = totals
+                .entry(sender)
+                .or_insert_with(|| self.speculative_bytes(sender));
+            if total.saturating_add(bytes) <= MAX_SPECULATIVE_BYTES_PER_SIGNER {
+                *total += bytes;
+            } else {
+                excess.insert(index);
+            }
+        }
+        // A removal also invalidates envelopes buffered for later slots.
+        let removed = self.slot_state().coin_keys.len() != next.slot_state().coin_keys.len()
+            && next
+                .state
+                .slots
+                .values()
+                .any(|s| !s.coin_envelopes.is_empty());
+        if removed
+            || !excess.is_empty()
+            || totals
+                .values()
+                .any(|&n| n > MAX_SPECULATIVE_BYTES_PER_SIGNER)
+        {
+            let frames = self
+                .frames
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| (!excess.contains(&i)).then_some(f))
+                .chain(&next.frames)
+                .cloned()
+                .collect();
+            return Some(next.snapshot(frames));
+        }
+        self.speculation.used.extend(totals);
+        for (k, pos, charge) in changes {
+            self.speculation.votes.get_mut(&k).unwrap()[pos].1 = charge;
+        }
+        if let Some((k, _, Some(charge))) = first {
+            self.speculation
+                .votes
+                .entry(k)
+                .or_default()
+                .push((self.frames.len(), charge));
+        }
+        None
+    }
+
+    // These sets only grow within a staged transition. An extra buffered
+    // round alone must neither release bytes nor cause a scan of the log.
+    fn progress(&self, k: u64) -> (usize, usize, usize, usize) {
+        self.state.slots.get(&k).map_or_else(Default::default, |s| {
+            (
+                s.supported.len(),
+                s.valid.len(),
+                s.value.run(k).map_or(0, ValueRun::joined_count),
+                s.value.stored_binary_coins().len(),
+            )
+        })
+    }
+
+    /// Only authenticated member gossip qualifies for a free discard.
+    /// A claimed sender (including a borrowed CONT header) proves nothing.
     pub fn drops_future_gossip(&self, peer: ValidatorId, frame: &[u8]) -> bool {
+        if !self.trusts_in_any_view(peer) {
+            return false;
+        }
+        if let Some(cont) = ContRef::read(frame, &self.state.views[0].chain) {
+            if !self.too_far_ahead(cont.slot) && !self.over_limit(cont.sender, frame) {
+                return false;
+            }
+        }
         ParsedFrame::parse(frame, self.check).is_ok_and(|parsed| {
             let msg = &parsed.message;
-            msg.sender == peer
-                && msg.chain == self.state.views[0].chain
-                && self.beyond_window(msg)
-                && self.listens(msg)
+            self.listens(msg)
+                && (self.beyond_window(msg)
+                    || self.cross_slot_broadcast(msg)
+                    || (self.over_limit(msg.sender, frame) && self.speculative(msg) == Some(true)))
+                && self.verify(parsed).is_ok()
         })
     }
 
@@ -1250,29 +1733,64 @@ impl<'a> SlotsEngine<'a> {
         if msg.chain != self.state.views[0].chain {
             return Err(Error::WrongChain);
         }
-        match msg.body {
-            MessageBody::Check { time, .. } | MessageBody::Accept { time, .. }
-                if time < self.genesis.first_time =>
-            {
-                return Err(Error::InvalidTime)
-            }
-            _ => {}
+        let invalid = |t: u64| t < self.genesis.first_time || !t.is_multiple_of(CHECK_INTERVAL_MS);
+        let invalid_time = match &msg.body {
+            MessageBody::Check { time, .. } | MessageBody::Accept { time, .. } => invalid(*time),
+            MessageBody::ValueInit { value, .. }
+            | MessageBody::ValueElect { value, .. }
+            | MessageBody::ValueFinish { value, .. } => invalid(value.time),
+            MessageBody::ValueCont { values, .. } => values.iter().any(|v| invalid(v.time)),
+            _ => false,
+        };
+        if invalid_time {
+            return Err(Error::InvalidTime);
         }
         let key = self.keys.get(&msg.sender).ok_or(Error::WrongSigner)?;
         parsed.verify(key.as_ref())?;
         Ok(parsed.message)
     }
 
+    fn is_proof(&self, msg: &Message) -> bool {
+        self.state.ratified.contains_key(&msg.slot)
+            && self
+                .decision(msg.slot)
+                .is_some_and(|(value, round)| sync::proves(&msg.body, value, round))
+    }
+
+    fn cross_slot_broadcast(&self, msg: &Message) -> bool {
+        match msg.body {
+            MessageBody::Echo {
+                amendment_digest, ..
+            }
+            | MessageBody::Ready {
+                amendment_digest, ..
+            } => self
+                .amendment(amendment_digest)
+                .is_some_and(|text| text.slot != msg.slot),
+            _ => false,
+        }
+    }
+
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
+        if let Some(cont) = ContRef::read(frame, &self.state.views[0].chain) {
+            if self.over_limit(cont.sender, frame)
+                && self.speculative_values(cont.slot, cont.round, cont.values())
+            {
+                return Ok(Vec::new());
+            }
+        }
         let parsed = ParsedFrame::parse(frame, self.check)?;
         if matches!(parsed.message.body.type_code(), 20..=22 | 24..=27) {
             return self.receive_sync(parsed, None);
         }
         let msg = &parsed.message;
-        let late = msg.slot != 0
-            && self
-                .decision(msg.slot)
-                .is_some_and(|(value, round)| sync::proves(&msg.body, value, round));
+        let late = self.is_proof(msg);
+        if (!late && self.is_pruned(msg.slot))
+            || matches!(msg.body, MessageBody::Check { time, .. }
+                if self.state.pruned_checks_through.is_some_and(|z| time <= z))
+        {
+            return Ok(Vec::new());
+        }
         if late {
             if msg.sender != self.owner() && !self.trusts_in_any_view(msg.sender) {
                 return Ok(Vec::new());
@@ -1284,17 +1802,17 @@ impl<'a> SlotsEngine<'a> {
             return Err(Error::WrongChain);
         }
         // COB-20 (4) applies equally to gossip and forwarded portion frames.
-        if self.beyond_window(msg) {
+        if self.beyond_window(msg)
+            || !self.valid_coin_envelope(msg)
+            || (self.over_limit(msg.sender, frame) && self.speculative(msg) == Some(true))
+        {
             return Ok(Vec::new());
         }
         let msg = self.verify(parsed)?;
         if late {
             return self.late_proof(&msg, frame);
         }
-        if msg.slot != 0 && !self.active(msg.slot)
-            || matches!(msg.body, MessageBody::Check { time, .. }
-            if self.state.pruned_checks_through.is_some_and(|z| time <= z))
-        {
+        if self.cross_slot_broadcast(&msg) || (msg.slot != 0 && !self.active(msg.slot)) {
             return Ok(Vec::new());
         }
         self.stage(|engine, checks| {
@@ -1305,6 +1823,102 @@ impl<'a> SlotsEngine<'a> {
             }
             engine.authenticated(msg, frame)
         })
+    }
+
+    // Appendix A transmits only a digest. Match it against round zero
+    // (also for an unopened slot) or actual local rounds, never a range
+    // derived from a peer's highest round number. Some(false) is early.
+    fn coin_step(&self, k: u64, tag: Digest) -> Option<bool> {
+        let chain = &self.state.views[0].chain;
+        let run = self.value_run(k);
+        let rounds = std::iter::once(0).chain(
+            run.into_iter()
+                .flat_map(ValueRun::coin_rounds)
+                .filter(|&r| r != 0),
+        );
+        for r in rounds {
+            if tag == Digest::coin_tag(chain, k, r, None) {
+                return Some(
+                    run.is_some_and(|v| v.is_awaiting_value_coin(r) || v.decision(r).is_some()),
+                );
+            }
+            let question = run.and_then(|v| v.question(r));
+            let binary = std::iter::once(0).chain(
+                question
+                    .into_iter()
+                    .flat_map(|q| {
+                        q.decisions()
+                            .iter()
+                            .map(|d| d.round)
+                            .chain(q.current_round())
+                    })
+                    .filter(|&b| b != 0),
+            );
+            for b in binary {
+                if tag == Digest::coin_tag(chain, k, r, Some(b)) {
+                    return Some(
+                        r <= self.current_round(k)
+                            && question.is_some_and(|q| {
+                                q.awaiting_coin() == Some(b)
+                                    || q.decisions().get(b as usize).is_some()
+                            }),
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    fn valid_coin_envelope(&self, msg: &Message) -> bool {
+        let (tag, key) = match &msg.body {
+            MessageBody::Share {
+                tag,
+                key,
+                subset,
+                place,
+                ..
+            } => {
+                if !self
+                    .genesis
+                    .initial_coin_subsets
+                    .get(key)
+                    .is_some_and(|sets| {
+                        sets.iter().any(|s| {
+                            s.digest(&msg.chain) == *subset
+                                && s.members().get(usize::from(*place) - 1) == Some(&msg.sender)
+                        })
+                    })
+                {
+                    return false;
+                }
+                (*tag, key)
+            }
+            MessageBody::Coin { tag, key, .. } => (*tag, key),
+            _ => return true,
+        };
+        self.slot_state()
+            .coin_keys
+            .iter()
+            .any(|(_, known)| known == key)
+            && if msg.slot == 0 {
+                tag == Digest::start_tag(&msg.chain, key)
+            } else {
+                self.coin_step(msg.slot, tag).is_some()
+            }
+    }
+
+    // Only separately supplied decisions drive agreement.
+    fn record_coin_envelope(&mut self, msg: &Message) -> bool {
+        let (tag, key, subset) = match &msg.body {
+            MessageBody::Share {
+                tag, key, subset, ..
+            } => (*tag, key, Some(*subset)),
+            MessageBody::Coin { tag, key, .. } => (*tag, key, None),
+            _ => return false,
+        };
+        self.slot(msg.slot)
+            .coin_envelopes
+            .insert((msg.sender, tag, key.clone(), subset))
     }
 
     fn authenticated(&mut self, msg: Message, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
@@ -1319,11 +1933,6 @@ impl<'a> SlotsEngine<'a> {
                 let (b, action) = Ballot::from_message(&msg)?;
                 if let Init(a) = msg.body {
                     self.remember(b.amendment_digest, a);
-                } else if self
-                    .amendment(b.amendment_digest)
-                    .is_some_and(|a| a.slot != k)
-                {
-                    return Err(Error::WrongSlot);
                 }
                 out = self.slot(k).broadcast.advance(b, action, Some(frame))?;
                 self.collect(k, &out);
@@ -1367,6 +1976,11 @@ impl<'a> SlotsEngine<'a> {
                 }
                 self.frames.push(frame.to_vec());
                 self.evaluate_stamp(k, v, &mut out)?;
+            }
+            Share { .. } | Coin { .. } => {
+                if self.record_coin_envelope(&msg) {
+                    self.frames.push(frame.to_vec());
+                }
             }
             _ => {
                 out = self.slot(k).value.authenticated(msg, frame)?;
@@ -1463,6 +2077,41 @@ impl<'a> SlotsEngine<'a> {
         stored: &StoredState,
         check: CheckCoinKey<'a>,
     ) -> Result<(Self, Vec<Outbound>), Error> {
+        let (mut engine, mut out) = Self::recover(genesis, signer, known_keys, stored, check)?;
+        loop {
+            // Recovery is unordered. Count distinct frames only after
+            // rebuilding all views, questions, approvals and valid values.
+            let excess: BTreeSet<_> = (0..engine.frames.len())
+                .filter(|&index| !engine.track_frame(index))
+                .collect();
+            if excess.is_empty() {
+                return Ok((engine, out));
+            }
+            // A legacy snapshot or loss of peer support can put previously
+            // exempt votes over budget. Rebuild indexes from the kept log.
+            let frames = std::mem::take(&mut engine.frames)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, frame)| (!excess.contains(&i)).then_some(frame))
+                .collect();
+            let bounded = engine.snapshot(frames);
+            let config = engine.genesis.as_ref().clone();
+            drop(engine);
+            let (restored, due) = Self::recover(config, signer, &[], &bounded, check)?;
+            engine = restored;
+            engine.log_revision = 1;
+            out.retain(|s| s.recipient.is_none());
+            out.extend(due);
+        }
+    }
+
+    fn recover(
+        genesis: GenesisConfig,
+        signer: &'a SignatureKeyPair,
+        known_keys: &[PublicKey],
+        stored: &StoredState,
+        check: CheckCoinKey<'a>,
+    ) -> Result<(Self, Vec<Outbound>), Error> {
         let (first, rest) = stored.views.split_first().ok_or(Error::InvalidView)?;
         let signed = stored
             .signed_views
@@ -1495,11 +2144,11 @@ impl<'a> SlotsEngine<'a> {
         for a in &stored.operator_yeses {
             let digest = engine.check_amendment(a)?;
             let a = Arc::new(a.clone());
-            engine.state.texts.insert(digest, a.clone());
             engine.state.yeses.insert(digest, a);
         }
         let mut store = StoredVotes::default();
         let mut deferred_proofs = Vec::new();
+        let mut coins = Vec::new();
         for frame in &stored.stored_frames {
             let parsed = ParsedFrame::parse_run(frame, check)?;
             let msg = engine.verify(parsed)?;
@@ -1523,7 +2172,14 @@ impl<'a> SlotsEngine<'a> {
                 deferred_proofs.push((msg, frame));
                 continue;
             }
-            if engine.load(msg, &mut store)? {
+            if matches!(
+                msg.body,
+                MessageBody::Share { .. } | MessageBody::Coin { .. }
+            ) {
+                // The projection and local rounds are reconstructed below.
+                coins.push((engine.frames.len(), msg));
+                engine.frames.push(frame.clone());
+            } else if engine.load(msg, &mut store)? {
                 engine.frames.push(frame.clone());
             }
         }
@@ -1587,6 +2243,8 @@ impl<'a> SlotsEngine<'a> {
             // Our round-zero ELECT and CONT also witness validity even
             // when the peer ACCEPTs that enabled them are gone.
             slot.valid.extend(slot.value.run(k).unwrap().valid_values());
+            slot.supported
+                .extend(slot.valid.iter().map(|v| v.amendment_digest));
             slot.has_valid_value |= !slot.valid.is_empty();
             engine.collect(k, &sends);
             out.extend(sends);
@@ -1619,13 +2277,17 @@ impl<'a> SlotsEngine<'a> {
         for (k, v) in store.stamps {
             engine.evaluate_stamp(k, v, &mut out)?;
         }
+        for (index, msg) in coins {
+            if !engine.valid_coin_envelope(&msg) || !engine.record_coin_envelope(&msg) {
+                engine.frames[index].clear();
+                engine.log_revision = 1;
+            }
+        }
+        engine.frames.retain(|f| !f.is_empty());
         engine.activate_slot(engine.lowest_unratified_slot(), &mut out)?;
         engine.relay_pruned_proofs(&mut out)?;
         for (msg, frame) in deferred_proofs {
-            if engine
-                .decision(msg.slot)
-                .is_some_and(|(v, r)| sync::proves(&msg.body, v, r))
-            {
+            if engine.is_proof(&msg) {
                 engine.late_proof(&msg, frame)?;
             } else if engine
                 .state
@@ -1635,7 +2297,11 @@ impl<'a> SlotsEngine<'a> {
             {
                 // Buffered mail may predate a change of view.
                 engine.state.archived_through = engine.state.archived_through.max(msg.slot);
-                engine.frames.push(frame.clone());
+                if engine.valid_coin_envelope(&msg) {
+                    engine.frames.push(frame.clone());
+                } else {
+                    engine.log_revision = 1;
+                }
             } else {
                 return Err(Error::InconsistentLog);
             }
@@ -1644,7 +2310,7 @@ impl<'a> SlotsEngine<'a> {
         for (pair, sender) in store.mentions {
             engine.mention(pair, sender);
         }
-        out.extend(engine.missing_amendment_requests()?);
+        out.extend(engine.retry_amendment_requests()?);
         Ok((engine, out))
     }
 
@@ -1758,9 +2424,6 @@ impl<'a> SlotsEngine<'a> {
                 .insert(self.check_amendment(a)?, a.clone())
                 .is_none()),
             Amendment(_) | GetAmendment(_) => Err(Error::InconsistentLog),
-            // Retain authenticated coin envelopes for catch-up. Only the
-            // caller's supplied coin decisions enter the agreement run.
-            Share { .. } | Coin { .. } => Ok(true),
             _ => store
                 .values
                 .entry(k)

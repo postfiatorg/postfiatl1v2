@@ -147,7 +147,9 @@ fn write_name(out: &mut Vec<u8>, name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ValidatorId(pub [u8; 32]);
 
 impl From<ValidatorId> for [u8; 32] {
@@ -167,6 +169,20 @@ impl ValidatorId {
 pub struct Digest(pub [u8; 48]);
 
 impl Digest {
+    pub fn coin_tag(chain: &Chain, slot: u64, round: u32, binary: Option<u32>) -> Self {
+        let mut bytes = chain.encode();
+        bytes.extend(slot.to_be_bytes());
+        bytes.extend(round.to_be_bytes());
+        bytes.extend(binary.unwrap_or(u32::MAX).to_be_bytes());
+        Self::tagged("postfiat.cobalt.coin.v2", &bytes)
+    }
+
+    pub fn start_tag(chain: &Chain, key: &CoinKey) -> Self {
+        let mut bytes = chain.encode();
+        bytes.extend(key.as_bytes());
+        Self::tagged("postfiat.cobalt.start.v2", &bytes)
+    }
+
     fn tagged(tag: &str, bytes: &[u8]) -> Self {
         Self(
             hash_bytes(tag, bytes)
@@ -316,11 +332,24 @@ impl Chain {
 }
 
 /// Constructed only with the sound numbers of COB-2 and canonical membership.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EssentialSubset {
     members: Vec<ValidatorId>,
     t: u16,
     q: u16,
+}
+
+impl<'de> serde::Deserialize<'de> for EssentialSubset {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Fields {
+            members: Vec<ValidatorId>,
+            t: u16,
+            q: u16,
+        }
+        let fields = Fields::deserialize(d)?;
+        Self::new(fields.members, fields.t, fields.q).map_err(serde::de::Error::custom)
+    }
 }
 
 impl EssentialSubset {
@@ -945,8 +974,8 @@ impl Message {
                 Err(Error::InvalidRound)
             }
             Share { place: 0, .. } => Err(Error::InvalidValueSet),
-            Share { .. }
-            | Coin { .. }
+            Share { .. } => Ok(()),
+            Coin { .. }
             | Init(_)
             | Echo { .. }
             | Ready { .. }
@@ -1156,6 +1185,47 @@ pub(super) struct ParsedFrame<'a> {
     pub message: Message,
     payload: &'a [u8],
     signature: &'a [u8],
+}
+
+/// Inspect a CONT without allocating its potentially 64 MiB value table.
+/// Only used to decline storage. Admitted messages still go through the
+/// complete canonical parser and signature checks below.
+pub(super) struct ContRef<'a> {
+    pub sender: ValidatorId,
+    pub slot: u64,
+    pub round: u32,
+    values: &'a [u8],
+}
+
+impl<'a> ContRef<'a> {
+    pub fn read(frame: &'a [u8], chain: &Chain) -> Option<Self> {
+        let mut r = Reader(frame);
+        let len = r.u32().ok()? as usize;
+        if len != r.0.len() || len > MAX_MESSAGE_BYTES {
+            return None;
+        }
+        let mut fields = Reader(r.0.strip_prefix(chain.encode().as_slice())?);
+        let sender = ValidatorId(fields.array().ok()?);
+        let slot = fields.u64().ok()?;
+        if fields.byte().ok()? != 9 || slot == 0 {
+            return None;
+        }
+        let round = fields.u32().ok()?;
+        let count = fields.u32().ok()? as usize;
+        let (values, _) = split_signature(fields.0).ok()?;
+        (count.checked_mul(Value::WIDTH)? == values.len()).then_some(Self {
+            sender,
+            slot,
+            round,
+            values,
+        })
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
+        self.values
+            .chunks_exact(Value::WIDTH)
+            .map(|bytes| Value::read(&mut Reader(bytes)).expect("fixed-width value"))
+    }
 }
 
 impl<'a> ParsedFrame<'a> {

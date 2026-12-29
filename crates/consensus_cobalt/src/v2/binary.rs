@@ -249,6 +249,12 @@ impl BinaryRun {
         self.rounds.get(&round)?.values
     }
 
+    pub(super) fn has_init_support(&self, round: u32, bit: bool) -> bool {
+        self.rounds
+            .get(&round)
+            .is_some_and(|r| self.view.has_weak_support(&r.inits[usize::from(bit)]))
+    }
+
     pub fn decisions(&self) -> &[CoinDecision] {
         &self.decisions
     }
@@ -393,7 +399,7 @@ impl BinaryRun {
     }
 
     pub(super) fn would_ignore(&self, sender: ValidatorId, msg: BinaryMessage) -> bool {
-        self.output.is_some()
+        self.output.is_some_and(|bit| msg != Finish { bit })
             || match msg {
                 Finish { .. } => self.finishes.contains_key(&sender),
                 Init { round, bit } => self
@@ -453,13 +459,16 @@ impl BinaryRun {
         msg: BinaryMessage,
     ) -> Result<Transition, Error> {
         let mut step = Transition::default();
-        if self.output.is_some() || sender == self.view.owner || !self.view.trusts(sender) {
+        if sender == self.view.owner || !self.view.trusts(sender) || self.would_ignore(sender, msg)
+        {
             return Ok(step);
         }
         match msg {
             Finish { bit } => {
                 step.changed = record(&mut self.finishes, sender, bit).unwrap_or(false);
-                if step.changed {
+                // COB-19 (2). A further matching signature augments the
+                // proof without running the output rule a second time.
+                if step.changed && self.output.is_none() {
                     self.evaluate_finish(bit, false, &mut step.sent);
                 }
             }
