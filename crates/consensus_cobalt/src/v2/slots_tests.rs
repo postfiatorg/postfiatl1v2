@@ -655,7 +655,7 @@ fn appendix_a_check_accept_and_round_zero_proof() {
             wrong[offset..offset + 8].copy_from_slice(&time.to_be_bytes());
             assert_eq!(parse(&wrong), Err(Error::InvalidTime));
         }
-        for reserved in [14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30] {
+        for reserved in [14, 15, 16, 17, 18, 19, 28, 29, 30] {
             let mut bad = bytes.clone();
             bad[pos] = reserved;
             assert_eq!(parse(&bad), Err(Error::UnsupportedType(reserved)));
@@ -1809,7 +1809,16 @@ fn cob_5_cob_20_authenticate_duplicates_caps_and_recover_with_expanded_keys() {
 fn cob_5_atomic_failure_preserves_tick_vote_and_coin() {
     let mut wrong = signature::keygen_from_seed(MlDsa87, &[42; 32]).unwrap();
     wrong.public_key.clone_from(&six().keys[0].public_key);
-    let mut n = SlotsEngine::new(uniform(0), &wrong, &six().public, genesis(), &|_| true).unwrap();
+    // Construction now signs the owner's view. Simulate a later signer
+    // failure by loading a snapshot with an already signed view.
+    assert!(matches!(
+        SlotsEngine::new(uniform(0), &wrong, &six().public, genesis(), &|_| true),
+        Err(Error::Signature(_))
+    ));
+    let before = node(0, uniform(0)).stored_state();
+    let (mut n, _) =
+        SlotsEngine::from_stored_state(genesis(), &wrong, &six().public, &before, &|_| true)
+            .unwrap();
     let a = fee(1, START, 1);
     let before = n.stored_state();
     assert!(matches!(n.propose(a.clone()), Err(Error::Signature(_))));
@@ -2365,3 +2374,6 @@ fn cob_19_pruned_ready_on_final_listed_slot_recovers_cleanly() {
     let (recovered, _) = restore(0, &pruned).unwrap();
     assert_eq!(recovered.pending(), &BTreeSet::from([(1, da)]));
 }
+
+#[path = "sync_tests.rs"]
+mod sync_tests;

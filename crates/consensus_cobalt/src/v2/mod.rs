@@ -4,6 +4,7 @@
 pub mod binary;
 pub mod broadcast;
 pub mod slots;
+pub use slots::sync;
 pub mod value;
 pub mod view;
 pub mod wire;

@@ -358,7 +358,7 @@ impl<'a> BroadcastEngine<'a> {
         let mut peer_senders: BTreeMap<Digest, BTreeSet<ValidatorId>> = BTreeMap::new();
 
         for (index, frame) in stored_frames.iter().enumerate() {
-            let parsed = ParsedFrame::parse(frame, check)?;
+            let parsed = ParsedFrame::parse_run(frame, check)?;
             let sender = parsed.message.sender;
             if sender != engine.view.owner && !engine.view.trusts(sender) {
                 return Err(Error::InconsistentLog);
@@ -629,7 +629,7 @@ impl<'a> BroadcastEngine<'a> {
     }
 
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
-        let parsed = ParsedFrame::parse(frame, self.check)?;
+        let parsed = ParsedFrame::parse_run(frame, self.check)?;
         let sender = parsed.message.sender;
         if sender == self.view.owner {
             return Ok(Vec::new());

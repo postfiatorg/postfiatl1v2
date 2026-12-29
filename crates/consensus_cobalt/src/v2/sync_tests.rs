@@ -1,0 +1,612 @@
+use super::*;
+use crate::v2::view::{safe_replacement_bound, view_change_report, within_replacement_bound};
+use crate::v2::wire::{
+    DontHaveRequest as Request, ValidatorId, COBALT_SIGNATURE_CONTEXT, MESSAGE_TAG,
+};
+
+fn cursor(first_slot: u64, first_time: u64, senders: Vec<ValidatorId>) -> MessageBody {
+    GetMessages {
+        first_slot,
+        first_time,
+        senders,
+    }
+}
+
+#[test]
+fn appendix_a_sync_layout_unsigned_keys_and_fixed_engine_isolation() {
+    let ids = &six().ids;
+    let owner = ids[1];
+    let mut broadcast = BroadcastEngine::new(uniform(0), &six().keys[0], &[], &|_| true).unwrap();
+    let mut binary = BinaryEngine::new(uniform(0), &six().keys[0], &[]).unwrap();
+    let mut value = ValueEngine::new(uniform(0), &six().keys[0], &[]).unwrap();
+    let signed = uniform(1).sign(&six().keys[1]).unwrap();
+    let mut senders = ids[..2].to_vec();
+    senders.sort();
+    let mut fields = [7u64.to_be_bytes(), STEP.to_be_bytes()].concat();
+    fields.extend(2u16.to_be_bytes());
+    for id in &senders {
+        fields.extend(id.0);
+    }
+    let offset = 4 + chain().encode().len() + 32 + 8;
+    for (kind, body, bytes) in [
+        (20, GetView(owner), owner.0.to_vec()),
+        (21, View(signed.clone()), signed.encode()),
+        (24, cursor(7, STEP, senders.clone()), fields.clone()),
+        (
+            25,
+            DontHave(Request::GetMessages {
+                first_slot: 7,
+                first_time: STEP,
+                senders,
+            }),
+            [vec![24], fields].concat(),
+        ),
+        (
+            25,
+            DontHave(Request::GetView(owner)),
+            [vec![20], owner.0.to_vec()].concat(),
+        ),
+        (
+            25,
+            DontHave(Request::GetKey(owner)),
+            [vec![26], owner.0.to_vec()].concat(),
+        ),
+        (
+            25,
+            DontHave(Request::GetAmendment(START)),
+            [vec![22], START.0.to_vec()].concat(),
+        ),
+        (26, GetKey(owner), owner.0.to_vec()),
+        (27, Key(Box::new(six().public[2])), six().public[2].to_vec()),
+    ] {
+        let mut msg = Message {
+            chain: chain(),
+            sender: owner,
+            slot: 0,
+            body,
+        };
+        let signed = kind < 26;
+        let encoded = msg.encode(signed.then_some(&six().keys[1])).unwrap();
+        let key = signed.then_some(six().public[1].as_slice());
+        assert_eq!(encoded[offset], kind);
+        assert_eq!(&encoded[offset + 1..offset + 1 + bytes.len()], bytes);
+        assert_eq!(
+            encoded.len(),
+            offset + 1 + bytes.len() + usize::from(signed) * ML_DSA_87_SIGNATURE_BYTES
+        );
+        assert_eq!(Message::decode(&encoded, key, &|_| true).unwrap(), msg);
+        let rejected = Err(Error::UnsupportedType(kind));
+        assert_eq!(broadcast.receive(&encoded), rejected);
+        assert_eq!(binary.receive(&encoded), rejected);
+        assert_eq!(value.receive(&encoded), rejected);
+        msg.slot = 1;
+        assert_eq!(msg.payload(), Err(Error::WrongSlot));
+        let mut bad = encoded.clone();
+        bad[offset - 1] = 1;
+        assert_eq!(parse(&bad), Err(Error::WrongSlot));
+        if signed {
+            assert_eq!(
+                Message::decode(&encoded, None, &|_| true),
+                Err(Error::WrongSigner)
+            );
+        } else {
+            let mut extra = encoded;
+            extra.extend([0; ML_DSA_87_SIGNATURE_BYTES]);
+            let len = (extra.len() - 4) as u32;
+            extra[..4].copy_from_slice(&len.to_be_bytes());
+            assert_eq!(parse(&extra), Err(Error::TrailingBytes));
+        }
+    }
+}
+
+#[test]
+fn cursor_and_dont_have_reject_noncanonical_fields() {
+    let mut ids = six().ids[..2].to_vec();
+    ids.sort();
+    let mut msg = read(1, &frame(1, 0, cursor(1, 0, ids.clone())));
+    for (k, t, peers, err) in [
+        (0, 0, vec![], Error::WrongSlot),
+        (1, 1, vec![], Error::InvalidTime),
+        (1, STEP, vec![ids[0]; 2], Error::InvalidValueSet),
+        (1, STEP, vec![ids[1], ids[0]], Error::InvalidValueSet),
+        (1, STEP, vec![ids[0]; 65536], Error::Length),
+    ] {
+        for body in [
+            cursor(k, t, peers.clone()),
+            DontHave(Request::GetMessages {
+                first_slot: k,
+                first_time: t,
+                senders: peers,
+            }),
+        ] {
+            msg.body = body;
+            assert_eq!(msg.payload(), Err(err.clone()));
+        }
+    }
+    let offset = 4 + chain().encode().len() + 32 + 8 + 1;
+    let mut bad = frame(1, 0, DontHave(Request::GetKey(ids[0])));
+    for kind in [0, 1, 21, 23, 25, 27, 28] {
+        bad[offset] = kind;
+        assert_eq!(parse(&bad), Err(Error::UnsupportedType(kind)));
+    }
+    let mut bad = frame(1, 0, cursor(1, 0, ids.clone()));
+    bad[offset + 18..offset + 50].copy_from_slice(&ids[1].0);
+    assert_eq!(parse(&bad), Err(Error::InvalidValueSet));
+    bad[offset + 16..offset + 18].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert_eq!(parse(&bad), Err(Error::Length));
+}
+
+#[test]
+fn forwarded_views_check_both_signatures_and_only_advance_peer_numbers() {
+    let mut n = solo();
+    let ids = &six().ids;
+    let before = n.stored_state();
+    let first = uniform(1);
+    let mut later = first.clone();
+    later.number += 1;
+    let body = View(later.clone().sign(&six().keys[1]).unwrap());
+    let bytes = frame(2, 0, body.clone());
+    assert_eq!(
+        Message::decode(&bytes, Some(&six().public[2]), &|_| true),
+        Err(Error::WrongSigner)
+    );
+    assert_eq!(
+        Message::decode_with_view_key(
+            &bytes,
+            Some(&six().public[2]),
+            Some(&six().public[1]),
+            &|_| true
+        )
+        .unwrap()
+        .body,
+        body
+    );
+    let mut bad = bytes.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(matches!(n.receive(&bad), Err(Error::Signature(_))));
+    // Sign a corrupted inner view with the correct outer sender.
+    let end = bytes.len() - ML_DSA_87_SIGNATURE_BYTES;
+    bad[end - 1] ^= 1;
+    let message = [MESSAGE_TAG.as_bytes(), &[0], &bad[4..end]].concat();
+    let sig = signature::sign(
+        MlDsa87,
+        &six().keys[2].private_key,
+        COBALT_SIGNATURE_CONTEXT,
+        &message,
+    )
+    .unwrap();
+    bad[end..].copy_from_slice(&sig);
+    assert!(matches!(n.receive(&bad), Err(Error::Signature(_))));
+    assert_eq!(before, n.stored_state());
+    n.receive(&bytes).unwrap();
+    n.receive(&frame(1, 0, View(first.sign(&six().keys[1]).unwrap())))
+        .unwrap();
+    n.receive(&frame(1, 0, View(uniform(0).sign(&six().keys[0]).unwrap())))
+        .unwrap();
+    assert_eq!(n.signed_views()[&ids[1]].view(), &later);
+    assert_eq!(n.signed_views()[&ids[0]], before.signed_views[&ids[0]]);
+    assert_eq!(n.stored_state().views, before.views);
+    let snapshot = n.stored_state();
+    let (mut n, _) =
+        SlotsEngine::from_stored_state(genesis(), &six().keys[0], &[], &snapshot, &|_| true)
+            .unwrap();
+    let answer = n.receive(&frame(5, 0, GetView(ids[1]))).unwrap();
+    assert_eq!(answer[0].recipient, Some(ids[5]));
+    assert_eq!(
+        Message::decode_with_view_key(
+            &answer[0].frame,
+            Some(&six().public[0]),
+            Some(&six().public[1]),
+            &|_| true
+        )
+        .unwrap()
+        .body,
+        body
+    );
+    assert_eq!(n.stored_state(), snapshot);
+}
+
+#[test]
+fn unsigned_key_discovery_cannot_install_unreferenced_keys() {
+    let ids = &six().ids;
+    let mut n = SlotsEngine::new(
+        view(ids[0], vec![subset(&ids[..2], 0, 2)]),
+        &six().keys[0],
+        &[],
+        genesis(),
+        &|_| true,
+    )
+    .unwrap();
+    let before = n.stored_state();
+    let key = |i: usize| frame(5, 0, Key(Box::new(six().public[i])));
+    let answer = n.receive(&frame(5, 0, GetKey(ids[0]))).unwrap();
+    assert_eq!(answer[0].recipient, Some(ids[5]));
+    assert_eq!(
+        read(0, &answer[0].frame).body,
+        Key(Box::new(six().public[0]))
+    );
+    let answer = n.receive(&frame(5, 0, GetKey(ids[3]))).unwrap();
+    assert_eq!(
+        read(0, &answer[0].frame).body,
+        DontHave(Request::GetKey(ids[3]))
+    );
+    n.receive(&key(3)).unwrap();
+    assert_eq!(n.stored_state(), before);
+    n.receive(&key(1)).unwrap();
+    assert_eq!(*n.known_keys()[&ids[1]], six().public[1]);
+    let request = n.get_key_request(ids[2]).unwrap();
+    assert_eq!(read(0, &request).body, GetKey(ids[2]));
+    n.receive(&key(3)).unwrap();
+    n.receive(&key(2)).unwrap();
+    assert!(!n.known_keys().contains_key(&ids[3]));
+    assert_eq!(*n.known_keys()[&ids[2]], six().public[2]);
+    let mut bad = n.stored_state();
+    bad.known_keys.insert(ids[2], Box::new(six().public[3]));
+    assert!(matches!(restore(0, &bad), Err(Error::InvalidKey)));
+}
+
+#[test]
+fn asymmetric_requests_are_stateless_and_sync_only_requested_agreement_mail() {
+    let ids = &six().ids;
+    let mut n = node(0, view(ids[0], vec![subset(&ids[..4], 1, 3)]));
+    let a = fee(1, START, 1);
+    let d = a.digest().unwrap();
+    n.receive(&frame(1, 1, accept(val(&a, STEP)))).unwrap();
+    n.receive(&frame(1, 0, Amendment(a.clone()))).unwrap();
+    n.propose(a).unwrap();
+    n.tick(2 * STEP).unwrap();
+    for i in [1, 2] {
+        n.receive(&frame(i, 0, check(2 * STEP, &[]))).unwrap();
+        n.receive(&frame(i, 2, finish(true))).unwrap();
+    }
+    let snapshot = n.stored_state();
+    for (req, expected) in [
+        (GetView(ids[0]), View(n.signed_views()[&ids[0]].clone())),
+        (GetView(ids[4]), DontHave(Request::GetView(ids[4]))),
+        (GetAmendment(START), DontHave(Request::GetAmendment(START))),
+        (GetAmendment(d), Amendment(fee(1, START, 1))),
+    ] {
+        let mut bytes = frame(5, 0, req);
+        let answer = n.receive(&bytes).unwrap();
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].recipient, Some(ids[5]));
+        assert_eq!(read(0, &answer[0].frame).body, expected);
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(matches!(n.receive(&bytes), Err(Error::Signature(_))));
+    }
+    for (k, t, peers) in [
+        (1, 0, vec![]),
+        (1, 0, vec![ids[1]]),
+        (2, 2 * STEP, vec![ids[2]]),
+    ] {
+        let mut bytes = frame(5, 0, cursor(k, t, peers.clone()));
+        let out = n.receive(&bytes).unwrap();
+        let expected: Vec<_> = snapshot
+            .stored_frames
+            .iter()
+            .filter(|f| {
+                let m = parse(f).unwrap();
+                (m.sender == ids[0] || peers.contains(&m.sender))
+                    && (m.slot >= k || matches!(m.body,Check {time,..} if time>=t))
+            })
+            .cloned()
+            .collect();
+        assert!(!expected.is_empty());
+        assert!(out.iter().all(|o| o.recipient == Some(ids[5])));
+        assert_eq!(
+            out.into_iter().map(|o| o.frame).collect::<Vec<_>>(),
+            expected
+        );
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(matches!(n.receive(&bytes), Err(Error::Signature(_))));
+    }
+    n.receive(&frame(5, 0, DontHave(Request::GetAmendment(d))))
+        .unwrap();
+    assert_eq!(snapshot, n.stored_state());
+}
+
+#[test]
+fn report_traverses_both_views_orders_losses_and_checks_overlap() {
+    let id = |i| ValidatorId([i; 32]);
+    let ids: Vec<_> = (0..14).map(id).collect();
+    let old = subset(&ids[1..7], 1, 5);
+    let tight = subset(&ids[2..6], 1, 4);
+    let smaller = subset(&ids[2..4], 0, 2);
+    let common = subset(&ids[3..5], 0, 2);
+    let extra = subset(&ids[7..9], 0, 2);
+    let current = view(id(0), vec![old.clone(), common.clone()]);
+    let proposed = view(
+        id(0),
+        vec![
+            smaller.clone(),
+            tight.clone(),
+            common.clone(),
+            extra.clone(),
+        ],
+    );
+    let known = [
+        view(id(1), vec![old.clone(), subset(&ids[9..10], 0, 1)]),
+        view(id(2), vec![old.clone(), smaller]),
+        view(id(3), vec![old.clone(), tight]),
+        view(id(4), vec![common]),
+        view(id(7), vec![extra, subset(&ids[10..11], 0, 1)]),
+        view(id(10), vec![subset(&ids[7..8], 0, 1)]),
+    ];
+    let report = view_change_report(&current, &proposed, &known).unwrap();
+    assert_eq!(
+        report.iter().map(|p| p.peer).collect::<Vec<_>>(),
+        [1, 3, 2, 4, 5, 6, 7, 8, 9, 10].map(id)
+    );
+    assert!(report[0].link_lost && report[0].old_linked && !report[0].new_linked);
+    assert_eq!(
+        (report[0].old_liar_margin, report[0].old_fail_margin),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (report[1].new_liar_margin, report[1].new_fail_margin),
+        (Some(1), None)
+    );
+    assert_eq!(
+        (report[2].new_liar_margin, report[2].new_fail_margin),
+        (Some(0), Some(0))
+    );
+    assert!(!report[8].view_known);
+    assert_eq!(safe_replacement_bound(&old), Some(2));
+    assert!(within_replacement_bound(&old, &subset(&ids[3..9], 1, 5)));
+    assert!(!within_replacement_bound(&old, &subset(&ids[4..10], 1, 5)));
+    assert_eq!(safe_replacement_bound(&subset(&ids[..6], 1, 6)), None);
+    assert_eq!(
+        view_change_report(&current, &uniform(1), &known),
+        Err(Error::InvalidView)
+    );
+}
+
+#[test]
+fn pruning_requires_the_exact_ratified_digest_and_time() {
+    let a = fee(1, START, 1);
+    for listed in [val(&fee(1, START, 2), STEP), val(&a, 2 * STEP)] {
+        let mut n = solo();
+        ratify_solo(&mut n, &a);
+        n.mark_block_final(2 * STEP, [(1, listed)]).unwrap();
+        let before = n.stored_state();
+        n.prune_finalized().unwrap();
+        assert_eq!(n.stored_state(), before);
+        assert_eq!(n.first_incomplete_time(), Some(2 * STEP));
+    }
+}
+
+#[test]
+fn pruning_local_coins_checks_and_replaying_a_snapshot_are_idempotent() {
+    let mut n = solo();
+    let a = fee(1, START, 1);
+    ratify_solo(&mut n, &a);
+    let proof = n.slot_proof(1).unwrap();
+    assert_eq!(proof.frames.len(), 3);
+    assert_eq!(proof.keys.len(), 1);
+    assert!(!n.stored_coins().is_empty());
+    assert_eq!(n.first_incomplete_time(), Some(2 * STEP));
+    let before = n.stored_state();
+    n.prune_finalized().unwrap();
+    assert_eq!(n.stored_state(), before);
+    n.mark_block_final(STEP, [(1, val(&a, STEP))]).unwrap();
+    n.prune_finalized().unwrap();
+    assert!(n.stored_coins().is_empty());
+    assert_eq!(n.slot_proof(1).unwrap(), proof);
+    assert_eq!(n.stored_messages().len(), 3);
+    let b = fee(2, a.digest().unwrap(), 2);
+    ratify_solo(&mut n, &b);
+    n.prune_finalized().unwrap();
+    assert!(n.stored_coins().contains_key(&2));
+    n.mark_block_final(2 * STEP, [(2, val(&b, 2 * STEP))])
+        .unwrap();
+    n.prune_finalized().unwrap();
+    assert_eq!(n.stored_messages().len(), 6);
+    assert_eq!(n.last_check_t(), Some(2 * STEP));
+    let before = n.stored_state();
+    n.prune_finalized().unwrap();
+    assert_eq!(n.stored_state(), before);
+    assert!(n.tick(2 * STEP).unwrap().is_empty());
+    assert!(n.propose(a).unwrap().is_empty());
+    assert!(n
+        .receive(&frame(1, 1, Init(fee(1, START, 3))))
+        .unwrap()
+        .is_empty());
+    assert_eq!(n.stored_state(), before);
+    assert_eq!(
+        read(0, &n.get_messages_request().unwrap()).body,
+        cursor(3, 3 * STEP, vec![])
+    );
+}
+
+#[test]
+fn proof_suffices_and_agrees_after_pruning_with_a_newcomer_and_a_view_change() {
+    let ids = &six().ids;
+    let mut source = node(0, uniform(0));
+    let a = fee(1, START, 7);
+    let b = fee(2, a.digest().unwrap(), 9);
+    let first = val(&a, STEP);
+    let second = val(&b, 2 * STEP);
+    source.receive(&frame(1, 1, Init(a.clone()))).unwrap();
+    source.tick(2 * STEP).unwrap();
+    source
+        .receive(&frame(1, 1, accept(val(&fee(1, START, 55), STEP))))
+        .unwrap();
+    // A later question and a losing value must both be excluded.
+    source
+        .receive(&frame(
+            1,
+            1,
+            BinaryMessage::Finish { bit: true }.into_body(7),
+        ))
+        .unwrap();
+    for body in [
+        ValueFinish {
+            round: 1,
+            value: first,
+        },
+        BinaryMessage::Finish { bit: true }.into_body(1),
+        finish(false),
+        accept(first),
+    ] {
+        for i in 1..=4 {
+            source.receive(&frame(i, 1, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(source.ratified()[&1], first);
+    assert!(source.slot_proof(2).is_none());
+    proof(&mut source, 2, second);
+    source.receive(&frame(1, 0, Amendment(b.clone()))).unwrap();
+    let proof = source.slot_proof(1).unwrap();
+    assert_eq!((proof.value, proof.round), (first, 1));
+    assert_eq!(
+        proof.keys.keys().copied().collect::<BTreeSet<_>>(),
+        ids[..5].iter().copied().collect()
+    );
+    assert_eq!(proof.frames.len(), 20);
+    for f in &proof.frames {
+        let msg = parse(f).unwrap();
+        let pk = &proof.keys[&msg.sender];
+        assert_eq!(
+            Message::decode(f, Some(pk.as_ref()), &|_| true).unwrap(),
+            msg
+        );
+        assert!(
+            matches!(
+                msg.body,
+                BinaryFinish {
+                    cob10_round: 0,
+                    bit: false,
+                    ..
+                } | BinaryFinish {
+                    cob10_round: 1,
+                    bit: true,
+                    ..
+                } | ValueFinish { round: 1, .. }
+            ) || msg.body == accept(first)
+        );
+    }
+    let mut later = view(ids[0], vec![subset(&ids[..4], 1, 3)]);
+    later.first_slot = 4;
+    later.number += 1;
+    assert!(source.install_view(later.clone()).unwrap().is_empty());
+    assert_eq!(source.signed_views()[&ids[0]].view(), &later);
+    source
+        .mark_block_final(2 * STEP, [(1, first), (2, second)])
+        .unwrap();
+    let ratified = source.ratified().clone();
+    let state = source.slot_state().clone();
+    source.prune_finalized().unwrap();
+    assert_eq!(source.slot_proof(1).unwrap(), proof);
+    assert_eq!(source.stored_messages().len(), 35);
+    let snapshot = source.stored_state();
+    let (mut source, due) =
+        SlotsEngine::from_stored_state(genesis(), &six().keys[0], &[], &snapshot, &|_| true)
+            .unwrap();
+    assert!(due.is_empty());
+    assert_eq!(source.stored_state(), snapshot);
+    assert_eq!(source.ratified(), &ratified);
+    assert_eq!(source.slot_state(), &state);
+    assert_eq!(source.last_check_t(), Some(2 * STEP));
+    let mut newcomer =
+        SlotsEngine::new(uniform(5), &six().keys[5], &[], genesis(), &|_| true).unwrap();
+    newcomer
+        .mark_block_final(2 * STEP, [(1, first), (2, second)])
+        .unwrap();
+    let get = newcomer.get_messages_request().unwrap();
+    let mut peers = ids[..5].to_vec();
+    peers.sort();
+    assert_eq!(read(5, &get).body, cursor(1, STEP, peers));
+    let mut mail = source.receive(&get).unwrap();
+    assert_eq!(mail.len(), 35);
+    assert!(mail
+        .iter()
+        .all(|m| m.recipient == Some(ids[5]) && snapshot.stored_frames.contains(&m.frame)));
+    mail.reverse();
+    let mut asked = BTreeSet::new();
+    for m in mail {
+        let msg = parse(&m.frame).unwrap();
+        if !newcomer.known_keys().contains_key(&msg.sender) {
+            let req = newcomer.get_key_request(msg.sender).unwrap();
+            let reply = source.receive(&req).unwrap();
+            assert_eq!(codes(&reply), [27]);
+            newcomer.receive(&reply[0].frame).unwrap();
+        }
+        for send in newcomer.receive(&m.frame).unwrap() {
+            if let GetAmendment(d) = parse(&send.frame).unwrap().body {
+                if asked.insert(d) {
+                    let req = newcomer.get_key_request(ids[0]).unwrap();
+                    newcomer
+                        .receive(&source.receive(&req).unwrap()[0].frame)
+                        .unwrap();
+                    let text = source.receive(&send.frame).unwrap();
+                    assert_eq!(codes(&text), [23]);
+                    newcomer.receive(&text[0].frame).unwrap();
+                }
+            }
+        }
+        if msg.slot == 2 {
+            assert!(newcomer.ratified().is_empty());
+        }
+    }
+    assert_eq!(asked.len(), 2);
+    assert_eq!(source.stored_state(), snapshot);
+    assert_eq!(newcomer.ratified(), &ratified);
+    assert_eq!(newcomer.slot_state(), &state);
+    assert_eq!(newcomer.first_incomplete_time(), Some(3 * STEP));
+    newcomer.prune_finalized().unwrap();
+    assert_eq!(newcomer.ratified(), &ratified);
+    assert_eq!(newcomer.slot_state(), &state);
+    for k in 1..=2 {
+        assert!(newcomer.slot_proof(k).unwrap().keys.contains_key(&ids[5]));
+    }
+}
+
+#[test]
+fn pruning_keeps_active_fetches_and_text_whose_only_reference_was_a_check() {
+    let mut n = node(0, uniform(0));
+    let a = fee(1, START, 7);
+    let b = fee(2, a.digest().unwrap(), 9);
+    let d = b.digest().unwrap();
+    n.receive(&frame(1, 1, accept(val(&a, STEP)))).unwrap();
+    n.receive(&frame(1, 0, check(STEP, &[(2, d)]))).unwrap();
+    let active = frame(1, 0, Amendment(a.clone()));
+    let orphan = frame(1, 0, Amendment(b.clone()));
+    n.receive(&active).unwrap();
+    n.receive(&orphan).unwrap();
+    n.mark_block_final(STEP, []).unwrap();
+    n.prune_finalized().unwrap();
+    assert!(n.stored_messages().contains(&active));
+    assert!(!n.stored_messages().contains(&orphan));
+    assert!(restart(&mut n, 0, &mut Schedule(111)).is_empty());
+    assert_eq!(n.amendment(d), Some(&b));
+    assert_eq!(n.amendment(a.digest().unwrap()), Some(&a));
+    assert!(n
+        .receive(&frame(2, 0, check(STEP, &[])))
+        .unwrap()
+        .is_empty());
+    assert_eq!(n.stored_messages().len(), 2);
+}
+
+#[test]
+fn get_messages_names_active_and_future_views_but_excludes_retired_peers() {
+    let ids = &six().ids;
+    let mut n = node(0, view(ids[0], vec![subset(&ids[..2], 0, 2)]));
+    let next = TrustView::new(chain(), ids[0], 5, 2, vec![subset(&ids[2..4], 0, 2)]).unwrap();
+    assert!(n.install_view(next).unwrap().is_empty());
+    let mut peers = ids[1..4].to_vec();
+    peers.sort();
+    assert_eq!(
+        read(0, &n.get_messages_request().unwrap()).body,
+        cursor(1, STEP, peers)
+    );
+    let v = val(&fee(1, START, 1), STEP);
+    for body in [accept(v), finish(true), ValueFinish { round: 0, value: v }] {
+        n.receive(&frame(1, 1, body)).unwrap();
+    }
+    let mut peers = ids[2..4].to_vec();
+    peers.sort();
+    assert_eq!(
+        read(0, &n.get_messages_request().unwrap()).body,
+        cursor(2, STEP, peers)
+    );
+}

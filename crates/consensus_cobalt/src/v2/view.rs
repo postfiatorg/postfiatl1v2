@@ -167,3 +167,119 @@ impl TrustGraph {
             })
     }
 }
+
+/// COB-4 (4). Margins describe a shared subset's capacity, not observations
+/// about which members are honest or working. None means no qualifying subset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewLinkImpact {
+    pub peer: ValidatorId,
+    pub view_known: bool,
+    pub old_liar_margin: Option<usize>,
+    pub new_liar_margin: Option<usize>,
+    pub old_fail_margin: Option<usize>,
+    pub new_fail_margin: Option<usize>,
+    pub old_linked: bool,
+    pub new_linked: bool,
+    pub link_lost: bool,
+}
+
+fn margins(view: &TrustView, peer: Option<&TrustView>) -> (Option<usize>, Option<usize>) {
+    let shared = view
+        .subsets()
+        .iter()
+        .filter(|s| peer.is_some_and(|p| p.subsets().contains(s)));
+    let liars = shared.clone().map(EssentialSubset::t).max();
+    let failures = shared
+        .filter_map(|s| {
+            let spare = s.members().len() - s.q();
+            (s.t() <= spare).then_some(spare)
+        })
+        .max();
+    (liars, failures)
+}
+
+/// Follow the union of both trusted lists through the supplied views. A
+/// reachable ID with no published view stays visible as an unknown leaf.
+/// As in TrustGraph, the owner is reachable only if a list names it.
+pub fn view_change_report(
+    current: &TrustView,
+    proposed: &TrustView,
+    reachable_views: &[TrustView],
+) -> Result<Vec<ViewLinkImpact>, Error> {
+    if current.owner != proposed.owner || current.chain != proposed.chain {
+        return Err(Error::InvalidView);
+    }
+    let mut views = BTreeMap::new();
+    for v in reachable_views {
+        if v.chain != current.chain || views.insert(v.owner, v).is_some() {
+            return Err(Error::InvalidView);
+        }
+    }
+    let mut pending = &current.trusted_list() | &proposed.trusted_list();
+    let mut reached = Validators::new();
+    let mut report = Vec::new();
+    while let Some(peer) = pending.pop_first() {
+        if !reached.insert(peer) {
+            continue;
+        }
+        let other = views.get(&peer).copied();
+        let own = peer == current.owner;
+        if let Some(view) = other.filter(|_| !own) {
+            pending.extend(view.trusted_list());
+        }
+        let (old_liar_margin, old_fail_margin) =
+            margins(current, if own { Some(current) } else { other });
+        let (new_liar_margin, new_fail_margin) =
+            margins(proposed, if own { Some(proposed) } else { other });
+        let old_linked = old_liar_margin.is_some();
+        let new_linked = new_liar_margin.is_some();
+        report.push(ViewLinkImpact {
+            peer,
+            view_known: own || other.is_some(),
+            old_liar_margin,
+            new_liar_margin,
+            old_fail_margin,
+            new_fail_margin,
+            old_linked,
+            new_linked,
+            link_lost: old_linked && !new_linked,
+        });
+    }
+    report.sort_by_key(|p| {
+        let decreased = [
+            (p.old_liar_margin, p.new_liar_margin),
+            (p.old_fail_margin, p.new_fail_margin),
+        ]
+        .into_iter()
+        .filter_map(|(old, new)| (new < old).then_some(new))
+        .min();
+        let priority = if p.link_lost {
+            (0, None)
+        } else if let Some(worst) = decreased {
+            (1, worst)
+        } else {
+            (2, None)
+        };
+        (priority, p.peer)
+    });
+    Ok(report)
+}
+
+/// The COB-4 overlap bound applies only for fixed n and t with q = n - t.
+pub fn safe_replacement_bound(s: &EssentialSubset) -> Option<usize> {
+    let n = s.members().len();
+    (s.q() == n - s.t()).then(|| n - 3 * s.t() - 1)
+}
+
+pub fn within_replacement_bound(old: &EssentialSubset, new: &EssentialSubset) -> bool {
+    old.members().len() == new.members().len()
+        && old.t() == new.t()
+        && old.q() == new.q()
+        && safe_replacement_bound(old).is_some_and(|limit| {
+            old.members()
+                .iter()
+                .filter(|id| new.members().binary_search(id).is_err())
+                .count()
+                <= limit
+        })
+}

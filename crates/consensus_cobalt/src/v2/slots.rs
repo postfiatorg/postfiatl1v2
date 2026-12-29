@@ -16,8 +16,13 @@ use super::value::{Recovery, ValueCoinDecision, ValueEngine, ValueRun};
 use super::view::Validators;
 use super::wire::{
     keyring, Amendment, AmendmentBody, CheckCoinKey, CoinKey, Digest, Error, Keyring, Message,
-    MessageBody, ParsedFrame, PublicKey, TrustView, ValidatorAction, ValidatorId, Value,
+    MessageBody, ParsedFrame, PublicKey, SignedTrustView, TrustView, ValidatorAction, ValidatorId,
+    Value,
 };
+
+#[path = "sync.rs"]
+pub mod sync;
+pub use sync::SlotProof;
 
 /// Appendix A: times are u64 in milliseconds; COB-14 ticks every 15 seconds.
 pub const CHECK_INTERVAL_MS: u64 = 15_000;
@@ -224,6 +229,12 @@ pub struct StoredState {
     pub views: Vec<TrustView>,
     /// Highest slot whose view is fixed by local use (COB-4).
     pub used_through: u64,
+    pub signed_views: BTreeMap<ValidatorId, SignedTrustView>,
+    pub known_keys: BTreeMap<ValidatorId, Box<PublicKey>>,
+    /// Texts whose original INIT or AMENDMENT envelope was compacted.
+    pub retained_texts: BTreeMap<Digest, Amendment>,
+    pub pruned_checks_through: Option<u64>,
+    pub last_pruned_check: Option<u64>,
     pub stored_frames: Vec<Vec<u8>>,
     pub stored_coins: BTreeMap<u64, ValueCoins>,
     pub operator_yeses: Vec<Amendment>,
@@ -247,6 +258,10 @@ struct Slot<'a> {
 #[derive(Clone)]
 struct State<'a> {
     views: Vec<Arc<TrustView>>,
+    signed_views: Arc<BTreeMap<ValidatorId, SignedTrustView>>,
+    retained_texts: BTreeSet<Digest>,
+    pruned_checks_through: Option<u64>,
+    last_pruned_check: Option<u64>,
     used_through: u64,
     // Mail from a former member can count again under a later view.
     archived_through: u64,
@@ -266,6 +281,7 @@ pub struct SlotsEngine<'a> {
     genesis: Arc<GenesisConfig>,
     signer: &'a SignatureKeyPair,
     keys: Keyring,
+    requested_keys: Validators,
     check: CheckCoinKey<'a>,
     state: State<'a>,
     frames: Vec<Vec<u8>>,
@@ -280,6 +296,18 @@ impl<'a> SlotsEngine<'a> {
         genesis: GenesisConfig,
         check: CheckCoinKey<'a>,
     ) -> Result<Self, Error> {
+        let signed = view.clone().sign(signer)?;
+        Self::initialize(view, signer, known_keys, genesis, check, signed)
+    }
+
+    fn initialize(
+        view: TrustView,
+        signer: &'a SignatureKeyPair,
+        known_keys: &[PublicKey],
+        genesis: GenesisConfig,
+        check: CheckCoinKey<'a>,
+        signed: SignedTrustView,
+    ) -> Result<Self, Error> {
         if view.first_slot == 0 {
             return Err(Error::InvalidView);
         }
@@ -289,8 +317,13 @@ impl<'a> SlotsEngine<'a> {
             genesis: Arc::new(genesis),
             signer,
             keys,
+            requested_keys: Validators::new(),
             check,
             state: State {
+                signed_views: Arc::new(BTreeMap::from([(view.owner, signed)])),
+                retained_texts: BTreeSet::new(),
+                pruned_checks_through: None,
+                last_pruned_check: None,
                 views: vec![Arc::new(view)],
                 used_through: 0,
                 archived_through: 0,
@@ -320,6 +353,7 @@ impl<'a> SlotsEngine<'a> {
             genesis: self.genesis.clone(),
             signer: self.signer,
             keys: self.keys.clone(),
+            requested_keys: Validators::new(),
             check: self.check,
             state: self.state.clone(),
             frames: Vec::new(),
@@ -368,6 +402,16 @@ impl<'a> SlotsEngine<'a> {
                 .map(|v| v.as_ref().clone())
                 .collect(),
             used_through: self.state.used_through,
+            signed_views: self.state.signed_views.as_ref().clone(),
+            known_keys: self.keys.as_ref().clone(),
+            retained_texts: self
+                .state
+                .retained_texts
+                .iter()
+                .map(|&d| (d, self.state.texts[&d].as_ref().clone()))
+                .collect(),
+            pruned_checks_through: self.state.pruned_checks_through,
+            last_pruned_check: self.state.last_pruned_check,
             stored_frames: self.frames.clone(),
             stored_coins: self.stored_coins(),
             operator_yeses: self
@@ -532,6 +576,9 @@ impl<'a> SlotsEngine<'a> {
     }
 
     pub fn propose(&mut self, a: Amendment) -> Result<Vec<Outbound>, Error> {
+        if !self.active(a.slot) {
+            return Ok(Vec::new());
+        }
         let digest = self.check_amendment(&a)?;
         self.stage(|engine, _| {
             let k = a.slot;
@@ -1051,7 +1098,6 @@ impl<'a> SlotsEngine<'a> {
     // enable an ACCEPT. Later installed views may need these CHECKs too.
     fn listens(&self, msg: &Message) -> bool {
         match msg.body {
-            MessageBody::GetAmendment(_) => self.keys.contains_key(&msg.sender),
             MessageBody::Check { .. } => {
                 let open = self.lowest_unratified_slot();
                 self.view(open).trusts(msg.sender)
@@ -1087,19 +1133,18 @@ impl<'a> SlotsEngine<'a> {
 
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
         let parsed = ParsedFrame::parse(frame, self.check)?;
+        if matches!(parsed.message.body.type_code(), 20..=22 | 24..=27) {
+            return self.receive_sync(parsed);
+        }
         if parsed.message.sender == self.owner() || !self.listens(&parsed.message) {
             return Ok(Vec::new());
         }
         let msg = self.verify(parsed)?;
-        if let MessageBody::GetAmendment(d) = msg.body {
-            return match self.amendment(d) {
-                Some(a) => Ok(vec![self.outgoing(
-                    Some(msg.sender),
-                    0,
-                    MessageBody::Amendment(a.clone()),
-                )?]),
-                None => Ok(Vec::new()),
-            };
+        if msg.slot != 0 && !self.active(msg.slot)
+            || matches!(msg.body, MessageBody::Check { time, .. }
+            if self.state.pruned_checks_through.is_some_and(|z| time <= z))
+        {
+            return Ok(Vec::new());
         }
         self.stage(|engine, checks| {
             if let MessageBody::Check { time, .. } | MessageBody::Accept { time, .. } = msg.body {
@@ -1228,19 +1273,23 @@ impl<'a> SlotsEngine<'a> {
                     .values()
                     .any(|pairs| pairs.last().is_some_and(|p| p.0 >= first))
             });
+        let signed = view.clone().sign(self.signer)?;
         if !buffered {
+            Arc::make_mut(&mut self.state.signed_views).insert(view.owner, signed);
             self.state.views.push(Arc::new(view));
             return Ok(Vec::new());
         }
         let mut snapshot = self.stored_state();
+        snapshot.signed_views.insert(view.owner, signed);
         snapshot.views.push(view);
-        let (engine, sends) = Self::from_stored_state(
+        let (mut engine, sends) = Self::from_stored_state(
             self.genesis.as_ref().clone(),
             self.signer,
-            &self.keys.values().map(|pk| **pk).collect::<Vec<_>>(),
+            &[],
             &snapshot,
             self.check,
         )?;
+        engine.requested_keys = std::mem::take(&mut self.requested_keys);
         *self = engine;
         Ok(sends)
     }
@@ -1255,7 +1304,22 @@ impl<'a> SlotsEngine<'a> {
         check: CheckCoinKey<'a>,
     ) -> Result<(Self, Vec<Outbound>), Error> {
         let (first, rest) = stored.views.split_first().ok_or(Error::InvalidView)?;
-        let mut engine = Self::new(first.clone(), signer, known_keys, genesis, check)?;
+        let signed = stored
+            .signed_views
+            .get(&first.owner)
+            .ok_or(Error::InvalidView)?;
+        if stored.views.last() != Some(signed.view()) {
+            return Err(Error::InvalidView);
+        }
+        let mut engine = Self::initialize(
+            first.clone(),
+            signer,
+            known_keys,
+            genesis,
+            check,
+            signed.clone(),
+        )?;
+        engine.restore_sync(stored)?;
         for v in rest {
             engine.check_view(v)?;
             engine.state.views.push(Arc::new(v.clone()));
@@ -1276,7 +1340,7 @@ impl<'a> SlotsEngine<'a> {
         }
         let mut store = StoredVotes::default();
         for frame in &stored.stored_frames {
-            let parsed = ParsedFrame::parse(frame, check)?;
+            let parsed = ParsedFrame::parse_run(frame, check)?;
             let msg = &parsed.message;
             // Before rebuilding the ratified prefix all views are active,
             // so CHECKs from any previously installed view survive recovery.
@@ -1307,6 +1371,13 @@ impl<'a> SlotsEngine<'a> {
             }
             engine.slot(k).has_valid_value = true;
             engine.state.used_through = engine.state.used_through.max(k);
+        }
+        for (&d, a) in &stored.retained_texts {
+            if engine.check_amendment(a)? != d {
+                return Err(Error::InconsistentLog);
+            }
+            engine.remember(d, a.clone());
+            engine.state.retained_texts.insert(d);
         }
         // Only live responses require an outstanding request. The peer
         // frame which prompted a stored fetch may have been lost.

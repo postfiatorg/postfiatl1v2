@@ -1,3 +1,4 @@
+pub mod cobalt_v2;
 pub mod pfnet;
 
 use std::collections::BTreeSet;
