@@ -249,6 +249,12 @@ impl BinaryRun {
         self.rounds.get(&round)?.values
     }
 
+    pub(super) fn has_init_support(&self, round: u32, bit: bool) -> bool {
+        self.rounds
+            .get(&round)
+            .is_some_and(|r| self.view.has_weak_support(&r.inits[usize::from(bit)]))
+    }
+
     pub fn decisions(&self) -> &[CoinDecision] {
         &self.decisions
     }

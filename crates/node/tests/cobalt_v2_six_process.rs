@@ -94,6 +94,7 @@ fn genesis() -> GenesisConfig {
                 .map(Box::new)
                 .unwrap(),
         )]),
+        initial_coin_subsets: BTreeMap::new(),
         initial_coin_keys: BTreeSet::from([(
             validator,
             CoinKey::new([0x83; 96], &fixture).unwrap(),

@@ -342,6 +342,40 @@ impl ValueRun {
         Some(&self.rounds.get(&round)?.values)
     }
 
+    pub(super) fn has_init_support(&self, round: u32, value: Value) -> bool {
+        self.rounds
+            .get(&round)
+            .and_then(|r| r.inits.get(&value))
+            .is_some_and(|ids| self.view.has_weak_support(ids))
+    }
+
+    pub(super) fn has_finish_support(&self, round: u32, value: Value) -> bool {
+        self.question(round).and_then(BinaryRun::output) == Some(true)
+            && self.rounds.get(&round).is_some_and(|r| {
+                self.view.has_weak_support(
+                    &r.finishes
+                        .iter()
+                        .filter_map(|(&id, &v)| (v == value).then_some(id))
+                        .collect(),
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_votes(&self, sender: ValidatorId) -> (usize, usize, usize) {
+        (
+            self.rounds.get(&1).map_or(0, |r| r.inits.len()),
+            self.rounds
+                .values()
+                .filter(|r| r.finishes.contains_key(&sender))
+                .count(),
+            self.questions
+                .values()
+                .filter(|q| q.finish(sender).is_some())
+                .count(),
+        )
+    }
+
     pub(super) fn has_finish(&self, round: u32, sender: ValidatorId) -> bool {
         self.rounds
             .get(&round)
@@ -370,7 +404,19 @@ impl ValueRun {
             .collect()
     }
 
-    fn is_awaiting_value_coin(&self, round: u32) -> bool {
+    // Strong FINISH can start a binary question before we join the value round.
+    pub(super) fn coin_rounds(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rounds.iter().filter_map(|(&r, state)| {
+            (!state.values.is_empty()
+                || self
+                    .question(r)
+                    .and_then(BinaryRun::current_round)
+                    .is_some())
+            .then_some(r)
+        })
+    }
+
+    pub(super) fn is_awaiting_value_coin(&self, round: u32) -> bool {
         self.result.is_none()
             && self.question(round).and_then(BinaryRun::output) == Some(false)
             && self

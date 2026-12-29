@@ -1484,6 +1484,7 @@ mod tests {
                     id,
                     Box::new(signer(3).public_key.as_slice().try_into().unwrap()),
                 )]),
+                initial_coin_subsets: BTreeMap::new(),
                 initial_coin_keys: BTreeSet::from([(
                     id,
                     CoinKey::new([0x81; 96], &check).unwrap(),
@@ -2250,6 +2251,85 @@ mod tests {
                 more,
             },
         )
+    }
+
+    #[test]
+    fn forged_future_votes_cost_points_but_verified_member_relays_are_free() {
+        use MessageBody::{BinaryFinish, ValueCont};
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, member, relay, stranger) = (signer(1), signer(2), signer(4), signer(5));
+        let mut cfg = remote_config(&owner, &member);
+        cfg.known_keys
+            .push(relay.public_key.as_slice().try_into().unwrap());
+        let mut members = vec![id(&member), id(&relay)];
+        members.sort();
+        cfg.view = TrustView::new(
+            cfg.view.chain,
+            id(&owner),
+            1,
+            1,
+            vec![EssentialSubset::new(members, 0, 2).unwrap()],
+        )
+        .unwrap();
+        cfg.transport.charges.drop_threshold = 1;
+        cfg.transport.charges.decay_per_sec = 0;
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let future = [
+            encoded(
+                &member,
+                10,
+                BinaryFinish {
+                    cob10_round: 0,
+                    round: 0,
+                    bit: true,
+                },
+            ),
+            encoded(
+                &member,
+                10,
+                ValueCont {
+                    round: 0,
+                    values: vec![Value {
+                        amendment_digest: Digest([7; 48]),
+                        time: 2 * STEP,
+                    }],
+                },
+            ),
+        ];
+        let (mut good, request) = peer(&mut node, &relay);
+        for f in &future {
+            good.try_send(request.addr, f).unwrap();
+        }
+        // A verified PORTION following the two votes proves they were drained.
+        good.try_send_answer(&request, &portion_header(&owner, &relay, &request, 0, 0))
+            .unwrap();
+        drive_until(|| {
+            good.poll().unwrap();
+            node.poll().unwrap();
+            node.traffic.received.contains_key(&31)
+        });
+        assert_eq!(node.transport.charge_drops(), 0);
+        let (mut bad, other) = peer(&mut node, &stranger);
+        for (socket, addr, peer_key) in [
+            (&mut bad, other.addr, &stranger),
+            (&mut good, request.addr, &relay),
+        ] {
+            let before = node.transport.charge_drops();
+            for f in &future {
+                let mut forged = f.clone();
+                *forged.last_mut().unwrap() ^= 1;
+                socket.try_send(addr, &forged).unwrap();
+            }
+            drive_until(|| {
+                socket.poll().unwrap();
+                node.poll().unwrap();
+                node.transport.charge_drops() > before
+            });
+            assert!(!node.peers().any(|(_, who)| who == id(peer_key)));
+        }
+        assert_eq!(node.transport.charge_drops(), 2);
+        assert_eq!(node.traffic.malformed, 0);
+        assert!(node.engine.stored_messages().is_empty());
     }
 
     #[test]

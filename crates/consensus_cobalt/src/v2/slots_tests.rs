@@ -28,6 +28,10 @@ fn genesis() -> GenesisConfig {
         initial_validators: (0..2)
             .map(|i| (six().ids[i], Box::new(six().public[i + 2])))
             .collect(),
+        initial_coin_subsets: BTreeMap::from([
+            (coin_key(0), vec![subset(&six().ids, 1, 5)]),
+            (coin_key(1), vec![subset(&six().ids, 1, 5)]),
+        ]),
         initial_coin_keys: BTreeSet::from([
             (six().ids[0], coin_key(0)),
             (six().ids[1], coin_key(1)),
@@ -2638,12 +2642,23 @@ fn speculative_budget_releases_on_support_round_slot_and_prune() {
     n.receive(&init).unwrap();
     assert_eq!(n.speculative_bytes(signer), init.len() - 4);
     n.operator_yes(a.clone()).unwrap();
+    // Our ECHO alone does not reach t + 1 in this run.
+    assert_eq!(n.speculative_bytes(signer), init.len() - 4);
+    n.receive(&frame(
+        2,
+        1,
+        Echo {
+            proposer: signer,
+            amendment_digest: v.amendment_digest,
+        },
+    ))
+    .unwrap();
     assert_eq!(n.speculative_bytes(signer), 0);
     n.operator_withdraw_yes(v.amendment_digest).unwrap();
-    assert_eq!(n.speculative_bytes(signer), init.len() - 4);
+    assert_eq!(n.speculative_bytes(signer), 0);
     let elect = frame(1, 1, ValueElect { round: 0, value: v });
     n.receive(&elect).unwrap();
-    assert_eq!(n.speculative_bytes(signer), init.len() + elect.len() - 8);
+    assert_eq!(n.speculative_bytes(signer), elect.len() - 4);
     for i in 1..=4 {
         n.receive(&frame(i, 1, accept(v))).unwrap();
     }
@@ -2679,10 +2694,17 @@ fn speculative_budget_releases_on_support_round_slot_and_prune() {
     n.receive(&future).unwrap();
     assert_eq!(n.speculative_bytes(signer), aux.len() + future.len() - 8);
     proof(&mut n, 1, v);
-    assert_eq!(n.speculative_bytes(signer), future.len() - 4);
+    // The old slot's non-proof votes are no longer current. The AUX
+    // still lacks a confirmed bit, even though slot 2 is now open.
+    let old_init = frame(1, 1, ValueInit { round: 1, value: v });
+    let charged = [&init, &elect, &next, &old_init, &future, &aux];
+    assert_eq!(
+        n.speculative_bytes(signer),
+        charged.iter().map(|f| f.len() - 4).sum::<usize>()
+    );
     n.mark_block_final(STEP, [(1, v)]).unwrap();
     n.prune_finalized().unwrap();
-    assert_eq!(n.speculative_bytes(signer), 0);
+    assert_eq!(n.speculative_bytes(signer), aux.len() - 4);
     assert!(n.is_pruned(1));
 }
 
@@ -2733,6 +2755,13 @@ fn full_speculative_budget_still_admits_proofs_current_votes_and_a_maximum_cont(
             amendment_digest: v.amendment_digest,
         },
         ValueInit { round: 2, value: v },
+        ValueInit { round: 1, value: v },
+        ValueFinish {
+            round: 10,
+            value: v,
+        },
+        finish(false),
+        accept(v),
         ValueElect { round: 0, value: v },
         ValueCont {
             round: 0,
@@ -2766,6 +2795,31 @@ fn full_speculative_budget_still_admits_proofs_current_votes_and_a_maximum_cont(
         n.receive(&signed(i, 1, accept(v))).unwrap();
     }
     assert!(n.is_valid(1, v));
+    for i in 1..=4 {
+        n.receive(&signed(
+            i,
+            1,
+            Echo {
+                proposer: signer,
+                amendment_digest: v.amendment_digest,
+            },
+        ))
+        .unwrap();
+        n.receive(&signed(i, 1, ValueElect { round: 0, value: v }))
+            .unwrap();
+        n.receive(&signed(i, 1, ValueFinish { round: 0, value: v }))
+            .unwrap();
+        n.receive(&signed(
+            i,
+            1,
+            BinaryInit {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+        ))
+        .unwrap();
+    }
     for (slot, body) in [
         (0, check(STEP, &[])),
         (1, Init(a.clone())),
@@ -2809,35 +2863,13 @@ fn full_speculative_budget_still_admits_proofs_current_votes_and_a_maximum_cont(
                 set: BitSet::One,
             },
         ),
-        (
-            1,
-            Share {
-                tag: START,
-                key: coin_key(0),
-                subset: START,
-                place: 1,
-                share: [2; 48],
-            },
-        ),
-        (
-            1,
-            Coin {
-                tag: START,
-                key: coin_key(0),
-                signature: [3; 48],
-            },
-        ),
-        (9, finish(false)),
-        (
-            9,
-            ValueFinish {
-                round: 10,
-                value: v,
-            },
-        ),
     ] {
         let f = signed(LIAR, slot, body);
-        assert!(!n.drops_future_gossip(signer, &f));
+        assert!(
+            !n.drops_future_gossip(signer, &f),
+            "{:?}",
+            parse(&f).unwrap().body
+        );
         n.receive(&f).unwrap();
         assert!(n.stored_messages().contains(&f));
         assert_eq!(n.speculative_bytes(signer), limit);
@@ -2872,4 +2904,409 @@ fn full_speculative_budget_still_admits_proofs_current_votes_and_a_maximum_cont(
     n.receive(&current).unwrap();
     assert_eq!(n.stored_messages().last().map(Vec::len), Some(limit + 4));
     assert_eq!(n.speculative_bytes(signer), limit);
+}
+
+// A real future CONT leaves room for twelve small votes. Exercise both
+// sides of the production cap without staging thousands of growing maps.
+fn near_limit(n: &mut SlotsEngine<'_>) {
+    let fixed = chain().encode().len() + 49 + ML_DSA_87_SIGNATURE_BYTES;
+    let count = (MAX_SPECULATIVE_BYTES_PER_SIGNER - 60_000 - fixed) / 56;
+    let f = frame(
+        LIAR,
+        9,
+        ValueCont {
+            round: 0,
+            values: cont_values(START, count).collect(),
+        },
+    );
+    assert!(n.receive(&f).unwrap().is_empty());
+    assert_eq!(n.speculative_bytes(six().ids[LIAR]), f.len() - 4);
+}
+
+fn assert_full(n: &SlotsEngine<'_>) {
+    let bytes = n.speculative_bytes(six().ids[LIAR]);
+    assert!(bytes <= MAX_SPECULATIVE_BYTES_PER_SIGNER);
+    assert!(MAX_SPECULATIVE_BYTES_PER_SIGNER - bytes < ML_DSA_87_SIGNATURE_BYTES);
+    assert_eq!(
+        n.stored_messages()
+            .iter()
+            .map(|f| f.len() - 4)
+            .sum::<usize>(),
+        bytes
+    );
+}
+
+fn invented(i: u32) -> Digest {
+    let mut digest = START;
+    digest.0[..4].copy_from_slice(&i.to_be_bytes());
+    digest
+}
+
+// Sign independent batches in parallel, then deliver all 15,000 distinct
+// frames in index order. The engine itself always runs on one thread.
+fn signed_flood(make: impl Fn(u32) -> MessageBody + Sync) -> Vec<Vec<u8>> {
+    let sign = |start| {
+        (start..start + 7_500)
+            .map(|i| frame(LIAR, 1, make(i)))
+            .collect::<Vec<_>>()
+    };
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| sign(7_500));
+        let mut frames = sign(0);
+        frames.extend(second.join().unwrap());
+        frames
+    })
+}
+
+#[test]
+fn speculative_broadcast_flood_needs_support_for_the_exact_proposer() {
+    let mut n = node(0, uniform(0));
+    let a = fee(1, START, 2);
+    let v = val(&a, STEP);
+    n.operator_yes(a.clone()).unwrap();
+    near_limit(&mut n);
+    let amendment_digest = v.amendment_digest;
+    for f in signed_flood(|i| {
+        let proposer = super::wire::ValidatorId(invented(i).0[..32].try_into().unwrap());
+        if i % 2 == 0 {
+            Echo {
+                proposer,
+                amendment_digest,
+            }
+        } else {
+            Ready {
+                proposer,
+                amendment_digest,
+            }
+        }
+    }) {
+        assert!(n.receive(&f).unwrap().is_empty());
+    }
+    assert_full(&n);
+    assert_eq!(n.envelope_counts(1), (12, 0));
+    assert_eq!(n.stored_messages().len(), 13);
+    // Weak ECHO support (t + 1 < q) does NOT exempt READY (COB-7 requires strong ECHO or weak READY).
+    let weak_proposer = super::wire::ValidatorId(invented(99_999).0[..32].try_into().unwrap());
+    for i in [1, 2] {
+        n.receive(&frame(
+            i,
+            1,
+            Echo {
+                proposer: weak_proposer,
+                amendment_digest,
+            },
+        ))
+        .unwrap();
+    }
+    let weak_ready = frame(
+        LIAR,
+        1,
+        Ready {
+            proposer: weak_proposer,
+            amendment_digest,
+        },
+    );
+    assert!(n.receive(&weak_ready).unwrap().is_empty());
+    assert!(!n.stored_messages().contains(&weak_ready));
+    let honest = frame(1, 1, Init(a));
+    n.receive(&honest).unwrap();
+    assert!(n.stored_messages().contains(&honest));
+    proof(&mut n, 1, v);
+    assert_eq!(n.ratified()[&1], v);
+}
+
+#[test]
+fn speculative_far_finish_flood_stays_bounded_and_admits_honest() {
+    let mut n = node(0, uniform(0));
+    near_limit(&mut n);
+    let signer = six().ids[LIAR];
+    let finishes = signed_flood(|i| {
+        let far = u32::MAX - i;
+        if i % 2 == 0 {
+            ValueFinish {
+                round: far,
+                value: Value {
+                    amendment_digest: invented(i),
+                    time: STEP,
+                },
+            }
+        } else {
+            BinaryMessage::Finish { bit: i % 4 == 1 }.into_body(far)
+        }
+    });
+    for f in finishes {
+        n.receive(&f).unwrap();
+    }
+    assert_full(&n);
+    assert_eq!(n.stored_messages().len(), 13);
+    let (inits, finishes_v, finishes_b) = n.value_run(1).unwrap().buffered_votes(signer);
+    assert_eq!(inits, 0);
+    assert_eq!(finishes_v + finishes_b, 12);
+    let value = val(&fee(1, START, 4), STEP);
+    let honest = frame(1, 1, ValueInit { round: 1, value });
+    n.receive(&honest).unwrap();
+    assert_eq!(n.stored_messages().last(), Some(&honest));
+    proof(&mut n, 1, value);
+    assert_eq!(n.ratified()[&1], value);
+}
+
+#[test]
+fn speculative_init_and_finish_flood_stays_bounded_across_restart() {
+    let mut n = node(0, uniform(0));
+    near_limit(&mut n);
+    let signer = six().ids[LIAR];
+    let invented_value = |i| Value {
+        amendment_digest: invented(i),
+        time: STEP,
+    };
+    let inits = signed_flood(|i| ValueInit {
+        round: 1,
+        value: invented_value(i),
+    });
+    for (i, f) in (0u32..).zip(inits) {
+        n.receive(&f).unwrap();
+        if i % 1_000 < 8 {
+            let value = invented_value(i);
+            let far = u32::MAX - i;
+            n.receive(&frame(LIAR, 1, ValueFinish { round: far, value }))
+                .unwrap();
+            n.receive(&frame(
+                LIAR,
+                1,
+                BinaryMessage::Finish { bit: true }.into_body(far),
+            ))
+            .unwrap();
+        }
+        if i == 7_499 {
+            assert_full(&n);
+            let used = n.speculative_bytes(signer);
+            let mut snapshot = n.stored_state();
+            snapshot.stored_frames.reverse();
+            drop(n);
+            (n, _) = restore(0, &snapshot).unwrap();
+            assert_eq!(n.speculative_bytes(signer), used);
+        }
+    }
+    assert_full(&n);
+    assert_eq!(n.stored_messages().len(), 13);
+    assert_eq!(n.value_run(1).unwrap().buffered_votes(signer), (4, 4, 4));
+    assert_eq!(n.buffered_counts().2, 5);
+    let value = val(&fee(1, START, 3), STEP);
+    let honest = frame(1, 1, ValueInit { round: 1, value });
+    n.receive(&honest).unwrap();
+    assert_eq!(n.stored_messages().last(), Some(&honest));
+    proof(&mut n, 1, value);
+    assert_eq!(n.ratified()[&1], value);
+}
+
+fn share(i: usize, tag: Digest, key: CoinKey, subset_digest: Digest) -> MessageBody {
+    let holders = subset(&six().ids, 1, 5);
+    Share {
+        tag,
+        key,
+        subset: subset_digest,
+        place: holders.members().binary_search(&six().ids[i]).unwrap() as u16 + 1,
+        share: [2; 48],
+    }
+}
+
+#[test]
+fn speculative_coin_flood_checks_tag_subset_place_and_current_key() {
+    let mut n = node(0, uniform(0));
+    let holders = subset(&six().ids, 1, 5).digest(&chain());
+    let tag = |k| Digest::coin_tag(&chain(), k, 0, Some(0));
+    let coin = |tag, key| Coin {
+        tag,
+        key,
+        signature: [3; 48],
+    };
+    for f in signed_flood(|i| match i % 3 {
+        0 => coin(invented(i), coin_key(0)),
+        1 => share(LIAR, invented(i), coin_key(0), holders),
+        _ => share(LIAR, tag(1), coin_key(0), invented(i)),
+    }) {
+        n.receive(&f).unwrap();
+    }
+    n.receive(&frame(LIAR, 1, share(1, tag(1), coin_key(0), holders)))
+        .unwrap();
+    assert!(n.stored_messages().is_empty());
+    assert_eq!(n.buffered_counts(), (0, 0, 0));
+    near_limit(&mut n);
+    for k in 1..=8 {
+        for body in [
+            share(LIAR, tag(k), coin_key(0), holders),
+            coin(tag(k), coin_key(0)),
+        ] {
+            n.receive(&frame(LIAR, k, body)).unwrap();
+        }
+    }
+    assert_full(&n);
+    assert_eq!(n.envelope_counts(6), (0, 2));
+    assert_eq!(n.envelope_counts(7), (0, 0));
+    let honest = frame(1, 7, coin(tag(7), coin_key(0)));
+    n.receive(&honest).unwrap();
+    assert_eq!(n.stored_messages().last(), Some(&honest));
+
+    let remove = change(
+        1,
+        START,
+        AmendmentBody::RemoveCoinKey {
+            dealer: six().ids[0],
+            key: coin_key(0),
+        },
+    );
+    n.propose(remove.clone()).unwrap();
+    proof(&mut n, 1, val(&remove, STEP));
+    assert_eq!(n.slot_state().applied_through, 1);
+    assert_eq!(n.envelope_counts(2), (0, 0));
+    assert!(!n.stored_messages().contains(&honest));
+    for k in [2, 3] {
+        for body in [
+            share(1, tag(k), coin_key(0), holders),
+            coin(tag(k), coin_key(0)),
+        ] {
+            let removed = frame(1, k, body);
+            n.receive(&removed).unwrap();
+            assert!(!n.stored_messages().contains(&removed));
+        }
+        let valid = frame(1, k, share(1, tag(k), coin_key(1), holders));
+        n.receive(&valid).unwrap();
+        assert_eq!(n.stored_messages().last(), Some(&valid));
+    }
+}
+
+#[test]
+fn speculative_coin_waits_for_its_own_step_and_survives_unordered_recovery() {
+    let mut n = node(0, uniform(0));
+    let signer = six().ids[LIAR];
+    let holders = subset(&six().ids, 1, 5).digest(&chain());
+    let key = coin_key(0);
+    let start = frame(
+        LIAR,
+        0,
+        share(
+            LIAR,
+            Digest::start_tag(&chain(), &key),
+            key.clone(),
+            holders,
+        ),
+    );
+    n.receive(&start).unwrap();
+    assert_eq!(n.envelope_counts(0), (0, 1));
+    assert_eq!(n.speculative_bytes(signer), start.len() - 4);
+
+    let early = frame(
+        LIAR,
+        1,
+        share(
+            LIAR,
+            Digest::coin_tag(&chain(), 1, 0, Some(0)),
+            key.clone(),
+            holders,
+        ),
+    );
+    let other = frame(
+        LIAR,
+        1,
+        Coin {
+            tag: Digest::coin_tag(&chain(), 1, 0, None),
+            key,
+            signature: [3; 48],
+        },
+    );
+    n.receive(&early).unwrap();
+    n.receive(&other).unwrap();
+    assert_eq!(
+        n.speculative_bytes(signer),
+        start.len() + early.len() + other.len() - 12
+    );
+    let v = val(&fee(1, START, 1), STEP);
+    for body in [
+        ValueFinish { round: 0, value: v },
+        BinaryInit {
+            cob10_round: 0,
+            round: 0,
+            bit: true,
+        },
+        BinaryAux {
+            cob10_round: 0,
+            round: 0,
+            bit: true,
+        },
+        BinaryConf {
+            cob10_round: 0,
+            round: 0,
+            set: BitSet::One,
+        },
+    ] {
+        for i in 1..=5 {
+            n.receive(&frame(i, 1, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(n.awaiting_binary_coins(1), [(0, 0)]);
+    assert_eq!(
+        n.speculative_bytes(signer),
+        start.len() + other.len() + frame(LIAR, 1, ValueFinish { round: 0, value: v }).len() - 12
+    );
+    let mut stored = n.stored_state();
+    stored.stored_frames.reverse();
+    let (restored, _) = restore(0, &stored).unwrap();
+    assert_eq!(
+        restored.speculative_bytes(signer),
+        n.speculative_bytes(signer)
+    );
+    assert_eq!(restored.envelope_counts(1), (0, 2));
+}
+
+#[test]
+fn speculative_future_decision_is_not_a_ratified_proof() {
+    let mut n = node(0, uniform(0));
+    let a = fee(1, START, 1);
+    let b = fee(2, a.digest().unwrap(), 2);
+    let v = val(&b, 2 * STEP);
+    proof(&mut n, 2, v);
+    assert_eq!(n.value_run(2).unwrap().result(), Some((v, 0)));
+    assert!(n.ratified().is_empty());
+    let signer = six().ids[LIAR];
+    let mut bytes = 0;
+    for body in [accept(v), finish(true), ValueFinish { round: 0, value: v }] {
+        let f = frame(LIAR, 2, body);
+        n.receive(&f).unwrap();
+        bytes += f.len() - 4;
+        assert_eq!(n.speculative_bytes(signer), bytes);
+    }
+    proof(&mut n, 1, val(&a, STEP));
+    assert_eq!(n.ratified()[&2], v);
+    assert_eq!(n.speculative_bytes(signer), 0);
+    let losing = frame(LIAR, 2, accept(val(&b, 3 * STEP)));
+    n.receive(&losing).unwrap();
+    assert_eq!(n.speculative_bytes(signer), losing.len() - 4);
+}
+
+#[test]
+fn speculative_check_requires_current_time_and_support_for_every_pair() {
+    let mut n = node(0, uniform(0));
+    let v = val(&fee(1, START, 2), STEP);
+    let signer = six().ids[LIAR];
+    let stamp = frame(LIAR, 1, accept(v));
+    let future = frame(LIAR, 0, check(2 * STEP, &[(1, v.amendment_digest)]));
+    let mut pairs = [(1, v.amendment_digest), (1, invented(1))];
+    pairs.sort();
+    let mixed = frame(LIAR, 0, check(STEP, &pairs));
+    for f in [&stamp, &future, &mixed] {
+        n.receive(f).unwrap();
+    }
+    assert_eq!(
+        n.speculative_bytes(signer),
+        stamp.len() + future.len() + mixed.len() - 12
+    );
+    n.receive(&frame(1, 1, accept(v))).unwrap();
+    assert_eq!(n.speculative_bytes(signer), future.len() + mixed.len() - 8);
+    for i in 2..=3 {
+        n.receive(&frame(i, 1, accept(v))).unwrap();
+    }
+    assert!(n.is_valid(1, v));
+    assert_eq!(n.speculative_bytes(signer), future.len() + mixed.len() - 8);
+    n.advance_time(2 * STEP);
+    assert_eq!(n.speculative_bytes(signer), mixed.len() - 4);
 }

@@ -1465,16 +1465,18 @@ fn portion_rejects_two_legal_plaintexts_exceeding_64_mib_together() {
 #[test]
 fn archived_coin_envelopes_are_ordered_and_authenticated_in_portions() {
     let mut stored = node(0, uniform(0)).stored_state();
+    let tag = Digest::coin_tag(&chain(), 1, 0, Some(0));
+    let holders = subset(&six().ids, 1, 5);
     for body in [
         Share {
-            tag: START,
+            tag,
             key: coin_key(0),
-            subset: START,
-            place: 1,
+            subset: holders.digest(&chain()),
+            place: holders.members().binary_search(&six().ids[1]).unwrap() as u16 + 1,
             share: [1; 48],
         },
         Coin {
-            tag: START,
+            tag,
             key: coin_key(0),
             signature: [2; 48],
         },

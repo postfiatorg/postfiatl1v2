@@ -169,6 +169,20 @@ impl ValidatorId {
 pub struct Digest(pub [u8; 48]);
 
 impl Digest {
+    pub fn coin_tag(chain: &Chain, slot: u64, round: u32, binary: Option<u32>) -> Self {
+        let mut bytes = chain.encode();
+        bytes.extend(slot.to_be_bytes());
+        bytes.extend(round.to_be_bytes());
+        bytes.extend(binary.unwrap_or(u32::MAX).to_be_bytes());
+        Self::tagged("postfiat.cobalt.coin.v2", &bytes)
+    }
+
+    pub fn start_tag(chain: &Chain, key: &CoinKey) -> Self {
+        let mut bytes = chain.encode();
+        bytes.extend(key.as_bytes());
+        Self::tagged("postfiat.cobalt.start.v2", &bytes)
+    }
+
     fn tagged(tag: &str, bytes: &[u8]) -> Self {
         Self(
             hash_bytes(tag, bytes)
@@ -960,8 +974,8 @@ impl Message {
                 Err(Error::InvalidRound)
             }
             Share { place: 0, .. } => Err(Error::InvalidValueSet),
-            Share { .. }
-            | Coin { .. }
+            Share { .. } => Ok(()),
+            Coin { .. }
             | Init(_)
             | Echo { .. }
             | Ready { .. }

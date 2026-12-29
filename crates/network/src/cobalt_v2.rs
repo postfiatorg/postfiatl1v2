@@ -851,7 +851,7 @@ impl<'a> CobaltV2Transport<'a> {
     }
 
     /// Poll with the validator's current COB-20 window, so discarded
-    /// future gossip incurs no points. Requested frames are already free.
+    /// verified member gossip incurs no points. Requested frames are already free.
     pub fn poll_for(&mut self, engine: &SlotsEngine<'_>) -> io::Result<Vec<ReceivedFrame>> {
         self.poll_inner(Instant::now(), Some(engine))
     }
@@ -937,7 +937,9 @@ impl<'a> CobaltV2Transport<'a> {
                             Reply::Portion { complete, next } => (None, complete, next.map(|m| *m)),
                             Reply::Other => (None, false, None),
                         };
-                        if !requested
+                        let member = self.view_members.contains(&p.id);
+                        if member
+                            && !requested
                             && matches!(
                                 requests::kind(&frame, &self.local.chain),
                                 Some(1..=13 | 15 | 16)
@@ -951,7 +953,6 @@ impl<'a> CobaltV2Transport<'a> {
                         {
                             continue;
                         }
-                        let member = self.view_members.contains(&p.id);
                         let resuming =
                             member && requests::is_portion_resume(&frame, &self.local.chain);
                         if resuming {
@@ -960,12 +961,13 @@ impl<'a> CobaltV2Transport<'a> {
                         // The engine is immutable for this whole poll. Another
                         // connection (or a portion) can fill the same signer's
                         // budget before the node reaches this frame.
-                        let deferred_charge = engine.is_some()
+                        let deferred_charge = member
+                            && engine.is_some()
                             && !requested
                             && !received.is_empty()
                             && matches!(
                                 requests::kind(&frame, &self.local.chain),
-                                Some(1..=3 | 6 | 7 | 9..=11 | 13)
+                                Some(1..=13 | 15 | 16)
                             );
                         let charge = if requested || resuming || deferred_charge {
                             PeerCharge::Requested
