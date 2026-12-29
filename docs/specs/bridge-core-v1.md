@@ -7,6 +7,9 @@ which source state it can trust, what happened in that state and whether the tra
 
 **V2 Ethereum evidence.** The [shared Beacon updater](../BRIDGE-PROTOCOL-V2-SECURITY.md) and native state and receipt checks below extend the baseline. The transaction dispatcher enforces genesis-selected inbound activation (§2). The activation gates in §8 still apply.
 
+**Scope since 28 December 2026.** Bridge transfers use Solana only. The Ethereum pfUSDC guest, prover and contracts remain for A666 and [legacy vaults](https://github.com/postfiatorg/postfiatl1v2/blob/main/deployments/README.md#legacy-evm-vaults-and-a651).
+References below to the Beacon, pfETH, Sepolia and Arc guests describe the [archived programs](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs).
+
 ## Terminology & Notation
 
 | Term | Meaning in this specification |
@@ -119,7 +122,7 @@ PFTL makes different implementation choices, so the paper's guarantees and bench
 
 The V2 verifier implements the split in zkBridge Protocol 2. An updater proves a Beacon transition independently of any token, route or deposit. Applications can reuse a retained finalized execution header without advancing the anchor. A competing update can invalidate an updater proof, but cannot invalidate a read against a still-retained block.
 
-**Update.** `programs/ethereum-beacon-header/src/lib.rs` pins Ethereum mainnet genesis and forks, rejects contract storage and reconstructs the Helios store with only the finalized header and current sync committee. It verifies up to eight updates and a finality update, including BLS signatures and execution payload inclusion. The guest publishes the two anchors and the execution block number, state root, receipts root and parent hash from the same finalized payload. Each anchor includes the slot, Beacon root and sync committee root.
+**Update.** [`programs/ethereum-beacon-header/src/lib.rs`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/ethereum-beacon-header/src/lib.rs) pins Ethereum mainnet genesis and forks, rejects contract storage and reconstructs the Helios store with only the finalized header and current sync committee. It verifies up to eight updates and a finality update, including BLS signatures and execution payload inclusion. The guest publishes the two anchors and the execution block number, state root, receipts root and parent hash from the same finalized payload. Each anchor includes the slot, Beacon root and sync committee root.
 
 **Commit.** `BeaconHeaderRegistry::update` in `crates/execution/src/ethereum_beacon.rs` reconstructs the 283-byte public journal with its own prior anchor. It checks the bounded Groth16 proof under the configured program key before updating the registry. Both slot and execution height must strictly increase. Replays, overwrites and stale proofs fail. A bounded ordered map evicts the oldest entry while retaining the latest anchor. Bootstrap values alone never authorize reads.
 
@@ -511,10 +514,55 @@ python3 -B scripts/check-lean-formal-proofs --check-sources --strict-sources
 
 ### 7.3 Build coverage and other packages
 
-- The lane workflow builds two clean trees with Docker, compares bytes, derives the key and checks the record. Arc CI covers Arc ingress and egress for two named releases, including a native historical pfETH egress build. That job does not rebuild WETH ingress.
-- The inventory check reports **10 systems, 243 public fields, 123 source hashes** and `pfeth_ingress=source_changed_after_committed_build`. The check accepts this known drift in shared Ethereum guest source, so a passing result leaves the warning open.
+- The lane workflow builds two clean trees with Docker, compares bytes, derives the key and checks the record. `arc-proof-identities.yml` checks the Arc v2 and pfETH v1 withdrawal releases. The [earlier workflow](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/.github/workflows/arc-proof-identities.yml) also checked Arc ingress.
+- The inventory check reports **8 systems, 208 public fields, 120 source hashes**.
 - Uniswap V1 records an ELF and key with no Groth16 proof generated. V2 has its own entry point and identity record. Neither record establishes a deployed contract.
-- Separate packages cover Arbitrum Nitro, Sepolia, older Solana ingress and Arc deposit, header sync and refund. Their presence establishes source scope only.
+- A separate package covers older Solana ingress. Its presence establishes source scope only.
+
+#### Arbitrum retirement
+
+The consensus setting `arbitrum_bridge_retirement_v1_activation_height` defaults to
+`None`. Validators can schedule it with
+`postfiat-node ratify-arbitrum-bridge-retirement-v1-activation-height` and the usual
+signed governance process. The earliest committed positive height wins and must be
+strictly later than the amendment block. Outstanding supply, pending claims and
+redemptions do not block ratification. Until activation, execution and replay use the
+historical rules, including for deposits made after ratification.
+
+**Choose an activation height that gives operators time to finish both steps.**
+
+- Close all paths for new Arbitrum deposits and claim open deposits before activation.
+  If a deposit has reached Arbitrum but has no proposal on Post Fiat at activation,
+  it cannot be credited. An expired deposit cannot be renewed at or after activation.
+- Settle or move Arbitrum-backed NAVCoin positions that may redeem above their
+  entry value. The gain requires unallocated value from counted receipts in the
+  same bucket. From activation onward, operators cannot submit new Arbitrum
+  receipts for counting to cover a shortfall.
+
+At and after activation, the network rejects new profile registrations, route
+activations, verifier updates, deposit proposals (including renewals) and direct
+receipt submissions for either Arbitrum SP1 verifier kind or an Arbitrum One or
+Sepolia source (42161 or 421614). It also rejects `VaultBridgeMintFromReceipts`
+for Arbitrum buckets. Retiring the latest route never reactivates an older route.
+
+An issuer can still bind an asset to an existing Arbitrum profile. If several profiles
+share the bucket's source and route policy, rebind to the intended profile before
+burning to disambiguate the exit. Rebinding does not reopen ingress.
+
+Deposits admitted before activation can still finalize and be claimed under their
+pinned rules. Holders can continue to use `VaultBridgeBurnToRedeem` against their
+backed buckets, prove withdrawals with the shared pfUSDC egress guest and settle
+redemptions. Conservation reports still include retired vaults and outstanding
+claims. Ethereum, Arc and Solana routes keep their existing rules.
+
+The deposit CLI and wallet proxy no longer start Arbitrum ingress jobs. The proxy
+warns and skips a leftover `arbitrum-one-usdc-v1` row. The Nitro and bonded ingress
+guests and capture commands have been removed. Retain the prover needed to complete
+any existing bonded lifecycle and keep withdrawal proving available until exits finish.
+Reconcile [legacy vaults and claims](../runbooks/pfusdc-backing-headroom.md) against
+each deployment. Governance leaves EVM custody unchanged. Obtain separate founder
+approval for custody changes, withdrawals, drains or pauses. A V2 vault pause also
+blocks proof withdrawals.
 
 ## 8. Open Gaps & Pre-Mainnet Promotion Gates
 
@@ -589,9 +637,9 @@ Paths refer to the baseline unless a dependency revision or version follows `@`.
 | §7.2 | Ethereum ingress and egress | `docs/status/bridge-audit-map.md:175-177,188`<br>`ops/withdraw/proof_host.rs:8-14,43`<br>`solana/pfusdc-egress-verifier/src/groth16.rs:10-11`<br>`docs/status/bridge-audit-map.md:178-188` |
 | §7.2 | Solana ingress | `docs/status/bridge-audit-map.md:98-108`<br>`programs/pfusdc-sol-mainnet-ingress/program-info.json:3-15,17-64` |
 | §7.2 | PFT lane export | `programs/pft-lane-export/src/main.rs:13-27`<br>`programs/pft-lane-export/releases.json:1-6,608-669`<br>`programs/pft-lane-export/program-info.json:4-24`<br>`docs/handoffs/2026-12-11___dravlic__validator_3_started_677_merged_r9_install_note_604_cut_to_its_core.md:87-89` |
-| §7.3 | Build workflows and inventory | `.github/workflows/pft-lane-export-identity.yml:74-114,135-155`<br>`.github/workflows/arc-proof-identities.yml:28-30,54-81,84-110,135-142`<br>`scripts/test-proof-public-input-inventory:35-76,129-165,253-274,297-302`<br>`programs/pfeth-eth-mainnet-ingress/src/main.rs:5-12` |
+| §7.3 | Build workflows and inventory | `.github/workflows/pft-lane-export-identity.yml:74-114,135-155`<br>`.github/workflows/arc-proof-identities.yml:28-30,54-81,84-110,135-142` at `8a59736d0`<br>`scripts/test-proof-public-input-inventory:35-76,129-165,253-274,297-302`<br>[`programs/pfeth-eth-mainnet-ingress/src/main.rs:5-12`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfeth-eth-mainnet-ingress/src/main.rs#L5) |
 | §7.3 | Uniswap packages | `programs/pftl-uniswap-receipt/src/main.rs:11-25`<br>`programs/pftl-uniswap-receipt/program-info.json:3-21`<br>`programs/pftl-uniswap-receipt-v2/src/main.rs:5-10`<br>`programs/pftl-uniswap-receipt-v2/program-info.json:1-5` |
-| §7.3 | Other guests | `programs/pfusdc-ingress/src/lib.rs:367-417`<br>`programs/pfusdc-eth-ingress/src/lib.rs:286-299`<br>`programs/pfusdc-sol-ingress/src/main.rs:5-10`<br>`programs/pfusdc-arc-ingress/src/main.rs:4-11`<br>`programs/pfusdc-arc-ingress/src/header_sync.rs:3-9`<br>`programs/pfusdc-egress/src/arc_refund.rs:4-7` |
+| §7.3 | Other guests | [`programs/pfusdc-eth-ingress/src/lib.rs:286-299`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfusdc-eth-ingress/src/lib.rs#L286)<br>`programs/pfusdc-sol-ingress/src/main.rs:5-10`<br>[`programs/pfusdc-arc-ingress/src/main.rs:4-11`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfusdc-arc-ingress/src/main.rs#L4)<br>[`programs/pfusdc-arc-ingress/src/header_sync.rs:3-9`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfusdc-arc-ingress/src/header_sync.rs#L3)<br>`programs/pfusdc-egress/src/arc_refund.rs:4-7` |
 
 ## What a return certificate establishes
 
@@ -624,5 +672,5 @@ route and public endpoints as correlatable even if a later transfer is shielded.
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. A receiver needs evidence for each direction and an explicit trust model. | The outbound proof and inbound checkpoint have different authorities. | `crates/execution/src/pftl_uniswap_ethereum_verification.rs` · `verified_external_log` | Before sunset the committee selects the root. After sunset settlement also requires the finalized chain and account proofs. No atomic time bound spans both chains. |
-| 2. A light client authenticates header transitions before an application consumes state. | The V2 header guest authenticates both execution roots once for native readers. | `programs/ethereum-beacon-header/src/lib.rs` · `crates/execution/src/ethereum_beacon.rs` | The updater needs governed activation. Existing ingress still combines finality and storage. |
+| 2. A light client authenticates header transitions before an application consumes state. | The V2 header guest authenticates both execution roots once for native readers. | [`programs/ethereum-beacon-header/src/lib.rs`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/ethereum-beacon-header/src/lib.rs) · `crates/execution/src/ethereum_beacon.rs` | The updater needs governed activation. Existing ingress still combines finality and storage. |
 | 3. Authenticate the account under the state root, then the requested slot under its storage root. Absence differs from a positive deposit. | The guest checks witness keys against policy. WETH derives slot 3 from the vault. | `programs/pfusdc-eth-mainnet-ingress/src/lib.rs` · `verify_contract`, `validate_weth_policy`, `address_mapping_slot` | USDC still needs an independent token implementation, code hash and balance layout binding. A valid trie path alone cannot establish those semantics. |

@@ -1,3 +1,4 @@
+require('./isolated-test-home');
 // Gate 3 test: Wallet creation, encryption, lock/unlock, import
 // Tests the keystore logic using Node's built-in webcrypto
 const fs = require('fs');

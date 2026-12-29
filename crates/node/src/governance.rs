@@ -68,8 +68,10 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
         lifecycle,
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let is_binding = amendment.kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX);
-    if is_binding
+    let needs_ledger = amendment.kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX)
+        || amendment.kind
+            == postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT;
+    if needs_ledger
         || matches!(
             amendment.kind.as_str(),
             postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT
@@ -78,7 +80,7 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
         )
     {
         let height = next_block_height_from_chain_tip(&store, &genesis)?;
-        let ledger = is_binding.then(|| store.read_ledger()).transpose()?;
+        let ledger = needs_ledger.then(|| store.read_ledger()).transpose()?;
         if let Some((code, message)) = crate::execution_actions::bridge_amendment_rejection(
             &store.read_governance()?,
             ledger.as_ref(),

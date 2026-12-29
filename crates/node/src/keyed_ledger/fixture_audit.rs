@@ -156,7 +156,8 @@ fn archived_pq_hop_matches_after_authenticated_ledger_reload() {
 fn bridge_pause_resume_and_empty_heartbeat_match_after_engine_reload() -> io::Result<()> {
     let mut genesis = Genesis::new_with_validator_count("ledger-engine-fixtures", 6);
     genesis.ordered_history_v2_activation_height = Some(1);
-    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    genesis.replicated_state_v2_activation_height = Some(0);
     genesis.ledger_engine_activation_height = Some(1);
     genesis.ledger_engine_row_version = Some(1);
     genesis.consensus_v2_activation_height = Some(1);

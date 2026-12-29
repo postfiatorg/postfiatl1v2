@@ -1,3 +1,4 @@
+require('./isolated-test-home');
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

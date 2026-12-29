@@ -1,3 +1,4 @@
+require('./isolated-test-home');
 // Quorum test for broadcastFastpayMutation: an owned-apply must succeed when a
 // BFT quorum of validators (5 of 6) apply it, even if one validator fails. The
 // previous implementation required ALL validators and failed valid transfers.

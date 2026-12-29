@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('node:assert/strict');
 const http = require('node:http');

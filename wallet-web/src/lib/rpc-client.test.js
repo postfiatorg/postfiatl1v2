@@ -499,3 +499,53 @@ test('parseRpcJson preserves > MAX_SAFE_INTEGER 100B PFT integers without roundi
   );
   assert.equal(parseRpcJson(encoded).params.amount, '99999999999999999');
 });
+
+test('W3 transport retry drops the early flag and keeps the same certificate', async t => {
+  const previousWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = { OPEN: 1 };
+  t.after(() => { globalThis.WebSocket = previousWebSocket; });
+  const client = new RpcClient('ws://127.0.0.1:18793');
+  const sent = [];
+  client.connect = async () => {};
+  client.ws = { readyState: 1, send: raw => {
+    const { id, params } = JSON.parse(raw);
+    sent.push(params);
+    const request = client.pending.get(id);
+    clearTimeout(request.timeout);
+    client.pending.delete(id);
+    if (sent.length === 1) request.reject(new Error('response lost'));
+    else request.resolve({ ok: true });
+  } };
+  await client.ownedApplyV3('same bytes', true);
+  assert.deepEqual(sent, [
+    { cert_json: 'same bytes', return_on_durable_enqueue: true },
+    { cert_json: 'same bytes' },
+  ]);
+});
+
+test('FastPay requests all signed fence answers for exactly the saved lock', async () => {
+  const rpc = new RpcClient('ws://127.0.0.1:18793');
+  rpc.call = async (method, params) => ({ method, params });
+  const lock_id = 'a'.repeat(96);
+  assert.deepEqual(await rpc.ownedFenceStatus(lock_id), { method: 'owned_fence_status', params: { lock_id } });
+});
+
+test('an ambiguous vote transport failure cannot be hidden by a later pre-lock refusal', async t => {
+  const previousWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = { OPEN: 1 };
+  t.after(() => { globalThis.WebSocket = previousWebSocket; });
+  const client = new RpcClient('ws://127.0.0.1:18793');
+  let count = 0;
+  client.connect = async () => {};
+  client.ws = { readyState: 1, send(raw) {
+    const { id } = JSON.parse(raw);
+    const request = client.pending.get(id);
+    clearTimeout(request.timeout);
+    client.pending.delete(id);
+    if (++count === 1) request.reject(new Error('lost reply'));
+    else request.resolve({ ok: false, error: { code: 'proxy_method_not_allowed' } });
+  } };
+  const response = await client.ownedSignV3('signed', 'v');
+  assert.equal(response.error.code, 'rpc_timeout');
+  assert.equal(count, 1);
+});

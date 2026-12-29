@@ -394,6 +394,7 @@ pub fn claim_rejected_asset_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let bridge_rules = compatibility;
     let compatibility = compatibility.without_bridge_bindings();
     if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
         &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
@@ -426,7 +427,7 @@ pub fn claim_rejected_asset_transaction_fee(
             return receipt;
         }
     }
-    if !fee_claim_requested(&receipt, block_height, compatibility) || verify_settlement_fee_observers(genesis, ledger, transaction, block_height, compatibility).is_err() {
+    if !fee_claim_requested(&receipt, block_height, compatibility) || verify_settlement_fee_observers(genesis, ledger, transaction, block_height, bridge_rules).is_err() {
         return receipt;
     }
     #[cfg(feature = "new-devnet-accounts")]

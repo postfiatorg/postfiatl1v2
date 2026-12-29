@@ -4297,6 +4297,16 @@ pub(super) fn reserve_transport_proposal_request_dir(
     Ok(TransportProposalRequestDir { path, active_key })
 }
 
+/// Proposal requests are pinned to a parent. Preserve the retry signal at
+/// the string transport boundary so the caller can refresh that parent.
+fn proposal_failure(context: &str, error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        format!("{context}: WouldBlock: {error} (refresh the parent and retry)")
+    } else {
+        format!("{context}: {error}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_transport_block_proposal_line(
     stream: &mut impl std::io::Write,
@@ -4380,7 +4390,7 @@ fn handle_transport_block_proposal_line(
         &required_parent,
         &envelope.expected_proposal.fastpay_pre_state_effects,
     )
-    .map_err(|error| format!("transport block proposal reconstruction failed: {error}"))?
+    .map_err(|error| proposal_failure("transport block proposal reconstruction failed", error))?
     .proposal;
     if unsigned != envelope.expected_proposal {
         return Err(
@@ -4803,7 +4813,7 @@ fn handle_transport_block_vote_line(
                 )
                 .map_err(|error| {
                     nudge_validator_catch_up(data_dir, envelope.block_height);
-                    format!("profile proposal verification failed: {error}")
+                    proposal_failure("profile proposal verification failed", error)
                 })?
             } else {
                 None
@@ -4826,7 +4836,7 @@ fn handle_transport_block_vote_line(
                 .map_err(|error| {
                     note_omission(&error);
                     nudge_validator_catch_up(data_dir, envelope.block_height);
-                    format!("profile proposal verification failed: {error}")
+                    proposal_failure("profile proposal verification failed", error)
                 })?
             }
         };
@@ -4873,7 +4883,7 @@ fn handle_transport_block_vote_line(
                 note_omission(&error);
                 // Asked to vote on a block whose parent it lacks: pull it.
                 nudge_validator_catch_up(data_dir, envelope.block_height);
-                format!("transport block vote signing failed: {error}")
+                proposal_failure("transport block vote signing failed", error)
             })?
         };
         timings.block_vote_breakdown = report.timings;
@@ -7779,7 +7789,7 @@ pub(super) fn transport_peer_certified_batch_round(
         unsigned_proposal_options,
         &required_parent,
     )
-    .map_err(|error| format!("peer certified batch round proposal failed: {error}"))?;
+    .map_err(|error| proposal_failure("peer certified batch round proposal failed", error))?;
     let proposal_breakdown = proposal_with_timings.timings;
     let expected_unsigned_proposal = proposal_with_timings.proposal;
     postfiat_node::check_operator_batch_submission(

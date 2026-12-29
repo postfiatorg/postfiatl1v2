@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // A validator that is registered but is not a signer of the FastPay committee
 // answers owned_apply_v3 with an unsigned held-effect receipt. The proxy used to

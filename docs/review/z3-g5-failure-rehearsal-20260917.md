@@ -32,11 +32,11 @@ claimed.
 
 Sources:
 
-- [Failure fixtures](../../python/tests/fixtures/z3/failure_rehearsal.json) and
-  [failure tests](../../python/tests/test_z3_failure_rehearsal.py).
-- [Recovery tests](../../python/tests/test_z3_recovery_rehearsal.py).
-- [Wrapper](../../python/postfiat_rpc/z3_composition.py),
-  [manifest/verifier](../../python/postfiat_rpc/z3_cycle.py), and
+- [Failure fixtures](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/python/tests/fixtures/z3/failure_rehearsal.json) and
+  [failure tests](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/python/tests/test_z3_failure_rehearsal.py).
+- [Recovery tests](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/python/tests/test_z3_recovery_rehearsal.py).
+- [Wrapper](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/python/postfiat_rpc/z3_composition.py),
+  [manifest/verifier](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/python/postfiat_rpc/z3_cycle.py), and
   [reserve driver](../../scripts/a666-pfusdc-reserve-demo.py).
 - [G2 accounting trace](z3-g2-route-compatibility-20260917.md#g24-pass-reserve-counted-once-settlement-identities-cannot-be-substituted)
   for source escrow, principal, spread and reserve counting.

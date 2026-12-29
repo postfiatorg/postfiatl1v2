@@ -11,6 +11,30 @@
 > issuer value, not new Ethereum backing and not tolerance; pre-Ethereum
 > supply must eventually be reconciled to the Ethereum domain or redeemed out.
 > New Ethereum claims never use a legacy-domain fallback.
+>
+> For the historical Arbitrum contract revision, see the
+> [vault records](https://github.com/postfiatorg/postfiatl1v2/blob/main/deployments/README.md#legacy-evm-vaults-and-a651).
+
+## Before voting on the vault bridge proof lock
+
+Leave `vault_bridge_proof_lock_v1_activation_height` unset by default.
+`vault_bridge_route_authority_activation_height` must be active whenever
+`vault_bridge_proof_lock_v1_activation_height` is active because the proof
+checks depend on route authority.
+At a common finalized height, check each governed EVM asset before voting.
+
+1. Match the bound NAV profile against the latest approved route, including
+   the source, route hash, verifier key, proof encoding, limits and timing.
+2. Check the NAV registry for a second profile with that source and route
+   hash. Resolve any duplicate before voting.
+
+Drafting and execution reject a mismatched binding. Recheck at activation
+because the issuer can still change it before then. From activation, a
+proofless deposit cannot finalize or mint under a proof route, even if the
+issuer restores the binding. Existing proof-backed obligations use the
+approved contract for their original route. An ordinary finalized deposit
+pins it only while unclaimed, unexpired and within the snapshot age limit.
+An empty bucket releases its pin once all pending redemptions settle.
 
 ## Scope and prerequisites
 

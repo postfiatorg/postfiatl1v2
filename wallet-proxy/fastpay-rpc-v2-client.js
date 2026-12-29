@@ -8,6 +8,9 @@ const tls = require('node:tls');
 const { isIP } = require('node:net');
 const { parseJsonWithBigInts } = require('./json-exact');
 const utf8 = new TextDecoder('utf-8', { fatal: true });
+const ERROR_MESSAGE_FIELD = 3;
+const TRANSPORT_DETAIL_BYTES = 1024;
+const INTERNAL_PATH = /^\/| [`'"]\/| \/(?:home|var|tmp)\/|[a-zA-Z]:\\/;
 
 function varint(value) {
   if (!(typeof value === 'bigint' || Number.isSafeInteger(value)) || value < 0 || value > 0xffffffffffffffffn) {
@@ -117,6 +120,7 @@ function fields(buf) {
       return bytes;
     },
     text(i) { return utf8.decode(this.bytes(i)); },
+    optionalText(i) { return out.has(i) ? this.text(i) : ''; },
     hex(i, length = 48) {
       const b = this.bytes(i);
       if (b.length !== length) throw Error('invalid response length');
@@ -125,12 +129,21 @@ function fields(buf) {
   };
 }
 
+function refusalMessage(msg, status) {
+  const message = msg.optionalText(ERROR_MESSAGE_FIELD);
+  if (!message) return 'FastPay v2 status ' + status;
+  if (INTERNAL_PATH.test(message)) return 'request failed';
+  if (Buffer.byteLength(message) <= TRANSPORT_DETAIL_BYTES) return message;
+  const bytes = Buffer.alloc(TRANSPORT_DETAIL_BYTES);
+  return bytes.toString('utf8', 0, bytes.write(message));
+}
+
 function decodeResponse(buf, id, method, validator, signatureBytes) {
   const msg = fields(buf);
   const status = Number(msg.uint(2));
   // Pre-dispatch failures (including rate limits) carry request_id = 0.
   if (msg.uint(1) !== BigInt(id) && !(status && msg.uint(1) === 0n)) throw Error('wrong FastPay response id');
-  if (status) return { status };
+  if (status) return { status, message: refusalMessage(msg, status) };
   const result = fields(msg.bytes(method === 1 ? 4 : 5));
   const validator_id = result.text(method === 1 ? 1 : 8);
   if (validator_id !== validator) throw Error('wrong FastPay validator');
@@ -153,13 +166,13 @@ class Lane {
   constructor(options) { this.options = options; }
 
   connect() {
-    if (this.socket) return this.socket;
+    if (this.socket && !this.socket.destroyed) return this.socket;
     const socket = this.socket = tls.connect(this.options);
     socket.setNoDelay(true);
     socket.setTimeout(5000, () => socket.destroy());
     socket.once('secureConnect', () => socket.setTimeout(0));
     socket.on('error', () => socket.destroy());
-    socket.once('close', () => { this.socket = null; });
+    socket.once('close', () => { if (this.socket === socket) this.socket = null; });
     return socket;
   }
 
@@ -167,17 +180,22 @@ class Lane {
     return new Promise((resolve, reject) => {
       if (timeout <= 0) return reject(Error('FastPay deadline'));
       const socket = this.connect();
-      const timer = setTimeout(() => socket.destroy(Error('FastPay deadline')), timeout);
+      let done = false;
       let traffic;
       const finish = (error, data) => {
+        if (done) return;
+        done = true;
         traffic?.finish(!error);
         clearTimeout(timer);
-        this.busy = false;
         socket.removeListener('data', read);
         socket.removeListener('close', closed);
         if (error) reject(error);
         else resolve(data);
       };
+      const timer = setTimeout(() => {
+        finish(Error('FastPay deadline'));
+        socket.destroy();
+      }, timeout);
       const closed = () => finish(Error('FastPay TLS closed'));
       let size = 0, expected = 5;
       const header = Buffer.alloc(5);
@@ -201,7 +219,6 @@ class Lane {
           }
         }
       }
-      this.busy = true;
       socket.once('close', closed);
       socket.on('data', read);
       socket.write(frame);
@@ -210,9 +227,78 @@ class Lane {
   }
 }
 
+// Reserve a lane for the whole request, including an order-cache miss. Only
+// admission can report saturation, so a JSON fallback never repeats a write.
+class LanePool {
+  constructor(options, limit, waitMs) {
+    this.waitMs = waitMs;
+    this.lanes = [new Lane(options), new Lane(options)];
+    this.limit = limit;
+    this.queue = [];
+  }
+
+  async run(deadline, send) {
+    if (this.closed) throw Error('FastPay client closed');
+    const remaining = deadline - performance.now();
+    if (!(remaining > 0)) throw Error('FastPay deadline');
+    let lane = this.lanes.find(l => !l.busy);
+    const queued = !lane;
+    const queueDeadline = Math.min(deadline, performance.now() + this.waitMs);
+    if (lane) lane.busy = true;
+    else {
+      if (this.queue.length >= this.limit) {
+        throw Object.assign(Error('FastPay v2 busy: queue full'), { code: 'FASTPAY_V2_BUSY' });
+      }
+      lane = await new Promise((resolve, reject) => {
+        const waiter = { deadline: queueDeadline, resolve, reject };
+        waiter.timer = setTimeout(() => {
+          const index = this.queue.indexOf(waiter);
+          if (index < 0) return;
+          this.queue.splice(index, 1);
+          reject(Error('FastPay deadline while queued'));
+        }, queueDeadline - performance.now());
+        this.queue.push(waiter);
+      });
+    }
+    try {
+      if (this.closed) throw Error('FastPay client closed');
+      return await send(lane, queued ? queueDeadline : null);
+    } finally {
+      this.release(lane);
+    }
+  }
+
+  release(lane) {
+    while (this.queue.length) {
+      const waiter = this.queue.shift();
+      clearTimeout(waiter.timer);
+      if (performance.now() < waiter.deadline) return waiter.resolve(lane);
+      waiter.reject(Error('FastPay deadline while queued'));
+    }
+    lane.busy = false;
+  }
+
+  preconnect() {
+    if (!this.closed) this.lanes[0].connect();
+  }
+
+  close() {
+    this.closed = true;
+    for (const waiter of this.queue.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(Error('FastPay client closed'));
+    }
+    for (const lane of this.lanes) lane.socket?.destroy();
+  }
+}
+
 function createClient(fleet, env = process.env, read = fs.readFileSync) {
   if (!env.FASTPAY_RPC_V2_FLEET?.trim()) return null;
   const targets = new Map();
+  const waitMs = Number(env.FASTPAY_RPC_V2_QUEUE_WAIT_MS ?? 5000);
+  if (!Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 10000) throw Error('invalid FASTPAY_RPC_V2_QUEUE_WAIT_MS');
+  const limit = Number(env.FASTPAY_RPC_V2_QUEUE_LIMIT ?? 16);
+  if (!Number.isSafeInteger(limit) || limit < 0 || limit > 1024) throw Error('invalid FASTPAY_RPC_V2_QUEUE_LIMIT');
   const { FASTPAY_RPC_V2_CA_FILE: ca, FASTPAY_RPC_V2_CERT_FILE: cert, FASTPAY_RPC_V2_KEY_FILE: key } = env;
   if (!!cert !== !!key) throw Error('FastPay mTLS requires certificate and key together');
   const options = { minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', rejectUnauthorized: true,
@@ -222,41 +308,62 @@ function createClient(fleet, env = process.env, read = fs.readFileSync) {
     if (!match || !fleet.some(e => e.validatorId === match[1]) || targets.has(match[1])
         || +match[3] < 1 || +match[3] > 65535) throw Error('invalid FASTPAY_RPC_V2_FLEET');
     const [, id, host, port] = match;
-    const lane = () => new Lane({ ...options, host, port: Number(port), servername: isIP(host) ? undefined : host });
-    targets.set(id, { vote: [lane(), lane()], apply: [lane(), lane()] });
+    const target = { ...options, host, port: Number(port), servername: isIP(host) ? undefined : host };
+    targets.set(id, { vote: new LanePool(target, limit, waitMs), apply: new LanePool(target, limit, waitMs) });
   }
   let seq = 0n;
   return {
     has: id => targets.has(id),
     preconnect() {
       for (const { vote, apply } of targets.values()) {
-        vote[0].connect();
-        apply[0].connect();
+        vote.preconnect();
+        apply.preconnect();
       }
     },
     close() {
-      for (const { vote, apply } of targets.values()) for (const lane of [...vote, ...apply]) lane.socket?.destroy();
+      for (const { vote, apply } of targets.values()) {
+        vote.close();
+        apply.close();
+      }
     },
-    async request(request, timeoutMs) {
+    async request(request, timeoutMs, voteGuard) {
       const { method, params, id } = request;
       const validator = params.validator_id;
       const sign = method === 'owned_sign_v3';
       if (!sign && method !== 'owned_apply_v3') throw Error('unsupported FastPay method');
-      const lanes = targets.get(validator)[sign ? 'vote' : 'apply'];
-      const data = parseJsonWithBigInts(sign ? params.order_json : params.cert_json);
+      const pool = targets.get(validator)[sign ? 'vote' : 'apply'];
       const deadline = performance.now() + timeoutMs;
-      async function send(code) {
-        const lane = lanes.find(l => !l.busy && !l.socket?.destroyed);
-        if (!lane) throw Error('FastPay v2 busy');
-        const requestId = ++seq;
-        const frame = encodeFrame(requestId, code, validator, data);
-        const response = await lane.exchange(frame, deadline - performance.now(), request, code);
-        return decodeResponse(response, requestId, code, validator, data.owner_signature_hex.length / 2);
-      }
-      let reply = await send(sign ? 1 : 2);
-      if (!sign && reply.status === 3) reply = await send(3);
+      const reply = await pool.run(deadline, async (lane, queueDeadline) => {
+        const data = parseJsonWithBigInts(sign ? params.order_json : params.cert_json);
+        async function send(code) {
+          const requestId = ++seq;
+          const frame = encodeFrame(requestId, code, validator, data);
+          if (sign && queueDeadline !== null) {
+            if (!voteGuard?.isConnected()) throw Error('FastPay wallet disconnected');
+            const expiry = data.order.recovery.expires_at_height;
+            const remaining = queueDeadline - performance.now();
+            if (remaining <= 0) throw Error('FastPay deadline while queued');
+            let timer;
+            try {
+              const height = await Promise.race([
+                voteGuard.currentHeight(data.order.recovery.committee_epoch),
+                new Promise((_, reject) => {
+                  timer = setTimeout(() => reject(Error('FastPay deadline while queued')), remaining);
+                }),
+              ]);
+              if (height == null || height >= BigInt(expiry)) throw Error('FastPay queued vote expired');
+            } finally { clearTimeout(timer); }
+            if (performance.now() >= queueDeadline) throw Error('FastPay deadline while queued');
+            if (pool.closed || !voteGuard.isConnected()) throw Error('FastPay wallet disconnected');
+          }
+          const response = await lane.exchange(frame, deadline - performance.now(), request, code);
+          return decodeResponse(response, requestId, code, validator, data.owner_signature_hex.length / 2);
+        }
+        const first = await send(sign ? 1 : 2);
+        return !sign && first.status === 3 ? send(3) : first;
+      });
       return { id, version: 'postfiat-local-rpc-v1', ok: !reply.status, result: reply.result ?? null, events: [],
-        error: reply.status ? { code: method + '_failed', message: 'FastPay v2 status ' + reply.status } : null };
+        error: reply.status ? { code: method + '_failed', message: reply.message } : null };
     },
   };
 }

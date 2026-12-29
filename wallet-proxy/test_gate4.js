@@ -1,3 +1,4 @@
+require('./isolated-test-home');
 // Gate 4 test: Balance and account view against live testnet
 const WebSocket = require('ws');
 const fs = require('fs');

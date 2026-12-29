@@ -8,10 +8,14 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `c4101db5b814f54c54d17a8b5875e557f3a540e3372437aeb00ee7707f9bc044`
-- Verifying key: `0x00609aa2b5b6f974acd647727789f35d27070fd7c1c891becdb689a296200ea1`
+- ELF sha256: `50954801e60d1951653ffc33a762a4b32e40a587e287974a9c8a9fa04d2d8a50`
+- Verifying key: `0x0086c01de6fd885a81c611013401036453bac804332d74b38802d43ee5718caa`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **29 December 2026 (`1213e9f90`)**. Cobalt steps 1 to 3 (#926, #927 and #929) changed `crates/consensus_cobalt`. Step 1 also changed `crates/crypto_provider`. The lane export program links both crates. [Run 52462522801](https://github.com/postfiatorg/postfiatl1v2/actions/runs/52462522801) and [run 52473746616](https://github.com/postfiatorg/postfiatl1v2/actions/runs/52473746616) produced four byte-identical builds and the same verification key. Neither run generated a proof. The release record lists no verifier pins.
+
+- **28 December 2026 (`94c646f8d`)**. Five merges changed crates linked into the guest. #908 tightened genesis validation in `crates/types`, which the guest runs: a ledger engine genesis now needs `root_account_hash` and replicated state v2 from height 0. #906 changed only signing and private key decoding in `third_party/fips204`, which the guest does not call. #898, #896 and #909 each added a governance activation height in `crates/types` and `crates/consensus_cobalt`, which the guest does not read. [Run 52386245662](https://github.com/postfiatorg/postfiatl1v2/actions/runs/52386245662) and [run 52400269974](https://github.com/postfiatorg/postfiatl1v2/actions/runs/52400269974) produced four byte-identical builds and the same verification key. Neither run generated a proof. The release record lists no verifier pins.
 
 - **23 December 2026 (`f9cf85959`)**. Two changes affected code linked into the guest. Release #883 changed `crates/types`, `crates/pfusdc_proofs`, `crates/mempool_dag` and `crates/consensus_cobalt`. #885 changed `crates/consensus_cobalt` and the vendored `third_party/fips204`. [Run 51266871247](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51266871247) and [run 51304456300](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51304456300) produced four byte-identical builds and the same verification key. Neither run generated a proof. The release record lists no verifier pins.
 

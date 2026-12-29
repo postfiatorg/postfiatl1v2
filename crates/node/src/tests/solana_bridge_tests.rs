@@ -185,6 +185,57 @@ fn real_groth16_credit_replay_and_handoff_converge_on_six_replicas() {
 }
 
 #[test]
+fn vault_bridge_proof_lock_checks_the_solana_subscription_route_at_preflight() {
+    use crate::execution_actions::governed_vault_bridge_route_rejection;
+    use postfiat_types::{
+        VaultBridgeNavSubscriptionAllocateOperation,
+        GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT as LOCK,
+        VAULT_BRIDGE_NAV_SUBSCRIPTION_ALLOCATE_TRANSACTION_KIND,
+    };
+
+    let key = ml_dsa_65_keygen().unwrap();
+    let (genesis, mut governance, mut ledger) = initial(&key);
+    let profile = profile();
+    governance.apply(amendment(SOLANA_ACTIVATION_HEIGHT, 10, 0));
+    assert!(activate_route(&mut governance, &mut ledger, &profile).accepted);
+    let deposit = signed_proof(&genesis, &ledger, &profile, &key, SOLANA_DEPOSIT_PROOF, 1);
+    assert!(execute_route_candidate(&genesis, &governance, &mut ledger, deposit, 10).accepted);
+
+    let receipt = &ledger.vault_bridge_receipts[0];
+    let tx = sign_governed_bridge_asset(
+        &genesis,
+        &key,
+        VAULT_BRIDGE_NAV_SUBSCRIPTION_ALLOCATE_TRANSACTION_KIND,
+        2,
+        AssetTransactionOperation::VaultBridgeNavSubscriptionAllocate(
+            VaultBridgeNavSubscriptionAllocateOperation {
+                operator: address_from_public_key(&key.public_key),
+                nav_asset_id: "ab".repeat(48),
+                settlement_asset_id: receipt.asset_id.clone(),
+                settlement_bucket_id: receipt.bucket_id.clone(),
+                settlement_receipt_id: receipt.receipt_id.clone(),
+                settlement_amount_atoms: 1,
+                consume_supply_owner: None,
+                consume_supply_allocation_id: None,
+                nav_recipient: None,
+                subscription_id: None,
+            },
+        ),
+    );
+    let preflight = |g: &GovernanceState, height| {
+        governed_vault_bridge_route_rejection(&tx, g, &ledger, height)
+    };
+    let historical = preflight(&governance, 11).unwrap();
+    assert_eq!(historical.code, "vault_bridge_route_authority_mismatch");
+    governance.apply(amendment(LOCK, 12, 0));
+    assert_eq!(preflight(&governance, 11), Some(historical));
+    assert!(preflight(&governance, 12).is_none());
+    assert!(preflight(&governance, profile.expires_at_height).is_some());
+    governance.vault_bridge_route_profiles.clear();
+    assert!(preflight(&governance, 12).is_some());
+}
+
+#[test]
 fn real_proof_refused_under_wrong_program_key_set_or_route_binding() {
     let key = ml_dsa_65_keygen().unwrap();
     for (mutation, code) in [
@@ -849,7 +900,7 @@ mod renewal {
     #[cfg(feature = "new-devnet-accounts")]
     mod switch_regression;
     use super::*;
-    use crate::policy::renewal::{prepare, validate};
+    use crate::policy::renewal::{prepare, validate, RENEWAL_TERM_BLOCKS};
 
     fn fixture() -> (Genesis, GovernanceState, GovernanceActionBatch) {
         let g = Genesis::new("postfiat-local");
@@ -882,7 +933,7 @@ mod renewal {
     fn full_snapshot_can_cross_one_missed_epoch_only(){
         let (g,s,b)=fixture();
         let profile=&b.vault_bridge_route_profile_activations[0].profile;
-        assert_eq!(profile.expires_at_height,132+8192);
+        assert_eq!(profile.expires_at_height, 132 + RENEWAL_TERM_BLOCKS);
         let mut pins=profile.solana.clone().unwrap();
         pins.anchor.epoch+=1;
         pins.anchor_slot+=pins.slots_per_epoch;
@@ -1283,7 +1334,7 @@ mod renewal {
                 .unwrap()
                 .profile;
             assert_eq!(renewed.activation_height, FIRST);
-            assert_eq!(renewed.expires_at_height, FIRST + 8192);
+            assert_eq!(renewed.expires_at_height, FIRST + RENEWAL_TERM_BLOCKS);
             let latest = installed
                 .solana_clients()
                 .max_by_key(|r| r.profile.route_epoch)

@@ -27,7 +27,7 @@ branch head at engagement start; the current head is recorded in the PR.
 | Ingress anchor | `crates/ethereum-contracts/src/PfUsdcIngressAnchorV1.sol` | 144 | Direct-mode deposit record and replay key; defense in depth behind the proof |
 | Finality verifier | `crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol` | 555 | Verifies the Groth16 PFTL finality proof, checkpoint advancement, nullifier and withdrawal replay guards |
 | One-shot factory | `crates/ethereum-contracts/src/ArcPfUsdcDeploymentFactory.sol` | 78 | Resolves the anchor/vault circular pin with no setter or upgrade path |
-| Arc ingress guest | `programs/pfusdc-arc-ingress/src/lib.rs` | 1,242 | SP1 program: Arc commit-certificate quorum, header binding, receipt/MPT inclusion, deposit-log equality, exact-block EIP-1186 validator-registry proof and set transition |
+| Arc ingress guest | [`programs/pfusdc-arc-ingress/src/lib.rs`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfusdc-arc-ingress/src/lib.rs) | 1,242 | SP1 program: Arc commit-certificate quorum, header binding, receipt/MPT inclusion, deposit-log equality, exact-block EIP-1186 validator-registry proof and set transition |
 | Egress guest | `programs/pfusdc-egress/` + `crates/pfusdc_proofs/` | — | SP1 program: PFTL finality with ML-DSA (FIPS-204) verified in-circuit, burn inclusion, checkpoint ancestry |
 | PFTL admission | `crates/execution/src/nav_sp1_verifier.rs`, `nav_vault_asset_execution.rs` (Arc route paths) | 1,061 + | Bounded Groth16 admission, route/profile binding, mint cap and conservation accounting |
 | Capture/prover host | `tools/pfusdc-tier4-prover/` | — | Witness capture from Arc RPC/archive node, negative suite, proving wrapper |

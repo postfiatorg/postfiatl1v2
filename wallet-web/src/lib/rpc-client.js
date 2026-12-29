@@ -494,7 +494,9 @@ export class RpcClient {
 
   async call(method, params = {}, timeoutMs = 30000) {
     assertNoCustodyMaterial(params, `wallet RPC ${method}`);
-    const maxAttempts = 3;
+    // A lost vote reply may hide a lock. Do not replace that ambiguity with
+    // a refusal from a retry. Explicit NotYetValid resends belong to TxBuilder.
+    const maxAttempts = ['owned_sign_v3', 'owned_unwrap_sign_v3'].includes(method) ? 1 : 3;
     // Try a few times — if the first attempt fails due to a stale
     // WebSocket connection, force-close it and retry with a fresh one.
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -518,6 +520,10 @@ export class RpcClient {
       }
 
       const id = `web-${++this.requestId}`;
+      // A lost reply may already have put the certificate into custody.
+      if (attempt > 0 && method === 'owned_apply_v3' && params.return_on_durable_enqueue) {
+        params = { cert_json: params.cert_json };
+      }
       const request = { version: 'postfiat-local-rpc-v1', id, method, params };
       if (this.proxyAuthToken) request.proxy_auth_token = this.proxyAuthToken;
       try {
@@ -692,8 +698,10 @@ export class RpcClient {
   async ownedSignV3(orderJson, validatorId) {
     return this.call('owned_sign_v3', { order_json: orderJson, validator_id: validatorId }, 30000);
   }
-  async ownedApplyV3(certJson) {
-    return this.call('owned_apply_v3', { cert_json: certJson }, 30000);
+  async ownedApplyV3(certJson, returnOnDurableEnqueue = false) {
+    const params = { cert_json: certJson };
+    if (returnOnDurableEnqueue === true) params.return_on_durable_enqueue = true;
+    return this.call('owned_apply_v3', params, 30000);
   }
   async ownedUnwrapSign(orderJson, validatorId) {
     return this.call('owned_unwrap_sign', { order_json: orderJson, validator_id: validatorId }, 30000);
@@ -712,6 +720,9 @@ export class RpcClient {
       ? { certificate_digest: selector.certificate_digest }
       : { lock_id: selector?.lock_id };
     return this.call('owned_certificate', params);
+  }
+  async ownedFenceStatus(lockId) {
+    return this.call('owned_fence_status', { lock_id: lockId });
   }
   async ownedRecoveryStatus(lockId) {
     return this.call('owned_recovery_status', { lock_id: lockId });

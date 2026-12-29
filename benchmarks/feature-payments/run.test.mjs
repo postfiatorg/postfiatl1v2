@@ -13,7 +13,7 @@ import { appointmentId, transferId } from './ids.mjs';
 import { results, summary } from './results.mjs';
 import { connect } from './rpc.mjs';
 import { measure, paymentTraffic } from './measure.mjs';
-import { collectVotes, fast, deposit } from './wallet.mjs';
+import { account, collectVotes, fast, deposit } from './wallet.mjs';
 import { fastSteps, normalSteps, recorder } from './timing.mjs';
 import * as wasm from '../../wallet-extension/wasm/postfiat_wallet_wasm.js';
 
@@ -200,7 +200,7 @@ test('wallet signs deposit, FastPay transfer and withdrawal with the quoted fees
         minimum_fee: 0 };
       return { ...domain, block_height: 10, minimum_transfer_fee: 1, account_reserve: 10 };
     } };
-  const a = { balance: 50000, epoch: 1, sequence: 0 };
+  const a = { balance: 50000, epoch: 1, keyStart: 1, sequence: 0 };
   const owned = { total: 20000, objects: [{ id: 'cc'.repeat(48), version: 1, value: 20000 }] };
   const wrap = await deposit(ctx, a, { total: 0 });
   assert.equal(wrap.id.length, 96);
@@ -210,6 +210,49 @@ test('wallet signs deposit, FastPay transfer and withdrawal with the quoted fees
     assert.equal(plan.signed.order.fee, 0);
     assert.equal(plan.amount, unwrap ? 20000 : 2000);
   }
+  for (const [committeeStart, keyStart, start] of [[1, 1, 9], [9, 1, 9], [10, 1, 10], [1, 10, 10]]) {
+    group.valid_from_height = committeeStart;
+    const { signed } = await fast(ctx, false, { ...a, keyStart }, owned, { total: 0 });
+    const { valid_from_height, expires_at_height, recovery_closes_at_height } = signed.order.recovery;
+    assert.deepEqual([valid_from_height, expires_at_height, recovery_closes_at_height], [start, start + 10, start + 20]);
+  }
+});
+
+test('account reports the first block of the appointed key', async () => {
+  const [{ address, everyday_public_key_hex: publicKey }] = pair;
+  const epochs = [{ epoch: 1, active_from_height: 3 }, { epoch: 2, active_from_height: 8 }];
+  const call = async () => ({ address, public_key_hex: publicKey, balance: 1, sequence: 0,
+    root_authority: { epoch: 2, epochs } });
+  assert.equal((await account(call, { address, publicKey })).keyStart, 8);
+});
+
+test('a vote refused as too early gets the same signed bytes again, a few times at most', async t => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const sent = new Map();
+  let refusals = 1;
+  server.on('connection', socket => socket.on('message', data => {
+    const { id, params } = JSON.parse(data);
+    const { validator_id, order_json } = params;
+    const orders = sent.get(validator_id) ?? [];
+    sent.set(validator_id, [...orders, order_json]);
+    const early = validator_id === 1 && orders.length < refusals;
+    socket.send(JSON.stringify(early
+      ? { id, ok: false, error: { code: 'owned_sign_v3_failed', message: 'FastPay order refused: NotYetValid' } }
+      : { id, ok: true, result: { validator_id, signature_hex: 'signature' } }));
+  }));
+  const rpc = await connect({ proxy: 'ws://127.0.0.1:' + server.address().port });
+  t.after(() => rpc.close());
+  const members = new Map([1, 2, 3, 4].map(id => [id, null]));
+  const collect = () => collectVotes(rpc.call, 'owned_sign_v3', '{"signed":1}', members, 4);
+  assert.equal((await collect()).votes.length, 4);
+  assert.deepEqual([...sent].sort().map(([id, orders]) => [id, orders.length]), [[1, 2], [2, 1], [3, 1], [4, 1]]);
+  assert.deepEqual(new Set([...sent.values()].flat()), new Set(['{"signed":1}']));
+  sent.clear();
+  refusals = Infinity;
+  await assert.rejects(collect(), { code: 'owned_sign_v3_failed' });
+  assert.equal(sent.get(1).length, 4);
 });
 
 test('restart after FastPay apply requires matching block evidence without another vote', async t => {

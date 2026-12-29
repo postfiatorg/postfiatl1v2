@@ -13,7 +13,8 @@ const DEPOSIT_FEE = 1000;
 const DEPOSIT_HEIGHTS = 100;
 const CONSENT_BYTES = 4627;
 const PFT = 'PFT';
-const VOTE_ROUTE_RETRY_MS = 1500;
+const VOTE_RETRY_MS = 1500;
+const TOO_EARLY_RESENDS = 3;
 const hex = bytes => Buffer.from(bytes).toString('hex');
 const bytes = value => Array.from(Buffer.from(value, 'hex'));
 
@@ -51,7 +52,8 @@ export async function account(call, w) {
   const epoch = natural(a.root_authority?.epoch ?? 0);
   check(a.address === w.address && (epoch ? a.public_key_hex === w.publicKey : !a.public_key_hex),
     'Account or appointed key does not match the test wallet');
-  return { epoch, balance: natural(a.balance), sequence: natural(a.sequence) };
+  const keyStart = natural(a.root_authority?.epochs?.at(-1)?.active_from_height ?? 0);
+  return { epoch, keyStart, balance: natural(a.balance), sequence: natural(a.sequence) };
 }
 
 export async function inventory(call, w, domain) {
@@ -130,7 +132,7 @@ export async function committee(call, domain, validators) {
     c.quorum === quorum && group.quorum === quorum && group.registry_root === c.domain.registry_id &&
     group.committee_epoch === c.committee_epoch && c.current_height >= group.valid_from_height &&
     c.current_height <= group.new_orders_through_height, 'Inactive or inconsistent FastPay committee');
-  return { c, members, quorum };
+  return { c, members, quorum, first: natural(group.valid_from_height) };
 }
 
 // The wallet budgets 16 KiB each for order and owner signature, plus
@@ -158,7 +160,7 @@ export async function fast(ctx, unwrap, a, owned, recipient, resume) {
   const { call, wallets, domain, validators, budget, amount: payment } = ctx;
   const index = unwrap ? 1 : 0;
   const w = wallets[index];
-  const { c, members, quorum } = await committee(call, domain, validators);
+  const { c, members, quorum, first } = await committee(call, domain, validators);
   const operation = unwrap ? 'unwrap' : 'transfer';
   const inputs = [];
   let total = 0;
@@ -174,7 +176,9 @@ export async function fast(ctx, unwrap, a, owned, recipient, resume) {
   check(total > fee + (unwrap ? 0 : payment), 'Insufficient FastPay objects');
   const amount = unwrap ? total - fee : payment;
   budget(fee, amount);
-  const start = natural(resume?.valid_from_height ?? c.current_height);
+  // One block back, so validators a block behind do not refuse the order as too
+  // early. The committee and the appointed key must both be active at the start.
+  const start = natural(resume?.valid_from_height ?? Math.max(c.current_height - 1, first, a.keyStart));
   const expires = start + natural(c.policy.max_validity_blocks);
   check(c.current_height <= expires, 'FastPay vote window expired');
   const order = {
@@ -207,15 +211,21 @@ export async function collectVotes(call, method, order_json, members, quorum, ve
       const vote = await call(method, params, timing);
       return { vote, timing };
     }
-    try {
-      return await request();
-    } catch (e) {
-      // A route failure occurs before dispatch. Retry only that vote, with
-      // identical signed bytes. Never retry a certificate application.
-      if (e.code !== 'proxy_fastpay_vote_route_unavailable') throw e;
-      await sleep(VOTE_ROUTE_RETRY_MS);
-      if (votes.length < quorum) return request();
-      return {};
+    let rerouted = false;
+    let resends = 0;
+    for (;;) {
+      try {
+        return await request();
+      } catch (e) {
+        // A route failure occurs before dispatch and a too-early refusal before
+        // the validator locks the inputs. Retry only that vote, with identical
+        // signed bytes. Never retry a certificate application.
+        if (e.code === 'proxy_fastpay_vote_route_unavailable' && !rerouted) rerouted = true;
+        else if (e.tooEarly && resends < TOO_EARLY_RESENDS) resends++;
+        else throw e;
+        await sleep(VOTE_RETRY_MS);
+        if (votes.length >= quorum) return {};
+      }
     }
   }
   // Only validator votes for this one payment are concurrent.

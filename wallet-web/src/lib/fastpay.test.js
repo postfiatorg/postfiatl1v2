@@ -96,3 +96,13 @@ test('FastPay binds the published recipient key to the requested address', async
     recipient: OTHER_ADDRESS, ownAddress: OWN_ADDRESS, ownPublicKeyHex: OWN_PUBLIC_KEY,
   }), /does not match/);
 });
+
+test('W3 apply quorum is provisional and bare status strings never prove settlement', async () => {
+  const { fastPayStatusLabel } = await import('./fastpay.js');
+  assert.equal(fastPayStatusLabel('finalized'), 'accepted by validators, on its way');
+  for (const status of ['expired', 'retired']) assert.equal(fastPayStatusLabel(status), status);
+  for (const status of [undefined, 'pending', 'certificate_revealed', 'revealed', 'unfiled', 'awaiting_decision',
+    'applied', 'confirmed', 'confirmed_by_recovery', 'cancelled']) {
+    assert.equal(fastPayStatusLabel(status), 'pending');
+  }
+});

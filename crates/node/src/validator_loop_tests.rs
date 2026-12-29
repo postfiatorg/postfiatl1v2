@@ -3413,7 +3413,12 @@ fn stale_tip_sidecar_is_reconciled_on_startup_and_post_round_tip_read() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
+use postfiat_node as node;
+#[cfg(feature = "new-devnet-accounts")]
+include!("validator_loop_tests/engine.rs");
+
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn keyed_ledger_commit_updates_transactional_tip_sidecar() {
     let root = fresh_temp_dir("keyed-sidecar-update");
@@ -3421,11 +3426,12 @@ fn keyed_ledger_commit_updates_transactional_tip_sidecar() {
     let genesis_file = root.join("genesis.json");
     let mut genesis = postfiat_types::Genesis::new_with_validator_count("keyed-sidecar-test", 1);
     genesis.ordered_history_v2_activation_height = Some(1);
-    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    genesis.replicated_state_v2_activation_height = Some(0);
     genesis.ledger_engine_activation_height = Some(1);
     genesis.ledger_engine_row_version = Some(1);
-    genesis.consensus_v2_activation_height = Some(1);
     genesis.heartbeat_block_activation_height = Some(1);
+    let (_, keys) = fastpay_root_fixture::registrations::register(&mut genesis).unwrap();
     std::fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
     postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
         data_dir: data_dir.clone(),
@@ -3434,40 +3440,17 @@ fn keyed_ledger_commit_updates_transactional_tip_sidecar() {
     })
     .expect("init keyed-ledger single validator");
 
-    let faucet = data_dir.join("faucet_key.json");
-    let work_dir = root.join("blocks");
-    let sidecar_path = data_dir.join("chain_tip_generation.v1");
-    let mut height_one_sidecar = Vec::new();
-    for height in 1..=2u64 {
-        submit_transfer_to_mempool(TransferOptions {
-            data_dir: data_dir.clone(),
-            key_file: Some(faucet.clone()),
-            to: dummy_recipient(height as usize),
-            amount: 100,
-        })
-        .expect("admit transfer");
-        commit_single_validator_mempool_block(&work_dir, &data_dir, height, 1)
-            .expect("commit keyed-ledger block");
-        assert_eq!(
-            postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
-            Some(height),
-            "keyed-ledger commit at height {height} must update chain_tip_generation.v1 sidecar"
-        );
-        assert_eq!(
-            read_tip_height(&data_dir).expect("read tip height"),
-            height,
-            "validator loop tip read must see height {height} without waiting for reconciliation"
-        );
-        if height == 1 {
-            height_one_sidecar = std::fs::read(&sidecar_path).expect("read height-1 sidecar");
-        }
-    }
+    fastpay_root_fixture::write_fixture_keys(&data_dir, &genesis, keys);
+    let prior = commit_engine_mempool_transfers(
+        &data_dir,
+        &genesis,
+        fastpay_root_fixture::batch_certificate,
+        |height| assert_eq!(read_tip_height(&data_dir).unwrap(), height),
+    );
 
-    // Simulate a crash between block-2 commit and sidecar write: restore the
-    // height-1 sidecar over the height-2 database, trigger `send_timeout_vote`
-    // at stale height 2, and verify self-healing restores `read_tip_height` to 2.
-    std::fs::write(&sidecar_path, &height_one_sidecar).expect("write stale height-1 sidecar");
-    assert_eq!(read_tip_height(&data_dir).expect("stale tip height"), 1);
+    // Simulate a crash after the second transfer commits but before its sidecar update.
+    std::fs::write(data_dir.join("chain_tip_generation.v1"), prior).unwrap();
+    assert_eq!(read_tip_height(&data_dir).expect("stale tip height"), 2);
     let topology_file = write_single_validator_topology(&root, &data_dir, 45_270);
     let config = ValidatorLoopConfig {
         data_dir: data_dir.clone(),
@@ -3492,13 +3475,13 @@ fn keyed_ledger_commit_updates_transactional_tip_sidecar() {
         events: Arc::new(Mutex::new(None)),
         workers: PeerWorkers::default(),
         inbox: Arc::new(ValidatorLoopInbox::new(600_000, 1)),
-        heartbeat_height: Arc::new(AtomicU64::new(2)),
+        heartbeat_height: Arc::new(AtomicU64::new(3)),
         heartbeat_view: Arc::new(AtomicU64::new(0)),
         report: ValidatorLoopReport::default(),
     };
     let now = Instant::now();
     let mut state = LoopState {
-        height: 2,
+        height: 3,
         view: 0,
         consecutive_failures: 0,
         timeout_certificate: None,
@@ -3521,8 +3504,8 @@ fn keyed_ledger_commit_updates_transactional_tip_sidecar() {
     );
     assert_eq!(
         read_tip_height(&data_dir).expect("reconciled tip height"),
-        2,
-        "timeout vote ambiguity failure must reconcile stale sidecar back to height 2"
+        3,
+        "timeout vote ambiguity failure must reconcile stale sidecar back to height 3"
     );
 
     let _ = std::fs::remove_dir_all(&root);

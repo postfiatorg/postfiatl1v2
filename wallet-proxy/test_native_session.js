@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // W-2: per-install native sessions carry exactly the browser relay's caps and
 // are bound to the gateway's approved origin and network.

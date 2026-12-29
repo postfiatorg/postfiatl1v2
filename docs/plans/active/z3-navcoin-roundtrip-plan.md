@@ -112,7 +112,7 @@ The plan composes existing code rather than authorizing a replacement:
 - scripts/a666-pfusdc-reserve-demo.py already builds and verifies the narrow reserve, subscription, entitlement-release, fresh-NAV, route-advance, and redemption sequence.
 - scripts/test-a666-pfusdc-reserve-demo.py is the focused offline test for that driver.
 - scripts/a666-build-live-nav-mark-ops.py and scripts/a666-build-route-epoch-advance.py build the existing maintenance operations.
-- docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md and docs/specs/pfusdc-arc-tier4-spec-20260828.md define the proof-verified Arc bridge boundary.
+- The [Arc MVP testnet specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md) and [Arc Tier 4 specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-tier4-spec-20260828.md) define the proof-verified Arc bridge boundary.
 - python/postfiat_rpc/testnet_path.py remains the user-facing status source; it must continue to report Z3 as OPEN until the final operator decision.
 
 The current demo driver hardcodes the Ethereum route ID and production identities. *2026-10-07:* no longer; since `90fbc5da` (G3) it requires explicit route and source identities.
@@ -190,7 +190,7 @@ The 2026-09-17 [identity comparison](../../review/z3-g2-route-compatibility-2026
 - [x] Add one machine-readable cycle manifest and verifier covering all receipts and conservation identities. 2026-09-17, `f680d78a`, `f23f77b9`; python/postfiat_rpc/z3_cycle.py audits ten sections, artifact hashes, finality/receipts, exact deltas, reserve counting and terminal state.
 - [x] Add focused success, stale-proof, wrong-route, wrong-asset, duplicate, replay, active-entitlement, insufficient-capacity, and partial-artifact tests. 2026-09-17, `f23f77b9`; python/tests/test_z3_cycle.py and python/tests/test_z3_composition.py, 32 passed.
 - [x] Run the focused Python and affected Rust tests only; no Orchard suite is required because this route is transparent. 2026-09-17, `f23f77b9`; python/tests: 567 passed, 3 skipped, 103 subtests; driver: 25 passed. Final Z3 rerun: 32 passed. No Rust code affected; prior focused Rust evidence is in G2.
-- [x] Produce a dry-run command sheet with hard stops before every future Arc or PFTL submission. 2026-09-17; [command sheet](../../runbooks/z3-cycle-dry-run.md) documents `f23f77b9` commands, explicit operator inputs and all stops. Offline tooling only; G1/G2 selected-state work and G4 authorization remain open.
+- [x] Produce a dry-run command sheet with hard stops before every future Arc or PFTL submission. 2026-09-17; [command sheet](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/runbooks/z3-cycle-dry-run.md) documents `f23f77b9` commands, explicit operator inputs and all stops. Offline tooling only; G1/G2 selected-state work and G4 authorization remain open.
 
 G3 is offline and creates no live transaction.
 

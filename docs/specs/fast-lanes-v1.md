@@ -1,5 +1,7 @@
 # FastPay and FastSwap on Post Fiat
 
+> **[FastPay v2](fastpay-v2.md) replaces this document.** It describes FastPay as it runs until version 2 starts.
+
 **Version** v1.5 · **Date** 2026-12-13 · **Baseline** [public/main at db159c4e1](https://github.com/postfiatorg/postfiatl1v2/tree/db159c4e1ab2c84f4ade3bad07a0671ba6effac1)
 
 ## Decision brief

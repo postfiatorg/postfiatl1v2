@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // The four anonymous private reads share one upstream call and one successful
 // answer for two seconds per method, params and endpoint; each caller keeps

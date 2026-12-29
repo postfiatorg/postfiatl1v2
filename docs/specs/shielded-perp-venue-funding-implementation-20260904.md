@@ -31,7 +31,7 @@ the observed cohort, not a posterior anonymity guarantee for one user.
 
 | ID | Flow | Status | Evidence or gate |
 | --- | --- | --- | --- |
-| A | WETH deposits into the Ethereum vault; vault accounts in 9-decimal pfETH atoms | [x] local / [~] live | `WETHBridgeVaultL1.sol`; 6 Foundry tests; external review and deployment pending |
+| A | WETH deposits into the Ethereum vault; vault accounts in 9-decimal pfETH atoms | [x] local / [~] live | [`WETHBridgeVaultL1.sol`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/crates/ethereum-contracts/src/WETHBridgeVaultL1.sol); 6 Foundry tests; external review and deployment pending |
 | B | Ethereum-finality ingress proof mints pfETH through the WETH route | [x] local / [~] live | pfETH guest, route constants, execution selection and distinct vkey complete; route activation pending |
 | C | Public pfETH becomes fixed-band Asset-Orchard notes | [x] generic path / [~] pfETH live | existing Asset-Orchard path; needs active pfETH asset and route |
 | D | Planner schedules delayed fresh-account exits and enforces the candidate gate | [x] | StakeHub planner, observer and CLI |
@@ -54,7 +54,7 @@ the observed cohort, not a posterior anonymity guarantee for one user.
 - [x] Existing live probes use:
   - Ethereum: `0x0c51DB40B16691319E027Ae7E1fb71A8D4F2b8bA`
   - Arbitrum: `0xf56aB47F7D720c96145E1404E2630954F6b2F16A`
-- [x] `WETHBridgeVaultL1.sol`: immutable WETH/verifier bindings, 9-decimal
+- [x] [`WETHBridgeVaultL1.sol`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/crates/ethereum-contracts/src/WETHBridgeVaultL1.sol): immutable WETH/verifier bindings, 9-decimal
   pfETH accounting, exact `1 atom = 10^9 WETH wei`, replay protection,
   proof-gated withdrawals and aggregate u64 supply enforcement.
 - [x] 6 WETH-vault Foundry tests, including deposits above the obsolete
@@ -199,7 +199,7 @@ Verified on 2026-09-04:
 - `cargo test -p postfiat-execution --locked` — 190 passed.
 - `scripts/test-proof-public-input-inventory` — 7 systems, 150 public fields,
   93 source hashes.
-- `scripts/test-pfeth-eth-mainnet-package` — deterministic package and
+- [`scripts/test-pfeth-eth-mainnet-package`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/scripts/test-pfeth-eth-mainnet-package) — deterministic package and
   fail-closed deployment gates passed.
 - StakeHub shielded modules plus dashboard:
   `.venv/bin/pytest -q tests/test_shielded_exit.py tests/test_shielded_exit_cli.py tests/test_shielded_exit_jobs.py tests/test_shielded_exit_observer.py tests/test_shielded_exit_pftl.py tests/test_shielded_exit_relayer.py tests/test_shielded_exit_venues.py tests/test_dashboard_server.py`
