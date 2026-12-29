@@ -35,7 +35,6 @@ X509_EXTENSION_ARC = b"2.5.29."
 BINARY_ARTIFACT_ALLOWLIST = frozenset(
     {
         "programs/pfusdc-egress/elf/pfusdc-egress-program",
-        "programs/pfusdc-eth-ingress/elf/pfusdc-eth-ingress-program",
         "programs/pfusdc-eth-mainnet-ingress/elf/pfusdc-eth-mainnet-ingress-program",
         "wallet-web/src/wasm/postfiat_wallet_wasm_bg.wasm",
     }

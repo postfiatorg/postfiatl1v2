@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use postfiat_crypto_provider::{SignatureKeyPair, SignatureScheme};
+use postfiat_crypto_provider::SignatureKeyPair;
 
 use super::view::Validators;
 use super::wire::{
-    Amendment, AmendmentBody, CheckCoinKey, Digest, Error, Message, MessageBody, ParsedFrame,
-    PublicKey, TrustView, ValidatorId,
+    keyring, Amendment, AmendmentBody, CheckCoinKey, Digest, Error, Keyring, Message, MessageBody,
+    ParsedFrame, PublicKey, TrustView, ValidatorId,
 };
 
 /// External choices and authenticated deliveries of Broadcast.lean. Only
@@ -224,7 +224,7 @@ pub struct Ballot {
 }
 
 impl Ballot {
-    fn from_message(msg: &Message) -> Result<(Self, Action), Error> {
+    pub(super) fn from_message(msg: &Message) -> Result<(Self, Action), Error> {
         let sender = msg.sender;
         let (proposer, amendment_digest, action) = match &msg.body {
             MessageBody::Init(a) => (sender, a.digest()?, Action::Init(sender)),
@@ -257,14 +257,15 @@ pub struct Outbound {
     pub frame: Vec<u8>,
 }
 
-/// Persist new signed broadcast frames before dispatch. The operator's
-/// decisions and known amendment texts are separate from the wire frames.
+/// Persist new signed broadcast frames and accepted signed AMENDMENT frames
+/// before dispatch. Operator decisions stay separate from the wire frames.
+#[derive(Clone)]
 pub struct BroadcastEngine<'a> {
     view: Arc<TrustView>,
     signer: &'a SignatureKeyPair,
     check: CheckCoinKey<'a>,
     runs: BTreeMap<Ballot, BroadcastRun<()>>,
-    keys: BTreeMap<ValidatorId, Box<PublicKey>>,
+    keys: Keyring,
     amendments: BTreeMap<Digest, Amendment>,
     requested: BTreeMap<Digest, BTreeSet<u64>>,
     supported_amendments: BTreeSet<Digest>,
@@ -278,30 +279,18 @@ impl<'a> BroadcastEngine<'a> {
         known_keys: &[PublicKey],
         check: CheckCoinKey<'a>,
     ) -> Result<Self, Error> {
-        if signer.scheme != SignatureScheme::MlDsa87
-            || ValidatorId::from_public_key(&signer.public_key)? != view.owner
-        {
-            return Err(Error::WrongSigner);
-        }
-        if signer.private_key.len() != signer.scheme.private_key_len() {
-            return Err(Error::InvalidKey);
-        }
-        let mut keys = BTreeMap::new();
-        keys.insert(
-            view.owner,
-            Box::new(
-                signer
-                    .public_key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::InvalidKey)?,
-            ),
-        );
-        for key in known_keys {
-            keys.insert(ValidatorId::from_public_key(key)?, Box::new(*key));
-        }
-        Ok(Self {
-            view: Arc::new(view),
+        let keys = keyring(view.owner, signer, known_keys)?;
+        Ok(Self::with_keys(Arc::new(view), signer, keys, check))
+    }
+
+    pub(super) fn with_keys(
+        view: Arc<TrustView>,
+        signer: &'a SignatureKeyPair,
+        keys: Keyring,
+        check: CheckCoinKey<'a>,
+    ) -> Self {
+        Self {
+            view,
             signer,
             check,
             runs: BTreeMap::new(),
@@ -310,7 +299,11 @@ impl<'a> BroadcastEngine<'a> {
             requested: BTreeMap::new(),
             supported_amendments: BTreeSet::new(),
             stored_messages: Vec::new(),
-        })
+        }
+    }
+
+    pub(super) fn take_stored_messages(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.stored_messages)
     }
 
     pub fn stored_messages(&self) -> &[Vec<u8>] {
@@ -332,6 +325,36 @@ impl<'a> BroadcastEngine<'a> {
         self.runs
             .get(&b)
             .is_some_and(|run| run.accepted().is_some())
+    }
+
+    // COB-7 counts votes within one proposer, slot and digest.
+    // ECHO needs weak ECHO or weak READY support; READY needs strong ECHO
+    // or weak READY support (COB-7 steps 3 and 4).
+    pub(super) fn has_echo_support(&self, ballot: Ballot) -> bool {
+        self.runs.get(&ballot).is_some_and(|run| {
+            run.accepted().is_some()
+                || self.view.has_weak_support(&senders(&run.echoes, &()))
+                || self.view.has_weak_support(&senders(&run.readies, &()))
+        })
+    }
+
+    pub(super) fn has_ready_support(&self, ballot: Ballot) -> bool {
+        self.runs.get(&ballot).is_some_and(|run| {
+            run.accepted().is_some()
+                || self.view.has_strong_support(&senders(&run.echoes, &()))
+                || self.view.has_weak_support(&senders(&run.readies, &()))
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+
+    pub(super) fn accepted_digest(&self, digest: Digest) -> bool {
+        self.runs
+            .iter()
+            .any(|(b, run)| b.amendment_digest == digest && run.accepted().is_some())
     }
 
     pub fn amendment(&self, digest: Digest) -> Option<&Amendment> {
@@ -359,7 +382,7 @@ impl<'a> BroadcastEngine<'a> {
         let mut peer_senders: BTreeMap<Digest, BTreeSet<ValidatorId>> = BTreeMap::new();
 
         for (index, frame) in stored_frames.iter().enumerate() {
-            let parsed = ParsedFrame::parse(frame, check)?;
+            let parsed = ParsedFrame::parse_run(frame, check)?;
             let sender = parsed.message.sender;
             if sender != engine.view.owner && !engine.view.trusts(sender) {
                 return Err(Error::InconsistentLog);
@@ -444,7 +467,9 @@ impl<'a> BroadcastEngine<'a> {
         }
         let mut out = Vec::new();
         for (b, action) in due {
-            out.push(engine.broadcast(b, action)?);
+            let send = engine.broadcast(b, action, None)?;
+            engine.stored_messages.push(send.frame.clone());
+            out.push(send);
         }
         for (digest, peers) in peer_senders {
             if !engine.amendments.contains_key(&digest) {
@@ -481,14 +506,19 @@ impl<'a> BroadcastEngine<'a> {
         })
     }
 
-    fn broadcast(&mut self, b: Ballot, action: Action) -> Result<Outbound, Error> {
+    fn broadcast(
+        &self,
+        b: Ballot,
+        action: Action,
+        proposal: Option<&Amendment>,
+    ) -> Result<Outbound, Error> {
         let Ballot {
             proposer,
             slot,
             amendment_digest,
         } = b;
         let body = match action {
-            Action::Init(_) => MessageBody::Init(self.amendments[&amendment_digest].clone()),
+            Action::Init(_) => MessageBody::Init(proposal.ok_or(Error::InconsistentLog)?.clone()),
             Action::Echo(_) => MessageBody::Echo {
                 proposer,
                 amendment_digest,
@@ -499,9 +529,7 @@ impl<'a> BroadcastEngine<'a> {
             },
             _ => return Err(Error::InconsistentLog),
         };
-        let out = self.outgoing(None, slot, body)?;
-        self.stored_messages.push(out.frame.clone());
-        Ok(out)
+        self.outgoing(None, slot, body)
     }
 
     fn check_amendment(&self, a: &Amendment) -> Result<Digest, Error> {
@@ -529,39 +557,104 @@ impl<'a> BroadcastEngine<'a> {
             slot: a.slot,
             amendment_digest,
         };
+        let (run, out) = self.stage(b, Action::Propose, Some(&a))?;
         self.remember(amendment_digest, a);
-        self.advance(b, Action::Propose, None)
+        if let Some(run) = run {
+            self.commit(b, run, &out);
+        }
+        Ok(out)
     }
 
     /// An operator decision for exactly this amendment, across proposers.
     /// The caller determines eligibility for support outside COB-7.
     pub fn support(&mut self, a: Amendment) -> Result<Vec<Outbound>, Error> {
         let digest = self.check_amendment(&a)?;
-        if !self.supported_amendments.insert(digest) {
+        if self.supported_amendments.contains(&digest) {
             return Ok(Vec::new());
         }
-        let slot = a.slot;
-        self.remember(digest, a);
-        let ballots: Vec<_> = self
+        let mut staged = Vec::new();
+        for &b in self
             .runs
             .keys()
-            .filter(|b| b.slot == slot && b.amendment_digest == digest)
-            .copied()
-            .collect();
+            .filter(|b| b.slot == a.slot && b.amendment_digest == digest)
+        {
+            staged.push((b, self.stage(b, Action::Support, None)?));
+        }
+        self.supported_amendments.insert(digest);
+        self.remember(digest, a);
         let mut out = Vec::new();
-        for b in ballots {
-            out.extend(self.advance(b, Action::Support, None)?);
+        for (b, (run, sends)) in staged {
+            if let Some(run) = run {
+                self.commit(b, run, &sends);
+            }
+            out.extend(sends);
         }
         Ok(out)
     }
 
-    fn advance(
+    // Slots owns the cross-family text cache and authenticates deliveries
+    // before routing a ballot to its fixed-view engine.
+    pub(super) fn restore_ballot(
+        &mut self,
+        b: Ballot,
+        votes: &[(Action, ())],
+    ) -> Result<Vec<Outbound>, Error> {
+        let (run, due) =
+            BroadcastRun::from_stored_messages(self.view.clone(), b.proposer, votes, &[])?;
+        let out = due
+            .into_iter()
+            .map(|(action, ())| self.broadcast(b, action, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.commit(b, run, &out);
+        Ok(out)
+    }
+
+    // A withdrawal changes future ECHO eligibility. Signed votes stand.
+    pub(super) fn withdraw_support_for_digest(&mut self, slot: u64, digest: Digest) {
+        self.supported_amendments.remove(&digest);
+        self.amendments.remove(&digest);
+        for (b, run) in &mut self.runs {
+            if b.slot == slot && b.amendment_digest == digest {
+                run.support.remove(&());
+            }
+        }
+    }
+
+    pub(super) fn void_losing_support(&mut self, winner: Digest) {
+        self.supported_amendments.retain(|d| *d == winner);
+        self.amendments.retain(|d, _| *d == winner);
+        for (b, run) in &mut self.runs {
+            if b.amendment_digest != winner {
+                run.support.clear();
+            }
+        }
+    }
+
+    pub(super) fn advance(
         &mut self,
         b: Ballot,
         action: Action,
         received: Option<&[u8]>,
     ) -> Result<Vec<Outbound>, Error> {
-        let run = self.runs.entry(b).or_insert_with(|| {
+        let (run, out) = self.stage(b, action, None)?;
+        if let Some(run) = run {
+            if let Some(frame) = received {
+                self.stored_messages.push(frame.to_vec());
+            }
+            self.commit(b, run, &out);
+        }
+        Ok(out)
+    }
+
+    // A transition counts our own votes immediately. Publish it only once
+    // every corresponding envelope has been signed and verified.
+    fn stage(
+        &self,
+        b: Ballot,
+        action: Action,
+        proposal: Option<&Amendment>,
+    ) -> Result<(Option<BroadcastRun<()>>, Vec<Outbound>), Error> {
+        let mut run = self.runs.get(&b).cloned().unwrap_or_else(|| {
             let mut run = BroadcastRun::new(self.view.clone(), b.proposer);
             if self.supported_amendments.contains(&b.amendment_digest) {
                 run.support.insert(());
@@ -569,16 +662,18 @@ impl<'a> BroadcastEngine<'a> {
             run
         });
         let transition = run.apply(action, ())?;
-        if transition.changed {
-            if let Some(frame) = received {
-                self.stored_messages.push(frame.to_vec());
-            }
-        }
-        transition
+        let sends = transition
             .sent
             .into_iter()
-            .map(|sent| self.broadcast(b, sent))
-            .collect()
+            .map(|sent| self.broadcast(b, sent, proposal))
+            .collect::<Result<_, _>>()?;
+        Ok((transition.changed.then_some(run), sends))
+    }
+
+    fn commit(&mut self, b: Ballot, run: BroadcastRun<()>, out: &[Outbound]) {
+        self.runs.insert(b, run);
+        self.stored_messages
+            .extend(out.iter().map(|send| send.frame.clone()));
     }
 
     fn verify(&self, parsed: ParsedFrame<'_>) -> Result<Message, Error> {
@@ -587,7 +682,7 @@ impl<'a> BroadcastEngine<'a> {
         }
         let sender = parsed.message.sender;
         let kind = parsed.message.body.type_code();
-        if matches!(kind, 10..=13) {
+        if matches!(kind, 4..=13) {
             return Err(Error::UnsupportedType(kind));
         }
         let key = self.keys.get(&sender).ok_or(Error::WrongSigner)?;
@@ -596,7 +691,7 @@ impl<'a> BroadcastEngine<'a> {
     }
 
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
-        let parsed = ParsedFrame::parse(frame, self.check)?;
+        let parsed = ParsedFrame::parse_run(frame, self.check)?;
         let sender = parsed.message.sender;
         if sender == self.view.owner {
             return Ok(Vec::new());
@@ -651,19 +746,27 @@ impl<'a> BroadcastEngine<'a> {
                 let (b, action) = Ballot::from_message(&msg)?;
                 let digest = b.amendment_digest;
                 if let MessageBody::Init(a) = msg.body {
+                    let out = self.advance(b, action, Some(frame))?;
                     self.remember(digest, a);
-                } else if self
+                    return Ok(out);
+                }
+                if self
                     .amendments
                     .get(&digest)
                     .is_some_and(|a| a.slot != b.slot)
                 {
                     return Err(Error::WrongSlot);
                 }
-                let mut out = self.advance(b, action, Some(frame))?;
                 // COB-6 (4) applies even to duplicate votes and accepted ballots.
-                if !self.amendments.contains_key(&digest) {
+                let request = if self.amendments.contains_key(&digest) {
+                    None
+                } else {
+                    Some(self.outgoing(Some(sender), 0, MessageBody::GetAmendment(digest))?)
+                };
+                let mut out = self.advance(b, action, Some(frame))?;
+                if let Some(request) = request {
                     self.requested.entry(digest).or_default().insert(b.slot);
-                    out.push(self.outgoing(Some(sender), 0, MessageBody::GetAmendment(digest))?);
+                    out.push(request);
                 }
                 Ok(out)
             }

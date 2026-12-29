@@ -102,12 +102,10 @@
     "tools/nav-reserve-proof/qualifications/a666-public-successor-20260802/replay-host.json": "1c57fa4a0ef78a1b168c7faa70c62827304bac94f9e361f1da7acbe12209cbd2",
     "tools/nav-reserve-proof/qualifications/freshness-and-debt-20260924/candidate-identity.json": "fda85cb1f9f4462882dbfd90b2278e6f8280437b8bff2b032dd810816b70a28c",
     "programs/pfusdc-eth-mainnet-ingress/src/lib.rs": "7c09192feb37e9975a8902fa01f4c3f606690259b598e194768304452f076406",
-    "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
     "crates/types/src/pfusdc_tier4_types.rs": "67d3df0572745a9818470666f3202c15d497ee53bcfdf4d9381e1189981f1500",
     "crates/execution/src/nav_vault_asset_execution.rs": "b83c1867688a50018d64c79d0fdc61a7fa13a59e0308d79c2bd9009a6894f15c",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
-    "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "d62ce57101d9e792d5d55c7cc2bf2c1f06bb8e20595566173555ac694e0b5c52",
     "crates/pft_lane_proofs/src/lib.rs": "de212851a3c6ee33d7c7ed8e966184a553aa4e8e628d29a75d7285aaf6f83286",
     "crates/types/src/external_lane_export_proof_types.rs": "8cadf889856f3224317837a90ed481574e9a499ee8365d34bfa8cc6d8b32407a",
@@ -123,10 +121,6 @@
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8116f6be97d14ad162f4a260b80a40c36a22a22416aec0f8887579f7635c6028",
     "crates/node/src/execution_actions.rs": "83458b981a05fef574e0c74547b843979a46d875f44039b04aa047eee85f4799",
-    "programs/ethereum-beacon-header/Cargo.toml": "275050329d04cb18ba5b3884600e8ba3e97a70b0ee10ee5088847fa00387f304",
-    "programs/ethereum-beacon-header/Cargo.lock": "a811538bba8a9aa69afbafd3e1c8005fb7b540a3b65ee9300d5b1a864be3e9a1",
-    "programs/ethereum-beacon-header/src/lib.rs": "740745e65225e9140dd12c3abd4ee50e35837201c853226302ffaf40a9ec30a7",
-    "programs/ethereum-beacon-header/src/main.rs": "6e90e15699ac1b4dfc3d676fb7db538109e16905ffca35f0629cc48e15819779",
     "crates/bridge/src/ethereum_beacon.rs": "e0dc853b98aaec35c6765455ad696b0c1b43b0a7121a885db3da6e3b318c1cbb",
     "crates/execution/src/ethereum_beacon.rs": "c86f0bb5d1bfc3bd69fe6c5c6016ae0d369a6b080ec6ba4b6d4c7fc689f58843"
   },
@@ -663,177 +657,6 @@
       }
     },
     {
-      "name": "Ethereum mainnet pfETH ingress",
-      "status": "source changed after the committed build; must be rebuilt reproducibly before its route is used. Not active on devnet-2.",
-      "proof_system_id": "sp1-pfeth-ethereum-mainnet-ingress-v1",
-      "program_vkey": "0x000dd724902a8a24abde9f3fda01477e0d454ac506fbb6a0613fd4486ad4953c",
-      "public_values_schema": "postfiat.pfeth.ethereum_ingress_public_values.v1",
-      "encoding": "serde CBOR of EthIngressPublicValuesV1 in declared field order",
-      "public_values": [
-        {
-          "index": 0,
-          "name": "schema",
-          "binding": "the pfETH guest emits the pfETH schema (lib.rs:118); the shared host decoders accept the pfUSDC or pfETH schema (crates/types/src/pfusdc_tier4_types.rs:97-101, crates/types/src/b23_ingress_legacy.rs:103-105; assumption A4)"
-        },
-        {
-          "index": 1,
-          "name": "route_id",
-          "binding": "guest and host require ethereum-mainnet-weth-v1"
-        },
-        {
-          "index": 2,
-          "name": "source_chain_id",
-          "binding": "guest and route profile require Ethereum chain 1"
-        },
-        {
-          "index": 3,
-          "name": "prior_finalized_beacon_root",
-          "binding": "Helios bootstrap state before the proved advance"
-        },
-        {
-          "index": 4,
-          "name": "prior_finalized_slot",
-          "binding": "slot of the authenticated prior root"
-        },
-        {
-          "index": 5,
-          "name": "finalized_beacon_root",
-          "binding": "root after verified sync-committee updates"
-        },
-        {
-          "index": 6,
-          "name": "finalized_slot",
-          "binding": "must canonically advance the prior slot"
-        },
-        {
-          "index": 7,
-          "name": "finalized_execution_block_hash",
-          "binding": "execution payload authenticated by the finalized beacon header"
-        },
-        {
-          "index": 8,
-          "name": "finalized_execution_block_number",
-          "binding": "height of the authenticated execution payload"
-        },
-        {
-          "index": 9,
-          "name": "execution_state_root",
-          "binding": "root used for both account and storage proofs"
-        },
-        {
-          "index": 10,
-          "name": "vault_address",
-          "binding": "must equal the route-policy vault"
-        },
-        {
-          "index": 11,
-          "name": "vault_runtime_code_hash",
-          "binding": "authenticated vault account code hash, compared with the witness policy (lib.rs:191-197, 422); not compared with the governed profile's expected runtime hash (assumption A1)"
-        },
-        {
-          "index": 12,
-          "name": "token_address",
-          "binding": "must equal canonical Ethereum WETH9"
-        },
-        {
-          "index": 13,
-          "name": "token_runtime_code_hash",
-          "binding": "authenticated WETH9 account code hash, compared with the witness policy (lib.rs:198-204, 422), which the guest requires to equal its WETH9 runtime code hash constant (lib.rs:434-441); not compared with a governed profile hash. A1 applies to the vault hash only"
-        },
-        {
-          "index": 14,
-          "name": "depositor",
-          "binding": "reproduced from the deposit record packed slot"
-        },
-        {
-          "index": 15,
-          "name": "pftl_recipient",
-          "binding": "host credits this exact PFTL account"
-        },
-        {
-          "index": 16,
-          "name": "pftl_recipient_hash",
-          "binding": "reproduced from the deposit record and recipient text"
-        },
-        {
-          "index": 17,
-          "name": "amount_atoms",
-          "binding": "nonzero u64 nine-decimal pfETH amount reproduced from vault state"
-        },
-        {
-          "index": 18,
-          "name": "nonce",
-          "binding": "reproduced from the deposit record"
-        },
-        {
-          "index": 19,
-          "name": "route_binding",
-          "binding": "nonzero deposit binding checked against the active route profile"
-        },
-        {
-          "index": 20,
-          "name": "deposit_id",
-          "binding": "guest recomputes the canonical deposit identifier"
-        },
-        {
-          "index": 21,
-          "name": "evidence_root",
-          "binding": "guest recomputes the complete deposit evidence root"
-        },
-        {
-          "index": 22,
-          "name": "manifest_hash",
-          "binding": "guest requires nonzero (lib.rs:164) and copies the witness value (lib.rs:304); the host compares it with the profile valuation_policy_hash (crates/execution/src/nav_vault_asset_execution.rs:8038). The preimage (route domain, vault, WETH9, vault creation bytecode hash) is built by the capture tool and not recomputed (assumption A3)"
-        },
-        {
-          "index": 23,
-          "name": "deposit_nullifier",
-          "binding": "guest derives a route-separated replay nullifier"
-        },
-        {
-          "index": 24,
-          "name": "total_obligations_atoms",
-          "binding": "proved vault slot zero in nine-decimal pfETH atoms"
-        },
-        {
-          "index": 25,
-          "name": "vault_token_balance_atoms",
-          "binding": "proved WETH9 balanceOf(vault) slot: the guest requires the witness key to equal mapping slot 3 of the policy vault (lib.rs:228, 441); floor-divided by 10^9 (lib.rs:307); the backing check uses the unfloored wei balance (lib.rs:253). A2 does not apply"
-        }
-      ],
-      "private_witnesses": [
-        "bounded Helios bootstrap, sync-committee updates and finality update",
-        "vault account proof plus five storage-slot proofs",
-        "WETH9 account proof plus balanceOf(vault) slot-3 proof"
-      ],
-      "proof_binding": "The guest verifies Ethereum mainnet finality, the vault code hash against the witness policy, the WETH9 address, code hash and balanceOf(vault) key against guest constants, the deposit-record storage keys, the persisted deposit record and WETH backing, then commits the CBOR public values. The governed route pins the program vkey and policy hash.",
-      "binding_note": "lib.rs is programs/pfusdc-eth-mainnet-ingress/src/lib.rs at the pinned hash; the committed ELF was built from its da00621ff version, which has the same checks at earlier lines.",
-      "assumptions": [
-        "A1: the proved vault runtime code hash is compared with the witness policy only (programs/pfusdc-eth-mainnet-ingress/src/lib.rs:191-197, 422); neither the guest nor the Ethereum host matcher (crates/execution/src/nav_vault_asset_execution.rs:8036-8052) compares it with the governed profile's expected runtime hash. The WETH9 code hash is fixed by a guest constant (lib.rs:434-441).",
-        "A2: does not apply. The guest requires the WETH9 balance key to equal balanceOf(vault) mapping slot 3 of the policy vault (programs/pfusdc-eth-mainnet-ingress/src/lib.rs:228, 441), so the witness cannot select another slot.",
-        "A3: the manifest preimage is built by the capture tool (tools/eth-l1-mainnet-fast-lane-p0/src/main.rs:713-726); the guest checks the manifest hash is nonzero and copies it (programs/pfusdc-eth-mainnet-ingress/src/lib.rs:164, 304), and the host compares only that hash with valuation_policy_hash (crates/execution/src/nav_vault_asset_execution.rs:8038). The preimage excludes the vault runtime code hash.",
-        "A4: the shared host decoders accept the pfUSDC or pfETH schema (crates/types/src/pfusdc_tier4_types.rs:97-101, crates/types/src/b23_ingress_legacy.rs:103-105); the route is told apart by route_id (crates/execution/src/nav_vault_asset_execution.rs:8037) and the active profile, not by the schema check."
-      ],
-      "host_only_checks": [
-        "active route profile, route epoch and route binding",
-        "proof and public-value byte bounds",
-        "asset identity and exact source chain/token tuple",
-        "deposit-nullifier uniqueness and deterministic ledger credit"
-      ],
-      "build_state": {
-        "state": "source_changed_after_committed_build",
-        "note": "source changed after the committed build; must be rebuilt reproducibly before its route is used",
-        "committed_elf": "programs/pfeth-eth-mainnet-ingress/elf/pfeth-eth-mainnet-ingress-program",
-        "committed_elf_sha256": "d49f826e9d8850e3d4762e475a2c7841b82b30dd79a78bde2d7cd449ea9b12aa",
-        "built_from_source_sha256": {
-          "programs/pfusdc-eth-mainnet-ingress/src/lib.rs": "7d1baeb587f0d96c14596718fe2560bfc4c790c19f1a89c9acff5474b3157b91"
-        },
-        "program_vkey_status": "pinned key of the committed ELF; it does not prove the current 29-field library",
-        "prover_tool": "refuses pfETH proving until the guest is rebuilt and verified",
-        "devnet2_route": "not active: docs/status/chain-state-current.md (reviewed 2026-11-12) records no pfETH or WETH route"
-      }
-    },
-    {
       "name": "Ethereum mainnet pfUSDC ingress",
       "status": "live route on devnet-2; committed ELF and key verified with SP1 6.3.1 setup on 2026-11-13, not rebuilt",
       "proof_system_id": "sp1-pfusdc-ethereum-mainnet-ingress-v1",
@@ -1333,8 +1156,8 @@
       "name": "PFT lane export egress",
       "status": "Committed guest identity comes from two matching builds of the withdrawal source that selects the vote format from the authenticated genesis. No proof or verifier with that identity is recorded here.",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x007b5c4fca9340584e035df7c1d95874a66ae0d34d05aa9212581a50de24a33e",
-      "elf_sha256": "76c834f0a635a888355fa190f467a56975c6d882793f9eef48a25150a2dfb90e",
+      "program_vkey": "0x0086c01de6fd885a81c611013401036453bac804332d74b38802d43ee5718caa",
+      "elf_sha256": "50954801e60d1951653ffc33a762a4b32e40a587e287974a9c8a9fa04d2d8a50",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1631,74 +1454,6 @@
       "proof_system_id": "postfiat.debug-proof.v1",
       "reachability": "used by bench_harness and the legacy privacy crate; live legacy Mint/Spend creation and admission are disabled, so it is not a supported production privacy proof",
       "residual_gate": "remove from a production binary profile or keep compile-time unreachable from every live mutation endpoint"
-    },
-    {
-      "name": "Ethereum mainnet Beacon header updater",
-      "status": "Standalone guest and verifier. No release key, proof or route activation recorded.",
-      "proof_system_id": "sp1-ethereum-mainnet-beacon-v1",
-      "program": "programs/ethereum-beacon-header",
-      "sources": [
-        "programs/ethereum-beacon-header/Cargo.toml",
-        "programs/ethereum-beacon-header/Cargo.lock",
-        "programs/ethereum-beacon-header/src/lib.rs",
-        "programs/ethereum-beacon-header/src/main.rs",
-        "crates/bridge/src/ethereum_beacon.rs",
-        "crates/execution/src/ethereum_beacon.rs"
-      ],
-      "domain": "postfiat.ethereum.mainnet.beacon.v1",
-      "encoding": "ASCII domain followed by fixed-width fields in order. Integers are big-endian.",
-      "public_values": [
-        {
-          "name": "prior_slot",
-          "bytes": 8,
-          "binding": "Current anchor slot"
-        },
-        {
-          "name": "prior_beacon_root",
-          "bytes": 32,
-          "binding": "Current finalized Beacon header"
-        },
-        {
-          "name": "prior_sync_committee_root",
-          "bytes": 32,
-          "binding": "Current authenticated sync committee"
-        },
-        {
-          "name": "slot",
-          "bytes": 8,
-          "binding": "Strictly newer finalized slot"
-        },
-        {
-          "name": "beacon_root",
-          "bytes": 32,
-          "binding": "New finalized Beacon header"
-        },
-        {
-          "name": "sync_committee_root",
-          "bytes": 32,
-          "binding": "Committee after the verified transition"
-        },
-        {
-          "name": "block_number",
-          "bytes": 8,
-          "binding": "Strictly newer execution block"
-        },
-        {
-          "name": "state_root",
-          "bytes": 32,
-          "binding": "Execution account trie root"
-        },
-        {
-          "name": "receipts_root",
-          "bytes": 32,
-          "binding": "Execution receipt trie root"
-        },
-        {
-          "name": "parent_hash",
-          "bytes": 32,
-          "binding": "Authenticated link to preceding execution headers"
-        }
-      ]
     }
   ],
   "verdict": {

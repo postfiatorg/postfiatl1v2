@@ -84,11 +84,11 @@ Conservation target: `issued == Σcounted − Σredeemed`, exact to the 6-decima
 | Ingress anchor | `PfUsdcIngressAnchorV1.sol` | same | redeploy |
 | Egress verifier | `PFTLFinalityVerifierV1.sol` + SP1 Groth16 verifier | same contracts on Arc | redeploy; precompile conformance gated |
 | Egress guest | `programs/pfusdc-egress` (PFTL finality, ML-DSA in-circuit) | unchanged | none; egress proves PFTL, not the vault chain |
-| Ingress guest | `programs/pfusdc-eth-ingress` | new `programs/pfusdc-arc-ingress` | new program, new pinned vkey |
+| Ingress guest | [`programs/pfusdc-eth-ingress`](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfusdc-eth-ingress) | new [`programs/pfusdc-arc-ingress`](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfusdc-arc-ingress) | new program, new pinned vkey |
 | PFTL-side verifier | bounded Groth16 admission (`nav_sp1_verifier.rs`) | unchanged; new route registers the Arc vkey | config + route activation |
 | Prover tooling | `tools/pfusdc-tier4-prover` | extended with Arc witness builder | additive |
 
-### A4. Ingress proof statement (`pfusdc-arc-ingress`)
+### A4. Ingress proof statement ([`pfusdc-arc-ingress`](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/programs/pfusdc-arc-ingress))
 
 Public inputs:
 

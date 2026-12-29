@@ -99,7 +99,6 @@ on:
       - "docs/specs/pq-private-payments-v4-pfsh04.md"
       - "docs/specs/transparent-transaction-envelope.md"
       - "formal/lean/**"
-      - "programs/ethereum-beacon-header/src/lib.rs"
       - "programs/pfusdc-eth-mainnet-ingress/tests/fixtures/mainnet-deposit.json"
       - "programs/pfusdc-sol-ingress/src/certificate.rs"
       - "programs/pfusdc-sol-ingress/src/handoff.rs"

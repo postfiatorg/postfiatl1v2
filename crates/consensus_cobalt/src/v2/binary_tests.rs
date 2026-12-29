@@ -971,41 +971,67 @@ fn cob_5_cob_8_restart_expanded_keys_hedged_signatures_and_verbatim_finish() {
 }
 
 #[test]
-fn cob_5_cob_8_restart_rejects_impossible_estimates_and_missing_step_5() {
+fn cob_5_cob_8_restart_accepts_missing_peers_and_checks_own_votes_and_coins() {
     let mut n = ready_engine();
     let before = n.stored_messages().to_vec();
     n.supply_coin(KEY, 0, true).unwrap();
     let d = n.stored_coins()[0].1;
+    let restore = |frames: &[Vec<u8>], coins: &[(BinaryRunKey, CoinDecision)]| {
+        BinaryEngine::from_stored_messages(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            frames,
+            n.stored_inputs(),
+            coins,
+        )
+    };
     let reject = |frames: &[Vec<u8>], coins: &[(BinaryRunKey, CoinDecision)]| {
         assert!(matches!(
-            BinaryEngine::from_stored_messages(
-                uniform(0),
-                &six().keys[0],
-                &six().public,
-                frames,
-                n.stored_inputs(),
-                coins,
-            ),
+            restore(frames, coins),
             Err(Error::InconsistentLog)
         ));
     };
-    // No next-round INIT to constrain est. Only zero was confirmed.
-    reject(&before, &[(KEY, CoinDecision { est: true, ..d })]);
-    // A matching coin with only zero confirmed would have stored FINISH.
-    reject(&before, &[(KEY, CoinDecision { coin: false, ..d })]);
-    reject(&before, &[(KEY, CoinDecision { round: 1, ..d })]);
+    // Peer INITs cannot tell us whether both bits were confirmed at step 6.
+    for matching in [
+        CoinDecision { est: true, ..d },
+        CoinDecision { coin: false, ..d },
+    ] {
+        let (restored, due) = restore(&before, &[(KEY, matching)]).unwrap();
+        assert_eq!(restored.run(KEY).unwrap().decisions(), &[matching]);
+        assert_eq!(codes(&due), [10]);
+    }
+    reject(
+        &before,
+        &[(
+            KEY,
+            CoinDecision {
+                est: true,
+                coin: false,
+                ..d
+            },
+        )],
+    );
+    for round in [1, u32::MAX] {
+        reject(&before, &[(KEY, CoinDecision { round, ..d })]);
+    }
     reject(&before, &[(KEY, d), (KEY, d)]);
     reject(&before, &[(KEY, d), (KEY, CoinDecision { round: 2, ..d })]);
-    let mut wrong_init = before.clone();
-    wrong_init.push(signed(
-        0,
-        KEY,
-        Init {
+    for extra in [
+        vec![Init {
             round: 1,
             bit: true,
-        },
-    ));
-    reject(&wrong_init, n.stored_coins());
+        }],
+        vec![Init {
+            round: 2,
+            bit: false,
+        }],
+        vec![Finish { bit: true }, Finish { bit: false }],
+    ] {
+        let mut bad = before.clone();
+        bad.extend(extra.into_iter().map(|m| signed(0, KEY, m)));
+        reject(&bad, n.stored_coins());
+    }
     for i in [0, 1] {
         let mut missing = before.clone();
         missing.retain(|frame| {
@@ -1015,9 +1041,35 @@ fn cob_5_cob_8_restart_rejects_impossible_estimates_and_missing_step_5() {
         if i == 0 {
             // Five peer CONF votes still cannot replace our own.
             missing.push(signed(5, KEY, votes(0, false)[2]));
+            reject(&missing, n.stored_coins());
+        } else {
+            let (restored, due) = restore(&missing, n.stored_coins()).unwrap();
+            assert_eq!(restored.run(KEY).unwrap().decisions(), &[d]);
+            assert_eq!(codes(&due), [10]);
         }
-        reject(&missing, n.stored_coins());
     }
+}
+
+#[test]
+fn cob_5_binary_restart_finish_relay_precedes_next_round_entry() {
+    let ids = &six().ids;
+    let d = CoinDecision {
+        round: 0,
+        coin: false,
+        est: true,
+    };
+    let mut mail: Vec<_> = votes(0, true).map(|m| (ids[0], m)).into();
+    mail.extend(ids[1..=4].iter().map(|&id| (id, Finish { bit: true })));
+    let restore = |mail: &[_]| BinaryRun::from_stored_messages(uniform(0), mail, Some(true), &[d]);
+    let (run, due) = restore(&mail).unwrap();
+    assert_eq!(due, [Finish { bit: true }]);
+    assert_eq!(run.output(), Some(true));
+    assert_eq!(run.current_round(), Some(0));
+    mail.push((ids[0], due[0]));
+    assert_eq!(restore(&mail).unwrap(), (run, vec![]));
+    // Even a complete proof cannot excuse an own CONF without its AUX.
+    mail.push((ids[0], votes(1, true)[2]));
+    assert_eq!(restore(&mail).err(), Some(Error::InconsistentLog));
 }
 
 #[test]
@@ -1276,16 +1328,33 @@ fn simulate(
                 let finished = node.output().map(|_| node.clone());
                 let step = deliver(node, from, msg);
                 if let Some(previous) = &finished {
-                    assert_eq!(step, Transition::default());
-                    assert_eq!(node, previous);
+                    let sender = six().ids[from];
+                    let matches = matches!(msg, Finish { bit } if Some(bit) == previous.output());
+                    let new_proof =
+                        matches && views[to].trusts(sender) && previous.finish(sender).is_none();
+                    assert_eq!(
+                        step,
+                        Transition {
+                            changed: new_proof,
+                            ..Transition::default()
+                        }
+                    );
+                    if new_proof {
+                        assert_eq!(node.finish(sender), previous.output());
+                        assert_eq!(node.output(), previous.output());
+                        assert_eq!(node.current_round(), previous.current_round());
+                        assert_eq!(node.decisions(), previous.decisions());
+                    } else {
+                        assert_eq!(node, previous);
+                    }
                 }
                 let sends = engine.map(|e| {
                     let count = e.stored_messages().len();
                     let sent = e.receive(bytes.as_deref().unwrap()).unwrap();
-                    if let Some(previous) = &finished {
+                    if finished.is_some() {
                         assert!(sent.is_empty());
-                        assert_eq!(e.stored_messages().len(), count);
-                        assert_eq!(e.run(KEY), Some(previous));
+                        assert_eq!(e.stored_messages().len(), count + usize::from(step.changed));
+                        assert_eq!(e.run(KEY), Some(&*node));
                     }
                     sent
                 });
@@ -1653,167 +1722,69 @@ fn cob_6_cob_8_recovery_evaluates_past_round_weak_init_after_coin() {
 }
 
 #[test]
-fn cob_5_cob_8_recovery_rejects_impossible_both_values_coin_and_unsupported_sends() {
-    let ids = &six().ids;
-    // Build a round 0 where values == {0, 1} and CONF quorum holds only for Both
-    // (no singleton CONF({0}) or CONF({1}) quorum). Then est MUST equal coin!
-    let mut stored = vec![
-        (
-            ids[0],
-            Init {
-                round: 0,
-                bit: true,
-            },
-        ),
-        (
-            ids[0],
-            Init {
-                round: 0,
-                bit: false,
-            },
-        ),
-        (
-            ids[0],
-            Aux {
-                round: 0,
-                bit: true,
-            },
-        ),
-        (
-            ids[0],
-            Conf {
-                round: 0,
-                set: BitSet::Both,
-            },
-        ),
-    ];
-    for &id in &ids[1..=4] {
-        stored.push((
-            id,
-            Init {
-                round: 0,
-                bit: true,
-            },
-        ));
-        stored.push((
-            id,
-            Init {
-                round: 0,
-                bit: false,
-            },
-        ));
-        stored.push((
-            id,
-            Aux {
-                round: 0,
-                bit: true,
-            },
-        ));
-        stored.push((
-            id,
-            Conf {
-                round: 0,
-                set: BitSet::Both,
-            },
-        ));
+fn cob_5_cob_8_recovery_checks_own_init_aux_conf_without_peer_mail() {
+    let me = six().ids[0];
+    let [init, aux, conf] = votes(0, true);
+    let [other, opposite_aux, opposite_conf] = votes(0, false);
+    let both = Conf {
+        round: 0,
+        set: BitSet::Both,
+    };
+    let restore = |votes: &[BinaryMessage], coins: &[CoinDecision]| {
+        let mail: Vec<_> = votes.iter().map(|&m| (me, m)).collect();
+        BinaryRun::from_stored_messages(uniform(0), &mail, Some(true), coins)
+    };
+    for votes in [
+        vec![other],
+        vec![init, conf],
+        vec![init, aux, opposite_conf],
+        vec![init, aux, opposite_aux],
+        vec![init, aux, conf, both],
+        vec![Init {
+            round: u32::MAX,
+            bit: true,
+        }],
+    ] {
+        assert_eq!(restore(&votes, &[]).err(), Some(Error::InconsistentLog));
     }
-    // Valid: est == coin (false == false) with values == {0, 1}.
-    let ok_coin = [CoinDecision {
+    let own = [init, other, aux, both];
+    let d = CoinDecision {
         round: 0,
         coin: false,
         est: false,
-    }];
-    assert!(BinaryRun::from_stored_messages(uniform(0), &stored, Some(true), &ok_coin).is_ok());
-    // Invalid: est != coin (true != false) without any singleton CONF({1}) quorum!
-    let bad_coin = [CoinDecision {
-        round: 0,
-        coin: false,
-        est: true,
-    }];
+    };
+    let (run, due) = restore(&own, &[d]).unwrap();
+    assert_eq!(run.values(0), None);
+    assert_eq!(run.decisions(), &[d]);
     assert_eq!(
-        BinaryRun::from_stored_messages(uniform(0), &stored, Some(true), &bad_coin).err(),
+        due,
+        [Init {
+            round: 1,
+            bit: false
+        }]
+    );
+    // Our CONF(Both) rules out a singleton at step 6.
+    assert_eq!(
+        restore(&own, &[CoinDecision { est: true, ..d }]).err(),
+        Some(Error::InconsistentLog)
+    );
+    assert_eq!(
+        BinaryRun::from_stored_messages(uniform(0), &[], None, &[d]).err(),
         Some(Error::InconsistentLog)
     );
 
-    // Unsupported own sends in validate_sends must also be rejected.
-    // 1. Own Init(0, false) when input was true and < t+1 peers sent Init(0, false).
-    assert_eq!(
-        BinaryRun::from_stored_messages(
-            uniform(0),
-            &[(
-                ids[0],
-                Init {
-                    round: 0,
-                    bit: false
-                }
-            )],
-            Some(true),
-            &[],
-        )
-        .err(),
-        Some(Error::InconsistentLog)
-    );
-    // 2. Own Aux(0, true) without strong support for Init(0, true).
-    assert_eq!(
-        BinaryRun::from_stored_messages(
-            uniform(0),
-            &[
-                (
-                    ids[0],
-                    Init {
-                        round: 0,
-                        bit: true
-                    }
-                ),
-                (
-                    ids[0],
-                    Aux {
-                        round: 0,
-                        bit: true
-                    }
-                ),
-            ],
-            Some(true),
-            &[],
-        )
-        .err(),
-        Some(Error::InconsistentLog)
-    );
-    // 3. Own Conf(0, One) without q matching Aux votes.
-    let mut no_aux = vec![
-        (
-            ids[0],
-            Init {
-                round: 0,
-                bit: true,
-            },
-        ),
-        (
-            ids[0],
-            Aux {
-                round: 0,
-                bit: true,
-            },
-        ),
-        (
-            ids[0],
-            Conf {
-                round: 0,
-                set: BitSet::One,
-            },
-        ),
-    ];
-    for &id in &ids[1..=4] {
-        no_aux.push((
-            id,
-            Init {
-                round: 0,
-                bit: true,
-            },
-        ));
+    // Missing INITs for our AUX bit may return after the other bit is confirmed.
+    let (mut run, due) = restore(&[init, other, aux], &[]).unwrap();
+    assert!(due.is_empty());
+    for &peer in &six().ids[1..=5] {
+        for vote in [other, opposite_aux] {
+            assert!(run.receive(peer, vote).unwrap().sent.is_empty());
+        }
     }
-    assert_eq!(
-        BinaryRun::from_stored_messages(uniform(0), &no_aux, Some(true), &[]).err(),
-        Some(Error::InconsistentLog)
-    );
+    assert_eq!(run.values(0), Some(BitSet::Zero));
+    let sent: Vec<_> = six().ids[1..=4]
+        .iter()
+        .flat_map(|&peer| run.receive(peer, init).unwrap().sent)
+        .collect();
+    assert_eq!(sent, [both]);
 }

@@ -971,7 +971,7 @@ End-to-end sequence:
    withdrawal verifier, the PFTL numeric chain id, the 48-byte vault bridge
    asset id, vault `challenge_delay`, and vault `execution_window`.
 
-The Foundry deployment harness is:
+The following commands describe the [archived deployment harness](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/crates/ethereum-contracts/script). EVM bridge support ended on 28 December 2026.
 
 ```bash
 cd crates/ethereum-contracts

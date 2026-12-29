@@ -11,6 +11,9 @@
 > issuer value, not new Ethereum backing and not tolerance; pre-Ethereum
 > supply must eventually be reconciled to the Ethereum domain or redeemed out.
 > New Ethereum claims never use a legacy-domain fallback.
+>
+> For the historical Arbitrum contract revision, see the
+> [vault records](https://github.com/postfiatorg/postfiatl1v2/blob/main/deployments/README.md#legacy-evm-vaults-and-a651).
 
 ## Before voting on the vault bridge proof lock
 

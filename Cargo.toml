@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "crates/arc-conformance",
     "crates/bench_harness",
     "crates/bridge",
     "crates/cobalt_adversarial_oracle",
@@ -32,7 +31,6 @@ members = [
     "crates/storage",
     "crates/types",
     "crates/wallet_wasm",
-    "tools/pftl-ingress-groth16-verify",
 ]
 exclude = [
     "tools/pft-binius-shielded-pq/rust-prover",

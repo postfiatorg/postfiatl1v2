@@ -53,7 +53,7 @@ handoff with its capture time.
   `f2f0988`). The only PR-introduced failure was the clippy lint, now fixed. The
   pre-existing failures are: A666 `regression-manifest.json` missing under
   `docs/evidence/a666-public-reserve-product-20260803/regressions/`; hygiene scan flags a
-  global-IP runtime default in `scripts/pfusdc-eth-mainnet-epoch6-audit.py:185`; python-sdk
+  global-IP runtime default in [`scripts/pfusdc-eth-mainnet-epoch6-audit.py:185`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/scripts/pfusdc-eth-mainnet-epoch6-audit.py#L185); python-sdk
   primary-market row assertions; wallet static build. None were touched.
 - Docs: `d8ff6f13` on `main` adds *YOLO Options Reserve Profile* and *YOLO Target Receipt
   v1* to the mkdocs nav, a "YOLO target receipts" row to the front-door table in
@@ -164,7 +164,7 @@ handoff with its capture time.
   `handoff/navcoin-local-20260907` ([PR #8](https://github.com/postfiatorg/StakeHub/pull/8),
   targets `master`). Keep the two repos as siblings named `postfiatl1v2` and `StakeHub`;
   the StakeHub native inspector has a relative Cargo dependency on L1.
-- What #39 carries: pfETH Ethereum ingress program, `WETHBridgeVaultL1.sol` and package
+- What #39 carries: pfETH Ethereum ingress program, [`WETHBridgeVaultL1.sol`](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/crates/ethereum-contracts/src/WETHBridgeVaultL1.sol) and package
   scripts; exact historical pfETH reserve-replay repair; the transactional RPC-status cache
   fix (deployed 09-06); signed A666 source-series custody (`pftl_source_settlement.rs`,
   deployed 09-07); public regression fixtures; deployment evidence under

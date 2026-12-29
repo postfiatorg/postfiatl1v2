@@ -167,3 +167,134 @@ impl TrustGraph {
             })
     }
 }
+
+/// COB-4 (4). Capacity of one shared subset, independent of observations
+/// about which members are currently honest or working.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SharedSubsetImpact {
+    pub subset: EssentialSubset,
+    pub liar_limit: usize,
+    pub fail_limit: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ViewLinkImpact {
+    pub peer: ValidatorId,
+    pub status: ViewStatus,
+    pub old_shared: Vec<SharedSubsetImpact>,
+    pub new_shared: Vec<SharedSubsetImpact>,
+    pub old_linked: bool,
+    pub new_linked: bool,
+    pub old_fully_linked: bool,
+    pub new_fully_linked: bool,
+    pub link_lost: bool,
+    pub full_link_lost: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ViewStatus {
+    Known,
+    Unknown,
+}
+
+fn shared(view: &TrustView, peer: Option<&TrustView>) -> Vec<SharedSubsetImpact> {
+    // Preserve the order of the owner's signed view.
+    view.subsets()
+        .iter()
+        .filter(|s| peer.is_some_and(|p| p.subsets().contains(s)))
+        .map(|s| SharedSubsetImpact {
+            subset: s.clone(),
+            liar_limit: s.t(),
+            fail_limit: s.members().len() - s.q(),
+        })
+        .collect()
+}
+
+/// Follow the union of both trusted lists through the supplied views. A
+/// reachable ID with no published view stays visible as an unknown leaf.
+/// As in TrustGraph, the owner is reachable only if a list names it.
+pub fn view_change_report(
+    current: &TrustView,
+    proposed: &TrustView,
+    reachable_views: &[TrustView],
+) -> Result<Vec<ViewLinkImpact>, Error> {
+    if current.owner != proposed.owner || current.chain != proposed.chain {
+        return Err(Error::InvalidView);
+    }
+    let mut views = BTreeMap::new();
+    for v in reachable_views {
+        if v.chain != current.chain || views.insert(v.owner, v).is_some() {
+            return Err(Error::InvalidView);
+        }
+    }
+    let mut pending = &current.trusted_list() | &proposed.trusted_list();
+    let mut reached = Validators::new();
+    let mut report = Vec::new();
+    while let Some(peer) = pending.pop_first() {
+        if !reached.insert(peer) {
+            continue;
+        }
+        let other = views.get(&peer).copied();
+        let own = peer == current.owner;
+        if let Some(view) = other.filter(|_| !own) {
+            pending.extend(view.trusted_list());
+        }
+        let old_shared = shared(current, if own { Some(current) } else { other });
+        let new_shared = shared(proposed, if own { Some(proposed) } else { other });
+        let old_linked = !old_shared.is_empty();
+        let new_linked = !new_shared.is_empty();
+        let full = |s: &SharedSubsetImpact| s.liar_limit <= s.fail_limit;
+        let old_fully_linked = old_shared.iter().any(full);
+        let new_fully_linked = new_shared.iter().any(full);
+        report.push(ViewLinkImpact {
+            peer,
+            status: if own || other.is_some() {
+                ViewStatus::Known
+            } else {
+                ViewStatus::Unknown
+            },
+            old_shared,
+            new_shared,
+            old_linked,
+            new_linked,
+            old_fully_linked,
+            new_fully_linked,
+            full_link_lost: old_fully_linked && !new_fully_linked,
+            link_lost: old_linked && !new_linked,
+        });
+    }
+    report.sort_by_key(|p| {
+        let priority = if p.link_lost {
+            0
+        } else if p.full_link_lost {
+            1
+        } else if p.status == ViewStatus::Unknown
+            || p.old_shared.iter().any(|s| !p.new_shared.contains(s))
+        {
+            2
+        } else {
+            3
+        };
+        (priority, p.peer)
+    });
+    Ok(report)
+}
+
+/// The COB-4 overlap bound applies only for fixed n and t with q = n - t.
+pub fn safe_replacement_bound(s: &EssentialSubset) -> Option<usize> {
+    let n = s.members().len();
+    (s.q() == n - s.t()).then(|| n - 3 * s.t() - 1)
+}
+
+pub fn within_replacement_bound(old: &EssentialSubset, new: &EssentialSubset) -> bool {
+    old.members().len() == new.members().len()
+        && old.t() == new.t()
+        && old.q() == new.q()
+        && safe_replacement_bound(old).is_some_and(|limit| {
+            old.members()
+                .iter()
+                .filter(|id| new.members().binary_search(id).is_err())
+                .count()
+                <= limit
+        })
+}
