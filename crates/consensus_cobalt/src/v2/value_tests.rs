@@ -333,11 +333,14 @@ fn cob_20_engine_skips_staging_for_ignored_inputs() {
         .unwrap()
         .is_empty());
     assert!(node.add_valid_value(SLOT, b).unwrap().is_empty());
-    assert!(node
-        .supply_binary_coin(SLOT, 0, 0, true)
-        .unwrap()
-        .is_empty());
-    assert!(node.supply_value_coin(SLOT, 0, [1; 48]).unwrap().is_empty());
+    assert_eq!(
+        node.supply_binary_coin(SLOT, 0, 0, true),
+        Err(Error::UnexpectedCoin)
+    );
+    assert_eq!(
+        node.supply_value_coin(SLOT, 0, [1; 48]),
+        Err(Error::UnexpectedCoin)
+    );
     assert_eq!(node.staged_clones, before);
 }
 
@@ -359,7 +362,7 @@ fn cob_5_floods_restart_fits_after_lost_mail() {
     assert_eq!(read(0, &last[0].frame).body, cont(0, &[a, b, c]));
 
     // Lose the COB-14 delivery of c. The larger signed CONT is loaded
-    // before the smaller one. No separate last-send record is supplied.
+    // before the smaller one. Own CONT restores c into round-0 `values`.
     let mut frames = before.stored_messages().to_vec();
     frames.reverse();
     for i in 1..=4 {
@@ -381,11 +384,12 @@ fn cob_5_floods_restart_fits_after_lost_mail() {
         node.run(SLOT).unwrap().last_cont_sent(0),
         Some([a, b, c].as_slice())
     );
-    assert!(node.add_valid_value(SLOT, d).unwrap().is_empty());
-    assert!(node.awaiting_value_coins(SLOT).is_empty());
-    let sent = node.add_valid_value(SLOT, c).unwrap();
+    assert_eq!(node.run(SLOT).unwrap().values(0), Some(&[a, b, c].into()));
+    assert_eq!(node.awaiting_value_coins(SLOT), [0]);
+    let sent = node.add_valid_value(SLOT, d).unwrap();
     assert_eq!(codes(&sent), [9]);
     assert_eq!(read(0, &sent[0].frame).body, cont(0, &[a, b, c, d]));
+    assert!(node.add_valid_value(SLOT, c).unwrap().is_empty());
     assert_eq!(node.awaiting_value_coins(SLOT), [0]);
 }
 
@@ -439,7 +443,7 @@ fn cob_5_step_2_never_finishes_a_singleton_after_sending_cont() {
         .unwrap();
         assert!(due.is_empty(), "no singleton FINISH or smaller CONT");
         let run = restarted.run(SLOT).unwrap();
-        assert_eq!(run.values(round), Some(&[a].into()));
+        assert_eq!(run.values(round), Some(&[a, b].into()));
         assert_eq!(run.last_cont_sent(round), Some([a, b].as_slice()));
         for i in 1..=4 {
             for body in [answer(round, false), cont(round, &[a, b])] {
@@ -447,7 +451,7 @@ fn cob_5_step_2_never_finishes_a_singleton_after_sending_cont() {
                 assert!(codes(&out).iter().all(|&code| code == 12));
             }
         }
-        assert!(restarted.awaiting_value_coins(SLOT).is_empty());
+        assert_eq!(restarted.awaiting_value_coins(SLOT), [round]);
         let out = match missing {
             None => restarted.add_valid_value(SLOT, b),
             Some(f) => restarted.receive(&f),
@@ -455,15 +459,96 @@ fn cob_5_step_2_never_finishes_a_singleton_after_sending_cont() {
         .unwrap();
         assert!(out.is_empty());
         assert_eq!(restarted.awaiting_value_coins(SLOT), [round]);
+    }
+}
+
+#[test]
+fn cob_5_step_2_never_finishes_after_own_elect_in_round_0_and_1() {
+    let [a, b] = [val(0), val(1)];
+    for round in [0, 1] {
+        let mut node = engine(0);
+        if round == 0 {
+            assert_eq!(
+                codes(&node.add_valid_value(SLOT, b).unwrap()),
+                [7] // ValueElect(0, b)
+            );
+        } else {
+            node.add_valid_value(SLOT, a).unwrap();
+            node.add_valid_value(SLOT, b).unwrap();
+            for i in 1..=4 {
+                node.receive(&frame(i, SLOT, ValueInit { round, value: b }))
+                    .unwrap();
+            }
+            assert_eq!(node.run(SLOT).unwrap().last_cont_sent(round), None);
+        }
+
+        // Keep ONLY own signed frames (no peer messages on disk).
+        // In round 0 also drop stored valid values; in round 1 keep {a, b}.
+        let own_frames: Vec<_> = node
+            .stored_messages()
+            .iter()
+            .filter(|f| ParsedFrame::parse(f, &|_| false).unwrap().message.sender == six().ids[0])
+            .cloned()
+            .collect();
+        let valid = if round == 0 {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(SLOT, [a, b].into())])
+        };
+        let (mut restarted, due) = ValueEngine::from_stored_messages(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            &own_frames,
+            &valid,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(due.is_empty());
         assert_eq!(
-            codes(&restarted.supply_value_coin(SLOT, round, [7; 48]).unwrap()),
-            [6]
+            restarted.run(SLOT).unwrap().values(round),
+            Some(&[b].into())
+        );
+        assert_eq!(restarted.run(SLOT).unwrap().last_cont_sent(round), None);
+
+        // Now `a` arrives first and 5 peers elect `a`. Because `values`
+        // started with `{b}` from own ELECT(b, round), step 2 sees `{a, b}`
+        // and sends CONT([a, b], round) + BinaryInit(0, false), NEVER FINISH(a, round).
+        let mut sent = Vec::new();
+        if round == 0 {
+            sent.extend(restarted.add_valid_value(SLOT, a).unwrap());
+        } else {
+            for i in 1..=5 {
+                sent.extend(
+                    restarted
+                        .receive(&frame(i, SLOT, ValueInit { round, value: a }))
+                        .unwrap(),
+                );
+            }
+        }
+        for i in 1..=5 {
+            sent.extend(
+                restarted
+                    .receive(&frame(i, SLOT, ValueElect { round, value: a }))
+                    .unwrap(),
+            );
+        }
+        assert!(
+            !codes(&sent).contains(&8),
+            "must never emit step-2 ValueFinish(a, {round}) contradicting own ELECT(b, {round})"
+        );
+        assert!(codes(&sent).contains(&9));
+        assert!(codes(&sent).contains(&10));
+        assert_eq!(
+            restarted.run(SLOT).unwrap().last_cont_sent(round),
+            Some([a, b].as_slice())
         );
     }
 }
 
 #[test]
-fn cob_5_step_3_waits_for_the_last_own_cont_before_input_zero() {
+fn cob_5_step_3_restores_own_cont_values_before_input_zero() {
     let [a, b, c] = [val(0), val(1), val(2)];
     let mail = [
         (six().ids[0], ValueElect { round: 0, value: a }),
@@ -472,10 +557,9 @@ fn cob_5_step_3_waits_for_the_last_own_cont_before_input_zero() {
     ];
     let (mut run, due) =
         ValueRun::from_stored_messages(uniform(0), &mail, &[a, c], &[], &[]).unwrap();
-    assert!(due.is_empty());
-    assert_eq!(run.question(0).unwrap().current_round(), None);
+    assert_eq!(run.values(0), Some(&[a, b, c].into()));
     assert_eq!(
-        run.add_valid_value(b).unwrap().sent,
+        due,
         [
             cont(0, &[a, b, c]),
             BinaryMessage::Init {
@@ -485,6 +569,8 @@ fn cob_5_step_3_waits_for_the_last_own_cont_before_input_zero() {
             .into_body(0),
         ]
     );
+    assert_eq!(run.question(0).unwrap().current_round(), Some(0));
+    assert!(run.add_valid_value(b).unwrap().sent.is_empty());
 }
 
 #[test]
@@ -1575,8 +1661,15 @@ fn cob_5_value_coin_needs_own_minimum_but_no_retained_validity_or_peer_votes() {
         coin,
         est,
     };
+    let no = BinaryMessage::Init {
+        round: 0,
+        bit: false,
+    }
+    .into_body(0);
     let mail = [
+        (six().ids[0], ValueElect { round: 0, value: a }),
         (six().ids[0], cont(0, &[a, b])),
+        (six().ids[0], no.clone()),
         (
             six().ids[0],
             ValueInit {
@@ -1589,12 +1682,32 @@ fn cob_5_value_coin_needs_own_minimum_but_no_retained_validity_or_peer_votes() {
     let (run, due) = restore(&mail, d).unwrap();
     assert!(due.is_empty());
     assert_eq!(run.decision(0), Some(&d));
-    assert!(run.valid_values().is_empty());
-    assert_eq!(restore(&mail[1..], d).err(), Some(Error::InconsistentLog));
+    assert_eq!(run.valid_values(), &[a, b].into());
+    assert_eq!(restore(&mail[3..], d).err(), Some(Error::InconsistentLog));
     assert_eq!(
         restore(&mail, ValueCoinDecision { est: other, ..d }).err(),
         Some(Error::InconsistentLog)
     );
+    // Own ELECT not contained in own CONT is an inconsistent own log.
+    let bad_elect = [
+        (
+            six().ids[0],
+            ValueElect {
+                round: 0,
+                value: val(9),
+            },
+        ),
+        (six().ids[0], cont(0, &[a, b])),
+        (six().ids[0], no),
+        (
+            six().ids[0],
+            ValueInit {
+                round: 1,
+                value: est,
+            },
+        ),
+    ];
+    assert_eq!(restore(&bad_elect, d).err(), Some(Error::InconsistentLog));
 }
 
 #[test]

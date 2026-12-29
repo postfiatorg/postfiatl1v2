@@ -217,7 +217,8 @@ impl Round {
         }
     }
 
-    // Floods.restart_fits. An equal set already satisfies the send obligation.
+    // Floods.restart_fits. Own ELECT and CONT values are restored into
+    // `values` on restart, so `last` is always a subset of `values`.
     fn send_cont(
         &mut self,
         view: &TrustView,
@@ -225,9 +226,7 @@ impl Round {
         step: &mut Transition,
     ) -> Result<bool, Error> {
         if let Some(last) = &self.last_cont_sent {
-            if !self.contains_all(last) {
-                return Ok(false);
-            }
+            debug_assert!(self.contains_all(last));
             if last.len() == self.values.len() {
                 return Ok(true);
             }
@@ -240,9 +239,7 @@ impl Round {
     }
 
     fn ready(&self, view: &TrustView) -> bool {
-        self.last_cont_sent
-            .as_ref()
-            .is_some_and(|last| self.contains_all(last))
+        self.last_cont_sent.is_some()
             && self.conts.range(2..=self.values.len()).any(|(_, sets)| {
                 sets.iter()
                     .any(|(c, senders)| view.has_strong_support(senders) && self.contains_all(c))
@@ -265,9 +262,9 @@ impl Round {
                 step.sent.push(ValueElect { round, value });
             }
             if self.voted(view) {
-                if self.values.len() == 1 && self.last_cont_sent.is_none() {
+                if self.values.len() == 1 {
                     self.finish(me, round, value, step);
-                } else if self.values.len() >= 2 {
+                } else {
                     self.send_cont(view, round, step)?;
                 }
             }
@@ -793,6 +790,19 @@ impl Recovery {
             run.questions.insert(round, question);
         }
         for state in run.rounds.values_mut() {
+            // COB-10 restart rule: `values` starts with every value named by
+            // our own signed ELECT and CONT messages of this round.
+            if let Some(&value) = state.elects.get(&run.view.owner) {
+                if let Some(last) = &state.last_cont_sent {
+                    if last.binary_search(&value).is_err() {
+                        return Err(Error::InconsistentLog);
+                    }
+                }
+                state.values.insert(value);
+            }
+            if let Some(last) = &state.last_cont_sent {
+                state.values.extend(last.iter().copied());
+            }
             for (&value, ids) in &state.inits {
                 if run.view.has_strong_support(ids) {
                     state.values.insert(value);
@@ -998,11 +1008,6 @@ impl<'a> ValueEngine<'a> {
             return Err(Error::WrongSlot);
         }
         let existing = self.runs.get(&slot);
-        if existing.is_some_and(|run| {
-            run.result().is_some() || valid.is_some_and(|v| run.valid_values().contains(&v))
-        }) {
-            return Ok(Vec::new());
-        }
         let mut run = if let Some(run) = existing {
             #[cfg(test)]
             {
@@ -1043,6 +1048,16 @@ impl<'a> ValueEngine<'a> {
     }
 
     pub fn add_valid_value(&mut self, slot: u64, value: Value) -> Result<Vec<Outbound>, Error> {
+        if slot == 0 {
+            return Err(Error::WrongSlot);
+        }
+        if self
+            .runs
+            .get(&slot)
+            .is_some_and(|run| run.result().is_some() || run.valid_values().contains(&value))
+        {
+            return Ok(Vec::new());
+        }
         self.apply(slot, None, Some(value), |run| run.add_valid_value(value))
     }
 
@@ -1053,6 +1068,16 @@ impl<'a> ValueEngine<'a> {
         binary_round: u32,
         coin: bool,
     ) -> Result<Vec<Outbound>, Error> {
+        if slot == 0 {
+            return Err(Error::WrongSlot);
+        }
+        if self
+            .runs
+            .get(&slot)
+            .is_none_or(|run| run.result().is_some())
+        {
+            return Err(Error::UnexpectedCoin);
+        }
         self.apply(slot, None, None, |run| {
             run.supply_binary_coin(cob10_round, binary_round, coin)
         })
@@ -1064,6 +1089,16 @@ impl<'a> ValueEngine<'a> {
         round: u32,
         coin: [u8; 48],
     ) -> Result<Vec<Outbound>, Error> {
+        if slot == 0 {
+            return Err(Error::WrongSlot);
+        }
+        if self
+            .runs
+            .get(&slot)
+            .is_none_or(|run| run.result().is_some())
+        {
+            return Err(Error::UnexpectedCoin);
+        }
         self.apply(slot, None, None, |run| run.supply_value_coin(round, coin))
     }
 
