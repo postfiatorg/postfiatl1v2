@@ -8,18 +8,24 @@ mod session;
 mod tests;
 
 use handshake::{Handshake, Identity};
-use postfiat_consensus_cobalt::v2::wire::{Message, MessageBody};
+use postfiat_consensus_cobalt::v2::{
+    slots::SlotsEngine,
+    wire::{Message, MessageBody},
+};
 use postfiat_crypto_provider::{SignatureKeyPair, ML_DSA_87_PUBLIC_KEY_BYTES};
 use requests::{Request, Requests};
 use session::{FrameReader, Session, TAG_BYTES};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const COBALT_V2_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const COBALT_V2_MAX_CONFIRM_FRAME_BYTES: usize = 1024 * 1024;
+const STRANGER_MEMORY: Duration = Duration::from_secs(60);
+const MAX_STRANGER_IPS: usize = 4096;
 const PREFIX: usize = 4;
 pub const COBALT_V2_MAX_WIRE_BYTES: usize = PREFIX + COBALT_V2_MAX_FRAME_BYTES + TAG_BYTES;
 
@@ -107,7 +113,7 @@ impl Default for PeerChargeConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PeerChargeTracker {
     config: PeerChargeConfig,
     last_ms: u64,
@@ -161,6 +167,7 @@ pub struct TransportConfig {
     pub queue_depth: usize,
     pub max_queued_bytes: usize,
     pub timeout: Duration,
+    pub idle_timeout: Duration,
     pub charges: PeerChargeConfig,
 }
 
@@ -173,6 +180,7 @@ impl Default for TransportConfig {
             queue_depth: 64,
             max_queued_bytes: COBALT_V2_MAX_WIRE_BYTES,
             timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(45),
             charges: PeerChargeConfig::default(),
         }
     }
@@ -217,8 +225,39 @@ struct Queued {
     not_before: Instant,
 }
 
+type StrangerCharges = BTreeMap<IpAddr, (PeerChargeTracker, Instant)>;
+
+// Keep the IP's current score across disconnects, including when multiple
+// stranger IDs from the same IP are connected at the same time.
+fn meter_stranger(
+    memory: &mut StrangerCharges,
+    ip: IpAddr,
+    charges: &mut PeerChargeTracker,
+    event: PeerCharge,
+    now: Instant,
+    ms: u64,
+) -> ChargeResult {
+    if let Some((previous, seen)) = memory.get_mut(&ip) {
+        if now.duration_since(*seen) < STRANGER_MEMORY {
+            previous.charge(PeerCharge::Requested, ms);
+            charges.charge(PeerCharge::Requested, ms);
+            if previous.score > charges.score {
+                *charges = *previous;
+            }
+        }
+    } else if memory.len() >= MAX_STRANGER_IPS {
+        if let Some((&oldest, _)) = memory.iter().min_by_key(|(_, (_, seen))| *seen) {
+            memory.remove(&oldest);
+        }
+    }
+    let result = charges.charge(event, ms);
+    memory.insert(ip, (*charges, now));
+    result
+}
+
 struct Peer {
     client: bool,
+    received_from_peer: bool,
     confirmed: Instant,
     session: Session,
     first: Option<Vec<u8>>,
@@ -239,6 +278,21 @@ struct Peer {
 }
 
 impl Peer {
+    fn meter(
+        &mut self,
+        event: PeerCharge,
+        now: Instant,
+        start: Instant,
+        stranger: Option<(&mut StrangerCharges, IpAddr)>,
+    ) -> ChargeResult {
+        let ms = now.duration_since(start).as_millis() as u64;
+        if let Some((memory, ip)) = stranger {
+            meter_stranger(memory, ip, &mut self.charges, event, now, ms)
+        } else {
+            self.charges.charge(event, ms)
+        }
+    }
+
     fn write_once(&mut self, now: Instant) -> io::Result<()> {
         if let Some(queued) = self.outgoing.front() {
             if now < queued.not_before {
@@ -273,9 +327,12 @@ impl Peer {
             return Ok(Some(frame));
         }
         let before = self.incoming.len();
-        let frame = self
-            .incoming
-            .read(&mut self.stream, &mut self.session, buf)?;
+        let frame = self.incoming.read_with_limit(
+            &mut self.stream,
+            &mut self.session,
+            buf,
+            COBALT_V2_MAX_FRAME_BYTES,
+        )?;
         if before != self.incoming.len() || frame.is_some() {
             self.last_read = now;
         }
@@ -305,6 +362,7 @@ pub struct CobaltV2Transport<'a> {
     start: Instant,
     scratch: Box<[u8; QUANTUM]>,
     charge_drops: u64,
+    stranger_charges: StrangerCharges,
 }
 
 impl<'a> CobaltV2Transport<'a> {
@@ -319,6 +377,7 @@ impl<'a> CobaltV2Transport<'a> {
             || config.queue_depth == 0
             || config.max_queued_bytes <= PREFIX + TAG_BYTES
             || config.timeout.is_zero()
+            || config.idle_timeout.is_zero()
             || config.handshake_timeout.is_zero()
         {
             return Err(ErrorKind::InvalidInput.into());
@@ -338,17 +397,25 @@ impl<'a> CobaltV2Transport<'a> {
             start: Instant::now(),
             scratch: Box::new([0; QUANTUM]),
             charge_drops: 0,
+            stranger_charges: BTreeMap::new(),
         })
     }
 
     pub fn set_view_members(&mut self, members: BTreeSet<impl Into<ValidatorId>>) {
         self.view_members = members.into_iter().map(Into::into).collect();
         let mut remaining = self.config.max_strangers;
-        self.peers.retain(|_, p| {
+        let now = Instant::now();
+        self.peers.retain(|addr, p| {
             if self.view_members.contains(&p.id) {
                 return true;
             }
             if remaining == 0 {
+                p.meter(
+                    PeerCharge::Requested,
+                    now,
+                    self.start,
+                    Some((&mut self.stranger_charges, addr.ip())),
+                );
                 return false;
             }
             remaining -= 1;
@@ -427,7 +494,20 @@ impl<'a> CobaltV2Transport<'a> {
             dial.cancelled = true;
         }
         self.pending.remove(&addr);
-        self.peers.remove(&addr);
+        self.remove_peer(addr, Instant::now());
+    }
+
+    fn remove_peer(&mut self, addr: SocketAddr, now: Instant) {
+        if let Some(mut peer) = self.peers.remove(&addr) {
+            if !self.view_members.contains(&peer.id) {
+                peer.meter(
+                    PeerCharge::Requested,
+                    now,
+                    self.start,
+                    Some((&mut self.stranger_charges, addr.ip())),
+                );
+            }
+        }
     }
 
     fn accept(&mut self, now: Instant) -> io::Result<()> {
@@ -440,15 +520,16 @@ impl<'a> CobaltV2Transport<'a> {
                     let Ok(h) = Handshake::new(stream, now, false, None, &self.local) else {
                         continue;
                     };
-                    // Prefer an arriving peer over the oldest silent socket.
-                    // Outbound connections never compete with this pool.
+                    // Partial keys have no priority over an arriving socket.
                     let inbound = self.pending.iter().filter(|(_, h)| !h.client);
                     if inbound.clone().count() >= self.config.max_handshakes {
-                        if let Some((&idle, _)) =
-                            inbound.min_by_key(|(_, h)| (!h.silent(), h.start))
-                        {
-                            self.pending.remove(&idle);
-                        }
+                        let Some((&oldest, _)) = inbound
+                            .filter(|(_, h)| h.progress_stage() == 0)
+                            .min_by_key(|(_, h)| h.start)
+                        else {
+                            continue;
+                        };
+                        self.pending.remove(&oldest);
                     }
                     self.pending.insert(addr, h);
                 }
@@ -501,10 +582,24 @@ impl<'a> CobaltV2Transport<'a> {
             let h = self.pending.remove(&addr).unwrap();
             let id = peer.id;
             let member = self.view_members.contains(&id);
+            let mut charges = PeerChargeTracker::new(self.config.charges);
+            if !member {
+                if let Some(&(previous, seen)) = self.stranger_charges.get(&addr.ip()) {
+                    if now.duration_since(seen) < STRANGER_MEMORY {
+                        charges = previous;
+                        let ms = now.duration_since(self.start).as_millis() as u64;
+                        if charges.charge(PeerCharge::Requested, ms) == ChargeResult::ShouldDrop {
+                            self.charge_drops += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some((&old_addr, old)) = self.peers.iter().find(|(_, p)| p.id == id) {
                 // Opposite directions with overlapping handshakes converge
                 // on the same socket, independent of completion order.
-                let simultaneous = old.client != h.client && h.start <= old.confirmed;
+                let simultaneous = old.client != h.client
+                    && (h.start <= old.confirmed || (old.client && !old.received_from_peer));
                 if simultaneous {
                     if h.client != (self.local.id < id) {
                         continue;
@@ -512,7 +607,7 @@ impl<'a> CobaltV2Transport<'a> {
                 } else if !member {
                     continue;
                 }
-                self.peers.remove(&old_addr);
+                self.remove_peer(old_addr, now);
             } else if !member
                 && self
                     .peers
@@ -528,6 +623,7 @@ impl<'a> CobaltV2Transport<'a> {
                 Peer {
                     stream: h.stream,
                     client: h.client,
+                    received_from_peer: peer.first.is_some(),
                     confirmed: now,
                     id,
                     key: peer.key,
@@ -536,7 +632,7 @@ impl<'a> CobaltV2Transport<'a> {
                     answering: None,
                     member_answers: PeerChargeTracker::new(self.config.charges),
                     connection: Arc::new(()),
-                    charges: PeerChargeTracker::new(self.config.charges),
+                    charges,
                     requests: Requests::default(),
                     incoming: FrameReader::default(),
                     last_read: now,
@@ -610,9 +706,8 @@ impl<'a> CobaltV2Transport<'a> {
         }
         if let Some(a) = answer {
             let cost = PeerCharge::AnswerBytes(size);
-            if self.view_members.contains(&peer.id)
-                && requests::kind(&a.frame, &self.local.chain) == Some(24)
-            {
+            let member = self.view_members.contains(&peer.id);
+            if member && requests::is_portion_resume(&a.frame, &self.local.chain) {
                 // Pace members' catch-up separately from invalid traffic.
                 // Each queued answer waits for its excess points to decay.
                 let meter = &mut peer.member_answers;
@@ -622,7 +717,13 @@ impl<'a> CobaltV2Transport<'a> {
                     not_before += Duration::from_millis(delay.min(u128::from(u64::MAX)) as u64)
                         .min(self.config.timeout / 2);
                 }
-            } else if peer.charges.charge(cost, ms) == ChargeResult::ShouldDrop {
+            } else if peer.meter(
+                cost,
+                now,
+                self.start,
+                (!member).then_some((&mut self.stranger_charges, addr.ip())),
+            ) == ChargeResult::ShouldDrop
+            {
                 self.peers.remove(&addr);
                 self.charge_drops += 1;
                 return Err(ErrorKind::ConnectionAborted.into());
@@ -632,7 +733,7 @@ impl<'a> CobaltV2Transport<'a> {
         let wire = match peer.session.seal(frame) {
             Ok(wire) => wire,
             Err(e) => {
-                self.peers.remove(&addr);
+                self.remove_peer(addr, now);
                 return Err(e);
             }
         };
@@ -668,9 +769,13 @@ impl<'a> CobaltV2Transport<'a> {
             PeerCharge::Duplicate if received.requested => PeerCharge::Requested,
             other => other,
         };
-        let result = peer
-            .charges
-            .charge(event, self.start.elapsed().as_millis() as u64);
+        let stranger = !self.view_members.contains(&peer.id);
+        let result = peer.meter(
+            event,
+            Instant::now(),
+            self.start,
+            stranger.then_some((&mut self.stranger_charges, received.addr.ip())),
+        );
         if result == ChargeResult::ShouldDrop {
             self.peers.remove(&received.addr);
             self.charge_drops += 1;
@@ -682,29 +787,68 @@ impl<'a> CobaltV2Transport<'a> {
         self.poll_at(Instant::now())
     }
 
+    /// Poll with the validator's current COB-20 window, so discarded
+    /// future gossip incurs no points. Requested frames are already free.
+    pub fn poll_for(&mut self, engine: &SlotsEngine<'_>) -> io::Result<Vec<ReceivedFrame>> {
+        self.poll_inner(Instant::now(), Some(engine))
+    }
+
     fn poll_at(&mut self, now: Instant) -> io::Result<Vec<ReceivedFrame>> {
+        self.poll_inner(now, None)
+    }
+
+    fn poll_inner(
+        &mut self,
+        now: Instant,
+        engine: Option<&SlotsEngine<'_>>,
+    ) -> io::Result<Vec<ReceivedFrame>> {
+        self.stranger_charges
+            .retain(|_, (_, seen)| now.duration_since(*seen) < STRANGER_MEMORY);
         self.accept(now)?;
         self.authenticate(now);
         let ms = now.duration_since(self.start).as_millis() as u64;
         let mut received = Vec::new();
-        self.peers.retain(|&addr, p| {
-            if now.duration_since(p.last_read) >= self.config.timeout
+        let mut disconnected = Vec::new();
+        for (&addr, p) in &mut self.peers {
+            let read_limit = if p.incoming.len() > 0 {
+                self.config.timeout
+            } else {
+                self.config.idle_timeout
+            };
+            if now.duration_since(p.last_read) >= read_limit
                 || p.last_write
                     .is_some_and(|t| now.duration_since(t) >= self.config.timeout)
                 || p.write_once(now).is_err()
             {
-                return false;
+                disconnected.push(addr);
+                continue;
             }
             match p.read_once(now, &mut self.scratch) {
                 Ok(Some(frame)) => {
+                    p.received_from_peer = true;
                     let Ok((requested, next_request)) =
                         p.requests
                             .consume(&frame, &self.local, p.id, &p.key, &self.keys)
                     else {
-                        return false;
+                        disconnected.push(addr);
+                        continue;
                     };
-                    let resuming = self.view_members.contains(&p.id)
-                        && requests::kind(&frame, &self.local.chain) == Some(24);
+                    if !requested
+                        && matches!(
+                            requests::kind(&frame, &self.local.chain),
+                            Some(1..=13 | 15 | 16)
+                        )
+                        && engine.is_some_and(|n| {
+                            n.drops_future_gossip(
+                                postfiat_consensus_cobalt::v2::wire::ValidatorId(p.id),
+                                &frame,
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    let member = self.view_members.contains(&p.id);
+                    let resuming = member && requests::is_portion_resume(&frame, &self.local.chain);
                     if resuming {
                         p.member_answers.charge(PeerCharge::Valid, ms);
                     }
@@ -713,9 +857,16 @@ impl<'a> CobaltV2Transport<'a> {
                     } else {
                         PeerCharge::Valid
                     };
-                    if p.charges.charge(charge, ms) == ChargeResult::ShouldDrop {
+                    if p.meter(
+                        charge,
+                        now,
+                        self.start,
+                        (!member).then_some((&mut self.stranger_charges, addr.ip())),
+                    ) == ChargeResult::ShouldDrop
+                    {
                         self.charge_drops += 1;
-                        return false;
+                        disconnected.push(addr);
+                        continue;
                     }
                     received.push(ReceivedFrame {
                         addr,
@@ -729,10 +880,12 @@ impl<'a> CobaltV2Transport<'a> {
                     });
                 }
                 Ok(None) => {}
-                Err(_) => return false,
+                Err(_) => disconnected.push(addr),
             }
-            true
-        });
+        }
+        for addr in disconnected {
+            self.remove_peer(addr, now);
+        }
         Ok(received)
     }
 }

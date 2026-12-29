@@ -1,15 +1,109 @@
 //! End-to-end STEP 5A catch-up across the transport/consensus boundary.
 use postfiat_consensus_cobalt::v2::{
-    slots::{GenesisConfig, RuleCatalog, SlotsEngine, CHECK_INTERVAL_MS},
+    slots::{GenesisConfig, RuleCatalog, SlotsEngine, StoredState, CHECK_INTERVAL_MS},
     wire::{
         Amendment, AmendmentBody, Chain, CoinKey, Digest, EssentialSubset, Message, MessageBody::*,
-        PublicKey, TrustView, ValidatorId, Value,
+        PublicKey, SignedTrustView, TrustView, ValidatorId, Value,
     },
 };
 use postfiat_crypto_provider::{signature, SignatureScheme::MlDsa87};
 use postfiat_network::cobalt_v2::{ChargeResult, CobaltV2Transport, PeerCharge, TransportConfig};
+use postfiat_storage::cobalt_v2_store::{CobaltV2DiskStore, CobaltV2Snapshot};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
+
+// This newcomer only receives proofs and fetched texts. It has no local
+// coin decisions, operator proposals or compacted slots. Round-trip every
+// populated field through the actual on-disk encoding.
+fn disk_round_trip(dir: &std::path::Path, state: StoredState) -> StoredState {
+    let snapshot = CobaltV2Snapshot {
+        frames: state.stored_frames.clone(),
+        views: state.views.iter().map(TrustView::encode).collect(),
+        signed_views: state
+            .signed_views
+            .values()
+            .map(SignedTrustView::encode)
+            .collect(),
+        known_keys: state.known_keys.values().map(|k| k.to_vec()).collect(),
+        used_through: state.used_through,
+        pending: state.pending.iter().map(|(k, d)| (*k, d.0)).collect(),
+        slots_with_valid_value: state.slots_with_valid_value.clone(),
+        final_block_z: state.final_block_z,
+        listed_amendments: state
+            .listed_amendments
+            .iter()
+            .map(|(&k, v)| (k, (v.amendment_digest.0, v.time)))
+            .collect(),
+        ..Default::default()
+    };
+    CobaltV2DiskStore::open(dir)
+        .unwrap()
+        .commit(&snapshot)
+        .unwrap();
+    let loaded = CobaltV2DiskStore::open(dir)
+        .unwrap()
+        .load_existing()
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded, snapshot);
+    let known_keys: BTreeMap<ValidatorId, Box<PublicKey>> = loaded
+        .known_keys
+        .into_iter()
+        .map(|bytes| {
+            let id = ValidatorId::from_public_key(&bytes).unwrap();
+            (id, Box::new(bytes.try_into().unwrap()))
+        })
+        .collect();
+    let views: Vec<_> = loaded
+        .views
+        .iter()
+        .map(|b| TrustView::decode(b).unwrap())
+        .collect();
+    let owner = views[0].owner;
+    let signed_views = loaded
+        .signed_views
+        .iter()
+        .map(|bytes| {
+            let signed = SignedTrustView::decode(bytes, known_keys[&owner].as_slice()).unwrap();
+            (signed.view().owner, signed)
+        })
+        .collect();
+    let restored = StoredState {
+        views,
+        signed_views,
+        known_keys,
+        used_through: loaded.used_through,
+        stored_frames: loaded.frames,
+        pending: loaded
+            .pending
+            .into_iter()
+            .map(|(k, d)| (k, Digest(d)))
+            .collect(),
+        slots_with_valid_value: loaded.slots_with_valid_value,
+        final_block_z: loaded.final_block_z,
+        listed_amendments: loaded
+            .listed_amendments
+            .into_iter()
+            .map(|(k, (d, time))| {
+                (
+                    k,
+                    Value {
+                        amendment_digest: Digest(d),
+                        time,
+                    },
+                )
+            })
+            .collect(),
+        stored_coins: BTreeMap::new(),
+        operator_yeses: Vec::new(),
+        retained_texts: BTreeMap::new(),
+        pruned_slots: BTreeMap::new(),
+        last_pruned_check: loaded.last_pruned_check,
+        pruned_checks_through: loaded.pruned_checks_through,
+    };
+    assert_eq!(restored, state);
+    restored
+}
 
 #[test]
 fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() {
@@ -38,10 +132,21 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
         members.sort();
         let subset = EssentialSubset::new(members, if i == 6 { 0 } else { 1 }, 5).unwrap();
         let view = TrustView::new(chain.clone(), ids[i], 1, 1, vec![subset]).unwrap();
-        SlotsEngine::new(view, &keys[i], &public, genesis.clone(), &|_| true).unwrap()
+        let known = if i == 6 { &public[..1] } else { &public };
+        SlotsEngine::new(view, &keys[i], known, genesis.clone(), &|_| true).unwrap()
     };
     let mut sources = [make_node(0), make_node(1)];
     let mut slow = make_node(6);
+    let dir = tempfile::tempdir().unwrap();
+    let mut restarted = false;
+    let restart = |state: StoredState| {
+        let from_disk = disk_round_trip(dir.path(), state);
+        let (engine, due) =
+            SlotsEngine::from_stored_state(genesis.clone(), &keys[6], &[], &from_disk, &|_| true)
+                .unwrap();
+        assert!(due.iter().all(|o| o.recipient.is_some()));
+        engine
+    };
     let mut previous = genesis.start_digest;
     let mut listed = Vec::new();
     for slot in 1..=SLOTS {
@@ -98,8 +203,8 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
         assert_eq!(n.stored_messages().len(), 15 * SLOTS as usize);
         assert!(!n.known_keys().contains_key(&ids[6]));
     }
-    slow.mark_block_final(SLOTS * CHECK_INTERVAL_MS, listed)
-        .unwrap();
+    let z = SLOTS * CHECK_INTERVAL_MS;
+    slow.mark_block_final(z, listed.iter().copied()).unwrap();
     let bind = |i: usize, n: &SlotsEngine<'_>| {
         CobaltV2Transport::bind(
             "127.0.0.1:0".parse().unwrap(),
@@ -126,14 +231,67 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
             assert!(p.poll().unwrap().is_empty());
             assert_eq!(p.peers().count(), 0);
         }
-        client.poll().unwrap();
+        client.poll_for(&slow).unwrap();
         assert!(Instant::now() < deadline);
     }
-    // The first protected GET-MESSAGES confirms each inbound connection.
+    // Only peer 0's key is provisioned. Bootstrap the directory through
+    // this authenticated connection before requesting forwarded messages.
+    assert_eq!(slow.known_keys().len(), 2);
+    let mut missing = ids[1..5].to_vec();
+    missing.sort();
+    assert_eq!(slow.missing_view_keys(), missing);
+    for target in missing {
+        let before = Message::decode(
+            &slow.get_messages_request().unwrap(),
+            Some(&keys[6].public_key),
+            &|_| true,
+        )
+        .unwrap();
+        let GetMessages { senders, .. } = before.body else {
+            unreachable!()
+        };
+        assert!(!senders.contains(&target));
+        assert!(senders.iter().all(|id| slow.known_keys().contains_key(id)));
+        assert_eq!(senders.len(), slow.known_keys().len() - 1);
+        let get = slow.get_key_request(target).unwrap();
+        client.try_send(remotes[0], &get).unwrap();
+        while !slow.known_keys().contains_key(&target) {
+            assert!(Instant::now() < deadline);
+            for request in peers[0].poll().unwrap() {
+                assert_eq!(request.frame, get);
+                let answer = sources[0]
+                    .receive_authenticated_request(&request.frame, ids[6], &request.peer_key)
+                    .unwrap();
+                assert_eq!(answer.len(), 1);
+                peers[0]
+                    .try_send_answer(&request, &answer[0].frame)
+                    .unwrap();
+            }
+            for event in client.poll_for(&slow).unwrap() {
+                assert!(event.requested);
+                assert_eq!(event.peer_id, ids[0].0);
+                assert!(matches!(
+                    Message::decode(&event.frame, None, &|_| true).unwrap().body,
+                    Key(_)
+                ));
+                slow.receive(&event.frame).unwrap();
+                assert!(slow.known_keys().contains_key(&target));
+            }
+        }
+    }
+    assert!(slow.missing_view_keys().is_empty());
+    client
+        .set_known_keys(slow.known_keys().values().map(Box::as_ref))
+        .unwrap();
+    let get = slow.get_messages_request().unwrap();
+    let mut expected = ids[..5].to_vec();
+    expected.sort();
+    assert!(
+        matches!(Message::decode(&get, Some(&keys[6].public_key), &|_| true).unwrap().body,
+        GetMessages { senders, .. } if senders == expected)
+    );
     for remote in remotes {
-        client
-            .try_send(remote, &slow.get_messages_request().unwrap())
-            .unwrap();
+        client.try_send(remote, &get).unwrap();
     }
     let mut pages = [0; 2];
     let mut total = 0;
@@ -185,7 +343,7 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
                 }
             }
         }
-        for event in client.poll().unwrap() {
+        for event in client.poll_for(&slow).unwrap() {
             let i = usize::from(event.addr == remotes[1]);
             outstanding -= 1;
             assert!(event.requested);
@@ -224,13 +382,67 @@ fn authenticated_newcomer_catches_up_36_slots_over_encrypted_tcp_across_views() 
                 }
             }
         }
+        if !restarted && slow.lowest_unratified_slot() > SLOTS / 2 {
+            assert!(slow.lowest_unratified_slot() <= SLOTS);
+            let ratified = slow.ratified().clone();
+            slow = restart(slow.stored_state());
+            assert_eq!(slow.ratified(), &ratified);
+            assert!(slow.missing_view_keys().is_empty());
+            restarted = true;
+        }
         assert_eq!(client.peers().count(), 2);
         std::thread::yield_now();
     }
+    assert!(restarted);
     assert_eq!(pages[0], 1);
     assert!(pages[1] > 16);
     assert_eq!(total, 2 * 15 * SLOTS as usize);
     assert_eq!(slow.ratified(), sources[0].ratified());
+    assert!(slow.is_complete_up_to(z));
+    slow = restart(slow.stored_state());
+    assert_eq!(slow.ratified(), sources[0].ratified());
+    assert!(slow.is_complete_up_to(z));
+    for &(slot, value) in &listed {
+        let proof = slow.slot_proof(slot).unwrap();
+        let mut own = Vec::new();
+        for frame in &proof.frames {
+            let offset = 4 + chain.encode().len();
+            if frame[offset..offset + 32] == ids[6].0 {
+                let vote = Message::decode(frame, Some(&keys[6].public_key), &|_| true).unwrap();
+                assert_eq!((vote.sender, vote.slot), (ids[6], slot));
+                own.push(vote.body);
+            }
+        }
+        assert_eq!(own.len(), 3, "slot {slot}");
+        assert!(own.contains(&Accept {
+            amendment_digest: value.amendment_digest,
+            time: value.time
+        }));
+        assert!(own.contains(&BinaryFinish {
+            cob10_round: 0,
+            round: 0,
+            bit: true
+        }));
+        assert!(own.contains(&ValueFinish { round: 0, value }));
+    }
+    // COB-19 (3): neither a contradictory listing nor an extra, unratified
+    // amendment grants final coverage, even on a fully caught-up node.
+    for slot in [1, SLOTS + 1] {
+        let mut state = slow.stored_state();
+        state.listed_amendments.insert(
+            slot,
+            Value {
+                amendment_digest: Digest([0xff; 48]),
+                time: z,
+            },
+        );
+        let (mismatch, _) =
+            SlotsEngine::from_stored_state(genesis.clone(), &keys[6], &[], &state, &|_| true)
+                .unwrap();
+        assert_eq!(mismatch.ratified(), slow.ratified());
+        assert!(!mismatch.is_complete_up_to(z));
+        assert!(mismatch.first_incomplete_time().is_some_and(|t| t <= z));
+    }
     assert_eq!(slow.slot_state(), sources[0].slot_state());
     assert_eq!(slow.slot_state().applied_through, SLOTS);
     for (p, n) in peers.iter().zip(&sources) {

@@ -92,6 +92,17 @@ fn until(mut test: impl FnMut() -> bool) {
     }
 }
 
+fn confirmation(a: &CobaltV2Transport<'_>) -> Vec<u8> {
+    Message {
+        chain: Chain::decode(&a.local.chain).unwrap(),
+        sender: Id(a.local.id),
+        slot: 0,
+        body: MessageBody::GetKey(Id(a.local.id)),
+    }
+    .encode(None)
+    .unwrap()
+}
+
 fn connect(
     a: &mut CobaltV2Transport<'_>,
     b: &mut CobaltV2Transport<'_>,
@@ -108,12 +119,13 @@ fn connect(
         b.poll().unwrap();
         a.peer_id(remote) == Some(b.local.id)
     });
-    a.try_send(remote, &frame(b"confirm")).unwrap();
+    let request = confirmation(a);
+    a.try_send(remote, &request).unwrap();
     let mut other = None;
     until(|| {
         a.poll().unwrap();
         for e in b.poll().unwrap() {
-            assert_eq!(e.frame, frame(b"confirm"));
+            assert_eq!(e.frame, request);
             assert_eq!(e.peer_id, a.local.id);
             other = Some(e.addr);
         }
@@ -261,7 +273,7 @@ fn slow_maximum_frame_resets_both_timers_and_stalled_partial_read_expires() {
     });
     b.poll_at(now + Duration::from_secs(9)).unwrap();
     assert_eq!(b.peers.len(), 1);
-    b.poll_at(now + Duration::from_secs(11)).unwrap();
+    b.poll_at(now + Duration::from_secs(10)).unwrap();
     assert!(b.peers.is_empty());
 }
 
@@ -313,6 +325,7 @@ fn unrequested_flood_and_invalid_signatures_drop_only_their_connection() {
         },
     );
     let mut a = server(1, TransportConfig::default());
+    b.set_view_members(BTreeSet::from([id(1)]));
     let mut liar = server(2, TransportConfig::default());
     let (remote, other) = connect(&mut a, &mut b);
     let (spam, _) = connect(&mut liar, &mut b);
@@ -657,12 +670,13 @@ fn member_replacement_waits_for_confirmation_and_keeps_one_place() {
         replacement.peer_id(remote).is_some()
     });
     assert_eq!(b.peer_id(old), Some(id(0)));
-    replacement.try_send(remote, &frame(b"replace")).unwrap();
+    let request = confirmation(&replacement);
+    replacement.try_send(remote, &request).unwrap();
     until(|| {
         replacement.poll().unwrap();
         let events = b.poll().unwrap();
         assert_eq!(b.peers.len(), 1);
-        events.iter().any(|e| e.frame == frame(b"replace"))
+        events.iter().any(|e| e.frame == request)
     });
     assert!(b.peer_id(old).is_none());
     until(|| {
@@ -694,9 +708,8 @@ fn simultaneous_dial_keeps_lower_ids_dial_in_both_completion_orders() {
         });
         for i in [first, 1 - first] {
             if nodes[i].peer_id(addresses[1 - i]).is_some() {
-                nodes[i]
-                    .try_send(addresses[1 - i], &frame(b"first"))
-                    .unwrap();
+                let request = confirmation(&nodes[i]);
+                nodes[i].try_send(addresses[1 - i], &request).unwrap();
             }
             for _ in 0..5 {
                 for p in &mut nodes {
@@ -799,7 +812,7 @@ fn only_one_request_can_open_and_bad_portions_disconnect() {
 
 #[test]
 fn over_budget_members_resume_after_delay_while_strangers_drop() {
-    for member in [true, false] {
+    for (member, cursor) in [(true, 1), (true, 2), (true, 0), (false, 1)] {
         let config = TransportConfig {
             charges: PeerChargeConfig {
                 drop_threshold: 2,
@@ -817,8 +830,8 @@ fn over_budget_members_resume_after_delay_while_strangers_drop() {
         let (remote, other) = connect(&mut a, &mut b);
         let mut request = get_messages(0);
         if let MessageBody::GetMessages { start, mark, .. } = &mut request.body {
-            *start = 1;
-            *mark = Digest([1; 48]);
+            *start = cursor;
+            *mark = Digest([cursor; 48]);
         }
         a.try_send(remote, &request.encode(Some(key(0))).unwrap())
             .unwrap();
@@ -831,9 +844,22 @@ fn over_budget_members_resume_after_delay_while_strangers_drop() {
         let received = received.unwrap();
         let header = portion(1, &request, 1);
         let result = b.try_send_answer(&received, &header);
-        if member {
+        if member && cursor != 0 {
             result.unwrap();
-            let reply = vote(1, 2);
+            let reply = if cursor == 1 {
+                vote(1, 2)
+            } else {
+                message(
+                    1,
+                    0,
+                    MessageBody::Check {
+                        time: 15_000,
+                        pairs: vec![],
+                    },
+                )
+                .encode(Some(key(1)))
+                .unwrap()
+            };
             b.try_send_answer(&received, &reply).unwrap();
             let ready = b.peers[&other].outgoing.back().unwrap().not_before;
             b.poll().unwrap();
@@ -933,4 +959,531 @@ fn unsolicited_and_invalid_single_answers_close_connection() {
         assert!(a.poll().unwrap().is_empty());
         a.peers.is_empty()
     });
+}
+
+#[test]
+fn opposite_dial_after_reply_but_before_first_frame_keeps_lower_id() {
+    for first in [0, 1] {
+        let mut nodes = [
+            server(0, TransportConfig::default()),
+            server(1, TransportConfig::default()),
+        ];
+        nodes[0].set_view_members(BTreeSet::from([id(1)]));
+        if first == 0 {
+            nodes[1].set_view_members(BTreeSet::from([id(0)]));
+        }
+        let addresses = nodes.each_ref().map(|n| n.local_addr().unwrap());
+        for i in [first, 1 - first] {
+            // Complete one reply before even creating the opposite TCP socket.
+            let remote = addresses[1 - i];
+            nodes[i].connect_expected(remote, id(1 - i)).unwrap();
+            until(|| {
+                for n in &mut nodes {
+                    assert!(n.poll().unwrap().is_empty());
+                }
+                nodes[i].peer_id(remote).is_some()
+            });
+            assert!(!nodes[i].peers[&remote].received_from_peer);
+        }
+        let old = &nodes[first].peers[&addresses[1 - first]];
+        assert!(nodes[first].pending.values().next().unwrap().start > old.confirmed);
+        for i in 0..2 {
+            let request = confirmation(&nodes[i]);
+            nodes[i].try_send(addresses[1 - i], &request).unwrap();
+            nodes[i]
+                .peers
+                .get_mut(&addresses[1 - i])
+                .unwrap()
+                .write_once(Instant::now())
+                .unwrap();
+        }
+        until(|| {
+            for n in &mut nodes {
+                n.poll().unwrap();
+            }
+            nodes.iter().all(|n| n.pending.is_empty())
+        });
+        assert_eq!(nodes[0].peers().collect::<Vec<_>>(), [addresses[1]]);
+        assert_eq!(nodes[1].peers.len(), 1);
+        let (&addr, peer) = nodes[1].peers.first_key_value().unwrap();
+        assert!(!peer.client && peer.received_from_peer);
+        let reply = vote(1, 1);
+        nodes[1].try_send(addr, &reply).unwrap();
+        until(|| {
+            nodes[1].poll().unwrap();
+            nodes[0].poll().unwrap().iter().any(|e| e.frame == reply)
+        });
+        assert!(nodes[0].peers[&addresses[1]].received_from_peer);
+    }
+}
+
+#[test]
+fn invalid_confirmations_never_displace_a_member() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    b.set_view_members(BTreeSet::from([id(0)]));
+    let (_, old) = connect(&mut a, &mut b);
+    let mut bad_sig = get_messages(0).encode(Some(key(0))).unwrap();
+    *bad_sig.last_mut().unwrap() ^= 1;
+    let mut wrong_slot = confirmation(&a);
+    wrong_slot[PREFIX + a.local.chain.len() + 39] = 1;
+    let mut wrong_chain = confirmation(&a);
+    wrong_chain[PREFIX + 1] ^= 1;
+    for invalid in [
+        frame(b"confirm"),
+        vote(0, 1),
+        get_messages(2).encode(Some(key(2))).unwrap(),
+        bad_sig,
+        wrong_slot,
+        wrong_chain,
+    ] {
+        let mut replacement = server(0, TransportConfig::default());
+        let remote = replacement.connect(b.local_addr().unwrap()).unwrap();
+        until(|| {
+            b.poll().unwrap();
+            replacement.poll().unwrap();
+            replacement.peer_id(remote).is_some()
+        });
+        // Bypass the sender's local request validation for malformed input.
+        let peer = replacement.peers.get_mut(&remote).unwrap();
+        let wire = peer.session.seal(&invalid).unwrap();
+        peer.stream.write_all(&wire).unwrap();
+        until(|| {
+            assert!(b.poll().unwrap().is_empty());
+            b.pending.is_empty()
+        });
+        assert_eq!(b.peers().collect::<Vec<_>>(), [old]);
+        until(|| {
+            replacement.poll().unwrap();
+            replacement.peers.is_empty()
+        });
+    }
+
+    // Reject an oversized length before waiting for, or buffering, its body.
+    let mut replacement = server(0, TransportConfig::default());
+    let remote = replacement.connect(b.local_addr().unwrap()).unwrap();
+    until(|| {
+        b.poll().unwrap();
+        replacement.poll().unwrap();
+        replacement.peer_id(remote).is_some()
+    });
+    let prefix = ((COBALT_V2_MAX_CONFIRM_FRAME_BYTES + 1) as u32).to_be_bytes();
+    replacement
+        .peers
+        .get_mut(&remote)
+        .unwrap()
+        .stream
+        .write_all(&prefix)
+        .unwrap();
+    until(|| {
+        assert!(b.poll().unwrap().is_empty());
+        b.pending.is_empty()
+    });
+    assert_eq!(b.peers().collect::<Vec<_>>(), [old]);
+}
+
+#[test]
+fn quiet_connection_expires_at_45_seconds() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    let (_, addr) = connect(&mut a, &mut b);
+    let last = b.peers[&addr].last_read;
+    b.poll_at(last + Duration::from_secs(44)).unwrap();
+    assert_eq!(b.peer_id(addr), Some(id(0)));
+    b.poll_at(last + Duration::from_secs(45)).unwrap();
+    assert!(b.peers.is_empty());
+}
+
+#[test]
+fn partial_key_flood_cannot_displace_verified_key_or_hello() {
+    let mut b = server(1, TransportConfig::default());
+    let remote = b.local_addr().unwrap();
+    let mut honest = TcpStream::connect(remote).unwrap();
+    let addr = honest.local_addr().unwrap();
+    honest.write_all(&key(0).public_key).unwrap();
+    until(|| {
+        b.poll().unwrap();
+        b.pending
+            .get(&addr)
+            .is_some_and(|h| h.progress_stage() == 1)
+    });
+    let mut flood = Vec::new();
+    for _ in 0..64 {
+        let mut stranger = TcpStream::connect(remote).unwrap();
+        stranger.write_all(&[1]).unwrap();
+        flood.push(stranger);
+        b.poll().unwrap();
+    }
+    assert_eq!(b.pending.len(), 64);
+    assert_eq!(b.pending[&addr].progress_stage(), 1);
+    let (_, public) = crate::validator_session::generate_ml_kem_1024().unwrap();
+    let hello = record(0, 0, &[], &public);
+    honest.write_all(&hello[key(0).public_key.len()..]).unwrap();
+    until(|| {
+        b.poll().unwrap();
+        b.pending[&addr].progress_stage() == 2
+    });
+    // A pool with no stage-zero candidate must reject the newcomer.
+    let mut limited = server(
+        1,
+        TransportConfig {
+            max_handshakes: 1,
+            ..Default::default()
+        },
+    );
+    let mut client = server(0, TransportConfig::default());
+    let target = client.connect(limited.local_addr().unwrap()).unwrap();
+    until(|| {
+        limited.poll().unwrap();
+        client.poll().unwrap();
+        client.peer_id(target).is_some()
+    });
+    let mut extra = TcpStream::connect(target).unwrap();
+    extra.write_all(&[1]).unwrap();
+    limited.poll().unwrap();
+    client.try_send(target, &confirmation(&client)).unwrap();
+    until(|| {
+        client.poll().unwrap();
+        limited.poll().unwrap().iter().any(|e| e.peer_id == id(0))
+    });
+}
+
+#[test]
+fn stranger_points_follow_ip_until_sixty_seconds_but_members_are_independent() {
+    let mut b = server(
+        1,
+        TransportConfig {
+            charges: PeerChargeConfig {
+                decay_per_sec: 0,
+                drop_threshold: 2,
+                bytes_per_point: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let mut a = server(0, TransportConfig::default());
+    let (remote, other) = connect(&mut a, &mut b);
+    a.try_send(remote, &confirmation(&a)).unwrap();
+    let mut request = None;
+    until(|| {
+        a.poll().unwrap();
+        request = b.poll().unwrap().pop();
+        request.is_some()
+    });
+    let result = b.try_send_answer(&request.unwrap(), &frame(b"reply"));
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+    assert_eq!(b.charge_drops(), 1);
+    let (_, seen) = b.stranger_charges[&other.ip()];
+    // Different ID and TCP port, same IP.
+    let mut retry = server(2, TransportConfig::default());
+    retry.connect(remote).unwrap();
+    until(|| {
+        b.poll().unwrap();
+        retry.poll().unwrap();
+        retry.peer_id(remote).is_some()
+    });
+    retry.try_send(remote, &confirmation(&retry)).unwrap();
+    until(|| {
+        retry.poll().unwrap();
+        assert!(b.poll().unwrap().is_empty());
+        b.charge_drops() == 2
+    });
+    assert!(b.peers.is_empty());
+    b.set_view_members(BTreeSet::from([id(3)]));
+    let mut member = server(3, TransportConfig::default());
+    let (_, member_addr) = connect(&mut member, &mut b);
+    b.disconnect(member_addr);
+    assert_eq!(b.stranger_charges[&other.ip()].1, seen);
+    b.poll_at(seen + Duration::from_secs(59)).unwrap();
+    assert!(b.stranger_charges.contains_key(&other.ip()));
+    b.poll_at(seen + Duration::from_secs(60)).unwrap();
+    assert!(b.stranger_charges.is_empty());
+    let mut renewed = server(0, TransportConfig::default());
+    let (_, addr) = connect(&mut renewed, &mut b);
+    assert_eq!(b.peers[&addr].charges.score, 1000);
+}
+
+#[test]
+fn fresh_member_requests_exhaust_the_normal_inbound_budget() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(
+        1,
+        TransportConfig {
+            charges: PeerChargeConfig {
+                drop_threshold: 1,
+                decay_per_sec: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    b.set_view_members(BTreeSet::from([id(0)]));
+    let (remote, _) = connect(&mut a, &mut b);
+    a.try_send(remote, &get_messages(0).encode(Some(key(0))).unwrap())
+        .unwrap();
+    until(|| {
+        a.poll().unwrap();
+        assert!(b.poll().unwrap().is_empty());
+        b.peers.is_empty()
+    });
+    assert_eq!(b.charge_drops(), 1);
+    assert!(b.stranger_charges.is_empty());
+}
+
+#[test]
+fn valid_answers_for_the_wrong_target_close_the_socket() {
+    use postfiat_consensus_cobalt::v2::wire::{
+        Amendment, AmendmentBody, DontHaveRequest as Missing, EssentialSubset, TrustView,
+    };
+    let chain = Chain::decode(&[0; 53]).unwrap();
+    let amendment = Amendment {
+        chain: chain.clone(),
+        slot: 1,
+        previous: Digest([0; 48]),
+        body: AmendmentBody::Setting {
+            name: "fee".into(),
+            value: 2,
+        },
+    };
+    let d1 = Digest([1; 48]);
+    let d2 = amendment.digest().unwrap();
+    assert_ne!(d1, d2);
+    let view = TrustView::new(
+        chain,
+        Id(id(1)),
+        1,
+        1,
+        vec![EssentialSubset::new(vec![Id(id(1))], 0, 1).unwrap()],
+    )
+    .unwrap()
+    .sign(key(1))
+    .unwrap();
+    let (i2, i3) = (Id(id(2)), Id(id(3)));
+    for (request, answer) in [
+        (
+            MessageBody::GetKey(i2),
+            MessageBody::Key(Box::new(key(3).public_key.as_slice().try_into().unwrap())),
+        ),
+        (
+            MessageBody::GetAmendment(d1),
+            MessageBody::Amendment(amendment),
+        ),
+        (MessageBody::GetView(i2), MessageBody::View(view)),
+        (
+            MessageBody::GetKey(i2),
+            MessageBody::DontHave(Missing::GetKey(i3)),
+        ),
+        (
+            MessageBody::GetAmendment(d1),
+            MessageBody::DontHave(Missing::GetAmendment(d2)),
+        ),
+        (
+            MessageBody::GetView(i2),
+            MessageBody::DontHave(Missing::GetView(i3)),
+        ),
+        (
+            get_messages(0).body,
+            MessageBody::DontHave(Missing::GetMessages {
+                first_slot: 1,
+                first_time: 0,
+                senders: vec![],
+                start: 0,
+                mark: Digest([0; 48]),
+            }),
+        ),
+    ] {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let (remote, other) = connect(&mut a, &mut b);
+        let req = message(0, 0, request).encode(Some(key(0))).unwrap();
+        a.try_send(remote, &req).unwrap();
+        until(|| {
+            a.poll().unwrap();
+            b.poll().unwrap().iter().any(|e| e.frame == req)
+        });
+        let reply = message(1, 0, answer).encode(Some(key(1))).unwrap();
+        Message::decode(&reply, Some(&key(1).public_key), &|_| true).unwrap();
+        b.try_send(other, &reply).unwrap();
+        until(|| {
+            b.poll().unwrap();
+            assert!(a.poll().unwrap().is_empty());
+            a.peers.is_empty()
+        });
+    }
+}
+
+#[test]
+fn single_request_limit_preserves_oldest_target_and_accepts_out_of_order_answers() {
+    use postfiat_consensus_cobalt::v2::wire::DontHaveRequest;
+    let mut a = server(
+        0,
+        TransportConfig {
+            queue_depth: 128,
+            ..Default::default()
+        },
+    );
+    let mut b = server(1, TransportConfig::default());
+    let (remote, other) = connect(&mut a, &mut b);
+    // The confirmation is already outstanding. Queue the other 63.
+    let request = message(0, 0, MessageBody::GetKey(Id(id(2))))
+        .encode(None)
+        .unwrap();
+    for _ in 0..63 {
+        a.try_send(remote, &request).unwrap();
+    }
+    assert_eq!(
+        a.try_send(remote, &request).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    let mut count = 0;
+    until(|| {
+        a.poll().unwrap();
+        count += b.poll().unwrap().len();
+        count == 63
+    });
+    assert_eq!(
+        a.try_send(remote, &request).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    for i in [2, 0] {
+        let response = message(
+            1,
+            0,
+            MessageBody::DontHave(DontHaveRequest::GetKey(Id(id(i)))),
+        )
+        .encode(Some(key(1)))
+        .unwrap();
+        b.try_send(other, &response).unwrap();
+        until(|| {
+            b.poll().unwrap();
+            a.poll()
+                .unwrap()
+                .iter()
+                .any(|e| e.requested && e.frame == response)
+        });
+        a.try_send(remote, &request).unwrap();
+    }
+}
+
+#[test]
+fn tcp_disconnect_mid_portion_retries_the_unchanged_request() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    let request = get_messages(0);
+    let original = request.encode(Some(key(0))).unwrap();
+    let votes = [vote(1, 1), vote(1, 2)];
+    for interrupted in [true, false] {
+        let (remote, other) = connect(&mut a, &mut b);
+        a.try_send(remote, &original).unwrap();
+        let mut req = None;
+        until(|| {
+            a.poll().unwrap();
+            req = b.poll().unwrap().pop();
+            req.is_some()
+        });
+        let req = req.unwrap();
+        assert_eq!(req.frame, original);
+        let header = portion(1, &request, 2);
+        b.try_send_answer(&req, &header).unwrap();
+        b.try_send_answer(&req, &votes[0]).unwrap();
+        let mut received = Vec::new();
+        until(|| {
+            b.poll().unwrap();
+            for event in a.poll().unwrap() {
+                assert!(event.requested && event.next_request.is_none());
+                received.push(event.frame);
+            }
+            received.len() == 2
+        });
+        assert_eq!(received[0], header);
+        assert_eq!(received[1], votes[0]);
+        if interrupted {
+            b.disconnect(other);
+            until(|| {
+                assert!(a.poll().unwrap().is_empty());
+                a.peers.is_empty()
+            });
+        } else {
+            b.try_send_answer(&req, &votes[1]).unwrap();
+            until(|| {
+                b.poll().unwrap();
+                a.poll()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.requested && e.frame == votes[1] && e.next_request.is_none())
+            });
+            // The completed portion has released the outstanding request.
+            a.try_send(remote, &original).unwrap();
+        }
+    }
+}
+
+#[test]
+fn discarded_future_gossip_does_not_spend_the_connection_budget() {
+    use postfiat_consensus_cobalt::v2::{
+        slots::{GenesisConfig, RuleCatalog, CHECK_INTERVAL_MS},
+        wire::{CoinKey, EssentialSubset, TrustView},
+    };
+    let view = TrustView::new(
+        Chain::decode(&[0; 53]).unwrap(),
+        Id(id(1)),
+        1,
+        1,
+        vec![EssentialSubset::new(vec![Id(id(0))], 0, 1).unwrap()],
+    )
+    .unwrap();
+    let pk: PublicKey = key(0).public_key.as_slice().try_into().unwrap();
+    let engine = SlotsEngine::new(
+        view,
+        key(1),
+        &[pk],
+        GenesisConfig {
+            start_digest: Digest([0; 48]),
+            first_time: CHECK_INTERVAL_MS,
+            initial_validators: BTreeMap::from([(Id(id(0)), Box::new(pk))]),
+            initial_coin_keys: BTreeSet::from([(
+                Id(id(0)),
+                CoinKey::new([0x80; 96], &|_| true).unwrap(),
+            )]),
+            catalog: RuleCatalog::default(),
+        },
+        &|_| true,
+    )
+    .unwrap();
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(
+        1,
+        TransportConfig {
+            charges: PeerChargeConfig {
+                decay_per_sec: 0,
+                drop_threshold: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    b.set_view_members(BTreeSet::from([id(0)]));
+    let (remote, other) = connect(&mut a, &mut b);
+    let check = message(
+        0,
+        0,
+        MessageBody::Check {
+            time: 10 * CHECK_INTERVAL_MS,
+            pairs: vec![],
+        },
+    )
+    .encode(Some(key(0)))
+    .unwrap();
+    let boundary = vote(0, 9);
+    for f in [vote(0, 10), check, boundary.clone()] {
+        a.try_send(remote, &f).unwrap();
+    }
+    until(|| {
+        a.poll().unwrap();
+        let received = b.poll_for(&engine).unwrap();
+        assert_eq!(b.charge_drops(), 0);
+        received.iter().any(|e| e.frame == boundary)
+    });
+    assert_eq!(b.peers[&other].charges.score, 2000);
 }

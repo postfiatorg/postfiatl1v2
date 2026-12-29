@@ -1,4 +1,5 @@
 use super::*;
+use crate::v2::view::SharedSubsetImpact;
 use crate::v2::view::{safe_replacement_bound, view_change_report, within_replacement_bound};
 use crate::v2::wire::{
     DontHaveRequest as Request, ValidatorId, COBALT_SIGNATURE_CONTEXT, MESSAGE_TAG,
@@ -362,8 +363,8 @@ fn report_traverses_both_views_orders_losses_and_checks_overlap() {
     );
     let known = [
         view(id(1), vec![old.clone(), subset(&ids[9..10], 0, 1)]),
-        view(id(2), vec![old.clone(), smaller]),
-        view(id(3), vec![old.clone(), tight]),
+        view(id(2), vec![old.clone(), smaller.clone()]),
+        view(id(3), vec![old.clone(), tight.clone()]),
         view(id(4), vec![common]),
         view(id(7), vec![extra, subset(&ids[10..11], 0, 1)]),
         view(id(10), vec![subset(&ids[7..8], 0, 1)]),
@@ -375,16 +376,29 @@ fn report_traverses_both_views_orders_losses_and_checks_overlap() {
     );
     assert!(report[0].link_lost && report[0].old_linked && !report[0].new_linked);
     assert_eq!(
-        (report[0].old_liar_margin, report[0].old_fail_margin),
-        (Some(1), Some(1))
+        report[0].old_shared,
+        [SharedSubsetImpact {
+            subset: old.clone(),
+            liar_limit: 1,
+            fail_limit: 1
+        }]
+    );
+    assert!(report[0].new_shared.is_empty());
+    assert_eq!(
+        report[1].new_shared,
+        [SharedSubsetImpact {
+            subset: tight,
+            liar_limit: 1,
+            fail_limit: 0
+        }]
     );
     assert_eq!(
-        (report[1].new_liar_margin, report[1].new_fail_margin),
-        (Some(1), Some(0))
-    );
-    assert_eq!(
-        (report[2].new_liar_margin, report[2].new_fail_margin),
-        (Some(0), Some(0))
+        report[2].new_shared,
+        [SharedSubsetImpact {
+            subset: smaller,
+            liar_limit: 0,
+            fail_limit: 0
+        }]
     );
     assert!(report[1].old_fully_linked && !report[1].new_fully_linked && report[1].full_link_lost);
     assert_eq!(report[3].status, crate::v2::view::ViewStatus::Unknown);
@@ -549,9 +563,21 @@ fn proof_suffices_and_agrees_after_pruning_with_a_newcomer_and_a_view_change() {
     newcomer
         .mark_block_final(2 * STEP, [(1, first), (2, second)])
         .unwrap();
-    let get = newcomer.get_messages_request().unwrap();
     let mut peers = ids[..5].to_vec();
     peers.sort();
+    assert_eq!(newcomer.missing_view_keys(), peers);
+    assert_eq!(
+        read(5, &newcomer.get_messages_request().unwrap()).body,
+        cursor(1, STEP, vec![])
+    );
+    for id in newcomer.missing_view_keys() {
+        let req = newcomer.get_key_request(id).unwrap();
+        let reply = source.receive(&req).unwrap();
+        assert_eq!(codes(&reply), [27]);
+        newcomer.receive(&reply[0].frame).unwrap();
+    }
+    assert!(newcomer.missing_view_keys().is_empty());
+    let get = newcomer.get_messages_request().unwrap();
     assert_eq!(read(5, &get).body, cursor(1, STEP, peers));
     let mut mail = source.receive(&get).unwrap();
     assert_eq!(
@@ -570,19 +596,10 @@ fn proof_suffices_and_agrees_after_pruning_with_a_newcomer_and_a_view_change() {
     let mut asked = BTreeSet::new();
     for m in mail {
         let msg = parse(&m.frame).unwrap();
-        if !newcomer.known_keys().contains_key(&msg.sender) {
-            let req = newcomer.get_key_request(msg.sender).unwrap();
-            let reply = source.receive(&req).unwrap();
-            assert_eq!(codes(&reply), [27]);
-            newcomer.receive(&reply[0].frame).unwrap();
-        }
+        assert!(newcomer.known_keys().contains_key(&msg.sender));
         for send in newcomer.receive(&m.frame).unwrap() {
             if let GetAmendment(d) = parse(&send.frame).unwrap().body {
                 if asked.insert(d) {
-                    let req = newcomer.get_key_request(ids[0]).unwrap();
-                    newcomer
-                        .receive(&source.receive(&req).unwrap()[0].frame)
-                        .unwrap();
                     let text = source.receive(&send.frame).unwrap();
                     assert_eq!(codes(&text), [23]);
                     newcomer.receive(&text[0].frame).unwrap();
@@ -980,13 +997,45 @@ fn report_uses_one_actual_shared_subset_including_for_self() {
             item.new_linked && item.old_linked && item.new_fully_linked && item.old_fully_linked
         );
         assert_eq!(
-            (item.old_liar_margin, item.old_fail_margin),
-            (Some(2), Some(2))
+            item.old_shared,
+            [
+                SharedSubsetImpact {
+                    subset: subset(&ids, 2, 10),
+                    liar_limit: 2,
+                    fail_limit: 2
+                },
+                SharedSubsetImpact {
+                    subset: subset(&ids, 1, 8),
+                    liar_limit: 1,
+                    fail_limit: 4
+                },
+            ]
         );
-        assert_eq!(
-            (item.new_liar_margin, item.new_fail_margin),
-            (Some(2), Some(2))
-        );
+        assert_eq!(item.new_shared, item.old_shared);
+    }
+}
+
+#[test]
+fn report_shows_loss_of_second_subset_even_when_first_preserves_full_link() {
+    let ids: Vec<_> = (0..12).map(|i| ValidatorId([i; 32])).collect();
+    let s1 = SharedSubsetImpact {
+        subset: subset(&ids, 2, 10),
+        liar_limit: 2,
+        fail_limit: 2,
+    };
+    let s2 = SharedSubsetImpact {
+        subset: subset(&ids, 1, 8),
+        liar_limit: 1,
+        fail_limit: 4,
+    };
+    let current = view(ids[0], vec![s1.subset.clone(), s2.subset.clone()]);
+    let proposed = view(ids[0], vec![s1.subset.clone()]);
+    let peer = view(ids[1], current.subsets().to_vec());
+    let report = view_change_report(&current, &proposed, &[peer]).unwrap();
+    for item in &report[..2] {
+        assert_eq!(item.old_shared, [s1.clone(), s2.clone()]);
+        assert_eq!(item.new_shared, std::slice::from_ref(&s1));
+        assert!(!item.link_lost && !item.full_link_lost);
     }
 }
 
@@ -1165,12 +1214,26 @@ fn one_slot_in_two_portions_survives_restart_and_pruning() {
     for f in votes.iter().rev() {
         source.receive(f).unwrap();
     }
+    // Put a disposable INIT strictly before both FINISH digests.
+    let first_finish = parse(&votes[0]).unwrap().digest().unwrap();
+    let disposable = (0..1000)
+        .map(|i| Message {
+            sender: six().ids[5],
+            slot: 7,
+            chain: chain(),
+            body: Init(fee(7, previous, i)),
+        })
+        .find(|m| m.digest().unwrap() < first_finish)
+        .unwrap();
+    let mark = disposable.digest().unwrap();
+    let deleted = disposable.encode(Some(&six().keys[5])).unwrap();
+    source.receive(&deleted).unwrap();
     let request = read(4, &frame(4, 0, cursor(7, STEP, vec![six().ids[5]])));
     let first = source
-        .answer_get_messages_with_limit(&request, votes[0].len() - 4)
+        .answer_get_messages_with_limit(&request, deleted.len() - 4)
         .unwrap();
     assert_eq!(first.len(), 2);
-    assert_eq!(first[1].frame, votes[0]);
+    assert_eq!(first[1].frame, deleted);
     let mut open = sync::OpenPortion::new(request.clone(), six().ids[0]).unwrap();
     for f in first {
         receive_part(&mut open, &f.frame).unwrap();
@@ -1183,7 +1246,7 @@ fn one_slot_in_two_portions_survives_restart_and_pruning() {
             first_time: STEP,
             senders: vec![six().ids[5]],
             start: 1,
-            mark: parse(&votes[0]).unwrap().digest().unwrap()
+            mark
         }
     );
 
@@ -1206,6 +1269,7 @@ fn one_slot_in_two_portions_survives_restart_and_pruning() {
     source.prune_finalized().unwrap();
     let snapshot = source.stored_state();
     assert_eq!(snapshot.pruned_slots[&7], (v, 1));
+    assert!(!snapshot.stored_frames.contains(&deleted));
     assert_eq!(snapshot.retained_texts[&v.amendment_digest], a);
     let (mut source, _) = restore(0, &snapshot).unwrap();
     let second = source
@@ -1216,8 +1280,10 @@ fn one_slot_in_two_portions_survives_restart_and_pruning() {
         receive_part(&mut open, &f.frame).unwrap();
     }
     assert!(open.complete() && open.next_request().is_none());
-    assert!(second.iter().any(|f| f.frame == votes[1]));
-    assert!(!second.iter().any(|f| f.frame == votes[0]));
+    for vote in votes {
+        assert!(second.iter().any(|f| f.frame == vote));
+    }
+    assert!(!second.iter().any(|f| f.frame == deleted));
 }
 
 #[test]
@@ -1346,6 +1412,15 @@ fn portion_rejects_bad_header_vote_order_range_and_signatures() {
         let mut resumed = open_request(&open.next_request().unwrap(), 1, 0);
         assert!(receive_part(&mut resumed, bad).is_err());
     }
+    let mut checking = open_request(&req, 1, 1);
+    receive_part(&mut checking, &frame(0, 0, check(STEP, &[]))).unwrap();
+    let resume = checking.next_request().unwrap();
+    assert!(matches!(resume.body, GetMessages { start: 2, .. }));
+    let mut resumed = open_request(&resume, 1, 0);
+    assert_eq!(
+        receive_part(&mut resumed, &votes[0]),
+        Err(Error::InvalidValueSet)
+    );
     let mut open = open_request(&req, 2, 0);
     receive_part(&mut open, &frame(0, 0, check(STEP, &[]))).unwrap();
     assert!(receive_part(&mut open, &votes[0]).is_err());
@@ -1415,4 +1490,160 @@ fn archived_coin_envelopes_are_ordered_and_authenticated_in_portions() {
         receive_part(&mut open, &f.frame).unwrap();
     }
     assert!(open.complete());
+}
+
+#[test]
+fn future_slot_and_check_limits_apply_to_gossip_and_portions_without_persistence() {
+    let mut n = node(5, uniform(5));
+    let before = n.stored_state();
+    let first = n.lowest_unratified_slot() + MAX_FUTURE_SLOTS + 1;
+    let future_t = STEP + MAX_FUTURE_CHECK_MS + STEP;
+    let mut mail: Vec<_> = (first..=101).map(|k| frame(1, k, finish(true))).collect();
+    let checks_begin = mail.len();
+    mail.extend((0..92).map(|i| frame(1, 0, check(future_t + i * STEP, &[(first, START)]))));
+    let request = read(5, &n.get_messages_request().unwrap());
+    let mut open = open_request(&request, mail.len() as u32, 0);
+    for f in &mail {
+        assert!(n.receive(f).unwrap().is_empty());
+        receive_part(&mut open, f).unwrap();
+        assert!(n.receive(f).unwrap().is_empty());
+    }
+    assert!(open.complete());
+    assert_eq!(n.buffered_counts(), (0, 0, 0));
+    assert!(n.stored_messages().is_empty());
+    assert_eq!(n.stored_state(), before);
+
+    // An in-window CHECK is a signed whole, but its far pair must not
+    // create a mention or trigger a text request, even after recovery.
+    for i in [1, 2] {
+        assert!(n
+            .receive(&frame(
+                i,
+                0,
+                check(STEP + MAX_FUTURE_CHECK_MS, &[(first, START)])
+            ))
+            .unwrap()
+            .is_empty());
+    }
+    assert_eq!(n.buffered_counts(), (0, 1, 0));
+    let (mut n, due) = restore(5, &n.stored_state()).unwrap();
+    assert!(due.is_empty());
+    assert_eq!(n.buffered_counts(), (0, 1, 0));
+
+    proof(&mut n, 1, val(&fee(1, START, 1), STEP));
+    n.tick(2 * STEP).unwrap();
+    let (mut n, _) = restore(5, &n.stored_state()).unwrap();
+    let retry = read(5, &n.get_messages_request().unwrap());
+    assert!(matches!(
+        retry.body,
+        GetMessages {
+            first_slot: 2,
+            start: 0,
+            ..
+        }
+    ));
+    let mut open = open_request(&retry, 2, 0);
+    for f in [&mail[0], &mail[checks_begin]] {
+        receive_part(&mut open, f).unwrap();
+        n.receive(f).unwrap();
+        assert!(n.stored_messages().contains(f));
+    }
+    assert!(open.complete());
+    for f in [&mail[1], &mail[checks_begin + 1]] {
+        assert!(n.receive(f).unwrap().is_empty());
+        assert!(!n.stored_messages().contains(f));
+    }
+}
+
+#[test]
+fn later_view_votes_survive_restart_and_pruning_without_changing_the_original_run() {
+    let key = signature::keygen_from_seed(MlDsa87, &[6; 32]).unwrap();
+    let later_id = ValidatorId::from_public_key(&key.public_key).unwrap();
+    let mut members = six().ids[..5].to_vec();
+    members.push(later_id);
+    let later = TrustView::new(chain(), six().ids[0], 5, 2, vec![subset(&members, 1, 5)]).unwrap();
+    let a = fee(1, START, 1);
+    let v = val(&a, STEP);
+    let late = [accept(v), finish(true), ValueFinish { round: 0, value: v }].map(|body| {
+        Message {
+            chain: chain(),
+            sender: later_id,
+            slot: 1,
+            body,
+        }
+        .encode(Some(&key))
+        .unwrap()
+    });
+    for pruned in [false, true] {
+        let mut n = node(0, uniform(0));
+        n.install_view(later.clone()).unwrap();
+        n.receive(&frame(
+            1,
+            0,
+            Key(Box::new(key.public_key.as_slice().try_into().unwrap())),
+        ))
+        .unwrap();
+        n.propose(a.clone()).unwrap();
+        for f in &late {
+            assert!(n.receive(f).unwrap().is_empty());
+            assert!(!n.stored_messages().contains(f));
+        }
+        proof(&mut n, 1, v);
+        assert_eq!(n.ratified()[&1], v);
+        n.mark_block_final(STEP, [(1, v)]).unwrap();
+        if pruned {
+            n.prune_finalized().unwrap();
+        }
+        let mut invalid = late[0].clone();
+        *invalid.last_mut().unwrap() ^= 1;
+        assert!(n.receive(&invalid).is_err());
+        for f in &late {
+            n.receive(f).unwrap();
+            n.receive(f).unwrap();
+        }
+        for compact in [false, true] {
+            if compact {
+                n.prune_finalized().unwrap();
+                assert!(n.stored_state().pruned_slots.contains_key(&1));
+            }
+            let mut stored = n.stored_state();
+            stored.stored_frames.reverse();
+            (n, _) = restore(0, &stored).unwrap();
+            let proof = n.slot_proof(1).unwrap();
+            assert_eq!(proof.keys[&later_id].as_slice(), key.public_key);
+            let answer = n
+                .receive(&frame(5, 0, cursor(1, STEP, vec![later_id])))
+                .unwrap();
+            for f in &late {
+                assert_eq!(proof.frames.iter().filter(|x| *x == f).count(), 1);
+                assert!(answer.iter().any(|o| o.frame == *f));
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_pruned_relay_commits_neither_the_vote_nor_its_sender() {
+    let a = fee(1, START, 1);
+    let v = val(&a, STEP);
+    let mut n = node(0, uniform(0));
+    n.propose(a).unwrap();
+    proof(&mut n, 1, v);
+    n.mark_block_final(STEP, [(1, v)]).unwrap();
+    n.prune_finalized().unwrap();
+    let mut stored = n.stored_state();
+    // The second vote reaches weak support and requires an own relay.
+    stored.stored_frames = vec![frame(1, 1, accept(v))];
+    let mut mismatched = signature::keygen_from_seed(MlDsa87, &[42; 32]).unwrap();
+    mismatched.public_key = six().public[0].to_vec();
+    let (mut broken, _) =
+        SlotsEngine::from_stored_state(genesis(), &mismatched, &[], &stored, &|_| true).unwrap();
+    let vote = frame(2, 1, accept(v));
+    for _ in 0..2 {
+        assert!(broken.receive(&vote).is_err());
+        assert_eq!(broken.stored_state(), stored);
+    }
+    let (mut healthy, _) = restore(0, &stored).unwrap();
+    assert_eq!(codes(&healthy.receive(&vote).unwrap()), [5]);
+    assert_eq!(healthy.slot_proof(1).unwrap().frames.len(), 3);
 }

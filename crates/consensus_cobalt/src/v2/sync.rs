@@ -1,7 +1,7 @@
 //! COB-4, COB-5 and COB-19. Directory traffic never enters agreement logs.
 //! Proofs are ordinary signed votes, checked using the receiver's own views.
 
-use super::{SlotsEngine, StoredState, CHECK_INTERVAL_MS};
+use super::{SlotsEngine, StoredState, Validators, CHECK_INTERVAL_MS};
 use crate::v2::broadcast::Outbound;
 use crate::v2::wire::{
     CheckCoinKey, Digest, DontHaveRequest, Error, Message, MessageBody, ParsedFrame, PublicKey,
@@ -276,9 +276,8 @@ impl SlotsEngine<'_> {
         self.get_messages_request_for(self.owner())
     }
 
-    pub fn get_messages_request_for(&self, _peer: ValidatorId) -> Result<Vec<u8>, Error> {
+    fn sync_peers(&self) -> Validators {
         let first_slot = self.lowest_unratified_slot();
-        let first_time = self.first_incomplete_time().ok_or(Error::InvalidTime)?;
         let mut peers = self.view(first_slot).trusted_list();
         for view in self
             .state
@@ -294,6 +293,22 @@ impl SlotsEngine<'_> {
             }
         }
         peers.remove(&self.owner());
+        peers
+    }
+
+    /// Fetch these keys before asking for their owners' forwarded votes.
+    pub fn missing_view_keys(&self) -> Vec<ValidatorId> {
+        self.sync_peers()
+            .into_iter()
+            .filter(|id| !self.keys.contains_key(id))
+            .collect()
+    }
+
+    pub fn get_messages_request_for(&self, _peer: ValidatorId) -> Result<Vec<u8>, Error> {
+        let first_slot = self.lowest_unratified_slot();
+        let first_time = self.first_incomplete_time().ok_or(Error::InvalidTime)?;
+        let mut peers = self.sync_peers();
+        peers.retain(|id| self.keys.contains_key(id));
         self.request(GetMessages {
             first_slot,
             first_time,
@@ -507,13 +522,20 @@ impl SlotsEngine<'_> {
         frame: &[u8],
     ) -> Result<Vec<Outbound>, Error> {
         if self.state.pruned_slots.contains_key(&msg.slot) {
-            if !self.record_proof(msg) {
+            let key = Self::proof_key(msg);
+            let mut ids = self.proof_senders.get(&key).cloned().unwrap_or_default();
+            if !ids.insert(msg.sender) {
                 return Ok(Vec::new());
             }
+            // Sign before committing either the triggering vote or our relay.
+            let relay = self.relay_proof(key, &ids)?;
             self.frames.push(frame.to_vec());
-            let mut out = Vec::new();
-            self.relay_proof(Self::proof_key(msg), &mut out)?;
-            return Ok(out);
+            if let Some(send) = &relay {
+                ids.insert(self.owner());
+                self.frames.push(send.frame.clone());
+            }
+            self.proof_senders.insert(key, ids);
+            return Ok(relay.into_iter().collect());
         }
         // Count earlier votes against the same COB-20 cap, including
         // a sender's conflicting FINISH already in a live run.
@@ -545,17 +567,25 @@ impl SlotsEngine<'_> {
 
     pub(super) fn relay_pruned_proofs(&mut self, out: &mut Vec<Outbound>) -> Result<(), Error> {
         for key in self.proof_senders.keys().copied().collect::<Vec<_>>() {
-            self.relay_proof(key, out)?;
+            if let Some(send) = self.relay_proof(key, &self.proof_senders[&key])? {
+                let owner = self.owner();
+                self.proof_senders.get_mut(&key).unwrap().insert(owner);
+                self.frames.push(send.frame.clone());
+                out.push(send);
+            }
         }
         Ok(())
     }
 
-    fn relay_proof(&mut self, key: (u64, u8, u32), out: &mut Vec<Outbound>) -> Result<(), Error> {
+    fn relay_proof(
+        &self,
+        key: (u64, u8, u32),
+        ids: &Validators,
+    ) -> Result<Option<Outbound>, Error> {
         let (k, kind, question) = key;
         let owner = self.owner();
-        let ids = &self.proof_senders[&key];
         if ids.contains(&owner) || !self.view(k).has_weak_support(ids) {
-            return Ok(());
+            return Ok(None);
         }
         let (value, round) = self.decision(k).ok_or(Error::InconsistentLog)?;
         let body = match kind {
@@ -571,15 +601,12 @@ impl SlotsEngine<'_> {
             },
             _ => return Err(Error::InconsistentLog),
         };
-        let send = self.outgoing(None, k, body)?;
-        self.proof_senders.get_mut(&key).unwrap().insert(owner);
-        self.frames.push(send.frame.clone());
-        out.push(send);
-        Ok(())
+        self.outgoing(None, k, body).map(Some)
     }
 
     fn proof_vote(&self, msg: &Message, value: Value, round: u32) -> bool {
-        (msg.sender == self.owner() || self.listens(msg)) && proves(&msg.body, value, round)
+        (msg.sender == self.owner() || self.trusts_in_any_view(msg.sender))
+            && proves(&msg.body, value, round)
     }
 
     pub fn slot_proof(&self, slot: u64) -> Option<SlotProof> {
@@ -684,6 +711,7 @@ impl SlotsEngine<'_> {
         {
             return Err(Error::InconsistentLog);
         }
+        restored.advance_time(self.now_ms);
         restored.requested_keys = std::mem::take(&mut self.requested_keys);
         *self = restored;
         Ok(())

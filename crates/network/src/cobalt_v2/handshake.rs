@@ -1,11 +1,13 @@
 use super::*;
+use crate::validator_session::{
+    decapsulate_ml_kem_1024, encapsulate_ml_kem_1024, generate_ml_kem_1024,
+};
 use aws_lc_rs::{
     kem,
     rand::{SecureRandom, SystemRandom},
 };
 use postfiat_crypto_provider::{
-    mlkem::MlKem, sha3_256_bytes, sha3_384_bytes, signature, SignatureScheme::MlDsa87,
-    ML_DSA_87_SIGNATURE_BYTES,
+    sha3_256_bytes, sha3_384_bytes, signature, SignatureScheme::MlDsa87, ML_DSA_87_SIGNATURE_BYTES,
 };
 
 const CONTEXT: &[u8] = b"postfiat.cobalt.v2";
@@ -106,12 +108,7 @@ impl Handshake {
         let mut outgoing = Vec::new();
         let mut ephemeral = None;
         if client {
-            let dk = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).map_err(invalid)?;
-            let ek = dk
-                .encapsulation_key()
-                .and_then(|k| k.key_bytes())
-                .map_err(invalid)?;
-            MlKem::Kem1024.check_public(ek.as_ref()).map_err(invalid)?;
+            let (dk, ek) = generate_ml_kem_1024().map_err(invalid)?;
             let (hello, parent) = local.signed(None, ek.as_ref())?;
             outgoing = hello;
             ephemeral = Some((dk, parent));
@@ -132,9 +129,14 @@ impl Handshake {
         })
     }
 
-    pub fn silent(&self) -> bool {
-        self.read == 0
+    pub fn progress_stage(&self) -> u8 {
+        if self.waiting.is_some() {
+            2
+        } else {
+            u8::from(self.remote_id.is_some())
+        }
     }
+
     pub fn expired(&self, now: Instant, timeout: Duration) -> bool {
         now.duration_since(self.start) >= timeout
     }
@@ -155,13 +157,10 @@ impl Handshake {
             .map_err(invalid)?;
         let digest = sha3_384_bytes(&bytes);
         let session = if let Some((dk, _)) = self.ephemeral.take() {
-            MlKem::Kem1024.check_ciphertext(material).map_err(invalid)?;
-            let secret = dk.decapsulate(material.into()).map_err(invalid)?;
+            let secret = decapsulate_ml_kem_1024(&dk, material).map_err(invalid)?;
             Session::new(secret.as_ref(), &digest, true)?
         } else {
-            MlKem::Kem1024.check_public(material).map_err(invalid)?;
-            let ek = kem::EncapsulationKey::new(&kem::ML_KEM_1024, material).map_err(invalid)?;
-            let (ct, secret) = ek.encapsulate().map_err(invalid)?;
+            let (ct, secret) = encapsulate_ml_kem_1024(material).map_err(invalid)?;
             let (reply, reply_digest) = local.signed(Some(&digest), ct.as_ref())?;
             self.outgoing = reply;
             Session::new(secret.as_ref(), &reply_digest, false)?
@@ -186,8 +185,14 @@ impl Handshake {
             }
         }
         if let Some(peer) = &mut self.waiting {
-            peer.first = self.first.read(&mut self.stream, &mut peer.session, buf)?;
-            if peer.first.is_some() {
+            if let Some(frame) = self.first.read_with_limit(
+                &mut self.stream,
+                &mut peer.session,
+                buf,
+                COBALT_V2_MAX_CONFIRM_FRAME_BYTES,
+            )? {
+                requests::validate_confirmation(&frame, &local.chain, peer.id, &peer.key)?;
+                peer.first = Some(frame);
                 return Ok(self.waiting.take());
             }
             return Ok(None);

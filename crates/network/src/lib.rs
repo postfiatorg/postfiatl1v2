@@ -1,5 +1,6 @@
 pub mod cobalt_v2;
 pub mod pfnet;
+pub mod validator_session;
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};

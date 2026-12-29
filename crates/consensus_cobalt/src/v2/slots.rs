@@ -26,6 +26,8 @@ pub use sync::SlotProof;
 
 /// Appendix A: times are u64 in milliseconds; COB-14 ticks every 15 seconds.
 pub const CHECK_INTERVAL_MS: u64 = 15_000;
+pub const MAX_FUTURE_SLOTS: u64 = 8;
+pub const MAX_FUTURE_CHECK_MS: u64 = 120_000;
 pub const MAX_GET_AMENDMENTS_PER_STEP: usize = 8;
 type Pair = (u64, Digest);
 type Checks = BTreeMap<ValidatorId, Arc<[Pair]>>;
@@ -288,6 +290,7 @@ struct State<'a> {
 }
 
 pub struct SlotsEngine<'a> {
+    now_ms: u64,
     genesis: Arc<GenesisConfig>,
     signer: &'a SignatureKeyPair,
     keys: Keyring,
@@ -325,6 +328,7 @@ impl<'a> SlotsEngine<'a> {
         let keys = keyring(view.owner, signer, known_keys)?;
         let projection = Arc::new(SlotState::start(&genesis, check)?);
         Ok(Self {
+            now_ms: genesis.first_time,
             genesis: Arc::new(genesis),
             signer,
             keys,
@@ -365,6 +369,7 @@ impl<'a> SlotsEngine<'a> {
         change: impl FnOnce(&mut Self, &BTreeMap<u64, Checks>) -> Result<Vec<Outbound>, Error>,
     ) -> Result<Vec<Outbound>, Error> {
         let mut next = Self {
+            now_ms: self.now_ms,
             genesis: self.genesis.clone(),
             signer: self.signer,
             keys: self.keys.clone(),
@@ -382,6 +387,15 @@ impl<'a> SlotsEngine<'a> {
         self.state = next.state;
         self.frames.extend(next.frames);
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_counts(&self) -> (usize, usize, usize) {
+        (
+            self.state.slots.len(),
+            self.checks.len(),
+            self.state.mentioners.len(),
+        )
     }
 
     pub fn stored_messages(&self) -> &[Vec<u8>] {
@@ -849,7 +863,10 @@ impl<'a> SlotsEngine<'a> {
 
     fn mention(&mut self, pair: Pair, sender: ValidatorId) {
         let (k, d) = pair;
-        if self.amendment(d).is_some() || self.state.pruned_slots.contains_key(&k) {
+        if self.too_far_ahead(k)
+            || self.amendment(d).is_some()
+            || self.state.pruned_slots.contains_key(&k)
+        {
             return;
         }
         let view = self.view(k).clone();
@@ -957,6 +974,7 @@ impl<'a> SlotsEngine<'a> {
         }
         self.state.listed_amendments.extend(additions);
         self.state.final_block_z = Some(z);
+        self.advance_time(z);
         self.state.used_through = self.state.used_through.max(self.lowest_unratified_slot());
         Ok(())
     }
@@ -1022,7 +1040,13 @@ impl<'a> SlotsEngine<'a> {
                 .all(|(k, v)| v.time > z || self.state.listed_amendments.get(k) == Some(v))
     }
 
+    /// Advance the local time supplied by the caller without emitting CHECKs.
+    pub fn advance_time(&mut self, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
+    }
+
     pub fn tick(&mut self, now: u64) -> Result<Vec<Outbound>, Error> {
+        self.advance_time(now);
         // COB-14 / COB-19 (3): skip times already on disk or covered by a final block.
         let floor = match (self.state.last_check_t, self.state.final_block_z) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -1174,6 +1198,34 @@ impl<'a> SlotsEngine<'a> {
         Ok(())
     }
 
+    fn trusts_in_any_view(&self, id: ValidatorId) -> bool {
+        self.state.views.iter().any(|v| v.trusts(id))
+    }
+
+    fn too_far_ahead(&self, k: u64) -> bool {
+        k > self
+            .lowest_unratified_slot()
+            .saturating_add(MAX_FUTURE_SLOTS)
+    }
+
+    fn beyond_window(&self, msg: &Message) -> bool {
+        self.too_far_ahead(msg.slot)
+            || matches!(msg.body, MessageBody::Check { time, .. }
+                if time > self.now_ms.saturating_add(MAX_FUTURE_CHECK_MS))
+    }
+
+    /// The transport can discard future gossip before charging a live peer.
+    /// PORTION frames still go through the cursor and signature checks first.
+    pub fn drops_future_gossip(&self, peer: ValidatorId, frame: &[u8]) -> bool {
+        ParsedFrame::parse(frame, self.check).is_ok_and(|parsed| {
+            let msg = &parsed.message;
+            msg.sender == peer
+                && msg.chain == self.state.views[0].chain
+                && self.beyond_window(msg)
+                && self.listens(msg)
+        })
+    }
+
     // CHECK has no slot. An earlier view still matters while it can
     // enable an ACCEPT. Later installed views may need these CHECKs too.
     fn listens(&self, msg: &Message) -> bool {
@@ -1188,7 +1240,7 @@ impl<'a> SlotsEngine<'a> {
                         .any(|v| v.first_slot > open && v.trusts(msg.sender))
                     || (1..open).any(|k| self.active(k) && self.view(k).trusts(msg.sender))
             }
-            MessageBody::Amendment(_) => self.state.views.iter().any(|v| v.trusts(msg.sender)),
+            MessageBody::Amendment(_) => self.trusts_in_any_view(msg.sender),
             _ => self.view(msg.slot).trusts(msg.sender),
         }
     }
@@ -1216,14 +1268,28 @@ impl<'a> SlotsEngine<'a> {
         if matches!(parsed.message.body.type_code(), 20..=22 | 24..=27) {
             return self.receive_sync(parsed, None);
         }
-        if parsed.message.sender == self.owner() || !self.listens(&parsed.message) {
+        let msg = &parsed.message;
+        let late = msg.slot != 0
+            && self
+                .decision(msg.slot)
+                .is_some_and(|(value, round)| sync::proves(&msg.body, value, round));
+        if late {
+            if msg.sender != self.owner() && !self.trusts_in_any_view(msg.sender) {
+                return Ok(Vec::new());
+            }
+        } else if msg.sender == self.owner() || !self.listens(msg) {
+            return Ok(Vec::new());
+        }
+        if msg.chain != self.state.views[0].chain {
+            return Err(Error::WrongChain);
+        }
+        // COB-20 (4) applies equally to gossip and forwarded portion frames.
+        if self.beyond_window(msg) {
             return Ok(Vec::new());
         }
         let msg = self.verify(parsed)?;
-        if let Some((value, round)) = self.decision(msg.slot) {
-            if sync::proves(&msg.body, value, round) {
-                return self.late_proof(&msg, frame);
-            }
+        if late {
+            return self.late_proof(&msg, frame);
         }
         if msg.slot != 0 && !self.active(msg.slot)
             || matches!(msg.body, MessageBody::Check { time, .. }
@@ -1382,6 +1448,7 @@ impl<'a> SlotsEngine<'a> {
             &snapshot,
             self.check,
         )?;
+        engine.advance_time(self.now_ms);
         engine.requested_keys = std::mem::take(&mut self.requested_keys);
         *self = engine;
         Ok(sends)
@@ -1432,35 +1499,28 @@ impl<'a> SlotsEngine<'a> {
             engine.state.yeses.insert(digest, a);
         }
         let mut store = StoredVotes::default();
+        let mut deferred_proofs = Vec::new();
         for frame in &stored.stored_frames {
             let parsed = ParsedFrame::parse_run(frame, check)?;
-            let msg = &parsed.message;
-            // Before rebuilding the ratified prefix all views are active,
-            // so CHECKs from any previously installed view survive recovery.
-            if msg.sender != engine.owner() && !engine.listens(msg) {
-                // Future mail can predate a change of view. Archive it
-                // without counting it or soliciting any further messages.
-                if !engine
-                    .state
-                    .views
-                    .iter()
-                    .any(|v| v.first_slot <= msg.slot && v.trusts(msg.sender))
-                {
-                    return Err(Error::InconsistentLog);
-                }
-                let msg = engine.verify(parsed)?;
-                engine.state.archived_through = engine.state.archived_through.max(msg.slot);
-                engine.frames.push(frame.clone());
-                continue;
-            }
             let msg = engine.verify(parsed)?;
             if let Some(&(winner, round)) = stored.pruned_slots.get(&msg.slot) {
-                if !sync::proves(&msg.body, winner, round) {
+                if (msg.sender != engine.owner() && !engine.trusts_in_any_view(msg.sender))
+                    || !sync::proves(&msg.body, winner, round)
+                {
                     return Err(Error::InconsistentLog);
                 }
                 if engine.record_proof(&msg) {
                     engine.frames.push(frame.clone());
                 }
+                continue;
+            }
+            if msg.sender != engine.owner() && !engine.listens(&msg) {
+                if !engine.trusts_in_any_view(msg.sender) {
+                    return Err(Error::InconsistentLog);
+                }
+                // Never count another view's proof toward the original decision.
+                // Check it once the fixed run has been rebuilt.
+                deferred_proofs.push((msg, frame));
                 continue;
             }
             if engine.load(msg, &mut store)? {
@@ -1561,6 +1621,29 @@ impl<'a> SlotsEngine<'a> {
         }
         engine.activate_slot(engine.lowest_unratified_slot(), &mut out)?;
         engine.relay_pruned_proofs(&mut out)?;
+        for (msg, frame) in deferred_proofs {
+            if engine
+                .decision(msg.slot)
+                .is_some_and(|(v, r)| sync::proves(&msg.body, v, r))
+            {
+                engine.late_proof(&msg, frame)?;
+            } else if engine
+                .state
+                .views
+                .iter()
+                .any(|v| v.first_slot <= msg.slot && v.trusts(msg.sender))
+            {
+                // Buffered mail may predate a change of view.
+                engine.state.archived_through = engine.state.archived_through.max(msg.slot);
+                engine.frames.push(frame.clone());
+            } else {
+                return Err(Error::InconsistentLog);
+            }
+        }
+        engine.advance_time(engine.last_check_t().unwrap_or_default());
+        for (pair, sender) in store.mentions {
+            engine.mention(pair, sender);
+        }
         out.extend(engine.missing_amendment_requests()?);
         Ok((engine, out))
     }
@@ -1625,9 +1708,9 @@ impl<'a> SlotsEngine<'a> {
         if own {
             self.state.used_through = self.state.used_through.max(k);
         } else {
-            for pair in references(&msg) {
-                self.mention(pair, sender);
-            }
+            store
+                .mentions
+                .extend(references(&msg).into_iter().map(|pair| (pair, sender)));
         }
         match &msg.body {
             Init(_) | Echo { .. } | Ready { .. } => {
@@ -1692,6 +1775,7 @@ struct StoredVotes {
     broadcast: BTreeMap<Ballot, Vec<(Action, ())>>,
     values: BTreeMap<u64, Recovery>,
     stamps: BTreeSet<(u64, Value)>,
+    mentions: Vec<(Pair, ValidatorId)>,
     fetched: BTreeMap<Digest, Amendment>,
 }
 

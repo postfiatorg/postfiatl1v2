@@ -168,16 +168,21 @@ impl TrustGraph {
     }
 }
 
-/// COB-4 (4). Margins describe a shared subset's capacity, not observations
-/// about which members are honest or working. None means no qualifying subset.
+/// COB-4 (4). Capacity of one shared subset, independent of observations
+/// about which members are currently honest or working.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedSubsetImpact {
+    pub subset: EssentialSubset,
+    pub liar_limit: usize,
+    pub fail_limit: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewLinkImpact {
     pub peer: ValidatorId,
     pub status: ViewStatus,
-    pub old_liar_margin: Option<usize>,
-    pub new_liar_margin: Option<usize>,
-    pub old_fail_margin: Option<usize>,
-    pub new_fail_margin: Option<usize>,
+    pub old_shared: Vec<SharedSubsetImpact>,
+    pub new_shared: Vec<SharedSubsetImpact>,
     pub old_linked: bool,
     pub new_linked: bool,
     pub old_fully_linked: bool,
@@ -192,20 +197,17 @@ pub enum ViewStatus {
     Unknown,
 }
 
-fn margins(view: &TrustView, peer: Option<&TrustView>) -> (Option<usize>, Option<usize>) {
-    // With no observations of liars or outages, use the same link tests
-    // as TrustGraph with all members working. Prefer a full link, then
-    // maximize t and break ties by spare capacity on that very subset.
-    let best = view
-        .subsets()
+fn shared(view: &TrustView, peer: Option<&TrustView>) -> Vec<SharedSubsetImpact> {
+    // Preserve the order of the owner's signed view.
+    view.subsets()
         .iter()
         .filter(|s| peer.is_some_and(|p| p.subsets().contains(s)))
-        .map(|s| {
-            let spare = s.members().len() - s.q();
-            (s.t() <= spare, s.t(), spare)
+        .map(|s| SharedSubsetImpact {
+            subset: s.clone(),
+            liar_limit: s.t(),
+            fail_limit: s.members().len() - s.q(),
         })
-        .max();
-    best.map_or((None, None), |(_, t, spare)| (Some(t), Some(spare)))
+        .collect()
 }
 
 /// Follow the union of both trusted lists through the supplied views. A
@@ -237,14 +239,13 @@ pub fn view_change_report(
         if let Some(view) = other.filter(|_| !own) {
             pending.extend(view.trusted_list());
         }
-        let (old_liar_margin, old_fail_margin) =
-            margins(current, if own { Some(current) } else { other });
-        let (new_liar_margin, new_fail_margin) =
-            margins(proposed, if own { Some(proposed) } else { other });
-        let old_linked = old_liar_margin.is_some();
-        let new_linked = new_liar_margin.is_some();
-        let old_fully_linked = old_linked && old_liar_margin <= old_fail_margin;
-        let new_fully_linked = new_linked && new_liar_margin <= new_fail_margin;
+        let old_shared = shared(current, if own { Some(current) } else { other });
+        let new_shared = shared(proposed, if own { Some(proposed) } else { other });
+        let old_linked = !old_shared.is_empty();
+        let new_linked = !new_shared.is_empty();
+        let full = |s: &SharedSubsetImpact| s.liar_limit <= s.fail_limit;
+        let old_fully_linked = old_shared.iter().any(full);
+        let new_fully_linked = new_shared.iter().any(full);
         report.push(ViewLinkImpact {
             peer,
             status: if own || other.is_some() {
@@ -252,10 +253,8 @@ pub fn view_change_report(
             } else {
                 ViewStatus::Unknown
             },
-            old_liar_margin,
-            new_liar_margin,
-            old_fail_margin,
-            new_fail_margin,
+            old_shared,
+            new_shared,
             old_linked,
             new_linked,
             old_fully_linked,
@@ -270,8 +269,7 @@ pub fn view_change_report(
         } else if p.full_link_lost {
             1
         } else if p.status == ViewStatus::Unknown
-            || p.new_liar_margin < p.old_liar_margin
-            || p.new_fail_margin < p.old_fail_margin
+            || p.old_shared.iter().any(|s| !p.new_shared.contains(s))
         {
             2
         } else {

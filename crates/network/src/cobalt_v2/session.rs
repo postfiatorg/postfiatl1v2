@@ -1,52 +1,19 @@
 //! Appendix A uses the R7 directional key schedule. The four plaintext
 //! length bytes stay visible on the wire and are authenticated as AAD.
 use super::*;
-use aws_lc_rs::{aead, digest, hkdf};
+use crate::validator_session::{DirectionalSession, HELLO_V2};
 use postfiat_crypto_provider::bytes_to_hex;
 
-const LABEL: &[u8] = b"postfiat-validator-session-mldsa-v2";
+const LABEL: &[u8] = HELLO_V2.as_bytes();
 pub(super) const TAG_BYTES: usize = 16;
 
-struct Direction {
-    key: aead::LessSafeKey,
-    seq: u64,
-}
-
-impl Direction {
-    fn new(prk: &hkdf::Prk, label: &[u8]) -> io::Result<Self> {
-        let info = [LABEL, label];
-        let okm = prk.expand(&info, &aead::AES_256_GCM).map_err(invalid)?;
-        let key = aead::LessSafeKey::new(aead::UnboundKey::from(okm));
-        Ok(Self { key, seq: 0 })
-    }
-
-    fn next(&mut self) -> io::Result<aead::Nonce> {
-        let seq = self.seq;
-        self.seq = seq.checked_add(1).ok_or(ErrorKind::InvalidData)?;
-        let mut nonce = [0; 12];
-        nonce[4..].copy_from_slice(&seq.to_be_bytes());
-        Ok(aead::Nonce::assume_unique_for_key(nonce))
-    }
-}
-
-pub(super) struct Session {
-    outgoing: Direction,
-    incoming: Direction,
-}
+pub(super) struct Session(DirectionalSession);
 
 impl Session {
     pub fn new(secret: &[u8], reply_digest: &[u8; 48], client: bool) -> io::Result<Self> {
-        let reply_hex = bytes_to_hex(reply_digest);
-        let salt = digest::digest(&digest::SHA384, reply_hex.as_bytes());
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, salt.as_ref()).extract(secret);
-        let initiator = Direction::new(&prk, b"initiator")?;
-        let responder = Direction::new(&prk, b"responder")?;
-        let (outgoing, incoming) = if client {
-            (initiator, responder)
-        } else {
-            (responder, initiator)
-        };
-        Ok(Self { outgoing, incoming })
+        DirectionalSession::new(HELLO_V2, secret, &bytes_to_hex(reply_digest), client)
+            .map(Self)
+            .map_err(invalid)
     }
 
     pub fn seal(&mut self, frame: &[u8]) -> io::Result<Vec<u8>> {
@@ -56,15 +23,9 @@ impl Session {
         }
         let mut wire = Vec::with_capacity(frame.len() + TAG_BYTES);
         wire.extend_from_slice(frame);
-        let nonce = self.outgoing.next()?;
         let tag = self
-            .outgoing
-            .key
-            .seal_in_place_separate_tag(
-                nonce,
-                aead::Aad::from([LABEL, len].concat()),
-                &mut wire[PREFIX..],
-            )
+            .0
+            .seal_in_place_separate_tag(&[LABEL, len].concat(), &mut wire[PREFIX..])
             .map_err(invalid)?;
         wire.extend_from_slice(tag.as_ref());
         Ok(wire)
@@ -78,10 +39,8 @@ impl Session {
         if encrypted.len() != n + TAG_BYTES {
             return Err(ErrorKind::InvalidData.into());
         }
-        let nonce = self.incoming.next()?;
-        self.incoming
-            .key
-            .open_in_place(nonce, aead::Aad::from([LABEL, len].concat()), encrypted)
+        self.0
+            .open_in_place(&[LABEL, len].concat(), encrypted)
             .map_err(invalid)?;
         wire.truncate(PREFIX + n);
         Ok(wire)
@@ -89,7 +48,7 @@ impl Session {
 
     #[cfg(test)]
     pub fn set_send_counter(&mut self, seq: u64) {
-        self.outgoing.seq = seq;
+        self.0.set_send_counter(seq);
     }
 }
 
@@ -106,11 +65,12 @@ impl FrameReader {
         self.bytes.len()
     }
 
-    pub fn read(
+    pub fn read_with_limit(
         &mut self,
         stream: &mut TcpStream,
         session: &mut Session,
         buf: &mut [u8; QUANTUM],
+        max_frame_bytes: usize,
     ) -> io::Result<Option<Vec<u8>>> {
         let target = self.target.max(PREFIX);
         let count = (target - self.bytes.len()).min(QUANTUM);
@@ -118,7 +78,7 @@ impl FrameReader {
         if n == 0 {
             return Ok(None);
         }
-        if self.bytes.capacity() >= COBALT_V2_MAX_FRAME_BYTES / 2
+        if self.bytes.capacity() >= max_frame_bytes / 2
             && self.bytes.len() + n > self.bytes.capacity()
         {
             self.bytes.reserve_exact(target - self.bytes.len());
@@ -128,7 +88,11 @@ impl FrameReader {
             return Ok(None);
         }
         if target == PREFIX {
-            self.target = PREFIX + body_len(&self.bytes)? + TAG_BYTES;
+            let n = body_len(&self.bytes)?;
+            if n > max_frame_bytes {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            self.target = PREFIX + n + TAG_BYTES;
             return Ok(None);
         }
         self.target = 0;
