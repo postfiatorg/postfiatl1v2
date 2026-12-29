@@ -1,0 +1,1437 @@
+use super::binary::{BinaryEngine, BinaryMessage, BitSet};
+use super::broadcast::BroadcastEngine;
+use super::slots::*;
+use super::tests::{chain, frame, read, six, subset, uniform, view, Schedule};
+use super::value::ValueEngine;
+use super::wire::{
+    Amendment, AmendmentBody, CoinKey, Digest, Error, Message, MessageBody, ParsedFrame, TrustView,
+    ValidatorAction, Value,
+};
+use postfiat_crypto_provider::{signature, SignatureScheme::MlDsa87, ML_DSA_87_SIGNATURE_BYTES};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use MessageBody::*;
+
+const START: Digest = Digest([7; 48]);
+const LIAR: usize = 5;
+const STEP: u64 = CHECK_INTERVAL_MS;
+
+fn coin_key(i: u8) -> CoinKey {
+    let mut bytes = [i; 96];
+    bytes[0] = 0x80;
+    CoinKey::new(bytes, &|_| true).unwrap()
+}
+
+fn genesis() -> GenesisConfig {
+    GenesisConfig {
+        start_digest: START,
+        first_time: STEP,
+        initial_validators: (0..2)
+            .map(|i| (six().ids[i], Box::new(six().public[i + 2])))
+            .collect(),
+        initial_coin_keys: BTreeSet::from([
+            (six().ids[0], coin_key(0)),
+            (six().ids[1], coin_key(1)),
+        ]),
+        catalog: RuleCatalog {
+            switches: BTreeMap::from([("upgrade".into(), false)]),
+            settings: BTreeMap::from([
+                (
+                    "fee".into(),
+                    SettingRule {
+                        initial: 0,
+                        min: 0,
+                        max: 100,
+                        required_switch: None,
+                        widened: Some(("upgrade".into(), 0, 200)),
+                    },
+                ),
+                (
+                    "capacity".into(),
+                    SettingRule {
+                        initial: 2,
+                        min: 1,
+                        max: 10,
+                        required_switch: Some("upgrade".into()),
+                        widened: None,
+                    },
+                ),
+            ]),
+        },
+    }
+}
+
+fn node(i: usize, v: TrustView) -> SlotsEngine<'static> {
+    SlotsEngine::new(v, &six().keys[i], &six().public, genesis(), &|_| true).unwrap()
+}
+
+fn change(slot: u64, previous: Digest, body: AmendmentBody) -> Amendment {
+    Amendment {
+        slot,
+        previous,
+        chain: chain(),
+        body,
+    }
+}
+
+fn fee(k: u64, prev: Digest, value: u64) -> Amendment {
+    change(
+        k,
+        prev,
+        AmendmentBody::Setting {
+            name: "fee".into(),
+            value,
+        },
+    )
+}
+
+fn val(a: &Amendment, time: u64) -> Value {
+    Value {
+        amendment_digest: a.digest().unwrap(),
+        time,
+    }
+}
+
+fn check(time: u64, pairs: &[(u64, Digest)]) -> MessageBody {
+    Check {
+        time,
+        pairs: pairs.to_vec(),
+    }
+}
+
+fn accept(v: Value) -> MessageBody {
+    Accept {
+        amendment_digest: v.amendment_digest,
+        time: v.time,
+    }
+}
+
+fn finish(bit: bool) -> MessageBody {
+    BinaryMessage::Finish { bit }.into_body(0)
+}
+
+fn parse(bytes: &[u8]) -> Result<Message, Error> {
+    Ok(ParsedFrame::parse(bytes, &|_| true)?.message)
+}
+
+fn restore(i: usize, stored: &StoredState) -> Result<(SlotsEngine<'static>, Vec<Outbound>), Error> {
+    SlotsEngine::from_stored_state(genesis(), &six().keys[i], &six().public, stored, &|_| true)
+}
+
+fn shuffle<T>(list: &mut [T], schedule: &mut Schedule) {
+    for i in (1..list.len()).rev() {
+        list.swap(i, schedule.next() % (i + 1));
+    }
+}
+
+fn restart(n: &mut SlotsEngine<'static>, i: usize, schedule: &mut Schedule) -> Vec<Outbound> {
+    let mut stored = n.stored_state();
+    shuffle(&mut stored.stored_frames, schedule);
+    shuffle(&mut stored.operator_yeses, schedule);
+    for coins in stored.stored_coins.values_mut() {
+        shuffle(&mut coins.binary, schedule);
+        shuffle(&mut coins.value, schedule);
+    }
+    let (recovered, out) = restore(i, &stored).unwrap();
+    assert_eq!(recovered.ratified(), n.ratified());
+    assert_eq!(recovered.pending(), n.pending());
+    assert_eq!(recovered.last_check_t(), n.last_check_t());
+    assert_eq!(recovered.slot_state(), n.slot_state());
+    assert_eq!(recovered.stored_coins(), stored.stored_coins);
+    assert_eq!(recovered.stored_messages(), stored.stored_frames);
+    assert!(out
+        .iter()
+        .all(|o| matches!(parse(&o.frame).unwrap().body, GetAmendment(_))));
+    *n = recovered;
+    out
+}
+
+// Five honest senders. Node five also consumes the honest transcript so
+// that we can check all six local results. Only its injected lies go out.
+struct Network {
+    nodes: Vec<SlotsEngine<'static>>,
+    queue: VecDeque<(usize, Vec<u8>)>,
+    sent: BTreeSet<(usize, Digest)>,
+    schedule: Schedule,
+}
+
+impl Network {
+    fn new() -> Self {
+        Self {
+            nodes: (0..6).map(|i| node(i, uniform(i))).collect(),
+            queue: VecDeque::new(),
+            sent: BTreeSet::new(),
+            schedule: Schedule(925),
+        }
+    }
+
+    fn send(&mut self, source: usize, out: Vec<Outbound>) {
+        for o in out {
+            let m = parse(&o.frame).unwrap();
+            assert_eq!(m.sender, six().ids[source]);
+            if o.recipient.is_none() {
+                assert!(
+                    self.sent.insert((source, m.digest().unwrap())),
+                    "duplicate send {m:?}"
+                );
+            }
+            if source == LIAR {
+                continue;
+            }
+            for (i, &id) in six().ids.iter().enumerate() {
+                if i != source && o.recipient.is_none_or(|recipient| recipient == id) {
+                    self.queue.push_back((i, o.frame.clone()));
+                }
+            }
+        }
+    }
+
+    fn drain(&mut self) {
+        while let Some((i, bytes)) = self.queue.pop_front() {
+            let out = self.nodes[i].receive(&bytes).unwrap();
+            self.send(i, out);
+        }
+    }
+
+    fn crash(&mut self, i: usize) {
+        let out = restart(&mut self.nodes[i], i, &mut self.schedule);
+        self.send(i, out);
+    }
+
+    fn lie(&mut self, recipient: usize, k: u64, body: MessageBody) {
+        let out = self.nodes[recipient]
+            .receive(&frame(LIAR, k, body))
+            .unwrap();
+        self.send(recipient, out);
+    }
+
+    fn propose(&mut self, proposer: usize, a: &Amendment) {
+        for n in &mut self.nodes {
+            assert!(n.operator_yes(a.clone()).unwrap().is_empty());
+        }
+        let out = self.nodes[proposer].propose(a.clone()).unwrap();
+        assert_eq!(codes(&out), [1, 2]);
+        self.send(proposer, out);
+    }
+
+    fn tick(&mut self, i: usize, now: u64) {
+        let out = self.nodes[i].tick(now).unwrap();
+        self.send(i, out);
+    }
+
+    fn settle(&mut self, k: u64, competing: bool, crash: bool) {
+        self.drain();
+        for _ in 0..12 {
+            if self.nodes.iter().all(|n| n.ratified().contains_key(&k)) {
+                return;
+            }
+            for i in 0..6 {
+                for (r, b) in self.nodes[i].awaiting_binary_coins(k) {
+                    let out = self.nodes[i]
+                        .deliver_binary_coin(k, r, b, r > 0 || !competing)
+                        .unwrap();
+                    self.send(i, out);
+                }
+                for r in self.nodes[i].awaiting_value_coins(k) {
+                    let out = self.nodes[i]
+                        .deliver_value_coin(k, r, [r as u8 + 1; 48])
+                        .unwrap();
+                    self.send(i, out);
+                    if crash && i == 3 {
+                        self.crash(i);
+                    }
+                }
+            }
+            self.drain();
+        }
+        panic!("slot {k} stalled");
+    }
+}
+
+#[test]
+fn slots_example_lean_all_ratify_and_liar_fails() {
+    let mut net = Network::new();
+    let good = fee(1, START, 1);
+    let evil = fee(1, START, 2);
+    let x = val(&good, STEP);
+    let y = val(&evil, STEP);
+    let proposer = six().ids[LIAR];
+    let amendment_digest = y.amendment_digest;
+    let mut values = vec![x, y];
+    values.sort();
+    for (i, k, body) in [
+        (0, 1, Init(evil.clone())),
+        (1, 1, Init(evil.clone())),
+        (
+            0,
+            1,
+            Ready {
+                proposer,
+                amendment_digest,
+            },
+        ),
+        (
+            2,
+            1,
+            Echo {
+                proposer,
+                amendment_digest,
+            },
+        ),
+        (0, 0, check(STEP, &[(1, amendment_digest)])),
+        (1, 0, check(STEP, &[])),
+        (
+            2,
+            0,
+            check(STEP, &[(1, x.amendment_digest), (8, amendment_digest)]),
+        ),
+        (0, 1, accept(y)),
+        (1, 1, accept(val(&good, 2 * STEP))),
+        (0, 1, ValueElect { round: 0, value: y }),
+        (1, 1, ValueElect { round: 0, value: x }),
+        (0, 1, ValueFinish { round: 0, value: y }),
+        (0, 1, ValueFinish { round: 0, value: x }),
+        (3, 1, ValueCont { round: 0, values }),
+        (
+            0,
+            1,
+            BinaryMessage::Init {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ),
+        (
+            1,
+            1,
+            BinaryMessage::Init {
+                round: 0,
+                bit: true,
+            }
+            .into_body(0),
+        ),
+        (
+            0,
+            1,
+            BinaryMessage::Aux {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ),
+        (
+            1,
+            1,
+            BinaryMessage::Conf {
+                round: 0,
+                set: BitSet::Both,
+            }
+            .into_body(0),
+        ),
+        (0, 1, finish(false)),
+        (1, 1, finish(true)),
+    ] {
+        net.lie(i, k, body);
+    }
+    net.propose(0, &good);
+    net.drain();
+    for i in 0..6 {
+        assert_eq!(
+            net.nodes[i].pending(),
+            &BTreeSet::from([(1, x.amendment_digest)])
+        );
+        net.tick(i, STEP);
+    }
+    net.settle(1, false, false);
+    for n in &net.nodes {
+        assert!(n.pending().is_empty());
+        assert_eq!(n.ratified(), &BTreeMap::from([(1, x)]));
+        assert!(n.is_complete_up_to(STEP));
+        assert!(!n.is_valid(1, y));
+    }
+}
+
+#[test]
+fn issue_925_changing_one_order_times_rise_nothing_missing_ten_slots_with_crashes() {
+    let mut net = Network::new();
+    let mut history = BTreeMap::new();
+    let mut previous = START;
+    for k in 1..=10 {
+        let t = (3 * k - 2) * STEP;
+        // Keep the common subset, with a second subset in alternating views.
+        if k == 2 || k == 6 {
+            for (i, n) in net.nodes.iter_mut().enumerate() {
+                let mut subsets = vec![subset(&six().ids, 1, 5)];
+                if k == 2 {
+                    subsets.push(subset(&six().ids[..5], 1, 4));
+                }
+                n.install_view(
+                    TrustView::new(chain(), six().ids[i], k + 4, k + 1, subsets).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        for i in 0..6 {
+            net.tick(i, t - STEP);
+        }
+        net.drain();
+        let a = fee(k, previous, k);
+        let b = fee(k, previous, k + 10);
+        let evil = fee(k, previous, k + 50);
+        let y = val(&evil, t);
+        let x = val(&a, t);
+        let competing = k == 3 || k == 8;
+        for i in 0..5 {
+            net.lie(i, k, Init(evil.clone()));
+            net.lie(i, k, Init(b.clone()));
+            net.lie(i, 0, check(t, &[(k, y.amendment_digest)]));
+            net.lie(i, 0, check(t, &[]));
+            net.lie(i, k, accept(y));
+            net.lie(i, k, accept(val(&evil, t + STEP)));
+            net.lie(i, k, ValueElect { round: 0, value: y });
+            net.lie(i, k, ValueElect { round: 0, value: x });
+            net.lie(i, k, finish(i % 2 == 0));
+            net.lie(i, k, finish(i % 2 != 0));
+        }
+        net.propose(0, &a);
+        if competing {
+            // The liar's second proposal already reached the voters.
+            for i in 0..6 {
+                let out = net.nodes[i].operator_yes(b.clone()).unwrap();
+                net.send(i, out);
+            }
+            let out = net.nodes[1].propose(b.clone()).unwrap();
+            net.send(1, out);
+        }
+        if k == 2 {
+            net.crash(0);
+        }
+        net.drain();
+        for n in &net.nodes {
+            assert_eq!(n.pending().len(), if competing { 2 } else { 1 });
+            assert!(!n.is_complete_up_to(t));
+        }
+        // One jumps forward, then backwards. The slowest misses the
+        // boundary until all the others have already sent their CHECK.
+        net.tick(2, t + STEP);
+        assert!(net.nodes[2].tick(t - 10_000).unwrap().is_empty());
+        net.tick(4, t - 1);
+        for i in [0, 1, 3, 5] {
+            net.tick(i, t);
+        }
+        net.drain();
+        if k == 4 {
+            net.crash(2);
+        }
+        net.tick(4, t);
+        net.settle(k, competing, k == 3);
+        let chosen = net.nodes[0].ratified()[&k];
+        assert_eq!(chosen.time, t);
+        assert!(chosen == x || (competing && chosen == val(&b, t)));
+        if competing {
+            assert!(net.nodes[0].stored_coins()[&k]
+                .value
+                .iter()
+                .any(|d| d.round == 0));
+        }
+        history.insert(k, chosen);
+        previous = chosen.amendment_digest;
+        for n in &net.nodes {
+            assert_eq!(n.ratified(), &history);
+            assert!(n.is_complete_up_to(t));
+            assert!(n.pending().is_empty());
+            assert_eq!(n.slot_state().applied_through, k);
+            assert_eq!(n.slot_state().previous, previous);
+            assert_eq!(
+                n.view_for_slot(k).subsets().len(),
+                if (3..7).contains(&k) { 2 } else { 1 }
+            );
+        }
+        if k == 7 || k == 10 {
+            net.crash(if k == 7 { 1 } else { 4 });
+        }
+    }
+    assert!(history
+        .values()
+        .map(|v| v.time)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn slots_are_pure() {
+    let code: String = include_str!("slots.rs").split_whitespace().collect();
+    for forbidden in ["std::fs", "std::net", "SystemTime", "Instant", "tokio"] {
+        assert!(!code.contains(forbidden));
+    }
+}
+
+#[test]
+fn appendix_a_check_accept_and_round_zero_proof() {
+    let d = Digest([8; 48]);
+    let t = 2 * STEP; // 30_000 ms == 0x7530
+    let slot = 0x0102_0304_0506_0708;
+    let value = Value {
+        amendment_digest: d,
+        time: t,
+    };
+    let pos = 4 + chain().encode().len() + 32 + 8;
+    let binary = frame(0, slot, finish(true));
+    let result = frame(0, slot, ValueFinish { round: 0, value });
+    let a = frame(0, slot, accept(value));
+    assert_eq!(a.len() + binary.len() + result.len() - 3 * 4, 14_342);
+    assert_eq!(
+        &a[pos + 1..a.len() - ML_DSA_87_SIGNATURE_BYTES],
+        &value.encode()
+    );
+    let single = frame(0, 0, check(t, &[(slot, d)]));
+    assert_eq!(
+        &single[pos..pos + 11],
+        &[4, 0, 0, 0, 0, 0, 0, 0x75, 0x30, 0, 1]
+    );
+    assert_eq!(&single[pos + 11..pos + 19], &slot.to_be_bytes());
+    assert_eq!(&single[pos + 19..pos + 67], &d.0);
+    for (k, body, length) in [
+        (0, check(t, &[]), 4749),
+        (0, check(t, &[(slot, d)]), 4805),
+        (slot, accept(value), 4795),
+    ] {
+        let bytes = frame(0, k, body.clone());
+        assert_eq!(bytes.len() - 4, length);
+        assert_eq!(&bytes[..4], &(length as u32).to_be_bytes());
+        assert_eq!(read(0, &bytes).body, body);
+        let mut wrong = bytes.clone();
+        wrong[pos - 8..pos].copy_from_slice(&u64::from(k == 0).to_be_bytes());
+        assert_eq!(parse(&wrong), Err(Error::WrongSlot));
+        let offset = pos + 1 + if k == 0 { 0 } else { 48 };
+        for time in [0u64, 15, STEP - 1, STEP + 1] {
+            let mut wrong = bytes.clone();
+            wrong[offset..offset + 8].copy_from_slice(&time.to_be_bytes());
+            assert_eq!(parse(&wrong), Err(Error::InvalidTime));
+        }
+        for reserved in [14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30] {
+            let mut bad = bytes.clone();
+            bad[pos] = reserved;
+            assert_eq!(parse(&bad), Err(Error::UnsupportedType(reserved)));
+        }
+    }
+    let high = Digest([9; 48]);
+    let pairs = [(1, d), (1, high), (2, d)];
+    let ordered = frame(0, 0, check(STEP, &pairs));
+    assert_eq!(read(0, &ordered).body, check(STEP, &pairs));
+    for (index, pair, error) in [
+        (0, (0, d), Error::WrongSlot),
+        (1, (1, d), Error::InvalidValueSet),
+        (0, (2, high), Error::InvalidValueSet),
+        (1, (1, Digest([0; 48])), Error::InvalidValueSet),
+    ] {
+        let mut invalid = pairs;
+        invalid[index] = pair;
+        let mut msg = read(0, &ordered);
+        msg.body = check(STEP, &invalid);
+        assert_eq!(msg.payload(), Err(error.clone()));
+        let mut bad = ordered.clone();
+        let field = pos + 11 + 56 * index;
+        bad[field..field + 8].copy_from_slice(&pair.0.to_be_bytes());
+        bad[field + 8..field + 56].copy_from_slice(&pair.1 .0);
+        assert_eq!(parse(&bad), Err(error));
+    }
+    let mut msg = read(0, &single);
+    msg.body = check(STEP, &vec![(1, d); 65536]);
+    assert_eq!(msg.payload(), Err(Error::Length));
+    let mut truncated = single.clone();
+    truncated[pos + 9..pos + 11].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert_eq!(parse(&truncated), Err(Error::Length));
+    truncated[pos + 9..pos + 11].fill(0);
+    assert_eq!(parse(&truncated), Err(Error::TrailingBytes));
+}
+
+#[test]
+fn fixed_engines_reject_timestamps_before_key_lookup() {
+    let mut broadcast = BroadcastEngine::new(uniform(0), &six().keys[0], &[], &|_| true).unwrap();
+    let mut binary = BinaryEngine::new(uniform(0), &six().keys[0], &[]).unwrap();
+    let mut value = ValueEngine::new(uniform(0), &six().keys[0], &[]).unwrap();
+    for (k, body) in [
+        (0, check(STEP, &[])),
+        (1, accept(val(&fee(1, START, 1), STEP))),
+    ] {
+        let rejected = Err(Error::UnsupportedType(body.type_code()));
+        let bytes = frame(1, k, body);
+        assert_eq!(broadcast.receive(&bytes), rejected);
+        assert_eq!(binary.receive(&bytes), rejected);
+        assert_eq!(value.receive(&bytes), rejected);
+    }
+}
+
+fn solo() -> SlotsEngine<'static> {
+    node(0, view(six().ids[0], vec![subset(&six().ids[..1], 0, 1)]))
+}
+
+fn ratify_solo(n: &mut SlotsEngine<'_>, a: &Amendment) {
+    let k = a.slot;
+    let time = k * STEP;
+    assert_eq!(codes(&n.propose(a.clone()).unwrap()), [1]);
+    assert_eq!(codes(&n.operator_yes(a.clone()).unwrap()), [2, 3]);
+    assert!(n.supports(a));
+    assert_eq!(codes(&n.tick(time).unwrap()), [4, 5, 7, 8, 10, 11, 13]);
+    assert_eq!(n.awaiting_binary_coins(k), [(0, 0)]);
+    assert_eq!(codes(&n.deliver_binary_coin(k, 0, 0, true).unwrap()), [12]);
+    assert_eq!(n.ratified()[&k], val(a, time));
+}
+
+// A complete proof delivered backwards, without proposal, ECHO, READY,
+// CHECK, ELECT, any local operator approval, or any local coin.
+fn proof(n: &mut SlotsEngine<'_>, k: u64, v: Value) -> Vec<Outbound> {
+    let mut sends = Vec::new();
+    for body in [ValueFinish { round: 0, value: v }, finish(true), accept(v)] {
+        for i in 1..=4 {
+            sends.extend(n.receive(&frame(i, k, body.clone())).unwrap());
+        }
+    }
+    sends
+}
+
+#[test]
+fn cob_11_initial_state_and_catalog_validation() {
+    let init = |g| SlotsEngine::new(uniform(0), &six().keys[0], &six().public, g, &|_| true);
+    for time in [0, 1, 15, STEP + 1] {
+        assert!(matches!(
+            init(GenesisConfig {
+                first_time: time,
+                ..genesis()
+            }),
+            Err(Error::InvalidTime)
+        ));
+    }
+    let invalid: [fn(&mut GenesisConfig); 6] = [
+        |g| g.initial_validators.clear(),
+        |g| g.initial_coin_keys.clear(),
+        |g| g.catalog.settings.get_mut("fee").unwrap().min = 101,
+        |g| g.catalog.settings.get_mut("fee").unwrap().widened = Some(("upgrade".into(), 0, 1)),
+        |g| g.catalog.settings.get_mut("fee").unwrap().required_switch = Some("bad".into()),
+        |g| g.catalog.settings.get_mut("capacity").unwrap().initial = 11,
+    ];
+    for bad in invalid {
+        let mut g = genesis();
+        bad(&mut g);
+        assert!(matches!(init(g), Err(Error::InvalidGenesis)));
+    }
+    assert!(matches!(
+        SlotsEngine::new(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            genesis(),
+            &|_| false
+        ),
+        Err(Error::InvalidKey)
+    ));
+}
+
+#[test]
+fn cob_11_cob_13_judge_on_ratified_prefix_only() {
+    let mut n = solo();
+    let switch = |name: &str, enabled| AmendmentBody::RuleSwitch {
+        name: name.into(),
+        enabled,
+    };
+    let setting = |name: &str, value| AmendmentBody::Setting {
+        name: name.into(),
+        value,
+    };
+    for a in [
+        fee(2, START, 1),
+        fee(1, Digest([0; 48]), 1),
+        fee(1, START, 0),
+        fee(1, START, 101),
+        change(1, START, switch("upgrade", false)),
+        change(1, START, switch("unknown", true)),
+        change(1, START, setting("unknown", 2)),
+        change(1, START, setting("capacity", 5)),
+    ] {
+        assert!(!n.eligible(&a));
+        assert!(n.operator_yes(a.clone()).unwrap().is_empty());
+        assert_eq!(codes(&n.propose(a.clone()).unwrap()), [1]);
+        assert!(!n.supports(&a));
+    }
+    let first = change(1, START, switch("upgrade", true));
+    ratify_solo(&mut n, &first);
+    let prev = first.digest().unwrap();
+    assert!(!n.eligible(&change(2, prev, switch("upgrade", true))));
+    assert!(n.eligible(&change(2, prev, setting("capacity", 5))));
+    assert!(!n.eligible(&change(2, prev, setting("capacity", 2))));
+    assert!(!n.eligible(&fee(2, prev, 201)));
+    let second = fee(2, prev, 200);
+    ratify_solo(&mut n, &second);
+    assert_eq!(n.slot_state().settings["fee"], 200);
+    assert!(!n.eligible(&fee(3, second.digest().unwrap(), 200)));
+    assert!(restart(&mut n, 0, &mut Schedule(2)).is_empty());
+}
+
+#[test]
+fn cob_11_committee_and_coin_book_never_support_removing_the_last_member() {
+    use ValidatorAction::*;
+    let mut n = solo();
+    let pk = |i: usize| Box::new(six().public[i]);
+    let validator = |i: usize, action| AmendmentBody::Validator {
+        id: six().ids[i],
+        action,
+    };
+    let removal = |i: usize, key| AmendmentBody::RemoveCoinKey {
+        dealer: six().ids[i],
+        key: coin_key(key),
+    };
+    for body in [
+        validator(0, Add(pk(1))),
+        validator(0, Replace(pk(2))),
+        validator(3, Replace(pk(4))),
+        validator(2, Remove),
+        removal(1, 0),
+        removal(0, 4),
+    ] {
+        assert!(!n.eligible(&change(1, START, body)));
+    }
+    assert!(n.eligible(&change(1, START, validator(4, Add(pk(0))))));
+    let first = change(1, START, validator(0, Replace(pk(4))));
+    ratify_solo(&mut n, &first);
+    assert_eq!(n.slot_state().validators[&six().ids[0]], pk(4));
+    let second = change(2, first.digest().unwrap(), validator(0, Remove));
+    ratify_solo(&mut n, &second);
+    let prev = second.digest().unwrap();
+    assert!(!n.eligible(&change(3, prev, validator(1, Remove))));
+    assert!(n.eligible(&change(3, prev, validator(0, Add(pk(0))))));
+    let third = change(3, prev, removal(0, 0));
+    ratify_solo(&mut n, &third);
+    assert_eq!(
+        n.slot_state().coin_keys,
+        BTreeSet::from([(six().ids[1], coin_key(1))])
+    );
+    for body in [removal(1, 1), removal(0, 0)] {
+        assert!(!n.eligible(&change(4, third.digest().unwrap(), body)));
+    }
+    let fourth = change(4, third.digest().unwrap(), validator(0, Add(pk(1))));
+    ratify_solo(&mut n, &fourth);
+    assert_eq!(n.slot_state().validators[&six().ids[0]], pk(1));
+    assert!(restart(&mut n, 0, &mut Schedule(42)).is_empty());
+}
+
+#[test]
+fn cob_13_unknown_lower_rule_preserves_validator_and_coin_support() {
+    for body in [
+        AmendmentBody::RuleSwitch {
+            name: "new".into(),
+            enabled: true,
+        },
+        AmendmentBody::Setting {
+            name: "future".into(),
+            value: 1,
+        },
+    ] {
+        let mut n = node(0, uniform(0));
+        let a = change(1, START, body);
+        n.receive(&frame(1, 1, Init(a.clone()))).unwrap();
+        assert!(!n.eligible(&a));
+        proof(&mut n, 1, val(&a, STEP));
+        assert!(!n.slot_state().rules_known);
+        let prev = a.digest().unwrap();
+        assert!(!n.eligible(&fee(2, prev, 1)));
+        assert!(!n.eligible(&change(
+            2,
+            prev,
+            AmendmentBody::RuleSwitch {
+                name: "upgrade".into(),
+                enabled: true
+            }
+        )));
+        for body in [
+            AmendmentBody::Validator {
+                id: six().ids[0],
+                action: ValidatorAction::Remove,
+            },
+            AmendmentBody::RemoveCoinKey {
+                dealer: six().ids[0],
+                key: coin_key(0),
+            },
+        ] {
+            let next = change(2, prev, body);
+            n.receive(&frame(1, 2, Init(next.clone()))).unwrap();
+            assert_eq!(codes(&n.operator_yes(next.clone()).unwrap()), [2]);
+            assert!(n.supports(&next));
+        }
+    }
+}
+
+#[test]
+fn slots_democracy_late_weak_echo_yes_and_no_replay_even_for_other_proposers() {
+    let mut n = node(0, uniform(0));
+    let losing = fee(1, START, 1);
+    let winner = fee(1, START, 2);
+    let d = losing.digest().unwrap();
+    let proposer = six().ids[5];
+    for i in 1..=2 {
+        let out = n
+            .receive(&frame(
+                i,
+                1,
+                Echo {
+                    proposer,
+                    amendment_digest: d,
+                },
+            ))
+            .unwrap();
+        assert_eq!(codes(&out), [22]);
+    }
+    assert_eq!(codes(&n.operator_yes(losing.clone()).unwrap()), [2]);
+    assert!(n.supports(&losing));
+    assert_eq!(codes(&n.propose(winner.clone()).unwrap()), [1]);
+    assert!(!n.supports(&winner));
+    assert_eq!(codes(&n.operator_yes(winner.clone()).unwrap()), [2]);
+    proof(&mut n, 1, val(&winner, STEP));
+    assert!(!n.supports(&losing));
+    assert!(n.operator_yes(losing.clone()).unwrap().is_empty());
+    assert_eq!(
+        n.stored_state().operator_yeses,
+        std::slice::from_ref(&winner)
+    );
+    let later = fee(2, winner.digest().unwrap(), 1);
+    for _ in 0..2 {
+        assert!(n
+            .receive(&frame(3, 1, Init(losing.clone())))
+            .unwrap()
+            .is_empty());
+        assert!(n
+            .receive(&frame(4, 2, Init(later.clone())))
+            .unwrap()
+            .is_empty());
+        assert!(!n.supports(&later));
+        restart(&mut n, 0, &mut Schedule(13));
+    }
+    assert_eq!(codes(&n.operator_yes(later).unwrap()), [2]);
+}
+
+// Use the same injectable coin-key validator as these nodes. The STEP 1
+// helper only admits its own single generator fixture.
+fn codes(out: &[Outbound]) -> Vec<u8> {
+    out.iter()
+        .map(|o| parse(&o.frame).unwrap().body.type_code())
+        .collect()
+}
+
+#[test]
+fn cob_14_skipped_checks_recover_in_order_with_backwards_clock_and_final_z() {
+    let mut n = node(0, uniform(0));
+    assert!(n.tick(STEP - 1).unwrap().is_empty());
+    let times = |out: Vec<Outbound>| {
+        out.iter()
+            .map(|o| match read(0, &o.frame).body {
+                Check { time, pairs } if pairs.is_empty() => time,
+                _ => panic!("unexpected send"),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(times(n.tick(2 * STEP + 1).unwrap()), [STEP, 2 * STEP]);
+    assert!(n.tick(2 * STEP - 1).unwrap().is_empty());
+    assert!(restart(&mut n, 0, &mut Schedule(6)).is_empty());
+    assert!(n.tick(2 * STEP).unwrap().is_empty());
+    assert_eq!(
+        times(n.tick(6 * STEP + 2).unwrap()),
+        [3 * STEP, 4 * STEP, 5 * STEP, 6 * STEP]
+    );
+    assert!(restart(&mut n, 0, &mut Schedule(14)).is_empty());
+    assert!(n.tick(STEP).unwrap().is_empty());
+    assert!(n.tick(7 * STEP - 1).unwrap().is_empty());
+    assert_eq!(times(n.tick(7 * STEP).unwrap()), [7 * STEP]);
+    // Pause past a final block Z skips already-covered CHECK times even after
+    // an earlier CHECK is on disk (COB-14 / COB-19 (3)).
+    n.mark_block_final(10 * STEP, []).unwrap();
+    assert!(n.tick(10 * STEP).unwrap().is_empty());
+    assert_eq!(times(n.tick(11 * STEP).unwrap()), [11 * STEP]);
+
+    let mut n = node(0, uniform(0));
+    n.mark_block_final(4 * STEP, []).unwrap();
+    assert!(n.is_complete_up_to(4 * STEP));
+    assert!(!n.is_complete_up_to(4 * STEP + 1));
+    assert!(!n.is_complete_up_to(5 * STEP));
+    assert!(n.tick(4 * STEP).unwrap().is_empty());
+    assert_eq!(times(n.tick(6 * STEP).unwrap()), [5 * STEP, 6 * STEP]);
+    n.mark_block_final(7 * STEP, [1]).unwrap();
+    assert!(!n.is_complete_up_to(STEP));
+    proof(&mut n, 1, val(&fee(1, START, 2), STEP));
+    assert!(n.is_complete_up_to(7 * STEP));
+    assert_eq!(n.mark_block_final(6 * STEP, []), Err(Error::InvalidTime));
+    assert_eq!(
+        n.mark_block_final(7 * STEP + 4, []),
+        Err(Error::InvalidTime)
+    );
+    assert_eq!(n.mark_block_final(8 * STEP, [0]), Err(Error::WrongSlot));
+    let max_t = u64::MAX - (u64::MAX % STEP);
+    let mut end = solo();
+    end.mark_block_final(max_t - STEP, []).unwrap();
+    assert_eq!(times(end.tick(u64::MAX).unwrap()), [max_t]);
+    assert!(end.tick(u64::MAX).unwrap().is_empty());
+    assert!(end.is_complete_up_to(max_t));
+}
+
+#[test]
+fn cob_14_named_and_weak_accept_stay_active_until_final_listing() {
+    let mut n = node(0, uniform(0));
+    let a = fee(1, START, 1);
+    let b = fee(1, START, 2);
+    n.propose(a.clone()).unwrap();
+    n.propose(b.clone()).unwrap();
+    // No local CHECK, clock input or operator approval is necessary.
+    let d = a.digest().unwrap();
+    for i in 1..=5 {
+        let out = n.receive(&frame(i, 0, check(STEP, &[(1, d)]))).unwrap();
+        assert_eq!(codes(&out), if i == 5 { vec![5] } else { vec![] });
+    }
+    assert!(!n.is_complete_up_to(STEP));
+    for i in 1..=4 {
+        let out = n.receive(&frame(i, 1, accept(val(&a, STEP)))).unwrap();
+        assert_eq!(codes(&out), if i == 4 { vec![7] } else { vec![] });
+    }
+    assert!(n.is_valid(1, val(&a, STEP)));
+    for i in 1..=4 {
+        n.receive(&frame(
+            i,
+            1,
+            Ready {
+                proposer: six().ids[1],
+                amendment_digest: b.digest().unwrap(),
+            },
+        ))
+        .unwrap();
+    }
+    assert!(n.pending().is_empty());
+    proof(&mut n, 1, val(&a, STEP));
+    assert!(n.is_complete_up_to(STEP));
+    n.mark_block_final(STEP, []).unwrap();
+    for i in 1..=4 {
+        let bytes = frame(i, 1, accept(val(&b, 2 * STEP)));
+        let out = n.receive(&bytes).unwrap();
+        assert_eq!(codes(&out), if i == 2 { vec![5] } else { vec![] });
+        assert!(n.receive(&bytes).unwrap().is_empty());
+    }
+    assert!(n.is_valid(1, val(&b, 2 * STEP)));
+    assert_eq!(n.ratified()[&1], val(&a, STEP));
+    n.mark_block_final(2 * STEP, [1]).unwrap();
+    for i in 1..=5 {
+        assert!(n
+            .receive(&frame(i, 0, check(3 * STEP, &[(1, d)])))
+            .unwrap()
+            .is_empty());
+        assert!(n
+            .receive(&frame(i, 1, accept(val(&a, 3 * STEP))))
+            .unwrap()
+            .is_empty());
+    }
+    assert!(!n.is_valid(1, val(&a, 3 * STEP)));
+    assert!(restart(&mut n, 0, &mut Schedule(6)).is_empty());
+
+    // Even a final listing cannot suppress proof catch-up.
+    let mut slow = node(0, uniform(0));
+    slow.mark_block_final(2 * STEP, [1]).unwrap();
+    let sends = proof(&mut slow, 1, val(&a, STEP));
+    assert_eq!(codes(&sends).iter().filter(|&&kind| kind == 5).count(), 1);
+    assert!(slow.is_complete_up_to(2 * STEP));
+}
+
+#[test]
+fn cob_4_changing_named_uses_slot_view_complete_uses_lowest_open_view() {
+    let ids = &six().ids;
+    let mut first = view(ids[0], vec![subset(&ids[1..2], 0, 1)]);
+    first.first_slot = 3;
+    let mut n = node(0, first.clone());
+    assert_eq!(n.view_for_slot(1), &first);
+    let mut next = TrustView::new(chain(), ids[0], 5, 4, vec![subset(&ids[2..3], 0, 1)]).unwrap();
+    for (number, k, owner) in [(4, 4, 0), (6, 0, 0), (6, 1, 0), (6, 3, 0), (6, 4, 1)] {
+        let mut bad = next.clone();
+        bad.number = number;
+        bad.first_slot = k;
+        bad.owner = ids[owner];
+        assert_eq!(n.install_view(bad), Err(Error::InvalidView));
+    }
+    let mut bad = next.clone();
+    bad.chain.protocol_version += 1;
+    assert_eq!(n.install_view(bad), Err(Error::InvalidView));
+    n.install_view(next.clone()).unwrap();
+    let d = fee(4, START, 1).digest().unwrap();
+    let out = n.receive(&frame(2, 0, check(STEP, &[(4, d)]))).unwrap();
+    assert_eq!(codes(&out), [5, 22]);
+    assert_eq!(read(0, &out[0].frame).slot, 4);
+    assert!(!n.is_complete_up_to(STEP));
+    n.receive(&frame(1, 0, check(STEP, &[]))).unwrap();
+    assert!(n.is_complete_up_to(STEP));
+    for k in 1..=3 {
+        let a = fee(k, n.slot_state().previous, k);
+        n.receive(&frame(1, k, Init(a.clone()))).unwrap();
+        let x = val(&a, STEP * k);
+        for body in [accept(x), finish(true), ValueFinish { round: 0, value: x }] {
+            n.receive(&frame(1, k, body)).unwrap();
+        }
+    }
+    assert_eq!(n.lowest_unratified_slot(), 4);
+    assert_eq!(n.view_for_slot(4), &next);
+    assert!(!n.is_complete_up_to(STEP));
+    next.first_slot = 5;
+    next.number = 6;
+    n.install_view(next).unwrap();
+    let mut used = node(0, uniform(0));
+    proof(&mut used, 1, val(&fee(1, START, 1), STEP));
+    let future = |k| TrustView::new(chain(), ids[0], 9, k, vec![subset(&ids[..4], 1, 3)]).unwrap();
+    assert_eq!(used.install_view(future(2)), Err(Error::InvalidView));
+    used.propose(fee(6, START, 6)).unwrap();
+    assert_eq!(used.install_view(future(3)), Err(Error::InvalidView));
+    used.install_view(future(7)).unwrap();
+    // A single liar's CHECK naming an arbitrary far-future slot must never
+    // block installing a new view under COB-4 (3).
+    used.receive(&frame(LIAR, 0, check(2 * STEP, &[(999_999, d)])))
+        .unwrap();
+    used.install_view(TrustView::new(chain(), ids[0], 10, 8, vec![subset(ids, 1, 5)]).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn cob_4_rebind_unanswered_future_mail_and_freeze_on_every_local_send() {
+    let ids = &six().ids;
+    let a = fee(3, START, 1);
+    let d = a.digest().unwrap();
+    let next = TrustView::new(chain(), ids[0], 5, 2, vec![subset(&ids[1..2], 0, 1)]).unwrap();
+    let mut n = node(0, uniform(0));
+    n.receive(&frame(1, 3, Init(a.clone()))).unwrap();
+    n.receive(&frame(
+        1,
+        3,
+        Ready {
+            proposer: ids[1],
+            amendment_digest: d,
+        },
+    ))
+    .unwrap();
+    assert!(n.pending().is_empty());
+    n.install_view(next.clone()).unwrap();
+    assert_eq!(codes(&n.take_view_sends()), [3]);
+    assert!(n.pending().contains(&(3, d)));
+    assert!(n.take_view_sends().is_empty());
+    assert!(restart(&mut n, 0, &mut Schedule(4)).is_empty());
+    for body in [
+        accept(val(&a, STEP)),
+        finish(false),
+        ValueInit {
+            round: 1,
+            value: val(&a, STEP),
+        },
+        Ready {
+            proposer: ids[2],
+            amendment_digest: d,
+        },
+    ] {
+        let mut n = node(0, uniform(0));
+        for i in 1..=2 {
+            n.receive(&frame(i, 3, body.clone())).unwrap();
+        }
+        assert_eq!(n.install_view(next.clone()), Err(Error::InvalidView));
+        restart(&mut n, 0, &mut Schedule(4));
+        assert_eq!(n.install_view(next.clone()), Err(Error::InvalidView));
+    }
+}
+
+#[test]
+fn cob_4_cob_16_nonuniform_subsets_ignore_unratified_lies_and_answer_asymmetric_gets() {
+    let ids = &six().ids;
+    let asymmetric = view(
+        ids[0],
+        vec![subset(&ids[..4], 1, 3), subset(&ids[1..5], 1, 3)],
+    );
+    let mut n = node(0, asymmetric);
+    let a = fee(1, START, 1);
+    n.propose(a.clone()).unwrap();
+    let d = a.digest().unwrap();
+    let before = n.stored_state();
+    let req = frame(5, 0, GetAmendment(d));
+    let answer = n.receive(&req).unwrap();
+    assert_eq!(answer[0].recipient, Some(ids[5]));
+    assert_eq!(read(0, &answer[0].frame).body, Amendment(a.clone()));
+    let mut bad = req;
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(matches!(n.receive(&bad), Err(Error::Signature(_))));
+    assert!(n
+        .receive(&frame(5, 0, check(STEP, &[])))
+        .unwrap()
+        .is_empty());
+    assert_eq!(before, n.stored_state());
+    n.tick(STEP).unwrap();
+    for i in [1, 2] {
+        n.receive(&frame(i, 0, check(STEP, &[]))).unwrap();
+    }
+    assert!(!n.is_complete_up_to(STEP));
+    n.receive(&frame(3, 0, check(STEP, &[(999, d)]))).unwrap();
+    assert!(!n.is_complete_up_to(STEP));
+    n.receive(&frame(4, 0, check(STEP, &[]))).unwrap();
+    assert!(n.is_complete_up_to(STEP));
+    for i in 0..=4 {
+        let out = if i == 0 {
+            n.tick(2 * STEP).unwrap()
+        } else {
+            n.receive(&frame(i, 0, check(2 * STEP, &[(1, d)]))).unwrap()
+        };
+        assert_eq!(codes(&out).contains(&5), i == 3);
+    }
+}
+
+#[test]
+fn cob_5_cob_15_out_of_order_proofs_recover_then_apply_fetched_texts_in_order() {
+    let mut n = node(0, uniform(0));
+    let a = change(
+        1,
+        START,
+        AmendmentBody::RuleSwitch {
+            name: "upgrade".into(),
+            enabled: true,
+        },
+    );
+    let b = fee(2, a.digest().unwrap(), 200);
+    let c = fee(3, b.digest().unwrap(), 150);
+    n.operator_yes(c.clone()).unwrap();
+    assert!(n.receive(&frame(1, 3, Init(c.clone()))).unwrap().is_empty());
+    assert!(!n.supports(&c));
+    proof(&mut n, 2, val(&b, 2 * STEP));
+    assert!(n.ratified().is_empty());
+    assert_eq!(
+        n.value_run(2).unwrap().result(),
+        Some((val(&b, 2 * STEP), 0))
+    );
+    let requests = restart(&mut n, 0, &mut Schedule(7));
+    assert_eq!(requests.len(), 4);
+    assert!(requests
+        .iter()
+        .all(|o| read(0, &o.frame).body == GetAmendment(b.digest().unwrap())));
+    proof(&mut n, 1, val(&a, STEP));
+    assert_eq!(
+        n.ratified(),
+        &BTreeMap::from([(1, val(&a, STEP)), (2, val(&b, 2 * STEP))])
+    );
+    assert_eq!(n.lowest_unratified_slot(), 3);
+    assert_eq!(n.slot_state().applied_through, 0);
+    assert!(!n.supports(&c));
+    assert_eq!(
+        n.receive(&frame(1, 0, Amendment(fee(2, START, 200)))),
+        Err(Error::WrongAmendment)
+    );
+    let fetched = frame(2, 0, Amendment(b.clone()));
+    n.receive(&fetched).unwrap();
+    assert_eq!(n.slot_state().applied_through, 0);
+    let requests = restart(&mut n, 0, &mut Schedule(90));
+    assert_eq!(requests.len(), 4);
+    assert!(requests
+        .iter()
+        .all(|o| read(0, &o.frame).body == GetAmendment(a.digest().unwrap())));
+    assert!(n.stored_messages().contains(&fetched));
+    assert_eq!(n.amendment(b.digest().unwrap()), Some(&b));
+    let out = n.receive(&frame(1, 0, Amendment(a))).unwrap();
+    assert_eq!(codes(&out), [2]);
+    assert!(n.supports(&c));
+    assert_eq!(n.slot_state().applied_through, 2);
+    assert_eq!(n.slot_state().settings["fee"], 200);
+    assert!(restart(&mut n, 0, &mut Schedule(97)).is_empty());
+    assert!(n.supports(&c));
+}
+
+#[test]
+fn cob_5_cob_20_authenticate_duplicates_caps_and_recover_with_expanded_keys() {
+    let mut n = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public[..2],
+        genesis(),
+        &|_| true,
+    )
+    .unwrap();
+    let a = fee(1, START, 5);
+    let d = a.digest().unwrap();
+    let first = check(STEP, &[(1, d)]);
+    let conflict = check(STEP, &[]);
+    let vote = accept(val(&a, STEP));
+    let bytes = frame(1, 0, first.clone());
+    let another = frame(1, 0, first);
+    let mut bad = another.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        n.receive(&frame(2, 0, conflict.clone())),
+        Err(Error::WrongSigner)
+    );
+    assert_eq!(codes(&n.receive(&bytes).unwrap()), [22]);
+    assert!(n.receive(&another).unwrap().is_empty());
+    assert!(n
+        .receive(&frame(1, 0, conflict.clone()))
+        .unwrap()
+        .is_empty());
+    assert!(matches!(n.receive(&bad), Err(Error::Signature(_))));
+    let accept1 = frame(1, 1, vote.clone());
+    assert_eq!(codes(&n.receive(&accept1).unwrap()), [22]);
+    assert!(n.receive(&frame(1, 1, vote.clone())).unwrap().is_empty());
+    assert_eq!(n.stored_messages(), [bytes.clone(), accept1.clone()]);
+    let mut stored = n.stored_state();
+    stored
+        .stored_frames
+        .extend([another, frame(1, 1, vote.clone())]);
+    let (mut recovered, due) = restore(0, &stored).unwrap();
+    assert_eq!(recovered.stored_messages(), [bytes, accept1]);
+    assert_eq!(codes(&due), [22]);
+    assert_eq!(due[0].recipient, Some(six().ids[1]));
+    assert_eq!(
+        codes(&recovered.receive(&frame(2, 1, vote)).unwrap()),
+        [5, 22]
+    );
+    for offending in [
+        frame(1, 0, conflict),
+        frame(1, 0, GetAmendment(d)),
+        frame(0, 0, Amendment(a.clone())),
+        frame(1, 0, Amendment(fee(2, START, 3))),
+    ] {
+        stored.stored_frames.push(offending);
+        assert!(matches!(restore(0, &stored), Err(Error::InconsistentLog)));
+        stored.stored_frames.pop();
+    }
+    stored.stored_frames.push(bad);
+    assert!(matches!(restore(0, &stored), Err(Error::Signature(_))));
+    let mut g = genesis();
+    g.first_time = 2 * STEP;
+    let mut late =
+        SlotsEngine::new(uniform(0), &six().keys[0], &six().public, g, &|_| true).unwrap();
+    assert!(late.is_complete_up_to(STEP));
+    for (k, body) in [(0, check(STEP, &[])), (1, accept(val(&a, STEP)))] {
+        assert_eq!(late.receive(&frame(1, k, body)), Err(Error::InvalidTime));
+    }
+    assert!(late.stored_messages().is_empty());
+}
+
+#[test]
+fn cob_5_atomic_failure_preserves_tick_vote_and_coin() {
+    let mut wrong = signature::keygen_from_seed(MlDsa87, &[42; 32]).unwrap();
+    wrong.public_key.clone_from(&six().keys[0].public_key);
+    let mut n = SlotsEngine::new(uniform(0), &wrong, &six().public, genesis(), &|_| true).unwrap();
+    let a = fee(1, START, 1);
+    let before = n.stored_state();
+    assert!(matches!(n.propose(a.clone()), Err(Error::Signature(_))));
+    assert!(matches!(n.tick(2 * STEP), Err(Error::Signature(_))));
+    assert_eq!(n.stored_state(), before);
+    n.receive(&frame(1, 1, Init(a.clone()))).unwrap();
+    let before = n.stored_state();
+    assert!(matches!(
+        n.operator_yes(a.clone()),
+        Err(Error::Signature(_))
+    ));
+    assert_eq!(n.stored_state(), before);
+    let v = val(&a, STEP);
+    n.receive(&frame(1, 1, accept(v))).unwrap();
+    let before = n.stored_state();
+    assert!(matches!(
+        n.receive(&frame(2, 1, accept(v))),
+        Err(Error::Signature(_))
+    ));
+    assert_eq!(n.stored_state(), before);
+
+    let mut n = solo();
+    n.propose(a.clone()).unwrap();
+    n.operator_yes(a).unwrap();
+    n.tick(STEP).unwrap();
+    let before = n.stored_state();
+    let (mut broken, due) =
+        SlotsEngine::from_stored_state(genesis(), &wrong, &six().public, &before, &|_| true)
+            .unwrap();
+    assert!(due.is_empty());
+    assert!(matches!(
+        broken.deliver_binary_coin(1, 0, 0, true),
+        Err(Error::Signature(_))
+    ));
+    assert_eq!(broken.stored_state(), before);
+    assert_eq!(broken.awaiting_binary_coins(1), [(0, 0)]);
+    assert_eq!(
+        n.deliver_binary_coin(2, 0, 0, true),
+        Err(Error::UnexpectedCoin)
+    );
+    assert_eq!(
+        n.deliver_value_coin(1, 0, [0; 48]),
+        Err(Error::UnexpectedCoin)
+    );
+    n.deliver_binary_coin(1, 0, 0, true).unwrap();
+    let mut bad = n.stored_state();
+    bad.stored_coins.get_mut(&1).unwrap().binary[0].1.est = false;
+    assert!(matches!(restore(0, &bad), Err(Error::InconsistentLog)));
+}
+
+#[test]
+fn cob_5_unordered_catch_up_generates_only_newly_due_sends() {
+    let a = fee(1, START, 5);
+    let v = val(&a, STEP);
+    let mut n = node(0, uniform(0));
+    n.propose(a).unwrap();
+    let mut stored = n.stored_state();
+    for i in 1..=4 {
+        for body in [accept(v), finish(true), ValueFinish { round: 0, value: v }] {
+            stored.stored_frames.push(frame(i, 1, body));
+        }
+    }
+    shuffle(&mut stored.stored_frames, &mut Schedule(25));
+    let (mut recovered, out) = restore(0, &stored).unwrap();
+    for kind in [5, 8, 12] {
+        assert_eq!(codes(&out).iter().filter(|&&k| k == kind).count(), 1);
+    }
+    assert_eq!(recovered.ratified()[&1], v);
+    assert!(restart(&mut recovered, 0, &mut Schedule(13)).is_empty());
+}
+
+#[test]
+fn cob_4_future_fetch_survives_view_change_without_counting_an_old_vote() {
+    let ids = &six().ids;
+    let mut n = node(0, uniform(0));
+    let a = fee(3, START, 10);
+    let d = a.digest().unwrap();
+    let vote = Ready {
+        proposer: ids[4],
+        amendment_digest: d,
+    };
+    assert_eq!(codes(&n.receive(&frame(4, 3, vote.clone())).unwrap()), [22]);
+    let response = frame(4, 0, Amendment(a.clone()));
+    n.receive(&response).unwrap();
+    let v = TrustView::new(chain(), ids[0], 5, 2, vec![subset(&ids[..4], 1, 3)]).unwrap();
+    n.install_view(v).unwrap();
+    assert_eq!(n.amendment(d), Some(&a));
+    assert!(n.stored_messages().contains(&response));
+    assert!(restart(&mut n, 0, &mut Schedule(17)).is_empty());
+    assert_eq!(n.amendment(d), Some(&a));
+    assert!(n.receive(&frame(1, 3, vote.clone())).unwrap().is_empty());
+    assert_eq!(codes(&n.receive(&frame(2, 3, vote)).unwrap()), [3]);
+}
+
+#[test]
+fn cob_13_winning_approval_can_still_echo_for_a_late_proposer_after_restart() {
+    let mut n = node(0, uniform(0));
+    let a = fee(1, START, 1);
+    n.operator_yes(a.clone()).unwrap();
+    proof(&mut n, 1, val(&a, STEP));
+    assert_eq!(
+        codes(&n.receive(&frame(2, 1, Init(a.clone()))).unwrap()),
+        [2]
+    );
+    assert!(restart(&mut n, 0, &mut Schedule(22)).is_empty());
+    assert_eq!(codes(&n.receive(&frame(3, 1, Init(a))).unwrap()), [2]);
+}
+
+#[test]
+fn cob_4_buffered_peer_becomes_trusted_again_before_slot_use() {
+    let mut n = node(0, uniform(0));
+    let ids = &six().ids;
+    let a = fee(4, START, 1);
+    let d = a.digest().unwrap();
+    n.receive(&frame(4, 4, Init(a))).unwrap();
+    n.receive(&frame(
+        4,
+        4,
+        Ready {
+            proposer: ids[4],
+            amendment_digest: d,
+        },
+    ))
+    .unwrap();
+    n.install_view(TrustView::new(chain(), ids[0], 5, 2, vec![subset(&ids[..4], 1, 3)]).unwrap())
+        .unwrap();
+    assert!(n.take_view_sends().is_empty());
+    assert!(n.pending().is_empty());
+    n.install_view(TrustView::new(chain(), ids[0], 6, 3, vec![subset(&ids[4..5], 0, 1)]).unwrap())
+        .unwrap();
+    assert_eq!(codes(&n.take_view_sends()), [3]);
+    assert!(n.pending().contains(&(4, d)));
+    assert!(restart(&mut n, 0, &mut Schedule(123)).is_empty());
+}
+
+#[test]
+fn cob_5_slots_recover_with_missing_peer_mail_across_slots_and_replayed_peers() {
+    let mut net = Network::new();
+    let a1 = fee(1, START, 1);
+    net.propose(1, &a1);
+    net.drain();
+    for i in 0..6 {
+        net.tick(i, STEP);
+    }
+    net.settle(1, false, false);
+    let d1 = a1.digest().unwrap();
+
+    // Slot 2: two competing proposals so node 0 records both binary and value coins in slot 2.
+    let a2 = fee(2, d1, 2);
+    let b2 = fee(2, d1, 3);
+    net.propose(1, &a2);
+    net.propose(2, &b2);
+    net.drain();
+    for i in 0..6 {
+        net.tick(i, 2 * STEP);
+    }
+    for _ in 0..8 {
+        net.drain();
+        for i in 0..6 {
+            for (r, b) in net.nodes[i].awaiting_binary_coins(2) {
+                let out = net.nodes[i].deliver_binary_coin(2, r, b, false).unwrap();
+                net.send(i, out);
+            }
+            for r in net.nodes[i].awaiting_value_coins(2) {
+                let out = net.nodes[i].deliver_value_coin(2, r, [7; 48]).unwrap();
+                net.send(i, out);
+            }
+        }
+        if net.nodes[0]
+            .stored_state()
+            .stored_coins
+            .get(&2)
+            .is_some_and(|c| !c.binary.is_empty() && !c.value.is_empty())
+        {
+            break;
+        }
+    }
+    let full = net.nodes[0].stored_state();
+    let saved_coins_slot2 = full.stored_coins.get(&2).cloned().expect("slot 2 coins");
+    assert!(!saved_coins_slot2.binary.is_empty());
+    assert!(!saved_coins_slot2.value.is_empty());
+
+    // Keep ONLY node 0's own frames plus any fetched AMENDMENT referenced by own frames.
+    // Drop EVERY peer vote across slots 1 and 2 (including slot 1 ratification proofs!).
+    let me = six().ids[0];
+    let mut dropped_peers = Vec::new();
+    let mut own_only = full.clone();
+    own_only.stored_frames.retain(|raw| {
+        let msg = ParsedFrame::parse(raw, &|_| true).unwrap().message;
+        let keep = msg.sender == me || matches!(msg.body, Amendment(_));
+        if !keep {
+            dropped_peers.push(raw.clone());
+        }
+        keep
+    });
+    assert!(!dropped_peers.is_empty());
+
+    let (mut restored, due) =
+        restore(0, &own_only).expect("missing peer mail must not refuse store");
+    assert!(due.is_empty(), "own sends were already on disk");
+    assert_eq!(restored.slot_state().applied_through, 0);
+    assert_eq!(
+        restored.stored_state().stored_coins.get(&2),
+        Some(&saved_coins_slot2)
+    );
+
+    // Replay all dropped peer mail in reverse order and finish slot 2.
+    dropped_peers.reverse();
+    for raw in dropped_peers {
+        let out = restored.receive(&raw).unwrap();
+        net.send(0, out);
+    }
+    assert_eq!(restored.ratified().get(&1), Some(&val(&a1, STEP)));
+    net.nodes[0] = restored;
+    net.settle(2, true, false);
+    assert_eq!(
+        net.nodes[0].ratified().get(&1),
+        net.nodes[1].ratified().get(&1)
+    );
+    assert_eq!(
+        net.nodes[0].ratified().get(&2),
+        net.nodes[1].ratified().get(&2)
+    );
+}

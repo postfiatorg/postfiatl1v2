@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use postfiat_crypto_provider::{SignatureKeyPair, SignatureScheme};
+use postfiat_crypto_provider::SignatureKeyPair;
 
 use super::view::Validators;
 use super::wire::{
-    Amendment, AmendmentBody, CheckCoinKey, Digest, Error, Message, MessageBody, ParsedFrame,
-    PublicKey, TrustView, ValidatorId,
+    keyring, Amendment, AmendmentBody, CheckCoinKey, Digest, Error, Keyring, Message, MessageBody,
+    ParsedFrame, PublicKey, TrustView, ValidatorId,
 };
 
 /// External choices and authenticated deliveries of Broadcast.lean. Only
@@ -224,7 +224,7 @@ pub struct Ballot {
 }
 
 impl Ballot {
-    fn from_message(msg: &Message) -> Result<(Self, Action), Error> {
+    pub(super) fn from_message(msg: &Message) -> Result<(Self, Action), Error> {
         let sender = msg.sender;
         let (proposer, amendment_digest, action) = match &msg.body {
             MessageBody::Init(a) => (sender, a.digest()?, Action::Init(sender)),
@@ -257,14 +257,15 @@ pub struct Outbound {
     pub frame: Vec<u8>,
 }
 
-/// Persist new signed broadcast frames before dispatch. The operator's
-/// decisions and known amendment texts are separate from the wire frames.
+/// Persist new signed broadcast frames and accepted signed AMENDMENT frames
+/// before dispatch. Operator decisions stay separate from the wire frames.
+#[derive(Clone)]
 pub struct BroadcastEngine<'a> {
     view: Arc<TrustView>,
     signer: &'a SignatureKeyPair,
     check: CheckCoinKey<'a>,
     runs: BTreeMap<Ballot, BroadcastRun<()>>,
-    keys: BTreeMap<ValidatorId, Box<PublicKey>>,
+    keys: Keyring,
     amendments: BTreeMap<Digest, Amendment>,
     requested: BTreeMap<Digest, BTreeSet<u64>>,
     supported_amendments: BTreeSet<Digest>,
@@ -278,30 +279,18 @@ impl<'a> BroadcastEngine<'a> {
         known_keys: &[PublicKey],
         check: CheckCoinKey<'a>,
     ) -> Result<Self, Error> {
-        if signer.scheme != SignatureScheme::MlDsa87
-            || ValidatorId::from_public_key(&signer.public_key)? != view.owner
-        {
-            return Err(Error::WrongSigner);
-        }
-        if signer.private_key.len() != signer.scheme.private_key_len() {
-            return Err(Error::InvalidKey);
-        }
-        let mut keys = BTreeMap::new();
-        keys.insert(
-            view.owner,
-            Box::new(
-                signer
-                    .public_key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::InvalidKey)?,
-            ),
-        );
-        for key in known_keys {
-            keys.insert(ValidatorId::from_public_key(key)?, Box::new(*key));
-        }
-        Ok(Self {
-            view: Arc::new(view),
+        let keys = keyring(view.owner, signer, known_keys)?;
+        Ok(Self::with_keys(Arc::new(view), signer, keys, check))
+    }
+
+    pub(super) fn with_keys(
+        view: Arc<TrustView>,
+        signer: &'a SignatureKeyPair,
+        keys: Keyring,
+        check: CheckCoinKey<'a>,
+    ) -> Self {
+        Self {
+            view,
             signer,
             check,
             runs: BTreeMap::new(),
@@ -310,7 +299,11 @@ impl<'a> BroadcastEngine<'a> {
             requested: BTreeMap::new(),
             supported_amendments: BTreeSet::new(),
             stored_messages: Vec::new(),
-        })
+        }
+    }
+
+    pub(super) fn take_stored_messages(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.stored_messages)
     }
 
     pub fn stored_messages(&self) -> &[Vec<u8>] {
@@ -332,6 +325,12 @@ impl<'a> BroadcastEngine<'a> {
         self.runs
             .get(&b)
             .is_some_and(|run| run.accepted().is_some())
+    }
+
+    pub(super) fn accepted_digest(&self, digest: Digest) -> bool {
+        self.runs
+            .iter()
+            .any(|(b, run)| b.amendment_digest == digest && run.accepted().is_some())
     }
 
     pub fn amendment(&self, digest: Digest) -> Option<&Amendment> {
@@ -555,7 +554,31 @@ impl<'a> BroadcastEngine<'a> {
         Ok(out)
     }
 
-    fn advance(
+    // Slots owns the cross-family text cache and authenticates deliveries
+    // before routing a ballot to its fixed-view engine.
+    pub(super) fn restore_ballot(
+        &mut self,
+        b: Ballot,
+        votes: &[(Action, ())],
+    ) -> Result<Vec<Outbound>, Error> {
+        let (run, due) =
+            BroadcastRun::from_stored_messages(self.view.clone(), b.proposer, votes, &[])?;
+        self.runs.insert(b, run);
+        due.into_iter()
+            .map(|(action, ())| self.broadcast(b, action))
+            .collect()
+    }
+
+    pub(super) fn void_losing_support(&mut self, winner: Digest) {
+        self.supported_amendments.retain(|d| *d == winner);
+        for (b, run) in &mut self.runs {
+            if b.amendment_digest != winner {
+                run.support.clear();
+            }
+        }
+    }
+
+    pub(super) fn advance(
         &mut self,
         b: Ballot,
         action: Action,
@@ -587,7 +610,7 @@ impl<'a> BroadcastEngine<'a> {
         }
         let sender = parsed.message.sender;
         let kind = parsed.message.body.type_code();
-        if matches!(kind, 6..=13) {
+        if matches!(kind, 4..=13) {
             return Err(Error::UnsupportedType(kind));
         }
         let key = self.keys.get(&sender).ok_or(Error::WrongSigner)?;
