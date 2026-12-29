@@ -692,7 +692,7 @@ impl<'a> BinaryEngine<'a> {
             run.decisions.push(d);
         }
         for frame in stored_frames {
-            let parsed = ParsedFrame::parse(frame, &|_| false)?;
+            let parsed = ParsedFrame::parse_run(frame, &|_| false)?;
             let sender = parsed.message.sender;
             if sender != engine.view.owner && !engine.view.trusts(sender) {
                 return Err(Error::InconsistentLog);
@@ -806,7 +806,7 @@ impl<'a> BinaryEngine<'a> {
     }
 
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
-        let parsed = ParsedFrame::parse(frame, &|_| false)?;
+        let parsed = ParsedFrame::parse_run(frame, &|_| false)?;
         let sender = parsed.message.sender;
         if sender == self.view.owner || !self.view.trusts(sender) {
             return Ok(Vec::new());

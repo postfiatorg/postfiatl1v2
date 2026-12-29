@@ -1,0 +1,719 @@
+//! COB-4, COB-5 and COB-19. Directory traffic never enters agreement logs.
+//! Proofs are ordinary signed votes, checked using the receiver's own views.
+
+use super::{SlotsEngine, StoredState, Validators, CHECK_INTERVAL_MS};
+use crate::v2::broadcast::Outbound;
+use crate::v2::wire::{
+    CheckCoinKey, Digest, DontHaveRequest, Error, Message, MessageBody, ParsedFrame, PublicKey,
+    SignedTrustView, ValidatorId, Value, MAX_MESSAGE_BYTES,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use MessageBody::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotProof {
+    pub slot: u64,
+    pub value: Value,
+    pub round: u32,
+    pub frames: Vec<Vec<u8>>,
+    pub keys: BTreeMap<ValidatorId, Box<PublicKey>>,
+}
+
+// Slots.Proof in Proofs.lean. The round in the binary run itself is always 0
+// on FINISH. It is the COB-10 round that identifies the question.
+pub(super) fn proves(body: &MessageBody, winner: Value, r: u32) -> bool {
+    match body {
+        Accept {
+            amendment_digest,
+            time,
+        } => *amendment_digest == winner.amendment_digest && *time == winner.time,
+        BinaryFinish {
+            cob10_round, bit, ..
+        } => *cob10_round <= r && *bit == (*cob10_round == r),
+        ValueFinish { round, value } => *round == r && *value == winner,
+        _ => false,
+    }
+}
+
+pub const DEFAULT_GET_MESSAGES_PORTION_BYTES: usize = MAX_MESSAGE_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Position {
+    Slot(u64, Digest),
+    Check(u64, Digest),
+}
+
+// Both ends apply the same ordered range. A mark need not still be present
+// in the answerer's log after a prune or a restart.
+fn position(
+    request: &Message,
+    answerer: ValidatorId,
+    m: &Message,
+) -> Result<Option<Position>, Error> {
+    let GetMessages {
+        first_slot,
+        first_time,
+        senders,
+        start,
+        mark,
+    } = &request.body
+    else {
+        return Err(Error::UnsupportedType(request.body.type_code()));
+    };
+    if m.sender != answerer && senders.binary_search(&m.sender).is_err() {
+        return Ok(None);
+    }
+    let pos = match m.body {
+        Check { time, .. } if time >= *first_time => Position::Check(time, m.digest()?),
+        _ if matches!(m.body.type_code(), 1..=3 | 5..=13 | 15 | 16) && m.slot >= *first_slot => {
+            Position::Slot(m.slot, m.digest()?)
+        }
+        _ => return Ok(None),
+    };
+    let after = match start {
+        0 => true,
+        1 => pos > Position::Slot(*first_slot, *mark),
+        2 => pos > Position::Check(*first_time, *mark),
+        _ => return Err(Error::InvalidValueSet),
+    };
+    Ok(after.then_some(pos))
+}
+
+/// One authenticated GET-MESSAGES exchange. Keep the original request for
+/// retry until the last promised message passes every check.
+pub struct OpenPortion {
+    request: Message,
+    digest: Digest,
+    answerer: ValidatorId,
+    remaining: Option<u32>,
+    more: bool,
+    last: Option<Position>,
+    bytes: usize,
+}
+
+impl OpenPortion {
+    pub fn new(request: Message, answerer: ValidatorId) -> Result<Self, Error> {
+        if !matches!(request.body, GetMessages { .. }) {
+            return Err(Error::UnsupportedType(request.body.type_code()));
+        }
+        Ok(Self {
+            digest: request.digest()?,
+            request,
+            answerer,
+            remaining: None,
+            more: false,
+            last: None,
+            bytes: 0,
+        })
+    }
+
+    pub fn request(&self) -> &Message {
+        &self.request
+    }
+    pub fn awaiting_header(&self) -> bool {
+        self.remaining.is_none()
+    }
+    pub fn complete(&self) -> bool {
+        self.remaining == Some(0)
+    }
+
+    /// Any error terminates this connection. A forwarded vote always needs
+    /// its original signer's key, regardless of the answerer's identity.
+    pub fn receive<'a>(
+        &mut self,
+        frame: &[u8],
+        answerer_key: &PublicKey,
+        lookup: impl FnOnce(ValidatorId) -> Option<&'a PublicKey>,
+        check: CheckCoinKey<'_>,
+    ) -> Result<(), Error> {
+        let parsed = ParsedFrame::parse(frame, check)?;
+        let m = &parsed.message;
+        if m.chain != self.request.chain {
+            return Err(Error::WrongChain);
+        }
+        match self.remaining {
+            None => {
+                let Portion {
+                    request_digest,
+                    count,
+                    more,
+                } = m.body
+                else {
+                    return Err(Error::UnsupportedType(m.body.type_code()));
+                };
+                if m.sender != self.answerer {
+                    return Err(Error::WrongSigner);
+                }
+                parsed.verify(answerer_key)?;
+                if request_digest != self.digest {
+                    return Err(Error::InconsistentLog);
+                }
+                // Even the smallest signed message must include its signature.
+                if count as usize
+                    > MAX_MESSAGE_BYTES / postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES
+                {
+                    return Err(Error::MessageTooLarge);
+                }
+                self.remaining = Some(count);
+                self.more = more == 1;
+            }
+            Some(0) => return Err(Error::InconsistentLog),
+            Some(n) => {
+                let bytes = self.bytes + frame.len() - 4;
+                if bytes > MAX_MESSAGE_BYTES {
+                    return Err(Error::MessageTooLarge);
+                }
+                let pos =
+                    position(&self.request, self.answerer, m)?.ok_or(Error::InvalidValueSet)?;
+                if Some(pos) <= self.last {
+                    return Err(Error::InvalidValueSet);
+                }
+                let key = if m.sender == self.answerer {
+                    answerer_key
+                } else {
+                    lookup(m.sender).ok_or(Error::WrongSigner)?
+                };
+                parsed.verify(key)?;
+                self.bytes = bytes;
+                self.last = Some(pos);
+                self.remaining = Some(n - 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Repeat an interrupted request verbatim. Only a complete portion
+    /// with More set can move the cursor.
+    pub fn next_request(&self) -> Option<Message> {
+        if !self.complete() {
+            return Some(self.request.clone());
+        }
+        if !self.more {
+            return None;
+        }
+        let mut next = self.request.clone();
+        let GetMessages {
+            first_slot,
+            first_time,
+            start,
+            mark,
+            ..
+        } = &mut next.body
+        else {
+            unreachable!()
+        };
+        match self.last? {
+            Position::Slot(k, d) => {
+                *start = 1;
+                *first_slot = k;
+                *mark = d;
+            }
+            Position::Check(t, d) => {
+                *start = 2;
+                *first_time = t;
+                *mark = d;
+            }
+        }
+        Some(next)
+    }
+}
+
+impl SlotsEngine<'_> {
+    pub fn signed_views(&self) -> &BTreeMap<ValidatorId, SignedTrustView> {
+        &self.state.signed_views
+    }
+
+    pub fn known_keys(&self) -> &BTreeMap<ValidatorId, Box<PublicKey>> {
+        &self.keys
+    }
+
+    pub(super) fn restore_sync(&mut self, stored: &StoredState) -> Result<(), Error> {
+        let keys = Arc::make_mut(&mut self.keys);
+        for (&id, pk) in &stored.known_keys {
+            if ValidatorId::from_public_key(pk.as_ref())? != id {
+                return Err(Error::InvalidKey);
+            }
+            keys.insert(id, pk.clone());
+        }
+        for (&id, signed) in &stored.signed_views {
+            if signed.view().owner != id || signed.view().chain != self.state.views[0].chain {
+                return Err(Error::InvalidView);
+            }
+            let key = keys.get(&id).ok_or(Error::WrongSigner)?;
+            SignedTrustView::decode(&signed.encode(), key.as_ref())?;
+        }
+        self.state.signed_views = Arc::new(stored.signed_views.clone());
+        if stored.pruned_checks_through > stored.final_block_z
+            || stored.last_pruned_check > stored.pruned_checks_through
+            || [stored.pruned_checks_through, stored.last_pruned_check]
+                .into_iter()
+                .flatten()
+                .any(|t| !t.is_multiple_of(CHECK_INTERVAL_MS))
+        {
+            return Err(Error::InconsistentLog);
+        }
+        if stored.pruned_slots.iter().any(|(k, (v, _))| {
+            stored.listed_amendments.get(k) != Some(v)
+                || stored
+                    .retained_texts
+                    .get(&v.amendment_digest)
+                    .is_none_or(|a| a.slot != *k)
+                || stored.stored_coins.contains_key(k)
+        }) {
+            return Err(Error::InconsistentLog);
+        }
+        self.state.pruned_slots = stored.pruned_slots.clone();
+        self.state.pruned_checks_through = stored.pruned_checks_through;
+        self.state.last_pruned_check = stored.last_pruned_check;
+        self.state.last_check_t = stored.last_pruned_check;
+        Ok(())
+    }
+
+    /// On connection and at the COB-5 retry interval while waiting. Include
+    /// every installed view still in use for the open slot or later slots.
+    pub fn get_messages_request(&self) -> Result<Vec<u8>, Error> {
+        self.get_messages_request_for(self.owner())
+    }
+
+    fn sync_peers(&self) -> Validators {
+        let first_slot = self.lowest_unratified_slot();
+        let mut peers = self.view(first_slot).trusted_list();
+        for view in self
+            .state
+            .views
+            .iter()
+            .filter(|v| v.first_slot > first_slot)
+        {
+            peers.extend(view.trusted_list());
+        }
+        for k in 1..first_slot {
+            if self.active(k) {
+                peers.extend(self.view(k).trusted_list());
+            }
+        }
+        peers.remove(&self.owner());
+        peers
+    }
+
+    /// Fetch these keys before asking for their owners' forwarded votes.
+    pub fn missing_view_keys(&self) -> Vec<ValidatorId> {
+        self.sync_peers()
+            .into_iter()
+            .filter(|id| !self.keys.contains_key(id))
+            .collect()
+    }
+
+    pub fn get_messages_request_for(&self, _peer: ValidatorId) -> Result<Vec<u8>, Error> {
+        let first_slot = self.lowest_unratified_slot();
+        let first_time = self.first_incomplete_time().ok_or(Error::InvalidTime)?;
+        let mut peers = self.sync_peers();
+        peers.retain(|id| self.keys.contains_key(id));
+        self.request(GetMessages {
+            first_slot,
+            first_time,
+            senders: peers.into_iter().collect(),
+            start: 0,
+            mark: Digest([0; 48]),
+        })
+    }
+
+    /// Answer a previously authenticated request. Count only the signed
+    /// plaintexts. A single legal message may exceed a smaller test budget.
+    pub fn answer_get_messages_with_limit(
+        &self,
+        request: &Message,
+        portion_max_bytes: usize,
+    ) -> Result<Vec<Outbound>, Error> {
+        if request.chain != self.state.views[0].chain {
+            return Err(Error::WrongChain);
+        }
+        if !matches!(request.body, GetMessages { .. }) {
+            return Err(Error::UnsupportedType(request.body.type_code()));
+        }
+        let request_digest = request.digest()?;
+        let limit = portion_max_bytes.min(MAX_MESSAGE_BYTES);
+        let mut ordered = BTreeMap::new();
+        let mut bytes = 0;
+        let mut omitted = None;
+        for frame in &self.frames {
+            let m = ParsedFrame::parse_run(frame, self.check)?.message;
+            let Some(pos) = position(request, self.owner(), &m)? else {
+                continue;
+            };
+            // Keep the earliest contiguous prefix only. Once a tail item is
+            // removed, later insertions must not jump over it.
+            if omitted.is_some_and(|first| pos >= first) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = ordered.entry(pos) {
+                entry.insert(frame);
+                bytes += frame.len() - 4;
+                while bytes > limit && ordered.len() > 1 {
+                    let (cut, removed) = ordered.pop_last().unwrap();
+                    bytes -= removed.len() - 4;
+                    omitted = Some(cut);
+                }
+            }
+        }
+        let recipient = Some(request.sender);
+        let header = Portion {
+            request_digest,
+            count: ordered.len() as u32,
+            more: u8::from(omitted.is_some()),
+        };
+        let mut out = Vec::with_capacity(ordered.len() + 1);
+        out.push(self.outgoing(recipient, 0, header)?);
+        out.extend(ordered.into_values().map(|frame| Outbound {
+            recipient,
+            frame: frame.clone(),
+        }));
+        Ok(out)
+    }
+
+    pub fn get_view_request(&self, owner: ValidatorId) -> Result<Vec<u8>, Error> {
+        self.request(GetView(owner))
+    }
+
+    pub fn get_key_request(&mut self, id: ValidatorId) -> Result<Vec<u8>, Error> {
+        let frame = self.request(GetKey(id))?;
+        if !self.keys.contains_key(&id) {
+            self.requested_keys.insert(id);
+        }
+        Ok(frame)
+    }
+
+    fn request(&self, body: MessageBody) -> Result<Vec<u8>, Error> {
+        Message {
+            chain: self.state.views[0].chain.clone(),
+            sender: self.owner(),
+            slot: 0,
+            body,
+        }
+        .encode(Some(self.signer))
+    }
+
+    /// Only requests may borrow the connection key. The caller sends replies
+    /// on this connection, even if another connection claims the same ID.
+    pub fn receive_authenticated_request(
+        &mut self,
+        frame: &[u8],
+        peer: ValidatorId,
+        key: &PublicKey,
+    ) -> Result<Vec<Outbound>, Error> {
+        let parsed = ParsedFrame::parse(frame, self.check)?;
+        let msg = &parsed.message;
+        if !matches!(
+            msg.body,
+            GetView(_) | GetAmendment(_) | GetMessages { .. } | GetKey(_)
+        ) {
+            return Err(Error::UnsupportedType(msg.body.type_code()));
+        }
+        if msg.sender != peer || ValidatorId::from_public_key(key)? != peer {
+            return Err(Error::WrongSigner);
+        }
+        self.receive_sync(parsed, Some(key))
+    }
+
+    pub(super) fn receive_sync(
+        &mut self,
+        parsed: ParsedFrame<'_>,
+        connection: Option<&PublicKey>,
+    ) -> Result<Vec<Outbound>, Error> {
+        let msg = &parsed.message;
+        if msg.chain != self.state.views[0].chain {
+            return Err(Error::WrongChain);
+        }
+        let sender = msg.sender;
+        if sender == self.owner() {
+            return Ok(Vec::new());
+        }
+        // Neither the connection nor the sender field authenticates a KEY.
+        // Only an ID we already need can add a key to the directory.
+        match &msg.body {
+            GetKey(id) => {
+                let body = self.keys.get(id).map_or_else(
+                    || DontHave(DontHaveRequest::GetKey(*id)),
+                    |key| Key(key.clone()),
+                );
+                return Ok(vec![self.outgoing(Some(sender), 0, body)?]);
+            }
+            Key(pk) => {
+                let id = ValidatorId::from_public_key(pk.as_ref())?;
+                if !self.keys.contains_key(&id)
+                    && (self.requested_keys.remove(&id)
+                        || self.state.views.iter().any(|v| v.trusts(id)))
+                {
+                    Arc::make_mut(&mut self.keys).insert(id, pk.clone());
+                }
+                return Ok(Vec::new());
+            }
+            _ => {}
+        }
+        let Some(key) = connection.or_else(|| self.keys.get(&sender).map(AsRef::as_ref)) else {
+            return Ok(Vec::new());
+        };
+        let owner_key = match &msg.body {
+            View(v) => self.keys.get(&v.view().owner).map(|k| k.as_slice()),
+            _ => None,
+        };
+        parsed.verify_with_view_key(key.as_ref(), owner_key)?;
+        let body = match parsed.message.body {
+            GetView(owner) => self.signed_views().get(&owner).map_or_else(
+                || DontHave(DontHaveRequest::GetView(owner)),
+                |v| View(v.clone()),
+            ),
+            GetAmendment(d) => self.amendment(d).map_or_else(
+                || DontHave(DontHaveRequest::GetAmendment(d)),
+                |a| Amendment(a.clone()),
+            ),
+            GetMessages { .. } => {
+                return self.answer_get_messages_with_limit(
+                    &parsed.message,
+                    DEFAULT_GET_MESSAGES_PORTION_BYTES,
+                )
+            }
+            View(signed) => {
+                let v = signed.view();
+                if v.owner != self.owner()
+                    && self
+                        .signed_views()
+                        .get(&v.owner)
+                        .is_none_or(|old| v.number > old.view().number)
+                {
+                    Arc::make_mut(&mut self.state.signed_views).insert(v.owner, signed);
+                }
+                return Ok(Vec::new());
+            }
+            DontHave(_) => return Ok(Vec::new()),
+            other => return Err(Error::UnsupportedType(other.type_code())),
+        };
+        Ok(vec![self.outgoing(Some(sender), 0, body)?])
+    }
+
+    pub(super) fn decision(&self, k: u64) -> Option<(Value, u32)> {
+        self.state
+            .pruned_slots
+            .get(&k)
+            .copied()
+            .or_else(|| self.value_run(k)?.result())
+    }
+
+    // Within a winner's proof there is just one ACCEPT and one value
+    // FINISH per signer, and one binary FINISH per signer per question.
+    fn proof_key(msg: &Message) -> (u64, u8, u32) {
+        let question = match msg.body {
+            BinaryFinish { cob10_round, .. } => cob10_round,
+            _ => 0,
+        };
+        (msg.slot, msg.body.type_code(), question)
+    }
+
+    pub(super) fn record_proof(&mut self, msg: &Message) -> bool {
+        self.proof_senders
+            .entry(Self::proof_key(msg))
+            .or_default()
+            .insert(msg.sender)
+    }
+
+    pub(super) fn late_proof(
+        &mut self,
+        msg: &Message,
+        frame: &[u8],
+    ) -> Result<Vec<Outbound>, Error> {
+        if self.state.pruned_slots.contains_key(&msg.slot) {
+            let key = Self::proof_key(msg);
+            let mut ids = self.proof_senders.get(&key).cloned().unwrap_or_default();
+            if !ids.insert(msg.sender) {
+                return Ok(Vec::new());
+            }
+            // Sign before committing either the triggering vote or our relay.
+            let relay = self.relay_proof(key, &ids)?;
+            self.frames.push(frame.to_vec());
+            if let Some(send) = &relay {
+                ids.insert(self.owner());
+                self.frames.push(send.frame.clone());
+            }
+            self.proof_senders.insert(key, ids);
+            return Ok(relay.into_iter().collect());
+        }
+        // Count earlier votes against the same COB-20 cap, including
+        // a sender's conflicting FINISH already in a live run.
+        let slot = &self.state.slots[&msg.slot];
+        let run = slot.value.run(msg.slot).ok_or(Error::InconsistentLog)?;
+        let counted = match msg.body {
+            Accept {
+                amendment_digest,
+                time,
+            } => slot
+                .accepts
+                .get(&Value {
+                    amendment_digest,
+                    time,
+                })
+                .is_some_and(|ids| ids.contains(&msg.sender)),
+            BinaryFinish { cob10_round, .. } => run
+                .question(cob10_round)
+                .is_some_and(|q| q.finish(msg.sender).is_some()),
+            ValueFinish { round, .. } => run.has_finish(round, msg.sender),
+            _ => return Err(Error::InconsistentLog),
+        };
+        if counted || !self.record_proof(msg) {
+            return Ok(Vec::new());
+        }
+        self.frames.push(frame.to_vec());
+        Ok(Vec::new())
+    }
+
+    pub(super) fn relay_pruned_proofs(&mut self, out: &mut Vec<Outbound>) -> Result<(), Error> {
+        for key in self.proof_senders.keys().copied().collect::<Vec<_>>() {
+            if let Some(send) = self.relay_proof(key, &self.proof_senders[&key])? {
+                let owner = self.owner();
+                self.proof_senders.get_mut(&key).unwrap().insert(owner);
+                self.frames.push(send.frame.clone());
+                out.push(send);
+            }
+        }
+        Ok(())
+    }
+
+    fn relay_proof(
+        &self,
+        key: (u64, u8, u32),
+        ids: &Validators,
+    ) -> Result<Option<Outbound>, Error> {
+        let (k, kind, question) = key;
+        let owner = self.owner();
+        if ids.contains(&owner) || !self.view(k).has_weak_support(ids) {
+            return Ok(None);
+        }
+        let (value, round) = self.decision(k).ok_or(Error::InconsistentLog)?;
+        let body = match kind {
+            5 => Accept {
+                amendment_digest: value.amendment_digest,
+                time: value.time,
+            },
+            8 => ValueFinish { round, value },
+            12 => BinaryFinish {
+                cob10_round: question,
+                round: 0,
+                bit: question == round,
+            },
+            _ => return Err(Error::InconsistentLog),
+        };
+        self.outgoing(None, k, body).map(Some)
+    }
+
+    fn proof_vote(&self, msg: &Message, value: Value, round: u32) -> bool {
+        (msg.sender == self.owner() || self.trusts_in_any_view(msg.sender))
+            && proves(&msg.body, value, round)
+    }
+
+    pub fn slot_proof(&self, slot: u64) -> Option<SlotProof> {
+        let value = *self.ratified().get(&slot)?;
+        let (_, round) = self.decision(slot)?;
+        let mut frames = Vec::new();
+        let mut keys = BTreeMap::new();
+        for frame in &self.frames {
+            let msg = ParsedFrame::parse_run(frame, self.check).ok()?.message;
+            if msg.slot == slot && self.proof_vote(&msg, value, round) {
+                keys.entry(msg.sender)
+                    .or_insert_with(|| self.keys[&msg.sender].clone());
+                frames.push(frame.clone());
+            }
+        }
+        Some(SlotProof {
+            slot,
+            value,
+            round,
+            frames,
+            keys,
+        })
+    }
+
+    /// Compact in one pass over the log. Rebuild from the candidate snapshot
+    /// before replacing live state, so no hidden vote or estimate survives a
+    /// prune that would disappear on restart. Persist the resulting snapshot
+    /// atomically before dispatching any further messages.
+    pub fn prune_finalized(&mut self) -> Result<(), Error> {
+        let Some(z) = self.state.final_block_z else {
+            return Ok(());
+        };
+        let mut snapshot = self.stored_state();
+        if self.final_matches(z) {
+            snapshot.pruned_checks_through = Some(z);
+        }
+        for (&k, &v) in &snapshot.listed_amendments {
+            if self.active(k) || snapshot.pruned_slots.contains_key(&k) {
+                continue;
+            }
+            let Some(text) = self.amendment(v.amendment_digest).filter(|a| a.slot == k) else {
+                // Keep the original envelopes until we can persist the winner.
+                continue;
+            };
+            let (_, round) = self.decision(k).ok_or(Error::InconsistentLog)?;
+            snapshot.pruned_slots.insert(k, (v, round));
+            snapshot
+                .retained_texts
+                .insert(v.amendment_digest, text.clone());
+            snapshot.stored_coins.remove(&k);
+            snapshot.slots_with_valid_value.remove(&k);
+        }
+        if snapshot.pruned_slots.is_empty() && snapshot.pruned_checks_through.is_none() {
+            return Ok(());
+        }
+        let mut referenced = snapshot.pending.clone();
+        let mut fetched = Vec::new();
+        for frame in std::mem::take(&mut snapshot.stored_frames) {
+            let msg = ParsedFrame::parse_run(&frame, self.check)?.message;
+            match &msg.body {
+                Check { time, .. }
+                    if snapshot.pruned_checks_through.is_some_and(|t| *time <= t) =>
+                {
+                    if msg.sender == self.owner() {
+                        snapshot.last_pruned_check = snapshot.last_pruned_check.max(Some(*time));
+                    }
+                    continue;
+                }
+                Amendment(a) => fetched.push((snapshot.stored_frames.len(), a.slot, a.digest()?)),
+                _ => {
+                    if let Some(&(v, round)) = snapshot.pruned_slots.get(&msg.slot) {
+                        if !self.proof_vote(&msg, v, round) {
+                            continue;
+                        }
+                    } else {
+                        referenced.extend(
+                            super::references(&msg)
+                                .into_iter()
+                                .filter(|(_, d)| self.state.texts.contains_key(d)),
+                        );
+                    }
+                }
+            }
+            snapshot.stored_frames.push(frame);
+        }
+        for (index, k, d) in fetched {
+            if snapshot.pruned_slots.contains_key(&k) || !referenced.contains(&(k, d)) {
+                snapshot.stored_frames[index].clear();
+            }
+        }
+        snapshot.stored_frames.retain(|f| !f.is_empty());
+        let (mut restored, sends) = Self::from_stored_state(
+            self.genesis.as_ref().clone(),
+            self.signer,
+            &[],
+            &snapshot,
+            self.check,
+        )?;
+        if restored.ratified() != self.ratified()
+            || restored.slot_state() != self.slot_state()
+            || sends.iter().any(|send| send.recipient.is_none())
+        {
+            return Err(Error::InconsistentLog);
+        }
+        restored.advance_time(self.now_ms);
+        restored.requested_keys = std::mem::take(&mut self.requested_keys);
+        *self = restored;
+        Ok(())
+    }
+}

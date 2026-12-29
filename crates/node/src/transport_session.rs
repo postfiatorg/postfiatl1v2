@@ -2,14 +2,15 @@
 //! v1 with the registered SLH link keys, v2 with the key that signs the
 //! validator's votes. Prepare and Precommit share that session.
 use super::*;
-use aws_lc_rs::{aead, digest, hkdf, kem};
 use base64::engine::general_purpose::STANDARD;
-use postfiat_crypto_provider::mlkem::MlKem;
+pub(super) use postfiat_network::validator_session::HELLO_V2;
+use postfiat_network::validator_session::{
+    decapsulate_ml_kem_1024, encapsulate_ml_kem_1024, generate_ml_kem_1024, DirectionalSession,
+};
 use zeroize::Zeroizing;
 
 pub(super) const HELLO: &str = "postfiat-validator-session-mlkem1024-v1";
 const REPLY: &str = "postfiat-validator-session-accept-v1";
-pub(super) const HELLO_V2: &str = "postfiat-validator-session-mldsa-v2";
 const REPLY_V2: &str = "postfiat-validator-session-accept-v2";
 /// `v1` (default): send v1, accept both; `v2`: send v2, accept both;
 /// `v2-only`: send v2, refuse v1.
@@ -203,38 +204,11 @@ fn signed(
     ))
 }
 
-struct Direction {
-    key: aead::LessSafeKey,
-    seq: u64,
-}
-
-impl Direction {
-    fn new(prk: &hkdf::Prk, hello: &str, label: &[u8]) -> Result<Self, String> {
-        let info = [hello.as_bytes(), label];
-        let okm = prk
-            .expand(&info, &aead::AES_256_GCM)
-            .map_err(|e| e.to_string())?;
-        let key = aead::UnboundKey::from(okm);
-        Ok(Self {
-            key: aead::LessSafeKey::new(key),
-            seq: 0,
-        })
-    }
-    fn next(&mut self) -> Result<aead::Nonce, String> {
-        let seq = self.seq;
-        self.seq = seq.checked_add(1).ok_or("validator session exhausted")?;
-        let mut nonce = [0; 12];
-        nonce[4..].copy_from_slice(&seq.to_be_bytes());
-        Ok(aead::Nonce::assume_unique_for_key(nonce))
-    }
-}
-
 pub(super) struct Session {
     pub(super) peer: String,
     version: Version,
     link: String,
-    outgoing: Direction,
-    incoming: Direction,
+    records: DirectionalSession,
 }
 
 impl Session {
@@ -246,21 +220,11 @@ impl Session {
         link: String,
         client: bool,
     ) -> Result<Self, String> {
-        let salt = digest::digest(&digest::SHA384, transcript.as_bytes());
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, salt.as_ref()).extract(secret);
-        let client_key = Direction::new(&prk, version.hello(), b"initiator")?;
-        let server_key = Direction::new(&prk, version.hello(), b"responder")?;
-        let (outgoing, incoming) = if client {
-            (client_key, server_key)
-        } else {
-            (server_key, client_key)
-        };
         Ok(Self {
             peer,
             version,
             link,
-            outgoing,
-            incoming,
+            records: DirectionalSession::new(version.hello(), secret, transcript, client)?,
         })
     }
 
@@ -286,16 +250,9 @@ impl Session {
         if plaintext.len() as u64 > limit {
             return Err("validator session plaintext exceeds limit".into());
         }
-        let nonce = self.outgoing.next()?;
         let mut record = Zeroizing::new(plaintext.to_vec());
-        self.outgoing
-            .key
-            .seal_in_place_append_tag(
-                nonce,
-                aead::Aad::from(self.version.hello().as_bytes()),
-                &mut *record,
-            )
-            .map_err(|_| "validator session seal failed")?;
+        self.records
+            .seal_in_place_append_tag(self.version.hello().as_bytes(), &mut record)?;
         Ok(STANDARD.encode(&*record))
     }
     pub(super) fn open(&mut self, line: &str, limit: u64) -> Result<String, String> {
@@ -307,16 +264,9 @@ impl Session {
         if record.len() as u64 > limit.saturating_add(16) {
             return Err("validator session plaintext exceeds limit".into());
         }
-        let nonce = self.incoming.next()?;
         let plaintext = self
-            .incoming
-            .key
-            .open_in_place(
-                nonce,
-                aead::Aad::from(self.version.hello().as_bytes()),
-                &mut *record,
-            )
-            .map_err(|_| "validator session authentication failed")?;
+            .records
+            .open_in_place(self.version.hello().as_bytes(), &mut record)?;
         String::from_utf8(plaintext.to_vec())
             .map_err(|_| "invalid validator session plaintext".into())
     }
@@ -352,10 +302,7 @@ pub(super) fn accept(
     let material = STANDARD
         .decode(&hello.material)
         .map_err(|e| e.to_string())?;
-    MlKem::Kem1024.check_public(&material)?;
-    let key =
-        kem::EncapsulationKey::new(&kem::ML_KEM_1024, &material).map_err(|e| e.to_string())?;
-    let (ciphertext, secret) = key.encapsulate().map_err(|e| e.to_string())?;
+    let (ciphertext, secret) = encapsulate_ml_kem_1024(&material)?;
     let (reply, transcript) = signed(
         version,
         dir,
@@ -389,14 +336,7 @@ pub(super) fn initiate(
 ) -> Result<Session, String> {
     let version = mode.sends();
     // A non-member peer is refused at reply verification, after the hello is sent.
-    let private = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).map_err(|e| e.to_string())?;
-    // AWS-LC generates the ephemeral key with its system-seeded CTR_DRBG.
-    // The provider owns and clears the private key and SharedSecret on drop.
-    MlKem::Kem1024.check_private(private.key_bytes().map_err(|e| e.to_string())?.as_ref())?;
-    let public = private
-        .encapsulation_key()
-        .and_then(|k| k.key_bytes())
-        .map_err(|e| e.to_string())?;
+    let (private, public) = generate_ml_kem_1024()?;
     let (hello, parent) = signed(
         version,
         dir,
@@ -424,10 +364,7 @@ pub(super) fn initiate(
     let ciphertext = STANDARD
         .decode(&reply.material)
         .map_err(|e| e.to_string())?;
-    MlKem::Kem1024.check_ciphertext(&ciphertext)?;
-    let secret = private
-        .decapsulate(ciphertext.as_slice().into())
-        .map_err(|e| e.to_string())?;
+    let secret = decapsulate_ml_kem_1024(&private, &ciphertext)?;
     Session::new(
         version,
         secret.as_ref(),
@@ -502,9 +439,8 @@ pub(super) fn hello_signed_by(
     version: Version,
     sign: impl FnOnce(&FramedMessage) -> TransportEnvelopeAuth,
 ) -> String {
-    let private = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).unwrap();
-    let public = private.encapsulation_key().unwrap().key_bytes().unwrap();
-    let material = STANDARD.encode(public.as_ref());
+    let (_, public) = generate_ml_kem_1024().unwrap();
+    let material = STANDARD.encode(public);
     let frame = handshake_frame(topology, from, to, version.hello(), "", &material).unwrap();
     serde_json::to_string(&Handshake {
         schema: version.hello().into(),
@@ -535,8 +471,7 @@ pub(super) fn reply_as(
     )
     .unwrap();
     let material = STANDARD.decode(&hello.material).unwrap();
-    let key = kem::EncapsulationKey::new(&kem::ML_KEM_1024, &material).unwrap();
-    let (ciphertext, _) = key.encapsulate().unwrap();
+    let (ciphertext, _) = encapsulate_ml_kem_1024(&material).unwrap();
     let (reply, _) = signed(
         version,
         dir,
@@ -556,17 +491,9 @@ mod tests {
     use super::*;
     #[test]
     fn wc1_fips203_provider_roundtrip() {
-        let private = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).unwrap();
-        MlKem::Kem1024
-            .check_private(private.key_bytes().unwrap().as_ref())
-            .unwrap();
-        let public = private.encapsulation_key().unwrap();
-        MlKem::Kem1024
-            .check_public(public.key_bytes().unwrap().as_ref())
-            .unwrap();
-        let (ct, secret) = public.encapsulate().unwrap();
-        MlKem::Kem1024.check_ciphertext(ct.as_ref()).unwrap();
-        let opened = private.decapsulate(ct).unwrap();
+        let (private, public) = generate_ml_kem_1024().unwrap();
+        let (ct, secret) = encapsulate_ml_kem_1024(&public).unwrap();
+        let opened = decapsulate_ml_kem_1024(&private, &ct).unwrap();
         assert_eq!(secret.as_ref(), opened.as_ref());
     }
 

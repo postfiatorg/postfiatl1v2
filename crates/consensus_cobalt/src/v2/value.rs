@@ -328,6 +328,12 @@ impl ValueRun {
         Some(&self.rounds.get(&round)?.values)
     }
 
+    pub(super) fn has_finish(&self, round: u32, sender: ValidatorId) -> bool {
+        self.rounds
+            .get(&round)
+            .is_some_and(|r| r.finishes.contains_key(&sender))
+    }
+
     pub fn question(&self, round: u32) -> Option<&BinaryRun> {
         self.questions.get(&round)
     }
@@ -825,6 +831,24 @@ impl Recovery {
             }
             run.resume_round(round, &mut step)?;
         }
+        // COB-19 (3). A complete proof can decide before any live relay.
+        // Only the questions in its prefix and the winning FINISH are due.
+        if let Some((value, deciding)) = run.result {
+            for (&round, question) in run.questions.range_mut(..=deciding) {
+                step.sent.extend(
+                    question
+                        .resume_sends()
+                        .into_iter()
+                        .map(|m| m.into_body(round)),
+                );
+            }
+            run.rounds.get_mut(&deciding).unwrap().finish(
+                run.view.owner,
+                deciding,
+                value,
+                &mut step,
+            );
+        }
         Ok((run, step.sent))
     }
 }
@@ -938,7 +962,7 @@ impl<'a> ValueEngine<'a> {
             store.load_valid_values(values);
         }
         for frame in stored_frames {
-            let parsed = ParsedFrame::parse(frame, &|_| false)?;
+            let parsed = ParsedFrame::parse_run(frame, &|_| false)?;
             let sender = parsed.message.sender;
             if sender != engine.view.owner && !engine.view.trusts(sender) {
                 return Err(Error::InconsistentLog);
@@ -1159,7 +1183,7 @@ impl<'a> ValueEngine<'a> {
     }
 
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
-        let parsed = ParsedFrame::parse(frame, &|_| false)?;
+        let parsed = ParsedFrame::parse_run(frame, &|_| false)?;
         let sender = parsed.message.sender;
         if sender == self.view.owner || !self.view.trusts(sender) {
             return Ok(Vec::new());

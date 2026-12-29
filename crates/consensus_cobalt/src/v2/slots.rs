@@ -16,11 +16,19 @@ use super::value::{Recovery, ValueCoinDecision, ValueEngine, ValueRun};
 use super::view::Validators;
 use super::wire::{
     keyring, Amendment, AmendmentBody, CheckCoinKey, CoinKey, Digest, Error, Keyring, Message,
-    MessageBody, ParsedFrame, PublicKey, TrustView, ValidatorAction, ValidatorId, Value,
+    MessageBody, ParsedFrame, PublicKey, SignedTrustView, TrustView, ValidatorAction, ValidatorId,
+    Value,
 };
+
+#[path = "sync.rs"]
+pub mod sync;
+pub use sync::SlotProof;
 
 /// Appendix A: times are u64 in milliseconds; COB-14 ticks every 15 seconds.
 pub const CHECK_INTERVAL_MS: u64 = 15_000;
+pub const MAX_FUTURE_SLOTS: u64 = 8;
+pub const MAX_FUTURE_CHECK_MS: u64 = 120_000;
+pub const MAX_GET_AMENDMENTS_PER_STEP: usize = 8;
 type Pair = (u64, Digest);
 type Checks = BTreeMap<ValidatorId, Arc<[Pair]>>;
 
@@ -106,7 +114,10 @@ impl SlotState {
         if g.first_time == 0 || !g.first_time.is_multiple_of(CHECK_INTERVAL_MS) {
             return Err(Error::InvalidTime);
         }
-        if g.initial_validators.is_empty() || g.initial_coin_keys.is_empty() {
+        if g.initial_validators.is_empty()
+            || g.initial_validators.len() > 255
+            || g.initial_coin_keys.is_empty()
+        {
             return Err(Error::InvalidGenesis);
         }
         let mut validator_keys = BTreeSet::new();
@@ -148,7 +159,8 @@ impl SlotState {
             // A block key belongs to one validator only.
             AmendmentBody::Validator { id, action } => match action {
                 ValidatorAction::Add(pk) => {
-                    !self.validators.contains_key(id)
+                    self.validators.len() < 255
+                        && !self.validators.contains_key(id)
                         && !self.validators.values().any(|existing| existing == pk)
                 }
                 ValidatorAction::Replace(pk) => {
@@ -224,6 +236,14 @@ pub struct StoredState {
     pub views: Vec<TrustView>,
     /// Highest slot whose view is fixed by local use (COB-4).
     pub used_through: u64,
+    pub signed_views: BTreeMap<ValidatorId, SignedTrustView>,
+    pub known_keys: BTreeMap<ValidatorId, Box<PublicKey>>,
+    /// Texts whose original INIT or AMENDMENT envelope was compacted.
+    pub retained_texts: BTreeMap<Digest, Amendment>,
+    /// Local decisions survive loss of any or all peer envelopes.
+    pub pruned_slots: BTreeMap<u64, (Value, u32)>,
+    pub pruned_checks_through: Option<u64>,
+    pub last_pruned_check: Option<u64>,
     pub stored_frames: Vec<Vec<u8>>,
     pub stored_coins: BTreeMap<u64, ValueCoins>,
     pub operator_yeses: Vec<Amendment>,
@@ -247,6 +267,11 @@ struct Slot<'a> {
 #[derive(Clone)]
 struct State<'a> {
     views: Vec<Arc<TrustView>>,
+    signed_views: Arc<BTreeMap<ValidatorId, SignedTrustView>>,
+    retained_texts: BTreeSet<Digest>,
+    pruned_slots: BTreeMap<u64, (Value, u32)>,
+    pruned_checks_through: Option<u64>,
+    last_pruned_check: Option<u64>,
     used_through: u64,
     // Mail from a former member can count again under a later view.
     archived_through: u64,
@@ -254,6 +279,8 @@ struct State<'a> {
     texts: BTreeMap<Digest, Arc<Amendment>>,
     yeses: BTreeMap<Digest, Arc<Amendment>>,
     requested: BTreeMap<Digest, BTreeSet<u64>>,
+    mentioners: BTreeMap<Pair, Validators>,
+    retry_after: Option<(Digest, u64, ValidatorId)>,
     pending: BTreeSet<Pair>,
     last_check_t: Option<u64>,
     ratified: BTreeMap<u64, Value>,
@@ -263,13 +290,16 @@ struct State<'a> {
 }
 
 pub struct SlotsEngine<'a> {
+    now_ms: u64,
     genesis: Arc<GenesisConfig>,
     signer: &'a SignatureKeyPair,
     keys: Keyring,
+    requested_keys: Validators,
     check: CheckCoinKey<'a>,
     state: State<'a>,
     frames: Vec<Vec<u8>>,
     checks: BTreeMap<u64, Checks>,
+    proof_senders: BTreeMap<(u64, u8, u32), Validators>,
 }
 
 impl<'a> SlotsEngine<'a> {
@@ -280,17 +310,36 @@ impl<'a> SlotsEngine<'a> {
         genesis: GenesisConfig,
         check: CheckCoinKey<'a>,
     ) -> Result<Self, Error> {
+        let signed = view.clone().sign(signer)?;
+        Self::initialize(view, signer, known_keys, genesis, check, signed)
+    }
+
+    fn initialize(
+        view: TrustView,
+        signer: &'a SignatureKeyPair,
+        known_keys: &[PublicKey],
+        genesis: GenesisConfig,
+        check: CheckCoinKey<'a>,
+        signed: SignedTrustView,
+    ) -> Result<Self, Error> {
         if view.first_slot == 0 {
             return Err(Error::InvalidView);
         }
         let keys = keyring(view.owner, signer, known_keys)?;
         let projection = Arc::new(SlotState::start(&genesis, check)?);
         Ok(Self {
+            now_ms: genesis.first_time,
             genesis: Arc::new(genesis),
             signer,
             keys,
+            requested_keys: Validators::new(),
             check,
             state: State {
+                signed_views: Arc::new(BTreeMap::from([(view.owner, signed)])),
+                retained_texts: BTreeSet::new(),
+                pruned_slots: BTreeMap::new(),
+                pruned_checks_through: None,
+                last_pruned_check: None,
                 views: vec![Arc::new(view)],
                 used_through: 0,
                 archived_through: 0,
@@ -298,6 +347,8 @@ impl<'a> SlotsEngine<'a> {
                 texts: BTreeMap::new(),
                 yeses: BTreeMap::new(),
                 requested: BTreeMap::new(),
+                mentioners: BTreeMap::new(),
+                retry_after: None,
                 pending: BTreeSet::new(),
                 last_check_t: None,
                 ratified: BTreeMap::new(),
@@ -307,6 +358,7 @@ impl<'a> SlotsEngine<'a> {
             },
             frames: Vec::new(),
             checks: BTreeMap::new(),
+            proof_senders: BTreeMap::new(),
         })
     }
 
@@ -317,13 +369,16 @@ impl<'a> SlotsEngine<'a> {
         change: impl FnOnce(&mut Self, &BTreeMap<u64, Checks>) -> Result<Vec<Outbound>, Error>,
     ) -> Result<Vec<Outbound>, Error> {
         let mut next = Self {
+            now_ms: self.now_ms,
             genesis: self.genesis.clone(),
             signer: self.signer,
             keys: self.keys.clone(),
+            requested_keys: Validators::new(),
             check: self.check,
             state: self.state.clone(),
             frames: Vec::new(),
             checks: BTreeMap::new(),
+            proof_senders: BTreeMap::new(),
         };
         // Copy only the times touched by a CHECK or ACCEPT. The history
         // may contain many more times than active slots.
@@ -332,6 +387,15 @@ impl<'a> SlotsEngine<'a> {
         self.state = next.state;
         self.frames.extend(next.frames);
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffered_counts(&self) -> (usize, usize, usize) {
+        (
+            self.state.slots.len(),
+            self.checks.len(),
+            self.state.mentioners.len(),
+        )
     }
 
     pub fn stored_messages(&self) -> &[Vec<u8>] {
@@ -368,6 +432,17 @@ impl<'a> SlotsEngine<'a> {
                 .map(|v| v.as_ref().clone())
                 .collect(),
             used_through: self.state.used_through,
+            signed_views: self.state.signed_views.as_ref().clone(),
+            known_keys: self.keys.as_ref().clone(),
+            retained_texts: self
+                .state
+                .retained_texts
+                .iter()
+                .map(|&d| (d, self.state.texts[&d].as_ref().clone()))
+                .collect(),
+            pruned_slots: self.state.pruned_slots.clone(),
+            pruned_checks_through: self.state.pruned_checks_through,
+            last_pruned_check: self.state.last_pruned_check,
             stored_frames: self.frames.clone(),
             stored_coins: self.stored_coins(),
             operator_yeses: self
@@ -451,9 +526,14 @@ impl<'a> SlotsEngine<'a> {
 
     pub fn is_valid(&self, k: u64, value: Value) -> bool {
         self.state
-            .slots
+            .pruned_slots
             .get(&k)
-            .is_some_and(|s| s.valid.contains(&value))
+            .is_some_and(|&(v, _)| v == value)
+            || self
+                .state
+                .slots
+                .get(&k)
+                .is_some_and(|s| s.valid.contains(&value))
     }
 
     pub fn accepted(&self, ballot: Ballot) -> bool {
@@ -532,6 +612,9 @@ impl<'a> SlotsEngine<'a> {
     }
 
     pub fn propose(&mut self, a: Amendment) -> Result<Vec<Outbound>, Error> {
+        if !self.active(a.slot) {
+            return Ok(Vec::new());
+        }
         let digest = self.check_amendment(&a)?;
         self.stage(|engine, _| {
             let k = a.slot;
@@ -553,7 +636,10 @@ impl<'a> SlotsEngine<'a> {
     /// An early decision can become effective only when its context is known.
     pub fn operator_yes(&mut self, a: Amendment) -> Result<Vec<Outbound>, Error> {
         let digest = self.check_amendment(&a)?;
-        if self.state.ratified.contains_key(&a.slot) || self.state.yeses.contains_key(&digest) {
+        if self.state.pruned_slots.contains_key(&a.slot)
+            || self.state.ratified.contains_key(&a.slot)
+            || self.state.yeses.contains_key(&digest)
+        {
             return Ok(Vec::new());
         }
         self.stage(|engine, _| {
@@ -596,7 +682,10 @@ impl<'a> SlotsEngine<'a> {
 
     fn activate_yes(&mut self, digest: Digest, out: &mut Vec<Outbound>) -> Result<(), Error> {
         let a = self.state.yeses[&digest].clone();
-        if self.supports(&a) || !self.fits_projection(&a) {
+        if self.state.pruned_slots.contains_key(&a.slot)
+            || self.supports(&a)
+            || !self.fits_projection(&a)
+        {
             return Ok(());
         }
         let k = a.slot;
@@ -622,10 +711,12 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn slot_has_valid_value(&self, k: u64) -> bool {
-        self.state
-            .slots
-            .get(&k)
-            .is_some_and(|slot| slot.has_valid_value)
+        self.state.pruned_slots.contains_key(&k)
+            || self
+                .state
+                .slots
+                .get(&k)
+                .is_some_and(|slot| slot.has_valid_value)
     }
 
     fn note_pair(&mut self, k: u64, digest: Digest) {
@@ -641,7 +732,7 @@ impl<'a> SlotsEngine<'a> {
         let applied = self.slot_state().applied_through;
         loop {
             let k = self.lowest_unratified_slot();
-            let Some((v, _)) = self.value_run(k).and_then(ValueRun::result) else {
+            let Some((v, _)) = self.decision(k) else {
                 break;
             };
             self.state.ratified.insert(k, v);
@@ -649,9 +740,11 @@ impl<'a> SlotsEngine<'a> {
             self.state
                 .yeses
                 .retain(|d, a| a.slot != k || *d == v.amendment_digest);
-            self.slot(k)
-                .broadcast
-                .void_losing_support(v.amendment_digest);
+            if !self.state.pruned_slots.contains_key(&k) {
+                self.slot(k)
+                    .broadcast
+                    .void_losing_support(v.amendment_digest);
+            }
         }
         while let Some(v) = self
             .state
@@ -708,7 +801,9 @@ impl<'a> SlotsEngine<'a> {
     // COB-9 (b). The caller cannot take a coin while a predecessor's
     // removal might still be unknown. FINISH proofs can always arrive.
     fn can_take_coin(&self, k: u64) -> bool {
-        k == self.lowest_unratified_slot() && self.slot_state().applied_through + 1 == k
+        !self.state.pruned_slots.contains_key(&k)
+            && k == self.lowest_unratified_slot()
+            && self.slot_state().applied_through + 1 == k
     }
 
     pub fn awaiting_binary_coins(&self, k: u64) -> Vec<(u32, u32)> {
@@ -759,46 +854,89 @@ impl<'a> SlotsEngine<'a> {
             let mut out = apply(&mut engine.slot(k).value)?;
             engine.collect(k, &out);
             engine.advance_prefix(&mut out)?;
-            let mut asked = BTreeSet::new();
-            engine.request_missing_ratified_texts(
-                before_open..engine.lowest_unratified_slot(),
-                None,
-                &mut asked,
-                &mut out,
-            )?;
+            if before_open != engine.lowest_unratified_slot() {
+                engine.request_missing_ratified_texts(&mut out)?;
+            }
             Ok(out)
         })
     }
 
-    fn request_missing_ratified_texts(
-        &mut self,
-        slots: impl IntoIterator<Item = u64>,
-        peer: Option<ValidatorId>,
-        asked: &mut BTreeSet<Digest>,
-        out: &mut Vec<Outbound>,
-    ) -> Result<(), Error> {
-        for rk in slots {
-            let Some(&v) = self.state.ratified.get(&rk) else {
-                continue;
-            };
-            let d = v.amendment_digest;
-            if self.amendment(d).is_some() {
-                continue;
-            }
-            self.state.requested.entry(d).or_default().insert(rk);
-            if !asked.insert(d) {
-                continue;
-            }
-            if let Some(sender) = peer {
-                out.push(self.outgoing(Some(sender), 0, MessageBody::GetAmendment(d))?);
-            } else {
-                let owner = self.owner();
-                for target in self.view(rk).trusted_list() {
-                    if target != owner {
-                        out.push(self.outgoing(Some(target), 0, MessageBody::GetAmendment(d))?);
+    fn mention(&mut self, pair: Pair, sender: ValidatorId) {
+        let (k, d) = pair;
+        if self.too_far_ahead(k)
+            || self.amendment(d).is_some()
+            || self.state.pruned_slots.contains_key(&k)
+        {
+            return;
+        }
+        let view = self.view(k).clone();
+        if !view.trusts(sender) {
+            return;
+        }
+        let peers = self.state.mentioners.entry(pair).or_default();
+        if peers.insert(sender) && view.has_weak_support(peers) {
+            self.state.requested.entry(d).or_default().insert(k);
+        }
+    }
+
+    /// Retry a bounded batch even when there is no new CHECK to send.
+    pub fn missing_amendment_requests(&mut self) -> Result<Vec<Outbound>, Error> {
+        let mut out = Vec::new();
+        self.retry_texts(false, &mut out)?;
+        Ok(out)
+    }
+
+    fn request_missing_ratified_texts(&mut self, out: &mut Vec<Outbound>) -> Result<(), Error> {
+        self.retry_texts(true, out)
+    }
+
+    fn retry_texts(&mut self, ratified_only: bool, out: &mut Vec<Outbound>) -> Result<(), Error> {
+        // Rotate across both digests and peers, including when the first
+        // eight requests are lost or the first peer never answers.
+        let mut next = Vec::new();
+        let mut wrap = Vec::new();
+        'batch: for (&d, slots) in &self.state.requested {
+            for &k in slots {
+                let winner = self
+                    .ratified()
+                    .get(&k)
+                    .is_some_and(|v| v.amendment_digest == d);
+                if ratified_only && !winner {
+                    continue;
+                }
+                let peers = self.state.mentioners.get(&(k, d));
+                let trusted;
+                let targets = if winner && (ratified_only || peers.is_none()) {
+                    trusted = self.view(k).trusted_list();
+                    &trusted
+                } else if let Some(peers) = peers {
+                    peers
+                } else {
+                    continue;
+                };
+                for &peer in targets {
+                    if peer == self.owner() {
+                        continue;
+                    }
+                    let target = (d, k, peer);
+                    if Some(target) > self.state.retry_after {
+                        next.push(target);
+                        if next.len() == MAX_GET_AMENDMENTS_PER_STEP {
+                            break 'batch;
+                        }
+                    } else if wrap.len() < MAX_GET_AMENDMENTS_PER_STEP {
+                        wrap.push(target);
                     }
                 }
             }
+        }
+        for target @ (d, _, peer) in next
+            .into_iter()
+            .chain(wrap)
+            .take(MAX_GET_AMENDMENTS_PER_STEP)
+        {
+            out.push(self.outgoing(Some(peer), 0, MessageBody::GetAmendment(d))?);
+            self.state.retry_after = Some(target);
         }
         Ok(())
     }
@@ -836,6 +974,7 @@ impl<'a> SlotsEngine<'a> {
         }
         self.state.listed_amendments.extend(additions);
         self.state.final_block_z = Some(z);
+        self.advance_time(z);
         self.state.used_through = self.state.used_through.max(self.lowest_unratified_slot());
         Ok(())
     }
@@ -860,14 +999,13 @@ impl<'a> SlotsEngine<'a> {
     fn first_incomplete_through(&self, z: u64) -> Option<u64> {
         let open = self.lowest_unratified_slot();
         let view = self.view(open);
-        let covered = self.state.final_block_z.filter(|_| {
-            self.state
-                .listed_amendments
-                .iter()
-                .all(|(k, v)| self.state.ratified.get(k) == Some(v))
-        });
+        let covered = self.state.final_block_z.filter(|&t| self.final_matches(t));
+        let unmatched = self
+            .state
+            .final_block_z
+            .filter(|&t| t <= z && covered.is_none());
         let mut next = self.first_after(covered);
-        while let Some(t) = next.filter(|&t| t <= z) {
+        while let Some(t) = next.filter(|&t| t <= unmatched.unwrap_or(z)) {
             let Some(checks) = self.checks.get(&t) else {
                 return Some(t);
             };
@@ -887,19 +1025,34 @@ impl<'a> SlotsEngine<'a> {
             }
             next = t.checked_add(CHECK_INTERVAL_MS);
         }
-        None
+        // A quorum of CHECKs cannot excuse an omitted ratification.
+        unmatched
+    }
+
+    fn final_matches(&self, z: u64) -> bool {
+        self.state
+            .listed_amendments
+            .iter()
+            .all(|(k, v)| self.ratified().get(k) == Some(v))
+            && self
+                .ratified()
+                .iter()
+                .all(|(k, v)| v.time > z || self.state.listed_amendments.get(k) == Some(v))
+    }
+
+    /// Advance the local time supplied by the caller without emitting CHECKs.
+    pub fn advance_time(&mut self, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
     }
 
     pub fn tick(&mut self, now: u64) -> Result<Vec<Outbound>, Error> {
+        self.advance_time(now);
         // COB-14 / COB-19 (3): skip times already on disk or covered by a final block.
         let floor = match (self.state.last_check_t, self.state.final_block_z) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
         let mut next = self.first_after(floor);
-        if next.is_none_or(|t| t > now) {
-            return Ok(Vec::new());
-        }
         self.stage(|engine, checks| {
             let mut out = Vec::new();
             while let Some(time) = next.filter(|&t| t <= now) {
@@ -921,10 +1074,7 @@ impl<'a> SlotsEngine<'a> {
                 engine.evaluate_check(time, &pairs, &mut out)?;
                 next = time.checked_add(CHECK_INTERVAL_MS);
             }
-            let mut asked = BTreeSet::new();
-            let start = engine.slot_state().applied_through + 1;
-            let end = engine.lowest_unratified_slot();
-            engine.request_missing_ratified_texts(start..end, None, &mut asked, &mut out)?;
+            engine.request_missing_ratified_texts(&mut out)?;
             Ok(out)
         })
     }
@@ -976,15 +1126,16 @@ impl<'a> SlotsEngine<'a> {
     }
 
     fn active(&self, k: u64) -> bool {
-        !self.state.ratified.get(&k).is_some_and(|v| {
-            self.state.listed_amendments.get(&k) == Some(v)
-                && self
-                    .state
-                    .slots
-                    .get(&k)
-                    .and_then(|s| s.accepts.get(v))
-                    .is_some_and(|ids| ids.contains(&self.owner()))
-        })
+        !self.state.pruned_slots.contains_key(&k)
+            && !self.state.ratified.get(&k).is_some_and(|v| {
+                self.state.listed_amendments.get(&k) == Some(v)
+                    && self
+                        .state
+                        .slots
+                        .get(&k)
+                        .and_then(|s| s.accepts.get(v))
+                        .is_some_and(|ids| ids.contains(&self.owner()))
+            })
     }
 
     fn named(&self, k: u64, v: Value) -> bool {
@@ -1047,11 +1198,38 @@ impl<'a> SlotsEngine<'a> {
         Ok(())
     }
 
+    fn trusts_in_any_view(&self, id: ValidatorId) -> bool {
+        self.state.views.iter().any(|v| v.trusts(id))
+    }
+
+    fn too_far_ahead(&self, k: u64) -> bool {
+        k > self
+            .lowest_unratified_slot()
+            .saturating_add(MAX_FUTURE_SLOTS)
+    }
+
+    fn beyond_window(&self, msg: &Message) -> bool {
+        self.too_far_ahead(msg.slot)
+            || matches!(msg.body, MessageBody::Check { time, .. }
+                if time > self.now_ms.saturating_add(MAX_FUTURE_CHECK_MS))
+    }
+
+    /// The transport can discard future gossip before charging a live peer.
+    /// PORTION frames still go through the cursor and signature checks first.
+    pub fn drops_future_gossip(&self, peer: ValidatorId, frame: &[u8]) -> bool {
+        ParsedFrame::parse(frame, self.check).is_ok_and(|parsed| {
+            let msg = &parsed.message;
+            msg.sender == peer
+                && msg.chain == self.state.views[0].chain
+                && self.beyond_window(msg)
+                && self.listens(msg)
+        })
+    }
+
     // CHECK has no slot. An earlier view still matters while it can
     // enable an ACCEPT. Later installed views may need these CHECKs too.
     fn listens(&self, msg: &Message) -> bool {
         match msg.body {
-            MessageBody::GetAmendment(_) => self.keys.contains_key(&msg.sender),
             MessageBody::Check { .. } => {
                 let open = self.lowest_unratified_slot();
                 self.view(open).trusts(msg.sender)
@@ -1062,7 +1240,7 @@ impl<'a> SlotsEngine<'a> {
                         .any(|v| v.first_slot > open && v.trusts(msg.sender))
                     || (1..open).any(|k| self.active(k) && self.view(k).trusts(msg.sender))
             }
-            MessageBody::Amendment(_) => self.state.views.iter().any(|v| v.trusts(msg.sender)),
+            MessageBody::Amendment(_) => self.trusts_in_any_view(msg.sender),
             _ => self.view(msg.slot).trusts(msg.sender),
         }
     }
@@ -1087,19 +1265,37 @@ impl<'a> SlotsEngine<'a> {
 
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
         let parsed = ParsedFrame::parse(frame, self.check)?;
-        if parsed.message.sender == self.owner() || !self.listens(&parsed.message) {
+        if matches!(parsed.message.body.type_code(), 20..=22 | 24..=27) {
+            return self.receive_sync(parsed, None);
+        }
+        let msg = &parsed.message;
+        let late = msg.slot != 0
+            && self
+                .decision(msg.slot)
+                .is_some_and(|(value, round)| sync::proves(&msg.body, value, round));
+        if late {
+            if msg.sender != self.owner() && !self.trusts_in_any_view(msg.sender) {
+                return Ok(Vec::new());
+            }
+        } else if msg.sender == self.owner() || !self.listens(msg) {
+            return Ok(Vec::new());
+        }
+        if msg.chain != self.state.views[0].chain {
+            return Err(Error::WrongChain);
+        }
+        // COB-20 (4) applies equally to gossip and forwarded portion frames.
+        if self.beyond_window(msg) {
             return Ok(Vec::new());
         }
         let msg = self.verify(parsed)?;
-        if let MessageBody::GetAmendment(d) = msg.body {
-            return match self.amendment(d) {
-                Some(a) => Ok(vec![self.outgoing(
-                    Some(msg.sender),
-                    0,
-                    MessageBody::Amendment(a.clone()),
-                )?]),
-                None => Ok(Vec::new()),
-            };
+        if late {
+            return self.late_proof(&msg, frame);
+        }
+        if msg.slot != 0 && !self.active(msg.slot)
+            || matches!(msg.body, MessageBody::Check { time, .. }
+            if self.state.pruned_checks_through.is_some_and(|z| time <= z))
+        {
+            return Ok(Vec::new());
         }
         self.stage(|engine, checks| {
             if let MessageBody::Check { time, .. } | MessageBody::Accept { time, .. } = msg.body {
@@ -1181,22 +1377,30 @@ impl<'a> SlotsEngine<'a> {
                 self.advance_prefix(&mut out)?;
             }
         }
-        let mut asked = BTreeSet::new();
-        for (slot, d) in mentions {
-            if self.amendment(d).is_none() {
-                self.state.requested.entry(d).or_default().insert(slot);
-                if asked.insert(d) {
-                    out.push(self.outgoing(Some(sender), 0, GetAmendment(d))?);
+        let end = self.lowest_unratified_slot();
+        let mut wanted = BTreeSet::new();
+        for rk in (before_open..end).chain([k]) {
+            if let Some(v) = self.ratified().get(&rk) {
+                if self.amendment(v.amendment_digest).is_none() {
+                    wanted.insert(v.amendment_digest);
                 }
             }
         }
-        let end = self.lowest_unratified_slot();
-        self.request_missing_ratified_texts(
-            (before_open..end).chain(std::iter::once(k)),
-            Some(sender),
-            &mut asked,
-            &mut out,
-        )?;
+        for pair @ (slot, d) in mentions {
+            self.mention(pair, sender);
+            if wanted.len() < MAX_GET_AMENDMENTS_PER_STEP
+                && self
+                    .state
+                    .requested
+                    .get(&d)
+                    .is_some_and(|slots| slots.contains(&slot))
+            {
+                wanted.insert(d);
+            }
+        }
+        for d in wanted.into_iter().take(MAX_GET_AMENDMENTS_PER_STEP) {
+            out.push(self.outgoing(Some(sender), 0, GetAmendment(d))?);
+        }
         Ok(out)
     }
 
@@ -1228,19 +1432,24 @@ impl<'a> SlotsEngine<'a> {
                     .values()
                     .any(|pairs| pairs.last().is_some_and(|p| p.0 >= first))
             });
+        let signed = view.clone().sign(self.signer)?;
         if !buffered {
+            Arc::make_mut(&mut self.state.signed_views).insert(view.owner, signed);
             self.state.views.push(Arc::new(view));
             return Ok(Vec::new());
         }
         let mut snapshot = self.stored_state();
+        snapshot.signed_views.insert(view.owner, signed);
         snapshot.views.push(view);
-        let (engine, sends) = Self::from_stored_state(
+        let (mut engine, sends) = Self::from_stored_state(
             self.genesis.as_ref().clone(),
             self.signer,
-            &self.keys.values().map(|pk| **pk).collect::<Vec<_>>(),
+            &[],
             &snapshot,
             self.check,
         )?;
+        engine.advance_time(self.now_ms);
+        engine.requested_keys = std::mem::take(&mut self.requested_keys);
         *self = engine;
         Ok(sends)
     }
@@ -1255,7 +1464,22 @@ impl<'a> SlotsEngine<'a> {
         check: CheckCoinKey<'a>,
     ) -> Result<(Self, Vec<Outbound>), Error> {
         let (first, rest) = stored.views.split_first().ok_or(Error::InvalidView)?;
-        let mut engine = Self::new(first.clone(), signer, known_keys, genesis, check)?;
+        let signed = stored
+            .signed_views
+            .get(&first.owner)
+            .ok_or(Error::InvalidView)?;
+        if stored.views.last() != Some(signed.view()) {
+            return Err(Error::InvalidView);
+        }
+        let mut engine = Self::initialize(
+            first.clone(),
+            signer,
+            known_keys,
+            genesis,
+            check,
+            signed.clone(),
+        )?;
+        engine.restore_sync(stored)?;
         for v in rest {
             engine.check_view(v)?;
             engine.state.views.push(Arc::new(v.clone()));
@@ -1275,28 +1499,30 @@ impl<'a> SlotsEngine<'a> {
             engine.state.yeses.insert(digest, a);
         }
         let mut store = StoredVotes::default();
+        let mut deferred_proofs = Vec::new();
         for frame in &stored.stored_frames {
-            let parsed = ParsedFrame::parse(frame, check)?;
-            let msg = &parsed.message;
-            // Before rebuilding the ratified prefix all views are active,
-            // so CHECKs from any previously installed view survive recovery.
-            if msg.sender != engine.owner() && !engine.listens(msg) {
-                // Future mail can predate a change of view. Archive it
-                // without counting it or soliciting any further messages.
-                if !engine
-                    .state
-                    .views
-                    .iter()
-                    .any(|v| v.first_slot <= msg.slot && v.trusts(msg.sender))
+            let parsed = ParsedFrame::parse_run(frame, check)?;
+            let msg = engine.verify(parsed)?;
+            if let Some(&(winner, round)) = stored.pruned_slots.get(&msg.slot) {
+                if (msg.sender != engine.owner() && !engine.trusts_in_any_view(msg.sender))
+                    || !sync::proves(&msg.body, winner, round)
                 {
                     return Err(Error::InconsistentLog);
                 }
-                let msg = engine.verify(parsed)?;
-                engine.state.archived_through = engine.state.archived_through.max(msg.slot);
-                engine.frames.push(frame.clone());
+                if engine.record_proof(&msg) {
+                    engine.frames.push(frame.clone());
+                }
                 continue;
             }
-            let msg = engine.verify(parsed)?;
+            if msg.sender != engine.owner() && !engine.listens(&msg) {
+                if !engine.trusts_in_any_view(msg.sender) {
+                    return Err(Error::InconsistentLog);
+                }
+                // Never count another view's proof toward the original decision.
+                // Check it once the fixed run has been rebuilt.
+                deferred_proofs.push((msg, frame));
+                continue;
+            }
             if engine.load(msg, &mut store)? {
                 engine.frames.push(frame.clone());
             }
@@ -1305,8 +1531,23 @@ impl<'a> SlotsEngine<'a> {
             if k == 0 {
                 return Err(Error::InconsistentLog);
             }
+            if stored.pruned_slots.contains_key(&k) {
+                continue;
+            }
             engine.slot(k).has_valid_value = true;
             engine.state.used_through = engine.state.used_through.max(k);
+        }
+        for (&d, a) in &stored.retained_texts {
+            if engine.check_amendment(a)? != d
+                || stored
+                    .pruned_slots
+                    .get(&a.slot)
+                    .is_none_or(|(v, _)| v.amendment_digest != d)
+            {
+                return Err(Error::InconsistentLog);
+            }
+            engine.remember(d, a.clone());
+            engine.state.retained_texts.insert(d);
         }
         // Only live responses require an outstanding request. The peer
         // frame which prompted a stored fetch may have been lost.
@@ -1379,20 +1620,31 @@ impl<'a> SlotsEngine<'a> {
             engine.evaluate_stamp(k, v, &mut out)?;
         }
         engine.activate_slot(engine.lowest_unratified_slot(), &mut out)?;
-        let mut asked = BTreeSet::new();
-        for (d, peers) in &store.peers {
-            if engine.amendment(*d).is_none() {
-                asked.insert(*d);
-                for &sender in peers {
-                    out.push(engine.outgoing(Some(sender), 0, MessageBody::GetAmendment(*d))?);
-                }
+        engine.relay_pruned_proofs(&mut out)?;
+        for (msg, frame) in deferred_proofs {
+            if engine
+                .decision(msg.slot)
+                .is_some_and(|(v, r)| sync::proves(&msg.body, v, r))
+            {
+                engine.late_proof(&msg, frame)?;
+            } else if engine
+                .state
+                .views
+                .iter()
+                .any(|v| v.first_slot <= msg.slot && v.trusts(msg.sender))
+            {
+                // Buffered mail may predate a change of view.
+                engine.state.archived_through = engine.state.archived_through.max(msg.slot);
+                engine.frames.push(frame.clone());
             } else {
-                engine.state.requested.remove(d);
+                return Err(Error::InconsistentLog);
             }
         }
-        let start = engine.slot_state().applied_through + 1;
-        let end = engine.lowest_unratified_slot();
-        engine.request_missing_ratified_texts(start..end, None, &mut asked, &mut out)?;
+        engine.advance_time(engine.last_check_t().unwrap_or_default());
+        for (pair, sender) in store.mentions {
+            engine.mention(pair, sender);
+        }
+        out.extend(engine.missing_amendment_requests()?);
         Ok((engine, out))
     }
 
@@ -1456,10 +1708,9 @@ impl<'a> SlotsEngine<'a> {
         if own {
             self.state.used_through = self.state.used_through.max(k);
         } else {
-            for (slot, d) in references(&msg) {
-                self.state.requested.entry(d).or_default().insert(slot);
-                store.peers.entry(d).or_default().insert(sender);
-            }
+            store
+                .mentions
+                .extend(references(&msg).into_iter().map(|pair| (pair, sender)));
         }
         match &msg.body {
             Init(_) | Echo { .. } | Ready { .. } => {
@@ -1470,7 +1721,7 @@ impl<'a> SlotsEngine<'a> {
                 }
                 votes.push((action, ()));
                 if let Init(a) = msg.body {
-                    self.state.texts.insert(b.amendment_digest, Arc::new(a));
+                    self.remember(b.amendment_digest, a);
                 }
                 Ok(true)
             }
@@ -1507,6 +1758,9 @@ impl<'a> SlotsEngine<'a> {
                 .insert(self.check_amendment(a)?, a.clone())
                 .is_none()),
             Amendment(_) | GetAmendment(_) => Err(Error::InconsistentLog),
+            // Retain authenticated coin envelopes for catch-up. Only the
+            // caller's supplied coin decisions enter the agreement run.
+            Share { .. } | Coin { .. } => Ok(true),
             _ => store
                 .values
                 .entry(k)
@@ -1521,7 +1775,7 @@ struct StoredVotes {
     broadcast: BTreeMap<Ballot, Vec<(Action, ())>>,
     values: BTreeMap<u64, Recovery>,
     stamps: BTreeSet<(u64, Value)>,
-    peers: BTreeMap<Digest, Validators>,
+    mentions: Vec<(Pair, ValidatorId)>,
     fetched: BTreeMap<Digest, Amendment>,
 }
 

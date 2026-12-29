@@ -655,7 +655,7 @@ fn appendix_a_check_accept_and_round_zero_proof() {
             wrong[offset..offset + 8].copy_from_slice(&time.to_be_bytes());
             assert_eq!(parse(&wrong), Err(Error::InvalidTime));
         }
-        for reserved in [14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30] {
+        for reserved in [14, 17, 18, 19, 28, 29, 30] {
             let mut bad = bytes.clone();
             bad[pos] = reserved;
             assert_eq!(parse(&bad), Err(Error::UnsupportedType(reserved)));
@@ -1017,7 +1017,7 @@ fn slots_democracy_late_weak_echo_yes_and_no_replay_even_for_other_proposers() {
                 },
             ))
             .unwrap();
-        assert_eq!(codes(&out), [22]);
+        assert_eq!(codes(&out), if i == 1 { vec![] } else { vec![22] });
     }
     assert_eq!(codes(&n.operator_yes(losing.clone()).unwrap()), [2]);
     assert!(n.supports(&losing));
@@ -1667,10 +1667,14 @@ fn cob_5_fetched_amendment_survives_loss_of_the_requesting_echo() {
             amendment_digest: d,
         },
     );
-    assert_eq!(codes(&n.receive(&echo).unwrap()), [22]);
+    let second = frame(2, 1, parse(&echo).unwrap().body);
+    assert!(n.receive(&echo).unwrap().is_empty());
+    assert_eq!(codes(&n.receive(&second).unwrap()), [22]);
     n.receive(&fetched).unwrap();
     let mut stored = n.stored_state();
-    stored.stored_frames.retain(|raw| raw != &echo);
+    stored
+        .stored_frames
+        .retain(|raw| raw != &echo && raw != &second);
     let (recovered, sends) = restore(0, &stored).unwrap();
     assert!(sends.is_empty());
     assert_eq!(recovered.amendment(d), Some(&b));
@@ -1760,7 +1764,7 @@ fn cob_5_cob_20_authenticate_duplicates_caps_and_recover_with_expanded_keys() {
         n.receive(&frame(2, 0, conflict.clone())),
         Err(Error::WrongSigner)
     );
-    assert_eq!(codes(&n.receive(&bytes).unwrap()), [22]);
+    assert!(n.receive(&bytes).unwrap().is_empty());
     assert!(n.receive(&another).unwrap().is_empty());
     assert!(n
         .receive(&frame(1, 0, conflict.clone()))
@@ -1768,7 +1772,7 @@ fn cob_5_cob_20_authenticate_duplicates_caps_and_recover_with_expanded_keys() {
         .is_empty());
     assert!(matches!(n.receive(&bad), Err(Error::Signature(_))));
     let accept1 = frame(1, 1, vote.clone());
-    assert_eq!(codes(&n.receive(&accept1).unwrap()), [22]);
+    assert!(n.receive(&accept1).unwrap().is_empty());
     assert!(n.receive(&frame(1, 1, vote.clone())).unwrap().is_empty());
     assert_eq!(n.stored_messages(), [bytes.clone(), accept1.clone()]);
     let mut stored = n.stored_state();
@@ -1777,8 +1781,7 @@ fn cob_5_cob_20_authenticate_duplicates_caps_and_recover_with_expanded_keys() {
         .extend([another, frame(1, 1, vote.clone())]);
     let (mut recovered, due) = restore(0, &stored).unwrap();
     assert_eq!(recovered.stored_messages(), [bytes, accept1]);
-    assert_eq!(codes(&due), [22]);
-    assert_eq!(due[0].recipient, Some(six().ids[1]));
+    assert!(due.is_empty());
     assert_eq!(
         codes(&recovered.receive(&frame(2, 1, vote)).unwrap()),
         [5, 22]
@@ -1809,7 +1812,16 @@ fn cob_5_cob_20_authenticate_duplicates_caps_and_recover_with_expanded_keys() {
 fn cob_5_atomic_failure_preserves_tick_vote_and_coin() {
     let mut wrong = signature::keygen_from_seed(MlDsa87, &[42; 32]).unwrap();
     wrong.public_key.clone_from(&six().keys[0].public_key);
-    let mut n = SlotsEngine::new(uniform(0), &wrong, &six().public, genesis(), &|_| true).unwrap();
+    // Construction now signs the owner's view. Simulate a later signer
+    // failure by loading a snapshot with an already signed view.
+    assert!(matches!(
+        SlotsEngine::new(uniform(0), &wrong, &six().public, genesis(), &|_| true),
+        Err(Error::Signature(_))
+    ));
+    let before = node(0, uniform(0)).stored_state();
+    let (mut n, _) =
+        SlotsEngine::from_stored_state(genesis(), &wrong, &six().public, &before, &|_| true)
+            .unwrap();
     let a = fee(1, START, 1);
     let before = n.stored_state();
     assert!(matches!(n.propose(a.clone()), Err(Error::Signature(_))));
@@ -1894,6 +1906,17 @@ fn cob_4_future_fetch_survives_view_change_without_counting_an_old_vote() {
         proposer: ids[4],
         amendment_digest: d,
     };
+    assert!(n
+        .receive(&frame(
+            5,
+            3,
+            Echo {
+                proposer: ids[4],
+                amendment_digest: d
+            }
+        ))
+        .unwrap()
+        .is_empty());
     assert_eq!(codes(&n.receive(&frame(4, 3, vote.clone())).unwrap()), [22]);
     let response = frame(4, 0, Amendment(a.clone()));
     n.receive(&response).unwrap();
@@ -2125,7 +2148,7 @@ fn cob_13_withdraw_yes_and_losing_yes_keep_text_and_fetch_missing_ratified_text(
     let va = val(&a, STEP);
 
     // Concrete run (Init(A) missing):
-    // 1. Peer 2 sends Echo(proposer=1, dA) -> GetAmendment(dA).
+    // 1. One peer alone cannot trigger a text fetch.
     let mut n = node(0, uniform(0));
     let out = n
         .receive(&frame(
@@ -2137,7 +2160,7 @@ fn cob_13_withdraw_yes_and_losing_yes_keep_text_and_fetch_missing_ratified_text(
             },
         ))
         .unwrap();
-    assert_eq!(codes(&out), [22]);
+    assert!(out.is_empty());
 
     // 2. Operator calls operator_yes(A) with Init(A) still missing.
     assert!(n.operator_yes(a.clone()).unwrap().is_empty());
@@ -2213,6 +2236,17 @@ fn cob_13_withdraw_yes_and_losing_yes_keep_text_and_fetch_missing_ratified_text(
     let b = fee(1, START, 2);
     let vb = val(&b, STEP);
     let mut loser = node(0, uniform(0));
+    assert!(loser
+        .receive(&frame(
+            3,
+            1,
+            Echo {
+                proposer: ids[3],
+                amendment_digest: da
+            }
+        ))
+        .unwrap()
+        .is_empty());
     assert_eq!(
         codes(
             &loser
@@ -2364,4 +2398,33 @@ fn cob_19_pruned_ready_on_final_listed_slot_recovers_cleanly() {
     });
     let (recovered, _) = restore(0, &pruned).unwrap();
     assert_eq!(recovered.pending(), &BTreeSet::from([(1, da)]));
+}
+
+#[path = "sync_tests.rs"]
+mod sync_tests;
+
+#[test]
+fn cob_11_validator_limit_allows_replacement_and_removal_at_capacity() {
+    use ValidatorAction::*;
+    let mut g = genesis();
+    g.initial_validators = (0..255u8)
+        .map(|i| {
+            let mut pk = six().public[2];
+            pk[0] = i;
+            (super::wire::ValidatorId([i; 32]), Box::new(pk))
+        })
+        .collect();
+    let build =
+        |config| SlotsEngine::new(uniform(0), &six().keys[0], &six().public, config, &|_| true);
+    let n = build(g.clone()).unwrap();
+    let existing = *g.initial_validators.keys().next().unwrap();
+    let new = six().ids[5];
+    let eligible =
+        |id, action| n.eligible(&change(1, START, AmendmentBody::Validator { id, action }));
+    assert_eq!(n.slot_state().validators.len(), 255);
+    assert!(!eligible(new, Add(Box::new(six().public[3]))));
+    assert!(eligible(existing, Replace(Box::new(six().public[3]))));
+    assert!(eligible(existing, Remove));
+    g.initial_validators.insert(new, Box::new(six().public[3]));
+    assert!(matches!(build(g), Err(Error::InvalidGenesis)));
 }
