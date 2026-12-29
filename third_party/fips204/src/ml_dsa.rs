@@ -13,6 +13,9 @@ use crate::{D, Q};
 use rand_core::CryptoRngCore;
 use sha3::digest::XofReader;
 
+// FIPS 204 Appendix C bounds the number of rejection-sampling attempts.
+const MAX_SIGN_ATTEMPTS: u16 = 814;
+
 /// # Algorithm: 1 `ML-DSA.KeyGen()` on page 17.
 /// Generates a public-private key pair.
 ///
@@ -164,7 +167,7 @@ pub(crate) fn sign_internal<
 >(
     beta: i32, gamma1: i32, gamma2: i32, omega: i32, tau: i32, esk: &PrivateKey<K, L>,
     message: &[u8], ctx: &[u8], oid: &[u8], phm: &[u8], rnd: [u8; 32], nist: bool,
-) -> [u8; SIG_LEN] {
+) -> Result<[u8; SIG_LEN], &'static str> {
     //
     // 1: (ρ, K, tr, s_1, s_2, t_0) ← skDecode(sk)
     // --> calculated in `expand_private()` near the bottom of this file
@@ -204,18 +207,21 @@ pub(crate) fn sign_internal<
     h7.read(&mut rho_prime);
 
     // 8: κ ← 0    ▷ Initialize counter κ
+    let stride = u16::try_from(L).map_err(|_| "ML-DSA.Sign: mask counter overflow")?;
     let mut kappa_ctr = 0u16;
 
     // 9: (z, h) ← ⊥    ▷ we will handle ⊥ inline with 'continue'
-    let mut z: [R; L];
-    let mut h: [R; K];
     let mut c_tilde = [0u8; LAMBDA_DIV4];
 
     // 10: while (z, h) = ⊥ do    ▷ Rejection sampling loop (with continue for ⊥)
-    loop {
-        //
+    for _ in 0..MAX_SIGN_ATTEMPTS {
+        // Reserve the whole mask range before ExpandMask adds offsets 0..L.
+        // Advancing here covers both rejection paths (step 31).
+        let kappa = kappa_ctr;
+        kappa_ctr = kappa.checked_add(stride).ok_or("ML-DSA.Sign: mask counter overflow")?;
+
         // 11: y ← ExpandMask(ρ′', κ)
-        let y: [R; L] = expand_mask(gamma1, &rho_prime, kappa_ctr);
+        let y: [R; L] = expand_mask(gamma1, &rho_prime, kappa);
 
         // 12: w ← NTT−1(cap_a_hat ◦ NTT(y))
         let w: [R; K] = {
@@ -240,7 +246,12 @@ pub(crate) fn sign_internal<
         let c: R = sample_in_ball::<CTEST>(tau, &c_tilde);
 
         // 17: c_hat ← NTT(c)
-        let c_hat: &T = &ntt(&[c])[0];
+        // Bound each product passed to mont_reduce even if an expanded key
+        // coefficient has been corrupted to an arbitrary i32.
+        let [mut c_hat] = ntt(&[c]);
+        for coefficient in &mut c_hat.0 {
+            *coefficient = partial_reduce32(*coefficient);
+        }
 
         // 18: ⟨⟨c_s_1⟩⟩ ← NTT−1(c_hat ◦ s_1_hat)
         let c_s_1: [R; L] = {
@@ -262,15 +273,18 @@ pub(crate) fn sign_internal<
             inv_ntt(&cs2_hat)
         };
 
+        // The mask is bounded by gamma1 and inverse NTT outputs are in [0, Q).
+        // Use wrapping operations on these bounded secret values in steps 20, 21
+        // and 26 to avoid overflow-check branches even with checks enabled.
         // 20: z ← y + ⟨⟨c_s_1⟩⟩    ▷ Signer’s response
-        z = core::array::from_fn(|l| {
-            R(core::array::from_fn(|n| partial_reduce32(y[l].0[n] + c_s_1[l].0[n])))
+        let z: [R; L] = core::array::from_fn(|l| {
+            R(core::array::from_fn(|n| partial_reduce32(y[l].0[n].wrapping_add(c_s_1[l].0[n]))))
         });
 
         // 21: r0 ← LowBits(w − ⟨⟨c_s_2⟩⟩)
         let r0: [R; K] = core::array::from_fn(|k| {
             R(core::array::from_fn(|n| {
-                low_bits(gamma2, partial_reduce32(w[k].0[n] - c_s_2[k].0[n]))
+                low_bits(gamma2, partial_reduce32(w[k].0[n].wrapping_sub(c_s_2[k].0[n])))
             }))
         });
 
@@ -281,7 +295,6 @@ pub(crate) fn sign_internal<
         let r0_norm = infinity_norm(&r0);
         // CTEST is used only for constant-time measurements via `dudect`
         if !CTEST && ((z_norm >= (gamma1 - beta)) || (r0_norm >= (gamma2 - beta))) {
-            kappa_ctr += u16::try_from(L).expect("cannot fail; L is static parameter");
             continue;
             //
             // 24: else  ... not needed with 'continue'
@@ -298,12 +311,14 @@ pub(crate) fn sign_internal<
         };
 
         // 26: h ← MakeHint(−⟨⟨c_t_0⟩⟩, w − ⟨⟨c_s_2⟩⟩ + ⟨⟨c_t_0⟩⟩)    ▷ Signer’s hint
-        h = core::array::from_fn(|k| {
+        let h: [R; K] = core::array::from_fn(|k| {
             R(core::array::from_fn(|n| {
                 i32::from(make_hint(
                     gamma2,
-                    Q - c_t_0[k].0[n], // no reduce
-                    partial_reduce32(w[k].0[n] - c_s_2[k].0[n] + c_t_0[k].0[n]),
+                    Q.wrapping_sub(c_t_0[k].0[n]), // no reduce
+                    partial_reduce32(
+                        w[k].0[n].wrapping_sub(c_s_2[k].0[n]).wrapping_add(c_t_0[k].0[n]),
+                    ),
                 ))
             }))
         });
@@ -316,27 +331,21 @@ pub(crate) fn sign_internal<
             && ((infinity_norm(&c_t_0) >= gamma2)
                 || (h.iter().map(|h_i| h_i.0.iter().sum::<i32>()).sum::<i32>() > omega))
         {
-            kappa_ctr += u16::try_from(L).expect("cannot fail; L is static parameter");
             continue;
             // 29: end if
         }
 
-        // 30: end if  (not needed as ⊥-related logic uses continue
-
-        // 31: κ ← κ + ℓ ▷ Increment counter
-        // this is done just prior to each of the 'continue' statements above
-
-        // if we made it here, we passed the 'continue' conditions, so have a solution
-        break;
-
-        // 32: end while
+        // 33–34: return sigEncode(c_tilde, z mod± q, h)
+        let zmodq: [R; L] =
+            core::array::from_fn(|l| R(core::array::from_fn(|n| center_mod(z[l].0[n]))));
+        return Ok(sig_encode::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN>(
+            gamma1, omega, &c_tilde, &zmodq, &h,
+        ));
     }
 
-    // 33: σ ← sigEncode(c_tilde, z mod± q, h)
-    // 34: return σ
-    let zmodq: [R; L] =
-        core::array::from_fn(|l| R(core::array::from_fn(|n| center_mod(z[l].0[n]))));
-    sig_encode::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN>(gamma1, omega, &c_tilde, &zmodq, &h)
+    #[cfg(test)]
+    assert_eq!(usize::from(kappa_ctr), 814 * L);
+    Err("ML-DSA.Sign: rejection sampling limit reached")
 }
 
 /// # Algorithm 8: ML-DSA.Verify_internal(𝑝𝑘, 𝑀′, 𝜎) on page 27.

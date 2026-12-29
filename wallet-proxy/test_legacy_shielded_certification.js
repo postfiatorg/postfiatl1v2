@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // W-1 S3.3: WALLET_PROXY_LEGACY_SHIELDED_CERTIFICATION (default off) retires the
 // proxy's legacy shielded certification paths; the user-proven route works

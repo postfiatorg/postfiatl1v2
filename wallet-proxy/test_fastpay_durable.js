@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
@@ -30,7 +31,8 @@ async function main() {
         if (method === 'status') {
           result = { validator_id, block_height: 4, state_root: 'root', block_tip_hash: 'tip' };
         } else if (method === 'fastpay_recovery_committee') {
-          result = { schema: 'postfiat-fastpay-recovery-committee-v1', active: true, committee: roster };
+          result = { schema: 'postfiat-fastpay-recovery-committee-v1', active: true, committee: roster,
+            policy: { max_validity_blocks: 10, max_recovery_blocks: 10 } };
         } else {
           assert.equal(method, 'owned_apply_v3');
           assert.equal(params.return_on_durable_enqueue, undefined);
@@ -65,6 +67,7 @@ async function main() {
   });
   const snapshot = () => {
     fs.copyFileSync(file, join(dir, 'copy'));
+    if (fs.existsSync(file + '.witnesses')) fs.cpSync(file + '.witnesses', join(dir, 'copy.witnesses'), { recursive: true });
     const copy = new FastpayCertificateOutbox(join(dir, 'copy'), { wal: true });
     copy.close();
     return copy;
@@ -80,6 +83,10 @@ async function main() {
     localChecks = 0;
     const { result } = await send();
     assert.equal(result.durable, true);
+    assert.equal(result.durable_enqueued, true);
+    assert.equal(result.apply_pending, true);
+    assert.equal(result.finality_status, 'being_applied');
+    assert.equal(result.applied_final, false);
     assert.equal(result.certificate_digest, certificate_digest);
     assert.equal(result.apply_acknowledgements, undefined);
     assert(result.proxy_enqueue_ms >= 0);
@@ -99,6 +106,10 @@ async function main() {
     assert.equal(localChecks, enabled ? 1 : 5, 'stored replay still checks locally when disabled');
     assert.equal(applied.result.certificate_id, result.certificate_id);
     assert.equal(applied.result.apply_acknowledgements.length, 5);
+    const replay = (await send()).result;
+    assert.equal(replay.apply_pending, false);
+    assert.equal(replay.finality_status, 'applied');
+    assert.equal(replay.applied_final, true);
     assert.deepEqual(calls, [1, 1, 1, 1, 2, 2]);
     console.log('PASS forged_vote_and_ack, distinct_committee_quorum and durable async retry');
   } finally {

@@ -3410,6 +3410,7 @@ fn existing_commit_suffix<'a>(
     store.repair_jsonl_crash_tails()?;
     let mut suffix = ExistingSuffix::default();
     let receipts = store.read_receipts()?;
+    let blocks = store.read_blocks()?.blocks;
     let by_id: HashMap<_, _> = receipts.iter().map(|r| (&r.tx_id, r)).collect();
     // If the same tx_id appears twice in one journal (e.g. rejected-then-accepted),
     // compare against its final receipt so an already-accepted row is recognized as
@@ -3420,6 +3421,29 @@ fn existing_commit_suffix<'a>(
     }
     for (tx_id, final_receipt) in final_by_id {
         if let Some(&existing) = by_id.get(&tx_id.to_string()) {
+            // Each independently signed duplicate has the same ID and result.
+            // Match the occurrence for this block, even after a crash between
+            // appending its receipt and advancing the tip.
+            if final_receipt.code == "duplicate_amendment" {
+                let mut count = 0usize;
+                let mut has_accepted = false;
+                for receipt in receipts.iter().filter(|r| r.tx_id == tx_id) {
+                    count += 1;
+                    has_accepted |=
+                        postfiat_storage::rejected_amendment_replay(receipt, final_receipt);
+                }
+                if has_accepted {
+                    let prior = blocks
+                        .iter()
+                        .filter(|b| b.header.height < journal.height)
+                        .flat_map(|b| &b.receipt_ids)
+                        .filter(|id| *id == tx_id)
+                        .count();
+                    if count == prior {
+                        continue;
+                    }
+                }
+            }
             if existing == final_receipt {
                 suffix.receipts.insert(tx_id);
             } else if existing.accepted || !final_receipt.accepted {
@@ -3440,7 +3464,7 @@ fn existing_commit_suffix<'a>(
         }
         suffix.archive = true;
     }
-    for block in store.read_blocks()?.blocks {
+    for block in blocks {
         if block.header.height == journal.height {
             if block != journal.block {
                 return Err(invalid_data("conflicting journal block at same height"));

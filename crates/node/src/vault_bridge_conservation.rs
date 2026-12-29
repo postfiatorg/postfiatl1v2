@@ -485,8 +485,8 @@ pub fn vault_bridge_conservation_audit(
     let shielded = store.read_shielded()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
 
-    let current = governance
-        .active_vault_bridge_route_profile(&options.asset_id, tip.height)
+    let (current, retired) = governance
+        .vault_bridge_route_profile_with_retirement(&options.asset_id, tip.height)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     validate_vault_bridge_route_profile_against_ledger(
         &ledger,
@@ -641,7 +641,7 @@ pub fn vault_bridge_conservation_audit(
             balance_counted_once,
             activation_height: record.profile.activation_height,
             expires_at_height: record.profile.expires_at_height,
-            current_for_new_ingress: record.profile_hash == current.profile_hash,
+            current_for_new_ingress: !retired && record.profile_hash == current.profile_hash,
         });
     }
 
@@ -1851,6 +1851,20 @@ mod tests {
                 .count()
         );
         assert!(report.conserved);
+
+        governance.apply(test_amendment(
+            postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
+            9,
+            6,
+        ));
+        store.write_governance(&governance).expect("retire ingress");
+        let retired =
+            vault_bridge_conservation_audit(options.clone()).expect("audit after retirement");
+        let mut expected = report;
+        for route in &mut expected.routes {
+            route.current_for_new_ingress = false;
+        }
+        assert_eq!(retired, expected);
 
         write_cast(42_162, "6001", 80, 15, true, true);
         let error = vault_bridge_conservation_audit(options.clone())

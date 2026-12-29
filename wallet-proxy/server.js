@@ -900,6 +900,8 @@ function clearMutationAdmissionForTest() {
 // S3.4: TCP connection timeout
 const TCP_TIMEOUT_MS = 30000;
 const FINALITY_TCP_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('FINALITY_TCP_TIMEOUT_MS', 120_000, 600_000);
+const FASTPAY_FRESH_HEIGHT_CACHE_MS = parseBoundedIntegerEnv('FASTPAY_FRESH_HEIGHT_CACHE_MS', 1000, 0, 1000);
+const FASTPAY_RECOVERY_ITEM_TIMEOUT_MS = parseBoundedIntegerEnv('FASTPAY_RECOVERY_ITEM_TIMEOUT_MS', 1000, 100, 5000);
 const FASTPAY_FLEET_STATUS_CACHE_MS = parseBoundedIntegerEnv('FASTPAY_FLEET_STATUS_CACHE_MS', 10_000, 0, 600_000);
 const FASTPAY_COMMITTEE_CACHE_MS = parseBoundedIntegerEnv(
     'FASTPAY_COMMITTEE_CACHE_MS',
@@ -939,6 +941,7 @@ const FASTPAY_CERTIFICATE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_CERTIFICATE
 const FASTPAY_CERTIFICATE_OUTBOX_PATH = process.env.FASTPAY_CERTIFICATE_OUTBOX_PATH
     || path.join(os.homedir(), '.postfiat', 'wallet-proxy', 'fastpay-certificate-outbox.json');
 const fastpayCertificateOutbox = new FastpayCertificateOutbox(FASTPAY_CERTIFICATE_OUTBOX_PATH, {
+    fleetSize: RPC_FLEET.length,
     wal: parseBooleanEnv('FASTPAY_OUTBOX_WAL_ENABLED', false),
 });
 function closeFastpayCertificateOutbox() {
@@ -1028,6 +1031,8 @@ ETHEREUM_USDC_TOKEN,
 FASTPAY_BROADCAST_METHODS,
 FASTPAY_CERTIFICATE_FINALITY_ENABLED,
 FASTPAY_CERTIFICATE_RETRY_MS,
+FASTPAY_FRESH_HEIGHT_CACHE_MS,
+FASTPAY_RECOVERY_ITEM_TIMEOUT_MS,
 FASTPAY_COMMITTEE_CACHE_MS,
 FASTPAY_FLEET_STATUS_CACHE_MS,
 FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
@@ -2320,6 +2325,7 @@ wss.on('connection', (ws, req) => {
                     outbound,
                     timeoutMs,
                     'fastpay-vote',
+                    () => ws.readyState === WebSocket.OPEN,
                 );
                 if (outbound !== parsed) {
                     try {
@@ -2400,6 +2406,7 @@ wss.on('connection', (ws, req) => {
 });
 
 if (require.main === module) {
+    if (FASTPAY_CERTIFICATE_FINALITY_ENABLED) require('./fastpay-recovery').checkFilingEncoder();
     startMutationAdmissionPruner();
     startFastpayRouteWarmup();
     startProposerRefresh();

@@ -1280,7 +1280,7 @@ pub fn apply_bridge_batch_with_replay(
         &batch,
         bridge_registry,
         &fastpay_pre_state_effects,
-        block_height,
+        crate::block_replay_wallet::FastPayFenceRules::at(&genesis, &governance, block_height),
     )?;
     // The bridge batch itself never touches the ledger, and without FastPay
     // effects or a rollback the stored ledger stays as it is. Otherwise write

@@ -1,5 +1,6 @@
 """Root-profile recovery filings go through the Rust builder, compact from the chain's activation
-height and in tags 6/7 before it; default-profile ones keep tags 6/7."""
+height and in tags 6/7 before it; default-profile ones keep tags 6/7. FastPay orders start one
+block back, and a vote refused as too early is asked for again with the same signed order."""
 
 import argparse
 import contextlib
@@ -15,6 +16,8 @@ from pathlib import Path
 from unittest import mock
 
 from postfiat_rpc import root_account
+from postfiat_rpc import wallet as wallet_module
+from postfiat_rpc.client import RpcError
 
 # Stands in for postfiat-root-account: records its arguments and writes a compact filing, or with
 # --text-form the collected filing itself.
@@ -158,6 +161,101 @@ class RecoveryFilingTest(unittest.TestCase):
         with self.assertRaises(root_account.subprocess.CalledProcessError):
             self.prepare_recovery(True, "reveal", 10)
         self.assertFalse((self.work / "filing-True-reveal.json").exists())
+
+
+class FastPayEndpoint(Endpoint):
+    """An endpoint at block 20 with one coin, whose validator refuses the first votes it is asked for."""
+
+    def __init__(self, committee_start=1, key_start=1, refusals=0, reason="NotYetValid"):
+        super().__init__(20)
+        self.committee_start = committee_start
+        self.key_start = key_start
+        self.refusals = refusals
+        self.reason = reason
+        self.sent = []
+
+    def account(self, address):
+        first = {"epoch": 1, "active_from_height": 1, "superseded_at_height": self.key_start}
+        current = {"epoch": 2, "active_from_height": self.key_start, "superseded_at_height": None}
+        return {"address": address, "public_key_hex": "aa",
+                "root_authority": {"epoch": 2, "everyday_scheme": "ML-DSA-87", "epochs": [first, current]}}
+
+    def owned_objects_all(self, public_key):
+        assert public_key == "aa"
+        return {"objects": [{"id": "coin", "version": 1, "asset": "PFT", "value": 100}]}
+
+    def fastpay_recovery_committee(self, epoch=3):
+        report = super().fastpay_recovery_committee(epoch)
+        return {**report, "committee": {**COMMITTEE, "valid_from_height": self.committee_start}}
+
+    def call_response(self, method, params):
+        self.sent.append((method, params["order_json"]))
+        if len(self.sent) <= self.refusals:
+            raise RpcError(method, {"code": f"{method}_failed", "message": f"refused: {self.reason}"})
+        return {"result": {"validator_id": params["validator_id"], "signature_hex": "cc"}}
+
+
+class FastPayOrderTest(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp(prefix="root-account-order-"))
+        self.addCleanup(shutil.rmtree, self.work)
+
+    def recovery_window(self, endpoint):
+        output = self.work / "order.json"
+        output.unlink(missing_ok=True)
+        args = argparse.Namespace(command="prepare-unwrap", endpoint="rpc", genesis=None, owner="owner",
+                                  recipient="recipient", object_id="coin", amount=10, fee=1, valid_blocks=8,
+                                  recovery_blocks=20, output=output)
+        genesis = {"chain_id": DOMAIN["chain_id"], "protocol_version": 1}
+        with mock.patch.object(root_account, "verified_chain", return_value=(endpoint, endpoint.status(), genesis)), \
+                mock.patch.object(root_account, "checked_address", side_effect=lambda address: address), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(root_account.prepare(args), 0)
+        recovery = json.loads(output.read_text(encoding="utf-8"))["recovery"]
+        self.assertEqual(recovery["owner_key_epoch"], 2)
+        return tuple(recovery[f] for f in ("valid_from_height", "expires_at_height", "recovery_closes_at_height"))
+
+    def collect_votes(self, endpoint, family):
+        order = self.work / "signed.json"
+        order.write_text(json.dumps(certificate(True)), encoding="utf-8")
+        topology = self.work / "topology.json"
+        topology.write_text(json.dumps({"peers": [{"node_id": "v0", "host": "h", "rpc_port": 1}]}), encoding="utf-8")
+        args = argparse.Namespace(command="fastpay", topology=topology, family=family, order=order,
+                                  certificate_only=True)
+        printed = io.StringIO()
+        with mock.patch.object(root_account, "PostFiatRpcClient", return_value=endpoint), \
+                mock.patch.object(wallet_module, "FASTPAY_TOO_EARLY_WAIT_SECONDS", 0.01), \
+                contextlib.redirect_stdout(printed):
+            self.assertEqual(root_account.settle_fastpay(args), 0)
+        return json.loads(printed.getvalue())["certificate"]["votes"]
+
+    def test_an_order_starts_one_block_back(self):
+        self.assertEqual(self.recovery_window(FastPayEndpoint()), (19, 27, 39))
+
+    def test_an_order_never_starts_before_the_committee(self):
+        self.assertEqual(self.recovery_window(FastPayEndpoint(committee_start=19)), (19, 27, 39))
+        self.assertEqual(self.recovery_window(FastPayEndpoint(committee_start=20)), (20, 28, 40))
+
+    def test_an_order_never_starts_before_the_current_key(self):
+        self.assertEqual(self.recovery_window(FastPayEndpoint(key_start=19)), (19, 27, 39))
+        self.assertEqual(self.recovery_window(FastPayEndpoint(key_start=20)), (20, 28, 40))
+
+    def test_a_too_early_vote_is_asked_for_again_with_the_same_signed_order(self):
+        for family, method in (("transfer", "owned_sign_v3"), ("unwrap", "owned_unwrap_sign_v3")):
+            with self.subTest(family=family):
+                endpoint = FastPayEndpoint(refusals=1)
+                self.assertEqual(self.collect_votes(endpoint, family), [{"validator_id": "v0", "signature_hex": "cc"}])
+                signed = json.dumps(certificate(True), separators=(",", ":"))
+                self.assertEqual(endpoint.sent, [(method, signed)] * 2)
+
+    def test_resends_are_limited_and_only_for_a_too_early_vote(self):
+        resends = wallet_module.FASTPAY_TOO_EARLY_RESENDS
+        for reason, sent in (("NotYetValid", resends + 1), ("OwnerAuthFailed", 1)):
+            with self.subTest(reason=reason):
+                endpoint = FastPayEndpoint(refusals=resends + 1, reason=reason)
+                with self.assertRaises(RpcError):
+                    self.collect_votes(endpoint, "transfer")
+                self.assertEqual(len(endpoint.sent), sent)
 
 
 if __name__ == "__main__":

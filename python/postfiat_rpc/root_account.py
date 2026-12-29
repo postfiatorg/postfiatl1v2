@@ -7,9 +7,11 @@ import secrets
 import sys
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 from .client import PostFiatRpcClient, RpcClientError
+from .wallet import _vote_with_too_early_resends
 
 
 def verified_chain(endpoint, genesis_file):
@@ -146,14 +148,17 @@ def prepare(args):
             inputs.append({"id": fee_coin["id"], "version": fee_coin["version"]})
         elif fee_id:
             raise ValueError("a separate fee object applies only to issued principal")
-        height = status["block_height"]
+        # One block back, so validators a block behind do not refuse the order as too
+        # early. The committee and the appointed key must both be active at the start.
+        start = max(status["block_height"] - 1, committee["valid_from_height"],
+                    authority["epochs"][-1]["active_from_height"])
         if not 0 < args.valid_blocks < args.recovery_blocks:
             raise ValueError("recovery close must follow the order expiry")
         body = {"domain": {"schema": "postfiat-owned-certificate-domain-v3", "chain_id": chain,
                            "genesis_hash": digest, "protocol_version": version, "registry_id": committee["registry_root"]},
                 "recovery": {"schema": "postfiat-fastpay-order-recovery-v1", "owner_key_epoch": epoch,
-                             "committee_epoch": committee["committee_epoch"], "lock_id": "", "valid_from_height": height,
-                             "expires_at_height": height + args.valid_blocks, "recovery_closes_at_height": height + args.recovery_blocks},
+                             "committee_epoch": committee["committee_epoch"], "lock_id": "", "valid_from_height": start,
+                             "expires_at_height": start + args.valid_blocks, "recovery_closes_at_height": start + args.recovery_blocks},
                 "inputs": inputs, "to_address": recipient, "asset": asset,
                 "amount": args.amount, "fee": args.fee, "nonce": 1 + secrets.randbelow((1 << 63) - 1)}
     if args.command in ("prepare-pay", "prepare-deposit"):
@@ -241,10 +246,15 @@ def settle_fastpay(args):
         return 0
     prefix = "owned_unwrap" if args.family == "unwrap" else "owned"
     signed = json.dumps(order, separators=(",", ":"))
-    votes = [
-        peers[v].call_response(prefix + "_sign_v3", {"validator_id": v, "order_json": signed})["result"]
-        for v in voters
-    ]
+
+    def request_vote(client, order_json, validator_id):
+        return client.call_response(
+            prefix + "_sign_v3", {"validator_id": validator_id, "order_json": order_json}
+        )["result"]
+
+    # Votes are collected one after another, so nothing ends the wait before a resend early.
+    never_finished = threading.Event()
+    votes = [_vote_with_too_early_resends(request_vote, peers[v], signed, v, never_finished) for v in voters]
     certificate = {**order, "votes": votes[:committee["quorum"]]}
     if args.certificate_only:
         print(json.dumps({"certificate": certificate}, indent=2))
@@ -361,8 +371,8 @@ def main():
             prepare_cmd.add_argument("--object-descriptor", type=Path, help="Dedicated object credential bound to the source address")
             prepare_cmd.add_argument("object_id", help="Principal object ID from the objects command")
             prepare_cmd.add_argument("--fee-object", help="Exact-value native fee object for an issued payment")
-            prepare_cmd.add_argument("--valid-blocks", type=int, required=True, help="Number of blocks to expiry")
-            prepare_cmd.add_argument("--recovery-blocks", type=int, required=True, help="Number of blocks to recovery close")
+            prepare_cmd.add_argument("--valid-blocks", type=int, required=True, help="Number of blocks from the order's start to expiry")
+            prepare_cmd.add_argument("--recovery-blocks", type=int, required=True, help="Number of blocks from the order's start to recovery close")
         prepare_cmd.add_argument("amount", type=int, help="Amount in atoms of the selected asset")
         prepare_cmd.add_argument("output", type=Path, help="New file for the offline signer")
         prepare_cmd.add_argument("--fee", type=int, default=None if name == "prepare-pay" else 1,

@@ -222,7 +222,10 @@ Limits of the record:
   pruning by each order's recovery-close height. **Do not drop the input
   entries that way:** once redemption v1 is active a certificate stays
   payable after the close, and a key that forgot the input would sign a
-  second order for it. Keep the input entries as they are and refuse every
+  second order for it. It could also sign the cancellation of a payment that
+  is still payable: under redemption v1 a cancel attestation counts as
+  another lock on the same inputs, a case the proof below does not cover.
+  Keep the input entries as they are and refuse every
   order that closes at or below the pruned height (step 2 of the issue). For
   votes and cancel attestations that is enough
   ([proof](../../formal/lean/fastpay-v3/FastPayV3/SignerRecord.lean)).
@@ -230,6 +233,8 @@ Limits of the record:
   the lock id, so the signer could not tell that a pruned lock had closed.
   Unless those requests start to carry the order, as the issue assumes, keep
   the lock's `ord|`, `term|` and `termh|` entries as long as its input entry.
+  A key can also hold `term|` and `termh|` for a lock it never voted for.
+  Such a lock has no input entry, so its entries stay.
   v2 owned-lane orders have no expiry and would never be pruned.
 - **One sync per new order.** The signer writes and syncs its lane record
   before every new FastPay or FastSwap entry, one request at a time, so one

@@ -462,6 +462,7 @@ fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order()
         committee_epoch: 1,
         policy: base.fastpay_recovery_policy.as_ref().unwrap(),
         quorum,
+        strict_votes: false,
         profile_rules: FastPayProfileRules::COMPACT,
     };
     let options = || NodeOptions {

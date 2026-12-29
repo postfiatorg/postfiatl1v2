@@ -9,6 +9,8 @@ pub struct FastPayRecoveryVerificationContext<'a> {
     pub committee_epoch: u64,
     pub policy: &'a postfiat_types::FastPayRecoveryPolicyV1,
     pub quorum: usize,
+    /// Governed vote rule at admission, or at the original reveal for confirmation.
+    pub strict_votes: bool,
     /// FastPay profile rules at the verification height (voter and input
     /// caps); from `AssetExecutionCompatibility::fastpay_profile_rules`.
     pub profile_rules: postfiat_types::FastPayProfileRules,
@@ -398,6 +400,7 @@ pub fn unwrap_v3_semantic_order(
 }
 
 fn verify_fastpay_votes_v3<VoteId, VoteSignature>(
+    strict_votes: bool,
     scheme: postfiat_crypto_provider::SignatureScheme,
     signing_bytes: &[u8],
     context: &[u8],
@@ -409,7 +412,7 @@ where
     VoteSignature: AsRef<str>,
 {
     let mut seen = std::collections::BTreeSet::new();
-    let mut valid = 0usize;
+    let mut valid = 0;
     for (validator_id, signature_hex) in votes {
         let validator_id = validator_id.as_ref();
         if !seen.insert(validator_id) {
@@ -421,22 +424,33 @@ where
         else {
             return Err(OwnedTransferError::InvalidRecovery);
         };
-        let (Ok(public_key), Ok(signature)) = (
-            postfiat_crypto_provider::hex_to_bytes(public_key_hex),
-            postfiat_crypto_provider::hex_to_bytes(signature_hex.as_ref()),
-        ) else {
-            continue;
-        };
-        if postfiat_crypto_provider::signature::verify(
-            scheme,
-            &public_key,
-            context,
-            signing_bytes,
-            &signature,
-        )
-        .is_ok()
+        let signature_hex = signature_hex.as_ref();
+        // Historical replay counts only verified votes. After activation we
+        // authenticate every listed voter, even after reaching quorum.
+        if strict_votes
+            && (public_key_hex.len() != 2 * scheme.public_key_len()
+                || signature_hex.len() != 2 * scheme.signature_len())
         {
+            return Err(OwnedTransferError::InvalidRecovery);
+        }
+        let verified = match (
+            postfiat_crypto_provider::hex_to_bytes(public_key_hex),
+            postfiat_crypto_provider::hex_to_bytes(signature_hex),
+        ) {
+            (Ok(public_key), Ok(signature)) => postfiat_crypto_provider::signature::verify(
+                scheme,
+                &public_key,
+                context,
+                signing_bytes,
+                &signature,
+            )
+            .is_ok(),
+            _ => false,
+        };
+        if verified {
             valid += 1;
+        } else if strict_votes {
+            return Err(OwnedTransferError::InvalidRecovery);
         }
     }
     Ok(valid)
@@ -895,6 +909,7 @@ pub fn verify_owned_transfer_certificate_v3(
             committee_epoch: expected_committee_epoch,
             policy,
             quorum,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         },
         current_height,
@@ -914,6 +929,7 @@ pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
         committee_epoch: expected_committee_epoch,
         policy,
         quorum,
+        strict_votes,
         profile_rules,
     } = context;
     certificate
@@ -952,6 +968,7 @@ pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        strict_votes,
         authority.committee_scheme(),
         &signing_bytes,
         OWNED_TRANSFER_CONTEXT_V3,
@@ -984,6 +1001,7 @@ pub fn verify_owned_unwrap_certificate_v3(
             committee_epoch: expected_committee_epoch,
             policy,
             quorum,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         },
         current_height,
@@ -1003,6 +1021,7 @@ pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
         committee_epoch: expected_committee_epoch,
         policy,
         quorum,
+        strict_votes,
         profile_rules,
     } = context;
     certificate
@@ -1041,6 +1060,7 @@ pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        strict_votes,
         authority.committee_scheme(),
         &signing_bytes,
         OWNED_UNWRAP_CONTEXT_V3,
@@ -1670,7 +1690,7 @@ fn fastpay_selected_reveal<'a>(
     ledger: &'a LedgerState,
     order: &postfiat_types::FastPaySignedOrderV1,
     v2: bool,
-) -> Result<Option<&'a postfiat_types::FastPayCertificateV1>, OwnedTransferError> {
+) -> Result<Option<&'a postfiat_types::FastPayRecoveryRevealV1>, OwnedTransferError> {
     let mut reveals = ledger
         .fastpay_recovery_reveals
         .iter()
@@ -1705,7 +1725,7 @@ fn fastpay_selected_reveal<'a>(
     {
         return Err(OwnedTransferError::OwnerAuthFailed);
     }
-    Ok(Some(&reveal.certificate))
+    Ok(Some(reveal))
 }
 
 fn fastpay_cancel_committee<'a>(
@@ -1784,9 +1804,9 @@ pub fn resolve_fastpay_decision_branch_with_effects<'a>(
     }
     ensure_fastpay_inputs_unfenced(ledger, inputs)?;
     ensure_fastpay_obligation_capacity(ledger, &recovery.lock_id, std::iter::empty())?;
-    if let Some(certificate) = fastpay_selected_reveal(ledger, order, recovery_v2)? {
+    if let Some(reveal) = fastpay_selected_reveal(ledger, order, recovery_v2)? {
         return Ok(FastPayDecisionBranch::Confirm {
-            certificate,
+            certificate: &reveal.certificate,
             order_committee,
         });
     }
@@ -1986,7 +2006,7 @@ pub fn execute_fastpay_recovery_decision_v1(
     )?;
 
     if let Some(selected) = fastpay_selected_reveal(ledger, &request.signed_order, false)? {
-        let certificate = selected.clone();
+        let certificate = selected.certificate.clone();
         let verification_height = certificate.recovery().expires_at_height;
         match certificate {
             postfiat_types::FastPayCertificateV1::Transfer(value) => {
@@ -2762,7 +2782,7 @@ pub(crate) fn execute_fastpay_decision_with_rules(
     )?;
 
     if let Some(selected) = fastpay_selected_reveal(ledger, &request.signed_order, true)? {
-        let certificate = selected.clone();
+        let certificate = selected.certificate.clone();
         settle_fastpay_recovery_certificate(
             ledger, &certificate, context, current_height, permanent && compatibility.fastpay_fee_v1_active(certificate.recovery().valid_from_height),
         )?;
@@ -2959,6 +2979,21 @@ pub fn execute_fastpay_recovery_governance_at_cutover(
     )
 }
 
+/// Projection may leave an expired predecessor even without committee
+/// rules v1. Use the lapse rule from the cutover block onward.
+pub fn fastpay_next_committee_start_height_at_cutover(
+    previous: &postfiat_types::FastPayRecoveryCommitteeV1,
+    installing_height: u64,
+    committee_rules_v1_active: bool,
+    cutover: Option<u64>,
+) -> Result<u64, String> {
+    fastpay_next_committee_start_height_v1(
+        previous,
+        installing_height,
+        committee_rules_v1_active || cutover.is_some_and(|h| installing_height >= h),
+    )
+}
+
 /// The first height a rotation installed at `installing_height` may start:
 /// one block after the previous epoch's last order height while that window
 /// is open, and, with the committee rules v1 active, one block after the
@@ -3114,10 +3149,11 @@ fn governance_update_after_cap(
                 .committee_epoch
                 .checked_add(1)
                 .ok_or_else(|| "FastPay committee epoch overflow".to_string())?;
-            let next_height = fastpay_next_committee_start_height_v1(
+            let next_height = fastpay_next_committee_start_height_at_cutover(
                 previous,
                 finalized_height,
-                committee_rules_v1_active || cutover.is_some_and(|h| finalized_height >= h),
+                committee_rules_v1_active,
+                cutover,
             )?;
             let next = &bootstrap.payload.committee;
             if (previous.commitment_version()?
@@ -3335,6 +3371,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = LedgerState::empty();
@@ -3377,6 +3414,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut early = LedgerState::empty();
@@ -3517,6 +3555,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = ledger_with_input(&certificate);
@@ -3550,6 +3589,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &policy(),
             quorum: 3,
+            strict_votes: false,
             profile_rules: FastPayProfileRules::LEGACY,
         };
         for record in [
@@ -3679,6 +3719,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &policy(),
             quorum: 3,
+            strict_votes: false,
             profile_rules: FastPayProfileRules::LEGACY,
         };
         let mut first =
@@ -3717,6 +3758,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &policy(),
             quorum: 3,
+            strict_votes: false,
             profile_rules: FastPayProfileRules::LEGACY,
         };
         let request = recovery_request(&cert, 120);
@@ -3762,6 +3804,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = ledger_with_input(&certificate);
@@ -3808,6 +3851,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = ledger_with_input(&certificate);
@@ -4080,6 +4124,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 2,
             policy: &policy,
             quorum: epoch2.quorum,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         ledger.owned_objects.push(postfiat_types::OwnedObject {

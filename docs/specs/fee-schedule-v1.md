@@ -442,8 +442,8 @@ A 17-signature governance amendment is about `100–130 KiB`. One fits within `M
 
 | Class | Fee authenticated by | Transactions |
 |---|---|---|
-| **S** (signature-authenticated) | A transparent account's signature that satisfies the commitment rule below | FastLane primary certificate submissions, the 7 SP1 Groth16 ops, all four AssetOrchard actions, `OrchardDepositV1`; a `PqPaymentV1` whose fee is debited from a signing transparent account |
-| **P** (proof-authenticated) | The ZK proof itself (the fee comes from shielded value) | `OrchardV1`; `OrchardWithdrawV1`; every other `PqPaymentV1` |
+| **S** (signature-authenticated) | A transparent account's signature that satisfies the commitment rule below | FastLane primary certificate submissions, the 7 SP1 Groth16 ops, all four AssetOrchard actions and a `PqPaymentV1` whose fee is debited from a signing transparent account |
+| **P** (proof-authenticated) | A verified proof, together with the funding signature for a transparent deposit | `OrchardV1`, `OrchardDepositV1`, `OrchardWithdrawV1` and every other `PqPaymentV1` |
 
 **Fee-authorization commitment (consensus rule).** A carrier is class S only if its fee-authorizing signature covers a preimage that commits to all of:
 
@@ -454,7 +454,7 @@ A 17-signature governance amendment is about `100–130 KiB`. One fits within `M
 
 Consequences:
 
-- Replacing or altering the proof invalidates the signature. The transaction then fails Stage 4 and is skipped with no fee burned. A third party, including the block proposer, cannot turn a payer's valid authorization into a `tec_invalid_proof` burn.
+- For class S, replacing or altering the proof invalidates the signature. The transaction then fails Stage 4 and is skipped with no fee burned. A third party, including the block proposer, cannot turn a payer's valid authorization into a `tec_invalid_proof` burn.
 - A fee is burned on an invalid proof only when the payer signed over that exact proof.
 - If the existing signing preimage of a listed class-S type omits any item above, the Rust PR **MUST** either extend the preimage (gated on v1 activation) or classify the type as class P. Whether each existing preimage already complies is **not verified** at `2449b304b`; test T-6 checks it per type.
 
@@ -474,7 +474,9 @@ Consequences:
 **Native Orchard.**
 
 6. `OrchardV1` and `OrchardWithdrawV1` **MUST** have `value_balance >= action.fee >= minimum_fee_v1`, with the fee in excess of any withdrawn amount. `declared_fee` is `action.fee`. Zero-`value_balance` bundles are rejected.
-7. `OrchardDepositV1` **MUST** declare `action.fee >= minimum_fee_v1`, debited from the depositing account in addition to the deposit. The depositor may sign with any scheme its account supports. No `sig_fee` is charged, because the Lean `orchardNative` formula has none (L-10).
+7. `OrchardDepositV1` is **class P**. Its transparent envelope **MUST** declare `payload.fee >= minimum_fee_v1`. The funding transfer sends `payload.amount + payload.fee` to the burn sink and pays its own transfer fee. The inner Orchard `action.fee` stays zero. The depositor may sign with any scheme its account supports. No `sig_fee` is charged, because the Lean `orchardNative` formula has none (L-10).
+
+The deposit funding signature covers the transfer. When active, [`orchard_deposit_binding`](../../crates/privacy_orchard/src/verify.rs) also commits to the bundle effects, excluding the Halo2 proof bytes. The Orchard signatures bind back to the signed transfer through `external_binding_hash`. A proposer can therefore corrupt the proof while leaving the funding signature valid. Burning a fee on that failure would charge the depositor without authorization. Class P preserves the existing signing format and replay rules.
 
 **Privacy linkage (accepted trade-off).** The fee payer and its signature over the action digest are public. An observer learns which account sponsored a shielded action and can correlate actions by sponsor. Note contents, amounts, and counterparties stay shielded.
 - Mitigations: submit through a third-party relayer, or use a fresh fee-only account.
@@ -488,7 +490,7 @@ Consequences:
 |---|---|
 | **1. Structural** | Canonical parse; size and count limits (`MAX_BATCH_PAYLOAD_BYTES`, at most 8 actions per Orchard bundle, exactly one proof per `PqPaymentV1`); family and carrier-class classification; metric extraction. |
 | **2. Fee and budget gate** | `FeeScheduleV1.admitBlockTx`, in this order: (a) `declared_fee >= effective_minimum_fee` → `rejectedFeeTooLow`; (b) total proof units → `rejectedProofBudget`; (c) discretionary units → `rejectedDiscretionaryBudget`; (d) PQ proof count, then Orchard action count → `rejectedFamilyQuota`; (e) governance caps → `rejectedGovBudget`. Then the signature-unit check `account_verification_units + tx_sig_units(tx) <= 4096` (existing rejection code). Integer arithmetic only. |
-| **3. Preconditions** | Every state-dependent validity check that needs no cryptography, against `pre_tx_state`. Class S: `fee_payer_balance >= declared_fee` and a current replay-protection value. All proof-bearing transactions: nullifiers unspent, anchors recognized, and every other condition whose failure would make Stage 6 fail. |
+| **3. Preconditions** | Every state-dependent validity check that needs no cryptography, against `pre_tx_state`. Class S requires `fee_payer_balance >= declared_fee` and a current replay-protection value. A deposit requires a fundable transfer with the next account sequence. All proof-bearing transactions: nullifiers unspent, anchors recognized, and every other condition whose failure would make Stage 6 fail. |
 | **4. Signatures** | Verify the fee-authorizing signature and all other signatures, including certificate votes. |
 | **5. ZK proof** | SP1 Groth16, Halo2, or Binius verification. Its result is a pure function of the verifying key, public inputs, and proof bytes; it reads no ledger state. |
 | **6. Apply** | Execute the operation; debit and burn `declared_fee`. |
@@ -516,7 +518,7 @@ Consequences:
 Notes on the table:
 
 - **`tec_invalid_proof`** is the result of `FeeScheduleV1.applyFeeBurn` with `proofValid = false`, proved by `FeeScheduleV1.v1_invalid_proof_still_burns_fee`. Consuming replay protection prevents the same transaction from being included again.
-- **Class P failures invalidate the block** because no authenticated balance exists until the proof verifies. Validators stop at the first such failure, and the cost falls on the proposer. All class-P failure conditions are Stage 3 preconditions, so an honest proposer can always avoid them.
+- **Class P failures at Stage 5 or 6 invalidate the block.** Validators stop at the first such failure. For `OrchardDepositV1`, `proof_verification_failed` invalidates the block without debiting the deposit, burning either fee or advancing the depositor’s sequence.
 - **Stage 6 failures of proof-bearing class-S transactions** should be rare, since Stage 3 covers the cheap preconditions. They burn the fee because the proof verification has already been spent.
 
 **Block construction and validation (consensus).** The builder and every validator fold the pipeline over the block in canonical order from an empty budget state (`FeeScheduleV1.admitBlockSeq` models the Stage 2 fold). The Lean fold advances counters on admission. This spec advances them only after Stages 3 and 4, so its counters never exceed the Lean ones and the Lean bounds still hold.
@@ -678,8 +680,8 @@ The matrix defines release checks. Local fixture results do not establish archiv
 | **T-2** | Activation boundary | At `h − 1`, legacy floors apply (`0` Orchard and AssetOrchard, `37` NAV reserve, `2` FastSwap). At `h`, `minimum_fee_v1 − 1` gives `rejectedFeeTooLow` before any verification, and a fully funded payment at the floor burns the exact required amount. For odd FastSwap floors, apply the per-party ceiling from Section 4.2. |
 | **T-3** | Floor vectors | Rust reproduces all 16 values of Section 4.3 from the same fixture metrics. |
 | **T-4** | Budget boundaries | The cases listed below the table. |
-| **T-5** | Invalid proof in a block | Class S, each family: `tec_invalid_proof`, full fee burned, replay protection consumed, no other state change, proof units counted, re-inclusion fails. Class P: the block is invalid. Each `PqPaymentV1` mode is asserted to be in its documented class. |
-| **T-6** | Proof substitution | For every class-S type, altering any proof byte of a signed transaction makes Stage 4 fail, and the transaction is skipped with no fee burned. Includes pinned `relayer_fee_pft` preimage vectors and rejection of a non-ML-DSA-65 relayer signature. |
+| **T-5** | Invalid proof in a block | Class S, each family: `tec_invalid_proof`, full fee burned, replay protection consumed, no other state change, proof units counted, re-inclusion fails. Class P invalidates the block. For `OrchardDepositV1`, assert unchanged transparent balance and sequence. Each `PqPaymentV1` mode is asserted to be in its documented class. |
+| **T-6** | Proof substitution | For every class-S type, altering any proof byte of a signed transaction makes Stage 4 fail, and the transaction is skipped with no fee burned. For class-P `OrchardDepositV1`, changing proof bytes leaves the funding binding unchanged and proof failure follows T-5. Includes pinned `relayer_fee_pft` preimage vectors and rejection of a non-ML-DSA-65 relayer signature. |
 | **T-7** | Failed signatures | Each such transaction is skipped, burns nothing, and adds its `tx_sig_units`. After `4096` units, later transactions fail Stage 2 with no verification. Every certificate vote signature has nonzero weight. |
 | **T-8** | Preconditions and Stage 6 | A spent nullifier, unknown anchor, stale sequence, or insufficient fee balance is skipped at Stage 3 with no proof verification. A forced Stage 6 failure gives the Section 4.5 outcome for each class. |
 | **T-9** | Mempool | Single-transaction cap refusals. Acceptance is independent of other pending load. The three conflict checks refuse without cryptography. A corrupted proof is dropped, never forwarded or proposed, and lowers the peer's score. |

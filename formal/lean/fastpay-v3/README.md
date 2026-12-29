@@ -175,6 +175,10 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
   `verifyAttestationSig`); the fixtures use simple arithmetic, not ML-DSA.
 - The signer's record is modelled in `SignerRecord.lean` only. The other files assume its effect
   through `HonestSingleLock` and `HonestVoteAttestLock`. The node's own lock table is not modelled.
+- `HonestVoteAttestLock` is the rule from before redemption v1: it excludes only a different lock.
+  Under redemption v1 a cancel attestation is signed under `fastpay_cancel_reservation_id(lock)`,
+  so a vote also excludes the cancellation of the same order. `tombstones_give_both_locks` covers
+  the older rule only. Keeping the input entry gives the right answer for both.
 - One committee. The Rust rule that picks the one committee whose orders can still be
   certified or revealed at the decision height (`fastpay_cancel_relevant_committees`, and the
   wait while two are relevant after a rotation) is not modelled, nor are attestation domain and

@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::OnceLock;
 
+pub(crate) mod fastpay_pull;
 mod signals;
 use signals::{
     install_transport_validator_signal_handlers, TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED,
@@ -2441,6 +2442,7 @@ fn transport_request_store_and_status(
                 | TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
                 | TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
                 | TRANSPORT_HEALTH_REQUEST_SCHEMA
+                | fastpay_pull::SCHEMA
                 | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
                 | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
         )
@@ -2509,6 +2511,7 @@ fn transport_request_store_and_status(
             TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
                 | TRANSPORT_BATCH_SCHEMA
                 | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+                | fastpay_pull::SCHEMA
                 | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
         );
     let cached_identity_status = if uses_identity_only {
@@ -3106,6 +3109,28 @@ fn handle_transport_validator_connection(
                         )?;
                         break;
                     }
+                }
+            }
+            fastpay_pull::SCHEMA => {
+                if let Err(error) = fastpay_pull::serve(
+                    &mut writer,
+                    &data_dir,
+                    &topology,
+                    &local_status,
+                    &line,
+                ) {
+                    record_transport_validator_rejection(
+                        &mut writer,
+                        &data_dir,
+                        &topology,
+                        &local_status,
+                        connection_index,
+                        "fastpay_pull",
+                        error,
+                        &event_writer,
+                        &shared_state,
+                    )?;
+                    break;
                 }
             }
             TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA => {
@@ -4272,6 +4297,16 @@ pub(super) fn reserve_transport_proposal_request_dir(
     Ok(TransportProposalRequestDir { path, active_key })
 }
 
+/// Proposal requests are pinned to a parent. Preserve the retry signal at
+/// the string transport boundary so the caller can refresh that parent.
+fn proposal_failure(context: &str, error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        format!("{context}: WouldBlock: {error} (refresh the parent and retry)")
+    } else {
+        format!("{context}: {error}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_transport_block_proposal_line(
     stream: &mut impl std::io::Write,
@@ -4355,7 +4390,7 @@ fn handle_transport_block_proposal_line(
         &required_parent,
         &envelope.expected_proposal.fastpay_pre_state_effects,
     )
-    .map_err(|error| format!("transport block proposal reconstruction failed: {error}"))?
+    .map_err(|error| proposal_failure("transport block proposal reconstruction failed", error))?
     .proposal;
     if unsigned != envelope.expected_proposal {
         return Err(
@@ -4778,7 +4813,7 @@ fn handle_transport_block_vote_line(
                 )
                 .map_err(|error| {
                     nudge_validator_catch_up(data_dir, envelope.block_height);
-                    format!("profile proposal verification failed: {error}")
+                    proposal_failure("profile proposal verification failed", error)
                 })?
             } else {
                 None
@@ -4801,7 +4836,7 @@ fn handle_transport_block_vote_line(
                 .map_err(|error| {
                     note_omission(&error);
                     nudge_validator_catch_up(data_dir, envelope.block_height);
-                    format!("profile proposal verification failed: {error}")
+                    proposal_failure("profile proposal verification failed", error)
                 })?
             }
         };
@@ -4848,7 +4883,7 @@ fn handle_transport_block_vote_line(
                 note_omission(&error);
                 // Asked to vote on a block whose parent it lacks: pull it.
                 nudge_validator_catch_up(data_dir, envelope.block_height);
-                format!("transport block vote signing failed: {error}")
+                proposal_failure("transport block vote signing failed", error)
             })?
         };
         timings.block_vote_breakdown = report.timings;
@@ -7754,7 +7789,7 @@ pub(super) fn transport_peer_certified_batch_round(
         unsigned_proposal_options,
         &required_parent,
     )
-    .map_err(|error| format!("peer certified batch round proposal failed: {error}"))?;
+    .map_err(|error| proposal_failure("peer certified batch round proposal failed", error))?;
     let proposal_breakdown = proposal_with_timings.timings;
     let expected_unsigned_proposal = proposal_with_timings.proposal;
     postfiat_node::check_operator_batch_submission(

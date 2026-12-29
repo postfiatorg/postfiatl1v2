@@ -1,6 +1,6 @@
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
-use sha3::{Digest, Sha3_384};
+use sha3::{Digest, Sha3_256, Sha3_384};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "mldsa-guest-acceleration")]
@@ -254,6 +254,14 @@ pub fn hash_bytes(domain: &str, bytes: &[u8]) -> Vec<u8> {
     hasher.update([0u8]);
     hasher.update(bytes);
     hasher.finalize().to_vec()
+}
+
+pub fn sha3_256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha3_256::digest(bytes).into()
+}
+
+pub fn sha3_384_bytes(bytes: &[u8]) -> [u8; 48] {
+    Sha3_384::digest(bytes).into()
 }
 
 pub fn bytes_to_hex(bytes: &[u8]) -> String {

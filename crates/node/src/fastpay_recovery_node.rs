@@ -292,6 +292,8 @@ struct FastPayLedgerSnapshotSidecarV1<L = LedgerState> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fastpay_fee_v1_activation_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    fastpay_strict_votes_v1_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fee_schedule_v1_activation_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fee_schedule_v2_activation_height: Option<u64>,
@@ -334,6 +336,8 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
         ledger,
         genesis: genesis.clone(),
         fastpay_fee_v1_activation_height: governance.fastpay_fee_v1_activation_height(),
+        fastpay_strict_votes_v1_activation_height: governance
+            .fastpay_strict_votes_v1_activation_height(),
         fee_schedule_v2_activation_height: governance.fee_schedule_v2_activation_height(),
         fee_schedule_v1_activation_height: postfiat_types::fee_schedule_v1_activation_height(
             genesis, governance,
@@ -477,6 +481,7 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
             crate::block_replay_wallet::FastPayFenceRules::with_fees(
                 &snapshot.genesis,
                 snapshot.fastpay_fee_v1_activation_height,
+                snapshot.fastpay_strict_votes_v1_activation_height,
                 postfiat_execution::FastPayFeeSchedule {
                     activation: snapshot.fee_schedule_v1_activation_height,
                     corrections: snapshot.fee_schedule_v2_activation_height,
@@ -679,6 +684,7 @@ pub fn prewarm_fastpay_ledger_cache_from_sidecar(data_dir: &std::path::Path) -> 
             crate::block_replay_wallet::FastPayFenceRules::with_fees(
                 &snapshot.genesis,
                 snapshot.fastpay_fee_v1_activation_height,
+                snapshot.fastpay_strict_votes_v1_activation_height,
                 postfiat_execution::FastPayFeeSchedule {
                     activation: snapshot.fee_schedule_v1_activation_height,
                     corrections: snapshot.fee_schedule_v2_activation_height,
@@ -1495,8 +1501,11 @@ fn load_fastpay_state(
         .is_some()
     {
         let genesis = store.read_genesis()?;
-        let ledger = read_shared_fastpay_ledger(store)?;
-        let height = fastpay_height(store)?;
+        let (ledger, tip) = read_shared_fastpay_ledger_with_tip(store)?;
+        let height = match tip {
+            Some(height) => height,
+            None => fastpay_height(store)?,
+        };
         let pending_unanchored_count =
             fastpay_pre_state_effects_for_next_block(store, &ledger)?.len();
         let fee_v1_active = store
@@ -1630,12 +1639,25 @@ fn load_fastpay_state(
 /// Business-state view. The transactional database remains the finalized base;
 /// pending, certified FastPay effects live in the existing durable journal.
 pub(super) fn read_fastpay_ledger(store: &NodeStore) -> io::Result<LedgerState> {
-    read_shared_fastpay_ledger(store).map(std::sync::Arc::unwrap_or_clone)
+    read_fastpay_ledger_with_tip(store).map(|(ledger, _)| ledger)
 }
 
-fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<LedgerState>> {
+/// Only transactional snapshots have a journal bound to a finalized tip.
+/// Reading a legacy file ledger must not reconstruct a tip from the block log.
+pub(super) fn read_fastpay_ledger_with_tip(
+    store: &NodeStore,
+) -> io::Result<(LedgerState, Option<u64>)> {
+    read_shared_fastpay_ledger_with_tip(store)
+        .map(|(ledger, tip_height)| (std::sync::Arc::unwrap_or_clone(ledger), tip_height))
+}
+
+fn read_shared_fastpay_ledger_with_tip(
+    store: &NodeStore,
+) -> io::Result<(std::sync::Arc<LedgerState>, Option<u64>)> {
     if !store.transactional_storage_active()? {
-        return store.read_ledger().map(std::sync::Arc::new);
+        return store
+            .read_ledger()
+            .map(|ledger| (std::sync::Arc::new(ledger), None));
     }
     let _db_lease = store.transactional_store_lease()?;
     for _ in 0..3 {
@@ -1697,7 +1719,7 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
             .collect::<Vec<_>>();
         if effects.is_empty() {
             if store.read_chain_tip()? == tip {
-                return Ok(ledger);
+                return Ok((ledger, Some(tip.height)));
             }
             continue;
         }
@@ -1723,7 +1745,7 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
             ),
         )?;
         if store.read_chain_tip()? == tip {
-            return Ok(ledger);
+            return Ok((ledger, Some(tip.height)));
         }
     }
     Err(io::Error::new(
@@ -4045,17 +4067,65 @@ fn require_committed_parent_owned_objects(
     ))
 }
 
+/// The committed prefix must still protect exactly the same spent versions,
+/// including the mint floor left by pruned fences, and retain the exact same
+/// recovery reveals. `fastpay_recovery_policy` and `fastpay_recovery_committees`
+/// are intentionally excluded because `policy_cutover::project` may already have
+/// projected pending governance cutovers onto `ledger` before block proposal
+/// rolls back the speculative suffix, and speculative FastPay effects never
+/// mutate policy or committee records.
+fn require_committed_parent_fastpay(ledger: &LedgerState, parent: &LedgerState) -> io::Result<()> {
+    // Match each full fence exactly once. Consuming the entries also rejects
+    // duplicate lock IDs on either side, even if the lengths agree.
+    let mut fences = parent
+        .fastpay_version_fences
+        .iter()
+        .map(|fence| (fence.lock_id.as_str(), fence))
+        .collect::<BTreeMap<_, _>>();
+    if fences.len() != parent.fastpay_version_fences.len()
+        || fences.len() != ledger.fastpay_version_fences.len()
+        || ledger
+            .fastpay_version_fences
+            .iter()
+            .any(|fence| fences.remove(fence.lock_id.as_str()) != Some(fence))
+        || ledger.fastpay_mint_version != parent.fastpay_mint_version
+        || ledger.fastpay_recovery_reveals != parent.fastpay_recovery_reveals
+    {
+        return Err(fastpay_invalid_data(
+            "FastPay rollback does not restore the committed parent's FastPay state",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn rollback_unanchored_fastpay_effects_for_certified_block(
     store: &NodeStore,
     genesis: &Genesis,
     ledger: &mut LedgerState,
     local_unanchored: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<()> {
-    rollback_unanchored_fastpay_effects_with_order_rule(
+    rollback_unanchored_fastpay_effects_for_certified_block_at_tip(
+        store,
+        genesis,
+        ledger,
+        local_unanchored,
+        None,
+    )
+}
+
+pub(super) fn rollback_unanchored_fastpay_effects_for_certified_block_at_tip(
+    store: &NodeStore,
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    local_unanchored: &[postfiat_types::FastPayVersionFenceV1],
+    snapshot_tip_height: Option<u64>,
+) -> io::Result<()> {
+    rollback_unanchored_fastpay_effects_with_order_rule_at_tip(
         store,
         ledger,
         local_unanchored,
         fastpay_owned_object_order_is_process_local(genesis),
+        snapshot_tip_height,
     )
 }
 
@@ -4068,6 +4138,22 @@ pub(super) fn rollback_unanchored_fastpay_effects_with_order_rule(
     ledger: &mut LedgerState,
     local_unanchored: &[postfiat_types::FastPayVersionFenceV1],
     order_is_process_local: bool,
+) -> io::Result<()> {
+    rollback_unanchored_fastpay_effects_with_order_rule_at_tip(
+        store,
+        ledger,
+        local_unanchored,
+        order_is_process_local,
+        None,
+    )
+}
+
+pub(super) fn rollback_unanchored_fastpay_effects_with_order_rule_at_tip(
+    store: &NodeStore,
+    ledger: &mut LedgerState,
+    local_unanchored: &[postfiat_types::FastPayVersionFenceV1],
+    order_is_process_local: bool,
+    snapshot_tip_height: Option<u64>,
 ) -> io::Result<()> {
     if local_unanchored.is_empty() {
         return Ok(());
@@ -4111,39 +4197,67 @@ pub(super) fn rollback_unanchored_fastpay_effects_with_order_rule(
     // left is the committed parent, which the engine holds: the copy replaces
     // the caller's ledger only when its owned objects are the parent's, each
     // equal in full, and every unwrap recipient's account and issued
-    // trustline are the parent's.
+    // trustline and the complete FastPay state are the parent's.
     // An error leaves the caller's ledger and its fences as they were.
     let mut undone = ledger.clone();
-    for record in &records {
-        rollback_fastpay_speculative_effect_in_local_order(&mut undone, record)?;
+    let check = (|| -> io::Result<()> {
+        for record in &records {
+            rollback_fastpay_speculative_effect_in_local_order(&mut undone, record)?;
+        }
+        let recipients = records
+            .iter()
+            .filter_map(|record| match record.fence.certificate.as_ref() {
+                Some(postfiat_types::FastPayCertificateV1::Unwrap(certificate)) => {
+                    Some(certificate.order.to_address.as_str())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let lines = records
+            .iter()
+            .filter_map(|record| match record.fence.certificate.as_ref() {
+                Some(postfiat_types::FastPayCertificateV1::Unwrap(certificate))
+                    if certificate.order.asset != "PFT" =>
+                {
+                    Some((
+                        certificate.order.to_address.as_str(),
+                        certificate.order.asset.as_str(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let parent = store.read_block_ledger()?;
+        require_committed_parent_owned_objects(&undone, &parent)?;
+        require_committed_parent_accounts(&undone, &parent, &recipients)?;
+        require_committed_parent_trustlines(&undone, &parent, &lines)?;
+        require_committed_parent_fastpay(&undone, &parent)
+    })();
+    if let Err(error) = check {
+        // Prefer the caller's preserved snapshot tip height when available so
+        // an omitted certificate reapplied at the newer tip (which replaces
+        // its journal binding or changes inverse balance expectations) still
+        // classifies as a concurrent tip advance. Fall back to the journal
+        // record bindings for callers that did not thread a snapshot height.
+        let record_height = records
+            .iter()
+            .map(|record| {
+                record
+                    .retained_tip
+                    .as_ref()
+                    .map_or(record.fence.decided_at_height, |tip| tip.height)
+            })
+            .max()
+            .unwrap_or(0);
+        let baseline_height = snapshot_tip_height.unwrap_or(record_height);
+        if store.read_chain_tip()?.height > baseline_height {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "finalized tip advanced while checking FastPay rollback",
+            ));
+        }
+        return Err(error);
     }
-    let recipients = records
-        .iter()
-        .filter_map(|record| match record.fence.certificate.as_ref() {
-            Some(postfiat_types::FastPayCertificateV1::Unwrap(certificate)) => {
-                Some(certificate.order.to_address.as_str())
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let lines = records
-        .iter()
-        .filter_map(|record| match record.fence.certificate.as_ref() {
-            Some(postfiat_types::FastPayCertificateV1::Unwrap(certificate))
-                if certificate.order.asset != "PFT" =>
-            {
-                Some((
-                    certificate.order.to_address.as_str(),
-                    certificate.order.asset.as_str(),
-                ))
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let parent = store.read_block_ledger()?;
-    require_committed_parent_owned_objects(&undone, &parent)?;
-    require_committed_parent_accounts(&undone, &parent, &recipients)?;
-    require_committed_parent_trustlines(&undone, &parent, &lines)?;
     *ledger = undone;
     invalidate_fastpay_ledger_cache(store.data_dir());
     Ok(())
@@ -4238,6 +4352,15 @@ pub(super) fn owned_apply_v3_with_result(
     certificate: postfiat_types::OwnedTransferCertificateV3,
     validator_id: &str,
 ) -> io::Result<LocalApply<FastPayApplyOutcomeV3, postfiat_execution::OwnedTransferOutcome>> {
+    owned_apply_at_parent(options, certificate, validator_id, None)
+}
+
+fn owned_apply_at_parent(
+    options: NodeOptions,
+    certificate: postfiat_types::OwnedTransferCertificateV3,
+    validator_id: &str,
+    expected_parent: Option<&str>,
+) -> io::Result<LocalApply<FastPayApplyOutcomeV3, postfiat_execution::OwnedTransferOutcome>> {
     begin_fastpay_rpc_metrics();
     let _total = PhaseTimer::start(|p| &mut p.total_ms);
     let certificate_digest = postfiat_execution::fastpay_transfer_certificate_digest_v3(
@@ -4247,6 +4370,11 @@ pub(super) fn owned_apply_v3_with_result(
     let _load_state = PhaseTimer::start(|p| &mut p.load_state_ms);
     let store = NodeStore::new(&options.data_dir);
     let (_guard, state) = lock_and_load_fastpay_state(&store, true)?;
+    if let Some(parent) = expected_parent {
+        if peer_parent(&store, &state.genesis)? != parent {
+            return Err(fastpay_invalid_data("FastPay parent changed"));
+        }
+    }
     drop(_load_state);
     let _verify = PhaseTimer::start(|p| &mut p.verify_ms);
     let height = state.height;
@@ -4311,21 +4439,27 @@ pub(super) fn owned_apply_v3_with_result(
             &certificate.order.inputs,
         )?;
         let validator_pks = committee.validator_public_keys();
+        let rules = crate::block_replay_wallet::FastPayFenceRules::at(
+            &state.genesis,
+            &store.read_governance()?,
+            next_block_height(height),
+        );
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,
             expected_domain: &domain,
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
-            profile_rules: state
-                .genesis
-                .fastpay_profile_rules_at(next_block_height(height)),
+            strict_votes: rules
+                .strict_votes_for_direct_apply(certificate.order.recovery.expires_at_height),
+            profile_rules: rules.profile,
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
             prior_objects_for_fastpay_inputs(&next_ledger, &certificate.order.inputs).ok();
-        postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &store.read_governance()?)
-            .check_transfer(&certificate, next_block_height(height))
+        rules
+            .fees
+            .check_transfer(&certificate, rules.anchor_height)
             .map_err(|error| fastpay_invalid_data(format!("FastPay fee: {error:?}")))?;
         let effect = postfiat_execution::apply_owned_transfer_certificate_v3_with_fee_v1(
             &mut next_ledger,
@@ -4409,6 +4543,15 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
     certificate: postfiat_types::OwnedUnwrapCertificateV3,
     validator_id: &str,
 ) -> io::Result<LocalApply<String, postfiat_execution::OwnedUnwrapOutcome>> {
+    owned_unwrap_apply_at_parent(options, certificate, validator_id, None)
+}
+
+fn owned_unwrap_apply_at_parent(
+    options: NodeOptions,
+    certificate: postfiat_types::OwnedUnwrapCertificateV3,
+    validator_id: &str,
+    expected_parent: Option<&str>,
+) -> io::Result<LocalApply<String, postfiat_execution::OwnedUnwrapOutcome>> {
     let certificate_digest = postfiat_execution::fastpay_unwrap_certificate_digest_v3(&certificate)
         .map_err(|error| {
             fastpay_invalid_data(format!("FastPay v3 certificate digest: {error:?}"))
@@ -4416,6 +4559,11 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
     begin_fastpay_rpc_metrics();
     let store = NodeStore::new(&options.data_dir);
     let (_guard, state) = lock_and_load_fastpay_state(&store, true)?;
+    if let Some(parent) = expected_parent {
+        if peer_parent(&store, &state.genesis)? != parent {
+            return Err(fastpay_invalid_data("FastPay parent changed"));
+        }
+    }
     let height = state.height;
     check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
@@ -4472,15 +4620,20 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
             &certificate.order.inputs,
         )?;
         let validator_pks = committee.validator_public_keys();
+        let rules = crate::block_replay_wallet::FastPayFenceRules::at(
+            &state.genesis,
+            &store.read_governance()?,
+            next_block_height(height),
+        );
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,
             expected_domain: &domain,
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
-            profile_rules: state
-                .genesis
-                .fastpay_profile_rules_at(next_block_height(height)),
+            strict_votes: rules
+                .strict_votes_for_direct_apply(certificate.order.recovery.expires_at_height),
+            profile_rules: rules.profile,
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
@@ -4489,8 +4642,9 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         let prior_issued_line = next_ledger
             .trustline_for_account_asset(&certificate.order.to_address, &certificate.order.asset)
             .cloned();
-        postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &store.read_governance()?)
-            .check_unwrap(&certificate, next_block_height(height))
+        rules
+            .fees
+            .check_unwrap(&certificate, rules.anchor_height)
             .map_err(|error| fastpay_invalid_data(format!("FastPay fee: {error:?}")))?;
         let effect = postfiat_execution::apply_owned_unwrap_certificate_v3_with_fee_v1(
             &mut next_ledger,
@@ -4547,6 +4701,60 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         quorum: committee.quorum,
         validator_count: committee.validators.len(),
     })
+}
+
+fn peer_parent(store: &NodeStore, genesis: &Genesis) -> io::Result<String> {
+    match store.read_chain_tip() {
+        Ok(tip) => Ok(tip.block_hash),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(read_chain_tip_or_reconstruct_for_genesis_read_only(store, genesis)?.block_hash)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Pending certificates in local apply order, including durable speculative
+/// effects. Do not keep a commit lock across a network operation.
+pub fn pending_fastpay_for_peers(
+    dir: &Path,
+) -> io::Result<(String, Vec<postfiat_types::FastPayVersionFenceV1>)> {
+    let store = NodeStore::try_new(dir)?;
+    let (_guard, state) = lock_and_load_fastpay_state(&store, false)?;
+    let parent = peer_parent(&store, &state.genesis)?;
+    let mut pending = fastpay_pre_state_effects_for_next_block(&store, &state.ledger)?
+        .into_iter()
+        .map(|f| (f.lock_id.clone(), f))
+        .collect::<BTreeMap<_, _>>();
+    let ordered = state
+        .ledger
+        .fastpay_version_fences
+        .iter()
+        .filter_map(|f| pending.remove(&f.lock_id))
+        .collect();
+    Ok((parent, ordered))
+}
+
+/// Direct application still checks the order, committee, signatures and
+/// inputs. Check the inventory parent again under the same commit lock.
+pub fn apply_fastpay_from_peer(
+    dir: &Path,
+    validator: &str,
+    parent: &str,
+    certificate: postfiat_types::FastPayCertificateV1,
+) -> io::Result<()> {
+    use postfiat_types::FastPayCertificateV1::*;
+    let options = NodeOptions {
+        data_dir: dir.into(),
+    };
+    match certificate {
+        Transfer(c) => {
+            owned_apply_at_parent(options, c, validator, Some(parent))?;
+        }
+        Unwrap(c) => {
+            owned_unwrap_apply_at_parent(options, c, validator, Some(parent))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn owned_certificate_v3(options: NodeOptions, selector: &str) -> io::Result<String> {
@@ -5134,6 +5342,22 @@ mod process_local_order_rollback_tests {
         let mut objects = ledger.owned_objects.to_vec();
         objects.sort_by(|left, right| left.id.cmp(&right.id));
         objects
+    }
+
+    #[test]
+    fn rollback_matches_complete_fences_by_lock_id() {
+        let fence = |id| payment(id, &object(id, "owner"), "owner", "recipient", 5).fence;
+        let mut parent = LedgerState::empty();
+        parent.fastpay_version_fences = postfiat_types::ledger_vec(vec![fence(1), fence(2)]);
+        let mut undone = parent.clone();
+        undone.fastpay_version_fences = postfiat_types::ledger_vec(vec![fence(2), fence(1)]);
+        require_committed_parent_fastpay(&undone, &parent).unwrap();
+
+        undone.fastpay_version_fences[0].decided_at_height += 1;
+        assert!(require_committed_parent_fastpay(&undone, &parent).is_err());
+        undone.fastpay_version_fences[0] = fence(1);
+        assert!(require_committed_parent_fastpay(&undone, &parent).is_err());
+        assert!(require_committed_parent_fastpay(&parent, &undone).is_err());
     }
 
     /// Two processes share one data directory and hold the same owned objects
@@ -6047,4 +6271,43 @@ pub(crate) fn shift_two_recorded_input_values_for_test(
     record.prior_objects[0].object.value += delta;
     record.prior_objects[1].object.value -= delta;
     rewrite_fastpay_wal_compacted(data_dir, &journal).map(drop)
+}
+
+/// Model a retained journal from before direct admission required a certified
+/// input. Verify and execute the signed child and persist its actual inverse.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+pub(crate) fn retain_pending_child_for_test(
+    store: &NodeStore,
+    cert: &postfiat_types::OwnedTransferCertificateV3,
+) {
+    let mut ledger = read_fastpay_ledger(store).unwrap();
+    let prior_objects = prior_objects_for_fastpay_inputs(&ledger, &cert.order.inputs).unwrap();
+    let height = fastpay_height(store).unwrap();
+    let committee = active_fastpay_recovery_committee(&ledger, height).unwrap();
+    let policy = fastpay_recovery_policy(&ledger).unwrap();
+    let rules = crate::block_replay_wallet::FastPayFenceRules::at(
+        &store.read_genesis().unwrap(),
+        &store.read_governance().unwrap(),
+        next_block_height(height),
+    );
+    let context = postfiat_execution::FastPayRecoveryVerificationContext {
+        validator_public_keys: &committee.validator_public_keys(),
+        expected_domain: &committee.certificate_domain(),
+        committee_epoch: committee.committee_epoch,
+        policy: &policy,
+        quorum: committee.quorum,
+        strict_votes: rules.strict_votes_for_direct_apply(cert.order.recovery.expires_at_height),
+        profile_rules: rules.profile,
+    };
+    postfiat_execution::apply_owned_transfer_certificate_v3(&mut ledger, cert, context, height)
+        .unwrap();
+    let effect = FastPaySpeculativeEffectV1 {
+        fence: ledger.fastpay_version_fences.last().unwrap().clone(),
+        prior_objects,
+        prior_unwrap_account: None,
+        prior_issued_line: None,
+        retained_tip: None,
+    };
+    retain_fastpay_speculative_effect(store, &ledger, effect, None).unwrap();
+    invalidate_fastpay_ledger_cache(store.data_dir());
 }

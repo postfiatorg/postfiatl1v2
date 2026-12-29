@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
@@ -8,6 +9,7 @@ const tls = require('node:tls');
 const fixture = require('./fixtures/fastpay-transfer');
 const { createClient, encodeFrame, decodeResponse, field, fields } = require('./fastpay-rpc-v2-client');
 const { create } = require('./rpc-routing');
+const { boundedRead } = require('./admission');
 
 const raw = v => Buffer.from(v, 'hex');
 function responseBody(ack) {
@@ -55,6 +57,16 @@ async function main() {
   delete process.env.FASTPAY_TRAFFIC_LOG;
   console.log = line => logged.push(JSON.parse(line));
   const unknownOrderCodes = [];
+  const held = [];
+  let holdVotes = false;
+  const nextVote = async () => {
+    const until = Date.now() + 2500;
+    while (!held.length) {
+      assert(Date.now() < until, 'expected a vote on a binary lane');
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    return held.shift();
+  };
   const wrongOwner = { ...cert, owner_signature_hex: votes[0].signature_hex };
   let miss = true;
   const server = tls.createServer({ ...credentials, requestCert: true, rejectUnauthorized: true }, socket => {
@@ -85,17 +97,27 @@ async function main() {
       const header = Buffer.from([2, 0, 0, 0, 0]);
       header.writeUInt32BE(response.length, 1);
       expected.push([upload, header.length + response.length]);
+      if (holdVotes && code === 1) {
+        held.push({ answer: () => socket.write(Buffer.concat([header, response])), close: () => socket.destroy() });
+        return;
+      }
       socket.write(header.subarray(0, 2));
       setImmediate(() => socket.write(Buffer.concat([header.subarray(2), response])));
     });
   });
+  let height = 5, connected = true;
   const legacy = net.createServer(socket => {
     let line = '';
     socket.on('data', chunk => {
       line += chunk;
       if (!line.endsWith('\n')) return;
       const request = JSON.parse(line);
-      const response = JSON.stringify({ id: request.id, ok: true, result: votes[1] }) + '\n';
+      const result = request.method === 'status' ? { block_height: height, validator_id: 'v0' }
+        : request.method === 'fastpay_recovery_committee' ? {
+          schema: 'postfiat-fastpay-recovery-committee-v1', active: true,
+          committee: { committee_epoch: 1, quorum: 1, validators: [{ validator_id: 'v0' }] },
+        } : votes[1];
+      const response = JSON.stringify({ id: request.id, ok: true, result }) + '\n';
       expected.push([Buffer.byteLength(line), Buffer.byteLength(response)]);
       socket.end(response);
     });
@@ -106,18 +128,20 @@ async function main() {
   }
   const fleet = [{ validatorId: 'v0' }, { validatorId: 'v1' }, { validatorId: 'v5' }];
   const endpoint = '127.0.0.1:' + server.address().port;
-  const env = { FASTPAY_RPC_V2_FLEET: `v0=${endpoint},v5=${endpoint}` };
+  const env = { FASTPAY_RPC_V2_FLEET: `v0=${endpoint},v5=${endpoint}`, FASTPAY_RPC_V2_QUEUE_LIMIT: '2', FASTPAY_RPC_V2_QUEUE_WAIT_MS: '500' };
   assert.equal(createClient(fleet, {}), null);
   assert.throws(() => createClient(fleet, { ...env, FASTPAY_RPC_V2_CERT_FILE: 'unpaired' }));
   const client = createClient(fleet, { ...env, FASTPAY_RPC_V2_CERT_FILE: 'cert',
     FASTPAY_RPC_V2_KEY_FILE: 'key', FASTPAY_RPC_V2_CA_FILE: 'ca' }, name => credentials[name]);
-  const router = create({ net, fastpayV2: client, FINALITY_METHODS: new Set(), TCP_TIMEOUT_MS: 3000 });
-  const send = (validator_id, certificate) => router.rpcTcpRequest('127.0.0.1', legacy.address().port, {
+  assert.throws(() => createClient(fleet, { ...env, FASTPAY_RPC_V2_QUEUE_WAIT_MS: '0' }), /QUEUE_WAIT/);
+  const router = create({ net, FASTPAY_FLEET_STATUS_CACHE_MS: 10000,
+    RPC_FLEET: [{ validatorId: 'v0', host: '127.0.0.1', port: legacy.address().port }], fastpayV2: client, FINALITY_METHODS: new Set(), TCP_TIMEOUT_MS: 3000 });
+  const send = (validator_id, certificate, timeout = 3000) => router.rpcTcpRequestLine('127.0.0.1', legacy.address().port, {
     id: 'test', method: certificate ? 'owned_apply_v3' : 'owned_sign_v3',
     params: { validator_id, ...(certificate
       ? { cert_json: JSON.stringify(certificate) }
       : { order_json: JSON.stringify(signed) }) },
-  });
+  }, timeout, 'default', () => connected).then(JSON.parse);
   try {
     const untrusted = createClient(fleet, { ...env, FASTPAY_RPC_V2_CA_FILE: 'ca' }, () => pem);
     await assert.rejects(untrusted.request({ method: 'owned_sign_v3', params: { validator_id: 'v0',
@@ -146,7 +170,64 @@ async function main() {
     assert.deepEqual((await send('v5', cert)).result, acks[5]);
     assert.deepEqual((await send('v5', cert)).result, acks[5]);
     assert.deepEqual(unknownOrderCodes, [2, 3, 2, 3, 2, 3]);
-    originalLog('PASS order_not_cached, votes_only_unknown_order, mixed_v1_v2, mutual_tls_only, traffic', sign.length, fast.length);
+    holdVotes = true;
+    const first = send('v0'), second = send('v0');
+    const one = await nextVote(), two = await nextVote();
+    // A full vote pool has no effect on the same validator's apply pool.
+    assert.deepEqual((await send('v0', cert)).result, acks[0]);
+    const order = [];
+    const queued = n => send('v0').then(reply => {
+      assert.deepEqual(reply.result, votes[0]);
+      order.push(n);
+    });
+    const third = queued(3);
+    await assert.rejects(send('v0', null, 20), /deadline while queued/);
+    const fourth = queued(4); // Takes the expired waiter's slot.
+    const fallback = await boundedRead(1, () => send('v0'));
+    assert.deepEqual(fallback.result, votes[1], 'only the overflow request goes to JSON');
+    one.answer();
+    (await nextVote()).answer();
+    (await nextVote()).answer();
+    await Promise.all([third, fourth]);
+    assert.deepEqual(order, [3, 4]);
+    two.answer();
+    for (const reply of await Promise.all([first, second])) assert.deepEqual(reply.result, votes[0]);
+
+    const burst = Promise.allSettled([send('v0'), send('v0'), send('v0')]);
+    const broken = await nextVote(), other = await nextVote();
+    broken.close();
+    (await nextVote()).answer();
+    other.answer();
+    const results = await burst;
+    assert.equal(results.filter(r => r.status === 'rejected').length, 1);
+    assert.deepEqual(results[2].value.result, votes[0], 'close hands a reconnecting lane to the next waiter');
+
+    const occupied = [send('v0'), send('v0')];
+    const a = await nextVote(), b = await nextVote();
+    const before = codes.length;
+    await assert.rejects(send('v0'), /deadline while queued/);
+    const expired = assert.rejects(send('v0'), /vote expired/);
+    height = signed.order.recovery.expires_at_height;
+    a.answer();
+    await expired;
+    height = 5;
+    const refill = send('v0');
+    const c = await nextVote();
+    const disconnected = assert.rejects(send('v0'), /wallet disconnected/);
+    connected = false;
+    b.answer();
+    await disconnected;
+    c.answer();
+    await Promise.all([...occupied, refill]);
+    assert.equal(codes.length, before + 1, 'neither expired nor disconnected vote sent');
+    connected = true;
+
+    const stopped = Promise.allSettled([send('v0'), send('v0'), send('v0')]);
+    await nextVote();
+    await nextVote();
+    router.stopUpstreamRpc();
+    assert((await stopped).every(r => r.status === 'rejected' && /closed/.test(r.reason.message)));
+    originalLog('PASS FastPay v2 framing, mTLS, traffic, FIFO, deadlines, overflow and close', sign.length, fast.length);
   } finally {
     console.log = originalLog;
     if (previous === undefined) delete process.env.FASTPAY_TRAFFIC_LOG;

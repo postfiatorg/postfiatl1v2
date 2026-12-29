@@ -142,6 +142,8 @@ static STORES: LazyLock<Mutex<BTreeMap<PathBuf, Runtime>>> = LazyLock::new(Defau
 
 #[derive(Default)]
 struct CutJob {
+    #[cfg(test)]
+    joining: Option<std::sync::mpsc::Sender<()>>,
     result: Mutex<Option<Result<(), String>>>,
     ready: std::sync::Condvar,
 }
@@ -159,6 +161,10 @@ impl CutJob {
 
     /// Whether the job finished within `limit`.
     fn wait_for(&self, limit: std::time::Duration) -> bool {
+        #[cfg(test)]
+        if let Some(joining) = &self.joining {
+            let _ = joining.send(());
+        }
         self.ready
             .wait_timeout_while(self.result.lock().unwrap(), limit, |r| r.is_none())
             .unwrap()
@@ -511,10 +517,15 @@ impl Runtime {
         } else {
             let cut = self.db.begin_checkpoint(0)?;
             let verifier = self.verifier.for_checkpoint();
-            (
-                Some(cut.with_verifier(move |view, bytes| verifier.verify(view, bytes))),
-                None,
-            )
+            #[cfg(test)]
+            let manifest = crate::policy::TestManifest::capture();
+            let cut = cut.with_verifier(move |view, bytes| {
+                #[cfg(test)]
+                return manifest.run(|| verifier.verify(view, bytes));
+                #[cfg(not(test))]
+                verifier.verify(view, bytes)
+            });
+            (Some(cut), None)
         };
         Ok(CapturedCut {
             parent: ReplayParent::snapshot(&view, &self.ledger, &self.mirror),
@@ -964,20 +975,20 @@ pub(crate) fn sibling_read_for_test(
 }
 
 /// Stand in for a slow background cut that is then invalidated: capture a cut
-/// now, hold it (and the archive lock) for `hold`, and drop it without installing.
+/// now and hold the archive lock until the overdue commit joins this job.
 #[cfg(test)]
-pub(crate) fn abandon_slow_cut_for_test(
-    store: &NodeStore,
-    genesis: &Genesis,
-    hold: std::time::Duration,
-) -> io::Result<()> {
+pub(crate) fn abandon_slow_cut_for_test(store: &NodeStore, genesis: &Genesis) -> io::Result<()> {
     with_runtime(store, genesis, |runtime| {
         assert!(runtime.active_cut().is_none());
         let cut = runtime.capture(store)?;
-        let job = Arc::new(CutJob::default());
+        let (joining, joined) = std::sync::mpsc::channel();
+        let job = Arc::new(CutJob {
+            joining: Some(joining),
+            ..Default::default()
+        });
         runtime.job = Some(job.clone());
         std::thread::spawn(move || {
-            std::thread::sleep(hold);
+            let _ = joined.recv_timeout(CUT_JOIN_TIMEOUT);
             drop(cut);
             *job.result.lock().unwrap() = Some(Err("abandoned by fixture".into()));
             job.ready.notify_all();

@@ -2650,6 +2650,18 @@ mod tests {
     #[cfg(feature = "new-devnet-accounts")]
     #[test]
     fn solana_series_on_root_account_funds_navcoin_subscription_and_reconciles() {
+        check_solana_navcoin_subscription(false);
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn vault_bridge_proof_lock_allows_solana_navcoin_subscription_and_redemption_top_up() {
+        check_solana_navcoin_subscription(true);
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    fn check_solana_navcoin_subscription(proof_lock: bool) {
+        use crate::tests::vault_bridge_proof_lock::{amendment, govern};
         use postfiat_crypto_provider::signature::{
             keygen_from_seed, root_key_from_seeds, sign as sig_sign,
         };
@@ -3058,6 +3070,24 @@ mod tests {
 
         // Step 2: Depositor (source = depositor's root account) funds NAVCoin subscription by
         // debiting their Solana-series trustline balance.
+        let mut governance = postfiat_types::GovernanceState::new(1);
+        let compatibility = if proof_lock {
+            use postfiat_types::{
+                GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT as LOCK,
+                GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT as AUTHORITY,
+            };
+            governance
+                .amendments
+                .extend([amendment(AUTHORITY, 10), amendment(LOCK, 12)]);
+            govern(&mut governance, profile);
+            compatibility.with_governance_bindings(&governance)
+        } else {
+            compatibility
+        };
+        assert_eq!(
+            compatibility.vault_bridge_proof_lock_v1_active(12),
+            proof_lock
+        );
         let subscribe_atoms = 3_000_000u64;
         let allocate_tx = sign_everyday_asset_tx(
             &genesis,
@@ -3122,10 +3152,10 @@ mod tests {
                 asset_id: navcoin.asset_id.clone(),
                 amount: subscribe_atoms,
                 epoch: 1,
-                reserve_packet_hash,
+                reserve_packet_hash: reserve_packet_hash.clone(),
                 settlement_asset_id: pfusdc.asset_id.clone(),
                 settlement_bucket_id: bucket_id.clone(),
-                settlement_allocation_id: sub_allocation_id,
+                settlement_allocation_id: sub_allocation_id.clone(),
                 settlement_amount_atoms: subscribe_atoms,
             }),
         );
@@ -3155,6 +3185,85 @@ mod tests {
             deposit_atoms - subscribe_atoms
         );
         assert_eq!(bucket.nav_subscription_allocations_atoms, subscribe_atoms);
+
+        if !proof_lock {
+            return;
+        }
+
+        // Solana credit allocates the entire receipt. Model one atom of free
+        // backing so settling the full subscription must use a receipt top-up.
+        let index = ledger
+            .vault_bridge_allocation_position(&sub_allocation_id)
+            .unwrap();
+        ledger.vault_bridge_allocations[index].released_atoms = 1;
+        ledger.vault_bridge_bucket_states[0].nav_subscription_allocations_atoms -= 1;
+        ledger.vault_bridge_receipts[0].allocated_value_atoms -= 1;
+        ledger.validate_asset_state(&genesis.chain_id).unwrap();
+
+        let redeem = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &depositor,
+            &depositor_day,
+            NAV_REDEEM_AT_NAV_TRANSACTION_KIND,
+            3,
+            AssetTransactionOperation::NavRedeemAtNav(postfiat_types::NavRedeemAtNavOperation {
+                owner: depositor.clone(),
+                issuer: issuer.clone(),
+                asset_id: navcoin.asset_id.clone(),
+                amount: subscribe_atoms,
+                epoch: 1,
+                reserve_packet_hash,
+            }),
+        );
+        let result = execute_asset_transaction_with_compatibility(
+            &genesis,
+            &mut ledger,
+            &redeem,
+            14,
+            compatibility,
+        );
+        assert!(result.accepted, "{result:?}");
+        let settle = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &issuer,
+            &issuer_day,
+            NAV_REDEEM_SETTLE_TRANSACTION_KIND,
+            9,
+            AssetTransactionOperation::NavRedeemSettle(NavRedeemSettleOperation {
+                issuer: issuer.clone(),
+                asset_id: navcoin.asset_id,
+                redemption_id: ledger.nav_redemptions[0].redemption_id.clone(),
+                settlement_receipt_hash: "0c".repeat(48),
+                settlement_asset_id: pfusdc.asset_id,
+                settlement_bucket_id: bucket_id.clone(),
+                settlement_allocation_id: sub_allocation_id,
+                settlement_amount_atoms: subscribe_atoms,
+            }),
+        );
+        let result = execute_asset_transaction_with_compatibility(
+            &genesis,
+            &mut ledger,
+            &settle,
+            15,
+            compatibility,
+        );
+        assert!(result.accepted, "{result:?}");
+        let top_up = ledger
+            .vault_bridge_allocations
+            .iter()
+            .find(|a| a.purpose == VAULT_BRIDGE_ALLOCATION_PURPOSE_REDEMPTION)
+            .expect("Solana receipt must cover the shortfall");
+        assert_eq!(
+            top_up.receipt_id,
+            ledger.vault_bridge_receipts[0].receipt_id
+        );
+        assert_eq!(top_up.amount_atoms, 1);
+        let bucket = ledger.vault_bridge_bucket(&bucket_id).unwrap();
+        assert_eq!(bucket.outstanding_vault_bridge_atoms, deposit_atoms);
+        assert_eq!(bucket.nav_subscription_allocations_atoms, 0);
+        ledger.validate_asset_state(&genesis.chain_id).unwrap();
     }
 
     #[test]

@@ -322,7 +322,9 @@ plain_kind_table!(
     GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
@@ -331,6 +333,7 @@ plain_kind_table!(
     GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
@@ -487,6 +490,186 @@ fn governance_bft_every_plain_kind_needs_the_bft_quorum() {
         eprintln!("gov-bft | {row}");
     }
     assert_eq!(rows.len(), plain_kinds().len());
+}
+
+const RULE: &str = postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT;
+const FIVE: &[usize] = &[0, 2, 3, 4, 5];
+const BINDING: &str = "signed authorization binding mismatch";
+
+// The CLI refuses to sign an expired authorization or a future slot. Sign the
+// actual test inputs so only the binding check, not a bad signature, fails.
+fn resign_rule(c: &C, file: &Path, slot: u64, expiry: u64) -> PathBuf {
+    use crate::consensus_artifacts::{
+        governance_amendment_authorization_signing_bytes,
+        GOVERNANCE_AUTHORIZATION_SIGNATURE_CONTEXT_V2,
+    };
+    let mut amendment = read_governance_action_batch_file(file)
+        .unwrap()
+        .amendments
+        .remove(0);
+    let mut votes = std::mem::take(&mut amendment.signed_authorizations);
+    for vote in &mut votes {
+        vote.proposal_slot = slot;
+        vote.expires_at_height = expiry;
+        let key = validator_key_record(&c.keys, &vote.validator).unwrap();
+        vote.signature_hex = bytes_to_hex(
+            &ml_dsa_65_sign_with_context(
+                &hex_to_bytes(&key.private_key_hex).unwrap(),
+                &governance_amendment_authorization_signing_bytes(&amendment, vote).unwrap(),
+                GOVERNANCE_AUTHORIZATION_SIGNATURE_CONTEXT_V2,
+            )
+            .unwrap(),
+        );
+    }
+    amendment.signed_authorizations = votes;
+    let batch = build_governance_action_batch(&c.genesis, vec![amendment], vec![]).unwrap();
+    let path = c.root.join("resigned.batch.json");
+    write_governance_action_batch_file(&path, &batch).unwrap();
+    path
+}
+
+fn assert_refused_before_vote_and_apply(c: &C, bad: PathBuf, reason: &str) {
+    let height = tip(c);
+    let state = c.store.read_governance().unwrap();
+    let proposal_file = c.root.join("proposal.json");
+    let propose = |batch_file| {
+        propose_batch(BatchProposalOptions {
+            data_dir: c.dir.clone(),
+            verify_block_log: false,
+            batch_kind: Some("governance".into()),
+            batch_file,
+            proposal_file: proposal_file.clone(),
+            view: Some(0),
+            timeout_certificate_file: None,
+            key_file: None,
+            validator_id: None,
+        })
+    };
+    let error = propose(bad.clone()).unwrap_err();
+    assert!(error.to_string().contains(reason), "proposer: {error}");
+
+    // Give the voter a well-formed header at the current height. It must
+    // reject the batch during re-execution, before comparing state roots.
+    let (good, slot) = signed_amendment_batch(c, RULE, 501, 5, FIVE, "control").unwrap();
+    propose(good).unwrap();
+    let vote_file = c.root.join("vote.json");
+    let error = create_block_vote(BlockVoteOptions {
+        data_dir: c.dir.clone(),
+        verify_block_log: false,
+        key_file: c.dir.join(VALIDATOR_KEYS_FILE),
+        validator_id: Some(c.validators[0].clone()),
+        batch_file: Some(bad.clone()),
+        proposal_file: Some(proposal_file),
+        timeout_certificate_file: None,
+        block_height: Some(slot),
+        vote_file: vote_file.clone(),
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains(reason), "voter: {error}");
+    assert!(!vote_file.exists());
+    let error = apply_batch_file(c, bad).unwrap_err();
+    assert!(error.to_string().contains(reason), "apply: {error}");
+    assert_eq!(tip(c), height);
+    assert_eq!(c.store.read_governance().unwrap(), state);
+}
+
+#[test]
+fn governance_bft_expired_vote_is_refused_at_build_vote_and_apply() {
+    let c = chain("expired", 6);
+    schedule_gate(&c, 1);
+    let (file, slot) = signed_amendment_batch(&c, RULE, 500, 5, FIVE, "rule").unwrap();
+    let expired = resign_rule(&c, &file, slot, slot - 1);
+    assert_refused_before_vote_and_apply(&c, expired, BINDING);
+    let last_valid = resign_rule(&c, &file, slot, slot);
+    assert!(apply_batch_file(&c, last_valid).unwrap()[0].accepted);
+}
+
+#[test]
+fn governance_bft_unexpired_vote_for_previous_slot_is_refused() {
+    let c = chain("stale-slot", 6);
+    schedule_gate(&c, 1);
+    let (file, slot) = signed_amendment_batch(&c, RULE, 500, 5, FIVE, "stale").unwrap();
+    let (other, _) = signed_amendment_batch(&c, RULE, 600, 5, FIVE, "other").unwrap();
+    assert!(apply_batch_file(&c, other).unwrap()[0].accepted);
+    assert_eq!(tip(&c), slot);
+    assert_refused_before_vote_and_apply(&c, file, BINDING);
+}
+
+#[test]
+fn governance_bft_prior_epoch_votes_are_refused_even_with_current_slot_and_keys() {
+    let mut c = chain("stale-epoch", 6);
+    schedule_gate(&c, 1);
+    let (file, slot) = signed_amendment_batch(&c, RULE, 500, 5, FIVE, "rule").unwrap();
+    // No voter is the rotated member. All five signatures verify against
+    // the old committee at the exact slot we will use after rotation.
+    let stale = resign_rule(&c, &file, slot + 1, slot + 5);
+    let batch = read_governance_action_batch_file(&stale).unwrap();
+    verify(&c, &batch, slot + 1, true).unwrap();
+    let old_key = registry_key(&c, 1);
+    let rotation = signed_rotation_batch(&c, 1, slot, FIVE, "rotate").unwrap();
+    assert!(apply_batch_file(&c, rotation).unwrap()[0].accepted);
+    assert_ne!(registry_key(&c, 1), old_key);
+    let rotated = ml_dsa_65_keygen_from_seed(&[181; 32]);
+    c.keys.validators[1].public_key_hex = bytes_to_hex(&rotated.public_key);
+    c.keys.validators[1].private_key_hex = bytes_to_hex(&rotated.private_key);
+    write_validator_key_file(&c.dir.join(VALIDATOR_KEYS_FILE), &c.keys).unwrap();
+    assert_eq!(tip(&c), slot);
+    assert_refused_before_vote_and_apply(&c, stale, BINDING);
+}
+
+#[test]
+fn governance_bft_replay_and_fresh_duplicate_have_distinct_outcomes() {
+    let c = chain("replay", 6);
+    schedule_gate(&c, 1);
+    let (raw, slot) = signed_amendment_batch(&c, RULE, 500, 5, FIVE, "original").unwrap();
+    let first = apply_batch_file(&c, raw.clone()).unwrap();
+    assert!(first[0].accepted);
+    let state = c.store.read_governance().unwrap();
+    let old = read_governance_action_batch_file(&raw).unwrap();
+    assert!(verify(&c, &old, slot + 1, true)
+        .unwrap_err()
+        .to_string()
+        .contains(BINDING));
+    assert_refused_before_vote_and_apply(&c, raw, "already applied");
+
+    let parent = c.root.join("before-duplicate");
+    super::fastpay_payment_safety::copy_fastpay_node_dir(&c.dir, &parent);
+    let (fresh, next) = signed_amendment_batch(&c, RULE, 500, 5, FIVE, "duplicate").unwrap();
+    assert_eq!(next, slot + 1);
+    let second = apply_batch_file(&c, fresh).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].tx_id, first[0].tx_id);
+    assert!(!second[0].accepted);
+    assert_eq!(second[0].code, "duplicate_amendment");
+    assert_eq!(tip(&c), next);
+    assert_eq!(c.store.read_governance().unwrap(), state);
+    let expected = [first[0].clone(), second[0].clone()];
+    assert_eq!(c.store.read_receipts().unwrap(), expected);
+
+    // Simulate restart with the second block journaled, before its receipt
+    // was appended. Recovery must retain both occurrences in commit order.
+    let block = c.store.read_blocks().unwrap().blocks.pop().unwrap();
+    let journal = OrderedCommitDeltaJournal {
+        schema: "postfiat-ordered-commit-delta-journal-v1".into(),
+        height: next,
+        ledger: None,
+        governance: Some(state),
+        shielded: None,
+        bridge: None,
+        receipt_delta: second,
+        ordered_batch_id: block.header.batch_id.clone(),
+        archive_entry: c.store.read_batch_archive().unwrap().batches.pop().unwrap(),
+        block,
+        validator_registry: None,
+    };
+    let partial = c.root.join("after-receipt");
+    super::fastpay_payment_safety::copy_fastpay_node_dir(&parent, &partial);
+    let partial = NodeStore::new(&partial);
+    partial.append_receipt_record(&expected[1]).unwrap();
+    for recovered in [NodeStore::new(&parent), partial] {
+        apply_ordered_commit_delta_journal(&recovered, &journal).unwrap();
+        assert_eq!(recovered.read_receipts().unwrap(), expected);
+    }
 }
 
 /// Reviewer's case: one validator, as proposer, schedules an activation
@@ -2349,4 +2532,121 @@ fn switch_regression_signed_legacy_extension_replays() {
     crate::cobalt_authority::TEST_RELEASE.set(None);
     assert_eq!(replay.tip_hash, tip.block_hash);
     assert_eq!(replay.state_root, tip.state_root);
+}
+
+fn signed_upgrade_batch(extra_field: bool) -> io::Result<()> {
+    let c = chain("wire-upgrade", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT;
+    let (path, slot) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule")?;
+    let original = read_governance_action_batch_file(&path)?;
+    verify(&c, &original, slot, false)?;
+    let canonical = serde_json::to_string(&original)?;
+    assert!(!canonical.contains("validator_decision_"));
+    if extra_field {
+        let mut input = serde_json::to_value(&original)?;
+        input["operator_note"] = "scheduled".into();
+        atomic_write(&path, serde_json::to_vec_pretty(&input)?)?;
+    }
+    let decoded = read_governance_action_batch_file(&path)?;
+    verify_governance_action_batch_id(&c.genesis, &decoded)?;
+    verify(&c, &decoded, slot, false)?;
+    assert_eq!(decoded.batch_id, original.batch_id);
+    assert!(
+        canonical_governance_replay_batch_payload_json(BATCH_KIND_GOVERNANCE, &path)? == canonical
+    );
+    let rows = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file: path,
+        certificate_file: None,
+    })?;
+    assert!(rows.len() == 1 && rows[0].accepted);
+    let archive = c.store.read_batch_archive()?;
+    let entry = archive
+        .find(BATCH_KIND_GOVERNANCE, &original.batch_id)
+        .unwrap();
+    assert!(entry.payload_json == canonical);
+    assert_eq!(
+        entry.payload_hash,
+        batch_archive_payload_hash(
+            &c.genesis,
+            BATCH_KIND_GOVERNANCE,
+            &original.batch_id,
+            &canonical
+        )?
+    );
+    assert!(
+        verify_blocks(NodeOptions {
+            data_dir: c.dir.clone()
+        })?
+        .verified
+    );
+    Ok(())
+}
+
+#[test]
+fn policy_upgrade_legacy_writer() -> io::Result<()> {
+    signed_upgrade_batch(false)
+}
+
+#[test]
+fn policy_upgrade_legacy_reader_with_metadata() -> io::Result<()> {
+    signed_upgrade_batch(true)
+}
+
+#[test]
+#[ignore = "requires two node builds with identical features"]
+fn policy_upgrade_cross_version_governance() -> io::Result<()> {
+    use std::process::Command;
+
+    let old = std::env::var_os("POSTFIAT_TEST_MAIN_NODE").expect("main node");
+    let new = std::env::var_os("POSTFIAT_TEST_HEAD_NODE").expect("upgrade node");
+    let c = chain("wire-cross-version", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT;
+    let (path, _) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule")?;
+    let original = read_governance_action_batch_file(&path)?;
+    let mut extended = serde_json::to_value(&original)?;
+    extended["operator_note"] = "scheduled".into();
+    let annotated = c.root.join("annotated.json");
+    atomic_write(&annotated, serde_json::to_vec_pretty(&extended)?)?;
+
+    // Each reader receives the same initial state and input file.
+    let mut expected = None;
+    for (input, name) in [(&path, "plain"), (&annotated, "annotated")] {
+        for (writer, label, reader) in [(&old, "main", &new), (&new, "upgrade", &old)] {
+            let dir = c.root.join(format!("{name}-{label}"));
+            super::fastpay_payment_safety::copy_fastpay_node_dir(&c.dir, &dir);
+            let result = Command::new(writer)
+                .args(["apply-governance-batch", "--data-dir"])
+                .arg(&dir)
+                .arg("--batch-file")
+                .arg(input)
+                .output()?;
+            assert!(result.status.success(), "{label} refused {name}");
+            let rows: Vec<Receipt> = serde_json::from_slice(&result.stdout)?;
+            assert!(rows.len() == 1 && rows[0].accepted);
+            let store = NodeStore::new(&dir);
+            let archive = store.read_batch_archive()?;
+            let entry = archive
+                .find(BATCH_KIND_GOVERNANCE, &original.batch_id)
+                .unwrap();
+            assert!(entry.payload_json == serde_json::to_string(&original)?);
+            let identity = (
+                entry.payload_hash.clone(),
+                store.read_chain_tip()?.state_root,
+            );
+            assert_eq!(expected.get_or_insert_with(|| identity.clone()), &identity);
+            let replay = Command::new(reader)
+                .args(["verify-state", "--data-dir"])
+                .arg(&dir)
+                .output()?;
+            assert!(
+                replay.status.success(),
+                "peer could not replay {name} from {label}"
+            );
+            let report: serde_json::Value = serde_json::from_slice(&replay.stdout)?;
+            assert_eq!(report["verified"], true);
+            println!("{label} committed {name}, archive and state matched, peer replayed");
+        }
+    }
+    Ok(())
 }

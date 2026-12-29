@@ -8,10 +8,14 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `ac028ed8e134583de41240d423e64a7e802e6d2c8b1e695a68a5a891fdd23427`
-- Verifying key: `0x008330d8186808a2fcd70dc49d72b35af106325ab54ff040c347124b2681b639`
+- ELF sha256: `76c834f0a635a888355fa190f467a56975c6d882793f9eef48a25150a2dfb90e`
+- Verifying key: `0x007b5c4fca9340584e035df7c1d95874a66ae0d34d05aa9212581a50de24a33e`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **28 December 2026 (`94c646f8d`)**. Five merges changed crates linked into the guest. #908 tightened genesis validation in `crates/types`, which the guest runs: a ledger engine genesis now needs `root_account_hash` and replicated state v2 from height 0. #906 changed only signing and private key decoding in `third_party/fips204`, which the guest does not call. #898, #896 and #909 each added a governance activation height in `crates/types` and `crates/consensus_cobalt`, which the guest does not read. [Run 52386245662](https://github.com/postfiatorg/postfiatl1v2/actions/runs/52386245662) and [run 52400269974](https://github.com/postfiatorg/postfiatl1v2/actions/runs/52400269974) produced four byte-identical builds and the same verification key. Neither run generated a proof. The release record lists no verifier pins.
+
+- **23 December 2026 (`f9cf85959`)**. Two changes affected code linked into the guest. Release #883 changed `crates/types`, `crates/pfusdc_proofs`, `crates/mempool_dag` and `crates/consensus_cobalt`. #885 changed `crates/consensus_cobalt` and the vendored `third_party/fips204`. [Run 51266871247](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51266871247) and [run 51304456300](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51304456300) produced four byte-identical builds and the same verification key. Neither run generated a proof. The release record lists no verifier pins.
 
 - **22 December 2026 (`9e991db42`)**. #856 gated fee corrections by governance height and #871 changed FastSwap decoding in code linked into the guest. [Run 51026390117](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51026390117) and [run 51029160989](https://github.com/postfiatorg/postfiatl1v2/actions/runs/51029160989) produced four byte-identical builds and the same verification key. Neither run generated a proof. The release record lists no verifier pins.
 

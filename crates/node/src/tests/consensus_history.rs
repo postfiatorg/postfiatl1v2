@@ -4050,37 +4050,172 @@ fn under_quorum_partition_votes_cannot_form_certificate() {
 
 #[test]
 fn verify_blocks_replays_historical_registry_after_live_key_rotation() {
-    verify_registry_rotation(false);
+    verify_registry_rotation();
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
-fn live_and_replay_execution_parity_at_registry_activation() {
-    verify_registry_rotation(true);
+fn live_and_replay_execution_parity_at_registry_activation() -> io::Result<()> {
+    use super::fastpay_account_epoch::{certify, init_engine_profile_with_keys};
+    use postfiat_crypto_provider::signature::{keygen, sign};
+    use postfiat_types::validator_profile::*;
+
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let mut genesis = Genesis::new_with_validator_count("registry-execution-parity", 2);
+    let (council, members) = init_engine_profile_with_keys(dir, &mut genesis)?;
+    let store = NodeStore::new(dir);
+    let registry_path = dir.join(VALIDATOR_REGISTRY_FILE);
+    let initial = read_validator_registry_file(&registry_path)?;
+    let key_path = dir.join(VALIDATOR_KEYS_FILE);
+    let mut keys = read_validator_key_file(&key_path)?;
+    let chain = genesis_hash(&genesis);
+    let commit = || -> io::Result<String> {
+        let batch = super::replicated_state_activation::engine_transfer_batch(
+            &store,
+            &genesis,
+            &store.read_ledger()?,
+        );
+        let batch_file = dir.join("payment.json");
+        write_batch_file(&batch_file, &batch)?;
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: dir.into(),
+            certificate_file: Some(certify(dir, &batch_file, BATCH_KIND_TRANSPARENT)),
+            batch_file,
+        })?;
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        Ok(receipts[0].tx_id.clone())
+    };
+    commit()?; // Appoint the faucet's everyday key.
+    let profile = genesis.validator_profile.as_ref().unwrap();
+    let epoch = profile.epoch_at(&[], 2).unwrap();
+    let next = keygen(ACTIVE).unwrap();
+    let mut change = ValidatorChange {
+        nonce: 1,
+        first_effective: 3,
+        previous_roster: bytes_to_hex(&epoch.digest(genesis.root_account_hash.unwrap()).unwrap()),
+        change: Change::Rotate {
+            validator_id: "validator-1".into(),
+            new_vote_key: bytes_to_hex(&next.public_key),
+        },
+        replacement_proof: None,
+        fallback_approval: None,
+        governance: vec![],
+    };
+    let body = change.signing_body(&chain).unwrap();
+    let proof = |key: &postfiat_crypto_provider::signature::SignatureKeyPair, slot| {
+        bytes_to_hex(
+            &sign(
+                key.scheme,
+                &key.private_key,
+                REGISTRATION_CONTEXT,
+                &[body.as_slice(), &[slot]].concat(),
+            )
+            .unwrap(),
+        )
+    };
+    change.replacement_proof = Some(proof(&next, 0));
+    change.fallback_approval = Some(proof(&members[1].1, 2));
+    change.governance.push(Approval {
+        position: 0,
+        signature: bytes_to_hex(
+            &sign(
+                council.scheme,
+                &council.private_key,
+                GOVERNANCE_CONTEXT,
+                &change.approval_message(&chain, "council-0").unwrap(),
+            )
+            .unwrap(),
+        ),
+    });
+    let mut batch = GovernanceActionBatch::new("", vec![]);
+    batch.validator_change = Some(change);
+    batch.batch_id = consensus_artifacts::validator_change_batch_id(&genesis, &batch)?;
+    let batch_file = dir.join("rotation.json");
+    atomic_write(&batch_file, serde_json::to_vec(&batch)?)?;
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: dir.into(),
+        certificate_file: Some(certify(dir, &batch_file, BATCH_KIND_GOVERNANCE)),
+        batch_file,
+    })?;
+    assert_eq!(receipts.len(), 1);
+    assert!(receipts[0].accepted, "{receipts:?}");
+    let mut rotated = initial.clone();
+    rotated.validators[1].public_key_hex = bytes_to_hex(&next.public_key);
+    let check_epochs = || -> io::Result<()> {
+        let governance = store.read_governance()?;
+        for (height, expected) in [(2, &initial), (3, &rotated)] {
+            let (_, registry) =
+                consensus_artifacts::vote_registry_at(&genesis, &governance, &initial, height)?;
+            assert_eq!(&registry, expected);
+        }
+        Ok(())
+    };
+    check_epochs()?;
+    keys.validators[1].public_key_hex = bytes_to_hex(&next.public_key);
+    keys.validators[1].private_key_hex = bytes_to_hex(&next.private_key);
+    write_validator_key_file(&key_path, &keys)?;
+    let validators = local_validator_ids(genesis.validator_count)?;
+    let original_pin = validator_registry_root(&initial, &validators)?;
+    let rotated_root = validator_registry_root(&rotated, &validators)?;
+    assert_ne!(original_pin, rotated_root);
+    for height in 3..=4 {
+        let tx_id = commit()?;
+        let live = store.read_chain_tip()?;
+        let replay = verify_blocks(NodeOptions {
+            data_dir: dir.into(),
+        })?;
+        assert!(replay.verified);
+        assert_eq!(replay.block_count, height);
+        assert_eq!(replay.state_root, live.state_root);
+        let evidence =
+            verify_payment_finality(dir, &genesis.chain_id, &chain, &original_pin, tx_id)?;
+        assert_eq!(
+            evidence.confirmation,
+            PaymentConfirmation::IndependentlyVerified
+        );
+        assert_eq!(
+            evidence
+                .report
+                .unwrap()
+                .block
+                .header
+                .certificate
+                .registry_root,
+            rotated_root
+        );
+    }
+    assert_rotation_block_receipt_count(dir, true);
+    assert_eq!(
+        read_validator_registry_file(&dir.join(VALIDATOR_REGISTRY_GENESIS_FILE))?,
+        initial
+    );
+    crate::keyed_ledger::forget_test_parent(dir)?;
+    // Simulate a crash after the engine committed the rotation but before
+    // the registry file was refreshed. Startup must repair the stale file.
+    write_validator_registry_file(&registry_path, &initial)?;
+    assert_eq!(read_validator_registry_file(&registry_path)?, initial);
+    crate::keyed_ledger::recover_before_service(dir)?;
+    check_epochs()?;
+    assert_eq!(read_validator_registry_file(&registry_path)?, rotated);
+    Ok(())
 }
 
-#[cfg(feature = "keyed-ledger")]
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
-fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key() {
-    let data_dir = unique_test_dir("postfiat-engine-no-root-storage-gov");
-    let mut genesis = Genesis::new_with_validator_count("engine-no-root-storage-gov", 2);
-    genesis.ledger_engine_activation_height = Some(1);
-    genesis.ledger_engine_row_version = Some(1);
-    genesis.replicated_state_v2_activation_height = Some(1);
-    genesis.ordered_history_v2_activation_height = Some(1);
-    assert!(genesis.root_account_hash.is_none());
-    init_with_genesis(data_dir.clone(), "validator-0".into(), genesis).unwrap();
+fn storage_commitment_governance_receipt_count_on_root_key_engine_chain() {
+    use super::fastpay_account_epoch::{approve_profile_batch, certify, init_engine_profile};
+    let data_dir = unique_test_dir("postfiat-engine-storage-gov");
+    let mut genesis = Genesis::new_with_validator_count("engine-storage-gov", 2);
+    let council = init_engine_profile(&data_dir, &mut genesis).unwrap();
 
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("genesis");
     let genesis_id = genesis_hash(&genesis);
     let validators = vec!["validator-0".to_string(), "validator-1".to_string()];
-    let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
-        .expect("validator keys");
-    let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
-    let sign_amendment = |tag: &str, kind: String, value: u32, proposal_slot: u64| {
+    let amendment = |tag: &str, kind: String, value: u32| {
         let amendment_file = data_dir.join(format!("{tag}.amendment.json"));
-        let signed_file = data_dir.join(format!("{tag}.signed-amendment.json"));
         ratify_governance(RatifyGovernanceOptions {
             data_dir: data_dir.clone(),
             validators: validators.clone(),
@@ -4092,36 +4227,10 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
             paused: false,
             amendment_file: amendment_file.clone(),
         })
-        .unwrap();
-        let authorization_files = split_key_files
-            .iter()
-            .map(|(validator, key_file)| {
-                let authorization_file = data_dir.join(format!("{tag}.{validator}.auth.json"));
-                sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
-                    data_dir: data_dir.clone(),
-                    amendment_file: amendment_file.clone(),
-                    validator: validator.clone(),
-                    validator_key_file: key_file.clone(),
-                    proposal_slot,
-                    expires_at_height: proposal_slot + 10,
-                    authorization_file: authorization_file.clone(),
-                })
-                .unwrap();
-                authorization_file
-            })
-            .collect();
-        assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
-            data_dir: data_dir.clone(),
-            amendment_file,
-            authorization_files,
-            proposal_slot,
-            output_file: signed_file,
-        })
         .unwrap()
     };
 
-    // Block 1 (live commit + replay): storage-commitment cancellation on an engine chain without a
-    // root key (1 authorization amendment + 1 cancellation record -> 1 literal receipt).
+    // One authorization amendment and one cancellation yield one receipt.
     let mut cancellation = postfiat_types::StorageCommitmentCancellationRecordV1 {
         schema: postfiat_types::STORAGE_COMMITMENT_CANCELLATION_SCHEMA_V1.to_string(),
         cancellation_id: String::new(),
@@ -4134,12 +4243,12 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
         reason: "cancel test activation".to_string(),
     };
     cancellation.cancellation_id = cancellation.expected_cancellation_id().unwrap();
-    let cancel_amendment =
-        sign_amendment("storage-cancel", cancellation.authorization_kind(), 1, 1);
+    let cancel_amendment = amendment("storage-cancel", cancellation.authorization_kind(), 1);
     cancellation.authorization_amendment_id = cancel_amendment.amendment_id.clone();
-    let cancel_batch =
+    let mut cancel_batch =
         build_storage_commitment_cancellation_batch(&genesis, cancel_amendment, cancellation)
             .unwrap();
+    approve_profile_batch(&genesis, &council, &mut cancel_batch, 1, 1);
     let cancel_batch_file = data_dir.join("storage-cancel.batch.json");
     atomic_write(
         &cancel_batch_file,
@@ -4148,8 +4257,12 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
     .unwrap();
     let cancel_receipts = apply_governance_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
+        certificate_file: Some(certify(
+            &data_dir,
+            &cancel_batch_file,
+            BATCH_KIND_GOVERNANCE,
+        )),
         batch_file: cancel_batch_file,
-        certificate_file: None,
     })
     .expect("apply storage commitment cancellation governance batch");
     assert_eq!(cancel_receipts.len(), 1);
@@ -4183,7 +4296,7 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
     let verified = verify_blocks(NodeOptions {
         data_dir: data_dir.clone(),
     })
-    .expect("verify_blocks on engine chain without root key");
+    .expect("verify_blocks on root-key engine chain");
     assert!(verified.verified);
     assert_eq!(verified.block_count, 1);
 
@@ -4211,7 +4324,7 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
             .to_string(),
     };
     activation.activation_id = activation.expected_activation_id().unwrap();
-    let act_amendment = sign_amendment("storage-act", activation.authorization_kind(), 5, 2);
+    let act_amendment = amendment("storage-act", activation.authorization_kind(), 5);
     activation.authorization_amendment_id = act_amendment.amendment_id.clone();
     let mut act_batch = GovernanceActionBatch::with_storage_commitment_activation(
         String::new(),
@@ -4264,8 +4377,14 @@ fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key(
 fn assert_rotation_block_receipt_count(data_dir: &Path, engine: bool) {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis().expect("genesis");
-    assert!(genesis.root_account_hash.is_none());
-    assert_eq!(genesis.ledger_engine_activation_height.is_some(), engine);
+    assert_eq!(genesis.root_account_hash.is_some(), engine);
+    assert_eq!(genesis.validator_profile.is_some(), engine);
+    assert_eq!(genesis.ledger_engine_activation_height, engine.then_some(1));
+    assert_eq!(genesis.ledger_engine_row_version, engine.then_some(1));
+    if engine {
+        assert_eq!(genesis.replicated_state_v2_activation_height, Some(0));
+        assert_eq!(genesis.ordered_history_v2_activation_height, Some(1));
+    }
     let blocks = store.read_blocks().expect("blocks");
     let block = blocks
         .blocks
@@ -4273,6 +4392,8 @@ fn assert_rotation_block_receipt_count(data_dir: &Path, engine: bool) {
         .find(|block| block.header.batch_kind == BATCH_KIND_GOVERNANCE)
         .expect("rotation governance block");
     assert_eq!(block.header.batch_kind, "governance");
+    assert_eq!(block.header.receipt_count, 1);
+    assert_eq!(block.receipt_ids.len(), 1);
     let archive = store.read_batch_archive().expect("batch archive");
     let entry = archive
         .find(&block.header.batch_kind, &block.header.batch_id)
@@ -4280,7 +4401,11 @@ fn assert_rotation_block_receipt_count(data_dir: &Path, engine: bool) {
     verify_archived_payload(&genesis, block, entry).expect("stored governance block verifies");
     for delta in [1i64, -1] {
         let mut tampered = block.clone();
-        tampered.header.receipt_count = tampered.header.receipt_count.checked_add_signed(delta).unwrap();
+        tampered.header.receipt_count = tampered
+            .header
+            .receipt_count
+            .checked_add_signed(delta)
+            .unwrap();
         let error = verify_archived_payload(&genesis, &tampered, entry)
             .expect_err("changed receipt count is refused");
         assert!(
@@ -4290,7 +4415,7 @@ fn assert_rotation_block_receipt_count(data_dir: &Path, engine: bool) {
     }
 }
 
-fn verify_registry_rotation(engine: bool) {
+fn verify_registry_rotation() {
     let data_dir = std::env::temp_dir().join(format!(
         "postfiat-registry-history-replay-test-{}",
         SystemTime::now()
@@ -4299,14 +4424,6 @@ fn verify_registry_rotation(engine: bool) {
             .as_nanos()
     ));
 
-    if engine {
-        let mut genesis = Genesis::new_with_validator_count("registry-execution-parity", 2);
-        genesis.ledger_engine_activation_height = Some(1);
-        genesis.ledger_engine_row_version = Some(1);
-        genesis.replicated_state_v2_activation_height = Some(1);
-        genesis.ordered_history_v2_activation_height = Some(1);
-        init_with_genesis(data_dir.clone(), "validator-0".into(), genesis).unwrap();
-    } else {
     init(InitOptions {
         data_dir: data_dir.clone(),
         chain_id: "postfiat-local".to_string(),
@@ -4314,7 +4431,6 @@ fn verify_registry_rotation(engine: bool) {
         validator_count: 2,
     })
     .expect("init registry replay test");
-    }
 
     let batch_file = data_dir.join("pre-rotation-transfer.batch.json");
     create_transfer_batch(BatchTransferOptions {
@@ -4501,8 +4617,7 @@ fn verify_registry_rotation(engine: bool) {
     .expect("verify blocks after live key rotation");
     assert_eq!(verified.block_count, 3);
     assert!(verified.verified);
-    // `verify_archived_payload`: engine runs the no-root-key branch, no engine the batch field sum.
-    assert_rotation_block_receipt_count(&data_dir, engine);
+    assert_rotation_block_receipt_count(&data_dir, false);
     // The activation block installs the new registry. Its successor uses
     // the rotated signer, while the custodian retains its original pin.
     let mut rotated_keys = old_validator_keys;
@@ -4552,15 +4667,6 @@ fn verify_registry_rotation(engine: bool) {
         new_root
     );
 
-    if engine {
-        #[cfg(feature = "keyed-ledger")]
-        {
-            crate::keyed_ledger::recover_before_service(&data_dir).unwrap();
-            assert_eq!(read_validator_registry_file(&registry_path).unwrap(), new_registry);
-        }
-        std::fs::remove_dir_all(data_dir).unwrap();
-        return;
-    }
     // The certificate cannot use its registry-root field to select the
     // outgoing committee for a payment after the ordered rotation. Reject
     // the root itself, before verification considers any signature.

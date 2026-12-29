@@ -2295,7 +2295,9 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-dex-tick-lot-v1"
         | "ratify-orchard-deposit-binding-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-vault-bridge-proof-lock-v1-activation-height"
         | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
+        | "ratify-arbitrum-bridge-retirement-v1-activation-height"
         | "ratify-pfusdc-arc-recovery-v1-activation-height"
         | "ratify-orchard-ingress-binding-v1-activation-height"
         | "ratify-asset-orchard-sound-circuits-v1-activation-height"
@@ -2304,6 +2306,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-fastpay-recovery-v2-activation-height"
         | "ratify-fastpay-pruning-v1-activation-height"
         | "ratify-fastpay-redemption-v1-activation-height"
+        | "ratify-fastpay-strict-votes-v1-activation-height"
         | "ratify-escrow-security-v2-activation-height"
         | "ratify-solana-epoch-history-bounds-v1-activation-height"
         | "ratify-navcoin-valuation-scale-v1-activation-height"
@@ -2394,9 +2397,17 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
                     "--navcoin-vault-safety-v1-activation-height",
                 ),
+                "ratify-vault-bridge-proof-lock-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
+                    "--vault-bridge-proof-lock-v1-activation-height",
+                ),
                 "ratify-vault-bridge-deposit-liveness-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
                     "--vault-bridge-deposit-liveness-v1-activation-height",
+                ),
+                "ratify-arbitrum-bridge-retirement-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
+                    "--arbitrum-bridge-retirement-v1-activation-height",
                 ),
                 "ratify-pfusdc-arc-recovery-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
@@ -2429,6 +2440,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-fastpay-redemption-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
                     "--fastpay-redemption-v1-activation-height",
+                ),
+                "ratify-fastpay-strict-votes-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
+                    "--fastpay-strict-votes-v1-activation-height",
                 ),
                 "ratify-escrow-security-v2-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,

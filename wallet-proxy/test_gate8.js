@@ -1,3 +1,4 @@
+require('./isolated-test-home');
 // Gate 8 test: Polish and release prep
 const fs = require('fs');
 const os = require('os');

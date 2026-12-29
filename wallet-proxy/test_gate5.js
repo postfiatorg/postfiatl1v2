@@ -1,3 +1,4 @@
+require('./isolated-test-home');
 // Gate 5 test: Send transfer full flow — signing, validation, and (if funded) submission
 const assert = require('assert');
 const WebSocket = require('ws');

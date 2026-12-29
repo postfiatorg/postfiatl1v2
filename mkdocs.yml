@@ -26,6 +26,11 @@ exclude_docs: |
   !specs/fast-validator-reads-20261124.md
   !specs/network-benchmark-v1.md
   !specs/payment-latency-v1.md
+  !specs/fastpay-v2.md
+  !specs/fastpay-v2-checks.md
+  !specs/cobalt-v2.md
+  !specs/cobalt-v2-history.md
+  !specs/cobalt-coin-dealing-v1.md
   !specs/validator-set-size-v1.md
   !specs/message-protocol-v1.md
   !specs/consensus-v2.md
@@ -310,6 +315,11 @@ nav:
       - Wallet Mnemonic Design: specs/wallet-mnemonic-design.md
       - Fast Validator Reads (2026-11-24): specs/fast-validator-reads-20261124.md
       - Network Benchmark v1: specs/network-benchmark-v1.md
+      - FastPay v2: specs/fastpay-v2.md
+      - FastPay v2, Checks: specs/fastpay-v2-checks.md
+      - Cobalt: specs/cobalt-v2.md
+      - Cobalt, Earlier Documents and Checks: specs/cobalt-v2-history.md
+      - Cobalt, Adding a Coin Key (draft): specs/cobalt-coin-dealing-v1.md
       - Payment Latency v1: specs/payment-latency-v1.md
       - Validator Set Size v1: specs/validator-set-size-v1.md
       - Message Protocol v1 (Contract C1): specs/message-protocol-v1.md

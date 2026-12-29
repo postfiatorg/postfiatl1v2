@@ -3381,10 +3381,13 @@
             postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_STRICT_VOTES_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ARBITRUM_BRIDGE_RETIREMENT_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_PROOF_LOCK_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
@@ -5476,4 +5479,37 @@
             tampered.kind = changed;
             assert!(verify_governance_amendment(&domain, &tampered).is_err());
         }
+    }
+
+    #[test]
+    fn voting_rule2_policy_quorum_uses_inclusion_height() {
+        use postfiat_types::{solana_exit as exit, validator_profile::POLICY_RELEASE_FOR_TESTS};
+        let domain = test_domain();
+        let ids: Vec<_> = (0..6).map(|i| format!("validator-{i}")).collect();
+        exit::set_first_release_for_tests(Some(1));
+        exit::set_second_release_for_tests(None);
+        POLICY_RELEASE_FOR_TESTS.set(Some(10));
+        for activation_height in [9, 10, 11] {
+            for quorum in [5, 6] {
+                let a = ratify_governance_amendment_with_lifecycle(
+                    &domain,
+                    &EssentialSubsetConfig { validators: ids.clone(), quorum },
+                    exit::CLOSE,
+                    1,
+                    ids[..quorum].to_vec(),
+                    GovernanceAmendmentLifecycle {
+                        activation_height,
+                        ..GovernanceAmendmentLifecycle::immediate()
+                    },
+                ).unwrap();
+                for height in [9, 10, 11] {
+                    let result = verify_governance_amendment_at(&domain, &a, height);
+                    assert_eq!(result.is_ok(), quorum == if height < 10 { 6 } else { 5 },
+                        "block={height}, activation={activation_height}, quorum={quorum}: {result:?}");
+                }
+            }
+        }
+        POLICY_RELEASE_FOR_TESTS.set(None);
+        exit::set_first_release_for_tests(None);
+        exit::use_second_release_table_for_tests();
     }

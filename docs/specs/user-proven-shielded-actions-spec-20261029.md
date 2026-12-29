@@ -38,7 +38,7 @@ Date: 29 October 2026. Status: **locked** on 30 October 2026 at the full gate, r
 | **a651 / a652** | Legacy NAV test assets whose proxy quote registry is retired; A666 and pfUSDC replace them. |
 | **FX-fix** | A negotiated swap path that settles at one public, governed foreign-exchange fix price. |
 | **`pftl_swapd`** | A custodial swap service: it holds the user's funds, so it is not user-proven admission. |
-| **`unknown` / `abandoned`** | An unresolved validator admission record / an operator-resolved validator record whose batch was not on chain and whose abandonment reason is retained. |
+| **`unknown` / `abandoned`** | An unresolved validator admission record / a record released by the service or operator with the reason retained. |
 
 ### Contract flow
 
@@ -191,7 +191,7 @@ The lifecycle distinguishes four operations:
 | Operation | Meaning |
 | --- | --- |
 | Transport retry | Resend the identical reserved batch for the existing gateway and validator records. |
-| Fresh admission | Create a new validator admission record only after the explicit abandonment path below and an explicit wallet resubmission. |
+| Fresh admission | Create a new validator admission record only after abandonment and an explicit wallet resubmission. |
 | Certification round | Validator proposal, vote and certification. The gateway does not drive it. |
 | State change | Atomic application after validator verification and certification. |
 
@@ -228,6 +228,7 @@ where it runs.
 | `dispatched` | `rejected` | The validator fleet returns a typed terminal rejection. | The receipt states the code, fee and state effects. |
 | `dispatched` | `unknown` | A crash leaves that validator's record unresolved. | It remains pending; a new submission returns the same record. |
 | `unknown` | `accepted` | `private-action-resolve` or service reconciliation finds that the batch landed on chain. | The existing record settles; no fresh record is created. |
+| `queued` or `unknown` | `abandoned` | The service releases an unincluded reservation after 64 committed blocks from `received_height` (`private_action_queue_expired`, or `pq_queue_expired` for PQ). It can release a non-PQ `unknown` record earlier if the committed ledger shows its payer sequence was consumed (`private_action_sequence_consumed`). | Inclusion takes precedence. Automatic release requires retained history back to `received_height` and an unchanged tip under the commit lock. |
 | `queued` or `unknown` | `abandoned` | The operator runs `private-action-resolve --abandon --reason` on that validator. The command holds that admission store's exclusive lock. It is refused if the batch is on chain (`private_action_on_chain`) or the record is `dispatched` (`private_action_round_in_flight`). | The receipt reports `abandoned` with code `private_action_abandoned`, the reason, no fee and no state effects. The record remains in that validator's admission log. |
 | `abandoned` | New `queued` record | The wallet resubmits the same bytes under the same intent. | This is a fresh validator admission record, not a transport retry. |
 
@@ -416,7 +417,7 @@ The contract boundaries are consolidated here:
 
 | Surface | Rule on main | Open |
 | --- | --- | --- |
-| Abandonment and resubmission | Section 5.1 is normative. Abandonment is per validator, carries a reason and is allowed only under that validator's store lock for a `queued` or `unknown` record whose batch is not on chain; the resubmission reuses the bytes, action hash and canonical batch. | Nothing beyond the operator command; the record is never re-dispatched by it. |
+| Abandonment and resubmission | Section 5.1 is normative. Abandonment is per validator, carries a reason and is allowed only under that validator's store lock for a `queued` or `unknown` record whose batch is not on chain; the resubmission reuses the bytes, action hash and canonical batch. | — |
 | Gateway reconciliation | Every configured validator source receives the same reserved bytes. Disagreement is `unknown` with `private_action_source_mismatch`; a final outcome from only some sources remains pending with `private_receipt_unconfirmed`. | — |
 | Intent route binding | The intent id excludes address, pool and session. Validators record pool and session scope with the intent and refuse a different domain as `private_intent_conflict`. | — |
 | Snapshot token | `{height, block_hash, state_root}` in `schema.json`; valid until the next finalized block. | — |

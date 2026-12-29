@@ -122,6 +122,14 @@ fn capacity(
     Ok(())
 }
 
+/// Backing checks must use the same historical route contract as settlement,
+/// both in transaction trials and when projecting a finalized parent.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BackingContext<'a> {
+    pub orchard: &'a [AssetOrchardAssetBalance],
+    pub authority: Option<&'a postfiat_types::GovernanceState>,
+}
+
 #[derive(Default)]
 struct BucketRows<'a> {
     receipts: Vec<&'a VaultBridgeReceipt>,
@@ -183,7 +191,7 @@ impl<'a> BackingIndex<'a> {
         l: &LedgerState,
         id: &str,
         height: u64,
-        orchard: &[AssetOrchardAssetBalance],
+        context: BackingContext<'_>,
     ) -> Check<u64> {
         let rows = self.rows.get(id).ok_or_else(|| err(BACKING))?;
         let b = l.vault_bridge_bucket(id).ok_or_else(|| err(BACKING))?;
@@ -196,9 +204,14 @@ impl<'a> BackingIndex<'a> {
             return Err(err(BACKING));
         }
         let settlement = l.nav_asset(&b.asset_id).ok_or_else(|| err(BACKING))?;
-        let profile =
-            vault_bridge_profile_for_pinned_policy(l, settlement, &b.source_domain, &b.policy_hash)
-                .map_err(|_| err(BACKING))?;
+        let profile = vault_bridge_profile_for_pinned_policy(
+            l,
+            settlement,
+            &b.source_domain,
+            &b.policy_hash,
+            context.authority,
+        )
+        .map_err(|_| err(BACKING))?;
         let mut counted = 0;
         let mut horizon = u64::MAX;
         let mut allocated = 0;
@@ -310,7 +323,7 @@ impl<'a> BackingIndex<'a> {
         if !by_receipt.is_empty() || counted < b.counted_value_atoms || counted == 0 {
             return Err(err(BACKING));
         }
-        capacity(l, b, orchard)?;
+        capacity(l, b, context.orchard)?;
         Ok(horizon)
     }
 }
@@ -327,7 +340,7 @@ fn backing(
     l: &LedgerState,
     buckets: &BTreeSet<String>,
     height: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
 ) -> Check<BTreeMap<String, u64>> {
     if buckets.is_empty() {
         return Ok(BTreeMap::new());
@@ -338,7 +351,7 @@ fn backing(
     }
     buckets
         .iter()
-        .map(|id| Ok((id.clone(), index.bucket(l, id, height, orchard)?)))
+        .map(|id| Ok((id.clone(), index.bucket(l, id, height, context)?)))
         .collect()
 }
 
@@ -453,7 +466,17 @@ fn project(
     gate: u64,
     orchard: &[AssetOrchardAssetBalance],
 ) -> Check<View> {
-    project_indexed(l, nav, h, gate, orchard, &mut ParentIndex::new(l))
+    project_indexed(
+        l,
+        nav,
+        h,
+        gate,
+        BackingContext {
+            orchard,
+            authority: None,
+        },
+        &mut ParentIndex::new(l),
+    )
 }
 
 fn project_indexed(
@@ -461,13 +484,13 @@ fn project_indexed(
     nav: &NavTrackedAsset,
     h: u64,
     gate: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
     index: &mut ParentIndex<'_>,
 ) -> Check<View> {
     let id = &nav.asset_id;
     let mut v = View {
         counter_origins: l.nav_flow.get(id).map(|f| f.counters).unwrap_or_default(),
-        issued_inventory: issued(l, id, orchard)?,
+        issued_inventory: issued(l, id, context.orchard)?,
         pending_liabilities: sum(l
             .nav_redemptions
             .iter()
@@ -588,7 +611,7 @@ fn project_indexed(
     // Freeze independent results, including failures. Selecting a later
     // base may remove every row relying on a particular bucket.
     for id in &buckets {
-        if let Some(result) = native_solana_backing(l, &nav.asset_id, id, h, orchard) {
+        if let Some(result) = native_solana_backing(l, &nav.asset_id, id, h, context.orchard) {
             if let Err(e) = result {
                 v.bucket_errors.insert(id.clone(), e.0.into());
             }
@@ -597,7 +620,7 @@ fn project_indexed(
         let result = index
             .checks
             .entry(id.clone())
-            .or_insert_with(|| index.backing.bucket(l, id, h, orchard));
+            .or_insert_with(|| index.backing.bucket(l, id, h, context));
         if let Err(e) = result {
             v.bucket_errors.insert(id.clone(), e.0.into());
         }
@@ -630,10 +653,21 @@ pub fn checkpoint_nav_cutoff(
     root: &str,
     gate: u64,
 ) {
+    checkpoint_nav_cutoff_with_governance(l, orchard, height, root, gate, None)
+}
+
+pub fn checkpoint_nav_cutoff_with_governance(
+    l: &mut LedgerState,
+    orchard: &[AssetOrchardAssetBalance],
+    height: u64,
+    root: &str,
+    gate: u64,
+    governance: Option<&postfiat_types::GovernanceState>,
+) {
     if gate == 0 || height < gate {
         return;
     }
-    let ancestor = project_nav_parent(l, orchard, height, root, gate);
+    let ancestor = project_nav_parent_with_governance(l, orchard, height, root, gate, governance);
     install_nav_parent(l, ancestor);
 }
 
@@ -644,11 +678,27 @@ pub fn project_nav_parent(
     root: &str,
     gate: u64,
 ) -> NavCutoffAncestorV1 {
+    project_nav_parent_with_governance(l, orchard, height, root, gate, None)
+}
+
+pub fn project_nav_parent_with_governance(
+    l: &LedgerState,
+    orchard: &[AssetOrchardAssetBalance],
+    height: u64,
+    root: &str,
+    gate: u64,
+    governance: Option<&postfiat_types::GovernanceState>,
+) -> NavCutoffAncestorV1 {
     let mut ancestor = NavCutoffAncestorV1 {
         height,
         ancestor_ledger_root: root.into(),
         ..Default::default()
     };
+    let authority = governance.and_then(|g| {
+        AssetExecutionCompatibility::strict()
+            .with_governance_bindings(g)
+            .locked_route_authority(height)
+    });
     let mut index = None;
     for nav in &l.nav_assets {
         if nav_profile_for_asset(l, nav)
@@ -661,7 +711,7 @@ pub fn project_nav_parent(
             nav,
             height,
             gate,
-            orchard,
+            BackingContext { orchard, authority },
             index.get_or_insert_with(|| ParentIndex::new(l)),
         )
         .unwrap_or_else(|e| View {
@@ -1465,17 +1515,17 @@ fn verified_expiry(
     asset: &str,
     buckets: &BTreeSet<String>,
     h: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
 ) -> Check<BTreeMap<String, u64>> {
     if buckets.len() == 1 {
         let bucket = buckets.first().unwrap();
-        if let Some(result) = native_solana_backing(l, asset, bucket, h, orchard) {
+        if let Some(result) = native_solana_backing(l, asset, bucket, h, context.orchard) {
             return result
                 .map(|end| BTreeMap::from([(bucket.clone(), end)]))
                 .map_err(|_| err(LOSS));
         }
     }
-    backing(l, buckets, h, orchard).map_err(|e| if e.0 == STALE { e } else { err(LOSS) })
+    backing(l, buckets, h, context).map_err(|e| if e.0 == STALE { e } else { err(LOSS) })
 }
 
 fn continuing(
@@ -1483,13 +1533,13 @@ fn continuing(
     id: &str,
     flow: &Flow,
     h: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
 ) -> Check<(String, BTreeMap<String, u64>)> {
     let (root, buckets) = current_lots(l, id, flow)?;
     if !flow.backing_commitment.is_empty() && flow.backing_commitment != root {
         return Err(err(LOSS));
     }
-    let expiry = verified_expiry(l, id, &buckets, h, orchard)?;
+    let expiry = verified_expiry(l, id, &buckets, h, context)?;
     if !flow.backing_commitment.is_empty()
         && flow
             .backing_expiry
@@ -1539,7 +1589,7 @@ pub(super) fn finalize(
     packet_id: &str,
     h: u64,
     gate: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
 ) -> Check<u64> {
     let p = l
         .nav_reserve_packets
@@ -1589,7 +1639,7 @@ pub(super) fn finalize(
     if !flow.backing_commitment.is_empty() && flow.backing_commitment != root {
         return Err(err(LOSS));
     }
-    let expiry = verified_expiry(l, id, &buckets, h, orchard)?;
+    let expiry = verified_expiry(l, id, &buckets, h, context)?;
     if !flow.backing_commitment.is_empty()
         && expiry
             .iter()
@@ -1599,7 +1649,7 @@ pub(super) fn finalize(
     }
     flow.backing_expiry = expiry;
     flow.backing_commitment = root;
-    let live = supply(l, nav, s, flow.counters, issued(l, id, orchard)?)?;
+    let live = supply(l, nav, s, flow.counters, issued(l, id, context.orchard)?)?;
     flow.impaired = false;
     let retired: Vec<_> = l
         .nav_cutoff
@@ -1629,7 +1679,7 @@ fn active<'a>(
     nav: &NavTrackedAsset,
     h: u64,
     gate: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
 ) -> Check<Option<&'a Snapshot>> {
     let id = &nav.asset_id;
     let Some(profile) = nav_profile_for_asset(l, nav)
@@ -1677,8 +1727,8 @@ fn active<'a>(
     {
         return Err(err(INVALID));
     }
-    continuing(l, id, f, h, orchard)?;
-    if supply(l, nav, s, f.counters, issued(l, id, orchard)?)? != nav.circulating_supply {
+    continuing(l, id, f, h, context)?;
+    if supply(l, nav, s, f.counters, issued(l, id, context.orchard)?)? != nav.circulating_supply {
         return Err(err(RECONCILE));
     }
     Ok(Some(s))
@@ -1767,7 +1817,7 @@ fn apply_flow(
     mut f: Flow,
     d: Counters,
     h: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
     inventory: u64,
 ) -> Check<()> {
     f.counters = combine(f.counters, d, false)?;
@@ -1776,14 +1826,14 @@ fn apply_flow(
     // cannot change deposit evidence or receipt terms checked by active().
     let (root, buckets) = current_lots(l, &nav.asset_id, &f)?;
     if buckets.iter().any(|id| !f.backing_expiry.contains_key(id)) {
-        f.backing_expiry = verified_expiry(l, &nav.asset_id, &buckets, h, orchard)?;
+        f.backing_expiry = verified_expiry(l, &nav.asset_id, &buckets, h, context)?;
     } else {
         f.backing_expiry.retain(|k, _| buckets.contains(k));
         for id in &buckets {
             capacity(
                 l,
                 l.vault_bridge_bucket(id).ok_or_else(|| err(LOSS))?,
-                orchard,
+                context.orchard,
             )?;
         }
     }
@@ -1848,7 +1898,7 @@ pub(super) fn prepare<'a>(
     op: &Op,
     h: u64,
     gate: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
 ) -> Check<Option<&'a Snapshot>> {
     // Avoid holding cash if already-known backing or price expiry
     // prevents settlement in the very next block.
@@ -1860,7 +1910,7 @@ pub(super) fn prepare<'a>(
             let nav = before
                 .nav_asset(&r.native_nav_asset_id)
                 .ok_or_else(|| err(INVALID))?;
-            active(before, nav, h.saturating_add(1), gate, orchard)?;
+            active(before, nav, h.saturating_add(1), gate, context)?;
         }
     }
     let Some((id, route)) = priced(before, op) else {
@@ -1874,7 +1924,7 @@ pub(super) fn prepare<'a>(
     {
         return Ok(None);
     }
-    let candidate = active(before, nav, h, gate, orchard)?;
+    let candidate = active(before, nav, h, gate, context)?;
     if candidate.is_some() {
         if let Some(route) = route {
             route_guard(before, route, nav, h)?;
@@ -1946,7 +1996,7 @@ pub(super) fn account(
     op: &Op,
     h: u64,
     price: Option<&Snapshot>,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
 ) -> Check<()> {
     if matches!(
         op,
@@ -1984,7 +2034,7 @@ pub(super) fn account(
         }
     }
     let Some((id, route)) = priced(before, op) else {
-        return dispositions(before, after, op, h, orchard);
+        return dispositions(before, after, op, h, context);
     };
     let nav = before.nav_asset(id).ok_or_else(|| err(INVALID))?;
     let Some(s) = price else {
@@ -2096,8 +2146,8 @@ pub(super) fn account(
         d.debit = r.redemption_claim.into();
         d.flow_out = d.debit.max(claim(before, nav, o.amount)?.into());
     }
-    let n = issued(after, id, orchard)?;
-    apply_flow(after, nav, s, f, d, h, orchard, n)
+    let n = issued(after, id, context.orchard)?;
+    apply_flow(after, nav, s, f, d, h, context, n)
 }
 
 // Determine dependencies without validating custody. An impaired asset must
@@ -2135,7 +2185,7 @@ fn dispositions(
     after: &mut LedgerState,
     op: &Op,
     h: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
 ) -> Check<()> {
     match op {
         Op::NavRedeemSettle(o) if o.has_vault_bridge_settlement() => {
@@ -2215,9 +2265,11 @@ fn dispositions(
                 let buckets = BTreeSet::from([bucket.clone()]);
                 let horizon = |ledger: &LedgerState| {
                     ids.iter()
-                        .find_map(|id| native_solana_backing(ledger, id, &bucket, h, orchard))
+                        .find_map(|id| {
+                            native_solana_backing(ledger, id, &bucket, h, context.orchard)
+                        })
                         .map(|r| r.map(|end| BTreeMap::from([(bucket.clone(), end)])))
-                        .unwrap_or_else(|| backing(ledger, &buckets, h, orchard))
+                        .unwrap_or_else(|| backing(ledger, &buckets, h, context))
                         .ok()
                         .and_then(|m| m.get(&bucket).copied())
                 };
@@ -2256,7 +2308,7 @@ pub(super) fn private_guard(
     l: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
     h: u64,
-    c: AssetExecutionCompatibility,
+    c: AssetExecutionRules<'_>,
     orchard: &[AssetOrchardAssetBalance],
     issue: bool,
 ) -> Check<Option<Snapshot>> {
@@ -2283,7 +2335,10 @@ pub(super) fn private_guard(
         h,
         c.navcoin_overlay_guardrails_v1_activation_height
             .ok_or_else(|| err(INVALID))?,
-        orchard,
+        BackingContext {
+            orchard,
+            authority: c.locked_route_authority(h),
+        },
     )?;
     route_guard(l, route, nav, h)?;
     // The current private issue witness carries pooled settlement only.
@@ -2301,7 +2356,7 @@ pub(super) fn private_redeem(
     base: u64,
     shares: u64,
     h: u64,
-    orchard: &[AssetOrchardAssetBalance],
+    context: BackingContext<'_>,
 ) -> Check<()> {
     let mut f = l
         .nav_flow
@@ -2316,10 +2371,10 @@ pub(super) fn private_redeem(
         ..Default::default()
     };
     f.reserve_updates.insert(r.route_id.clone(), h);
-    let n = issued(l, &nav.asset_id, orchard)?
+    let n = issued(l, &nav.asset_id, context.orchard)?
         .checked_sub(shares)
         .ok_or_else(|| err(UNDER))?;
-    apply_flow(l, nav, s, f, d, h, orchard, n)
+    apply_flow(l, nav, s, f, d, h, context, n)
 }
 
 pub(super) fn bind_packet(

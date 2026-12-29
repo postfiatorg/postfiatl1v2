@@ -1410,6 +1410,7 @@ mod root_profile_fastpay_tests {
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
+            strict_votes: false,
             profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
 

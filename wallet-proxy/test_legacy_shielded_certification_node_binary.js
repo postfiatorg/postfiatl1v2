@@ -1,4 +1,5 @@
 'use strict';
+require('./isolated-test-home');
 
 // W-1 S3.3 against the real node binary: two `rpc-serve
 // --allow-private-action-admission` validators and the real proxy. On the
@@ -17,6 +18,7 @@ const { execFileSync, spawn } = require('child_process');
 
 const { LEGACY_HTTP, LEGACY_ROUTES, RETIRED_CODE, VALIDATOR_OWNED } = require('./legacy-shielded-certification');
 const { intentIdFor } = require('./private-actions');
+const { ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1 } = require('./navswap-shielded');
 
 const REPO = path.join(__dirname, '..');
 const NODE_BIN = [process.env.POSTFIAT_NODE_BIN, path.join(REPO, 'target', 'release', 'postfiat-node'),
@@ -162,11 +164,15 @@ async function main() {
         }
         // The swap vector carries no chain domain of its own, so it binds to this chain's.
         const vector = vectors.positive.find((entry) => entry.kind === 'shielded_swap_v1');
-        // The fresh fixture chain has no sound-circuits activation height. Use its
-        // current generation so this exercise reaches validator-owned admission.
+        // Fresh chains can activate sound circuits at block one. Select the
+        // next block's generation so this reaches validator-owned admission.
+        const chain = await nodeRpc(rpcPorts[0], 'status', {});
+        assert.equal(chain.ok, true);
+        const activation = chain.result.asset_orchard_sound_circuits_v1_activation_height;
         const action = JSON.parse(vector.action_json);
         const swap = JSON.parse(action.swap_json);
-        swap.circuit_id = 'asset_orchard.swap.pricing_bound.v4';
+        swap.circuit_id = activation != null && chain.result.block_height + 1 >= activation
+            ? ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1 : ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER;
         action.swap_json = JSON.stringify(swap);
         const actionJson = JSON.stringify(action);
         const intentId = intentIdFor(domain, actionJson);
@@ -179,7 +185,14 @@ async function main() {
         const record = JSON.parse(fs.readFileSync(path.join(root, 'gateway-store', 'intents', `${intentId}.json`), 'utf8'));
         const answers = record.last_dispatch.sources;
         assert.deepStrictEqual(answers.map((answer) => answer.source), ['validator-0', 'validator-1'], JSON.stringify(record));
-        assert.ok(answers.every((answer) => answer.ok === true || answer.code === 'shielded_atomic_batch_not_active'), JSON.stringify(answers));
+        const genesis = JSON.parse(fs.readFileSync(path.join(root, 'v0', 'genesis.json'), 'utf8').split('\npftmac1:')[0]);
+        const feeHeight = genesis.fee_schedule_v1_activation_height;
+        if (feeHeight != null && chain.result.block_height + 1 >= feeHeight) {
+            // This vector has no relayer. Both nodes must enforce the live fee rule.
+            assert.deepEqual(answers.map(a => a.code), ['missing_relayer_fee', 'missing_relayer_fee']);
+        } else {
+            assert.ok(answers.every(a => a.ok === true || a.code === 'shielded_atomic_batch_not_active'), JSON.stringify(answers));
+        }
         admitted = answers.map((answer) => `${answer.source}: ${answer.ok ? 'held' : answer.code}`).join(', ');
         assert.ok(!fs.existsSync(path.join(root, '.local', 'share', 'postfiat', 'wallet-proxy', 'shielded-ingress')),
             'no legacy ingress artifact directory');

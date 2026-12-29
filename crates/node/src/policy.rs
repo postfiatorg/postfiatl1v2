@@ -58,6 +58,54 @@ thread_local! {
     static FIXTURE: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// The engine folds checkpoint segments on its own Rayon pool. Match the
+// compiled manifest there even when a test supplies a thread-local release.
+#[cfg(all(test, feature = "keyed-ledger"))]
+#[derive(Clone)]
+pub(crate) struct TestManifest {
+    release: Option<u64>,
+    joint: bool,
+    policy: Option<u64>,
+    seats: Vec<(String, String)>,
+    #[cfg(feature = "new-devnet-accounts")]
+    filed: Option<u64>,
+}
+
+#[cfg(all(test, feature = "keyed-ledger"))]
+impl TestManifest {
+    pub(crate) fn capture() -> Self {
+        Self {
+            release: cobalt_authority::TEST_RELEASE.get(),
+            joint: cobalt_authority::TEST_JOINT.get(),
+            policy: postfiat_types::validator_profile::POLICY_RELEASE_FOR_TESTS.get(),
+            seats: FIXTURE.with_borrow(Clone::clone),
+            #[cfg(feature = "new-devnet-accounts")]
+            filed: crate::policy_cutover::fixture::FILED.get(),
+        }
+    }
+
+    fn install(&self) {
+        cobalt_authority::TEST_RELEASE.set(self.release);
+        cobalt_authority::TEST_JOINT.set(self.joint);
+        postfiat_types::validator_profile::POLICY_RELEASE_FOR_TESTS.set(self.policy);
+        FIXTURE.replace(self.seats.clone());
+        #[cfg(feature = "new-devnet-accounts")]
+        crate::policy_cutover::fixture::FILED.set(self.filed);
+    }
+
+    pub(crate) fn run<T>(&self, verify: impl FnOnce() -> T) -> T {
+        struct Restore(TestManifest);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.0.install();
+            }
+        }
+        let _previous = Restore(Self::capture());
+        self.install();
+        verify()
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_keys(
     ids: &[String],

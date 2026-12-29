@@ -1,7 +1,8 @@
 # pfUSDC Nitro sendRoot conformance
 
-Status: conformance validated; guest freeze follows the bounded witness-mutation
-gate and precedes the single SP1 build.
+Historical reference for the retired Arbitrum ingress guest. See
+[Arbitrum retirement](bridge-core-v1.md#arbitrum-retirement) for the cutover rules.
+The vectors below describe the implementation at `df04e570`.
 
 ## Reference implementation
 
