@@ -569,6 +569,16 @@ impl<'a> BroadcastEngine<'a> {
             .collect()
     }
 
+    // A withdrawal changes future ECHO eligibility. Signed votes stand.
+    pub(super) fn withdraw_support_for_digest(&mut self, slot: u64, digest: Digest) {
+        self.supported_amendments.remove(&digest);
+        for (b, run) in &mut self.runs {
+            if b.slot == slot && b.amendment_digest == digest {
+                run.support.remove(&());
+            }
+        }
+    }
+
     pub(super) fn void_losing_support(&mut self, winner: Digest) {
         self.supported_amendments.retain(|d| *d == winner);
         for (b, run) in &mut self.runs {
