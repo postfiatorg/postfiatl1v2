@@ -27,7 +27,7 @@ The active Arc work is PR
 [#37](https://github.com/postfiatorg/postfiatl1v2/pull/37), branch
 `integrate/arc-tier4-current-v2-20260901`, current head `ecb59984`.
 The current execution authority is the
-[Arc current-devnet and Zellic readiness specification](../specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md),
+[Arc current-devnet and Zellic readiness specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md),
 TIH-scored **91.8/100** against exact document SHA-256
 `02a044becc344602eb7940b6a5ef1531d9890760036944631ec47d971109c06f`.
 
@@ -293,10 +293,10 @@ identity session was left running and no H200 identity rental remains active.
 
 Controlling documents:
 
-- [Arc Tier-4 specification](../specs/pfusdc-arc-tier4-spec-20260828.md);
-- [Arc MVP testnet specification](../specs/pfusdc-arc-mvp-testnet-spec-20260828.md);
+- [Arc Tier-4 specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-tier4-spec-20260828.md);
+- [Arc MVP testnet specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-mvp-testnet-spec-20260828.md);
 - [Arc grant proposal v3](../business/pfusdc-arc-grant-proposal-20260828-v3.md);
-- [Current-devnet/Zellic readiness specification](../specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md).
+- [Current-devnet/Zellic readiness specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md).
 
 Current repository state:
 
@@ -375,7 +375,7 @@ recommended an execution sprint.
 - [Identity packet operator runbook](../runbooks/validator-identity-packets.md)
 - [Prior H200 Dravlic handoff](2026-09-01___dravlic__h200_reputation_v2_published_v3_in_flight.md)
 - [Arc grant proposal v3](../business/pfusdc-arc-grant-proposal-20260828-v3.md)
-- [Arc current-devnet/Zellic readiness specification](../specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md)
+- [Arc current-devnet/Zellic readiness specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md)
 - [Current PFTL state authority](../status/chain-state-current.md)
 
 ## End of session (Domagoj, 2026-09-02)
@@ -396,7 +396,7 @@ The sections above are the overnight agent session; this section is the day sess
   and [reproduction manifest](../evidence/arc-mvp-20260828/program-reproduction.current-v2-docker-20260902.json).
 - **P0-2 — registry proof-source options:**
   [`85cb3c91`](https://github.com/postfiatorg/postfiatl1v2/commit/85cb3c9183ce5998e3e9a20a87106fadf7e1f8af)
-  added the [options document](../specs/arc-registry-proof-source-options-20260902.md).
+  added the [options document](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/arc-registry-proof-source-options-20260902.md).
   Exact-historical `eth_getProof` probes failed on Circle, Blockdaemon, dRPC,
   and QuickNode. The recommendation is to qualify Option 2 on the account's
   `arc-archive-proof-20260902` instance; the operator must record owner,
@@ -413,7 +413,7 @@ The sections above are the overnight agent session; this section is the day sess
   endorsement is claimed anywhere.
 - **Archive-instance qualification — read-only:**
   [`75c28d72`](https://github.com/postfiatorg/postfiatl1v2/commit/75c28d72b6af22b73db8a9a3f9ceef950f0874d1)
-  recorded the [exact probe](../specs/arc-registry-proof-source-options-20260902.md#qualification-check-2026-09-02).
+  recorded the [exact probe](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/arc-registry-proof-source-options-20260902.md#qualification-check-2026-09-02).
   Instance `49602886` has Arc's Reth-based client installed but no node process
   started: `NOT SUITABLE` until provisioned, while billing about $0.28/hour for
   idle compute.
@@ -422,7 +422,7 @@ The sections above are the overnight agent session; this section is the day sess
   [five-line status comment](https://github.com/postfiatorg/postfiatl1v2/pull/37#issuecomment-5509120470)
   is posted. The PR remains draft.
 - **Qualification progress:** the
-  [reproducible current ELFs/vkeys step](../specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md#a2-rebuild-proof-identities)
+  [reproducible current ELFs/vkeys step](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md#a2-rebuild-proof-identities)
   is satisfied by the green independent-rebuild CI job, byte-identical ELFs,
   and pinned vkeys.
 
@@ -438,15 +438,15 @@ this branch only, and `main` was untouched today.
 1. Provision archive instance `49602886` as the proof source (recommended), or
    destroy the rental.
 2. Record owner, deadline, and option for the registry proof source as required
-   by the [options document](../specs/arc-registry-proof-source-options-20260902.md#recommendation).
+   by the [options document](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/arc-registry-proof-source-options-20260902.md#recommendation).
 3. The [pending-decisions sheet on `main`](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/governance/pending-operator-decisions.md)
    is still fully unanswered, including the model-authority row on which the
    latest message leans; one line per row closes it.
 
 ### References
 
-- [Registry proof-source options](../specs/arc-registry-proof-source-options-20260902.md)
+- [Registry proof-source options](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/arc-registry-proof-source-options-20260902.md)
 - [Zellic review packet](../business/arc-audit-scope-20260902.md)
 - [PR #37](https://github.com/postfiatorg/postfiatl1v2/pull/37)
-- [Current-devnet/Zellic qualification specification](../specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md)
+- [Current-devnet/Zellic qualification specification](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/specs/pfusdc-arc-current-devnet-zellic-readiness-spec-20260902.md)
 - [Pending operator decisions on `main`](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/governance/pending-operator-decisions.md)

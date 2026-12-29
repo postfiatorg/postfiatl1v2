@@ -13,7 +13,7 @@ blanket `#[allow(...)]` suppressions with reasoned `#[expect(..., reason = "..."
 
 - **Shared workspace lints:** `[workspace.lints]` in root `Cargo.toml`, inherited
   by all 33 workspace members (`32/32` crates under `crates/` plus
-  `tools/pftl-ingress-groth16-verify`) via `[lints] workspace = true`.
+  [`tools/pftl-ingress-groth16-verify`](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/tools/pftl-ingress-groth16-verify)) via `[lints] workspace = true`.
 - **Formatting:** Explicit `rustfmt.toml` (`edition = "2021"`, `max_width = 100`),
   checked in CI with `cargo fmt --all -- --check`.
 - **Crate documentation:** `32/32` Rust crates under `crates/` now carry a local
@@ -56,7 +56,7 @@ Measured with `scripts/lint-debt-report --with-clippy` on Rust 1.95.0 (`--lib --
 | `mempool_dag` | 1 | 1840 | 1 | 2 | 0 | 0 | 0 | 0 | 0 | yes | yes |
 | `privacy_binius_wallet` | 8 | 1824 | 1 | 0 | 0 | 5 | 3 | 0 | 0 | yes | yes |
 | `pftl_uniswap_proofs` | 3 | 1392 | 0 | 0 | 0 | 0 | 1 | 0 | 17 | yes | yes |
-| `arc-conformance` | 4 | 1157 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | yes | yes |
+| [`arc-conformance`](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/crates/arc-conformance) | 4 | 1157 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | yes | yes |
 | `cobalt_e3_harness` | 1 | 1004 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | yes | yes |
 | `cobalt_decision_oracle` | 2 | 943 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | yes | yes |
 | `privacy` | 1 | 925 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | yes | yes |
@@ -69,7 +69,7 @@ Measured with `scripts/lint-debt-report --with-clippy` on Rust 1.95.0 (`--lib --
 | `cobalt_e1_harness` | 1 | 559 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | yes | yes |
 | `pft_lane_proofs` | 2 | 363 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | yes | yes |
 | `nav_reserve_protocol` | 1 | 153 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | yes | yes |
-| `pftl-ingress-groth16-verify` | 1 | 55 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | yes | yes |
+| [`pftl-ingress-groth16-verify`](https://github.com/postfiatorg/postfiatl1v2/tree/8a59736d05e75561b8b755121d1852b0b6bb6c2c/tools/pftl-ingress-groth16-verify) | 1 | 55 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | yes | yes |
 | **Total (33 crates)** | **624** | **689081** | **183** | **150** | **186** | **222** | **164** | **2** | **1555** | **33/33** | **33/33** |
 
 ## Reproduce or inspect pedantic clippy counts

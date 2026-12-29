@@ -18,7 +18,7 @@ table and `scripts/generate-lean-inventory --check` to check it without writing.
 | Suite | Theorems | Definitions | Source pins | Rust comparison |
 | --- | ---: | ---: | ---: | --- |
 | `account-gov-v1` | 59 | 184 | 12 | [`lean_account_gov_v1_conformance`](../../crates/execution/tests/lean_account_gov_v1_conformance.rs) |
-| `bridge-finality` | 131 | 729 | 33 | [`lean_bridge_finality_conformance`](../../crates/execution/tests/lean_bridge_finality_conformance.rs) |
+| `bridge-finality` | 131 | 729 | 32 | [`lean_bridge_finality_conformance`](../../crates/execution/tests/lean_bridge_finality_conformance.rs) |
 | `cobalt-not-stuck` | 179 | 158 | 0 | — |
 | `cobalt-v2` | 295 | 333 | 1 | — |
 | `consensus-v2` | 193 | 453 | 10 | [`lean_consensus_v2_conformance`](../../crates/node/tests/lean_consensus_v2_conformance.rs) |
@@ -27,7 +27,7 @@ table and `scripts/generate-lean-inventory --check` to check it without writing.
 | `fee-schedule-v1` | 18 | 166 | 6 | [`lean_fee_schedule_v1_conformance`](../../crates/execution/tests/lean_fee_schedule_v1_conformance.rs) |
 | `navcoin-vault` | 109 | 362 | 18 | [`lean_navcoin_vault_conformance`](../../crates/execution/tests/lean_navcoin_vault_conformance.rs) |
 | `PFSH02` | 120 | 125 | 7 | [`lean_pfsh02_conformance`](../../tools/pft-binius-shielded-pq/rust-prover/tests/lean_pfsh02_conformance.rs) |
-| **10 suites** | **1,437** | **3,512** | **102** | |
+| **10 suites** | **1,437** | **3,512** | **101** | |
 
 The fee comparison covers **24** canonical fee and proof-unit pairs.
 

@@ -281,7 +281,7 @@ Use E's same getter/method list with a **new pinned Arc block**, including code/
 
 This is a review copy of the already-retained 39 commands, with recovered values filled, fresh output-directory names and the unresolved placeholders listed below. It does not rerun the dry-run harness, qualify a build, create INPUTS or authorize execution.
 
-Use the [runbook's](../runbooks/z3-cycle-dry-run.md#readbacks-and-the-stop-before-every-step) `next_step` and **one** `confirm_step NAME` at a time after a fresh checkpoint and explicit review. The code blocks below describe the underlying argv for each named confirmation; **do not execute them as a batch or bypass the wrapper**. In particular, its remote-finality helper signs and writes remote state, which was outside this collection's scope.
+Use the [runbook's](https://github.com/postfiatorg/postfiatl1v2/blob/8a59736d05e75561b8b755121d1852b0b6bb6c2c/docs/runbooks/z3-cycle-dry-run.md#readbacks-and-the-stop-before-every-step) `next_step` and **one** `confirm_step NAME` at a time after a fresh checkpoint and explicit review. The code blocks below describe the underlying argv for each named confirmation; **do not execute them as a batch or bypass the wrapper**. In particular, its remote-finality helper signs and writes remote state, which was outside this collection's scope.
 
 Command aliases (fixed reference paths remain subject to the qualification blocker):
 
