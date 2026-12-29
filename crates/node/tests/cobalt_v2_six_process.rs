@@ -650,6 +650,10 @@ impl<'a> Adversary<'a> {
 
 fn flood(signer: &SignatureKeyPair, targets: Vec<SocketAddr>) {
     let init = signed(signer, 1, MessageBody::Init(proposal(1, START, 70)));
+    // Keep the local chain header so the malformed vote reaches the node.
+    // A missing or foreign chain closes the socket before dispatch.
+    let mut malformed = init.clone();
+    malformed[4 + chain().encode().len() + 40] = 0xff;
     let mut bad = init.clone();
     *bad.last_mut().unwrap() ^= 1;
     // Only one connection per identity is allowed. Wait for each drop
@@ -658,7 +662,7 @@ fn flood(signer: &SignatureKeyPair, targets: Vec<SocketAddr>) {
         // The transport rejects oversized lengths before encryption.
         // Its bounded_writes_and_oversized_disconnect test covers the wire case.
         for (frame, count) in [
-            (vec![0, 0, 0, 1, 0xff], 12),
+            (malformed.clone(), 12),
             (bad.clone(), 8),
             (init.clone(), 96),
         ] {

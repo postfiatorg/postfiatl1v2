@@ -22,7 +22,7 @@ pub struct SlotProof {
 
 // Slots.Proof in Proofs.lean. The round in the binary run itself is always 0
 // on FINISH. It is the COB-10 round that identifies the question.
-pub(super) fn proves(body: &MessageBody, winner: Value, r: u32) -> bool {
+pub(in crate::v2) fn proves(body: &MessageBody, winner: Value, r: u32) -> bool {
     match body {
         Accept {
             amendment_digest,

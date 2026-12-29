@@ -329,6 +329,7 @@ pub struct CobaltV2Node<'a> {
     halted: bool,
     // Only frames already authenticated and stored are safe to skip.
     stored: BTreeSet<[u8; 32]>,
+    indexed_revision: u64,
     missing_keys: BTreeSet<ValidatorId>,
     in_flight_texts: BTreeMap<Digest, SocketAddr>,
     last_text: Option<Digest>,
@@ -436,6 +437,7 @@ impl<'a> CobaltV2Node<'a> {
             last_sync: Instant::now(),
             halted: false,
             stored: BTreeSet::new(),
+            indexed_revision: 0,
             missing_keys: BTreeSet::new(),
             in_flight_texts: BTreeMap::new(),
             last_text: None,
@@ -443,6 +445,7 @@ impl<'a> CobaltV2Node<'a> {
             after_commit_before_send: None,
         };
         if fresh
+            || node.engine.log_revision() != 0
             || sends.iter().any(|s| s.recipient.is_none())
             || node.engine.known_keys().len() != loaded_keys
         {
@@ -501,6 +504,17 @@ impl<'a> CobaltV2Node<'a> {
         self.commit(sends, before.stored_frames.len())
     }
 
+    // A round change or withdrawal may retire mail that no longer fits.
+    // In that case the stored prefix is no longer an append-only index.
+    fn index_start(&mut self, start: usize) -> usize {
+        if self.indexed_revision == self.engine.log_revision() {
+            return start;
+        }
+        self.stored.clear();
+        self.indexed_revision = self.engine.log_revision();
+        0
+    }
+
     fn commit(&mut self, sends: Vec<Outbound>, start: usize) -> io::Result<()> {
         self.halted = true;
         let snapshot = encode_snapshot(self.engine.stored_state()).map_err(invalid)?;
@@ -519,6 +533,7 @@ impl<'a> CobaltV2Node<'a> {
         for addr in self.peers.keys().copied().collect::<Vec<_>>() {
             self.send_cursor(addr)?;
         }
+        let start = self.index_start(start);
         self.stored
             .extend(snapshot.frames[start..].iter().map(|b| sha3_256_bytes(b)));
         // The engine's directed outputs are text hints. Only the fetch
@@ -1082,6 +1097,18 @@ impl<'a> CobaltV2Node<'a> {
 
     fn receive(&mut self, received: ReceivedFrame, sends: &mut Vec<Outbound>) -> io::Result<bool> {
         let addr = received.addr;
+        if received.deferred_charge {
+            if self
+                .engine
+                .drops_future_gossip(ValidatorId(received.peer_id), &received.frame)
+            {
+                return Ok(false);
+            }
+            self.charge(&received, PeerCharge::Valid)?;
+            if !self.peers.contains_key(&addr) {
+                return Ok(false);
+            }
+        }
         let frame = &received.frame;
         let Some(header) = frame
             .get(4..)
@@ -1200,6 +1227,7 @@ impl<'a> CobaltV2Node<'a> {
         if view_changed {
             self.expand_frontier();
         }
+        let start = self.index_start(start);
         let added = &self.engine.stored_messages()[start..];
         let dirty = !added.is_empty() || keys_changed || view_changed;
         if !dirty && out.is_empty() && code != 25 {
@@ -1976,7 +2004,7 @@ mod tests {
     }
 
     #[test]
-    fn bad_chain_time_and_unsolicited_text_are_rejected_without_changing_disk() {
+    fn bad_time_and_unsolicited_text_are_rejected_without_changing_disk() {
         let dir = tempfile::tempdir().unwrap();
         let (owner, remote) = (signer(1), signer(2));
         let mut cfg = config(&owner);
@@ -1995,16 +2023,7 @@ mod tests {
         let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         let (mut socket, request) = peer(&mut node, &remote);
         let old = node.store.load().unwrap();
-        let mut wrong = chain.clone();
-        wrong.protocol_version += 1;
         for (domain, body) in [
-            (
-                wrong,
-                MessageBody::Check {
-                    time: 2 * STEP,
-                    pairs: vec![],
-                },
-            ),
             (
                 chain.clone(),
                 MessageBody::Check {
@@ -2046,7 +2065,7 @@ mod tests {
             node.poll().unwrap();
             assert!(Instant::now() < end);
         }
-        assert_eq!(node.traffic.malformed, 2);
+        assert_eq!(node.traffic.malformed, 1);
         assert_eq!(node.store.load().unwrap(), old);
     }
     fn id(key: &SignatureKeyPair) -> ValidatorId {
@@ -2231,6 +2250,125 @@ mod tests {
                 more,
             },
         )
+    }
+
+    #[test]
+    fn relayed_cross_slot_votes_and_excess_mail_cost_no_points_even_in_portions() {
+        use postfiat_consensus_cobalt::v2::slots::MAX_SPECULATIVE_BYTES_PER_SIGNER;
+        use MessageBody::{Echo, Ready, ValueCont, ValueElect};
+        let dir = tempfile::tempdir().unwrap();
+        // Separate signers ensure the ECHO/READY regression cannot pass
+        // just because the signer of the excess ELECT is at the limit.
+        let (owner, relay, original, other) = (signer(1), signer(2), signer(4), signer(5));
+        let mut cfg = remote_config(&owner, &relay);
+        cfg.known_keys
+            .push(original.public_key.as_slice().try_into().unwrap());
+        cfg.known_keys
+            .push(other.public_key.as_slice().try_into().unwrap());
+        let mut members = vec![id(&relay), id(&original), id(&other)];
+        members.sort();
+        cfg.view = TrustView::new(
+            cfg.view.chain,
+            id(&owner),
+            1,
+            1,
+            vec![EssentialSubset::new(members, 0, 3).unwrap()],
+        )
+        .unwrap();
+        cfg.transport.charges.drop_threshold = 0;
+        cfg.transport.charges.decay_per_sec = 0;
+        let a = Amendment {
+            chain: cfg.view.chain.clone(),
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::RuleSwitch {
+                name: "flag".into(),
+                enabled: true,
+            },
+        };
+        let d = a.digest().unwrap();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        node.propose(a).unwrap();
+        let limit = MAX_SPECULATIVE_BYTES_PER_SIGNER;
+        let fixed = node.chain.len() + 49 + postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES;
+        let values = (0..(limit - fixed) / 56)
+            .map(|i| Value {
+                amendment_digest: d,
+                time: (i as u64 + 2) * STEP,
+            })
+            .collect();
+        let cont = encoded(&original, 9, ValueCont { round: 0, values });
+        node.change(|engine| engine.receive(&cont)).unwrap();
+        assert_eq!(node.engine.speculative_bytes(id(&original)), cont.len() - 4);
+        drop(cont);
+        let (mut socket, request) = peer(&mut node, &relay);
+        let proposer = id(&other);
+        let mut mail = [
+            message(
+                &other,
+                2,
+                Echo {
+                    proposer,
+                    amendment_digest: d,
+                },
+            ),
+            message(
+                &other,
+                2,
+                Ready {
+                    proposer,
+                    amendment_digest: d,
+                },
+            ),
+            message(
+                &original,
+                9,
+                ValueElect {
+                    round: 1,
+                    value: Value {
+                        amendment_digest: d,
+                        time: 2 * STEP,
+                    },
+                },
+            ),
+        ];
+        mail.sort_by_key(|msg| (msg.slot, msg.digest().unwrap()));
+        let frames = mail.map(|msg| {
+            let signer = if msg.sender == proposer {
+                &other
+            } else {
+                &original
+            };
+            msg.encode(Some(signer)).unwrap()
+        });
+        for frame in &frames {
+            socket.try_send(request.addr, frame).unwrap();
+        }
+        let header = portion_header(&owner, &relay, &request, 3, 0);
+        socket.try_send_answer(&request, &header).unwrap();
+        for frame in &frames {
+            socket.try_send_answer(&request, frame).unwrap();
+        }
+        drive_until(|| {
+            socket.poll().unwrap();
+            node.poll().unwrap();
+            assert_eq!(node.traffic.disconnects, 0);
+            !node
+                .transport
+                .has_open_portion(socket.local_addr().unwrap())
+        });
+        assert_eq!(node.traffic.charge_drops, 0);
+        assert_eq!(node.traffic.malformed, 0);
+        assert_eq!(node.traffic.duplicates, 0);
+        assert_eq!(node.peers().count(), 1);
+        for code in [2, 3, 7] {
+            assert_eq!(node.traffic.received[&code], 1);
+        }
+        assert_eq!(node.engine.stored_messages().len(), 2);
+        assert_eq!(node.stored.len(), 2);
+        assert!(node.engine.value_run(9).unwrap().values(1).is_none());
+        assert!(node.engine.pending().is_empty());
+        assert_eq!(node.engine.speculative_bytes(id(&relay)), 0);
     }
 
     #[test]

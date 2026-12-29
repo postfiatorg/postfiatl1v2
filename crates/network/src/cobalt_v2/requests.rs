@@ -82,8 +82,12 @@ impl Requests {
     }
 
     pub fn note_peer_activity(&mut self, now: Instant) {
-        if let Some((_, last)) = &mut self.portion {
-            *last = now;
+        // COB-5 (3). Until the header is authenticated the deadline stays
+        // anchored to the last byte of GET-MESSAGES, even during other replies.
+        if let Some((open, last)) = &mut self.portion {
+            if !open.awaiting_header() {
+                *last = now;
+            }
         }
         // The last byte of a portion starts a fresh window for every single.
         for (_, last) in &mut self.singles {
@@ -167,8 +171,14 @@ impl Requests {
         peer_key: &PublicKey,
         keys: &BTreeMap<ValidatorId, Box<PublicKey>>,
     ) -> io::Result<Reply> {
-        let code = kind(frame, &local.chain);
-        if code == Some(31)
+        // The canonical Chain starts with its ID length. Require the entire
+        // local encoding before dispatch, including for unsigned KEY replies.
+        let header = frame
+            .get(PREFIX..)
+            .and_then(|bytes| bytes.strip_prefix(local.chain.as_slice()))
+            .ok_or(ErrorKind::InvalidData)?;
+        let code = *header.get(40).ok_or(ErrorKind::InvalidData)?;
+        if code == 31
             || self
                 .portion
                 .as_ref()
@@ -196,14 +206,11 @@ impl Requests {
                 next: next.map(Box::new),
             });
         }
-        if matches!(code, Some(21 | 23 | 25 | 27)) {
-            let header = frame[PREFIX..]
-                .strip_prefix(local.chain.as_slice())
-                .ok_or(ErrorKind::InvalidData)?;
+        if matches!(code, 21 | 23 | 25 | 27) {
             if header.get(..32) != Some(peer.as_slice()) || header.get(32..40) != Some(&[0; 8]) {
                 return Err(ErrorKind::InvalidData.into());
             }
-            let answer = if code == Some(21) {
+            let answer = if code == 21 {
                 let owner: ValidatorId = header
                     .get(41 + local.chain.len()..41 + local.chain.len() + 32)
                     .and_then(|b| b.try_into().ok())

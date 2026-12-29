@@ -1173,6 +1173,47 @@ pub(super) struct ParsedFrame<'a> {
     signature: &'a [u8],
 }
 
+/// Inspect a CONT without allocating its potentially 64 MiB value table.
+/// Only used to decline storage. Admitted messages still go through the
+/// complete canonical parser and signature checks below.
+pub(super) struct ContRef<'a> {
+    pub sender: ValidatorId,
+    pub slot: u64,
+    pub round: u32,
+    values: &'a [u8],
+}
+
+impl<'a> ContRef<'a> {
+    pub fn read(frame: &'a [u8], chain: &Chain) -> Option<Self> {
+        let mut r = Reader(frame);
+        let len = r.u32().ok()? as usize;
+        if len != r.0.len() || len > MAX_MESSAGE_BYTES {
+            return None;
+        }
+        let mut fields = Reader(r.0.strip_prefix(chain.encode().as_slice())?);
+        let sender = ValidatorId(fields.array().ok()?);
+        let slot = fields.u64().ok()?;
+        if fields.byte().ok()? != 9 || slot == 0 {
+            return None;
+        }
+        let round = fields.u32().ok()?;
+        let count = fields.u32().ok()? as usize;
+        let (values, _) = split_signature(fields.0).ok()?;
+        (count.checked_mul(Value::WIDTH)? == values.len()).then_some(Self {
+            sender,
+            slot,
+            round,
+            values,
+        })
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
+        self.values
+            .chunks_exact(Value::WIDTH)
+            .map(|bytes| Value::read(&mut Reader(bytes)).expect("fixed-width value"))
+    }
+}
+
 impl<'a> ParsedFrame<'a> {
     pub fn parse(frame: &'a [u8], check: CheckCoinKey<'_>) -> Result<Self, Error> {
         Self::read(frame, check, false)

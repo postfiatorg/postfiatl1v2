@@ -205,6 +205,9 @@ pub struct ReceivedFrame {
     pub peer_key: Arc<PublicKey>,
     pub frame: Vec<u8>,
     pub requested: bool,
+    /// Earlier deliveries in this poll can change the admission decision.
+    /// Recheck them against the updated engine before charging Valid.
+    pub deferred_charge: bool,
     pub answered: Option<SingleTarget>,
     pub portion_complete: bool,
     /// Present only on the last verified frame of a non-final portion.
@@ -351,10 +354,10 @@ impl Peer {
         };
         if frame.is_some() || before != self.incoming.len() {
             self.last_read = now;
-            self.requests.note_peer_activity(now);
             if frame.is_some() {
                 self.frame_started = None;
             } else {
+                self.requests.note_peer_activity(now);
                 self.frame_started.get_or_insert(now);
             }
         }
@@ -822,7 +825,7 @@ impl<'a> CobaltV2Transport<'a> {
             .filter(|p| Arc::ptr_eq(&p.connection, &received.connection))
             .ok_or(ErrorKind::NotConnected)?;
         let event = match event {
-            PeerCharge::Valid => PeerCharge::Requested, // already metered at delivery
+            PeerCharge::Valid if !received.deferred_charge => PeerCharge::Requested,
             PeerCharge::Duplicate if received.requested => PeerCharge::Requested,
             other => other,
         };
@@ -921,6 +924,13 @@ impl<'a> CobaltV2Transport<'a> {
                             disconnected.push(addr);
                             break;
                         };
+                        // A frame in progress may finish under COB-5 (1). Only
+                        // a verified PORTION starts the inter-frame deadline.
+                        p.requests.note_peer_activity(now);
+                        if p.requests.expired(now, self.config.timeout) {
+                            disconnected.push(addr);
+                            break;
+                        }
                         let requested = !matches!(reply, Reply::Other);
                         let (answered, portion_complete, next_request) = match reply {
                             Reply::Single(target) => (Some(target), false, None),
@@ -947,7 +957,17 @@ impl<'a> CobaltV2Transport<'a> {
                         if resuming {
                             p.member_answers.charge(PeerCharge::Valid, ms);
                         }
-                        let charge = if requested || resuming {
+                        // The engine is immutable for this whole poll. Another
+                        // connection (or a portion) can fill the same signer's
+                        // budget before the node reaches this frame.
+                        let deferred_charge = engine.is_some()
+                            && !requested
+                            && !received.is_empty()
+                            && matches!(
+                                requests::kind(&frame, &self.local.chain),
+                                Some(1..=3 | 6 | 7 | 9..=11 | 13)
+                            );
+                        let charge = if requested || resuming || deferred_charge {
                             PeerCharge::Requested
                         } else {
                             PeerCharge::Valid
@@ -975,6 +995,7 @@ impl<'a> CobaltV2Transport<'a> {
                             peer_key: p.key.clone(),
                             frame,
                             requested,
+                            deferred_charge,
                             answered,
                             portion_complete,
                             next_request,
