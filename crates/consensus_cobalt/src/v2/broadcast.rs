@@ -340,9 +340,11 @@ impl<'a> BroadcastEngine<'a> {
         self.amendments.get(&digest)
     }
 
-    /// Recover a set of signed broadcasts, including our own sends. Verify
-    /// and install every frame before evaluating any rule. A stored signature
-    /// is retained verbatim even when another signature covers the same vote.
+    /// Recover a set of signed messages, including our own sends and fetched
+    /// signed AMENDMENT frames. Verify and install every frame before
+    /// evaluating any rule. A stored signature is retained verbatim even when
+    /// another signature covers the same vote. Any digest still missing its
+    /// amendment text is requested again from the trusted peers that named it.
     pub fn from_stored_messages(
         view: TrustView,
         signer: &'a SignatureKeyPair,
@@ -352,34 +354,68 @@ impl<'a> BroadcastEngine<'a> {
         check: CheckCoinKey<'a>,
     ) -> Result<(Self, Vec<Outbound>), Error> {
         let mut engine = Self::new(view, signer, known_keys, check)?;
-        for frame in stored_frames {
+        let mut kept: Vec<Option<Vec<u8>>> = vec![None; stored_frames.len()];
+        let mut fetched_amendments: Vec<(usize, Digest, Amendment, Vec<u8>)> = Vec::new();
+        let mut referenced_slots: BTreeMap<Digest, BTreeSet<u64>> = BTreeMap::new();
+        let mut peer_slots: BTreeMap<Digest, BTreeSet<u64>> = BTreeMap::new();
+        let mut peer_senders: BTreeMap<Digest, BTreeSet<ValidatorId>> = BTreeMap::new();
+
+        for (index, frame) in stored_frames.iter().enumerate() {
             let parsed = ParsedFrame::parse(frame, check)?;
             let sender = parsed.message.sender;
             if sender != engine.view.owner && !engine.view.trusts(sender) {
                 return Err(Error::InconsistentLog);
             }
             let msg = engine.verify(parsed)?;
+            if let MessageBody::Amendment(a) = msg.body {
+                if sender == engine.view.owner {
+                    return Err(Error::InconsistentLog);
+                }
+                let digest = engine.check_amendment(&a)?;
+                fetched_amendments.push((index, digest, a, frame.clone()));
+                continue;
+            }
             let (b, action) = Ballot::from_message(&msg)?;
             let run = engine
                 .runs
                 .entry(b)
                 .or_insert_with(|| BroadcastRun::new(engine.view.clone(), b.proposer));
             if run.record_message(action, &())? {
-                engine.stored_messages.push(frame.clone());
+                kept[index] = Some(frame.clone());
+                referenced_slots
+                    .entry(b.amendment_digest)
+                    .or_default()
+                    .insert(b.slot);
                 if let MessageBody::Init(a) = msg.body {
                     engine.remember(b.amendment_digest, a);
-                } else if sender != engine.view.owner
-                    && !engine.amendments.contains_key(&b.amendment_digest)
-                {
-                    // An answer to an earlier request can still be in flight.
-                    engine
-                        .requested
+                } else if sender != engine.view.owner {
+                    peer_slots
                         .entry(b.amendment_digest)
                         .or_default()
                         .insert(b.slot);
+                    peer_senders
+                        .entry(b.amendment_digest)
+                        .or_default()
+                        .insert(sender);
                 }
             }
         }
+
+        let mut stored_amendment_frames = BTreeSet::new();
+        for (index, digest, a, frame) in fetched_amendments {
+            if !referenced_slots
+                .get(&digest)
+                .is_some_and(|slots| slots.contains(&a.slot))
+            {
+                return Err(Error::InconsistentLog);
+            }
+            engine.remember(digest, a);
+            if stored_amendment_frames.insert(digest) {
+                kept[index] = Some(frame);
+            }
+        }
+        engine.stored_messages = kept.into_iter().flatten().collect();
+
         for a in supported_amendments {
             let digest = engine.check_amendment(a)?;
             engine.supported_amendments.insert(digest);
@@ -411,6 +447,20 @@ impl<'a> BroadcastEngine<'a> {
         let mut out = Vec::new();
         for (b, action) in due {
             out.push(engine.broadcast(b, action)?);
+        }
+        for (digest, peers) in peer_senders {
+            if !engine.amendments.contains_key(&digest) {
+                if let Some(slots) = peer_slots.get(&digest) {
+                    engine
+                        .requested
+                        .entry(digest)
+                        .or_default()
+                        .extend(slots.iter().copied());
+                }
+                for peer in peers {
+                    out.push(engine.outgoing(Some(peer), 0, MessageBody::GetAmendment(digest))?);
+                }
+            }
         }
         Ok((engine, out))
     }
@@ -546,7 +596,20 @@ impl<'a> BroadcastEngine<'a> {
     pub fn receive(&mut self, frame: &[u8]) -> Result<Vec<Outbound>, Error> {
         let parsed = ParsedFrame::parse(frame, self.check)?;
         let sender = parsed.message.sender;
-        if sender == self.view.owner || !self.view.trusts(sender) {
+        if sender == self.view.owner {
+            return Ok(Vec::new());
+        }
+        // Requests (COB-6 (4)) are answered for any validator whose signature
+        // we can check, even if we do not listen to them in agreement. They
+        // change no state and are not stored.
+        if matches!(parsed.message.body, MessageBody::GetAmendment(_)) {
+            if !self.view.trusts(sender) && !self.keys.contains_key(&sender) {
+                return Ok(Vec::new());
+            }
+            let msg = self.verify(parsed)?;
+            return self.authenticated(msg, frame);
+        }
+        if !self.view.trusts(sender) {
             return Ok(Vec::new());
         }
         let msg = self.verify(parsed)?;
@@ -579,6 +642,7 @@ impl<'a> BroadcastEngine<'a> {
                     return Err(Error::WrongAmendment);
                 }
                 self.remember(digest, a);
+                self.stored_messages.push(frame.to_vec());
                 Ok(Vec::new())
             }
             MessageBody::Init(_) | MessageBody::Echo { .. } | MessageBody::Ready { .. } => {

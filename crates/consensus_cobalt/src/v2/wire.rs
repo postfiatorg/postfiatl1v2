@@ -409,10 +409,7 @@ pub struct CoinKey([u8; 96]);
 
 impl CoinKey {
     pub fn new(bytes: [u8; 96], check: CheckCoinKey<'_>) -> Result<Self, Error> {
-        if bytes == [0; 96]
-            || (bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0))
-            || !check(&bytes)
-        {
+        if (bytes[0] & 0x80) == 0 || (bytes[0] & 0x40) != 0 || !check(&bytes) {
             return Err(Error::InvalidKey);
         }
         Ok(Self(bytes))

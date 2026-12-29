@@ -979,14 +979,33 @@ fn cob_6_get_amendment_checks_digest_and_slot_and_does_not_count_as_init() {
         .receive(&vote(0, Ballot { slot: 8, ..b }, false))
         .unwrap();
     assert_eq!(other.receive(&answer[0].frame), Err(Error::WrongAmendment));
+    // Restart while the text is still missing re-requests GET-AMENDMENT from
+    // the trusted peer without storing the request.
     let (mut receiver, due) = restore(1, receiver.stored_messages(), &[]);
-    assert!(due.is_empty());
-    assert!(receiver.receive(&answer[0].frame).unwrap().is_empty());
-    assert!(receiver.receive(&answer[0].frame).unwrap().is_empty());
+    assert_eq!(codes(&due), [22]);
+    assert_eq!(due[0].recipient, Some(b.proposer));
+    assert_eq!(
+        read(1, &due[0].frame).body,
+        MessageBody::GetAmendment(b.amendment_digest)
+    );
     assert_eq!(
         receiver.stored_messages(),
         std::slice::from_ref(&proposal[1].frame)
     );
+    // Receiving the signed AMENDMENT stores it once; a second copy is ignored.
+    assert!(receiver.receive(&answer[0].frame).unwrap().is_empty());
+    assert!(receiver.receive(&answer[0].frame).unwrap().is_empty());
+    assert_eq!(
+        receiver.stored_messages(),
+        &[proposal[1].frame.clone(), answer[0].frame.clone()]
+    );
+    // Restarting after storing AMENDMENT preserves the text in any frame order
+    // and emits no further GET-AMENDMENT.
+    let mut reversed = receiver.stored_messages().to_vec();
+    reversed.reverse();
+    let (mut receiver, due) = restore(1, &reversed, &[]);
+    assert!(due.is_empty());
+    assert_eq!(receiver.stored_messages(), reversed);
     assert_eq!(source.stored_messages().len(), 2);
     assert!(receiver.requested_slots(b.amendment_digest).is_none());
     assert_eq!(receiver.amendment(b.amendment_digest), Some(&a));
@@ -1167,7 +1186,15 @@ impl Example {
                 &fixture_key,
             )
             .unwrap();
-            assert!(due.is_empty());
+            for req in due {
+                let msg = read(i, &req.frame);
+                assert_eq!(msg.slot, 0);
+                assert!(matches!(
+                    msg.body,
+                    MessageBody::GetAmendment(d) if restored.amendment(d).is_none()
+                ));
+                assert!(!restored.stored_messages().contains(&req.frame));
+            }
             assert_eq!(restored.stored_messages(), frames);
             *n = restored;
         }
@@ -1386,6 +1413,11 @@ fn cob_7_asymmetric_views_partial_support_and_restart_with_an_equivocating_propo
             matches!(m, MessageBody::Echo { amendment_digest, .. } if *amendment_digest == first.amendment_digest).then_some(*i)
         }).collect();
         assert_eq!(echoed, (0..4).collect());
+        // Every honest validator — including non-supporting validator 4 that
+        // never saw INIT(a) and restarted mid-run — preserves the fetched text.
+        for node in &e.nodes {
+            assert_eq!(node.amendment(first.amendment_digest), Some(&a));
+        }
     }
 }
 
@@ -1569,7 +1601,7 @@ fn cob_1_all_untrusted_and_looped_back_messages_are_inert_and_requests_are_trans
     let digest = known.digest().unwrap();
     receiver.support(known.clone()).unwrap();
     // 0 has no known key, 5 has a known key but is outside the view,
-    // and 1 is the owner. None can write state or obtain a reply.
+    // and 1 is the owner. None can affect agreement state or store anything.
     for i in [0, 5, 1] {
         let b = ballot(i, &a);
         for mut bytes in [
@@ -1577,7 +1609,6 @@ fn cob_1_all_untrusted_and_looped_back_messages_are_inert_and_requests_are_trans
             vote(i, b, false),
             vote(i, b, true),
             frame(i, 0, MessageBody::Amendment(a.clone())),
-            frame(i, 0, MessageBody::GetAmendment(digest)),
         ] {
             assert!(receiver.receive(&bytes).unwrap().is_empty());
             *bytes.last_mut().unwrap() ^= 1;
@@ -1587,6 +1618,36 @@ fn cob_1_all_untrusted_and_looped_back_messages_are_inert_and_requests_are_trans
             assert!(receiver.requested_slots(b.amendment_digest).is_none());
         }
     }
+    // GET-AMENDMENT from an unknown key (0) or looped back from owner (1) is
+    // ignored without changing state.
+    for i in [0, 1] {
+        let mut req = frame(i, 0, MessageBody::GetAmendment(digest));
+        assert!(receiver.receive(&req).unwrap().is_empty());
+        *req.last_mut().unwrap() ^= 1;
+        assert!(receiver.receive(&req).unwrap().is_empty());
+        assert!(receiver.stored_messages().is_empty());
+    }
+    // GET-AMENDMENT from an untrusted validator whose signature can be checked
+    // (5) is answered statelessly without storing anything; a bad signature is
+    // rejected without mutating state.
+    let mut untrusted_req = frame(5, 0, MessageBody::GetAmendment(digest));
+    let answer = receiver.receive(&untrusted_req).unwrap();
+    assert_eq!(codes(&answer), [23]);
+    assert_eq!(answer[0].recipient, Some(ids[5]));
+    assert_eq!(
+        read(1, &answer[0].frame).body,
+        MessageBody::Amendment(known.clone())
+    );
+    assert!(receiver.stored_messages().is_empty());
+    *untrusted_req.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        receiver.receive(&untrusted_req),
+        Err(Error::Signature(_))
+    ));
+    assert!(receiver.stored_messages().is_empty());
+    let untrusted_unknown = frame(5, 0, MessageBody::GetAmendment(a.digest().unwrap()));
+    assert!(receiver.receive(&untrusted_unknown).unwrap().is_empty());
+    assert!(receiver.stored_messages().is_empty());
     let request = frame(2, 0, MessageBody::GetAmendment(digest));
     for _ in 0..3 {
         let answer = receiver.receive(&request).unwrap();
@@ -1799,33 +1860,53 @@ fn cob_6_rejects_known_cross_slot_votes_and_clears_all_requests_on_init() {
         let out = n.receive(&vote(2, Ballot { slot, ..b }, false)).unwrap();
         assert_eq!(codes(&out), [22]);
     }
+    // Add a second peer ECHO on wrong slot 8 so weak support exists on slot 8.
+    // Learning or supporting A (slot 7) must never leak support into slot 8.
+    let out = n.receive(&vote(3, Ballot { slot: 8, ..b }, false)).unwrap();
+    assert_eq!(codes(&out), [22]);
     assert_eq!(n.requested_slots(digest), Some(&[7, 8, 9].into()));
+    let before_init = n.stored_messages().to_vec();
+
+    // Supporting A directly (without INIT) must not emit an ECHO for slot 8.
+    let (mut supported_without_init, due) = restore(1, &before_init, &[]);
+    assert_eq!(codes(&due), [22, 22]);
+    assert!(supported_without_init
+        .support(a.clone())
+        .unwrap()
+        .is_empty());
+    // Restoring with A in supported_amendments must also skip wrong slot 8.
+    let (restored_supported, due) = restore(1, &before_init, std::slice::from_ref(&a));
+    assert!(due.is_empty());
+    assert_eq!(restored_supported.amendment(digest), Some(&a));
+
     assert!(n
-        .receive(&frame(0, 7, MessageBody::Init(a)))
+        .receive(&frame(0, 7, MessageBody::Init(a.clone())))
         .unwrap()
         .is_empty());
     assert_eq!(n.requested_slots(digest), None);
     let before = n.stored_messages().to_vec();
     for ready in [false, true] {
         assert_eq!(
-            n.receive(&vote(3, Ballot { slot: 8, ..b }, ready)),
+            n.receive(&vote(4, Ballot { slot: 8, ..b }, ready)),
             Err(Error::WrongSlot)
         );
     }
     assert_eq!(n.stored_messages(), before);
     assert_eq!(n.requested_slots(digest), None);
 
-    // A peer could have sent a stale vote before we learned the text.
-    // Its presence cannot prevent the valid ballot from resuming.
+    // A peer could have sent stale wrong-slot votes before we learned the text.
+    // Their presence cannot leak into slot 8 or prevent slot 7 from resuming.
     let mut reversed = before;
     reversed.reverse();
     let (mut recovered, due) = restore(1, &reversed, &[]);
     assert!(due.is_empty());
     assert_eq!(recovered.requested_slots(digest), None);
     assert_eq!(recovered.stored_messages(), reversed);
-    assert_eq!(codes(&recovered.support(change(101)).unwrap()), [2]);
+    let echoed = recovered.support(a).unwrap();
+    assert_eq!(codes(&echoed), [2]);
+    assert_eq!(read(1, &echoed[0].frame).slot, 7);
     assert_eq!(
-        recovered.receive(&vote(3, Ballot { slot: 9, ..b }, true)),
+        recovered.receive(&vote(4, Ballot { slot: 9, ..b }, true)),
         Err(Error::WrongSlot)
     );
 }
@@ -1963,13 +2044,14 @@ fn cob_6_recovery_authenticates_even_duplicates_and_refuses_non_broadcasts() {
                 Err(Error::Signature(_))
             ));
             let (restored, due) = recover(&[bytes.clone(), bytes.clone()]).unwrap();
-            assert!(due.is_empty());
+            let expects_request = sender != 0 && read(sender, &bytes).body.type_code() != 1;
+            assert_eq!(codes(&due), if expects_request { vec![22] } else { vec![] });
             let resigned = read(sender, &bytes)
                 .encode(Some(&six().keys[sender]))
                 .unwrap();
             assert_ne!(resigned, bytes);
             let (deduped, due) = recover(&[bytes.clone(), resigned]).unwrap();
-            assert!(due.is_empty());
+            assert_eq!(codes(&due), if expects_request { vec![22] } else { vec![] });
             assert_eq!(deduped.stored_messages(), restored.stored_messages());
             assert_eq!(restored.stored_messages(), &[bytes]);
         }
@@ -1983,6 +2065,37 @@ fn cob_6_recovery_authenticates_even_duplicates_and_refuses_non_broadcasts() {
             ));
         }
     }
+    // Stored AMENDMENT is accepted alongside a referencing broadcast in either
+    // order, authenticates duplicates, and rejects own or wrong-slot copies.
+    let echo = vote(1, b, false);
+    let fetched = frame(1, 0, MessageBody::Amendment(a.clone()));
+    let fetched_resigned = frame(1, 0, MessageBody::Amendment(a.clone()));
+    let mut fetched_bad = fetched.clone();
+    *fetched_bad.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        recover(&[echo.clone(), fetched.clone(), fetched_bad]),
+        Err(Error::Signature(_))
+    ));
+    assert!(matches!(
+        recover(&[echo.clone(), frame(0, 0, MessageBody::Amendment(a.clone()))]),
+        Err(Error::InconsistentLog)
+    ));
+    assert!(matches!(
+        recover(&[vote(1, Ballot { slot: 8, ..b }, false), fetched.clone()]),
+        Err(Error::InconsistentLog)
+    ));
+    for frames in [
+        vec![echo.clone(), fetched.clone()],
+        vec![fetched.clone(), echo.clone()],
+    ] {
+        let (restored, due) = recover(&frames).unwrap();
+        assert!(due.is_empty());
+        assert_eq!(restored.amendment(b.amendment_digest), Some(&a));
+        assert_eq!(restored.stored_messages(), frames);
+    }
+    let (deduped, due) = recover(&[echo.clone(), fetched.clone(), fetched_resigned]).unwrap();
+    assert!(due.is_empty());
+    assert_eq!(deduped.stored_messages(), &[echo, fetched]);
     let init = frame(0, 7, MessageBody::Init(a));
     let wrong_slot = vote(0, Ballot { slot: 8, ..b }, false);
     for frames in [[init.clone(), wrong_slot.clone()], [wrong_slot, init]] {
@@ -2009,4 +2122,295 @@ fn cob_6_recovery_authenticates_even_duplicates_and_refuses_non_broadcasts() {
     assert!(restored.propose(change(90)).unwrap().is_empty());
     assert!(restored.support(change(90)).unwrap().is_empty());
     assert_eq!(restored.stored_messages(), &[own]);
+}
+
+#[test]
+fn cob_6_asymmetric_listener_fetches_amendment_and_preserves_it_across_restart() {
+    let ids = &six().ids;
+    let quorum = subset(&ids[1..5], 1, 3);
+    let views: Vec<_> = (0..5).map(|i| view(ids[i], vec![quorum.clone()])).collect();
+    // 0 listens to 1..=4, while none of 1..=4 trust 0.
+    for v in &views[1..5] {
+        assert!(!v.trusts(ids[0]));
+    }
+    let mut nodes: Vec<_> = (0..5)
+        .map(|i| {
+            BroadcastEngine::new(
+                views[i].clone(),
+                &six().keys[i],
+                &six().public[..5],
+                &fixture_key,
+            )
+            .unwrap()
+        })
+        .collect();
+
+    let a = change(144);
+    let b = ballot(1, &a);
+    let digest = b.amendment_digest;
+    for node in &mut nodes[1..5] {
+        node.support(a.clone()).unwrap();
+    }
+    let proposal = nodes[1].propose(a.clone()).unwrap();
+    assert_eq!(codes(&proposal), [1, 2]);
+    let mut votes_for_zero = vec![proposal[1].frame.clone()];
+    for node in &mut nodes[2..5] {
+        let out = node.receive(&proposal[0].frame).unwrap();
+        assert_eq!(codes(&out), [2]);
+        votes_for_zero.push(out[0].frame.clone());
+    }
+    let mut readies_for_zero = Vec::new();
+    for (i, node) in nodes.iter_mut().enumerate().skip(1) {
+        for v in &votes_for_zero {
+            for out in node.receive(v).unwrap() {
+                assert_eq!(read(i, &out.frame).body.type_code(), 3);
+                readies_for_zero.push(out.frame);
+            }
+        }
+    }
+    assert_eq!(readies_for_zero.len(), 4);
+
+    // 0 receives ECHO and READY from 1..=4 (no INIT) and crashes before any
+    // GET-AMENDMENT is answered.
+    for bytes in votes_for_zero.iter().chain(&readies_for_zero) {
+        let out = nodes[0].receive(bytes).unwrap();
+        assert!(out
+            .iter()
+            .any(|o| read(0, &o.frame).body == MessageBody::GetAmendment(digest)));
+    }
+    assert!(nodes[0].accepted(b));
+    assert!(nodes[0].amendment(digest).is_none());
+
+    // Restarting 0 re-requests the missing text from every peer that named it.
+    let (mut zero, due) = BroadcastEngine::from_stored_messages(
+        views[0].clone(),
+        &six().keys[0],
+        &six().public[..5],
+        nodes[0].stored_messages(),
+        &[],
+        &fixture_key,
+    )
+    .unwrap();
+    assert_eq!(codes(&due), [22, 22, 22, 22]);
+    let targets: BTreeSet<_> = due.iter().filter_map(|o| o.recipient).collect();
+    assert_eq!(targets, ids[1..5].iter().copied().collect());
+    assert!(zero.amendment(digest).is_none());
+
+    // Validator 1 does not trust 0, yet answers 0's signed GET-AMENDMENT
+    // without mutating its own state or stored messages.
+    let before_v1 = nodes[1].stored_messages().to_vec();
+    let req_to_1 = due
+        .iter()
+        .find(|o| o.recipient == Some(ids[1]))
+        .expect("request to validator 1");
+    let answer = nodes[1].receive(&req_to_1.frame).unwrap();
+    assert_eq!(codes(&answer), [23]);
+    assert_eq!(answer[0].recipient, Some(ids[0]));
+    assert_eq!(nodes[1].stored_messages(), before_v1);
+
+    // 0 stores the signed AMENDMENT and retains the text across another restart
+    // with frames in reverse order and empty supported_amendments.
+    assert!(zero.receive(&answer[0].frame).unwrap().is_empty());
+    assert_eq!(zero.amendment(digest), Some(&a));
+    let mut reversed = zero.stored_messages().to_vec();
+    reversed.reverse();
+    let (restored, due) = BroadcastEngine::from_stored_messages(
+        views[0].clone(),
+        &six().keys[0],
+        &six().public[..5],
+        &reversed,
+        &[],
+        &fixture_key,
+    )
+    .unwrap();
+    assert!(due.is_empty());
+    assert!(restored.accepted(b));
+    assert_eq!(restored.amendment(digest), Some(&a));
+    assert_eq!(restored.stored_messages(), reversed);
+}
+
+#[test]
+fn cob_3_fault_threshold_uses_min_of_t_and_n_minus_q() {
+    // Case 1: (n=6, t=1, q=6) has n - q = 0 < t = 1, so even 1 liar breaks
+    // health (min(t, n - q) = 0).
+    let six_ids: Vec<_> = (0..6).map(id).collect();
+    let strict_q = subset(&six_ids, 1, 6);
+    let views: Vec<_> = six_ids
+        .iter()
+        .map(|&v| view(v, vec![strict_q.clone()]))
+        .collect();
+    let working: Validators = six_ids[1..].iter().copied().collect();
+    let graph = TrustGraph::new(views, [six_ids[0]].into(), working).unwrap();
+    assert!(graph.healthy_validators().is_empty());
+    assert!(graph.unblocked_validators().is_empty());
+
+    // Case 2: (n=7, t=1, q=5) has t = 1 < n - q = 2, so 2 liars break health
+    // (min(t, n - q) = 1), whereas 1 liar stays healthy and unblocked.
+    let seven_ids: Vec<_> = (0..7).map(id).collect();
+    let loose_q = subset(&seven_ids, 1, 5);
+    let views: Vec<_> = seven_ids
+        .iter()
+        .map(|&v| view(v, vec![loose_q.clone()]))
+        .collect();
+    let working_one_liar: Validators = seven_ids[1..].iter().copied().collect();
+    let one_liar = TrustGraph::new(
+        views.clone(),
+        [seven_ids[0]].into(),
+        working_one_liar.clone(),
+    )
+    .unwrap();
+    assert_eq!(one_liar.healthy_validators(), working_one_liar);
+    assert_eq!(one_liar.unblocked_validators(), working_one_liar);
+
+    let working_two_liars: Validators = seven_ids[2..].iter().copied().collect();
+    let two_liars = TrustGraph::new(
+        views,
+        [seven_ids[0], seven_ids[1]].into(),
+        working_two_liars,
+    )
+    .unwrap();
+    assert!(two_liars.healthy_validators().is_empty());
+    assert!(two_liars.unblocked_validators().is_empty());
+}
+
+#[test]
+fn cob_6_wrong_chain_local_and_recovery_inputs_are_rejected_without_mutation() {
+    let other_chain = Chain::new("postfiat-other-chain", [0x70; 48], 0x01020304).unwrap();
+    let mut wrong = change(200);
+    wrong.chain = other_chain.clone();
+    let wrong_digest = wrong.digest().unwrap();
+
+    let mut n = node(0);
+    assert_eq!(n.propose(wrong.clone()), Err(Error::WrongChain));
+    assert_eq!(n.support(wrong.clone()), Err(Error::WrongChain));
+    assert!(n.stored_messages().is_empty());
+    assert!(n.amendment(wrong_digest).is_none());
+
+    assert_eq!(
+        BroadcastEngine::from_stored_messages(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            &[],
+            std::slice::from_ref(&wrong),
+            &fixture_key,
+        )
+        .err(),
+        Some(Error::WrongChain)
+    );
+
+    let wrong_frame = Message {
+        chain: other_chain,
+        sender: six().ids[1],
+        slot: 7,
+        body: MessageBody::Init(wrong),
+    }
+    .encode(Some(&six().keys[1]))
+    .unwrap();
+    assert_eq!(
+        BroadcastEngine::from_stored_messages(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            &[wrong_frame],
+            &[],
+            &fixture_key,
+        )
+        .err(),
+        Some(Error::WrongChain)
+    );
+}
+
+#[test]
+fn cob_3_trust_graph_engine_key_preconditions_and_coin_key_flags() {
+    let s = subset(&[id(0)], 0, 1);
+    let v0 = view(id(0), vec![s.clone()]);
+    let v1 = view(id(1), vec![subset(&[id(0), id(1)], 0, 2)]);
+    let empty: Vec<TrustView> = vec![];
+    assert_eq!(
+        TrustGraph::new(empty, Validators::new(), Validators::new()).err(),
+        Some(Error::InvalidView)
+    );
+    // Duplicate owner.
+    assert_eq!(
+        TrustGraph::new([v0.clone(), v0.clone()], Validators::new(), [id(0)].into()).err(),
+        Some(Error::InvalidView)
+    );
+    // Overlapping liars and working.
+    assert_eq!(
+        TrustGraph::new([v0.clone()], [id(0)].into(), [id(0)].into()).err(),
+        Some(Error::InvalidView)
+    );
+    // Unknown liar or working member.
+    assert_eq!(
+        TrustGraph::new([v0.clone()], [id(9)].into(), [id(0)].into()).err(),
+        Some(Error::InvalidView)
+    );
+    assert_eq!(
+        TrustGraph::new([v0.clone()], Validators::new(), [id(0), id(9)].into()).err(),
+        Some(Error::InvalidView)
+    );
+    // Mismatched chain between views.
+    let mut wrong_chain_v1 = v1.clone();
+    wrong_chain_v1.chain = Chain::new("other", [0x70; 48], 0x01020304).unwrap();
+    assert_eq!(
+        TrustGraph::new(
+            [v0.clone(), wrong_chain_v1],
+            Validators::new(),
+            [id(0)].into()
+        )
+        .err(),
+        Some(Error::InvalidView)
+    );
+    // Dangling trusted member (id(1) has no view).
+    let dangling = view(id(0), vec![subset(&[id(0), id(1)], 0, 2)]);
+    assert_eq!(
+        TrustGraph::new([dangling], Validators::new(), [id(0)].into()).err(),
+        Some(Error::InvalidView)
+    );
+
+    // EssentialSubset::new rejects > MAX_MEMBERS directly.
+    let too_many: Vec<_> = (0..1001u16)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..2].copy_from_slice(&i.to_be_bytes());
+            ValidatorId(raw)
+        })
+        .collect();
+    assert_eq!(
+        EssentialSubset::new(too_many, 0, 1),
+        Err(Error::InvalidSubset)
+    );
+
+    // CoinKey::new rejects missing compression bit (0x80) and set infinity bit (0x40).
+    for first_byte in [0x00u8, 0x13, 0x40, 0x7f, 0xc0, 0xd3, 0xe0, 0xff] {
+        let mut raw = generator();
+        raw[0] = first_byte;
+        assert_eq!(CoinKey::new(raw, &|_| true), Err(Error::InvalidKey));
+    }
+
+    // BroadcastEngine::new rejects wrong owner, wrong scheme, and wrong secret length.
+    assert_eq!(
+        BroadcastEngine::new(uniform(0), &six().keys[1], &six().public, &fixture_key).err(),
+        Some(Error::WrongSigner)
+    );
+    let bad_scheme = SignatureKeyPair {
+        scheme: postfiat_crypto_provider::SignatureScheme::MlDsa65,
+        public_key: six().keys[0].public_key.clone(),
+        private_key: six().keys[0].private_key.clone(),
+    };
+    assert_eq!(
+        BroadcastEngine::new(uniform(0), &bad_scheme, &six().public, &fixture_key).err(),
+        Some(Error::WrongSigner)
+    );
+    let mut bad_priv = SignatureKeyPair {
+        scheme: MlDsa87,
+        public_key: six().keys[0].public_key.clone(),
+        private_key: six().keys[0].private_key.clone(),
+    };
+    bad_priv.private_key.pop();
+    assert_eq!(
+        BroadcastEngine::new(uniform(0), &bad_priv, &six().public, &fixture_key).err(),
+        Some(Error::InvalidKey)
+    );
 }
