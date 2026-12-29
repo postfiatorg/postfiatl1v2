@@ -1302,7 +1302,7 @@ impl<'a> SlotsEngine<'a> {
             }
         }
         for &k in &stored.slots_with_valid_value {
-            if k == 0 || !store.own_accept_slots.contains(&k) {
+            if k == 0 {
                 return Err(Error::InconsistentLog);
             }
             engine.slot(k).has_valid_value = true;
@@ -1351,7 +1351,7 @@ impl<'a> SlotsEngine<'a> {
             out.extend(sends);
         }
         for &(k, d) in &stored.pending {
-            if k == 0 || engine.slot_has_valid_value(k) || !store.own_readies.contains(&(k, d)) {
+            if k == 0 || engine.slot_has_valid_value(k) {
                 return Err(Error::InconsistentLog);
             }
             engine.state.pending.insert((k, d));
@@ -1469,9 +1469,6 @@ impl<'a> SlotsEngine<'a> {
                     return Ok(false);
                 }
                 votes.push((action, ()));
-                if own && matches!(msg.body, Ready { .. }) {
-                    store.own_readies.insert((k, b.amendment_digest));
-                }
                 if let Init(a) = msg.body {
                     self.state.texts.insert(b.amendment_digest, Arc::new(a));
                 }
@@ -1502,9 +1499,6 @@ impl<'a> SlotsEngine<'a> {
                     amendment_digest: *amendment_digest,
                     time: *time,
                 };
-                if own {
-                    store.own_accept_slots.insert(k);
-                }
                 store.stamps.insert((k, v));
                 Ok(self.slot(k).accepts.entry(v).or_default().insert(sender))
             }
@@ -1529,8 +1523,6 @@ struct StoredVotes {
     stamps: BTreeSet<(u64, Value)>,
     peers: BTreeMap<Digest, Validators>,
     fetched: BTreeMap<Digest, Amendment>,
-    own_readies: BTreeSet<Pair>,
-    own_accept_slots: BTreeSet<u64>,
 }
 
 // COB-6 (4) applies across families. A digest can be named for several

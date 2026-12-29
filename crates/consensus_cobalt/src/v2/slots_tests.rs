@@ -2293,20 +2293,75 @@ fn cob_5_recovery_rejects_self_contradictory_local_state() {
         restore(0, &reappearing),
         Err(Error::InconsistentLog)
     ));
+}
 
-    // 4. pending without own READY on disk.
-    let mut unbacked_pending = node(0, uniform(0)).stored_state();
-    unbacked_pending.pending.insert((1, da));
-    assert!(matches!(
-        restore(0, &unbacked_pending),
-        Err(Error::InconsistentLog)
-    ));
+#[test]
+fn cob_19_pruned_proof_without_own_accept_recovers_cleanly() {
+    let ids = &six().ids;
+    // Observer Validator 4 whose trust view excludes itself.
+    let observer_view = TrustView::new(
+        chain(),
+        ids[4],
+        1,
+        1,
+        vec![
+            subset(&[ids[0], ids[1], ids[2], ids[3]], 1, 3),
+            subset(&[ids[0], ids[1], ids[2], ids[5]], 1, 3),
+        ],
+    )
+    .unwrap();
+    let mut n = node(4, observer_view);
+    let a = fee(1, START, 1);
+    let va = val(&a, STEP);
+    n.receive(&frame(0, 1, Init(a.clone()))).unwrap();
+    for i in [0, 1, 2, 3, 5] {
+        for body in [
+            accept(va),
+            finish(true),
+            ValueFinish {
+                round: 0,
+                value: va,
+            },
+        ] {
+            n.receive(&frame(i, 1, body)).unwrap();
+        }
+    }
+    assert_eq!(n.ratified().get(&1), Some(&va));
+    assert_eq!(n.slot_state().applied_through, 1);
+    n.mark_block_final(STEP, [(1, va)]).unwrap();
 
-    // 5. slots_with_valid_value without own ACCEPT on disk.
-    let mut unbacked_valid = node(0, uniform(0)).stored_state();
-    unbacked_valid.slots_with_valid_value.insert(1);
-    assert!(matches!(
-        restore(0, &unbacked_valid),
-        Err(Error::InconsistentLog)
-    ));
+    // Prune stored_frames under COB-19 (2) & (4) to ONLY the peers' proof frames + Init(A),
+    // dropping Validator 4's own ACCEPT / FINISH frames.
+    let mut pruned = n.stored_state();
+    assert!(pruned.slots_with_valid_value.contains(&1));
+    pruned
+        .stored_frames
+        .retain(|raw| parse(raw).unwrap().sender != ids[4]);
+    let (recovered, _) = restore(4, &pruned).unwrap();
+    assert_eq!(recovered.ratified().get(&1), Some(&va));
+    assert_eq!(recovered.slot_state().applied_through, 1);
+    assert!(recovered.stored_state().slots_with_valid_value.contains(&1));
+}
+
+#[test]
+fn cob_19_pruned_ready_on_final_listed_slot_recovers_cleanly() {
+    let a = fee(1, START, 1);
+    let da = a.digest().unwrap();
+    let va = val(&a, STEP);
+
+    let mut n = node(0, uniform(0));
+    ready_quorum(&mut n, &a);
+    assert_eq!(n.pending(), &BTreeSet::from([(1, da)]));
+
+    // Final block lists slot 1 before local ratification; COB-19 (4) prunes non-proof
+    // INIT / ECHO / READY frames (including our own READY) while slot 1 is still in P.
+    n.mark_block_final(STEP, [(1, va)]).unwrap();
+    let mut pruned = n.stored_state();
+    assert_eq!(pruned.pending, BTreeSet::from([(1, da)]));
+    pruned.stored_frames.retain(|raw| {
+        let msg = parse(raw).unwrap();
+        !(msg.slot == 1 && matches!(msg.body, Init(_) | Echo { .. } | Ready { .. }))
+    });
+    let (recovered, _) = restore(0, &pruned).unwrap();
+    assert_eq!(recovered.pending(), &BTreeSet::from([(1, da)]));
 }
