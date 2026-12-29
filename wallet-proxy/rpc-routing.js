@@ -1180,11 +1180,11 @@ wss } = runtime;
         return JSON.stringify([status.block_height, status.block_tip_hash, status.state_root]);
     }
 
-    async function collectFleetStatuses(fleet, options = {}) {
+    function requestFleetStatuses(fleet, options) {
         const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
             ? options.timeoutMs
             : 8000;
-        const requests = fleet.map(async (endpoint) => {
+        return fleet.map(async (endpoint) => {
             const response = await rpcTcpRequest(endpoint.host, endpoint.port, {
                 version: 'postfiat-local-rpc-v1',
                 id: `proxy-status-${endpoint.validatorId}`,
@@ -1196,6 +1196,9 @@ wss } = runtime;
             }
             return { endpoint, status: response.result };
         });
+    }
+
+    async function collectFleetStatuses(fleet, options = {}, requests = requestFleetStatuses(fleet, options)) {
         if (options.heightQuorum) {
             const seen = new Set();
             const valid = requests.map(async request => {
@@ -1262,19 +1265,23 @@ wss } = runtime;
         }
         if (!options.forceRefresh && state.statuses && FASTPAY_FLEET_STATUS_CACHE_MS > 0
             && Date.now() - state.cachedAt <= FASTPAY_FLEET_STATUS_CACHE_MS) {
-            return state.statuses;
+            return options.quorumCommittee ? { statuses: state.statuses } : state.statuses;
         }
         if (!state.pending) {
-            state.pending = collectFleetStatuses(fleet, {
-                channel: options.channel || 'status',
-                timeoutMs: options.timeoutMs,
-            })
+            // Share the reads, but only cache the full round, including late replies.
+            state.requests = requestFleetStatuses(fleet, options);
+            state.pending = collectFleetStatuses(fleet, {}, state.requests)
                 .then(statuses => {
                     state.cachedAt = Date.now();
                     state.statuses = statuses;
                     return statuses;
                 })
-                .finally(() => { state.pending = null; });
+                .finally(() => { state.pending = null; state.requests = null; });
+        }
+        if (options.quorumCommittee) {
+            const requests = state.requests;
+            const committee = await options.quorumCommittee;
+            return collectFleetStatuses(fleet, { committee, heightQuorum: committee.quorum }, requests);
         }
         return state.pending;
     }
@@ -2040,7 +2047,8 @@ wss } = runtime;
             convergingRoutes.set(fleet, pending);
         }
         const key = JSON.stringify([options.committeeEpoch, options.requiredCount,
-            options.timeoutMs, options.retryMs, options.channel, options.freshHeight, options.forceHeightRefresh]);
+            options.timeoutMs, options.retryMs, options.channel, options.freshHeight, options.forceHeightRefresh,
+            options.returnAtQuorum]);
         if (!pending.has(key)) {
             pending.set(key, pollFastpayConvergence(fleet, options).finally(() => pending.delete(key)));
         }
@@ -2074,6 +2082,10 @@ wss } = runtime;
                         explicitRequiredCount ? fleetFallbackCommittee(fleet) : committee,
                         explicitRequiredCount ?? committee.quorum,
                         { ...refresh, forceRefresh: refresh.forceRefresh || options.forceHeightRefresh }));
+                } else if (options.returnAtQuorum && !options.collectStatuses && !explicitRequiredCount) {
+                    [committee, { statuses, candidates }] = await Promise.all([
+                        lookup, collectFastpayFleetStatuses(fleet, { ...refresh, quorumCommittee: lookup }),
+                    ]);
                 } else {
                     [committee, statuses] = await Promise.all([
                         lookup,
@@ -2098,6 +2110,7 @@ wss } = runtime;
                     return {
                         majority,
                         delivery,
+                        deliveryById: candidates && new Map(fleet.map((e, i) => [e.validatorId, delivery[i]])),
                         committee,
                         committee_converged_count: committeeConvergedCount,
                         quorum,
@@ -2137,11 +2150,12 @@ wss } = runtime;
         if (committeeEpoch !== null && (!Number.isSafeInteger(committeeEpoch) || committeeEpoch <= 0)) {
             throw new Error('FastPay committee epoch must be a positive integer');
         }
-        const { majority, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
+        const { majority, deliveryById, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
             RPC_FLEET,
-            { committeeEpoch },
+            { committeeEpoch, returnAtQuorum: true },
         );
-        const entry = majority.find((candidate) => candidate.endpoint.validatorId === validatorId);
+        const entry = majority.find((candidate) => candidate.endpoint.validatorId === validatorId)
+            || await deliveryById?.get(validatorId);
         if (!entry) {
             throw new Error(`FastPay vote validator ${validatorId} is not in the converged majority`);
         }
@@ -3590,6 +3604,7 @@ wss } = runtime;
             ? await resolveFastpayCommittee(RPC_FLEET, { forceRefresh: Boolean(useActive) }) : null;
         const route = await waitForFastpayConvergedGroup(RPC_FLEET, {
             committeeEpoch, committee: useActive ? active : roster, freshHeight: Boolean(window || requestedEarly),
+            returnAtQuorum: true,
             forceHeightRefresh: Boolean(window && (recovering || replayedTerminal)),
         });
         const { delivery, attempts, wait_ms } = route;
