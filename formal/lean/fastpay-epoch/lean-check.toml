@@ -3,7 +3,7 @@ allow = []
 executables = []
 
 [sources]
-"docs/specs/fastpay-v2.md" = "9614dbc3ae12b90e4f41a13b74b15697ff32415a14e01a2c2243f4d230a19f2c"
+"docs/specs/fastpay-v2.md" = "cbc5a10d8601d4696eadb1040b48cfdbf02ccb953c2c527c216c5cd581f91b88"
 
 [theorems]
 "FastPayEpoch.Blocks.Steps.enter" = "e40f5dcd8793183b1ea43b58ec880d77fae63a0c24d8a53d89523cc521fb6627"
