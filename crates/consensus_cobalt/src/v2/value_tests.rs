@@ -1795,11 +1795,7 @@ fn cob_5_recovery_stops_binary_relays_at_the_deciding_round() {
         }
         let (run, due) = ValueRun::from_stored_messages(uniform(0), &mail, &[a], &[], &[]).unwrap();
         assert_eq!(run.result(), Some((a, 0)));
-        if votes == 5 {
-            assert!(due.is_empty());
-        } else {
-            assert_eq!(due, [answer(0, true)]);
-        }
+        assert_eq!(due, [answer(0, true), ValueFinish { round: 0, value: a }]);
         assert_eq!(run.question(1).unwrap().finish(six().ids[0]), None);
     }
 }
@@ -2356,4 +2352,58 @@ fn cob_5_recovery_follows_newly_confirmed_inits_across_decided_rounds() {
     assert!(due.is_empty());
     assert!(again.receive(&incoming).unwrap().is_empty());
     assert_eq!(again.run(SLOT), restored.run(SLOT));
+}
+
+#[test]
+fn review_proof() {
+    let a = val(0);
+    let mut proof = Vec::new();
+    for i in 1..=5 {
+        proof.push(frame(i, SLOT, answer(0, true)));
+        proof.push(frame(i, SLOT, ValueFinish { round: 0, value: a }));
+    }
+    let valid = BTreeMap::from([(SLOT, BTreeSet::from([a]))]);
+    let recover = |frames: &[Vec<u8>]| {
+        ValueEngine::from_stored_messages(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            frames,
+            &valid,
+            &[],
+            &[],
+        )
+        .unwrap()
+    };
+    let (engine, due) = recover(&proof);
+    assert_eq!(engine.result(SLOT), Some((a, 0)));
+    assert_eq!(codes(&due), [12, 8]);
+    assert!(recover(engine.stored_messages()).1.is_empty());
+}
+
+#[test]
+fn recovery_relays_missing_earlier_no_before_deciding_yes_and_value() {
+    let a = val(0);
+    let mut proof = Vec::new();
+    for &id in &six().ids[1..] {
+        for body in [
+            answer(0, false),
+            answer(1, true),
+            ValueFinish { round: 1, value: a },
+            answer(2, false),
+        ] {
+            proof.push((id, body));
+        }
+    }
+    let (run, due) = ValueRun::from_stored_messages(uniform(0), &proof, &[a], &[], &[]).unwrap();
+    assert_eq!(run.result(), Some((a, 1)));
+    assert_eq!(
+        due,
+        [
+            answer(0, false),
+            answer(1, true),
+            ValueFinish { round: 1, value: a }
+        ]
+    );
+    assert_eq!(run.question(2).unwrap().finish(six().ids[0]), None);
 }

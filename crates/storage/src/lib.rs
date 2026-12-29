@@ -30,6 +30,7 @@ use postfiat_types::{
 use serde::{Deserialize, Serialize};
 
 pub mod backend_mode;
+pub mod cobalt_v2_store;
 #[cfg(feature = "ledger-engine")]
 mod engine_anchor;
 pub mod fastswap_store;

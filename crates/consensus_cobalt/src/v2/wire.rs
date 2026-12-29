@@ -150,6 +150,12 @@ fn write_name(out: &mut Vec<u8>, name: &str) -> Result<(), Error> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ValidatorId(pub [u8; 32]);
 
+impl From<ValidatorId> for [u8; 32] {
+    fn from(id: ValidatorId) -> Self {
+        id.0
+    }
+}
+
 impl ValidatorId {
     pub fn from_public_key(key: &[u8]) -> Result<Self, Error> {
         signature::validate_public_key(MlDsa87, key)?;
@@ -257,6 +263,12 @@ pub struct Chain {
     chain_id: String,
     pub genesis_hash: [u8; 48],
     pub protocol_version: u32,
+}
+
+impl From<Chain> for Vec<u8> {
+    fn from(chain: Chain) -> Self {
+        chain.encode()
+    }
 }
 
 impl Chain {
@@ -394,7 +406,8 @@ impl TrustView {
         first_slot: u64,
         subsets: Vec<EssentialSubset>,
     ) -> Result<Self, Error> {
-        if subsets.is_empty()
+        if first_slot == 0
+            || subsets.is_empty()
             || subsets.iter().map(|s| s.members.len()).sum::<usize>() > MAX_MEMBERS
         {
             return Err(Error::InvalidView);
@@ -652,6 +665,126 @@ impl Amendment {
     }
 }
 
+/// Type 25 echoes the exact request, including its type byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DontHaveRequest {
+    GetView(ValidatorId),
+    GetAmendment(Digest),
+    GetMessages {
+        first_slot: u64,
+        first_time: u64,
+        senders: Vec<ValidatorId>,
+        start: u8,
+        mark: Digest,
+    },
+    GetKey(ValidatorId),
+}
+
+// The same cursor is used in a request and its DONT-HAVE echo.
+fn check_cursor(
+    slot: u64,
+    time: u64,
+    ids: &[ValidatorId],
+    start: u8,
+    mark: Digest,
+) -> Result<(), Error> {
+    if slot == 0 {
+        return Err(Error::WrongSlot);
+    }
+    if !time.is_multiple_of(super::slots::CHECK_INTERVAL_MS) {
+        return Err(Error::InvalidTime);
+    }
+    if ids.len() > usize::from(u16::MAX) {
+        return Err(Error::Length);
+    }
+    if !ids.windows(2).all(|w| w[0] < w[1]) || start > 2 || (start == 0 && mark != Digest([0; 48]))
+    {
+        return Err(Error::InvalidValueSet);
+    }
+    Ok(())
+}
+
+fn write_cursor(
+    out: &mut Vec<u8>,
+    slot: u64,
+    time: u64,
+    ids: &[ValidatorId],
+    start: u8,
+    mark: Digest,
+) -> Result<(), Error> {
+    check_cursor(slot, time, ids, start, mark)?;
+    out.extend_from_slice(&slot.to_be_bytes());
+    out.extend_from_slice(&time.to_be_bytes());
+    out.extend_from_slice(&(ids.len() as u16).to_be_bytes());
+    for id in ids {
+        out.extend_from_slice(&id.0);
+    }
+    out.push(start);
+    out.extend_from_slice(&mark.0);
+    Ok(())
+}
+
+impl DontHaveRequest {
+    fn read(kind: u8, r: &mut Reader<'_>) -> Result<Self, Error> {
+        Ok(match kind {
+            20 => Self::GetView(ValidatorId(r.array()?)),
+            22 => Self::GetAmendment(Digest(r.array()?)),
+            24 => {
+                let first_slot = r.u64()?;
+                let first_time = r.u64()?;
+                let count = usize::from(r.u16()?);
+                if count * 32 + 49 > r.0.len() {
+                    return Err(Error::Length);
+                }
+                let mut senders = Vec::with_capacity(count);
+                for _ in 0..count {
+                    senders.push(ValidatorId(r.array()?));
+                }
+                let start = r.byte()?;
+                let mark = Digest(r.array()?);
+                check_cursor(first_slot, first_time, &senders, start, mark)?;
+                Self::GetMessages {
+                    first_slot,
+                    first_time,
+                    senders,
+                    start,
+                    mark,
+                }
+            }
+            26 => Self::GetKey(ValidatorId(r.array()?)),
+            _ => return Err(Error::UnsupportedType(kind)),
+        })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        match self {
+            Self::GetView(id) => {
+                out.push(20);
+                out.extend_from_slice(&id.0);
+            }
+            Self::GetAmendment(d) => {
+                out.push(22);
+                out.extend_from_slice(&d.0);
+            }
+            Self::GetMessages {
+                first_slot,
+                first_time,
+                senders,
+                start,
+                mark,
+            } => {
+                out.push(24);
+                write_cursor(out, *first_slot, *first_time, senders, *start, *mark)?;
+            }
+            Self::GetKey(id) => {
+                out.push(26);
+                out.extend_from_slice(&id.0);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageBody {
     /// The sender is the proposer. There is no second ID in an INIT.
@@ -708,8 +841,37 @@ pub enum MessageBody {
         round: u32,
         set: BitSet,
     },
+    Share {
+        tag: Digest,
+        key: CoinKey,
+        subset: Digest,
+        place: u16,
+        share: [u8; 48],
+    },
+    Coin {
+        tag: Digest,
+        key: CoinKey,
+        signature: [u8; 48],
+    },
+    Portion {
+        request_digest: Digest,
+        count: u32,
+        more: u8,
+    },
+    GetView(ValidatorId),
+    View(SignedTrustView),
     GetAmendment(Digest),
     Amendment(Amendment),
+    GetMessages {
+        first_slot: u64,
+        first_time: u64,
+        senders: Vec<ValidatorId>,
+        start: u8,
+        mark: Digest,
+    },
+    DontHave(DontHaveRequest),
+    GetKey(ValidatorId),
+    Key(Box<PublicKey>),
 }
 
 impl MessageBody {
@@ -728,8 +890,17 @@ impl MessageBody {
             Self::BinaryAux { .. } => 11,
             Self::BinaryFinish { .. } => 12,
             Self::BinaryConf { .. } => 13,
+            Self::Share { .. } => 15,
+            Self::Coin { .. } => 16,
+            Self::Portion { .. } => 31,
+            Self::GetView(_) => 20,
+            Self::View(_) => 21,
             Self::GetAmendment(_) => 22,
             Self::Amendment(_) => 23,
+            Self::GetMessages { .. } => 24,
+            Self::DontHave(_) => 25,
+            Self::GetKey(_) => 26,
+            Self::Key(_) => 27,
         }
     }
 }
@@ -773,7 +944,10 @@ impl Message {
             {
                 Err(Error::InvalidRound)
             }
-            Init(_)
+            Share { place: 0, .. } => Err(Error::InvalidValueSet),
+            Share { .. }
+            | Coin { .. }
+            | Init(_)
             | Echo { .. }
             | Ready { .. }
             | Accept { .. }
@@ -788,7 +962,23 @@ impl Message {
             {
                 Ok(())
             }
-            GetAmendment(_) | Amendment(_) if self.slot == 0 => Ok(()),
+            View(v) if v.view().chain != self.chain => Err(Error::WrongChain),
+            Key(pk) if self.slot == 0 => Ok(signature::validate_public_key(MlDsa87, pk.as_ref())?),
+            Portion { count, more, .. } if *more > 1 || (*count == 0 && *more == 1) => {
+                Err(Error::InvalidValueSet)
+            }
+            Portion { .. }
+            | GetView(_)
+            | View(_)
+            | GetAmendment(_)
+            | Amendment(_)
+            | GetMessages { .. }
+            | DontHave(_)
+            | GetKey(_)
+                if self.slot == 0 =>
+            {
+                Ok(())
+            }
             _ => Err(Error::WrongSlot),
         }
     }
@@ -868,7 +1058,49 @@ impl Message {
                 out.extend_from_slice(&round.to_be_bytes());
                 out.push(*set as u8);
             }
+            MessageBody::Share {
+                tag,
+                key,
+                subset,
+                place,
+                share,
+            } => {
+                out.extend(tag.0);
+                out.extend(key.as_bytes());
+                out.extend(subset.0);
+                out.extend(place.to_be_bytes());
+                out.extend(share);
+            }
+            MessageBody::Coin {
+                tag,
+                key,
+                signature,
+            } => {
+                out.extend(tag.0);
+                out.extend(key.as_bytes());
+                out.extend(signature);
+            }
+            MessageBody::Portion {
+                request_digest,
+                count,
+                more,
+            } => {
+                out.extend(request_digest.0);
+                out.extend(count.to_be_bytes());
+                out.push(*more);
+            }
+            MessageBody::GetView(id) | MessageBody::GetKey(id) => out.extend_from_slice(&id.0),
+            MessageBody::View(v) => out.extend(v.encode()),
             MessageBody::GetAmendment(d) => out.extend_from_slice(&d.0),
+            MessageBody::GetMessages {
+                first_slot,
+                first_time,
+                senders,
+                start,
+                mark,
+            } => write_cursor(&mut out, *first_slot, *first_time, senders, *start, *mark)?,
+            MessageBody::DontHave(request) => request.write(&mut out)?,
+            MessageBody::Key(pk) => out.extend_from_slice(pk.as_ref()),
         }
         Ok(out)
     }
@@ -879,8 +1111,10 @@ impl Message {
 
     pub fn encode(&self, keys: Option<&SignatureKeyPair>) -> Result<Vec<u8>, Error> {
         let mut bytes = self.payload()?;
-        let keys = keys.ok_or(Error::WrongSigner)?;
-        bytes.extend(sign(self.sender, keys, MESSAGE_TAG, &bytes)?);
+        if !matches!(self.body, MessageBody::GetKey(_) | MessageBody::Key(_)) {
+            let keys = keys.ok_or(Error::WrongSigner)?;
+            bytes.extend(sign(self.sender, keys, MESSAGE_TAG, &bytes)?);
+        }
         if bytes.len() > MAX_MESSAGE_BYTES {
             return Err(Error::Length);
         }
@@ -894,8 +1128,24 @@ impl Message {
         key: Option<&[u8]>,
         check: CheckCoinKey<'_>,
     ) -> Result<Self, Error> {
+        Self::decode_with_view_key(frame, key, key, check)
+    }
+
+    /// A peer can return another validator's signed view. The two keys
+    /// then authenticate different signatures and different identities.
+    pub fn decode_with_view_key(
+        frame: &[u8],
+        key: Option<&[u8]>,
+        owner_key: Option<&[u8]>,
+        check: CheckCoinKey<'_>,
+    ) -> Result<Self, Error> {
         let parsed = ParsedFrame::parse(frame, check)?;
-        parsed.verify(key.ok_or(Error::WrongSigner)?)?;
+        if !matches!(
+            parsed.message.body,
+            MessageBody::GetKey(_) | MessageBody::Key(_)
+        ) {
+            parsed.verify_with_view_key(key.ok_or(Error::WrongSigner)?, owner_key)?;
+        }
         Ok(parsed.message)
     }
 }
@@ -910,6 +1160,14 @@ pub(super) struct ParsedFrame<'a> {
 
 impl<'a> ParsedFrame<'a> {
     pub fn parse(frame: &'a [u8], check: CheckCoinKey<'_>) -> Result<Self, Error> {
+        Self::read(frame, check, false)
+    }
+
+    pub fn parse_run(frame: &'a [u8], check: CheckCoinKey<'_>) -> Result<Self, Error> {
+        Self::read(frame, check, true)
+    }
+
+    fn read(frame: &'a [u8], check: CheckCoinKey<'_>, fixed: bool) -> Result<Self, Error> {
         let mut r = Reader(frame);
         let len = u32::from_be_bytes(r.array()?) as usize;
         if len > MAX_MESSAGE_BYTES || len != r.0.len() {
@@ -920,10 +1178,16 @@ impl<'a> ParsedFrame<'a> {
         let sender = ValidatorId(r.array()?);
         let slot = r.u64()?;
         let kind = r.byte()?;
-        if !matches!(kind, 1..=13 | 22 | 23) {
+        if !matches!(kind, 1..=13 | 15 | 16 | 20..=27 | 31)
+            || (fixed && matches!(kind, 20 | 21 | 24..=27 | 31))
+        {
             return Err(Error::UnsupportedType(kind));
         }
-        let (payload, signature) = split_signature(bytes)?;
+        let (payload, signature) = if matches!(kind, 26 | 27) {
+            (bytes, &bytes[bytes.len()..])
+        } else {
+            split_signature(bytes)?
+        };
         let header_len = bytes.len() - r.0.len();
         let mut fields = Reader(payload.get(header_len..).ok_or(Error::Length)?);
         let body = match kind {
@@ -1018,7 +1282,50 @@ impl<'a> ParsedFrame<'a> {
                 round: fields.u32()?,
                 set: BitSet::try_from(fields.byte()?)?,
             },
-            22 => MessageBody::GetAmendment(Digest(fields.array()?)),
+            15 => MessageBody::Share {
+                tag: Digest(fields.array()?),
+                key: CoinKey::new(fields.array()?, check)?,
+                subset: Digest(fields.array()?),
+                place: fields.u16()?,
+                share: fields.array()?,
+            },
+            16 => MessageBody::Coin {
+                tag: Digest(fields.array()?),
+                key: CoinKey::new(fields.array()?, check)?,
+                signature: fields.array()?,
+            },
+            31 => MessageBody::Portion {
+                request_digest: Digest(fields.array()?),
+                count: fields.u32()?,
+                more: fields.byte()?,
+            },
+            20 | 22 | 24 | 26 => match DontHaveRequest::read(kind, &mut fields)? {
+                DontHaveRequest::GetView(id) => MessageBody::GetView(id),
+                DontHaveRequest::GetAmendment(d) => MessageBody::GetAmendment(d),
+                DontHaveRequest::GetMessages {
+                    first_slot,
+                    first_time,
+                    senders,
+                    start,
+                    mark,
+                } => MessageBody::GetMessages {
+                    first_slot,
+                    first_time,
+                    senders,
+                    start,
+                    mark,
+                },
+                DontHaveRequest::GetKey(id) => MessageBody::GetKey(id),
+            },
+            21 => {
+                let (view, sig) = split_signature(fields.take(fields.0.len())?)?;
+                MessageBody::View(SignedTrustView {
+                    view: TrustView::decode(view)?,
+                    signature: sig.to_vec(),
+                })
+            }
+            25 => MessageBody::DontHave(DontHaveRequest::read(fields.byte()?, &mut fields)?),
+            27 => MessageBody::Key(Box::new(fields.array()?)),
             _ => return Err(Error::UnsupportedType(kind)),
         };
         fields.finish()?;
@@ -1037,12 +1344,26 @@ impl<'a> ParsedFrame<'a> {
     }
 
     pub fn verify(&self, key: &[u8]) -> Result<(), Error> {
+        self.verify_with_view_key(key, Some(key))
+    }
+
+    pub fn verify_with_view_key(&self, key: &[u8], owner_key: Option<&[u8]>) -> Result<(), Error> {
         verify(
             self.message.sender,
             key,
             MESSAGE_TAG,
             self.payload,
             self.signature,
-        )
+        )?;
+        if let MessageBody::View(v) = &self.message.body {
+            verify(
+                v.view.owner,
+                owner_key.ok_or(Error::WrongSigner)?,
+                VIEW_TAG,
+                &v.view.encode(),
+                &v.signature,
+            )?;
+        }
+        Ok(())
     }
 }
