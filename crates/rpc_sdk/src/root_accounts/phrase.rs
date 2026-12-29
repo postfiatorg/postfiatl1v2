@@ -113,10 +113,23 @@ fn stretch(words: &str, passphrase: &str) -> Zeroizing<[u8; 64]> {
 }
 
 fn nfkd(text: &str) -> Zeroizing<String> {
-    // Reserved because growing the string would leave copies of it behind.
-    let mut out = Zeroizing::new(String::with_capacity(3 * text.len()));
-    out.extend(text.nfkd());
+    // Counted first, because growing the string would leave copies of it
+    // behind. One character can become eleven times its size (U+FDFA).
+    let bytes = text.nfkd().map(char::len_utf8).sum();
+    let mut out = Zeroizing::new(String::with_capacity(bytes));
+    for c in text.nfkd() {
+        out.push(c);
+    }
     out
+}
+
+#[test]
+fn normalized_text_never_outgrows_its_buffer() {
+    for (text, bytes) in [("\u{fdfa}".repeat(100), 3300), ("e\u{301}\u{e9}".into(), 6)] {
+        let out = nfkd(&text);
+        assert_eq!(out.len(), bytes);
+        assert_eq!(out.capacity(), String::with_capacity(bytes).capacity());
+    }
 }
 
 fn child_key(seed: &[u8; 64], role: &[u8], chain_id: &str, account_index: u32) -> Secret {

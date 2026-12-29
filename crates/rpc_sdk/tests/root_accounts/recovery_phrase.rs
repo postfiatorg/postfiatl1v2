@@ -313,3 +313,174 @@ fn input_limits_are_exact_and_spaces_in_a_passphrase_count() {
         assert!(address.is_none() && error.contains(reason), "{error}");
     }
 }
+
+/// The browser derives from every byte of its passphrase box, a final newline
+/// included.
+#[test]
+fn an_exact_passphrase_file_keeps_what_the_line_option_drops() {
+    use postfiat_rpc_sdk::root_accounts::{phrase::backups, Domain};
+    let domain = Domain {
+        chain_id: CHAIN.into(),
+        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
+        genesis: [1; 48],
+        protocol_version: 1,
+    };
+    let phrase = &cases()[0].phrase;
+    let browser = |passphrase: &str| {
+        let (root, _) = backups(&domain, phrase, passphrase, 0).unwrap();
+        format!("{}\n", root.address.checksummed()).into_bytes()
+    };
+    let dir = Dir::new();
+    dir.write("words", phrase);
+    dir.write("empty", "");
+    let restore = |option: &str, file: &str| {
+        let out = Dir::new();
+        let path = |name: &str| dir.0.path().join(name).to_str().unwrap().to_string();
+        let (words, file) = (path("words"), path(file));
+        out.phrase(
+            "restore-phrase",
+            CHAIN,
+            &[&words, "root", "day", option, &file],
+        )
+    };
+    for passphrase in ["TREZOR\n", "TREZOR\r\n", "two\nlines\t"] {
+        dir.write("passphrase", passphrase);
+        let exact = restore("--exact-passphrase-file", "passphrase");
+        assert_eq!(exact.stdout, browser(passphrase), "{passphrase:?}");
+    }
+    dir.write("passphrase", "TREZOR\n");
+    let line = restore("--passphrase-file", "passphrase");
+    assert_eq!(line.stdout, browser("TREZOR"));
+    assert_ne!(line.stdout, browser("TREZOR\n"));
+
+    let before = dir.names();
+    let refused = |options: &[&str], reason: &str| {
+        let args = [&["words", "root", "day"], options].concat();
+        dir.refused(&dir.phrase("restore-phrase", CHAIN, &args), reason, &before);
+    };
+    refused(&["--exact-passphrase-file", "empty"], "file is empty");
+    let both = ["--passphrase-file", "passphrase"];
+    let both = [&both[..], &["--exact-passphrase-file", "passphrase"]].concat();
+    refused(&both, "give one passphrase file");
+}
+
+/// Runs the command on a terminal, answers each question, and returns the
+/// output with all that the terminal showed.
+#[cfg(target_os = "linux")]
+fn at_a_terminal(dir: &Dir, args: &[&str], answers: &[&str]) -> (Output, String) {
+    use rustix::{pty, termios};
+    use std::io::Read;
+    let main = pty::openpt(pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY).unwrap();
+    pty::grantpt(&main).unwrap();
+    pty::unlockpt(&main).unwrap();
+    let name = pty::ptsname(&main, Vec::new()).unwrap();
+    let side = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    let echo = || {
+        let modes = termios::tcgetattr(&side).unwrap().local_modes;
+        modes.contains(termios::LocalModes::ECHO)
+    };
+    assert!(echo());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_postfiat-root-account"))
+        .args(args)
+        .current_dir(dir.0.path())
+        .stdin(side.try_clone().unwrap())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut main = std::fs::File::from(main);
+    let mut asked = child.stderr.take().unwrap();
+    let mut errors = Vec::new();
+    for answer in answers {
+        let start = errors.len();
+        while !errors[start..].ends_with(b"shown: ") {
+            let mut byte = [0];
+            assert_eq!(
+                asked.read(&mut byte).unwrap(),
+                1,
+                "no question for an answer"
+            );
+            errors.push(byte[0]);
+        }
+        assert!(!echo(), "typing is hidden once the question shows");
+        writeln!(main, "{answer}").unwrap();
+    }
+    asked.read_to_end(&mut errors).unwrap();
+    let mut output = child.wait_with_output().unwrap();
+    output.stderr = errors;
+    assert!(echo(), "the terminal is as it was");
+    // A last mark, so that reading what the terminal showed cannot block.
+    writeln!(&side, "<end>").unwrap();
+    let mut shown = Vec::new();
+    while !shown.ends_with(b"<end>\r\n") {
+        let mut byte = [0];
+        main.read_exact(&mut byte).unwrap();
+        shown.push(byte[0]);
+    }
+    (output, String::from_utf8(shown).unwrap())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_asks_when_ready_and_never_shows_the_words() {
+    let case = &cases()[0];
+    let genesis = "01".repeat(48);
+    let run = |dir: &Dir, command: &str, rest: &[&str], answers: &[&str]| {
+        at_a_terminal(
+            dir,
+            &[&[command, CHAIN, &genesis, "1"], rest].concat(),
+            answers,
+        )
+    };
+    let hidden = |shown: &str, answers: usize| {
+        assert_eq!(shown, "\r\n".repeat(answers) + "<end>\r\n");
+    };
+    let dir = Dir::new();
+    dir.write("words", &case.phrase);
+    let expected = dir.phrase("restore-phrase", CHAIN, &["words", "root", "day"]);
+    let address = String::from_utf8(expected.stdout).unwrap();
+    let address = address.trim_end();
+
+    let (output, shown) = run(&dir, "verify-phrase", &["-", address], &[&case.phrase]);
+    assert_eq!(output.stdout, format!("{address}\n").as_bytes());
+    hidden(&shown, 1);
+
+    // A mistake in the command shows before any question.
+    for (command, rest, reason) in [
+        ("verify-phrase", &["-", ""][..], "invalid expected address"),
+        ("restore-phrase", &["-", "root", "day-2"], "create root: "),
+        (
+            "verify-phrase",
+            &["-", address, "--account-index", "x"],
+            "unsigned integer",
+        ),
+        (
+            "verify-phrase",
+            &["words", address, "--exact-passphrase-file", "-"],
+            "a file or a pipe",
+        ),
+    ] {
+        let (output, shown) = run(&dir, command, rest, &[]);
+        dir.refused(&output, reason, &dir.names());
+        hidden(&shown, 0);
+    }
+
+    // A new wallet asks for its passphrase twice.
+    let create = ["new-words", "new-root", "new-day", "--passphrase-file", "-"];
+    let before = dir.names();
+    let (output, shown) = run(&dir, "create-phrase", &create, &["TREZOR", "TREZ0R"]);
+    dir.refused(&output, "the two passphrases differ", &before);
+    hidden(&shown, 2);
+    let (created, shown) = run(&dir, "create-phrase", &create, &["TREZOR", "TREZOR"]);
+    assert!(created.status.success());
+    hidden(&shown, 2);
+    dir.write("passphrase", "TREZOR\n");
+    let restore = ["new-words", "again", "again-day", "--passphrase-file"];
+    let from_file = [&restore[..], &["passphrase"]].concat();
+    let restored = dir.phrase("restore-phrase", CHAIN, &from_file);
+    assert_eq!(restored.stdout, created.stdout);
+}

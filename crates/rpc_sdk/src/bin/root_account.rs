@@ -6,8 +6,8 @@ use postfiat_rpc_sdk::root_accounts::{
 use postfiat_types::root_accounts::ChainHash;
 use serde::Serialize;
 use std::{
-    io::{Read, Write},
-    path::Path,
+    io::{IsTerminal, Read, Write},
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
@@ -18,15 +18,17 @@ const FASTPAY_COLLECTED_FILING_BYTES: usize =
 
 const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP [SHA3-384|SHA-384]
 postfiat-root-account verify-backup CHAIN GENESIS_HEX VERSION ROOT_BACKUP EXPECTED_ADDRESS
-postfiat-root-account create-phrase CHAIN GENESIS_HEX VERSION PHRASE_FILE ROOT_BACKUP EVERYDAY_BACKUP [--passphrase-file FILE] [--account-index N]
-postfiat-root-account restore-phrase CHAIN GENESIS_HEX VERSION PHRASE_FILE ROOT_BACKUP EVERYDAY_BACKUP [--passphrase-file FILE] [--account-index N]
-postfiat-root-account verify-phrase CHAIN GENESIS_HEX VERSION PHRASE_FILE EXPECTED_ADDRESS [--passphrase-file FILE] [--account-index N]
+postfiat-root-account create-phrase CHAIN GENESIS_HEX VERSION PHRASE_FILE ROOT_BACKUP EVERYDAY_BACKUP [PASSPHRASE] [--account-index N]
+postfiat-root-account restore-phrase CHAIN GENESIS_HEX VERSION PHRASE_FILE ROOT_BACKUP EVERYDAY_BACKUP [PASSPHRASE] [--account-index N]
+postfiat-root-account verify-phrase CHAIN GENESIS_HEX VERSION PHRASE_FILE EXPECTED_ADDRESS [PASSPHRASE] [--account-index N]
+  PASSPHRASE is --passphrase-file FILE (one line, its line ending is dropped) or --exact-passphrase-file FILE (every byte counts).
   create-phrase writes 24 new words, unencrypted, and both backups. restore-phrase rebuilds both backups from the words. verify-phrase writes nothing.
   One phrase holds both keys, so whoever has the words has the whole wallet. A lost passphrase loses the wallet.
   A wrong passphrase, CHAIN, --chain-hash or --account-index restores a different wallet without an error. Compare the address.
   The words restore the original keys only. After an everyday key replacement, sign another replace with the restored root key.
   After a root key rotation the words no longer help. Keep the new root backup.
-  restore-phrase and verify-phrase read standard input when PHRASE_FILE or the passphrase FILE is -.
+  restore-phrase and verify-phrase read the words from standard input when PHRASE_FILE is -. All three read the passphrase from it when FILE is -.
+  At a terminal they ask for it, and nothing you type is shown.
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
 postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT_JSON
 Families: transfer, payment, owned-deposit, fastpay-deposit, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
@@ -91,34 +93,60 @@ fn create_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     create_files(&[(path, bytes)])
 }
 
-/// Creates every file or, after an error, none of them.
+/// Creates every file or, after an error, removes what it wrote. The error names
+/// any file it could not remove, because that file can hold words or keys.
 fn create_files(files: &[(&str, &[u8])]) -> Result<(), String> {
+    create_files_or_undo(files, |path| std::fs::remove_file(path))
+}
+
+fn create_files_or_undo(
+    files: &[(&str, &[u8])],
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut written = Vec::new();
+    let Err(error) = write_files(files, &mut written) else {
+        return Ok(());
+    };
+    let left: Vec<String> = written
+        .iter()
+        .filter_map(|path| match remove(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Some(format!("{} ({e})", path.display()))
+            }
+            _ => None,
+        })
+        .collect();
+    if left.is_empty() {
+        return Err(error);
+    }
+    Err(format!(
+        "{error}\nThese files can hold the words or keys and could not be removed. Delete them: {}",
+        left.join(", ")
+    ))
+}
+
+/// Lists in `written` every name it puts on disk, temporary ones included.
+fn write_files(files: &[(&str, &[u8])], written: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut staged = Vec::new();
     for (path, bytes) in files {
         let mut temp = tempfile::NamedTempFile::new_in(parent(path))
             .map_err(|e| format!("create temporary file: {e}"))?;
+        written.push(temp.path().into());
         temp.write_all(bytes)
             .and_then(|()| temp.as_file().sync_all())
             .map_err(|e| format!("write output: {e}"))?;
         staged.push((path, temp));
     }
-    let mut created = Vec::new();
-    let result = staged.into_iter().try_for_each(|(path, temp)| {
+    staged.into_iter().try_for_each(|(path, temp)| {
         temp.persist_noclobber(path)
             .map_err(|e| format!("create {path}: {}", e.error))?;
-        created.push(path);
+        written.push(path.into());
         #[cfg(unix)]
         std::fs::File::open(parent(path))
             .and_then(|dir| dir.sync_all())
             .map_err(|e| format!("sync output directory: {e}"))?;
         Ok(())
-    });
-    if result.is_err() {
-        for path in created {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    result
+    })
 }
 
 fn encode_backup(b: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -179,11 +207,13 @@ fn bounded_read(path: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> 
 }
 /// Reads words or a passphrase. The error leaves out the path, because words
 /// typed there by mistake would reach the terminal and its logs.
-fn read_secret(path: &str) -> Result<Zeroizing<String>, String> {
+fn read_secret(path: &str, prompt: &str) -> Result<Zeroizing<String>, String> {
     const LIMIT: usize = 16 * 1024;
     let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT + 1));
     let mut read = |input: &mut dyn Read| input.take(LIMIT as u64 + 1).read_to_end(&mut bytes);
-    if path == "-" {
+    if at_terminal(path) {
+        return ask(prompt);
+    } else if path == "-" {
         read(&mut std::io::stdin().lock())
     } else {
         std::fs::File::open(path).and_then(|mut file| read(&mut file))
@@ -196,8 +226,57 @@ fn read_secret(path: &str) -> Result<Zeroizing<String>, String> {
         std::str::from_utf8(&bytes).map_err(|_| "the words and passphrase must be UTF-8 text")?;
     Ok(Zeroizing::new(text.into()))
 }
-fn phrase_options(words: &str, mut options: &[&str]) -> Result<(Zeroizing<String>, u32), String> {
-    let (mut passphrase, mut account_index) = (Zeroizing::default(), 0);
+fn at_terminal(path: &str) -> bool {
+    path == "-" && std::io::stdin().is_terminal()
+}
+
+/// Asks for one line at the terminal with its echo off.
+#[cfg(unix)]
+fn ask(prompt: &str) -> Result<Zeroizing<String>, String> {
+    use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions, Termios};
+    struct Shown<'a>(std::io::StdinLock<'a>, Termios);
+    impl Drop for Shown<'_> {
+        fn drop(&mut self) {
+            let _ = tcsetattr(&self.0, OptionalActions::Now, &self.1);
+        }
+    }
+    let failed = |e| format!("cannot hide what you type: {e}");
+    let stdin = std::io::stdin().lock();
+    let before = tcgetattr(&stdin).map_err(failed)?;
+    let mut hidden = before.clone();
+    hidden.local_modes.remove(LocalModes::ECHO);
+    hidden
+        .local_modes
+        .insert(LocalModes::ECHONL | LocalModes::ICANON);
+    // Flush drops what was typed before the question.
+    tcsetattr(&stdin, OptionalActions::Flush, &hidden).map_err(failed)?;
+    let shown = Shown(stdin, before);
+    eprint!("{prompt}, then press Enter. Nothing you type is shown: ");
+    // A terminal hands over at most 4,096 bytes a line, read here without
+    // standard input's own buffer, which is never wiped.
+    let mut line = Zeroizing::new([0u8; 4096]);
+    let read = rustix::io::read(&shown.0, &mut line[..])
+        .map_err(|e| format!("cannot read the words or passphrase: {e}"))?;
+    let text = std::str::from_utf8(&line[..read])
+        .map_err(|_| "the words and passphrase must be UTF-8 text")?;
+    let text = text
+        .strip_suffix('\n')
+        .ok_or("nothing was typed, or the line is too long for a terminal")?;
+    Ok(Zeroizing::new(text.into()))
+}
+#[cfg(not(unix))]
+fn ask(_: &str) -> Result<Zeroizing<String>, String> {
+    Err("typing cannot be hidden on this system, use a file or a pipe".into())
+}
+
+struct PhraseOptions<'a> {
+    passphrase: Option<(&'a str, bool)>,
+    account_index: u32,
+}
+
+/// Checks the options and reads nothing, so a mistake shows before any question.
+fn phrase_options<'a>(words: &str, mut options: &[&'a str]) -> Result<PhraseOptions<'a>, String> {
+    let (mut passphrase, mut account_index) = (None, 0);
     while let [name, value, rest @ ..] = options {
         // The last one would win, and the wallet would silently be another. The
         // error leaves out the name, because it can be a word typed by mistake.
@@ -205,20 +284,24 @@ fn phrase_options(words: &str, mut options: &[&str]) -> Result<(Zeroizing<String
             return Err("an option is given more than once".into());
         }
         match *name {
-            "--passphrase-file" => {
+            "--passphrase-file" | "--exact-passphrase-file" => {
                 if words == "-" && *value == "-" {
                     return Err("only one of the words and the passphrase can be -".into());
                 }
-                let text = read_secret(value)?;
-                let line = text.strip_suffix('\n').unwrap_or(&text);
-                let line = line.strip_suffix('\r').unwrap_or(line);
-                // A stray byte here would silently name a different wallet.
-                if line.is_empty() || line.contains(|c: char| c.is_control() || c == '\u{feff}') {
-                    return Err("the passphrase must be one line of text".into());
+                let exact = *name == "--exact-passphrase-file";
+                if exact && at_terminal(value) {
+                    return Err("--exact-passphrase-file needs a file or a pipe".into());
                 }
-                passphrase = Zeroizing::new(line.into());
+                if passphrase.replace((*value, exact)).is_some() {
+                    return Err("give one passphrase file".into());
+                }
             }
-            "--account-index" => account_index = number(value)?,
+            "--account-index" => {
+                account_index = number(value)?;
+                if account_index > i32::MAX as u32 {
+                    return Err("account index exceeds 31 bits".into());
+                }
+            }
             _ => return Err(HELP.into()),
         }
         options = rest;
@@ -226,8 +309,39 @@ fn phrase_options(words: &str, mut options: &[&str]) -> Result<(Zeroizing<String
     if !options.is_empty() {
         return Err(HELP.into());
     }
-    Ok((passphrase, account_index))
+    Ok(PhraseOptions {
+        passphrase,
+        account_index,
+    })
 }
+
+impl PhraseOptions<'_> {
+    /// `new` asks twice at a terminal: a typing mistake in a new wallet's
+    /// passphrase would lose the wallet.
+    fn read_passphrase(&self, new: bool) -> Result<Zeroizing<String>, String> {
+        let Some((path, exact)) = self.passphrase else {
+            return Ok(Zeroizing::default());
+        };
+        let text = read_secret(path, "Type the passphrase")?;
+        if new && at_terminal(path) && *ask("Type the passphrase again")? != *text {
+            return Err("the two passphrases differ".into());
+        }
+        if exact {
+            if text.is_empty() {
+                return Err("the passphrase file is empty".into());
+            }
+            return Ok(text);
+        }
+        let line = text.strip_suffix('\n').unwrap_or(&text);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        // A stray byte here would silently name a different wallet.
+        if line.is_empty() || line.contains(|c: char| c.is_control() || c == '\u{feff}') {
+            return Err("the passphrase must be one line of text".into());
+        }
+        Ok(Zeroizing::new(line.into()))
+    }
+}
+const ASK_WORDS: &str = "Type the 24 words with spaces between them";
 #[derive(serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct OrchardIngressFile {
@@ -615,17 +729,24 @@ fn run(args: &[String]) -> Result<(), String> {
         {
             let mut domain = domain(chain, gen, ver)?;
             domain.chain_hash = hash;
-            let (passphrase, account_index) = phrase_options(words, options)?;
+            let options = phrase_options(words, options)?;
             let new = *cmd == "create-phrase";
             if new && *words == "-" {
                 return Err("create-phrase needs a file name for the words, not -".into());
             }
+            let outputs = [*words, *root_path, *day_path];
+            for path in &outputs[usize::from(!new)..] {
+                if Path::new(path).symlink_metadata().is_ok() {
+                    return Err(format!("create {path}: the file already exists"));
+                }
+            }
+            let passphrase = options.read_passphrase(new)?;
             let mut text = if new {
                 phrase::generate()?
             } else {
-                read_secret(words)?
+                read_secret(words, ASK_WORDS)?
             };
-            let (root, day) = phrase::backups(&domain, &text, &passphrase, account_index)?;
+            let (root, day) = phrase::backups(&domain, &text, &passphrase, options.account_index)?;
             // Words first: if the process dies in between, they alone restore the wallet.
             let mut files = Vec::new();
             if new {
@@ -646,9 +767,10 @@ fn run(args: &[String]) -> Result<(), String> {
             domain.chain_hash = hash;
             let expected: postfiat_types::root_accounts::RootAddress =
                 expected.parse().map_err(|_| "invalid expected address")?;
-            let (passphrase, account_index) = phrase_options(words, options)?;
-            let words = read_secret(words)?;
-            let (root, _) = phrase::backups(&domain, &words, &passphrase, account_index)?;
+            let options = phrase_options(words, options)?;
+            let passphrase = options.read_passphrase(false)?;
+            let words = read_secret(words, ASK_WORDS)?;
+            let (root, _) = phrase::backups(&domain, &words, &passphrase, options.account_index)?;
             if root.address != expected {
                 return Err("the words do not match the expected address".into());
             }
@@ -1281,5 +1403,38 @@ fn main() {
     if let Err(e) = run(&std::env::args().skip(1).collect::<Vec<_>>()) {
         eprintln!("{e}");
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_removal_names_every_file_that_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let (words, root, day) = (path("words"), path("root"), path("day"));
+        std::fs::write(&day, "keep").unwrap();
+        let files: [(&str, &[u8]); 3] = [(&words, b"w"), (&root, b"r"), (&day, b"d")];
+
+        let error = create_files_or_undo(&files, |path| {
+            if path.ends_with("words") {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            std::fs::remove_file(path)
+        })
+        .unwrap_err();
+        assert!(error.starts_with(&format!("create {day}: ")), "{error}");
+        let left = error.split_once("could not be removed. Delete them: ");
+        assert_eq!(left.unwrap().1, format!("{words} (permission denied)"));
+        assert_eq!(std::fs::read(&words).unwrap(), b"w");
+        assert!(!Path::new(&root).exists());
+        assert_eq!(std::fs::read(&day).unwrap(), b"keep");
+
+        std::fs::remove_file(&words).unwrap();
+        let error = create_files(&files).unwrap_err();
+        assert!(!error.contains("could not be removed"), "{error}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

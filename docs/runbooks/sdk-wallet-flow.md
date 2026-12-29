@@ -138,46 +138,61 @@ wallet backup/key material under `/tmp` and deleting it before final reporting.
 `postfiat-root-account` can create a root account wallet from 24 English words
 and rebuild both backup files from them.
 
-1. Create the wallet. This prints its address:
+1. Create the wallet in a new directory that only you can open, and keep its
+   address:
 
    ```bash
-   postfiat-root-account create-phrase "$CHAIN" "$GENESIS_HEX" "$VERSION" \
-     words.txt root.json everyday.json
+   mkdir -m 700 new-wallet && cd new-wallet
+   ADDRESS="$(postfiat-root-account create-phrase "$CHAIN" "$GENESIS_HEX" "$VERSION" \
+     words.txt root.json everyday.json)" && echo "$ADDRESS"
    ```
 
    `words.txt` is not encrypted. Copy the words onto paper, with the address,
    the chain ID and any `--chain-hash` or `--account-index` you used.
 
-2. Check the paper, not the file. Run this, type the words from the paper, press
-   Enter, then press Ctrl-D:
+2. Check the paper, not the file. In the same terminal, run this and wait until
+   it asks for the words. Then type them from the paper and press Enter:
 
    ```bash
    postfiat-root-account verify-phrase "$CHAIN" "$GENESIS_HEX" "$VERSION" \
      - "$ADDRESS"
    ```
 
-   It prints the address if the words are right and an error if they are not.
-   The words stay visible in the terminal, so clear it afterwards.
+   Nothing you type is shown. It prints the address if the words are right and
+   an error if they are not. If it stops before asking, do not type the words:
+   the shell would show and save them.
 
 3. Only after that check passes, delete `words.txt`.
 
-To rebuild both backups, type the words the same way and compare the address it
-prints with the one on the paper:
+To rebuild both backups, answer the same question in a new private directory and
+compare the address it prints with the one on the paper:
 
 ```bash
 postfiat-root-account restore-phrase "$CHAIN" "$GENESIS_HEX" "$VERSION" \
   - root.json everyday.json
 ```
 
-`--passphrase-file FILE` adds a passphrase, and `--account-index N` selects
-another wallet from the same words. The commands never take the words or the
-passphrase as arguments, because other processes can read arguments. Spaces at
-either end of a passphrase count.
+`--account-index N` selects another wallet from the same words, and one of these
+adds a passphrase:
 
-Outputs must be new files. They are readable only by their owner, and a command
-that reports an error leaves none of them. A command that is killed can leave
-some. Delete them, and any hidden file whose name starts with `.tmp` (`ls -A`
-shows them), because they can hold the words or the keys.
+| Option | Passphrases it can reproduce |
+| --- | --- |
+| `--passphrase-file FILE` | One line without tabs or other control characters. The line ending at the end of the file is dropped, and spaces at either end count. |
+| `--exact-passphrase-file FILE` | Every passphrase the browser module accepts. Each byte of the file counts, a final newline included. |
+
+If a passphrase was pasted into a browser with a line break at its end, only the
+second option opens that wallet. `FILE` can be `-` for standard input. At a
+terminal, `--passphrase-file -` asks for the passphrase without showing it, and
+`create-phrase` asks twice. The commands never take the words or the passphrase as
+arguments, because other processes can read arguments. On a system other than
+Unix, use a file or a pipe, because typing cannot be hidden there.
+
+Outputs must be new files, readable only by their owner. After an error the
+command removes what it wrote, and names any file it could not remove. A command
+that is killed can leave `words.txt`, `root.json`, `everyday.json` and hidden
+files whose names start with `.tmp` in the output directory. They can hold the
+words or the keys. Delete them there, and only there: other programs also create
+`.tmp` files.
 
 Before you rely on a phrase:
 
