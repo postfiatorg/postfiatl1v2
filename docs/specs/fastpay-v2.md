@@ -37,7 +37,7 @@ Where the papers leave a choice, part 10 names the precedent in Sui `mainnet-v1.
 
 **Speed.** Validators sign with ML-DSA-87, a signature kind that also resists quantum computers. Such signatures are large and cannot be combined into one, so the certificate of an ordinary payment has about 28,000 bytes. A block of 2,000,000 bytes holds at most 71 of them. Short peaks can be faster than the blocks. The lasting speed cannot.
 
-**Status.** Most of the code is still to be written. The header records the outcome of the start decision (part 8). The payment rules take effect when epoch 1 opens.
+**Status.** Most of the code is still to be written. The header records the result of each start attempt (part 8). The payment rules take effect when epoch 1 opens.
 
 - *Proved in Lean, about the protocol and not about code:* no coin has two certificates in an epoch, no coin is spent twice, a settled payment survives the end of an epoch, a changed key makes no second certificate, and no money is made or lost. Part 10 has the names.
 - *Also proved:* every carried-out certificate gets into a block, and a closing epoch ends.
@@ -100,7 +100,7 @@ fee  ≥ units × reference price of the epoch
 
 `B` is the size in bytes of the certificate for this order with exactly q votes (Appendix A). The kind of the owner's key fixes the length of the owner's signature, so everybody computes the same B before the first vote exists. The fee is burned.
 
-The **reference price** is an amount in atoms for each unit, fixed for an epoch. Each member quotes the lowest price at which it is willing to work, in its Ready word (FPAY-24). At the handover the quotes are sorted from high to low, and the one at place n − q + 1 becomes the price. For six members this is the second highest. Governance sets the price of epoch 1. Each member of the next committee counts with exactly one quote:
+The **reference price** is an amount in atoms for each unit, fixed for an epoch. Each member quotes the lowest price at which it is willing to work, in its Ready word (FPAY-24). At the handover the quotes are sorted from high to low, and the one at place n − q + 1 becomes the price. For six members this is the second highest. The start decision sets the price of epoch 1 (FPAY-33). Each member of the next committee counts with exactly one quote:
 
 | Member | Its quote |
 | --- | --- |
@@ -232,11 +232,11 @@ A block is the lasting record. Every node can replay it without having seen a pa
 3. all entries together have at most **2,000,000 bytes**, and
 4. all entries together need at most **4,096 units of signature work**. An ML-DSA signature counts 1 and an SLH-DSA signature 128.
 
-Both limits are settings of the epoch and part of the committee root. They may never be so small that the largest certificate does not fit into an empty block. Certificates count with their full bytes from Appendix A, as do Ready and End words with the member's place and signature. Every other transaction, also a deposit, counts with its bytes in the compact JSON form from which the block's batch ID is computed, never with the bytes in which it arrived. All checks use the block and the ledger, and none uses a validator's working state, its receipts or its hand-in list. An order that already stands in a block cannot come again, because its coins are gone.
+Both limits are settings of the epoch and part of the committee root. They may never be so small that the largest certificate does not fit into an empty block. Certificates count with their full bytes from Appendix A, as do Ready and End words with the member's place and signature. Every other transaction, also a deposit, counts with its bytes in the compact JSON form from which the batch ID of the other transactions is computed, never with the bytes in which it arrived. All checks use the block and the ledger, and none uses a validator's working state, its receipts or its hand-in list. An order that already stands in a block cannot come again, because its coins are gone.
 
-**Who can follow the blocks.** Another chain can follow this one without executing it. Starting with a committee it trusts, it checks the height, parent ID, header and block votes at each step (Appendix A). The signing committee names the committee for the very next block. The reader checks that committee against the signed root before accepting its votes. With a proof for a bridge exit it can check the exit against the root in the block that recorded it.
+**Who can follow the blocks.** Another chain can follow this one without executing it. Starting with a committee it trusts, it checks the height, parent ID, header and block votes at each step (Appendix A). The header's next committee root names the signers of the very next block. It does not show the changing candidate for the next epoch (FPAY-24). The reader checks that committee against the signed root before accepting its votes. With a proof for a bridge exit it can check the exit against the root in the block that recorded it.
 
-**What is kept for good.** Before voting, validators check every field of the [header](#block-header) against the block and ledger. Each certificate gives a pair of digests. The digest of the ordered pairs enters `payload_hash`. Only the votes digest commits to the vote bytes. The other transactions keep their own batch ID. Keep the header, the block votes and each pair with its order and owner's signature in block order. Once the block is final a validator may delete the rest of each certificate.
+**What is kept for good.** Before voting, validators check every field of the [header](#block-header) against the block and ledger. Each certificate gives a pair of digests. The digest of the ordered pairs enters `payload_hash`. Only the votes digest covers the certificate votes. No signed field takes a hash, batch ID or other value computed from full certificates. Keep the header, the block votes and each pair with its order and owner's signature in block order. Once the block is final a validator may delete the rest of each certificate.
 
 **Replay after deletion.** The validator recomputes the content digest from the pairs, then `payload_hash` and the block ID. It verifies the block signatures. There must be exactly one signed order per pair. At each position the validator computes the paid digest from the order and the owner's signature and compares it with the paid digest in that pair. It checks the order, the owner's signature and the effects under FPAY-10 in block order, using the epoch and committee root in force for that block. For the deleted epoch, root and votes of each certificate it relies on the quorum that checked them before signing the block. The signed list still binds the votes digest. The deleted signatures themselves can no longer be checked.
 
@@ -266,7 +266,7 @@ An epoch lasts one day. Its end frees coins that are stuck between two orders, l
 
 **A signature kind that is retired at some height.** When a block reaches that height while the epoch is open, the kind goes from the settings of the next epoch. This counts at the end of the block, after its words, like a decision among its other transactions. So the root of the next committee changes, and Ready words for the old root no longer count. If the epoch is already closing, or the words of this very block close it, the change waits for the handover after the next. If the handover block itself reaches the height, the kind goes from the settings of the epoch after the one that it opens. From that height on, no decision can name settings that accept this kind. Accounts with a newer kind of key go on.
 
-**FPAY-24. Ready.** The day ends with the first block whose time is at least 86,400,000 ms after the beginning of the epoch.
+**FPAY-24. Ready.** Here the next committee is the candidate for the next epoch. The day ends with the first block whose time is at least 86,400,000 ms after the beginning of the epoch.
 
 1. From then on each member of the next committee signs a **Ready** word once it holds the full ledger. The next committee may have the same members. The word names the root of the next committee and the member's price quote (FPAY-4).
 2. With Ready words from a quorum of the next committee in blocks, the ledger state becomes *closing*. If a new member is not ready, the running epoch simply goes on.
@@ -285,7 +285,7 @@ In both cases a member of that committee must have signed the word, and neither 
 
 *Why they come first:* payments wait while an epoch closes, so nobody may lengthen the closing by filling the queue. The words cannot fill blocks themselves, because each member has only one of each.
 
-**FPAY-25. Closing.** A validator that has committed the block with the last needed Ready gives no more votes and takes no more certificates, neither from users nor from other validators. It answers "closing". It still answers questions and gives receipts it has already signed, and it proposes and applies blocks. The certificates still open are on the lists of the validators that carried them out, and each hands in its own, before all other transactions (FPAY-22).
+**FPAY-25. Closing.** A validator that has committed the block with the last needed Ready gives no more votes on orders and takes no more certificates, neither from users nor from other validators. It answers "closing". It still answers questions and gives receipts it has already signed, and it still proposes, votes on and applies blocks. The certificates still open are on the lists of the validators that carried them out, and each hands in its own, before all other transactions (FPAY-22).
 
 **FPAY-26. "All mine are in."** This word is possible only while the epoch is closing and the validator has stopped under FPAY-25. When a committed block holds every certificate on a validator's hand-in list, the validator writes the word **End** to disk, signs it and sends it out. It says that everything this validator has carried out in this epoch is in the ledger. After that word it carries out certificates of this epoch only from blocks.
 
@@ -324,7 +324,7 @@ An order that had some votes under the old key when the change came may never re
 max(22, ceil(B / 512) + price of each signature + 10)
 ```
 
-`B` is the size in bytes of the deposit with its signatures (Appendix A). An ML-DSA-87 signature costs 10 and an SLH-DSA signature 128. These are the numbers of the [fee schedule](fee-schedule-v1.md). It takes 129 for the two signatures of a guarded account. Here it is the sum, 138, so one rule fits all kinds of keys. For the limit of a block, a deposit counts like every other transaction (FPAY-20). In the compact JSON of the block, the signed deposit is **one string**: the base64 of its bytes from Appendix A with its signatures, in the standard alphabet with padding (RFC 4648, section 4). A reader refuses any other way to write the same bytes.
+`B` is the size in bytes of the deposit with its signatures (Appendix A). An ML-DSA-87 signature costs 10 and an SLH-DSA signature 128. These are the numbers of the [fee schedule](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/specs/fee-schedule-v1.md). It takes 129 for the two signatures of a guarded account. Here it is the sum, 138, so one rule fits all kinds of keys. For the limit of a block, a deposit counts like every other transaction (FPAY-20). In the compact JSON of the block, the signed deposit is **one string**: the base64 of its bytes from Appendix A with its signatures, in the standard alphabet with padding (RFC 4648, section 4). A reader refuses any other way to write the same bytes.
 
 **FPAY-32. Exit.** An exit is an order whose receiver is an account balance (FP 4.3). It gets votes, a certificate and receipts like any payment. The block that holds the certificate credits the account, in the same step that spends the coins. The money is settled with five receipts and can be used from the account after that block. The spent coin is the proof that the exit was used, so no list of redeemed numbers is needed.
 
@@ -338,13 +338,13 @@ max(22, ceil(B / 512) + price of each signature + 10)
 
 **FPAY-33. Start.** More than two thirds of the running validators must sign the decision. It names a height C and the settings of epoch 1 (Appendix A) with its reference price. At C each validator checks that the committee and settings are sound and that the total of all native PFT in the ledger is less than `2^64` atoms. The fund already includes storage payments, so the validator does not add the coins' `p` fields again.
 
-The validators in force before C sign block C. Its header shows the result. If any check fails, the FastPay flag reads 0. The decision lapses and the next height keeps the existing committee rules. Blocks go on and a new start needs a new decision.
+The validators in force before C sign block C. The [block header](#block-header) format starts at the first height named by a FastPay start decision and stays in use even if the decision lapses. If any check fails, C records “lapsed” and FastPay stays off. The next committee root names the committee that signs C + 1 under the existing rules. Blocks go on and a new start needs a new decision.
 
-If all checks pass, the flag reads 1. Block C opens epoch 1 with the committee in force and these settings. It leaves out any signature kind whose retirement height is C or lower. The next committee root in C is the root of epoch 1 with those settings. From then on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect.
+If all checks pass, C records “opened” and turns FastPay on. It opens epoch 1 with the committee in force and these settings. It leaves out any signature kind whose retirement height is C or lower. The next committee root in C is the root of epoch 1 with those settings. From then on only orders and certificates of this specification count, at a validator and in a block. Every unspent PFT coin in the ledger stays with its owner, with its ID, version and value, and with `p = 0`. Orders, votes, locks and certificates from before C have no effect.
 
 The ledger holds no coin of an issued asset at C. A decision that names C is invalid if the ledger holds such a coin at that moment, and from the block that records C on a deposit of such an asset is refused. Blocks before C replay under the rules of their time.
 
-Before Cobalt starts, a member's ID is the SHA3-256 digest of the validator's name in the ledger. Changing its block key leaves the ID unchanged. [COB-21](cobalt-v2.md#7-start) calls this the former ID and says how the committee chosen to start Cobalt gets its new IDs.
+Until the handover that starts Cobalt, a running member's ID is the SHA3-256 digest of the validator's name in the ledger. Changing its block key leaves the ID unchanged. [COB-21](cobalt-v2.md#7-start) calls this the former ID and says how the committee chosen to start Cobalt gets its new IDs.
 
 **FPAY-34. What a validator answers.** Every validator answers these questions without a fee and without a change of its state. It answers from a finished copy of its state, so that no question holds up a block. An answer has at most 1,000,000 bytes and says where to go on. Whoever asks too often gets no answers for a while.
 
@@ -378,6 +378,8 @@ The block creates Carol's new account with 3,992,612 atoms and sequence 0. A blo
 Coins left: 14,975,012 + 5,975,012 = 20,950,024. Fund: 17,864, of which 17,424 come back when the two coins left are spent and 440 stay for good. Credited: 3,992,612. Burned: 48,300. Together 25,008,800, which is what came in.
 
 A validator that receives Bob's certificate before Alice's answers "missing" and names Bob's coin. The wallet sends Alice's certificate, then Bob's again. A proposer must put them into the block in that order.
+
+**Two attempts to start.** At the first height named for the start, a check fails. The FastPay flag and start result read 0 and 2. The next block has no attempt and reads 0 and 0. At a later height a new decision succeeds. That block reads 1 and 1. Its successor reads 1 and 0 and uses the member IDs of epoch 1 in its votes.
 
 **Two orders for one coin.** Mallory sends order X to validators 1, 2, 3 and order Y to 4, 5, 6. Each gets three votes. Validator 6 is faulty and votes for X too, which makes four. X still has no certificate. With one more validator for X, X would have five votes, and Y could never have more than two.
 
@@ -512,23 +514,26 @@ Omit an inactive root among the last four, as in block consensus. For `bridge_se
 
 **Domain and ID.** D holds, in order, `domain.schema` (28 bytes, `postfiat-consensus-domain-v2`), `domain.chain_id` (1 to 64 ASCII bytes), `domain.genesis_hash` (48), `domain.protocol_version` (u32), `domain.committee_epoch` (u64) and `domain.committee_root` (48). Use the existing domain through the block that opens epoch 1, also for a start that lapses. Thereafter use the signing epoch and its Committee digest above, through its handover. Hash the fields in the consensus encoding below. The last active root selects the consensus block ID tag. With the clock active it is `postfiat.consensus.block-id.block-clock.v1`.
 
-**Fields under `payload_hash`.** The proposed encoding for FPAY-20 uses the tag `postfiat.fastpay.payload.v2` and the binary widths of this appendix. A reader can check the hash from these 306 bytes alone.
+**Fields under `payload_hash`.** Compute the digest of the following fields in order under `postfiat.fastpay.payload.v2`, using the binary widths of this appendix. The six digests, three single bytes and two times take 6 × 48 + 3 + 2 × 8 = 307 bytes.
 
 | Field in order | Width | Value |
 | --- | --- | --- |
 | Next committee root | 48 | Root for the very next height. At a handover use the incoming committee. At the start use FPAY-33. Within an epoch repeat the signing root, even if Ready words name a different committee |
-| FastPay running, Cobalt running | u8 each | After this block, 0 for no and 1 for yes. At the height named in FPAY-33 the first flag says whether epoch 1 opened. At the handover in COB-21 the second turns to 1 |
+| FastPay running, Cobalt running | u8 each | After this block, 0 for no and 1 for yes. The Cobalt flag turns to 1 at the handover in COB-21 |
+| FastPay start result | u8 | 0 for no attempt at this height, 1 for opened (epoch 1 begins), 2 for lapsed. See FPAY-33 |
 | X, Z | u64 each | Block time and the time through which amendments are known, in milliseconds. X is the same time the clock root covers. Z is zero before Cobalt starts |
 | Ready root, End root | 48 each | Digests under `postfiat.fastpay.ready-list.v2` and `postfiat.fastpay.end-list.v2`. Each takes the count (u8), then the words of that kind in block order, each with its place and signature. An empty list is one zero byte |
 | Certificate contents | 48 | Content digest above, also for zero pairs |
 | Cobalt | 48 | 48 zero bytes before Cobalt starts. At its start use the start content digest. Thereafter digest the [amendment list](cobalt-v2.md#appendix-a-formats) under `postfiat.cobalt.amendments.v2`, including the count even for an empty list |
-| Other transactions | 48 | Apply `finality_payload_commitment` to `batch_archive_payload_hash` of the other transactions alone (the heartbeat batch for this height if empty). Include the ordered receipt IDs and prior state effects as before |
+| Other transactions | 48 | Apply `finality_payload_commitment` to `batch_archive_payload_hash` of the other transactions alone (the heartbeat batch for this height if empty). Where required, include the ordered receipt IDs and pre-state effects of the whole block. Compute both without certificate votes |
 
 **Block votes.** For the ID and votes, use the consensus encoding. Write numbers as `name=value` in decimal and text as `name=length:value` with a decimal byte length. End each field with LF. Digests are text in lowercase hex. With its block key and context `postfiat-l1-v2/consensus-vote/v2`, a voter signs these fields in order.
 
 1. `schema` (`postfiat-consensus-vote-v2`), D, `round.height` and `round.view` (u64 each), `phase` (`prepare` or `precommit`).
 2. `block.present` (u32, 1), `block.height` (u64, same height), `block.block_id` (48), then the table from `parent_block_id` on, with `block.` before each name.
-3. `validator` (the signer's consensus name) and the consensus scheme suffix (one byte `02` for ML-DSA-87, none for ML-DSA-65).
+3. `validator`, then the consensus scheme suffix (one byte `02` for ML-DSA-87, none for ML-DSA-65).
+
+Through the block that opens epoch 1, `validator` is the signer's existing consensus name. From the next height it is the signing member's 32-byte ID as 64 lowercase hex digits. At the Cobalt handover the old committee still signs with the former IDs. The new committee uses the Cobalt IDs from the following height.
 
 Only a quorum of distinct members of the signing committee voting `precommit` for the same block in the same round proves finality. A vote without a block cannot count.
 
