@@ -1,5 +1,7 @@
 # Cobalt Research Specification
 
+> **[Cobalt](../specs/cobalt-v2.md) replaces this document** as the definition of the protocol. It is kept as history.
+
 Status: locked — text-improvement score 89.93/100
 Date: 2026-08-22
 Decision scope: the role of Cobalt in PostFiat L1 consensus and governance
