@@ -449,6 +449,13 @@ impl<'a> CobaltV2Transport<'a> {
         self.peers.get(&addr).map(|p| p.id)
     }
 
+    /// Includes requests queued for writing and those awaiting a reply.
+    pub fn has_open_portion(&self, addr: SocketAddr) -> bool {
+        self.peers
+            .get(&addr)
+            .is_some_and(|p| p.requests.has_open_portion())
+    }
+
     /// std has no nonblocking TCP dial. Keep bounded timeout workers off
     /// the poll thread and only join finished dials. Cancellation never waits.
     pub fn connect(&mut self, addr: SocketAddr) -> io::Result<SocketAddr> {

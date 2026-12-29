@@ -71,6 +71,10 @@ pub(super) struct Requests {
 }
 
 impl Requests {
+    pub fn has_open_portion(&self) -> bool {
+        self.queued || self.portion.is_some()
+    }
+
     pub fn queue(
         &mut self,
         frame: &[u8],
@@ -85,7 +89,7 @@ impl Requests {
         }
         match header.get(40) {
             Some(24) => {
-                if self.queued || self.portion.is_some() {
+                if self.has_open_portion() {
                     return Err(ErrorKind::WouldBlock.into());
                 }
                 let request = Message::decode(frame, Some(&local.signer.public_key), &|_| false)
