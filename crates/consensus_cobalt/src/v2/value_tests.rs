@@ -2092,6 +2092,16 @@ fn cob_10_self_deliveries_and_post_result_inputs_are_inert() {
     quorum(&mut run, answer(0, true));
     quorum(&mut run, ValueFinish { round: 0, value: a });
     assert_eq!(run.result(), Some((a, 0)));
+    // A new matching signature is the only permitted post-result change.
+    let late = deliver(&mut run, 5, ValueFinish { round: 0, value: a });
+    assert_eq!(
+        late,
+        Transition {
+            changed: true,
+            ..Transition::default()
+        }
+    );
+    assert_eq!(run.result(), Some((a, 0)));
     let before = run.clone();
     for msg in messages {
         assert_eq!(deliver(&mut run, 5, msg), Transition::default());
@@ -2406,4 +2416,37 @@ fn recovery_relays_missing_earlier_no_before_deciding_yes_and_value() {
         ]
     );
     assert_eq!(run.question(2).unwrap().finish(six().ids[0]), None);
+}
+
+#[test]
+fn decided_value_run_adds_only_matching_finish_signatures_without_new_outputs() {
+    let mut n = engine(0);
+    let value = val(1);
+    n.add_valid_value(SLOT, value).unwrap();
+    for body in [answer(0, true), ValueFinish { round: 0, value }] {
+        for i in 1..=4 {
+            n.receive(&frame(i, SLOT, body.clone())).unwrap();
+        }
+    }
+    assert_eq!(n.result(SLOT), Some((value, 0)));
+    let before = n.stored_messages().len();
+    for body in [
+        answer(0, false),
+        ValueFinish {
+            round: 0,
+            value: val(2),
+        },
+    ] {
+        assert!(n.receive(&frame(5, SLOT, body)).unwrap().is_empty());
+    }
+    assert_eq!(n.stored_messages().len(), before);
+    for body in [answer(0, true), ValueFinish { round: 0, value }] {
+        let late = frame(5, SLOT, body);
+        for _ in 0..2 {
+            assert!(n.receive(&late).unwrap().is_empty());
+        }
+        assert_eq!(n.stored_messages().last(), Some(&late));
+    }
+    assert_eq!(n.stored_messages().len(), before + 2);
+    assert_eq!(n.result(SLOT), Some((value, 0)));
 }

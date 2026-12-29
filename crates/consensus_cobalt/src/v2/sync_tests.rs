@@ -674,6 +674,13 @@ fn get_messages_names_active_and_future_views_but_excludes_retired_peers() {
         cursor(2, STEP, peers)
     );
     n.mark_block_final(STEP, [(1, v)]).unwrap();
+    assert!(n.active_view_members().contains(&ids[1]));
+    n.receive(&frame(1, 0, Amendment(fee(1, START, 1))))
+        .unwrap();
+    n.prune_finalized().unwrap();
+    assert!(n.is_pruned(1));
+    assert!(!n.active_view_members().contains(&ids[1]));
+    assert!(n.trusts_in_any_view(ids[1]));
     let mut peers = ids[2..4].to_vec();
     peers.sort();
     assert_eq!(
@@ -945,14 +952,15 @@ fn one_sender_cannot_amplify_text_fetches_and_retries_are_bounded() {
         let mut n = node(0, uniform(0));
         let slot = if matches!(body, Check { .. }) { 0 } else { 1 };
         assert!(n.receive(&frame(1, slot, body.clone())).unwrap().is_empty());
-        assert!(n.missing_amendment_requests().unwrap().is_empty());
+        assert!(n.missing_amendment_requests().is_empty());
         let (mut n, due) = restore(0, &n.stored_state()).unwrap();
         assert!(due.is_empty());
         let out = n.receive(&frame(2, slot, body)).unwrap();
         assert_eq!(codes(&out), [22; MAX_GET_AMENDMENTS_PER_STEP]);
-        let retry = n.missing_amendment_requests().unwrap();
+        assert_eq!(n.missing_amendment_requests().len(), pairs.len());
+        let retry = n.retry_amendment_requests().unwrap();
         assert_eq!(codes(&retry), [22; MAX_GET_AMENDMENTS_PER_STEP]);
-        assert_ne!(retry, n.missing_amendment_requests().unwrap());
+        assert_ne!(retry, n.retry_amendment_requests().unwrap());
         assert_eq!(
             restore(0, &n.stored_state()).unwrap().1.len(),
             MAX_GET_AMENDMENTS_PER_STEP
@@ -1116,7 +1124,7 @@ fn one_oversize_cont_portion_does_not_hide_the_next_cont_or_checks() {
     let mut slow = node(5, uniform(5));
     let values: Vec<_> = (1..=75_000)
         .map(|time| Value {
-            time,
+            time: time * STEP,
             amendment_digest: START,
         })
         .collect();
@@ -1457,16 +1465,18 @@ fn portion_rejects_two_legal_plaintexts_exceeding_64_mib_together() {
 #[test]
 fn archived_coin_envelopes_are_ordered_and_authenticated_in_portions() {
     let mut stored = node(0, uniform(0)).stored_state();
+    let tag = Digest::coin_tag(&chain(), 1, 0, Some(0));
+    let holders = subset(&six().ids, 1, 5);
     for body in [
         Share {
-            tag: START,
+            tag,
             key: coin_key(0),
-            subset: START,
-            place: 1,
+            subset: holders.digest(&chain()),
+            place: holders.members().binary_search(&six().ids[1]).unwrap() as u16 + 1,
             share: [1; 48],
         },
         Coin {
-            tag: START,
+            tag,
             key: coin_key(0),
             signature: [2; 48],
         },

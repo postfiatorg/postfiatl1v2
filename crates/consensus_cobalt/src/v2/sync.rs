@@ -22,7 +22,7 @@ pub struct SlotProof {
 
 // Slots.Proof in Proofs.lean. The round in the binary run itself is always 0
 // on FINISH. It is the COB-10 round that identifies the question.
-pub(super) fn proves(body: &MessageBody, winner: Value, r: u32) -> bool {
+pub(in crate::v2) fn proves(body: &MessageBody, winner: Value, r: u32) -> bool {
     match body {
         Accept {
             amendment_digest,
@@ -276,7 +276,8 @@ impl SlotsEngine<'_> {
         self.get_messages_request_for(self.owner())
     }
 
-    fn sync_peers(&self) -> Validators {
+    /// COB-5 and COB-20 reserve members until every slot using a view is pruned.
+    pub fn active_view_members(&self) -> Validators {
         let first_slot = self.lowest_unratified_slot();
         let mut peers = self.view(first_slot).trusted_list();
         for view in self
@@ -287,11 +288,16 @@ impl SlotsEngine<'_> {
         {
             peers.extend(view.trusted_list());
         }
-        for k in 1..first_slot {
-            if self.active(k) {
+        for k in (1..first_slot).chain(self.state.slots.keys().copied()) {
+            if !self.is_pruned(k) {
                 peers.extend(self.view(k).trusted_list());
             }
         }
+        peers
+    }
+
+    fn sync_peers(&self) -> Validators {
+        let mut peers = self.active_view_members();
         peers.remove(&self.owner());
         peers
     }
@@ -371,6 +377,10 @@ impl SlotsEngine<'_> {
         Ok(out)
     }
 
+    pub fn get_amendment_request(&self, digest: Digest) -> Result<Vec<u8>, Error> {
+        self.request(GetAmendment(digest))
+    }
+
     pub fn get_view_request(&self, owner: ValidatorId) -> Result<Vec<u8>, Error> {
         self.request(GetView(owner))
     }
@@ -401,6 +411,16 @@ impl SlotsEngine<'_> {
         peer: ValidatorId,
         key: &PublicKey,
     ) -> Result<Vec<Outbound>, Error> {
+        self.receive_request_with_limit(frame, peer, key, DEFAULT_GET_MESSAGES_PORTION_BYTES)
+    }
+
+    pub fn receive_request_with_limit(
+        &mut self,
+        frame: &[u8],
+        peer: ValidatorId,
+        key: &PublicKey,
+        limit: usize,
+    ) -> Result<Vec<Outbound>, Error> {
         let parsed = ParsedFrame::parse(frame, self.check)?;
         let msg = &parsed.message;
         if !matches!(
@@ -411,6 +431,10 @@ impl SlotsEngine<'_> {
         }
         if msg.sender != peer || ValidatorId::from_public_key(key)? != peer {
             return Err(Error::WrongSigner);
+        }
+        if matches!(msg.body, GetMessages { .. }) {
+            parsed.verify(key)?;
+            return self.answer_get_messages_with_limit(msg, limit);
         }
         self.receive_sync(parsed, Some(key))
     }
@@ -711,6 +735,15 @@ impl SlotsEngine<'_> {
         {
             return Err(Error::InconsistentLog);
         }
+        // A surviving CHECK may mention a losing proposal in a retired slot.
+        let state = &mut restored.state;
+        state
+            .mentioners
+            .retain(|(k, _), _| !state.pruned_slots.contains_key(k));
+        state.requested.retain(|_, slots| {
+            slots.retain(|k| !state.pruned_slots.contains_key(k));
+            !slots.is_empty()
+        });
         restored.advance_time(self.now_ms);
         restored.requested_keys = std::mem::take(&mut self.requested_keys);
         *self = restored;
