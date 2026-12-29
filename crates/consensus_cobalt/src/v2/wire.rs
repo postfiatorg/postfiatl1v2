@@ -1,5 +1,5 @@
 //! Appendix A. All readers consume exactly one object. Message lengths cover
-//! the payload and (where present) the signature, never the length itself.
+//! the payload and signature, never the length itself.
 
 use postfiat_crypto_provider::{
     hash_bytes, sha3_256_bytes, signature, SignatureError, SignatureKeyPair,
@@ -150,13 +150,11 @@ fn sign(
     if keys.scheme != MlDsa87 {
         return Err(Error::InvalidKey);
     }
-    // The provider's deterministic FIPS 204 variant makes replay byte-exact.
-    let sig = signature::sign_with_seed(
+    let sig = signature::sign(
         MlDsa87,
         &keys.private_key,
         COBALT_SIGNATURE_CONTEXT,
         &signed_bytes(tag, payload),
-        &[0; 32],
     )?;
     verify(id, &keys.public_key, tag, payload, &sig)?;
     Ok(sig)
@@ -176,7 +174,7 @@ impl Chain {
         protocol_version: u32,
     ) -> Result<Self, Error> {
         let chain_id = chain_id.into();
-        if !(1..=64).contains(&chain_id.len()) {
+        if chain_id.len() > 64 {
             return Err(Error::Length);
         }
         if !chain_id.is_ascii() {
@@ -402,8 +400,8 @@ fn split_signature(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 }
 
 /// Appendix A requires a canonical compressed, non-identity prime-order G2
-/// point. The ML-DSA provider has no BLS interface. The caller supplies this
-/// predicate from its BLS library, or returns false if unavailable.
+/// point. STEP 6 will supply full curve and subgroup validation here once
+/// the BLS12-381 library is agreed in #925. Reject keys if unavailable.
 pub type CheckCoinKey<'a> = &'a dyn Fn(&[u8; 96]) -> bool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,7 +409,10 @@ pub struct CoinKey([u8; 96]);
 
 impl CoinKey {
     pub fn new(bytes: [u8; 96], check: CheckCoinKey<'_>) -> Result<Self, Error> {
-        if !check(&bytes) {
+        if bytes == [0; 96]
+            || (bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0))
+            || !check(&bytes)
+        {
             return Err(Error::InvalidKey);
         }
         Ok(Self(bytes))
@@ -576,8 +577,6 @@ pub enum MessageBody {
     },
     GetAmendment(Digest),
     Amendment(Amendment),
-    GetKey(ValidatorId),
-    Key(Box<PublicKey>),
 }
 
 impl MessageBody {
@@ -588,13 +587,7 @@ impl MessageBody {
             Self::Ready { .. } => 3,
             Self::GetAmendment(_) => 22,
             Self::Amendment(_) => 23,
-            Self::GetKey(_) => 26,
-            Self::Key(_) => 27,
         }
-    }
-
-    pub fn is_signed(&self) -> bool {
-        !matches!(self, Self::GetKey(_) | Self::Key(_))
     }
 }
 
@@ -613,7 +606,7 @@ impl Message {
             Init(a) | Amendment(a) if a.chain != self.chain => Err(Error::WrongChain),
             Init(a) if a.slot != self.slot => Err(Error::WrongSlot),
             Init(_) | Echo { .. } | Ready { .. } if self.slot > 0 => Ok(()),
-            GetAmendment(_) | Amendment(_) | GetKey(_) | Key(_) if self.slot == 0 => Ok(()),
+            GetAmendment(_) | Amendment(_) if self.slot == 0 => Ok(()),
             _ => Err(Error::WrongSlot),
         }
     }
@@ -638,11 +631,6 @@ impl Message {
                 out.extend_from_slice(&amendment_digest.0);
             }
             MessageBody::GetAmendment(d) => out.extend_from_slice(&d.0),
-            MessageBody::GetKey(id) => out.extend_from_slice(&id.0),
-            MessageBody::Key(key) => {
-                signature::validate_public_key(MlDsa87, key.as_ref())?;
-                out.extend_from_slice(key.as_ref());
-            }
         }
         Ok(out)
     }
@@ -651,14 +639,10 @@ impl Message {
         Ok(Digest::tagged(MESSAGE_TAG, &self.payload()?))
     }
 
-    /// Only the two key messages are unsigned.
     pub fn encode(&self, keys: Option<&SignatureKeyPair>) -> Result<Vec<u8>, Error> {
         let mut bytes = self.payload()?;
-        match (self.body.is_signed(), keys) {
-            (true, Some(keys)) => bytes.extend(sign(self.sender, keys, MESSAGE_TAG, &bytes)?),
-            (false, None) => {}
-            _ => return Err(Error::WrongSigner),
-        }
+        let keys = keys.ok_or(Error::WrongSigner)?;
+        bytes.extend(sign(self.sender, keys, MESSAGE_TAG, &bytes)?);
         if bytes.len() > MAX_MESSAGE_BYTES {
             return Err(Error::Length);
         }
@@ -667,23 +651,19 @@ impl Message {
         Ok(frame)
     }
 
-    /// For KEY the caller must compare the returned key's ID to the requested
-    /// ID. The responder may be handing out another validator's key.
     pub fn decode(
         frame: &[u8],
         key: Option<&[u8]>,
         check: CheckCoinKey<'_>,
     ) -> Result<Self, Error> {
         let parsed = ParsedFrame::parse(frame, check)?;
-        if parsed.message.body.is_signed() {
-            parsed.verify(key.ok_or(Error::WrongSigner)?)?;
-        }
+        parsed.verify(key.ok_or(Error::WrongSigner)?)?;
         Ok(parsed.message)
     }
 }
 
-/// Internal only. The engine can request a missing key before verification.
-/// No signed message may affect a run until authenticated.
+/// The engine checks the sender against its view before verification.
+/// The parsed message must never affect a run until authenticated.
 pub(super) struct ParsedFrame<'a> {
     pub message: Message,
     payload: &'a [u8],
@@ -702,11 +682,10 @@ impl<'a> ParsedFrame<'a> {
         let sender = ValidatorId(r.array()?);
         let slot = r.u64()?;
         let kind = r.byte()?;
-        let (payload, signature) = match kind {
-            1..=3 | 22 | 23 => split_signature(bytes)?,
-            26 | 27 => (bytes, &[][..]),
-            _ => return Err(Error::UnsupportedType(kind)),
-        };
+        if !matches!(kind, 1..=3 | 22 | 23) {
+            return Err(Error::UnsupportedType(kind));
+        }
+        let (payload, signature) = split_signature(bytes)?;
         let header_len = bytes.len() - r.0.len();
         let mut fields = Reader(payload.get(header_len..).ok_or(Error::Length)?);
         let body = match kind {
@@ -734,12 +713,6 @@ impl<'a> ParsedFrame<'a> {
                 }
             }
             22 => MessageBody::GetAmendment(Digest(fields.array()?)),
-            26 => MessageBody::GetKey(ValidatorId(fields.array()?)),
-            27 => {
-                let key: PublicKey = fields.array()?;
-                signature::validate_public_key(MlDsa87, &key)?;
-                MessageBody::Key(Box::new(key))
-            }
             _ => return Err(Error::UnsupportedType(kind)),
         };
         fields.finish()?;

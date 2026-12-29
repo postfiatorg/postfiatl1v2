@@ -90,26 +90,18 @@ fn ballot(i: usize, a: &Amendment) -> Ballot {
     }
 }
 
-fn node(i: usize, mode: RunKeyMode) -> BroadcastEngine<'static> {
-    BroadcastEngine::new(
-        uniform(i),
-        mode,
-        &six().keys[i],
-        &six().public,
-        &fixture_key,
-    )
-    .unwrap()
+fn node(i: usize) -> BroadcastEngine<'static> {
+    BroadcastEngine::new(uniform(i), &six().keys[i], &six().public, &fixture_key).unwrap()
 }
 
 fn frame(i: usize, slot: u64, body: MessageBody) -> Vec<u8> {
-    let signer = body.is_signed().then_some(&six().keys[i]);
     Message {
         chain: chain(),
         sender: six().ids[i],
         slot,
         body,
     }
-    .encode(signer)
+    .encode(Some(&six().keys[i]))
     .unwrap()
 }
 
@@ -155,7 +147,7 @@ fn codes(out: &[Outbound]) -> Vec<u8> {
 #[test]
 fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/v2");
-    let mut checked = 0;
+    let mut checked = BTreeSet::new();
     for file in std::fs::read_dir(dir).unwrap() {
         let path = file.unwrap().path();
         if path.ends_with("tests.rs") {
@@ -171,7 +163,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
             .collect();
         for banned in [
             "::fs",
-            "::io::",
+            "::io",
             "::net",
             "::time",
             "::thread",
@@ -181,6 +173,9 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
             "tokio",
             "async_std",
             "std::{",
+            "std::process",
+            "std::os",
+            "std::env",
             "TcpStream",
             "UdpSocket",
             "reqwest",
@@ -202,9 +197,202 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
         ] {
             assert!(!code.contains(banned), "{path:?} contains {banned}");
         }
-        checked += 1;
+        checked.insert(path.file_name().unwrap().to_str().unwrap().to_owned());
     }
-    assert_eq!(checked, 4);
+    assert_eq!(
+        checked,
+        ["broadcast.rs", "mod.rs", "view.rs", "wire.rs"]
+            .map(str::to_owned)
+            .into()
+    );
+}
+
+fn chain_bytes() -> Vec<u8> {
+    let mut bytes = b"\x12postfiat-testnet-1".to_vec();
+    bytes.extend_from_slice(&[0x70; 48]);
+    bytes.extend_from_slice(&[1, 2, 3, 4]);
+    bytes
+}
+
+#[test]
+fn appendix_a_view_and_signed_view_exact_bytes_and_member_limits() {
+    let owner = six().ids[0];
+    let key = &six().keys[0];
+    let v = TrustView::new(
+        chain(),
+        owner,
+        0x0102030405060708,
+        0x1020304050607080,
+        vec![
+            subset(&[id(1), id(2), id(3), id(4)], 1, 3),
+            subset(&[id(5)], 0, 1),
+        ],
+    )
+    .unwrap();
+    let mut header = chain_bytes();
+    header.extend_from_slice(&owner.0);
+    header.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    header.extend_from_slice(&[0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]);
+    let mut raw = header.clone();
+    raw.extend_from_slice(&[0, 2, 0, 4, 0, 1, 0, 3]);
+    for i in 1..=4 {
+        raw.extend_from_slice(&[i; 32]);
+    }
+    raw.extend_from_slice(&[0, 1, 0, 0, 0, 1]);
+    raw.extend_from_slice(&[5; 32]);
+    assert_eq!(v.encode(), raw);
+    assert_eq!(TrustView::decode(&raw).unwrap(), v);
+    let signed = v.sign(key).unwrap().encode();
+    assert_eq!(signed.len(), raw.len() + 4627);
+    assert_eq!(&signed[..raw.len()], raw);
+    signature::verify(
+        MlDsa87,
+        &key.public_key,
+        b"postfiat.cobalt.v2",
+        &[b"postfiat.cobalt.view.v2\0".as_slice(), &raw].concat(),
+        &signed[raw.len()..],
+    )
+    .unwrap();
+
+    for count in [0u16, 1001] {
+        let mut bytes = header.clone();
+        bytes.extend_from_slice(&count.to_be_bytes());
+        assert_eq!(TrustView::decode(&bytes), Err(Error::InvalidView));
+    }
+    // Each subset is sound on its own. Repeated members count in both.
+    let mut large = vec![0x01, 0xf5, 0, 0, 0, 251];
+    for i in 0..501u16 {
+        large.extend_from_slice(&[0; 30]);
+        large.extend_from_slice(&i.to_be_bytes());
+    }
+    assert_eq!(
+        EssentialSubset::decode(&large).unwrap().members().len(),
+        501
+    );
+    header.extend_from_slice(&[0, 2]);
+    header.extend_from_slice(&large);
+    header.extend_from_slice(&large);
+    assert_eq!(TrustView::decode(&header), Err(Error::InvalidView));
+}
+
+#[test]
+fn appendix_a_amendment_field_order_action_codes_and_switch_bytes() {
+    let a = change(0);
+    let mut header = chain_bytes();
+    header.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 7]);
+    header.extend_from_slice(&[0x55; 48]);
+    let check = |body, fields: Vec<u8>| {
+        let amendment = Amendment { body, ..a.clone() };
+        let mut expected = header.clone();
+        expected.extend(fields);
+        assert_eq!(amendment.encode().unwrap(), expected);
+        assert_eq!(
+            Amendment::decode(&expected, &fixture_key).unwrap(),
+            amendment
+        );
+    };
+    let key = six().public[2];
+    for (code, action) in [
+        (1, ValidatorAction::Add(Box::new(key))),
+        (2, ValidatorAction::Replace(Box::new(key))),
+        (3, ValidatorAction::Remove),
+    ] {
+        let mut fields = vec![1, code];
+        fields.extend_from_slice(&[7; 32]);
+        fields.extend_from_slice(if code == 3 { &[0; 2592] } else { &key });
+        check(AmendmentBody::Validator { id: id(7), action }, fields);
+    }
+    for (enabled, flag) in [(false, 0), (true, 1)] {
+        check(
+            AmendmentBody::RuleSwitch {
+                name: "ab".into(),
+                enabled,
+            },
+            vec![2, 2, b'a', b'b', flag],
+        );
+    }
+    let mut fields = vec![4, 2];
+    fields.extend_from_slice(&[9; 32]);
+    fields.extend_from_slice(&generator());
+    check(
+        AmendmentBody::RemoveCoinKey {
+            dealer: id(9),
+            key: CoinKey::new(generator(), &fixture_key).unwrap(),
+        },
+        fields,
+    );
+}
+
+#[test]
+fn appendix_a_chain_lengths_and_zero_slot_constraints() {
+    for len in [0, 64] {
+        let c = Chain::new("x".repeat(len), [0; 48], 1).unwrap();
+        assert_eq!(c.encode()[0] as usize, len);
+        assert_eq!(Chain::decode(&c.encode()).unwrap(), c);
+    }
+    assert_eq!(Chain::new("x".repeat(65), [0; 48], 1), Err(Error::Length));
+    let mut too_long = vec![65];
+    too_long.extend_from_slice(&[0; 65 + 48 + 4]);
+    assert_eq!(Chain::decode(&too_long), Err(Error::Length));
+
+    let a = change(9);
+    let mut bytes = a.encode().unwrap();
+    let slot = chain_bytes().len();
+    bytes[slot..slot + 8].fill(0);
+    assert_eq!(
+        Amendment::decode(&bytes, &fixture_key),
+        Err(Error::WrongSlot)
+    );
+    let zero = Amendment {
+        slot: 0,
+        ..a.clone()
+    };
+    assert_eq!(zero.encode(), Err(Error::WrongSlot));
+
+    let b = ballot(0, &a);
+    for (mut raw, wrong_slot) in [
+        (frame(0, 7, MessageBody::Init(a.clone())), 0),
+        (vote(0, b, false), 0),
+        (vote(0, b, true), 0),
+        (
+            frame(0, 0, MessageBody::GetAmendment(b.amendment_digest)),
+            1,
+        ),
+        (frame(0, 0, MessageBody::Amendment(a.clone())), 1),
+    ] {
+        let mut msg = read(0, &raw);
+        msg.slot = wrong_slot.into();
+        assert_eq!(msg.encode(Some(&six().keys[0])), Err(Error::WrongSlot));
+        raw[4 + slot + 32 + 7] = wrong_slot;
+        assert_eq!(
+            Message::decode(&raw, Some(&six().public[0]), &fixture_key),
+            Err(Error::WrongSlot)
+        );
+    }
+    let mut msg = Message {
+        chain: chain(),
+        sender: six().ids[0],
+        slot: 0,
+        body: MessageBody::Amendment(a),
+    };
+    let mut raw = msg.encode(Some(&six().keys[0])).unwrap();
+    msg.chain.protocol_version += 1;
+    assert_eq!(msg.payload(), Err(Error::WrongChain));
+    raw[4 + slot - 1] ^= 1;
+    assert_eq!(
+        Message::decode(&raw, Some(&six().public[0]), &fixture_key),
+        Err(Error::WrongChain)
+    );
+}
+
+#[test]
+fn appendix_a_rejects_an_oversized_frame_even_when_its_length_prefix_matches() {
+    let mut bytes = vec![0; MAX_MESSAGE_BYTES + 5];
+    bytes[..4].copy_from_slice(&((MAX_MESSAGE_BYTES + 1) as u32).to_be_bytes());
+    assert_eq!(
+        Message::decode(&bytes, Some(&six().public[0]), &fixture_key),
+        Err(Error::Length)
+    );
 }
 
 #[test]
@@ -214,12 +402,12 @@ fn appendix_a_sizes_domains_and_signed_round_trips() {
     assert_eq!(sender.0, sha3_256_bytes(&key.public_key));
     assert_eq!(key.public_key.len(), 2592);
     let c = chain();
-    assert_eq!(c.encode()[0], 18);
+    assert_eq!(c.encode(), chain_bytes());
     assert_eq!(&c.encode()[67..], &[1, 2, 3, 4]);
     assert_eq!(Chain::decode(&c.encode()).unwrap(), c);
     let a = change(0x0102030405060708);
     let d = a.digest().unwrap();
-    let mut expected = c.encode();
+    let mut expected = chain_bytes();
     expected.extend_from_slice(&7u64.to_be_bytes());
     expected.extend_from_slice(&[0x55; 48]);
     expected.extend_from_slice(b"\x03\x03fee\x01\x02\x03\x04\x05\x06\x07\x08");
@@ -231,7 +419,7 @@ fn appendix_a_sizes_domains_and_signed_round_trips() {
         let bytes = vote(0, ballot(1, &a), ready);
         assert_eq!(bytes.len() - 4, 4819);
         assert_eq!(bytes[..4], 4819u32.to_be_bytes());
-        let mut payload = c.encode();
+        let mut payload = chain_bytes();
         payload.extend_from_slice(&sender.0);
         payload.extend_from_slice(&7u64.to_be_bytes());
         payload.push(if ready { 3 } else { 2 });
@@ -243,7 +431,9 @@ fn appendix_a_sizes_domains_and_signed_round_trips() {
             message.digest().unwrap(),
             digest(b"postfiat.cobalt.message.v2", &payload)
         );
-        assert_eq!(message.encode(Some(key)).unwrap(), bytes);
+        let signed_again = message.encode(Some(key)).unwrap();
+        assert_ne!(signed_again, bytes);
+        assert_eq!(read(0, &signed_again), message);
         signature::verify(
             MlDsa87,
             &key.public_key,
@@ -388,10 +578,14 @@ fn appendix_a_amendments_canonical_actions_and_lengths() {
         .encode()
         .is_err());
     }
-    for name in ["".to_owned(), "x".repeat(65), "☂".into()] {
+    for name in ["x".repeat(65), "☂".into()] {
         assert!(Chain::new(name, [0; 48], 1).is_err());
     }
-    assert!(CoinKey::new([0; 96], &fixture_key).is_err());
+    let mut infinity = [0; 96];
+    infinity[0] = 0xc0;
+    for invalid in [[0; 96], infinity] {
+        assert_eq!(CoinKey::new(invalid, &|_| true), Err(Error::InvalidKey));
+    }
 }
 
 #[test]
@@ -414,8 +608,8 @@ fn appendix_a_refuses_malformed_views_frames_signatures_and_reserved_types() {
     let bytes = vote(0, ballot(0, &change(12)), false);
     let type_pos = 4 + chain().encode().len() + 32 + 8;
     for kind in [
-        0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 28, 29, 30,
-        255,
+        0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28,
+        29, 30, 255,
     ] {
         let mut bad = bytes.clone();
         bad[type_pos] = kind;
@@ -424,7 +618,7 @@ fn appendix_a_refuses_malformed_views_frames_signatures_and_reserved_types() {
             Err(Error::UnsupportedType(kind))
         );
     }
-    let mut receiver = node(1, RunKeyMode::PerBallot);
+    let mut receiver = node(1);
     for len in [0, 1, 3, 4, 5, 40, type_pos, bytes.len() - 1] {
         assert!(receiver.receive(&bytes[..len]).is_err());
     }
@@ -461,18 +655,18 @@ fn appendix_a_refuses_malformed_views_frames_signatures_and_reserved_types() {
     msg.slot = 7;
     msg.chain.protocol_version += 1;
     assert_eq!(msg.payload(), Err(Error::WrongChain));
-    msg.body = MessageBody::GetKey(id(1));
+    msg.body = MessageBody::GetAmendment(Digest([1; 48]));
     assert_eq!(msg.payload(), Err(Error::WrongSlot));
     msg.slot = 0;
-    assert!(msg.encode(Some(&six().keys[0])).is_err());
+    assert_eq!(msg.encode(None), Err(Error::WrongSigner));
     assert_eq!(
-        receiver.receive(&msg.encode(None).unwrap()),
+        receiver.receive(&msg.encode(Some(&six().keys[0])).unwrap()),
         Err(Error::WrongChain)
     );
 }
 
 #[test]
-fn cob_2_cob_3_exhaustive_quorums_share_honest_linked_no_contradiction_and_run_strong_gives_weak() {
+fn cob_2_cob_3_small_subsets_n_1_to_6_quorum_overlap_and_support() {
     // Independent enumeration from cobalt-v2-history.md. The two support
     // counterexamples test overlap. Liveness additionally needs 2*t < q.
     for n in 1..=6usize {
@@ -689,13 +883,9 @@ fn cob_6_cob_7_echo_once_ready_once_and_late_rules() {
     let mut sent = Vec::new();
     for (i, &(action, value)) in events.iter().enumerate() {
         let step = run.apply(action, value).unwrap();
-        if step.changed {
-            assert!(!matches!(i, 0..=2 | 4 | 7));
-        }
+        assert_eq!(step.changed, !matches!(i, 0..=2 | 4 | 7 | 11));
         sent.extend(step.sent.iter().map(|m| (i, *m, value)));
         assert_eq!(step.accepted, i == events.len() - 1);
-        let restored = BroadcastRun::from_stored_messages(uniform(0), p, &events[..=i]).unwrap();
-        assert_eq!(restored, run);
     }
     assert_eq!(sent, [(5, Ready(me), 0), (9, Echo(me), 0)]);
     assert_eq!(run.echo(p), Some(&0));
@@ -715,65 +905,52 @@ fn cob_6_cob_7_echo_once_ready_once_and_late_rules() {
 
 fn restore(
     i: usize,
-    mode: RunKeyMode,
-    keys: &[PublicKey],
-    log: &[StoredMessage],
+    frames: &[Vec<u8>],
+    supported: &[Amendment],
 ) -> (BroadcastEngine<'static>, Vec<Outbound>) {
-    BroadcastEngine::from_stored_messages(uniform(i), mode, &six().keys[i], keys, &fixture_key, log)
-        .unwrap()
+    BroadcastEngine::from_stored_messages(
+        uniform(i),
+        &six().keys[i],
+        &six().public,
+        frames,
+        supported,
+        &fixture_key,
+    )
+    .unwrap()
 }
 
 #[test]
-fn appendix_a_get_key_key_pending_signature_recheck_and_restart() {
-    let mode = RunKeyMode::PerBallot;
-    let mut receiver =
-        BroadcastEngine::new(uniform(1), mode, &six().keys[1], &[], &fixture_key).unwrap();
-    let mut holder = node(2, mode);
+fn cob_1_unknown_trusted_key_or_bad_signature_never_changes_state() {
+    let mut receiver = BroadcastEngine::new(uniform(1), &six().keys[1], &[], &fixture_key).unwrap();
     let a = change(12);
-    receiver.support(a.clone()).unwrap();
-    let valid = frame(0, 7, MessageBody::Init(a.clone()));
-    let mut forged = frame(0, 7, MessageBody::Init(change(13)));
-    *forged.last_mut().unwrap() ^= 1;
-    let request = receiver.receive(&forged).unwrap();
-    assert_eq!(codes(&request), [26]);
-    assert_eq!(request[0].recipient, Some(six().ids[0]));
-    assert_eq!(request[0].frame.len(), 4 + 112 + 32);
-    assert!(receiver.receive(&valid).unwrap().is_empty());
-    let (mut receiver, missing) = restore(1, mode, &[], receiver.stored_messages());
-    assert!(missing.is_empty());
-
-    let wrong = frame(2, 0, MessageBody::Key(Box::new(six().public[3])));
-    assert_eq!(receiver.receive(&wrong), Err(Error::InvalidKey));
-    let answer = holder.receive(&request[0].frame).unwrap();
-    assert_eq!(codes(&answer), [27]);
-    assert_eq!(answer[0].recipient, Some(six().ids[1]));
-    assert_eq!(answer[0].frame.len(), 4 + 112 + 2592);
-    let response = &answer[0].frame;
-    let mut short = response.clone();
-    short.pop();
-    short[..4].copy_from_slice(&(112 + 2591u32).to_be_bytes());
-    assert!(receiver.receive(&short).is_err());
-    let out = receiver.receive(response).unwrap();
-    assert_eq!(codes(&out), [2]);
-    assert_eq!(
-        read(1, &out[0].frame).body,
-        MessageBody::Echo {
-            proposer: six().ids[0],
-            amendment_digest: a.digest().unwrap()
-        }
-    );
-    assert!(receiver.amendment(change(13).digest().unwrap()).is_none());
-    assert!(receiver.receive(&forged).is_err());
-    assert!(receiver.receive(&valid).unwrap().is_empty());
-    let (again, missing) = restore(1, mode, &[], receiver.stored_messages());
-    assert!(missing.is_empty());
-    assert_eq!(again.stored_messages(), receiver.stored_messages());
+    let b = ballot(0, &a);
+    let mut known = node(1);
+    for mut bytes in [
+        frame(0, 7, MessageBody::Init(a.clone())),
+        vote(0, b, false),
+        vote(0, b, true),
+        frame(0, 0, MessageBody::GetAmendment(b.amendment_digest)),
+        frame(0, 0, MessageBody::Amendment(a.clone())),
+    ] {
+        assert_eq!(receiver.receive(&bytes), Err(Error::WrongSigner));
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(matches!(known.receive(&bytes), Err(Error::Signature(_))));
+    }
+    for n in [&receiver, &known] {
+        assert!(n.stored_messages().is_empty());
+        assert!(n.amendment(b.amendment_digest).is_none());
+        assert!(n.requested_slots(b.amendment_digest).is_none());
+    }
+    let (mut restored, due) = restore(1, receiver.stored_messages(), std::slice::from_ref(&a));
+    assert!(due.is_empty() && restored.stored_messages().is_empty());
+    let init = frame(0, 7, MessageBody::Init(a));
+    assert_eq!(codes(&restored.receive(&init).unwrap()), [2]);
 }
 
 #[test]
 fn cob_6_get_amendment_checks_digest_and_slot_and_does_not_count_as_init() {
-    let mut source = node(0, RunKeyMode::PerBallot);
-    let mut receiver = node(1, RunKeyMode::PerBallot);
+    let mut source = node(0);
+    let mut receiver = node(1);
     let a = change(21);
     let b = ballot(0, &a);
     source.support(a.clone()).unwrap();
@@ -797,18 +974,21 @@ fn cob_6_get_amendment_checks_digest_and_slot_and_does_not_count_as_init() {
         receiver.receive(&frame(0, 0, MessageBody::Amendment(change(22)))),
         Err(Error::WrongAmendment)
     );
-    let mut other = node(2, RunKeyMode::PerBallot);
+    let mut other = node(2);
     other
         .receive(&vote(0, Ballot { slot: 8, ..b }, false))
         .unwrap();
     assert_eq!(other.receive(&answer[0].frame), Err(Error::WrongAmendment));
-    let (mut receiver, _) = restore(
-        1,
-        RunKeyMode::PerBallot,
-        &six().public,
-        receiver.stored_messages(),
-    );
+    let (mut receiver, due) = restore(1, receiver.stored_messages(), &[]);
+    assert!(due.is_empty());
     assert!(receiver.receive(&answer[0].frame).unwrap().is_empty());
+    assert!(receiver.receive(&answer[0].frame).unwrap().is_empty());
+    assert_eq!(
+        receiver.stored_messages(),
+        std::slice::from_ref(&proposal[1].frame)
+    );
+    assert_eq!(source.stored_messages().len(), 2);
+    assert!(receiver.requested_slots(b.amendment_digest).is_none());
     assert_eq!(receiver.amendment(b.amendment_digest), Some(&a));
     assert!(receiver.support(a).unwrap().is_empty());
     assert_eq!(codes(&receiver.receive(&proposal[0].frame).unwrap()), [2]);
@@ -818,59 +998,44 @@ fn cob_6_get_amendment_checks_digest_and_slot_and_does_not_count_as_init() {
 fn cob_6_cob_20_runs_separate_slots_proposers_and_ballots() {
     let a = change(1);
     let b = change(2);
-    for mode in [RunKeyMode::PerProposerSlot, RunKeyMode::PerBallot] {
-        let mut n = node(0, mode);
-        n.support(a.clone()).unwrap();
-        n.support(b.clone()).unwrap();
-        let first = frame(5, 7, MessageBody::Init(a.clone()));
-        assert_eq!(codes(&n.receive(&first).unwrap()), [2]);
-        assert!(n.receive(&first).unwrap().is_empty());
-        let other = n
-            .receive(&frame(5, 7, MessageBody::Init(b.clone())))
-            .unwrap();
-        assert_eq!(
-            codes(&other),
-            if mode == RunKeyMode::PerBallot {
-                vec![2]
-            } else {
-                vec![]
-            }
-        );
-        assert_eq!(
-            codes(
-                &n.receive(&frame(4, 7, MessageBody::Init(a.clone())))
-                    .unwrap()
-            ),
-            [2]
-        );
-        let next = Amendment {
-            slot: 8,
-            ..a.clone()
-        };
-        let init = frame(5, 8, MessageBody::Init(next.clone()));
-        assert!(n.receive(&init).unwrap().is_empty());
-        assert_eq!(codes(&n.support(next.clone()).unwrap()), [2]);
+    let mut n = node(0);
+    n.support(a.clone()).unwrap();
+    n.support(b.clone()).unwrap();
+    let first = frame(5, 7, MessageBody::Init(a.clone()));
+    assert_eq!(codes(&n.receive(&first).unwrap()), [2]);
+    assert!(n.receive(&first).unwrap().is_empty());
+    let other = n
+        .receive(&frame(5, 7, MessageBody::Init(b.clone())))
+        .unwrap();
+    assert_eq!(codes(&other), [2]);
+    assert_eq!(
+        codes(
+            &n.receive(&frame(4, 7, MessageBody::Init(a.clone())))
+                .unwrap()
+        ),
+        [2]
+    );
+    let next = Amendment {
+        slot: 8,
+        ..a.clone()
+    };
+    let init = frame(5, 8, MessageBody::Init(next.clone()));
+    assert!(n.receive(&init).unwrap().is_empty());
+    assert_eq!(codes(&n.support(next.clone()).unwrap()), [2]);
 
-        let good = ballot(5, &a);
-        let evil = ballot(5, &b);
-        assert!(n.receive(&vote(1, good, true)).unwrap().is_empty());
-        assert!(n.receive(&vote(1, good, true)).unwrap().is_empty());
-        assert!(n.receive(&vote(2, ballot(4, &a), true)).unwrap().is_empty());
-        assert!(n
-            .receive(&vote(2, ballot(5, &next), true))
-            .unwrap()
-            .is_empty());
-        assert!(n.receive(&vote(2, evil, true)).unwrap().is_empty());
-        let conflict = n.receive(&vote(2, good, true)).unwrap();
-        if mode == RunKeyMode::PerProposerSlot {
-            assert!(conflict.is_empty());
-            assert_eq!(codes(&n.receive(&vote(3, good, true)).unwrap()), [3]);
-        } else {
-            assert_eq!(codes(&conflict), [3]);
-            assert_eq!(codes(&n.receive(&vote(1, evil, true)).unwrap()), [3]);
-        }
-        assert!(!n.accepted(good) && !n.accepted(evil));
-    }
+    let good = ballot(5, &a);
+    let evil = ballot(5, &b);
+    assert!(n.receive(&vote(1, good, true)).unwrap().is_empty());
+    assert!(n.receive(&vote(1, good, true)).unwrap().is_empty());
+    assert!(n.receive(&vote(2, ballot(4, &a), true)).unwrap().is_empty());
+    assert!(n
+        .receive(&vote(2, ballot(5, &next), true))
+        .unwrap()
+        .is_empty());
+    assert!(n.receive(&vote(2, evil, true)).unwrap().is_empty());
+    assert_eq!(codes(&n.receive(&vote(2, good, true)).unwrap()), [3]);
+    assert_eq!(codes(&n.receive(&vote(1, evil, true)).unwrap()), [3]);
+    assert!(!n.accepted(good) && !n.accepted(evil));
 }
 
 #[test]
@@ -896,16 +1061,7 @@ fn cob_7_untrusted_proposer_joins_on_weak_echo_in_asymmetric_views() {
     let mut nodes: Vec<_> = views
         .into_iter()
         .enumerate()
-        .map(|(i, v)| {
-            BroadcastEngine::new(
-                v,
-                RunKeyMode::PerBallot,
-                &six().keys[i],
-                &six().public,
-                &fixture_key,
-            )
-            .unwrap()
-        })
+        .map(|(i, v)| BroadcastEngine::new(v, &six().keys[i], &six().public, &fixture_key).unwrap())
         .collect();
     let a = change(5);
     for n in &mut nodes {
@@ -960,17 +1116,29 @@ enum Input {
 /// Only the test controls delivery order and interruptions.
 struct Example {
     nodes: Vec<BroadcastEngine<'static>>,
-    mode: RunKeyMode,
+    views: Vec<TrustView>,
     queue: Vec<(usize, Input)>,
     crash: bool,
     sent: Vec<(usize, MessageBody)>,
 }
 
 impl Example {
-    fn new(mode: RunKeyMode) -> Self {
+    fn new() -> Self {
+        Self::with_views((0..5).map(uniform).collect())
+    }
+
+    fn with_views(views: Vec<TrustView>) -> Self {
+        let nodes = views
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                BroadcastEngine::new(v.clone(), &six().keys[i], &six().public, &fixture_key)
+                    .unwrap()
+            })
+            .collect();
         Self {
-            nodes: (0..5).map(|i| node(i, mode)).collect(),
-            mode,
+            nodes,
+            views,
             queue: vec![],
             crash: false,
             sent: vec![],
@@ -979,7 +1147,6 @@ impl Example {
 
     fn step(&mut self, i: usize, input: Input) {
         let n = &mut self.nodes[i];
-        let start = n.stored_messages().len();
         let output = match input {
             Input::Propose(a) => n.propose(a),
             Input::Support(a) => n.support(a),
@@ -988,32 +1155,35 @@ impl Example {
         .unwrap();
 
         if self.crash {
-            let log = n.stored_messages().to_vec();
-            // Discard all state, including any messages sent by this transition.
-            *n = node(i, self.mode);
-            for cut in start..=log.len() {
-                let (restored, missing) = restore(i, self.mode, &six().public, &log[..cut]);
-                if cut == start {
-                    assert!(missing.is_empty());
-                    assert_eq!(restored.stored_messages(), &log[..cut]);
-                } else {
-                    let suffix: Vec<_> = missing.into_iter().map(StoredMessage::Sent).collect();
-                    assert_eq!(suffix, log[cut..]);
-                    assert_eq!(restored.stored_messages(), log);
-                }
-                *n = restored;
-            }
+            let mut frames = n.stored_messages().to_vec();
+            frames.reverse();
+            let supported: Vec<_> = n.supported_amendments().cloned().collect();
+            let (restored, due) = BroadcastEngine::from_stored_messages(
+                self.views[i].clone(),
+                &six().keys[i],
+                &six().public,
+                &frames,
+                &supported,
+                &fixture_key,
+            )
+            .unwrap();
+            assert!(due.is_empty());
+            assert_eq!(restored.stored_messages(), frames);
+            *n = restored;
         }
         for out in output {
             let msg = read(i, &out.frame);
             if msg.slot != 0 {
-                // Every test using this driver has only one proposal run
-                // with honest sends. Check uniqueness across every restart.
+                // An honest validator sends each message once per ballot,
+                // including across crashes and changes of signature randomness.
                 assert!(!self
                     .sent
                     .iter()
-                    .any(|(from, m)| *from == i && m.type_code() == msg.body.type_code()));
+                    .any(|(from, m)| *from == i && *m == msg.body));
+                assert!(n.stored_messages().contains(&out.frame));
                 self.sent.push((i, msg.body));
+            } else {
+                assert!(!n.stored_messages().contains(&out.frame));
             }
             for j in 0..5 {
                 if j != i && out.recipient.is_none_or(|id| id == six().ids[j]) {
@@ -1043,8 +1213,8 @@ impl Example {
 }
 
 #[test]
-fn cob_7_example_lean_broadcast_consistency_reliability_validity_democracy_censorship_resilience() {
-    let mut e = Example::new(RunKeyMode::PerBallot);
+fn cob_7_example_lean_six_validator_scenario() {
+    let mut e = Example::new();
     let a = change(0);
     let evil = change(1);
     let b = ballot(0, &a);
@@ -1094,7 +1264,7 @@ fn cob_7_democracy_non_supporter_sends_ready_on_strong_echo_or_weak_ready() {
     let a = change(0);
     let b = ballot(0, &a);
     for strong_echo in [true, false] {
-        let mut e = Example::new(RunKeyMode::PerBallot);
+        let mut e = Example::new();
         let supporters: BTreeSet<_> = (0..4).collect();
         for &i in &supporters {
             e.step(i, Input::Support(a.clone()));
@@ -1128,7 +1298,7 @@ fn cob_7_democracy_non_supporter_sends_ready_on_strong_echo_or_weak_ready() {
 }
 
 #[test]
-fn cob_7_broadcast_consistency_reliability_24_signed_equivocating_proposer_schedules() {
+fn cob_7_cob_12_per_ballot_24_signed_equivocating_proposer_schedules() {
     let values = [change(0), change(1)];
     let ballots = values.each_ref().map(|a| ballot(5, a));
     let inits = values
@@ -1136,13 +1306,12 @@ fn cob_7_broadcast_consistency_reliability_24_signed_equivocating_proposer_sched
         .map(|a| frame(5, 7, MessageBody::Init(a.clone())));
     let echoes = ballots.map(|b| vote(5, b, false));
     let readies = ballots.map(|b| vote(5, b, true));
-    let mut converged = 0;
     for seed in 0..24 {
-        let mut e = Example::new(RunKeyMode::PerProposerSlot);
+        let mut e = Example::new();
         for i in 0..5 {
             let value = usize::from(i >= 2);
-            // Different INITs by recipient and contradictory duplicates by
-            // sender. In half the schedules everybody supports only value 0.
+            // The liar splits INITs by recipient. In half the schedules
+            // everyone supports both independent ballots.
             for bytes in [
                 &inits[value],
                 &echoes[value],
@@ -1160,18 +1329,64 @@ fn cob_7_broadcast_consistency_reliability_24_signed_equivocating_proposer_sched
         }
         e.drain(0xc0ba17 + seed);
         let results = ballots.map(|b| e.decisions(b));
-        assert!(
-            matches!(results, [0, 0] | [5, 0] | [0, 5]),
-            "seed {seed} {results:?}"
-        );
-        if seed % 2 == 0 {
-            assert_eq!(results, [5, 0]);
-        }
-        if results != [0, 0] {
-            converged += 1;
-        }
+        let expected = if seed % 2 == 0 { [5, 0] } else { [5, 5] };
+        assert_eq!(results, expected, "seed {seed}");
     }
-    assert!(converged >= 12);
+}
+
+#[test]
+fn cob_7_asymmetric_views_partial_support_and_restart_with_an_equivocating_proposer() {
+    let ids = &six().ids;
+    let common = subset(&ids[..5], 1, 4);
+    let views: Vec<_> = (0..6)
+        .map(|i| {
+            let mut subsets = vec![common.clone()];
+            if i < 3 {
+                subsets.push(subset(ids, 1, 5));
+            }
+            view(ids[i], subsets)
+        })
+        .collect();
+    let working: Validators = ids[..5].iter().copied().collect();
+    let graph = TrustGraph::new(views.clone(), [ids[5]].into(), working.clone()).unwrap();
+    assert_eq!(graph.unblocked_validators(), working);
+    assert!(graph.is_strongly_connected(ids[0]));
+    assert!(views[0].trusts(ids[5]) && !views[4].trusts(ids[5]));
+
+    let a = change(9);
+    let b = change(10);
+    let first = ballot(5, &a);
+    let second = ballot(5, &b);
+    for seed in 0..4 {
+        let mut e = Example::with_views(views[..5].to_vec());
+        e.crash = seed % 2 == 1;
+        for i in 0..5 {
+            // Only 0 and 1 get INIT(a). The others must join via weak ECHO.
+            let chosen = if i < 2 { &a } else { &b };
+            for bytes in [
+                frame(5, 7, MessageBody::Init(chosen.clone())),
+                vote(5, first, false),
+                vote(5, second, false),
+                vote(5, if i < 2 { first } else { second }, true),
+            ] {
+                e.queue.push((i, Input::Frame(bytes)));
+            }
+            if i < 4 {
+                e.queue.push((i, Input::Support(a.clone())));
+            }
+            if i >= 2 {
+                e.queue.push((i, Input::Support(b.clone())));
+            }
+        }
+        e.drain(0x926 + seed);
+        assert_eq!(e.decisions(first), 5);
+        assert_eq!(e.decisions(second), 0);
+        assert_eq!(e.senders(3), (0..5).collect());
+        let echoed: BTreeSet<_> = e.sent.iter().filter_map(|(i, m)| {
+            matches!(m, MessageBody::Echo { amendment_digest, .. } if *amendment_digest == first.amendment_digest).then_some(*i)
+        }).collect();
+        assert_eq!(echoed, (0..4).collect());
+    }
 }
 
 #[test]
@@ -1227,50 +1442,32 @@ fn cob_7_broadcast_consistency_reliability_200_pure_byzantine_schedules() {
 
 #[test]
 fn cob_6_cob_7_crash_every_wire_transition_late_support_and_no_self_contradiction() {
-    for mode in [RunKeyMode::PerProposerSlot, RunKeyMode::PerBallot] {
-        let mut e = Example::new(mode);
-        let a = change(17);
-        let b = ballot(0, &a);
-        e.crash = true;
-        e.step(0, Input::Support(a.clone()));
-        e.step(0, Input::Propose(a.clone()));
-        // A local yes after INIT, as well as one after ECHOs have accumulated.
-        e.step(1, Input::Frame(frame(0, 7, MessageBody::Init(a.clone()))));
-        e.step(1, Input::Support(a.clone()));
-        e.step(2, Input::Support(a.clone()));
-        e.step(3, Input::Support(a.clone()));
-        e.drain(0xfeed);
-        assert_eq!(e.decisions(b), 0);
-        assert_eq!(e.senders(2).len(), 4);
-        e.step(4, Input::Support(a.clone()));
-        e.drain(0xbeef);
-        assert_eq!(e.decisions(b), 5);
-        assert_eq!(e.senders(2).len(), 5);
-        assert_eq!(e.senders(3).len(), 5);
-        for i in 0..5 {
-            assert!(e.nodes[i].support(a.clone()).unwrap().is_empty());
-            assert!(e.nodes[i]
-                .receive(&frame(0, 7, MessageBody::Init(a.clone())))
-                .unwrap()
-                .is_empty());
-            assert!(e.nodes[i].accepted(b));
-        }
-        let mut log = e.nodes[0].stored_messages().to_vec();
-        let StoredMessage::Sent(sent) = &mut log[2] else {
-            panic!("expected local ECHO");
-        };
-        sent.frame = vote(0, ballot(0, &change(18)), false);
-        assert!(matches!(
-            BroadcastEngine::from_stored_messages(
-                uniform(0),
-                mode,
-                &six().keys[0],
-                &six().public,
-                &fixture_key,
-                &log
-            ),
-            Err(Error::InconsistentLog)
-        ));
+    let mut e = Example::new();
+    let a = change(17);
+    let b = ballot(0, &a);
+    e.crash = true;
+    e.step(0, Input::Support(a.clone()));
+    e.step(0, Input::Propose(a.clone()));
+    // A local yes after INIT, as well as one after ECHOs have accumulated.
+    e.step(1, Input::Frame(frame(0, 7, MessageBody::Init(a.clone()))));
+    e.step(1, Input::Support(a.clone()));
+    e.step(2, Input::Support(a.clone()));
+    e.step(3, Input::Support(a.clone()));
+    e.drain(0xfeed);
+    assert_eq!(e.decisions(b), 0);
+    assert_eq!(e.senders(2).len(), 4);
+    e.step(4, Input::Support(a.clone()));
+    e.drain(0xbeef);
+    assert_eq!(e.decisions(b), 5);
+    assert_eq!(e.senders(2).len(), 5);
+    assert_eq!(e.senders(3).len(), 5);
+    for n in &mut e.nodes {
+        assert!(n.support(a.clone()).unwrap().is_empty());
+        assert!(n
+            .receive(&frame(0, 7, MessageBody::Init(a.clone())))
+            .unwrap()
+            .is_empty());
+        assert!(n.accepted(b));
     }
 }
 
@@ -1283,49 +1480,59 @@ fn appendix_a_removal_uses_the_same_key_check_on_local_and_received_inputs() {
         },
         ..change(1)
     };
-    let mut receiver = BroadcastEngine::new(
-        uniform(1),
-        RunKeyMode::PerBallot,
-        &six().keys[1],
-        &six().public,
-        &|_| false,
-    )
-    .unwrap();
+    let mut receiver =
+        BroadcastEngine::new(uniform(1), &six().keys[1], &six().public, &|_| false).unwrap();
     assert_eq!(receiver.support(a.clone()), Err(Error::InvalidKey));
     assert_eq!(receiver.propose(a.clone()), Err(Error::InvalidKey));
     let bytes = frame(0, a.slot, MessageBody::Init(a.clone()));
     assert_eq!(receiver.receive(&bytes), Err(Error::InvalidKey));
     assert!(receiver.stored_messages().is_empty());
-    let mut with_key = node(1, RunKeyMode::PerBallot);
+    let mut with_key = node(1);
     with_key.support(a).unwrap();
     assert_eq!(codes(&with_key.receive(&bytes).unwrap()), [2]);
 }
 
 #[test]
-fn cob_6_ready_before_text_late_init_and_restart_after_local_acceptance() {
-    let mode = RunKeyMode::PerBallot;
-    let mut n = node(0, mode);
+fn cob_6_ready_before_text_still_requests_and_echoes_after_acceptance() {
+    let mut n = node(4);
     let a = change(555);
-    let b = ballot(5, &a);
-    // A non-supporter sees only READYs. Its own message is the fifth.
-    for i in 1..=4 {
+    let b = ballot(0, &a);
+    // Validator 4 accepts without the text. Its own READY is the fifth.
+    for (index, i) in [1, 2, 3, 5].into_iter().enumerate() {
         let out = n.receive(&vote(i, b, true)).unwrap();
-        assert_eq!(codes(&out), if i == 2 { vec![3, 22] } else { vec![22] });
+        assert_eq!(codes(&out), if index == 1 { vec![3, 22] } else { vec![22] });
         assert_eq!(out.last().unwrap().recipient, Some(six().ids[i]));
-        assert_eq!(n.accepted(b), i == 4);
+        assert_eq!(n.accepted(b), index == 3);
     }
     assert!(n.amendment(b.amendment_digest).is_none());
-    let init = frame(5, 7, MessageBody::Init(a.clone()));
+    assert_eq!(n.stored_messages().len(), 5);
+    for ready in [false, true] {
+        let bytes = vote(0, b, ready);
+        for _ in 0..2 {
+            let out = n.receive(&bytes).unwrap();
+            assert_eq!(codes(&out), [22]);
+            assert_eq!(out[0].recipient, Some(b.proposer));
+            assert_eq!(
+                read(4, &out[0].frame).body,
+                MessageBody::GetAmendment(b.amendment_digest)
+            );
+        }
+    }
+    assert_eq!(n.stored_messages().len(), 7);
+    let init = frame(0, 7, MessageBody::Init(a.clone()));
     assert!(n.receive(&init).unwrap().is_empty());
-    let (mut restored, missing) = restore(0, mode, &six().public, n.stored_messages());
+    assert_eq!(codes(&n.support(a.clone()).unwrap()), [2]);
+    assert!(n.accepted(b));
+    let (mut restored, missing) = restore(4, n.stored_messages(), std::slice::from_ref(&a));
     assert!(missing.is_empty() && restored.accepted(b));
     assert_eq!(restored.amendment(b.amendment_digest), Some(&a));
     assert!(restored.receive(&init).unwrap().is_empty());
+    assert!(restored.support(a).unwrap().is_empty());
 }
 
 #[test]
 fn cob_6_slots_lean_distinct_ballots_can_both_complete() {
-    let mut n = node(0, RunKeyMode::PerBallot);
+    let mut n = node(0);
     let a = change(41);
     let b = change(42);
     for amendment in [&a, &b] {
@@ -1344,7 +1551,7 @@ fn cob_6_slots_lean_distinct_ballots_can_both_complete() {
             n.receive(&vote(i, ballot(0, amendment), true)).unwrap();
         }
     }
-    let (restored, missing) = restore(0, RunKeyMode::PerBallot, &six().public, n.stored_messages());
+    let (restored, missing) = restore(0, n.stored_messages(), &[a.clone(), b.clone()]);
     assert!(missing.is_empty());
     for amendment in [&a, &b] {
         assert!(restored.accepted(ballot(0, amendment)));
@@ -1352,26 +1559,454 @@ fn cob_6_slots_lean_distinct_ballots_can_both_complete() {
 }
 
 #[test]
-fn cob_1_cob_20_untrusted_amendment_and_unknown_get_amendment_never_buffer_or_request_keys() {
+fn cob_1_all_untrusted_and_looped_back_messages_are_inert_and_requests_are_transient() {
     let ids = &six().ids;
     let partial = view(ids[1], vec![subset(&ids[1..5], 1, 3)]);
-    let mut receiver = BroadcastEngine::new(
-        partial,
-        RunKeyMode::PerBallot,
-        &six().keys[1],
+    let mut receiver =
+        BroadcastEngine::new(partial, &six().keys[1], &six().public[1..], &fixture_key).unwrap();
+    let a = change(77);
+    let known = change(78);
+    let digest = known.digest().unwrap();
+    receiver.support(known.clone()).unwrap();
+    // 0 has no known key, 5 has a known key but is outside the view,
+    // and 1 is the owner. None can write state or obtain a reply.
+    for i in [0, 5, 1] {
+        let b = ballot(i, &a);
+        for mut bytes in [
+            frame(i, 7, MessageBody::Init(a.clone())),
+            vote(i, b, false),
+            vote(i, b, true),
+            frame(i, 0, MessageBody::Amendment(a.clone())),
+            frame(i, 0, MessageBody::GetAmendment(digest)),
+        ] {
+            assert!(receiver.receive(&bytes).unwrap().is_empty());
+            *bytes.last_mut().unwrap() ^= 1;
+            assert!(receiver.receive(&bytes).unwrap().is_empty());
+            assert!(receiver.stored_messages().is_empty());
+            assert!(receiver.amendment(b.amendment_digest).is_none());
+            assert!(receiver.requested_slots(b.amendment_digest).is_none());
+        }
+    }
+    let request = frame(2, 0, MessageBody::GetAmendment(digest));
+    for _ in 0..3 {
+        let answer = receiver.receive(&request).unwrap();
+        assert_eq!(codes(&answer), [23]);
+        assert_eq!(answer[0].recipient, Some(ids[2]));
+        assert_eq!(
+            read(1, &answer[0].frame).body,
+            MessageBody::Amendment(known.clone())
+        );
+        assert!(receiver.stored_messages().is_empty());
+    }
+    let unknown = frame(2, 0, MessageBody::GetAmendment(a.digest().unwrap()));
+    assert!(receiver.receive(&unknown).unwrap().is_empty());
+    assert!(receiver.stored_messages().is_empty());
+}
+
+#[test]
+fn cob_3_unblocked_propagates_across_multiple_hops_after_a_stop() {
+    // Ascending iteration visits 0 and 1 before either depends on a
+    // blocked member. Removing 2 must cascade to 1 and then to 0.
+    let views = [1, 2, 3, 3, 4]
+        .into_iter()
+        .enumerate()
+        .map(|(i, next)| view(id(i as u8), vec![subset(&[id(next)], 0, 1)]));
+    let working = [id(0), id(1), id(2), id(4)].into();
+    let graph = TrustGraph::new(views, Validators::new(), working).unwrap();
+    assert_eq!(graph.healthy_validators(), (0..5).map(id).collect());
+    assert_eq!(graph.unblocked_validators(), [id(4)].into());
+}
+
+#[test]
+fn cob_3_connectivity_uses_only_distinct_healthy_reachable_validators() {
+    // 0 reaches only 1. Validator 1 reaches itself but has stopped,
+    // so it cannot be fully linked even with itself.
+    let views = [1, 1, 2]
+        .into_iter()
+        .enumerate()
+        .map(|(i, next)| view(id(i as u8), vec![subset(&[id(next)], 0, 1)]));
+    let graph = TrustGraph::new(views, Validators::new(), [id(0), id(2)].into()).unwrap();
+    assert!(!graph.are_fully_linked(id(1), id(1)));
+    assert_eq!(graph.reachable_validators(id(0)), [id(1)].into());
+    assert!(!graph.is_weakly_connected(id(0)));
+    assert!(graph.is_strongly_connected(id(0)));
+    assert!(graph.is_weakly_connected(id(1)));
+    assert!(graph.is_strongly_connected(id(1)));
+}
+
+#[test]
+fn cob_1_untrusted_init_and_ready_and_proposer_outside_own_view() {
+    use Action::*;
+    let me = id(0);
+    let other = id(1);
+    let v = view(me, vec![subset(&[other], 0, 1)]);
+    let mut run = BroadcastRun::new(v.clone(), id(2));
+    run.apply(Support, 9).unwrap();
+    for action in [Init(id(2)), Ready(id(2)), Echo(id(2)), Init(other)] {
+        assert_eq!(run.apply(action, 9).unwrap(), Transition::default());
+    }
+    assert_eq!(run.init(), None);
+    assert_eq!(run.ready(id(2)), None);
+
+    assert!(!v.trusts(me));
+    let mut run = BroadcastRun::new(v.clone(), me);
+    run.apply(Support, 9).unwrap();
+    assert_eq!(run.apply(Propose, 9).unwrap().sent, [Init(me)]);
+    assert_eq!(run.init(), None);
+    assert_eq!(run.apply(Init(me), 9).unwrap(), Transition::default());
+    assert_eq!(
+        run.apply(Echo(other), 9).unwrap().sent,
+        [Echo(me), Ready(me)]
+    );
+    assert_eq!(run.accepted(), None);
+    assert!(run.apply(Ready(other), 9).unwrap().accepted);
+    let (restored, due) = BroadcastRun::from_stored_messages(
+        v,
+        me,
+        &[
+            (Ready(me), 9),
+            (Echo(other), 9),
+            (Ready(other), 9),
+            (Init(me), 9),
+            (Echo(me), 9),
+        ],
+        &[9],
+    )
+    .unwrap();
+    assert_eq!(restored, run);
+    assert!(due.is_empty());
+}
+
+#[test]
+fn cob_6_cob_7_first_init_wins_and_acceptance_is_reported_once() {
+    use Action::*;
+    let ids = &six().ids;
+    let me = ids[0];
+    let p = ids[1];
+    let mut run = BroadcastRun::new(uniform(0), p);
+    assert!(run.apply(Init(p), 1).unwrap().changed);
+    run.apply(Support, 2).unwrap();
+    assert_eq!(run.apply(Init(p), 2).unwrap(), Transition::default());
+    assert_eq!(run.init(), Some(&1));
+    for (i, &peer) in ids[1..5].iter().enumerate() {
+        assert_eq!(run.apply(Ready(peer), 1).unwrap().accepted, i == 3);
+    }
+    assert_eq!(run.apply(Propose, 1), Err(Error::WrongSigner));
+    for action in [Echo(ids[5]), Ready(ids[5]), Support] {
+        let step = run.apply(action, 1).unwrap();
+        assert!(step.changed && !step.accepted);
+        if action == Support {
+            assert_eq!(step.sent, [Echo(me)]);
+        }
+    }
+    assert_eq!(run.accepted(), Some(&1));
+    assert_eq!(run.ready(ids[5]), Some(&1));
+    assert_eq!(run.echo(ids[5]), Some(&1));
+
+    let mut own = BroadcastRun::new(uniform(0), me);
+    for &peer in &ids[1..5] {
+        own.apply(Ready(peer), 1).unwrap();
+    }
+    assert_eq!(own.accepted(), Some(&1));
+    assert_eq!(own.apply(Propose, 1).unwrap().sent, [Init(me)]);
+    assert_eq!(own.apply(Propose, 2), Err(Error::ConflictingProposal));
+    assert_eq!(own.apply(Propose, 1).unwrap(), Transition::default());
+}
+
+#[test]
+fn cob_7_unordered_run_restore_honors_own_votes_and_rejects_conflicts() {
+    use Action::*;
+    let ids = &six().ids;
+    let me = ids[0];
+    let stored = [
+        (Ready(ids[1]), 1),
+        (Echo(ids[1]), 1),
+        (Init(me), 2),
+        (Echo(ids[2]), 1),
+        (Ready(ids[2]), 1),
+        (Echo(me), 2),
+        (Ready(me), 2),
+    ];
+    // Weak support for value 1 must never trigger replacement of our votes.
+    let (mut run, due) =
+        BroadcastRun::from_stored_messages(uniform(0), me, &stored, &[1, 2]).unwrap();
+    assert!(due.is_empty());
+    assert_eq!(run.echo(me), Some(&2));
+    assert_eq!(run.ready(me), Some(&2));
+    assert_eq!(run.apply(Propose, 1), Err(Error::ConflictingProposal));
+    for action in [
+        Init(me),
+        Echo(me),
+        Ready(me),
+        Init(ids[1]),
+        Echo(id(77)),
+        Support,
+        Propose,
+    ] {
+        let mut bad = stored.to_vec();
+        bad.push((action, 1));
+        assert_eq!(
+            BroadcastRun::from_stored_messages(uniform(0), me, &bad, &[1, 2]),
+            Err(Error::InconsistentLog)
+        );
+    }
+    let (r, due) = BroadcastRun::from_stored_messages(
+        uniform(0),
+        ids[1],
+        &[(Ready(ids[2]), 7), (Init(ids[1]), 7), (Ready(ids[1]), 7)],
+        &[7],
+    )
+    .unwrap();
+    assert_eq!(due, [(Echo(me), 7), (Ready(me), 7)]);
+    assert_eq!(r.ready(me), Some(&7));
+}
+
+#[test]
+fn cob_3_cob_7_strong_support_requires_both_subsets_for_ready_and_acceptance() {
+    use Action::*;
+    let ids = &six().ids;
+    let me = ids[0];
+    let v = view(me, vec![subset(&ids[..4], 1, 3), subset(&ids[2..], 1, 3)]);
+    let mut run = BroadcastRun::new(v.clone(), ids[1]);
+    let mut n = BroadcastEngine::new(v, &six().keys[0], &six().public, &fixture_key).unwrap();
+    let a = change(23);
+    let b = ballot(1, &a);
+    n.support(a).unwrap();
+    run.apply(Support, ()).unwrap();
+    for i in [1, 2, 3, 4] {
+        let step = run.apply(Echo(ids[i]), ()).unwrap();
+        let out = n.receive(&vote(i, b, false)).unwrap();
+        // At 2, subset A has 0,1,2 but subset B has only 2.
+        assert_eq!(step.sent.contains(&Ready(me)), i == 4);
+        assert_eq!(codes(&out).contains(&3), i == 4);
+        assert_eq!(run.ready(me).is_some(), i == 4);
+    }
+    for i in [1, 2, 3, 4] {
+        let step = run.apply(Ready(ids[i]), ()).unwrap();
+        assert!(n.receive(&vote(i, b, true)).unwrap().is_empty());
+        assert_eq!(step.accepted, i == 4);
+        assert_eq!(n.accepted(b), i == 4);
+    }
+}
+
+#[test]
+fn cob_6_rejects_known_cross_slot_votes_and_clears_all_requests_on_init() {
+    let mut n = node(1);
+    let a = change(101);
+    let b = ballot(0, &a);
+    let digest = b.amendment_digest;
+    for slot in [7, 8, 9] {
+        let out = n.receive(&vote(2, Ballot { slot, ..b }, false)).unwrap();
+        assert_eq!(codes(&out), [22]);
+    }
+    assert_eq!(n.requested_slots(digest), Some(&[7, 8, 9].into()));
+    assert!(n
+        .receive(&frame(0, 7, MessageBody::Init(a)))
+        .unwrap()
+        .is_empty());
+    assert_eq!(n.requested_slots(digest), None);
+    let before = n.stored_messages().to_vec();
+    for ready in [false, true] {
+        assert_eq!(
+            n.receive(&vote(3, Ballot { slot: 8, ..b }, ready)),
+            Err(Error::WrongSlot)
+        );
+    }
+    assert_eq!(n.stored_messages(), before);
+    assert_eq!(n.requested_slots(digest), None);
+
+    // A peer could have sent a stale vote before we learned the text.
+    // Its presence cannot prevent the valid ballot from resuming.
+    let mut reversed = before;
+    reversed.reverse();
+    let (mut recovered, due) = restore(1, &reversed, &[]);
+    assert!(due.is_empty());
+    assert_eq!(recovered.requested_slots(digest), None);
+    assert_eq!(recovered.stored_messages(), reversed);
+    assert_eq!(codes(&recovered.support(change(101)).unwrap()), [2]);
+    assert_eq!(
+        recovered.receive(&vote(3, Ballot { slot: 9, ..b }, true)),
+        Err(Error::WrongSlot)
+    );
+}
+
+#[test]
+fn cob_20_duplicate_echo_and_hedged_resignatures_count_and_store_once() {
+    let mut n = node(0);
+    let a = change(7);
+    let b = ballot(1, &a);
+    n.support(a).unwrap();
+    let echo = vote(1, b, false);
+    let resigned = vote(1, b, false);
+    assert_ne!(echo, resigned);
+    for frame in [&echo, &echo, &resigned] {
+        assert!(n.receive(frame).unwrap().is_empty());
+        assert_eq!(n.stored_messages(), std::slice::from_ref(&echo));
+    }
+    assert_eq!(codes(&n.receive(&vote(2, b, false)).unwrap()), [2]);
+    assert_eq!(n.stored_messages().len(), 3);
+}
+
+#[test]
+fn cob_6_recover_scrambled_hedged_broadcasts_with_more_keys_and_only_missing_sends() {
+    let mut n = BroadcastEngine::new(
+        uniform(0),
+        &six().keys[0],
         &six().public[1..5],
         &fixture_key,
     )
     .unwrap();
-    let a = change(77);
-    // Validator 0 is outside receiver's trusted list and its key is unknown.
-    assert!(receiver
-        .receive(&frame(0, 0, MessageBody::Amendment(a.clone())))
-        .unwrap()
-        .is_empty());
-    assert!(receiver
-        .receive(&frame(0, 0, MessageBody::GetAmendment(a.digest().unwrap())))
-        .unwrap()
-        .is_empty());
-    assert!(receiver.stored_messages().is_empty());
+    let a = change(140);
+    let b = ballot(0, &a);
+    let supported = std::slice::from_ref(&a);
+    n.support(a.clone()).unwrap();
+    let proposal = n.propose(a.clone()).unwrap();
+    assert_eq!(codes(&proposal), [1, 2]);
+    let init = &proposal[0].frame;
+    let echo = &proposal[1].frame;
+    assert_ne!(*init, frame(0, 7, MessageBody::Init(a.clone())));
+    let mut ready = Vec::new();
+    for i in 1..=4 {
+        ready.extend(n.receive(&vote(i, b, false)).unwrap());
+    }
+    assert_eq!(codes(&ready), [3]);
+    let ready = &ready[0].frame;
+    for i in 1..=4 {
+        assert!(n.receive(&vote(i, b, true)).unwrap().is_empty());
+    }
+    assert!(n.accepted(b));
+    assert_eq!(n.stored_messages().len(), 11);
+    let mut reversed = n.stored_messages().to_vec();
+    reversed.reverse();
+    let (mut restored, due) = restore(0, &reversed, supported);
+    assert!(due.is_empty());
+    assert_eq!(restored.stored_messages(), reversed);
+    assert!(restored.accepted(b));
+    assert_eq!(restored.amendment(b.amendment_digest), Some(&a));
+    assert!(restored.propose(a.clone()).unwrap().is_empty());
+    assert!(restored.support(a.clone()).unwrap().is_empty());
+    // Validator 5's key was deliberately absent before the restart.
+    assert!(restored.receive(&vote(5, b, true)).unwrap().is_empty());
+    assert!(restored.accepted(b));
+
+    // A crash may leave either, both or neither of the due votes on disk.
+    // The recovered send must be appended exactly once and reused verbatim.
+    for (skip_echo, skip_ready, expected) in [
+        (false, false, vec![]),
+        (true, false, vec![2]),
+        (false, true, vec![3]),
+        (true, true, vec![2, 3]),
+    ] {
+        let mut order = Schedule(0x926);
+        let mut pool = reversed.clone();
+        let mut frames = Vec::new();
+        while let Some(bytes) = order.pop(&mut pool) {
+            if !(skip_echo && bytes == *echo || skip_ready && bytes == *ready) {
+                frames.push(bytes);
+            }
+        }
+        let (restored, due) = restore(0, &frames, supported);
+        assert_eq!(codes(&due), expected);
+        assert!(restored.accepted(b));
+        for out in due {
+            assert_eq!(out.recipient, None);
+            let msg = read(0, &out.frame);
+            let original = if msg.body.type_code() == 2 {
+                echo
+            } else {
+                ready
+            };
+            assert_eq!(msg, read(0, original));
+            assert_ne!(&out.frame, original);
+            frames.push(out.frame);
+        }
+        assert_eq!(restored.stored_messages(), frames);
+        let (again, due) = restore(0, &frames, supported);
+        assert!(again.accepted(b) && due.is_empty());
+        assert_eq!(again.stored_messages(), frames);
+    }
+
+    // Without a stored INIT, recovery can act on weak ECHO but cannot propose.
+    let frames = [vote(1, b, false), vote(2, b, false)];
+    let (_, due) = restore(0, &frames, supported);
+    assert_eq!(codes(&due), [2]);
+    let (mut again, due) = restore(0, std::slice::from_ref(init), &[]);
+    assert!(due.is_empty());
+    assert!(again.propose(a.clone()).unwrap().is_empty());
+    assert_eq!(codes(&again.support(a).unwrap()), [2]);
+}
+
+#[test]
+fn cob_6_recovery_authenticates_even_duplicates_and_refuses_non_broadcasts() {
+    let a = change(90);
+    let b = ballot(0, &a);
+    let recover = |frames: &[Vec<u8>]| {
+        BroadcastEngine::from_stored_messages(
+            uniform(0),
+            &six().keys[0],
+            &six().public,
+            frames,
+            &[],
+            &fixture_key,
+        )
+    };
+    for sender in [0, 1] {
+        for bytes in [
+            frame(sender, 7, MessageBody::Init(a.clone())),
+            vote(sender, b, false),
+            vote(sender, b, true),
+        ] {
+            let mut tampered = bytes.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(matches!(
+                recover(&[bytes.clone(), tampered]),
+                Err(Error::Signature(_))
+            ));
+            let (restored, due) = recover(&[bytes.clone(), bytes.clone()]).unwrap();
+            assert!(due.is_empty());
+            let resigned = read(sender, &bytes)
+                .encode(Some(&six().keys[sender]))
+                .unwrap();
+            assert_ne!(resigned, bytes);
+            let (deduped, due) = recover(&[bytes.clone(), resigned]).unwrap();
+            assert!(due.is_empty());
+            assert_eq!(deduped.stored_messages(), restored.stored_messages());
+            assert_eq!(restored.stored_messages(), &[bytes]);
+        }
+        for body in [
+            MessageBody::GetAmendment(b.amendment_digest),
+            MessageBody::Amendment(a.clone()),
+        ] {
+            assert!(matches!(
+                recover(&[frame(sender, 0, body)]),
+                Err(Error::InconsistentLog)
+            ));
+        }
+    }
+    let init = frame(0, 7, MessageBody::Init(a));
+    let wrong_slot = vote(0, Ballot { slot: 8, ..b }, false);
+    for frames in [[init.clone(), wrong_slot.clone()], [wrong_slot, init]] {
+        assert!(matches!(recover(&frames), Err(Error::InconsistentLog)));
+    }
+    let outside = view(six().ids[0], vec![subset(&six().ids[2..], 1, 3)]);
+    let recover_outside = |frames: &[Vec<u8>]| {
+        BroadcastEngine::from_stored_messages(
+            outside.clone(),
+            &six().keys[0],
+            &six().public,
+            frames,
+            &[],
+            &fixture_key,
+        )
+    };
+    assert!(matches!(
+        recover_outside(&[vote(1, b, true)]),
+        Err(Error::InconsistentLog)
+    ));
+    let own = frame(0, 7, MessageBody::Init(change(90)));
+    let (mut restored, due) = recover_outside(std::slice::from_ref(&own)).unwrap();
+    assert!(due.is_empty());
+    assert!(restored.propose(change(90)).unwrap().is_empty());
+    assert!(restored.support(change(90)).unwrap().is_empty());
+    assert_eq!(restored.stored_messages(), &[own]);
 }

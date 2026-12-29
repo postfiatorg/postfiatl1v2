@@ -39,8 +39,9 @@ impl TrustView {
     }
 }
 
-/// A complete finite instance of the Lean model. All referenced validators
-/// have views, including those who have stopped. Working validators are honest.
+/// A finite Lean `Net` with views even for stopped validators. Working
+/// validators are honest. As in Views.lean:75–82, `Reach root` starts at the
+/// trusted list and follows only honest intermediaries. It need not include root.
 pub struct TrustGraph {
     views: BTreeMap<ValidatorId, TrustView>,
     liars: Validators,
@@ -144,6 +145,8 @@ impl TrustGraph {
         reached
     }
 
+    /// `Net.WeaklyConnected` (Views.lean:75–82 and 83) requires a full link
+    /// from root i to each healthy j in `Reach root` with i ≠ j.
     pub fn is_weakly_connected(&self, root: ValidatorId) -> bool {
         self.views.contains_key(&root)
             && self
@@ -152,6 +155,8 @@ impl TrustGraph {
                 .all(|&j| root == j || self.are_fully_linked(root, j))
     }
 
+    /// `Net.StronglyConnected` (Views.lean:75–82 and 85–88) requires a full
+    /// link for each pair of healthy j, k in `Reach root` with j ≠ k.
     pub fn is_strongly_connected(&self, root: ValidatorId) -> bool {
         let healthy = &self.reachable_validators(root) & &self.healthy_validators();
         self.views.contains_key(&root)
