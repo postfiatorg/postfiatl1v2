@@ -18,7 +18,7 @@ This is the protocol of the paper [Cobalt: BFT Governance in Open Networks](http
 
 | Step | What happens | Rules |
 | --- | --- | --- |
-| 1. Propose | A validator sends a change to all who listen to it. Those whose operators said yes support it | COB-7, 11 to 13 |
+| 1. Propose | A validator sends a change to all who listen to it. Those whose operators say yes support it | COB-7, 11 to 13 |
 | 2. Date | Every 15 seconds, validators report which accepted proposals still have no time. This gives them one | COB-14 |
 | 3. Choose | One proposal with one time wins the slot, also if several compete | COB-8 to 10, 15 |
 | 4. Wait | The change waits until everybody can know about it. The removal of a coin key does not wait | COB-9, 15, 16 |
@@ -48,7 +48,7 @@ This is the protocol of the paper [Cobalt: BFT Governance in Open Networks](http
 
 ## 2. Trust and faults
 
-**COB-1. Trust view.** Every validator has its own **trust view**: a list of **essential subsets**. An essential subset S is a set of n validators with two numbers. t is the number of members that may lie, and q is the number that must take part. The **trusted list** of a validator is the union of its subsets. It listens to these validators and to nobody else. Two subsets with the same members but different numbers are different subsets. Operators choose the views of their own validators.
+**COB-1. Trust view.** Every validator has its own **trust view**: a list of **essential subsets**. An essential subset S is a set of n validators with two numbers. t is the number of members that may lie, and q is the number that must take part. The **trusted list** of a validator is the union of its subsets. It listens only to these validators. Listening means counting their messages. Two subsets with the same members but different numbers are different subsets. Operators choose the views of their own validators.
 
 **COB-2. Sound numbers.** A validator refuses a view unless it has at least one subset and every subset satisfies (paper 2):
 
@@ -88,9 +88,9 @@ If the validator is a member itself, its own message counts.
 **COB-4. Which view counts.**
 
 1. Everything that belongs to slot k (part 5) uses the validator's view for slot k. This includes the test in step 2 of COB-14 for a pair (A, k). For slots before its first view, a validator uses its first view.
-2. CHECK belongs to no slot. It counts with the view for the lowest slot not ratified yet. If this view names somebody new, the validator asks for the stored CHECKs of that member.
+2. CHECK belongs to no slot. To see whether it is complete (COB-16), the validator counts CHECKs with the view for the lowest slot it has not ratified. If this view names somebody new, it asks for that member's stored CHECKs. For a slot of an older view, CHECKs from members of that view still count as long as steps 2 to 4 of COB-14 remain active for that slot.
 3. A new view starts with a slot for which the validator has not used a view yet: it has sent no message for it, counted no CHECK and voted on no block with the view for it. So a new view waits until the lowest open slot is ratified.
-4. Every validator hands out its signed view on request. Before an operator confirms a new view, the program lists every validator it can reach. For each it says how many members may lie or fail before the link is lost, with the old and with the new view. Lost links come first.
+4. Every validator hands out its signed view on request (COB-20). Before an operator confirms a new view, the program lists every validator it can reach. For each it says how many members may lie or fail before the link is lost, with the old and with the new view. Lost links come first.
 
 *Why:* every run belongs to one slot and needs one fixed view for each validator. Order, times, full knowledge and the blocks also hold over changes of views (`Changing.one_order` and others, proved in Lean) if two things are true:
 
@@ -106,9 +106,9 @@ Nobody can enforce this, because every operator chooses alone. The proof follows
 **COB-5. Sending.**
 
 1. Every message is signed, except types 26 and 27 (Appendix A). It goes to everybody who listens to the sender, and all get the same one. The exceptions are requests and their answers, which go to one validator.
-2. A validator writes a message to disk before sending it. In COB-8 step 6 and COB-10 step 5 it writes the coin, `est` and any resulting messages to disk in one piece before sending any of them. After a restart it loads what it wrote and carries on. It never computes `est` again for that round or sends a message that contradicts one on disk.
+2. Before sending anything, a validator writes its own messages, the coin with `est` (COB-8 step 6 and COB-10 step 5) and its operator's decisions to disk in one piece. The same write includes its trust views and the highest slot for which it has used a view. For each open slot it also records the accepted proposals still in P (COB-14) and whether the slot has a valid value. After a restart it carries on from its own records (COB-10). It never computes `est` again for that round or sends a message that contradicts one on disk.
 3. A receiver asks with GET-MESSAGES when it connects, and every 10 seconds while it is waiting for something. It names the lowest slot it has not ratified and the first T for which it is not complete (COB-16). This also confirms everything before.
-4. The answer is all stored messages from there on as they were signed, also those of other senders that the receiver names. They are kept until COB-19 lets them go.
+4. The answer is all stored messages from there on as they were signed, also those of other senders that the receiver names. The validator keeps them until COB-19 lets them go. After a restart, messages from others may be missing. It asks for them again and never rejects its store because they are missing.
 
 *Why:* a message that has reached one working validator must reach the others even if its sender has stopped (paper 2).
 
@@ -186,7 +186,7 @@ The signatures are BLS12-381 threshold signatures. A quantum computer could pred
 | --- | --- |
 | valid values | The values that may win. COB-14 delivers them, and more may come during the run. In the end all have the same ones |
 | r | The round, starting with 0 |
-| `values` | The values still in the race in round r. In round 0 these are the valid values. In later rounds the set starts empty and step 7 fills it |
+| `values` | The values still in the race in round r. In round 0 these are the valid values. Later rounds start empty and step 7 fills the set. After a restart, each round starts with every value that the validator's own ELECT and CONT messages of that round name |
 | question r | One run of COB-8 for each round, which asks: can we stop with round r? 1 means yes |
 | rank | The rank of A in round r is the SHA3-384 digest of the 56 bytes of A (amendment digest, then time), followed by the 48 bytes of the coin s of this round. Ranks are compared as big-endian numbers |
 | `est` | The value with the lowest rank in `values` when step 5 computes it. After that it stays the same in this round |
@@ -199,7 +199,7 @@ The signatures are BLS12-381 threshold signatures. A quantum computer could pred
    - A is one of its valid values, and
    - it has the answers to the questions of all earlier rounds, and each of them was 0.
 5. **If question r is answered with 0,** the validator does the following, one after the other:
-   - It waits for a CONT(C, r) as in step 3 and sends CONT(`values`, r). It sends it again whenever `values` grows. After a restart it sends a CONT only if its set contains the last one it sent in this round.
+   - It waits for a CONT(C, r) as in step 3 and sends CONT(`values`, r). It sends it again whenever `values` grows.
    - It waits until some set C, whose entries are all in `values`, has strong support for CONT(C, r).
    - It takes the coin s and computes `est`. It writes s, `est` and INIT(`est`, r + 1) together (COB-5 (2)), then sends the INIT.
 6. **Pass on.** It also sends INIT(A, r + 1) on weak support for that message, or when a value A with a lower rank than `est` joins `values`. It sends each such message once.
@@ -211,13 +211,22 @@ The signatures are BLS12-381 threshold signatures. A quantum computer could pred
 
 **COB-11. Amendments.** An amendment changes one thing. It
 
-1. adds, replaces or removes one validator that makes blocks,
+1. adds or removes one block validator or changes one validator's block key,
 2. sets a rule switch or a setting, or
 3. removes a coin key.
 
 It also names its slot k and the digest of the amendment ratified for slot k − 1. So the digest of an amendment stands for one change in one place.
 
-The program has a list of all switches and settings with their smallest and largest values. A new name or a wider range comes with a rule switch. A validator does not support an amendment (COB-13), whatever its operator has said, if the name is not on the list, the value is out of range, or nothing would change. All three are judged by the rules as they stand once **all** amendments of the slots below have taken effect. No block matters for this. These checks belong to the support of a proposal. Nobody checks them again on an amendment in a block. All other steps of COB-7 to COB-17 run as usual, also for a change that the validator does not know or support. No switch or setting may limit which changes of validators are allowed. The list in the program must not hold such a name, and step 2 of COB-13 then keeps it out. Nobody can make such a change in any other way, and undoing one takes a new amendment.
+The program has a list of all switches and settings with their smallest and largest values. A new name or a wider range comes with a rule switch. A validator refuses support (COB-13), whatever its operator has said, if the name is unknown, the value is out of range or nothing would change.
+
+A validator refuses support for any of these changes to the block committee:
+
+- adding a validator already on the list,
+- changing or removing a validator that is not on the list,
+- using the same block key again, or
+- removing the last validator.
+
+For all these checks it uses the rules and the committee as they stand once **all** amendments of the slots below have taken effect. No block matters for this. These checks belong to the support of a proposal. Nobody checks them again on an amendment in a block. All other steps of COB-7 to COB-17 run as usual, also for a change that the validator does not know or support. No switch or setting may limit which changes of validators are allowed. The list in the program must not hold such a name, and step 2 of COB-13 then keeps it out. Nobody can make such a change in any other way, and undoing one takes a new amendment.
 
 *Why:* the paper is about "a set of protocol rules that evolves over time" (paper 2), and changes to the block committee "are executed as amendments through Cobalt" (paper 1).
 
@@ -227,11 +236,11 @@ The program has a list of all switches and settings with their smallest and larg
 
 1. it has ratified an amendment for every slot below k, and the proposal names slot k and the last one,
 2. its program knows this change and can apply it on top of those earlier amendments (COB-11), and
-3. its operator has said yes to exactly this digest.
+3. its operator says yes to exactly this digest.
 
 For a change of a validator or of a coin key, an unknown rule switch or setting in a lower slot does not matter. So an old program can still help to remove a bad validator.
 
-Without a decision by the operator, the answer is no. A later yes is possible, and the validator then sends its ECHO. When a slot is ratified, every other yes for it is void. A change that is still wanted is proposed for the next slot, and the operators are asked again.
+Without a decision by the operator, the answer is no. The operator may say yes later. The validator then sends its ECHO under COB-7. Until the slot is ratified, the operator may take back a yes. The validator then sends no new ECHO for that proposal. An ECHO already on disk stands. When a slot is ratified, every other yes for it is void. A change that is still wanted is proposed for the next slot, and the operators are asked again.
 
 *Why:* a yes counts "in the context of the amendments ratified before" (paper 4.4.1). Otherwise an old yes could bring back a change that has been undone.
 
@@ -300,7 +309,7 @@ W and D are fixed at the start:
 
 **COB-20. Floods.**
 
-1. A validator listens only to those on its trusted list. A proposal that no operator has approved leads to no message from anybody else.
+1. A validator may have listeners it does not trust (COB-1). It answers requests of types 20, 22 and 24 from anyone whose signature it can check. Anyone connected can ask for a key (type 26) without a signature and gets an answer. Answering changes no state. A proposal that no operator has approved draws no ECHO.
 2. From each sender it counts only as many messages as Appendix A allows, and drops the others.
 3. Each message costs its sender points, which fade within seconds. Too many of them end the connection. No message may be larger than 64 MB.
 
@@ -327,7 +336,7 @@ One order and full knowledge are in COB-15 and COB-16. Besides them (paper 2, 4.
    - The content and each view name this chain. Each view names its validator as the owner, counts from slot 1, has sound numbers (COB-2) and is signed with the Cobalt key beside it.
    - Every subset of a coin key has sound numbers, its commitment has t + 1 points, and the first of them is the coin key. The dealer is one of the validators.
    - W and D are multiples of 15 seconds, each at least 15 seconds, and together less than the time of the block.
-4. **The committee carries the start.** Like every decision under FPAY-24, this one changes the next committee, or the one after it if the next one can no longer change. It gives the members of that committee their Cobalt IDs as member IDs, and it notes the digest of the start content beside the committee in the ledger. The root contains the IDs but not the digest. A newer decision on the start of the same committee replaces both. One that changes its validators or block keys takes both away: the members have their former IDs again, and the start has to be decided anew.
+4. **The committee carries the start.** Like every decision under FPAY-24, this one changes the next committee, or the one after it if the next one can no longer change. It gives the members of that committee their Cobalt IDs as member IDs, and it notes the digest of the start content beside the committee in the ledger. The root contains the IDs but not the digest. A newer decision on the start of the same committee replaces both. One that changes its validators or block keys takes both away: the members return to their former IDs ([FPAY-33](fastpay-v2.md#8-start-and-questions-to-validators)), and the start has to be decided anew.
 5. **Block C** is the handover block that opens the epoch of a committee with such a digest. It carries the start content as a field and is valid only if this has that digest. Later committees keep the IDs but have no digest. In the table of FPAY-4, the former and the new ID of a member count as the same member. So from block C on, a member of the running committee keeps its last quote under the new ID, and for everybody else the table holds as it stands. As Z the block names the last multiple of 15 seconds that is not later than X_C − W, where X_C is its time.
 6. The first slot is 1. In its place for the amendment before stands the ID of block C, over which the committee signs. The first T is the first multiple of 15 seconds after X_C.
 7. The six validators of `postfiat-testnet-1` start with one subset of all six, with t = 1 and q = 5.
@@ -339,11 +348,11 @@ One order and full knowledge are in COB-15 and COB-16. Besides them (paper 2, 4.
 
 More of them are on the [page with the checks](cobalt-v2-history.md#further-examples).
 
-**A change of a price.** Six validators, one shared subset, t = 1, q = 5. Validator 1 proposes A for slot 7 at 12:00:03. All but validator 6 support it.
+**A change of a price.** Six validators, one shared subset, t = 1, q = 5. Validator 1 proposes A for slot 7 at 12:00:03. Validators 1 to 5 support it at first. Validator 6 never does.
 
 | Time | What happens |
 | --- | --- |
-| 12:00:03 | INIT(A). Validators 1 to 5 send ECHO |
+| 12:00:03 | INIT(A). Validators 1 to 5 send ECHO. Validator 5's operator then takes back the yes. The ECHO stands |
 | 12:00:04 | Everybody has five ECHO, which is strong support. All six send READY, also validator 6. Everybody has strong support and accepts |
 | 12:00:15 | All send CHECK({(A, 7)}, 12:00:15). After five of them each sends ACCEPT(A, 7, 12:00:15). After five of these, (A, 12:00:15) is the valid value |
 | 12:00:16 | ELECT, then FINISH(A). The yes-or-no run ends with 1. A is ratified for slot 7 |
@@ -365,7 +374,7 @@ More of them are on the [page with the checks](cobalt-v2-history.md#further-exam
 
 ## 9. Rule, paper, reference, code, test, proof
 
-What the paper leaves open is taken from large running chains. We know of none that runs Cobalt itself. `R/` stands for `src/xrpld/` in [rippled](https://github.com/XRPLF/rippled) at `11de3ab`, `X/` for its `include/xrpl/`, `L/` for `src/` in [stellar-core](https://github.com/stellar/stellar-core) at `3c9814a`, and Sui is `mainnet-v1.49.2`. Ours is under `crates/` at `d49f5f1b0`, `C/` stands for `consensus_cobalt/src/`. All of it was read, not run.
+Where the paper leaves a choice, we name a precedent or give our own rule. We know of no running chain that uses Cobalt itself. `R/` stands for `src/xrpld/` in [rippled](https://github.com/XRPLF/rippled) at `11de3ab`, `X/` for its `include/xrpl/`, `L/` for `src/` in [stellar-core](https://github.com/stellar/stellar-core) at `3c9814a`, and Sui is `mainnet-v1.49.2`. Ours is under `crates/` at `d49f5f1b0`, `C/` stands for `consensus_cobalt/src/`. All of it was read, not run.
 
 "Base" means a function the new one is written from. Today's participant (`node/src/cobalt_shadow.rs`, `create_protocol_contribution`) is no base, because it signs all its messages at once. Every rule still needs a test on six validators.
 
@@ -379,23 +388,23 @@ The Lean theorems are in [`formal/lean/cobalt-v2`](https://github.com/postfiator
 | COB-1 view | 2 | `R/app/misc/detail/ValidatorList.cpp` · `applyLists` (published lists), `updateTrusted` | Base: `C/trust_graph_governance.rs` · `build_trust_view` | `C/tests.rs` · `builds_nonuniform_trust_graph_and_linkage_report` | model: `Net` |
 | COB-2 numbers | 2, (1) to (3) | `L/scp/QuorumSetUtils.cpp` · `checkSanity`. `R/app/misc/detail/ValidatorList.cpp` · `calculateQuorum` | `C/trust_graph_governance.rs` · `validate_essential_subset` | `C/tests.rs` · `validates_essential_subset_math_from_cobalt_paper` | `quorums_share_honest` |
 | COB-3 support | 4, lemmas 1, 2 | `L/scp/LocalNode.cpp` · `isQuorum`, `isVBlocking` | `C/trust_graph_governance.rs` · `has_strong_support`, `has_weak_support` | `C/tests.rs` · `evaluates_strong_and_weak_support_against_local_view`, `linked_views_cannot_have_disjoint_strong_support_outside_fault_bound` | `linked_no_contradiction`, `Run.strong_gives_weak` |
-| COB-4 which view | left open | One view for each round: `R/app/misc/NetworkOPs.cpp` · `beginConsensus`. Check of links: `L/herder/QuorumIntersectionCheckerImpl.cpp` | Base: `C/trust_graph_governance.rs` · `analyze_trust_graph` | as COB-1 | `Changing.one_order`, `times_rise`, `nothing_missing`, `no_due_change_missed`, `same_rules`, `meets_of_overlap`, `two_of_six`, `newcomer_not_misled` |
-| COB-5 sending | 2 | State on disk: `L/herder/HerderImpl.cpp` · `persistSCPState`, `restoreSCPState`. Writing the coin, estimate and messages together is our rule. Asking again: `getMoreSCPState`. 10 seconds: `L/herder/Herder.cpp` · `OUT_OF_SYNC_RECOVERY_TIMER` | To build | none | assumed: messages arrive. Disk writes are outside the model |
+| COB-4 which view | Our rule, including CHECKs from older views | One view for each round: `R/app/misc/NetworkOPs.cpp` · `beginConsensus`. Check of links: `L/herder/QuorumIntersectionCheckerImpl.cpp` | Base: `C/trust_graph_governance.rs` · `analyze_trust_graph` | as COB-1 | `Changing.one_order`, `times_rise`, `nothing_missing`, `no_due_change_missed`, `same_rules`, `meets_of_overlap`, `two_of_six`, `newcomer_not_misled` |
+| COB-5 sending | 2 | State on disk: `L/herder/HerderImpl.cpp` · `persistSCPState`, `restoreSCPState`. What goes on disk together and how to resume are our rules. Asking again: `getMoreSCPState`. 10 seconds: `L/herder/Herder.cpp` · `OUT_OF_SYNC_RECOVERY_TIMER` | To build | none | assumed: messages arrive. Disk writes and lost messages on restart are outside the model |
 | COB-6 runs | 4.2.2, 4.3.2 | `L/overlay/ItemFetcher.cpp` | Base: message types in `C/core_types.rs` | none | in the model |
 | COB-7 broadcast | 4.2, theorems 8, 10 | `L/scp/Slot.cpp` · `federatedAccept`, `federatedRatify` (a similar vote) | Base: `C/rbc_abba_mvba.rs` · `evaluate_rbc_echo_support_signed`, `rbc_ready_allowed_from_echo`, `rbc_accept_allowed_from_ready` | `C/tests.rs` · `evaluates_rbc_echo_and_ready_support_against_local_view` | `Broadcast.consistency`, `reliability`, `democracy`, `validity`, `censorship_resilience` |
 | COB-8 yes or no | 4.3, theorem 24 | none | Base: `C/rbc_abba_mvba.rs` · `evaluate_abba_aux_support_signed` | `C/tests.rs` · `evaluates_abba_support_and_finish_consistency_against_local_view` | `Binary.consistency`, `validity`, `finish_same`. The end: by the paper |
 | COB-9 coin | 4.1, appendix B, end of appendix A | Threshold signatures: Sui `crates/sui-core/src/epoch/randomness.rs` · `generate_randomness` | To build. `abba_common_coin` refuses live use | none | `Coin.same_coin`, `coin_agrees`, `rank_coin_agrees`, `gets_signature`, `keys_answer`, `start_key_answers`, `unblocked_gets_coin`, `Slots.same_below`, `Keys.book_same`, `removed_key_never_returns`, `last_key_stays`, `leaving_is_safe`. That good shares combine is assumed |
-| COB-10 value | 4.4.2, theorem 30 | none | To build. Replaces `build_mvba_valid_input_set` | none | `Value.consistency`, `validity`, `finish_same`. The end: by the paper |
-| COB-11 amendments | 1, 2 | One validator at a time: `X/protocol` · `ttUNL_MODIFY`. List of names: `X/protocol/detail/features.macro` | Base: `types/src/shielded_bridge_governance.rs` · `GovernanceState` | none | none |
+| COB-10 value | 4.4.2, theorem 30 | Restoring `values` is our rule | To build. Replaces `build_mvba_valid_input_set` | none | `Value.consistency`, `validity`, `finish_same`. The end: by the paper |
+| COB-11 amendments | 1, 2. The checks on validator changes are ours | One validator at a time: `X/protocol` · `ttUNL_MODIFY`. List of names: `X/protocol/detail/features.macro` | Base: `types/src/shielded_bridge_governance.rs` · `GovernanceState` | none | none |
 | COB-12 slots | 4.4.1 | none | Base: `C/dabc_registry.rs` · `ratify_dabc_amendment` | `C/tests.rs` · `ratifies_dabc_amendments_as_linear_parent_hash_chain` | `Slots.one_order` |
-| COB-13 support | 4.2.4, 4.5.1 | `R/app/misc/detail/AmendmentTable.cpp` · `AmendmentVote`, `persistVote` | To build | none | `Slots.ratified_context`, `no_replay`, `supported_with_yes`, `democracy`, `operators_decide` |
+| COB-13 support | 4.2.4, 4.5.1. Taking back a yes is our rule | `R/app/misc/detail/AmendmentTable.cpp` · `AmendmentVote`, `persistVote` | To build | none | `Slots.ratified_context`, `no_replay`, `supported_with_yes`, `democracy`, `operators_decide` cover a past yes. Withdrawal is outside the model |
 | COB-14 time stamp | 4.5.1, proposition 31 | none | Base: `C/dabc_registry.rs` · `build_dabc_full_knowledge_check` | none | `Slots.valid_reaches_all`, `valid_finite` |
 | COB-15 ratifying | 4.5.1, theorem 37 | W: `X/consensus/ConsensusParms.h` · `ledgerAbandonConsensus`. First record, then wait: `src/libxrpl/tx/transactors/system/Change.cpp` · `tfGotMajority`. D: `X/protocol/SystemParameters.h` · `kDefaultAmendmentMajorityTime`. At least 15 minutes: `R/core/detail/Config.cpp` | To build | none | `Slots.agreement`, `times_rise`, `Blocks.effect_in_order` |
 | COB-16 complete | 4.5, lemma 33, propositions 35, 36 | none | To build. Base: `C/dabc_registry.rs` · `build_dabc_full_knowledge_checkpoint_signed` | none | `Slots.nothing_missing`, `Blocks.covers` |
 | COB-17 blocks | 2, last paragraph on full knowledge | A change is written into the ledger: `X/protocol` · `ttAMENDMENT` | To build. Block time: `node/src/block_clock.rs` | none | `Blocks.no_due_change_missed`, `same_rules` (rule switches), `one_per_slot`, `slots_rise`, `voter_knows`, `not_before_wait`, `Blocks.all_judge_alike`, `vote_uses_only`, `Replay.not_its_own_admission`, `not_its_own_return` |
 | COB-18 unknown change | left open | `R/app/misc/NetworkOPs.cpp` · `setAmendmentBlocked` | To build | none | none |
 | COB-19 catching up | 2 (messages arrive) | `L/herder/HerderImpl.cpp` · `getMoreSCPState`, `sendSCPStateToPeer` | Base: `node/src/cobalt_shadow.rs` · `catch_up_signed_history` | `node/src/cobalt_shadow_tests.rs` · `signed_history_catch_up_refuses_gap_then_converges` | `Slots.proof_agrees`, `proof_suffices`, `Coin.ratifier_signs`, `Replay.went_along`, `replay_right`, `replay_right_voted` |
-| COB-20 floods | 4.2.2 | Points: `R/overlay/detail/PeerImp.cpp` · `charge`. `X/resource/Tuning.h` · `kDropThreshold`. 64 MB: `R/overlay/Message.h` · `kMaximumMessageSize` | To build | none | CONT sets: `Floods.honest_conts_fit`, `honest_all_count`, `restart_fits` |
+| COB-20 floods | 4.2.2. Whom to answer is our rule | Points: `R/overlay/detail/PeerImp.cpp` · `charge`. `X/resource/Tuning.h` · `kDropThreshold`. 64 MB: `R/overlay/Message.h` · `kMaximumMessageSize` | To build | none | CONT sets: `Floods.honest_conts_fit`, `honest_all_count`, `restart_fits` |
 | COB-21 start | appendix B, "decent initial setup" | none | To build | none | `Blocks.can_go_on`, `start_leaves_time` |
 <!-- cobalt-rules v2 end -->
 
@@ -420,7 +429,7 @@ All rules together, with six validators and one liar: `Example.all_ratify`, `all
 
 **How bytes are written.** As in [FastPay, Appendix A](fastpay-v2.md#appendix-a-formats): fixed widths, big-endian, lists with their length first, no optional fields, nothing left over. Lists have their length in a u16 here (type 9: u32), and names in a u8. The digest of an object is `SHA3-384(tag || 00 || bytes)`. A signature covers `tag || 00 || bytes`, with ML-DSA-87 and the context `postfiat.cobalt.v2`. **Chain** is the chain ID with its length (1 + at most 64), the genesis hash (48) and the protocol version (u32). The ID of a validator is the SHA3-256 digest of its Cobalt public key. Whoever has the key of an ID sends it on request (types 26 and 27), also one that it keeps with a proof (COB-19). The key with which it signs blocks is a separate one. Times are u64, in milliseconds.
 
-**On the wire** a message is its length (u32), its bytes as below, and the signature (4,627). The length does not count its own 4 bytes. Types 26 and 27 have no signature, because the digest of the key has to be the ID, and anybody connected gets an answer to type 26. A view is its bytes and the signature.
+**On the wire** a message is its length (u32), its bytes as below, and the signature (4,627). The length does not count its own 4 bytes. Types 26 and 27 have no signature, because the digest of the key has to be the ID. COB-20 says whose requests get an answer. A view is its bytes and the signature.
 
 **View** `postfiat.cobalt.view.v2`: Chain. Owner (32). Number of the view (u64). First slot it counts for (u64). Subsets: count (u16, at least 1), then for each the number of members (u16), t (u16), q (u16) and the member IDs in rising order. All subsets together may list at most 1,000 members, where a validator counts once for each subset it is in.
 
@@ -468,13 +477,13 @@ Types 4 and 20 to 27 have slot 0, and so has type 15 for the start (COB-21). The
 
 **Start content** `postfiat.cobalt.start-content.v2`: Chain, then
 
-- the validators: count (u16, at least 1), then for each, by rising ID, its Cobalt public key (2,592), its public key for blocks (2,592), its name in the ledger so far (length u8, then ASCII), and its first view with the signature,
+- the validators: count (u16, at least 1), then for each, by rising ID, its Cobalt public key (2,592), its public key for blocks (2,592), its name in the ledger so far (length u8, then ASCII, see FPAY-33 for the former ID), and its first view with the signature,
 - the coin keys: count (u16, at least 1), then for each, by rising key, the dealer (32), the public key (96) and its subsets: count (u16, at least 1), then for each, by rising digest, the subset as in a view and the t + 1 points of its commitment (96 each), and
 - W (u64) and D (u64).
 
 **How often (COB-20).** From each sender the receiver counts one ECHO and one READY in each broadcast run, and one ACCEPT for each amendment and time. In each round it counts one of types 7, 8, 11 and 13, and one of types 6 and 10 for each value. Of type 9 it counts a set only if, compared with every set already counted from this sender in this round, one contains the other. The sets of an honest sender always fit, in whatever order they arrive. There is one of type 12 for each run of COB-8, one CHECK for each T, one of type 15 for each coin, key and subset, and one of type 16 for each coin and key. Types 15 and 16 count only for a coin key that is on the list for their slot (COB-9 (b)), and type 15 only with a subset that block C names for this key. For a slot that the receiver has not reached yet, it stores them only for keys of block C.
 
-The messages written with the coin and `est` (COB-5 (2)) are FINISH of type 12 in COB-8 step 6 and INIT of type 6 in COB-10 step 5.
+COB-5 (2) includes any FINISH of type 12 from COB-8 step 6 and the INIT of type 6 from COB-10 step 5 in the same write as the coin and `est`.
 
 FINISH of type 12 is sent once in a run, with round 0. The tag of a coin is the digest, with `postfiat.cobalt.coin.v2`, of Chain, slot (u64), round of COB-10 (u32), and round of COB-8 (u32), or 4,294,967,295 for the coin of COB-10 itself. No round of COB-8 has this number.
 
