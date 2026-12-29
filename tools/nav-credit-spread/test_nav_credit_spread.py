@@ -227,6 +227,15 @@ class November2022(unittest.TestCase):
         self.assertEqual(len(self.result["runs"]["FTT premium 1.0"]["gross"]["alarms_before"]), 11)
         self.assertEqual(len(self.result["runs"]["FTT premium 1.0"]["net"]["alarms_before"]), 9)
 
+    def test_all_of_november_is_replayed_and_gaps_are_reported(self):
+        binance_down = [["2021-08-13T04:00Z", "2021-08-14T05:00Z", 26], ["2021-09-29T09:00Z", "2021-09-30T08:00Z", 24]]
+        for premium in ("1.0", "1.44"):
+            ftt, bnb = (self.result["runs"][f"{c} premium {premium}"] for c in ("FTT", "BNB"))
+            self.assertEqual(bnb["hours_without_a_figure"], binance_down)  # so all 720 hours of November have one
+            self.assertEqual(ftt["hours_without_a_figure"], binance_down + [["2022-11-15T06:00Z", "2022-11-30T23:00Z", 378]])
+            self.assertEqual(len(bnb["twelve_hourly"]), 60)
+            self.assertEqual(max(bnb["twelve_hourly"]), "2022-11-30T12:00Z")
+
     def test_nothing_after_an_hour_changes_that_hour(self):
         closes, index = tool.read_inputs(self.raw, METHOD)
         t = tool.seconds("2022-11-06T16:00Z")

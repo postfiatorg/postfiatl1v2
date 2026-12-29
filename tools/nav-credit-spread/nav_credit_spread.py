@@ -472,6 +472,19 @@ def summarise(series, method):
     return answer
 
 
+def without_figure(series, method):
+    """Every run of hours the replay could not price, as [first hour, last hour, hours]."""
+    r, runs = method["replay"], []
+    for t in range(seconds(r["from"]), seconds(r["to"]), HOUR):
+        if t in series:
+            continue
+        if runs and t - runs[-1][1] == HOUR:
+            runs[-1][1] = t
+        else:
+            runs.append([t, t])
+    return [[stamp(a), stamp(b), (b - a) // HOUR + 1] for a, b in runs]
+
+
 def replay(method, raw):
     closes, index = read_inputs(raw, method)
     r = method["replay"]
@@ -495,9 +508,15 @@ def replay(method, raw):
                 gap = x["hours_from_new_high_to_stop"]
                 print("      first reading above everything before: " + ("none" if gap is None else
                       f"{x['first_new_high']}, {abs(gap)} hours {'before' if gap >= 0 else 'AFTER'} withdrawals stopped"))
-            s["twelve_hourly"] = {stamp(t): [round(v, 4) for v in series[t]]
-                                  for t in range(seconds("2022-11-05T00:00Z"), seconds("2022-11-09T13:00Z"), 12 * HOUR)}
-            print("  gross / net: " + "  ".join(f"{t[5:13]}h {a:.0%}/{b:.0%}" for t, (a, b) in s["twelve_hourly"].items()))
+            s["hours_without_a_figure"] = without_figure(series, method)
+            for a, b, hours in s["hours_without_a_figure"]:
+                print(f"  no figure for {hours} hours, {a} to {b}")
+            s["twelve_hourly"] = {stamp(t): [round(v, 4) for v in series[t]] if t in series else None
+                                  for t in range(seconds("2022-11-01T00:00Z"), seconds(r["to"]), 12 * HOUR)}
+            cells = [f"{t[5:13]}h {v[0]:.0%}/{v[1]:.0%}" for t, v in s["twelve_hourly"].items() if v]
+            print("  gross / net, every 12 hours of November 2022 with a figure:")
+            for i in range(0, len(cells), 10):
+                print("    " + "  ".join(cells[i:i + 10]))
     return result
 
 

@@ -65,7 +65,7 @@
   ],
   "holdings_as_of": "epoch 8, August 2026",
   "holdings_source": "https://github.com/postfiatorg/postfiatl1v2/tree/main/tools/nav-reserve-proof/qualifications/a666-public-successor-20260802/epoch-8",
-  "methodology_sha256": "bfa2a47b1a52857b449082c58689b0ed28182d8147d66a21ae5e30fa6cf936e8",
+  "methodology_sha256": "e2722098aaf38aba7a1d17860fda771d2847172948b6471a5f5c9e14c47278e3",
   "model_under_real_ask": {
    "BTC": {
     "quotes": 5,
@@ -116,7 +116,7 @@
   ],
   "holdings_as_of": "2026-12-25",
   "holdings_source": "https://tasknode.postfiat.org/#l1-wallet/navcoins/b24",
-  "methodology_sha256": "bfa2a47b1a52857b449082c58689b0ed28182d8147d66a21ae5e30fa6cf936e8",
+  "methodology_sha256": "e2722098aaf38aba7a1d17860fda771d2847172948b6471a5f5c9e14c47278e3",
   "model_under_real_ask": {
    "BTC": {
     "quotes": 5,
@@ -191,7 +191,7 @@
   ],
   "holdings_as_of": "invented for this example",
   "holdings_source": "invented for this example",
-  "methodology_sha256": "bfa2a47b1a52857b449082c58689b0ed28182d8147d66a21ae5e30fa6cf936e8",
+  "methodology_sha256": "e2722098aaf38aba7a1d17860fda771d2847172948b6471a5f5c9e14c47278e3",
   "model_under_real_ask": {
    "BTC": {
     "quotes": 5,

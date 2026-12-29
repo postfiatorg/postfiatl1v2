@@ -28,7 +28,7 @@ Whole coin: 2.9% to 3.9% a year, from quotes of 2026-12-25T04:20Z.
 It is what a deep put on the venue's own token costs. Ordinary price moves are in it too, and the real risk can be higher.
 Venue concentration 0.39 (1.00 is a single venue).
 Model check, puts it prices under the real ask: BTC 2 of 5, ETH 1 of 3, SOL 2 of 3, HYPE 1 of 2. The post asks for this to be rare.
-Methodology bfa2a47b1a52857b, snapshot ff470ed2a49cb5cc
+Methodology e2722098aaf38aba, snapshot ff470ed2a49cb5cc
 
 Example: half on Binance: holdings of invented for this example, quotes of 2026-12-25T04:20Z
 
@@ -41,7 +41,7 @@ Whole coin: 2.4% to 3.3% a year, from quotes of 2026-12-25T04:20Z.
 It is what a deep put on the venue's own token costs. Ordinary price moves are in it too, and the real risk can be higher.
 Venue concentration 0.21 (1.00 is a single venue).
 Model check, puts it prices under the real ask: BTC 2 of 5, ETH 1 of 3, SOL 2 of 3, HYPE 1 of 2. The post asks for this to be rare.
-Methodology bfa2a47b1a52857b, snapshot ff470ed2a49cb5cc
+Methodology e2722098aaf38aba, snapshot ff470ed2a49cb5cc
 ```
 
 ## How to read it
@@ -108,7 +108,8 @@ quotes, and `--snapshot` works out the same answer from them later.
 ## November 2022
 
 The post asks for "a full replay of November 2022 against archived market data as the acceptance test". This one runs the
-model on FTX's token, FTT, and on BNB for comparison, every hour from May 2021. Each hour uses only prices that had closed.
+model on FTX's token, FTT, and on BNB for comparison, every hour from May 2021 through 30 November 2022. Each hour uses
+only prices that had closed.
 Full output: [`replay/output.txt`](replay/output.txt), [`replay/results.json`](replay/results.json).
 
 FTX stopped paying withdrawals at about 11:37 UTC on 8 November 2022, [according to on-chain data reported by The
@@ -128,6 +129,9 @@ Block](https://www.theblock.co/news/markets/2022-11-08-ftx-appears-to-have-stopp
   expected it to keep rising while FTT was held near $22.
 - **One hour did most of it.** FTT fell 9.8% between 15:00 and 16:00 on 6 November. That set the new high, and the net
   figure dropped back once the hour left the one-day window.
+- **FTT has no figure after 05:00 on 15 November 2022.** Binance's FTT prices stop there, so 342 of November's 720 hours are
+  priced for FTT and all 720 for BNB. Both also miss 50 hours in August and September 2021, after gaps in Binance's
+  prices. The output lists every gap.
 - **The 2022 premium is an assumption.** No free quote of a deep 2022 put was found, so the replay runs with none and with
   1.44, the highest premium in the December 2026 snapshot. The times above are the same in both.
 
