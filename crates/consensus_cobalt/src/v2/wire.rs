@@ -6,6 +6,8 @@ use postfiat_crypto_provider::{
     SignatureScheme::MlDsa87, ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES,
 };
 
+use super::binary::BitSet;
+
 pub const COBALT_SIGNATURE_CONTEXT: &[u8] = b"postfiat.cobalt.v2";
 pub const VIEW_TAG: &str = "postfiat.cobalt.view.v2";
 pub const SUBSET_TAG: &str = "postfiat.cobalt.subset.v2";
@@ -23,6 +25,11 @@ pub enum Error {
     InvalidSubset,
     InvalidView,
     InvalidAction,
+    InvalidBit,
+    InvalidBitSet,
+    InvalidRound,
+    UnexpectedCoin,
+    ConflictingInput,
     InvalidKey,
     WrongChain,
     WrongSlot,
@@ -67,6 +74,10 @@ impl<'a> Reader<'a> {
 
     fn u16(&mut self) -> Result<u16, Error> {
         Ok(u16::from_be_bytes(self.array()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_be_bytes(self.array()?))
     }
 
     fn u64(&mut self) -> Result<u64, Error> {
@@ -572,6 +583,26 @@ pub enum MessageBody {
         proposer: ValidatorId,
         amendment_digest: Digest,
     },
+    BinaryInit {
+        cob10_round: u32,
+        round: u32,
+        bit: bool,
+    },
+    BinaryAux {
+        cob10_round: u32,
+        round: u32,
+        bit: bool,
+    },
+    BinaryFinish {
+        cob10_round: u32,
+        round: u32,
+        bit: bool,
+    },
+    BinaryConf {
+        cob10_round: u32,
+        round: u32,
+        set: BitSet,
+    },
     GetAmendment(Digest),
     Amendment(Amendment),
 }
@@ -582,6 +613,10 @@ impl MessageBody {
             Self::Init(_) => 1,
             Self::Echo { .. } => 2,
             Self::Ready { .. } => 3,
+            Self::BinaryInit { .. } => 10,
+            Self::BinaryAux { .. } => 11,
+            Self::BinaryFinish { .. } => 12,
+            Self::BinaryConf { .. } => 13,
             Self::GetAmendment(_) => 22,
             Self::Amendment(_) => 23,
         }
@@ -602,7 +637,23 @@ impl Message {
         match &self.body {
             Init(a) | Amendment(a) if a.chain != self.chain => Err(Error::WrongChain),
             Init(a) if a.slot != self.slot => Err(Error::WrongSlot),
-            Init(_) | Echo { .. } | Ready { .. } if self.slot > 0 => Ok(()),
+            BinaryFinish { round, .. } if *round != 0 => Err(Error::InvalidRound),
+            BinaryInit { round, .. } | BinaryAux { round, .. } | BinaryConf { round, .. }
+                if *round == u32::MAX =>
+            {
+                Err(Error::InvalidRound)
+            }
+            Init(_)
+            | Echo { .. }
+            | Ready { .. }
+            | BinaryInit { .. }
+            | BinaryAux { .. }
+            | BinaryFinish { .. }
+            | BinaryConf { .. }
+                if self.slot > 0 =>
+            {
+                Ok(())
+            }
             GetAmendment(_) | Amendment(_) if self.slot == 0 => Ok(()),
             _ => Err(Error::WrongSlot),
         }
@@ -626,6 +677,34 @@ impl Message {
             } => {
                 out.extend_from_slice(&proposer.0);
                 out.extend_from_slice(&amendment_digest.0);
+            }
+            MessageBody::BinaryInit {
+                cob10_round,
+                round,
+                bit,
+            }
+            | MessageBody::BinaryAux {
+                cob10_round,
+                round,
+                bit,
+            }
+            | MessageBody::BinaryFinish {
+                cob10_round,
+                round,
+                bit,
+            } => {
+                out.extend_from_slice(&cob10_round.to_be_bytes());
+                out.extend_from_slice(&round.to_be_bytes());
+                out.push(u8::from(*bit));
+            }
+            MessageBody::BinaryConf {
+                cob10_round,
+                round,
+                set,
+            } => {
+                out.extend_from_slice(&cob10_round.to_be_bytes());
+                out.extend_from_slice(&round.to_be_bytes());
+                out.push(*set as u8);
             }
             MessageBody::GetAmendment(d) => out.extend_from_slice(&d.0),
         }
@@ -679,7 +758,7 @@ impl<'a> ParsedFrame<'a> {
         let sender = ValidatorId(r.array()?);
         let slot = r.u64()?;
         let kind = r.byte()?;
-        if !matches!(kind, 1..=3 | 22 | 23) {
+        if !matches!(kind, 1..=3 | 10..=13 | 22 | 23) {
             return Err(Error::UnsupportedType(kind));
         }
         let (payload, signature) = split_signature(bytes)?;
@@ -709,6 +788,37 @@ impl<'a> ParsedFrame<'a> {
                     }
                 }
             }
+            10..=12 => {
+                let cob10_round = fields.u32()?;
+                let round = fields.u32()?;
+                let bit = match fields.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::InvalidBit),
+                };
+                match kind {
+                    10 => MessageBody::BinaryInit {
+                        cob10_round,
+                        round,
+                        bit,
+                    },
+                    11 => MessageBody::BinaryAux {
+                        cob10_round,
+                        round,
+                        bit,
+                    },
+                    _ => MessageBody::BinaryFinish {
+                        cob10_round,
+                        round,
+                        bit,
+                    },
+                }
+            }
+            13 => MessageBody::BinaryConf {
+                cob10_round: fields.u32()?,
+                round: fields.u32()?,
+                set: BitSet::try_from(fields.byte()?)?,
+            },
             22 => MessageBody::GetAmendment(Digest(fields.array()?)),
             _ => return Err(Error::UnsupportedType(kind)),
         };

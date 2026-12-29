@@ -8,7 +8,7 @@ use postfiat_crypto_provider::{
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-fn chain() -> Chain {
+pub(super) fn chain() -> Chain {
     Chain::new("postfiat-testnet-1", [0x70; 48], 0x01020304).unwrap()
 }
 
@@ -24,13 +24,13 @@ fn change(value: u64) -> Amendment {
     }
 }
 
-fn subset(ids: &[ValidatorId], t: u16, q: u16) -> EssentialSubset {
+pub(super) fn subset(ids: &[ValidatorId], t: u16, q: u16) -> EssentialSubset {
     let mut members = ids.to_vec();
     members.sort();
     EssentialSubset::new(members, t, q).unwrap()
 }
 
-fn view(owner: ValidatorId, subsets: Vec<EssentialSubset>) -> TrustView {
+pub(super) fn view(owner: ValidatorId, subsets: Vec<EssentialSubset>) -> TrustView {
     TrustView::new(chain(), owner, 4, 1, subsets).unwrap()
 }
 
@@ -54,13 +54,13 @@ fn fixture_key(key: &[u8; 96]) -> bool {
     key == &generator()
 }
 
-struct Six {
-    keys: Vec<SignatureKeyPair>,
-    public: Vec<PublicKey>,
-    ids: Vec<ValidatorId>,
+pub(super) struct Six {
+    pub keys: Vec<SignatureKeyPair>,
+    pub public: Vec<PublicKey>,
+    pub ids: Vec<ValidatorId>,
 }
 
-fn six() -> &'static Six {
+pub(super) fn six() -> &'static Six {
     static SIX: OnceLock<Six> = OnceLock::new();
     SIX.get_or_init(|| {
         let keys: Vec<_> = (0..6)
@@ -78,7 +78,7 @@ fn six() -> &'static Six {
     })
 }
 
-fn uniform(i: usize) -> TrustView {
+pub(super) fn uniform(i: usize) -> TrustView {
     view(six().ids[i], vec![subset(&six().ids, 1, 5)])
 }
 
@@ -94,7 +94,7 @@ fn node(i: usize) -> BroadcastEngine<'static> {
     BroadcastEngine::new(uniform(i), &six().keys[i], &six().public, &fixture_key).unwrap()
 }
 
-fn frame(i: usize, slot: u64, body: MessageBody) -> Vec<u8> {
+pub(super) fn frame(i: usize, slot: u64, body: MessageBody) -> Vec<u8> {
     Message {
         chain: chain(),
         sender: six().ids[i],
@@ -128,11 +128,11 @@ fn vote(i: usize, b: Ballot, ready: bool) -> Vec<u8> {
     )
 }
 
-fn read(i: usize, bytes: &[u8]) -> Message {
+pub(super) fn read(i: usize, bytes: &[u8]) -> Message {
     Message::decode(bytes, Some(&six().public[i]), &fixture_key).unwrap()
 }
 
-fn codes(out: &[Outbound]) -> Vec<u8> {
+pub(super) fn codes(out: &[Outbound]) -> Vec<u8> {
     out.iter()
         .map(|o| {
             ParsedFrame::parse(&o.frame, &fixture_key)
@@ -150,7 +150,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
     let mut checked = BTreeSet::new();
     for file in std::fs::read_dir(dir).unwrap() {
         let path = file.unwrap().path();
-        if path.ends_with("tests.rs") {
+        if path.ends_with("tests.rs") || path.ends_with("binary_tests.rs") {
             continue;
         }
         assert_eq!(path.extension().unwrap(), "rs");
@@ -201,7 +201,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
     }
     assert_eq!(
         checked,
-        ["broadcast.rs", "mod.rs", "view.rs", "wire.rs"]
+        ["binary.rs", "broadcast.rs", "mod.rs", "view.rs", "wire.rs"]
             .map(str::to_owned)
             .into()
     );
@@ -608,8 +608,7 @@ fn appendix_a_refuses_malformed_views_frames_signatures_and_reserved_types() {
     let bytes = vote(0, ballot(0, &change(12)), false);
     let type_pos = 4 + chain().encode().len() + 32 + 8;
     for kind in [
-        0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28,
-        29, 30, 255,
+        0, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 30, 255,
     ] {
         let mut bad = bytes.clone();
         bad[type_pos] = kind;
@@ -1113,15 +1112,19 @@ fn cob_7_untrusted_proposer_joins_on_weak_echo_in_asymmetric_views() {
 }
 
 // A reproducible ordering of test events. Every queued delivery is eventually drained.
-struct Schedule(u64);
+pub(super) struct Schedule(pub u64);
 
 impl Schedule {
-    fn pop<T>(&mut self, queue: &mut Vec<T>) -> Option<T> {
+    pub fn next(&mut self) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (self.0 >> 32) as usize
+    }
+
+    pub fn pop<T>(&mut self, queue: &mut Vec<T>) -> Option<T> {
         if queue.is_empty() {
             return None;
         }
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
-        Some(queue.swap_remove((self.0 >> 32) as usize % queue.len()))
+        Some(queue.swap_remove(self.next() % queue.len()))
     }
 }
 

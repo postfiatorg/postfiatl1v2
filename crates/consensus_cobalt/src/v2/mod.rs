@@ -1,9 +1,12 @@
-//! Cobalt v2, fixed views and democratic reliable broadcast.
-//! The caller supplies keys, operator decisions, message delivery and storage.
+//! Cobalt v2, fixed views, democratic reliable broadcast and binary agreement.
+//! The caller supplies keys, operator decisions, coins, delivery and storage.
 
+pub mod binary;
 pub mod broadcast;
 pub mod view;
 pub mod wire;
 
+#[cfg(test)]
+mod binary_tests;
 #[cfg(test)]
 mod tests;
