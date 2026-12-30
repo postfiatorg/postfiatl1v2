@@ -5,7 +5,7 @@ executables = []
 [sources]
 "docs/specs/fastpay-v2.md" = "bf6e7670b8a97fa5c6f18a949adae9efbd6f7d85db56a3a596ff3d8ca38bcd3c"
 "docs/specs/block-rules-v1.md" = "422bd87c66eefabd1bbc82689e413dec35e7d22cb584ca2a064e61b2287830e4"
-"docs/specs/chain-state-v1.md" = "202c5283d04b859f27b034db20b5d5eca94a116a1f5d88b2ad29128700406570"
+"docs/specs/chain-state-v1.md" = "2beeaca0ec369a4c085d1a1a6ce5c8ff1e4d3ce34661b3fcb0db960d4013e33d"
 
 [theorems]
 "FastPayEpoch.Blocks.Steps.enter" = "e40f5dcd8793183b1ea43b58ec880d77fae63a0c24d8a53d89523cc521fb6627"

@@ -79,19 +79,19 @@ Keep authenticated IDs for heights a checkpoint references. When a field needs t
 
 ### The FastPay decision
 
-Under [FPAY-33](fastpay-v2.md#8-start-and-questions-to-validators), reject the decision in its recording block (**inclusion**) unless more than two thirds of validators then serving signed with block keys. Recheck eligibility at opening.
+[FPAY-33](fastpay-v2.md#8-start-and-questions-to-validators) requires more than two thirds of running validators at recording (**inclusion**). Recheck eligibility at opening.
 
-Each start batch carries one governance decision. Replace angle brackets before encoding, quoting hex and Base64 strings. Use BLK-4 JSON in listed order. Reject a batch ID differing from steps 1–2.
+**Batch IDs for BLK-5–7.** In `GovernanceActionBatch` insert `fastpay_start`, `cobalt_name`, `cobalt_start`, `pq_freeze` in that order before `root_approval`, then `batch_id`. Keep `profile_approval` after `batch_id`. Include exactly one action. In step 2 `decision` always means its bare JSON value without the field name or enclosing batch. Use BLK-4 JSON. Quote substituted hex and Base64 strings. Reject mismatched IDs.
 
 1. Write `{"height":<height>,"settings":<settings bytes>,"price":<price>,"bridge":<key list>}`. Write height and price as decimal U(8) values. The epoch 1 reference price must be positive and counts atoms, the smallest PFT units. Write `settings` as a JSON array of decimal integers from 0 to 255, one per [Settings byte](fastpay-v2.md#appendix-a-formats) in order. Give 4–255 `[formerID,key]` pairs in strictly increasing ID order. Encode the 32-byte former ID (SHA3-256 of the registered ASCII name) and 64-byte bridge key in lowercase hex. Keys must be distinct and nonzero even with no routes. Validators refuse malformed or unproved lists at inclusion.
-2. Write `[chain_id,genesis_hash,protocol_version,"governance",decision]` with the genesis hash as 96 lowercase hex digits and the protocol version as a U(4). The batch ID is SHA3-384 of this JSON under tag `postfiat.fastpay.start.batch.v2` as 96 lowercase hex digits.
-3. Omit `profile_approval`. Hash the unsigned batch `{"fastpay_start":decision,"batch_id":ID}` with the chain hash (`genesis.root_account_hash`, SHA3-384 or SHA-384), without a tag. Embed the decision value directly in both places.
+2. Write `[chain_id,genesis_hash,protocol_version,"governance",decision]` with 96 lowercase genesis hex digits and U(4) version. The ID is SHA3-384 of this JSON under the decision’s tag (`postfiat.fastpay.start.batch.v2` here), in lowercase hex.
+3. For BLK-5 and BLK-6 hash `{"fastpay_start":decision,"batch_id":ID}` without `profile_approval`, substituting the applicable field name. Use untagged `genesis.root_account_hash` (SHA3-384 or SHA-384).
 
-Each validator signs with its block key and context `postfiat-l1-v2/validator-governance/v2`. Concatenate these fields in order, without separators. Write integers big-endian.
+**BLK-5 and BLK-6 approvals.** Check distinct signers against the running block validators at inclusion. Never use the council’s `profile.verify_approvals`. Reject insufficient approvals. Each signs the concatenation below with its registered block key under context `postfiat-l1-v2/validator-governance/v2`.
 
 - ASCII `postfiat.governance.batch.v2`, then the raw genesis hash (48). The batch ID already binds the chain ID.
 - `profile_governance_nonce + 1` (U(8)), inclusion height (U(8)) and raw batch digest (48).
-- Byte length of the registered name (U(4)), its ASCII bytes and the registered block key’s scheme tag (U(1), see BLK-3 for eligible kinds).
+- Registered ASCII name length (U(4)), name bytes and scheme tag (U(1)). Supply the registered scheme as input (BLK-3). ML-DSA-87 takes tag 2 (0x02).
 
 **Decision example.** Use chain `demo`, genesis hash of 96 zero digits and protocol version 2. For names `a`, `b`, `c`, `d` use synthetic key bytes for encoding only. The 55 settings bytes give storage price 100, certificate limit 310, initial block limits, fees and both owner kinds. The complete decision is one line without LF.
 
@@ -132,9 +132,9 @@ After each attempt, successful or lapsed, discard proofs and approvals for heigh
 
 ## BLK-6. Parts of the Cobalt start
 
-**Name one digest.** Validators accept a naming decision only after F and before C. It takes the signatures of more than two thirds of the running validators at inclusion. Use a governance batch carrying just this decision. Follow the BLK-5 approval, nonce and batch ID rules with field `cobalt_name`, tag `postfiat.cobalt.name.batch.v2` and decision value `{"digest":<B(48)>,"payer":<B(32)>}` naming the content digest and the sole authorized payer account.
+**Name one digest.** Only after F and before C, accept `cobalt_name` with `{"digest":<B(48)>,"payer":<B(32)>}` and tag `postfiat.cobalt.name.batch.v2`. This names the sole uploader. Require more than two thirds of running validators at inclusion.
 
-For both `cobalt_name` and `cobalt_start`, index `profile_approval.signatures` by zero-based FastPay place (rising former-ID order of the running committee at inclusion). Sign with each member’s ASCII registered name and tag 2 (0x02) as in BLK-5.
+Both Cobalt decisions follow BLK-5 for approvals, nonce and ID. Index `profile_approval.signatures` by zero-based FastPay place in rising former-ID order at inclusion. Sign with the registered ASCII name and tag 2 (0x02).
 
 Naming authorizes uploads, never installation. Validators refuse a naming decision for a completed digest or one without the required signatures. A newer naming decision can replace the payer immediately, even for the same digest. It discards the old decision and all staged chunks.
 
@@ -154,7 +154,7 @@ Validators require consecutive indices starting at zero and a fixed count from 1
 
 **Completion.** When the last part succeeds, validators store the content by digest. Clear the naming decision and the staged chunks. Completed content survives subsequent naming decisions. At C clear the naming decision, parts and content after installation.
 
-**Approve the start.** Use the approval and batch ID encoding of BLK-5 with the field `cobalt_start` and tag `postfiat.cobalt.start.batch.v2`. The decision value is just the lowercase hex digest. [COB-21](cobalt-v2.md#7-start) requires complete matching content and checks it once when the decision enters a block. The handover installs that approved content.
+**Approve the start.** Use `cobalt_start` with the lowercase hex digest and tag `postfiat.cobalt.start.batch.v2`. [COB-21](cobalt-v2.md#7-start) checks complete matching content once at inclusion. Handover installs it.
 
 *Why.* A new payer starts with a fresh progress count even if the previous payer sent unusable parts. Resending the same prefix cannot keep a decision alive. A bad last part costs the payer only that part. Checking the whole proposal at inclusion lets voters judge it against the committee it would actually start.
 
@@ -167,9 +167,9 @@ Paths start in `crates/`. Tests cover only the named pieces. Examples check arit
 | Rule | Source | Code today | Test | Proof |
 | --- | --- | --- | --- | --- |
 | BLK-4 | SBK1 R4, FPAY-19, FPAY-30, FastPay Appendix A, COB-21, Cobalt Appendix A, private payments §5, bridge Appendix A | `node/src/state_commitment.rs` (append functions), `storage/src/ordered_history.rs`, `node/src/keyed_ledger.rs`, `types/src/keyed_ledger/mod.rs`. Joined extensions to build | `fixed_sbk1_root_for_utf8_fee_and_activation_height` checks existing fold. The examples below check rows and both complete roots. Vectors pending | None for joined root |
-| BLK-5 | FPAY-13, FPAY-33, Settings in FastPay Appendix A | `types/src/validator_profile.rs`, `types/src/validator_profile/changes.rs` (existing `GovernanceBatchApproval::signing_message` only). Start to build | Decision example, [FastPay §9 start cases](fastpay-v2.md#9-worked-examples). Admission tests to build | `conservation` includes starting coins only |
+| BLK-5 | FPAY-13, FPAY-33, Settings in FastPay Appendix A | `types/src/validator_profile/changes.rs` fixes `GovernanceBatchApproval::signing_message` to emergency tag 3 (0x03). Its `profile.verify_approvals` checks the council. Neither implements BLK-5/6 | Decision example, [FastPay §9 start cases](fastpay-v2.md#9-worked-examples). Admission tests to build | `conservation` includes starting coins only |
 | BLK-6 | COB-21, BLK-5 | Part admission to build | Restart and renaming model only. Integration tests to build | `start_leaves_time` covers timing only |
-| BLK-7 | COB-11, COB-15, private payments §5.5 | `types/src/root_accounts/governance.rs` defines the authorization. Disabled, to build | Recording and settlement tests to build | None for kind 5 |
+| BLK-7 | COB-11, COB-15, private payments §5.5 | `types/src/root_accounts/governance.rs` provides `governance_body` and `GovernanceRelayFee`. Freeze admission to build | Encoding examples below. Settlement tests pending | None for kind 5 |
 
 ## Appendix A. State rows
 
@@ -523,21 +523,64 @@ bridge.replay_cache_count=0
 
 Cobalt puts one change in each numbered **slot**. [COB-11](cobalt-v2.md#5-from-a-proposal-to-a-rule) assigns kind 1 to a validator change, 2 to a rule switch, 3 to a setting and 4 to removal of a coin key. Reserve kind 6 for the bridge. Here n counts block signers and the closing height is the block where End reaches quorum.
 
-**Proposed kind 5 is disabled.** A freeze temporarily stops exits for one series. Only a rule switch can enable these amendments. The following rules apply if enabled. The amendment itself carries the height (U(8)) and ID (48) of an earlier block recording the approvals.
+**Kind 5 is disabled.** A freeze temporarily stops exits for one series. Only a rule switch can enable it. If enabled, the entire amendment is the [Cobalt prefix](cobalt-v2.md#appendix-a-formats) through kind 5, followed by exactly 56 bytes. Write recording height U(8), then recording block ID B(48). Reject a reference unless its height precedes listing and its ID matches that final block.
 
-**Recording.** A relayer submits the approvals once in a governance batch with no other actions. Follow BLK-5 for JSON and the batch ID with tag `postfiat.cobalt.freeze.batch.v2`. Use `{"pq_freeze":<record>}` as the decision. Use the signed batch order under `cobalt.freeze` in Appendix A. Require the Fee v1 relay authorization (`relay_fee`). Burn the relayed batch fee including approvals, removing that amount from circulation. The record is the following sequence in padded standard Base64.
+**Record.** A relayer submits `pq_freeze` with this record in padded standard Base64. Use BLK-5 step 2 with tag `postfiat.cobalt.freeze.batch.v2` and Appendix A’s `cobalt.freeze` batch order.
 
-1. Write the intent. Begin with the [amendment prefix](cobalt-v2.md#appendix-a-formats) through kind 5, namely Chain, slot (U(8)), predecessor digest (48) and kind (U(1)). Append the asset ID (48), action (U(1), 1 start, 2 renew, 3 lift), blocks (U(4)), signing epoch (U(8)) and committee root (48). Use 1–604,800 blocks to start or renew and 1 to lift.
-2. Write the approval count (U(1)). For each signer in increasing order of FastPay place (the zero-based member index), write the place (U(1)) followed by the block-key signature (4,627) on the intent. Use the [Cobalt convention](cobalt-v2.md#appendix-a-formats) with tag `postfiat.cobalt.freeze.v2` and the intent, under context `postfiat.cobalt.v2`.
+1. Write the intent. Start with that same prefix of Chain, slot (U(8)), predecessor digest (48) and kind (U(1)). Append the asset ID (48), action (U(1), 1 start, 2 renew, 3 lift), blocks (U(4)), signing epoch (U(8)) and committee root (48). Use 1–604,800 blocks to start or renew and 1 to lift.
+2. Append approval count U(1), then each zero-based FastPay place U(1) and block signature B(4627) in increasing place order. Sign the intent under tag `postfiat.cobalt.freeze.v2` and context `postfiat.cobalt.v2`.
 
-**Checks.** At admission reject a repeated combination of slot, predecessor, epoch and root before verifying signatures. At admission, when deciding whether to support the proposal and when listing it in a block, require all three conditions.
+**Fee payer.** Require exactly `relay_fee`, `nonce=0` and `inclusion_height` equal to recording height in `root_approval`. Omit council approvals and validator decisions. Never read or advance `profile_governance_nonce` or `account_governance_nonce`.
+
+Compute `governance_body` with the chain hash under tag `postfiat.account-governance.batch.v1`. Concatenate raw genesis hash, the first JSON below, one NUL, tag `postfiat.governance.fee-terms.v1` and the second JSON. Keep the computed batch ID and recording height. Each line is compact JSON after substitution, without LF.
+
+```plain
+[0,height,null,["ML-DSA-87",null],{"pq_freeze":record,"batch_id":ID}]
+[payer,epoch,sequence,fee,scheme,public_key_hex]
+```
+
+Sign the raw digest under tag `postfiat.account.governance-relay-fee.v1` with context ASCII `postfiat.account.everyday.v1/` followed by payer epoch U(8).
+
+**Checks.** Reject duplicate (slot, predecessor, epoch, root) before checking signatures, including repeats within the block. Require all three conditions at admission, support and listing.
 
 - The switch is enabled.
 - The action is legal under [private payments §5.5](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/specs/pq-private-payments-v4-pfsh04.md#55-reformed-emergency-exit-freeze), including the duration, renewal and cooldown rules.
 - At least ⌈5n/6⌉ distinct members approved under the registry of block signers with matching epoch and root. With six members this takes five.
 
-Reject invalid records at admission. Require an authenticated record with a matching prefix both for support and for the change to take effect.
+At admission verify Fee v1 payer authority, signature, next spend sequence, fee including approvals and reserve. Before all checks pass, even pending submissions reserve no ID, sequence or slot. Reject failures without effect. Atomically record once, consume the payer sequence and burn the fee. Changing payer never permits replay. Require that authenticated record and matching prefix for support and effect.
 
 **Effect.** Recording approvals leaves exits unchanged. At listing check the record against the signing registry without charging again for signatures. Apply a valid amendment at listing without waiting for unrelated switches. If the switch is off or settlement fails, leave the slot listed without effect. Keep the record through settlement at the closing height + 1. Prune it at the end of that block. Require fresh approvals from closing height + 2.
 
 *Why.* Members can leave office while a proposal waits. Recording the signed intent shows who approved what. Checking the registry again prevents the old committee from freezing exits for the new one.
+
+#### Three encoding examples
+
+Use BLK-5’s `demo` chain and SHA3-384. Keys and signatures are synthetic. In hex, `11×48` repeats byte 11 forty-eight times. Substitute strings with quotes.
+
+**Batch ID.** Encode this record in order. Field widths follow the intent above. For each place repeat its indicated signature byte 4,627 times.
+
+```plain
+slot=7 previous=11×48 kind=5 asset=22×48 action=1 blocks=60 epoch=1 root=33×48
+count=5 places=0,1,2,3,4 signature_bytes=01,02,03,04,05
+```
+
+Base64-encode all 23364 bytes. BLK-5 step 2 hashes 31309 bytes including the tag. The ID is `9e81fa5f7d3bff6b493acdff2f15ea2b4da199e3d71173c040c26aa60f8ea10b41d6e2d4e21c254fed496f8870979ab0`.
+
+**Payer.** Use that record and ID with `height=90` and these terms.
+
+```plain
+payer="pf"+hex(55×32) epoch=3 sequence=8 fee=100000 scheme=ML-DSA-87 public_key_hex=hex(66×2592)
+```
+
+The 36708 input bytes give digest `2109fc0b994c410e5d4561bb59b502d88690ba9526ce14ebe514291552b31ef5cc27a9adcbb01a2c7e627034af7246ee`. The message and separate context in hex follow.
+
+```plain
+706f7374666961742e6163636f756e742e676f7665726e616e63652d72656c61792d6665652e7631002109fc0b994c410e5d4561bb59b502d88690ba9526ce14ebe514291552b31ef5cc27a9adcbb01a2c7e627034af7246ee
+706f7374666961742e6163636f756e742e65766572796461792e76312f0000000000000003
+```
+
+**Amendment.** List at 91 with recording ID `44×48`. Hash these 170 bytes under `postfiat.cobalt.amendment.v2` to obtain `bc1cedd924d02a446d981005ea94b96567eb895794a5ceaca909da5f8d864b1f3fe90e72ab251c9f0b1190dd3e5fde4d`.
+
+```plain
+0464656d6f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000711111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111105000000000000005a444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444
+```
