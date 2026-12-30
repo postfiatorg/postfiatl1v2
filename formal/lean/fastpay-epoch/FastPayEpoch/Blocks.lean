@@ -26,7 +26,9 @@ structure Env where
   /-- Checks of signatures: functions of the bytes. The last argument is the signature. -/
   voteOk : V → Nat → Root → Order → Nat → Bool
   ownerOk : Order → Nat → Bool
-  readyOk : V → Nat → Root → Nat → Nat → Bool
+  readyOk : V → Nat → Root → Nat → Nat → Nat → Nat → Bool
+  /-- Abstract post-state checkpoint predicate, indexed by final height in the history. -/
+  eligible : Nat → Root → Bool
   endOk : V → Nat → Root → Nat → Bool
 
 def Env.q (E : Env) (r : Root) : Nat := expectedQuorum (E.members r).length
@@ -42,6 +44,8 @@ structure ReadyWord where
   v : V
   epoch : Nat
   root : Root
+  opening : Nat
+  eligibility : Nat
   quote : Nat
   sig : Nat
 
@@ -79,7 +83,11 @@ structure State where
   next : Root
   /-- A decision made after the epoch began to close. -/
   later : Option Root
-  /-- The Ready words in the ledger for the next epoch, for all roots. -/
+  /-- Heights stand for unique final block IDs on this history. -/
+  height : Nat
+  opening : Nat
+  eligibility : Option Nat
+  /-- Only this candidacy's words survive. -/
   ready : List ReadyWord
   ends : List V
   price : Nat
@@ -88,7 +96,7 @@ structure State where
   named : V → Option Nat
   wishes : List Ref
 
-/-- Ready words for the root `r`. If a root comes back, its words count again. -/
+/-- Ready words for the root `r`. A new candidacy starts empty. -/
 def State.wordsFor (s : State) (r : Root) : List ReadyWord :=
   s.ready.filter fun w => decide (w.root = r)
 
@@ -142,18 +150,31 @@ def afterWords (E : Env) (s : State) (time : Nat) (ready : List ReadyWord)
     closing := s.closing || decide (E.q s.next ≤ (s1.wordsFor s.next).length)
     dayOver := s.dayOver || decide (s.began + dayLength ≤ time) }
 
-def step (E : Env) (s : State) : Block → State
+def beforeReset (E : Env) (s : State) : Block → State
   | .normal time ready ends _ others =>
     let s1 := afterWords E s time ready ends
     decideNext s1.closing s1 others
   | .handover time =>
     { epoch := s.epoch + 1, closing := false, began := time, dayOver := false
       run := s.next, next := s.later.getD s.next, later := none
+      height := s.height, opening := s.opening, eligibility := none
       ready := [], ends := [], price := s.nextPrice E
       named := fun v => if v ∈ E.members s.next then
           (s.newQuote v).orElse fun _ => if v ∈ E.members s.run then s.named v else none
         else none
       wishes := [] }
+
+/-- Compare the resulting root once, after all decisions. Keep the first eligible height. -/
+def step (E : Env) (s : State) (b : Block) : State :=
+  let u := beforeReset E s b
+  let same := u.epoch == s.epoch && u.next == s.next
+  let h := s.height + 1
+  { u with
+    height := h
+    opening := if same then s.opening else h
+    eligibility := (if same then s.eligibility else none).orElse fun _ =>
+      if E.eligible h u.next then some h else none
+    ready := if same then u.ready else [] }
 
 /-- The state after the blocks `bs`, from the state `s` at the start (FPAY-33). -/
 def state (E : Env) (s : State) (bs : List Block) : State := bs.foldl (step E) s
@@ -213,12 +234,13 @@ def OthersOk (E : Env) : List Item → List Other → Prop
   | l, .keyChange a :: os => OthersOk E (.keyChange a :: l) os
   | l, _ :: os => OthersOk E l os
 
-/-- Ready words: by the state at the start of the block, one for each member and root in the
+/-- Ready words: by the state at the start of the block, one for each member and candidacy in the
 ledger and the block together. -/
 def ReadyOk (E : Env) (s : State) (ws : List ReadyWord) : Prop :=
   (ws.map ReadyWord.v).Nodup ∧ ∀ w ∈ ws, s.closing = false ∧ s.dayOver = true ∧
     w.epoch = s.epoch + 1 ∧ w.root = s.next ∧ w.v ∈ E.members s.next ∧
-    E.readyOk w.v w.epoch w.root w.quote w.sig = true ∧ ∀ x ∈ s.wordsFor s.next, x.v ≠ w.v
+    (w.opening = s.opening ∧ s.eligibility = some w.eligibility ∧
+      E.readyOk w.v w.epoch w.root w.opening w.eligibility w.quote w.sig = true) ∧ ∀ x ∈ s.wordsFor s.next, x.v ≠ w.v
 
 /-- End words: by the state at the start of the block. -/
 def EndOk (E : Env) (s : State) (ws : List EndWord) : Prop :=
@@ -459,8 +481,8 @@ theorem closes_iff {s : State} {t : Nat} {ready : List ReadyWord} {ends : List E
   simp only [afterWords, hopen, Bool.false_or, decide_eq_true_eq]
   rw [h2]
 
-theorem words_inv_step {s : State} {l : List Item} (I : WordsInv E s) {b : Block}
-    (h : Ok E s l b) : WordsInv E (step E s b) := by
+theorem words_inv_beforeReset {s : State} {l : List Item} (I : WordsInv E s) {b : Block}
+    (h : Ok E s l b) : WordsInv E (beforeReset E s b) := by
   cases b with
   | handover t =>
     exact ⟨fun _ => .nil, fun _ h => (by cases h), fun _ r => q_pos E r, .nil,
@@ -469,11 +491,11 @@ theorem words_inv_step {s : State} {l : List Item} (I : WordsInv E s) {b : Block
     obtain ⟨_, hr, he, _⟩ := h
     obtain ⟨e1, e2, e3, e4, e5, _⟩ := decideNext_epoch (afterWords E s t ready ends).closing others
       (afterWords E s t ready ends)
-    have hready : (step E s (.normal t ready ends certs others)).ready = s.ready ++ ready := e3
-    have hends : (step E s (.normal t ready ends certs others)).ends
+    have hready : (beforeReset E s (.normal t ready ends certs others)).ready = s.ready ++ ready := e3
+    have hends : (beforeReset E s (.normal t ready ends certs others)).ends
         = s.ends ++ ends.map EndWord.v := e4
-    have hrun : (step E s (.normal t ready ends certs others)).run = s.run := e5
-    have hfor : ∀ r, (step E s (.normal t ready ends certs others)).wordsFor r
+    have hrun : (beforeReset E s (.normal t ready ends certs others)).run = s.run := e5
+    have hfor : ∀ r, (beforeReset E s (.normal t ready ends certs others)).wordsFor r
         = s.wordsFor r ++ ready.filter fun w => decide (w.root = r) := by
       intro r
       simp only [State.wordsFor]
@@ -498,7 +520,7 @@ theorem words_inv_step {s : State} {l : List Item} (I : WordsInv E s) {b : Block
         cases hs : s.closing with
         | false => rfl
         | true =>
-          have : (step E s (.normal t ready ends certs others)).closing = true :=
+          have : (beforeReset E s (.normal t ready ends certs others)).closing = true :=
             e2.trans (by simp [afterWords, hs])
           rw [hc] at this; cases this
       rw [hfor]
@@ -507,6 +529,7 @@ theorem words_inv_step {s : State} {l : List Item} (I : WordsInv E s) {b : Block
         rw [words_of_next hr, List.length_append]
         have := (closes_iff (E := E) (t := t) (ends := ends) (certs := certs) (others := others)
           hopen hr).mpr
+        change (step E s (.normal t ready ends certs others)).closing = false at hc
         rw [hc] at this
         apply Classical.byContradiction
         intro hlt
@@ -524,6 +547,18 @@ theorem words_inv_step {s : State} {l : List Item} (I : WordsInv E s) {b : Block
       · obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hv
         exact (he.2 y hy).2.2.2.1
 
+theorem words_inv_step {s : State} {l : List Item} (I : WordsInv E s) {b : Block}
+    (h : Ok E s l b) : WordsInv E (step E s b) := by
+  have inv := words_inv_beforeReset I h
+  unfold step
+  dsimp only
+  by_cases same : ((beforeReset E s b).epoch == s.epoch && (beforeReset E s b).next == s.next) = true
+  · simp only [same, if_true]
+    exact ⟨inv.once, inv.member, inv.few, inv.endsOnce, inv.endsMember⟩
+  · simp only [same, if_false]
+    exact ⟨fun _ => .nil, fun _ h => (by cases h), fun _ r => q_pos E r,
+      inv.endsOnce, inv.endsMember⟩
+
 /-- A history in which every block was valid when it came. -/
 def AllOk (E : Env) : State → List Item → List Block → Prop
   | _, _, [] => True
@@ -534,14 +569,14 @@ theorem words_inv : ∀ (bs : List Block) {s : State} {l : List Item}, WordsInv 
   | [], _, _, I, _ => I
   | _ :: bs, _, _, I, h => words_inv bs (words_inv_step I h.1) h.2
 
-/-- **A root that comes back** (R1, R2, R1): its words count again, and it cannot have a quorum
-already, because the epoch would have closed then. -/
+/-- Returning to a different candidacy of the same root clears the tally and rejects
+even a resubmitted word bearing the previous opening (FPAY-24). -/
 theorem root_comes_back {s : State} (I : WordsInv E s) (hopen : s.closing = false) (t t' : Nat)
-    (r2 : Root) :
+    (r2 : Root) (different : r2 ≠ s.next) (past : s.opening ≤ s.height) :
     let s1 := step E s (.normal t [] [] [] [.decide r2])
     let s2 := step E s1 (.normal t' [] [] [] [.decide s.next])
-    s1.next = r2 ∧ s2.next = s.next ∧ s2.wordsFor s.next = s.wordsFor s.next ∧
-      s2.closing = false ∧ (s2.wordsFor s.next).length < E.q s.next := by
+    s1.next = r2 ∧ s2.next = s.next ∧ s2.ready = [] ∧ s2.closing = false ∧
+      ∀ w : ReadyWord, w.opening = s.opening → ¬ ReadyOk E s2 [w] := by
   intro s1 s2
   have none_ : ∀ s : State, ReadyOk E s [] := fun _ => ⟨.nil, fun _ h => (by cases h)⟩
   have shut : ∀ {s : State} {t : Nat} {os : List Other}, WordsInv E s → s.closing = false →
@@ -555,10 +590,6 @@ theorem root_comes_back {s : State} (I : WordsInv E s) (hopen : s.closing = fals
       | false => rfl
       | true => have := h2.mp hc; simp at this; omega
     exact ⟨h1, (decideNext_epoch _ os _).2.1.symm.trans h1⟩
-  have ready_ : ∀ (s : State) (t : Nat) (os : List Other),
-      (step E s (.normal t [] [] [] os)).ready = s.ready := by
-    intro s t os
-    exact (decideNext_epoch _ os _).2.2.1.trans (List.append_nil _)
   obtain ⟨c1, d1⟩ := shut (t := t) (os := [.decide r2]) I hopen
   have I1 : WordsInv E s1 := by
     refine words_inv_step (l := []) I ⟨fun h => ?_, none_ s, ⟨.nil, fun _ h => (by cases h)⟩,
@@ -572,23 +603,31 @@ theorem root_comes_back {s : State} (I : WordsInv E s) (hopen : s.closing = fals
     show (decideNext (afterWords E s1 t' [] []).closing (afterWords E s1 t' [] [])
       [.decide s.next]).next = _
     rw [d2]; rfl
-  have hw : s2.wordsFor s.next = s.wordsFor s.next := by
-    unfold State.wordsFor
-    rw [show s2.ready = s.ready from (ready_ s1 t' _).trans (ready_ s t _)]
-  exact ⟨n1, n2, hw, c2, by rw [hw]; exact I.few hopen _⟩
+  have ne : (beforeReset E s1 (.normal t' [] [] [] [.decide s.next])).next ≠ s1.next := by
+    change s2.next ≠ s1.next
+    rw [n2, n1]
+    exact Ne.symm different
+  have cleared : s2.ready = [] := by simp [s2, step, ne]
+  have fresh : s2.opening = s.height + 1 + 1 := by
+    change s2.opening = s1.height + 1
+    simp [s2, step, ne]
+  refine ⟨n1, n2, cleared, c2, fun w old ok => ?_⟩
+  have same := (ok.2 w List.mem_cons_self).2.2.2.2.2.1.1
+  omega
 
 /-- **Nobody is locked out.** Whatever roots came and went: a member of the present next
 committee either has its word for this root in the ledger, where it counts, or may still bring
-it in. So the epoch can always be closed: the words that are missing are a valid block. -/
+it in. Once eligible, the epoch can be closed: the words that are missing are a valid block. -/
 theorem closing_is_possible {s : State} {l : List Item}
-    (hopen : s.closing = false) (hday : s.dayOver = true) (t : Nat) (quote sig : V → Nat)
+    (hopen : s.closing = false) (hday : s.dayOver = true) (t e : Nat) (eligible : s.eligibility = some e)
+    (quote sig : V → Nat)
     (hsig : ∀ v ∈ E.members s.next,
-      E.readyOk v (s.epoch + 1) s.next (quote v) (sig v) = true) :
+      E.readyOk v (s.epoch + 1) s.next s.opening e (quote v) (sig v) = true) :
     ∃ ready, Ok E s l (.normal t ready [] [] []) ∧
       (step E s (.normal t ready [] [] [])).closing = true := by
   let missing := (E.members s.next).filter fun v =>
     decide (v ∉ (s.wordsFor s.next).map ReadyWord.v)
-  let ready := missing.map fun v => (⟨v, s.epoch + 1, s.next, quote v, sig v⟩ : ReadyWord)
+  let ready := missing.map fun v => (⟨v, s.epoch + 1, s.next, s.opening, e, quote v, sig v⟩ : ReadyWord)
   have hmap : ready.map ReadyWord.v = missing := by
     simp only [ready, List.map_map]
     exact List.map_id'' (fun _ => rfl) _
@@ -596,7 +635,7 @@ theorem closing_is_possible {s : State} {l : List Item}
     refine ⟨by rw [hmap]; exact (E.members_nodup _).filter _, fun w hw => ?_⟩
     obtain ⟨v, hv, rfl⟩ := List.mem_map.mp hw
     obtain ⟨hv1, hv2⟩ := List.mem_filter.mp hv
-    refine ⟨hopen, hday, rfl, rfl, hv1, hsig v hv1, fun x hx e => ?_⟩
+    refine ⟨hopen, hday, rfl, rfl, hv1, ⟨rfl, eligible, hsig v hv1⟩, fun x hx e => ?_⟩
     simp only [decide_eq_true_eq] at hv2
     exact hv2 (List.mem_map.mpr ⟨x, hx, e⟩)
   refine ⟨ready, ⟨fun h => (by have := h.1; rw [hopen] at this; cases this), hr, ⟨.nil, fun _ h => (by cases h)⟩,
