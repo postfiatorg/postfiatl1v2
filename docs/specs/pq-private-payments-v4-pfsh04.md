@@ -385,17 +385,17 @@ Before any action at each height, including empty blocks, consensus MUST apply s
 |---|---|
 | HEALTH | Family NAV halted, unresolved family reserve challenge, paused or impaired bucket, or inactive governing route. |
 | PAUSE | Effective PQ pool pause (`pq_payment_rehearsal_v1` with `value = 0`). `orchard_pool_paused` excludes isolated PQ batches. |
-| `ACTIVE → EXIT_ONLY` | Ratified `pq_series_wind_down_v2:<asset_id>`, governance reserve-failure ruling naming this series, retired bucket, active disclosure rule for this exact series, or governing route expiry or retirement without a successor. |
+| `ACTIVE → EXIT_ONLY` | Ratified `pq_series_wind_down_v2:<asset_id>`, governance reserve-failure ruling naming this series, retired bucket, active disclosure rule for this exact series, or governing route expiry without a successor. |
 | `EXIT_ONLY → DRAINING` | Ratified governance order to drain. |
 | `DRAINING → CLOSED` | Automatic when aggregate reserve and collected fees both reach zero. |
 
 Consensus MUST persist all lifecycle transitions. None can reverse. Derive HEALTH and PAUSE from the ledger without storage or timeout. Final transitions override PAUSE, which overrides HEALTH. Remove each stop automatically when its causes clear. Internal can combine notes without minting.
 
-A family reserve challenge is unresolved while its packet has `state = challenged` and `epoch > finalized_epoch` unless governance dismisses it. Finalizing a same-epoch replacement or a later epoch clears it. A challenge alone never ends a series.
+A family reserve challenge is unresolved while its packet has `state = challenged` and `epoch > finalized_epoch` unless governance dismisses that packet by its identifier. Finalizing a same-epoch replacement or a later epoch clears it. Neither dismissal nor clearing lifts a NAV halt, which is a separate cause of HEALTH. A challenge alone never ends a series.
 
 Each series has one governing route, initially its own. A ratified record naming the series and a live successor that assumes its liabilities transfers all route checks to that successor. A newer family epoch alone changes nothing. Expiry (`height >= expires_at_height`) precedes same-block actions. A later handover cannot reverse it.
 
-For closure and route retirement, sum each series’ reserves and collected fees separately across PFSH03 and PFSH04. Consensus MUST reject scheduling or executing retirement while either sum is positive unless a successor assumes both.
+For closure and route retirement, sum each series’ reserves and collected fees separately across PFSH03 and PFSH04. Consensus MUST reject scheduling the retirement of a governing route unless the series is `CLOSED` or a successor has already assumed both sums. Governance ends an open series by winding it down first.
 
 Consensus MUST verify PFSH04 with `wind_down = 0` throughout `ACTIVE`. In `EXIT_ONLY` and `DRAINING`, require `1` and self-change (§2.1).
 
@@ -582,7 +582,7 @@ byte-for-byte replay across every client.
 - [ ] Lifecycle, temporary stops and collector withdrawal (§§5.2–5.4), with archived-chain replay.
 - [ ] Live `PqFrame` transport wiring (§7.2).
 
-**PFSH03.** Before PFSH04 activation, §5.2 governs Shield and Internal permissions. From activation consensus MUST reject both permanently and apply §§5.5–5.6 to both versions. Until `CLOSED`, Exit retains PFSH03 proof, anchor, fee, disclosure and `enabled_issue` eligibility checks.
+**PFSH03.** Before PFSH04 activation, Shield and Internal MUST pass both §5.2 and their existing structural, backing and disclosure checks (series, family and registry). From activation consensus MUST reject both permanently and apply §§5.5–5.6 to both versions. Until `CLOSED`, Exit retains PFSH03 proof, anchor, fee, disclosure and `enabled_issue` eligibility checks.
 
 A positive PFSH03 note at or below the fee cannot exit alone. Wallets MUST combine where possible before permanent deposit closure, using at most two same-epoch inputs. Stranded value stays backed in reserve and prevents closure. It blocks route retirement unless a successor assumes it (§5.2). Claim a full PFSH03 drain only at zero reserve.
 
