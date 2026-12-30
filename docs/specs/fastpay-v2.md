@@ -126,13 +126,17 @@ U(a,b,c,d) = a + ceil(824830 / b) + 171 × c + 64 + d
 bound = floor(M / max(U(25,512,16,128), U(a,b,c,d)))
 ```
 
-Use the incoming settings. This allows for 255 members, q = 171 and a 64-input certificate of 3,593 + 29,792 + 57 + 171 × 4,628 bytes. The original ceiling still applies if fees fall. Require the opening price and each new Ready quote in 1 through the bound for its epoch.
+Use the incoming settings. This allows for 255 members, q = 171 and a 64-input certificate of 3,593 + 29,792 + 57 + 171 × 4,628 bytes. The original ceiling still applies if fees fall. At startup reject a configured quote of zero. At F reject a zero opening price. Require every opening price and signed Ready quote in 1 through the applicable bound.
 
 **Sending Ready.** Use the member’s own quote if set, otherwise the running price. Sign and send the smaller of that value and the incoming bound. Reject a received Ready outside the allowed range without rewriting it.
 
 With a running price of 100 and no own quote, a member sends 80 if the bound is 80 and 100 if the bound is 500. If all members send Ready with their quotes unset, the price stays at 100 unless the new bound is lower.
 
 **At handover.** A member without a Ready word that counts is silent. Use its last qualifying signed quote as in the table, or the running price if none qualifies. Count `min(quote, bound)` for each member. For a silent member this affects only the calculation. The ledger keeps each member's last quote from a Ready word that came into force, beside the committee. Keep the actual signed amount even when it exceeds a later bound. Replay and restart must accept that history. At the start of [Cobalt](cobalt-v2.md#7-start), the former and new IDs count as one member (COB-21). Record the amount in a Ready word that took effect even when the sender used the running price. Never record a fallback for a silent member as a new quote.
+
+**Who can affect the price.** The maker of the last block accepting Ready can leave out a word if enough others still close the epoch. The omitted member’s older qualifying quote then counts, or the running price if none qualifies. For two or three members q = n. The highest bounded quote sets the price, so one member can raise it alone.
+
+Sui [records next-epoch quotes](https://github.com/MystenLabs/sui/blob/62b9f371e37e618b7048417e2d232d6cd678c967/crates/sui-framework/packages/sui-system/sources/validator.move#L404-L413) during the epoch and [weights them by stake](https://github.com/MystenLabs/sui/blob/62b9f371e37e618b7048417e2d232d6cd678c967/crates/sui-framework/packages/sui-system/sources/validator_set.move#L622-L641). The last proposer cannot omit an already recorded quote. This does not guarantee inclusion of a pending update. FastPay counts Ready words under FPAY-24.
 
 *Why:* the fee pays for the work and for the room in blocks. The 128 units are what this chain already adds for an SLH-DSA signature in an ordinary transaction. The limit for signature work counts the same number (FPAY-20), so filling blocks with such orders costs nearly as much as filling them with ordinary ones. At least q bounded contributions are at or below the price. A carried quote need not express present willingness. Members earn nothing from it, because fees are burned. They still have a reason to quote well: they carry the cost of the load, and a price that is too low fills their blocks.
 
@@ -292,7 +296,7 @@ An epoch can begin closing after one day. Its end frees coins that are stuck bet
 
 **FPAY-23. Fixed within an epoch.** The members of the committee and their keys, the fee rules, the storage price, the load limit, the limits of a block and the accepted signature kinds stay the same for the whole epoch. A governance decision about any of them is recorded when it is made and takes effect at a handover (SL 4.2). This also holds for removing a validator: until the handover it counts among the f faulty ones.
 
-**A signature kind that is retired at some height.** When a block reaches that height while the epoch is open, the kind goes from the settings of the next epoch. Apply the retirement at block end, after any words (COB-17). So the root of the next committee changes, and Ready words for the old root no longer count. If the epoch is already closing, or the words of this very block close it, the change waits for the handover after the next. If the handover block itself reaches the height, the kind goes from the settings of the epoch after the one that it opens. From that height on, no decision can name settings that accept this kind. Accounts with a newer kind of key go on.
+**A signature kind that is retired at some height.** The last accepted owner kind cannot be retired. When a block reaches that height while the epoch is open, the kind goes from the settings of the next epoch. Apply the retirement at block end, after any words (COB-17). So the root of the next committee changes, and Ready words for the old root no longer count. If the epoch is already closing, or the words of this very block close it, the change waits for the handover after the next. If the handover block itself reaches the height, the kind goes from the settings of the epoch after the one that it opens. From that height on, no decision can name settings that accept this kind. Accounts with a newer kind of key go on.
 
 **FPAY-24. Ready.** Here the next committee is the candidate for the next epoch. The day ends with the first block whose time is at least 86,400,000 ms after the beginning of the epoch.
 
@@ -309,7 +313,7 @@ Once the day has ended and e is known, each candidate member with the full ledge
 | Ready | Candidate | Open, day ended, e known and strictly below this height |
 | End | Running committee | Closing, fewer than q Ends |
 
-**More words than needed do no harm.** All Ready words of the block that completes the quorum are valid, and their quotes count. The state is *closing* for every block after it. All End words of block H (FPAY-27) are valid too.
+**Extra words count.** All Ready words of the block that completes the quorum are valid, and their quotes count. The state is *closing* for every block after it. All End words of block H (FPAY-27) are valid too.
 
 *Why they come first:* payments wait while an epoch closes, so nobody may lengthen the closing by filling the queue. The words cannot fill blocks themselves, because each member has only one of each per candidacy.
 

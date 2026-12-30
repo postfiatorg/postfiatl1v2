@@ -154,7 +154,7 @@ Validators require consecutive indices starting at zero and a fixed count from 1
 
 **Completion.** When the last part succeeds, validators store the content by digest. Clear the naming decision and the staged chunks. Completed content survives subsequent naming decisions. At C clear the naming decision, parts and content after installation.
 
-**Approve the start.** Use `cobalt_start` with the lowercase hex digest and tag `postfiat.cobalt.start.batch.v2`. [COB-21](cobalt-v2.md#7-start) checks complete matching content once at inclusion. Check the addresses at this step, never on part arrival. The digest covers the address list after D. Handover installs it. An already approved older digest keeps its original content.
+**Approve the start.** Use `cobalt_start` with the lowercase hex digest and tag `postfiat.cobalt.start.batch.v2`. [COB-21](cobalt-v2.md#7-start) checks complete matching content once at inclusion. Check the addresses at this step, never on part arrival. The digest covers the address list after D. Reject a start without the full list. Handover installs it.
 
 *Why.* A new payer starts with a fresh progress count even if the previous payer sent unusable parts. Resending the same prefix cannot keep a decision alive. A bad last part costs the payer only that part. Checking the whole proposal at inclusion lets voters judge it against the committee it would actually start.
 
@@ -293,7 +293,7 @@ Order signatures by increasing zero-based position in the FastPay start decision
 | `validators` | `{B(32):Validator}` | Start validators by Cobalt ID | Fixed at installation |
 | `addresses` | `Routes` | Running member addresses | C and each handover |
 | `next_addresses` | `Routes` | Candidate addresses | At opening and open changes |
-| `deferred_addresses` | `Routes?` | Following candidate’s addresses | Changes deferred during closing |
+| `deferred_addresses` | `Routes?` | Following candidate’s addresses | First actual address change during closing, then each further change |
 
 ```text
 Coin(dealer:B(32),subsets:{B(48):Subset})
@@ -302,9 +302,9 @@ Validator(name:text,cobalt:B(2592),block:B(2592),bridge:B(64),view:B(*))
 Routes = {B(32):text}
 ```
 
-**Member addresses.** Each entry pairs a Cobalt ID with its exact [R1 address](networking-v1.md#r1-build-the-address-list) text. At C copy the approved list into both running and next maps. Leave the deferred map null. Apply kind 1 in slot order after Ready and End. While open update the next map. From the block that closes the epoch through H + 1, write changes to the deferred map, copying the frozen next map on the first change. Add or replace the addressed entry, preserve it on key replacement and erase it on removal. At the end of H + 1 promote the frozen map to running, use the deferred map if present (otherwise a copy of running) for next and clear deferred. A route alone can be deferred even when the committee bytes are unchanged.
+**Member addresses.** Each map pairs every member ID of its roster with its exact [R1 address](networking-v1.md#r1-build-the-address-list). At C copy the approved list into running and next. Set `deferred_addresses` to null. Apply kind 1 in slot order after Ready and End. While open update next. From the block that closes the epoch through H + 1, copy frozen next into `deferred_addresses` only on the first actual address addition, replacement or removal. Apply that edit and later edits there. Otherwise leave it null. At the end of H + 1 promote frozen next to running, use the deferred map if present (otherwise a copy of running) for next and clear deferred.
 
-Keep exactly the IDs of each corresponding roster except for legacy members still without addresses. For a historical start without the list, omit all three new keys in both encodings until the first addressed amendment. Then initialize from empty maps for the corresponding rosters, write all three keys from then on and allow a legacy ID to acquire an entry by action 5. Never commit a local fallback, DNS answer or connection status. These maps enter the state root. Committee and Settings bytes stay unchanged.
+For example, in closing, adding B inserts B’s address, moving A replaces A’s address and removing A deletes its entry. Replacing only A’s key leaves a null map null and an existing map unchanged. Commit the maps in the state root. Exclude DNS answers and connection status. Committee and Settings bytes stay unchanged.
 
 In labelled form retain chunks in index order and raw content by digest. For bounded SBK1 values, give each completed content and staged chunk its own tag 67 (0x43) key and JSON hex value. Append the digest (96 hex digits) for completed content. For chunks append payer (64 hex digits), digest (96) and zero-based index (4). Use lowercase ASCII hex, most significant digit first, padded with leading zeros. Leave `Upload.chunks` and `complete` empty in the unsuffixed record. Omit that record if otherwise empty. Remove superseded chunks on restart, replacement, expiry or completion.
 

@@ -58,7 +58,7 @@ The proposer chooses one row. At the scheduled start height or the handover heig
 
 From F the epoch settings fix two limits. Governance supplies these settings, through Cobalt from C. Initially `max_bytes` is 2,000,000 bytes and `max_work` is 4,096 signature units. They apply to every kind of block and replace the earlier entry, byte and signature limits.
 
-Before enabling any configuration, validators check that the largest certificate for that committee fits an empty block under **both** limits. If a route exists or the configuration creates one, make the same check at that time for the largest bridge piece including its outer signatures. A route identifies the crossing between the two chains. Refuse a configuration that fails either check.
+For Cobalt votes require the [Appendix B floors](cobalt-v2.md#appendix-b-settings-and-switches) for 255 members. Before enabling any configuration, validators check that the largest certificate for that committee fits an empty block under **both** limits. If a route exists or the configuration creates one, make the same check at that time for the largest bridge piece including its outer signatures. A route identifies the crossing between the two chains. Refuse a configuration that fails either check.
 
 **Bytes.** Count every byte of each binary certificate and word. Include the signer’s **place**, its index starting at zero in the committee ordered by member ID. For other entries add their lengths in the compact canonical JSON used for the batch ID. Count Base64 as written. For governance count the whole batch with approvals. For a private group add the compact JSON lengths of the actions alone. Leave out the wrapper, array brackets and separators between actions.
 
@@ -86,7 +86,7 @@ Across all routes, last and single pieces together allow at most two attempts, o
 
 Stop before the first eligible entry that would exceed any limit. Keep its place for a later proposal. Validators refuse a block that exceeds even one limit.
 
-Raise the four-proof limit only together with increases to both the epoch block limits and the Fee v1 caps sufficient for the maximum group. The conditions of [PFSH04 §7.2](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/specs/pq-private-payments-v4-pfsh04.md#72-transport-and-dos-posture) also apply.
+Before raising the four-proof limit require sufficient epoch block limits and Fee v1 caps for the maximum group already in force. The conditions of [PFSH04 §7.2](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/specs/pq-private-payments-v4-pfsh04.md#72-transport-and-dos-posture) also apply.
 
 *Why.* Bytes bound what peers fetch. Units bound signature checks. Short proofs can still be costly, so proof work has separate caps. Completion limits bound simultaneous finishes. Archive limits bound retained private data. Mandatory fields must fit the transport even when entries fill a block. Otherwise a due amendment could stop the chain.
 

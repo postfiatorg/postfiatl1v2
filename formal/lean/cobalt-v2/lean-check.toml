@@ -5,9 +5,9 @@ allow = []
 executables = ["cobalt_v2_check"]
 
 [sources]
-"docs/specs/cobalt-v2.md" = "0612e456646a21033ac4b0e2a250f2d8457179af2ca19558e024f26825edd27d"
-"docs/specs/block-rules-v1.md" = "422bd87c66eefabd1bbc82689e413dec35e7d22cb584ca2a064e61b2287830e4"
-"docs/specs/chain-state-v1.md" = "cb788bf2a27ff31c46df862ecae28d92baa8f60e4711924d02bf4e94df176c39"
+"docs/specs/cobalt-v2.md" = "76a8faa63e78f6336ef0611a20c64f92e1e365eafe02bb20f5caab568a88c791"
+"docs/specs/block-rules-v1.md" = "a9f500864342f00b1de643d1a4266f219a93c2f029e241573584e07ace934475"
+"docs/specs/chain-state-v1.md" = "af07f7f70bc6a08b5e316f955a82e7fd64da9bfbc64b6048b28e90eb00950b50"
 
 [theorems]
 "CobaltV2.AtLeast.exists" = "f71d05705641b0ff0c6533dcac3e197050510489f8e08df41b229c7828d48784"

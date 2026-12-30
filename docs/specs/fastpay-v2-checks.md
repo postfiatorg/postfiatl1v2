@@ -20,6 +20,12 @@ signed = [10, 20, 30, 40, 50, 150]
 contributions = [min(value, 80) for value in signed]
 assert contributions[-1] == 80 and signed[-1] == 150
 assert sorted(contributions, reverse=True)[1] == 50
+
+# The last proposer can include the sixth member’s new 15 or close with five.
+assert sorted(signed[:5] + [15], reverse=True)[1] == 40
+for n in (2, 3):
+    q = 2*n//3 + 1
+    assert sorted([80] + [10]*(n-1), reverse=True)[n-q] == 80
 ```
 
 **Counting votes, receipts and End words (FPAY-9, FPAY-28).** The program goes through every case for six validators with one faulty. It is an illustration, not a proof for other sizes.
