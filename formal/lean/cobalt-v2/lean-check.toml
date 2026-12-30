@@ -5,7 +5,7 @@ allow = []
 executables = ["cobalt_v2_check"]
 
 [sources]
-"docs/specs/cobalt-v2.md" = "190eaf22e940f7156cdc58d2dde9ddb1a03323cf22d5862d300b9cafea010d9f"
+"docs/specs/cobalt-v2.md" = "0612e456646a21033ac4b0e2a250f2d8457179af2ca19558e024f26825edd27d"
 "docs/specs/block-rules-v1.md" = "422bd87c66eefabd1bbc82689e413dec35e7d22cb584ca2a064e61b2287830e4"
 "docs/specs/chain-state-v1.md" = "cb788bf2a27ff31c46df862ecae28d92baa8f60e4711924d02bf4e94df176c39"
 

@@ -111,7 +111,7 @@ fee  ≥ units × reference price of the epoch
 
 `B` is the size in bytes of the certificate for this order with exactly q votes (Appendix A). The kind of the owner's key fixes the length of the owner's signature, so everybody computes the same B before the first vote exists. The fee is burned.
 
-The **reference price** is an amount in atoms for each unit, fixed for an epoch. Each member quotes the lowest price at which it is willing to work, in its Ready word (FPAY-24). At handover sort the bounded contributions below from high to low and take the one at place n − q + 1 as the price. For six members this is the second highest. The start decision sets the price of epoch 1 (FPAY-33). Each member of the next committee counts with exactly one quote:
+The **reference price** is an amount in atoms for each unit, fixed for an epoch. A member sends its quote in its Ready word (FPAY-24). At handover sort the bounded contributions below from high to low and take the one at place n − q + 1 as the price. For six members this is the second highest. The start decision sets the price of epoch 1 (FPAY-33). Each member of the next committee counts with exactly one quote:
 
 | Member | Its quote |
 | --- | --- |
@@ -126,9 +126,13 @@ U(a,b,c,d) = a + ceil(824830 / b) + 171 × c + 64 + d
 bound = floor(M / max(U(25,512,16,128), U(a,b,c,d)))
 ```
 
-Use the incoming settings. This allows for 255 members, q = 171 and a 64-input certificate of 3,593 + 29,792 + 57 + 171 × 4,628 bytes. The original ceiling still applies if fees fall. Require the opening price and each new Ready quote in 1 through the bound for its epoch. When signing Ready with no own quote set, a quote left over from an earlier candidacy or a previously valid quote above the new bound, send the bound. Never change a received signed word to make it valid.
+Use the incoming settings. This allows for 255 members, q = 171 and a 64-input certificate of 3,593 + 29,792 + 57 + 171 × 4,628 bytes. The original ceiling still applies if fees fall. Require the opening price and each new Ready quote in 1 through the bound for its epoch.
 
-For each member selected by the table count `min(quote, bound)`, including when the running price stands in. Apply this only to the calculation. The ledger keeps each member's last quote from a Ready word that came into force, beside the committee. Keep the actual signed amount even when it exceeds a later bound. Replay and restart must accept that history. At the start of [Cobalt](cobalt-v2.md#7-start), the former and new IDs count as one member (COB-21). A running price that only stood in for a missing quote is never kept as one.
+**Sending Ready.** Use the member’s own quote if set, otherwise the running price. Sign and send the smaller of that value and the incoming bound. Reject a received Ready outside the allowed range without rewriting it.
+
+With a running price of 100 and no own quote, a member sends 80 if the bound is 80 and 100 if the bound is 500. If all members send Ready with their quotes unset, the price stays at 100 unless the new bound is lower.
+
+**At handover.** A member without a Ready word that counts is silent. Use its last qualifying signed quote as in the table, or the running price if none qualifies. Count `min(quote, bound)` for each member. For a silent member this affects only the calculation. The ledger keeps each member's last quote from a Ready word that came into force, beside the committee. Keep the actual signed amount even when it exceeds a later bound. Replay and restart must accept that history. At the start of [Cobalt](cobalt-v2.md#7-start), the former and new IDs count as one member (COB-21). Record the amount in a Ready word that took effect even when the sender used the running price. Never record a fallback for a silent member as a new quote.
 
 *Why:* the fee pays for the work and for the room in blocks. The 128 units are what this chain already adds for an SLH-DSA signature in an ordinary transaction. The limit for signature work counts the same number (FPAY-20), so filling blocks with such orders costs nearly as much as filling them with ordinary ones. At least q bounded contributions are at or below the price. A carried quote need not express present willingness. Members earn nothing from it, because fees are burned. They still have a reason to quote well: they carry the cost of the load, and a price that is too low fills their blocks.
 

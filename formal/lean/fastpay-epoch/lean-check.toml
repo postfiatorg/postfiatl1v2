@@ -3,7 +3,7 @@ allow = []
 executables = []
 
 [sources]
-"docs/specs/fastpay-v2.md" = "93767b45f5c140d14189b385cc9c779d9212c62bf575c28590b5fd6fce7c4d67"
+"docs/specs/fastpay-v2.md" = "0461b4453d534db10ba992680a3fd669b37c97860f9643fe7fd6afc8ead8c9b5"
 "docs/specs/block-rules-v1.md" = "422bd87c66eefabd1bbc82689e413dec35e7d22cb584ca2a064e61b2287830e4"
 "docs/specs/chain-state-v1.md" = "cb788bf2a27ff31c46df862ecae28d92baa8f60e4711924d02bf4e94df176c39"
 
