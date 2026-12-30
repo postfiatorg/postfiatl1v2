@@ -2348,3 +2348,40 @@ fn removal_by_id_cancels_a_dial_and_an_inbound_waiting_for_confirmation() {
         a.peers.is_empty()
     });
 }
+
+#[test]
+fn pending_address_distinguishes_expected_learned_and_confirmed_ids() {
+    for pin in [None, Some(id(1))] {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let addr = b.local_addr().unwrap();
+        a.dial(addr, pin).unwrap();
+        assert_eq!(a.connection_id(addr), pin);
+        until(|| {
+            a.poll().unwrap();
+            b.poll().unwrap();
+            a.pending.contains_key(&addr)
+        });
+        assert_eq!(a.connection_id(addr), pin);
+        assert_eq!(
+            a.connect_expected(addr, id(2)).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+        until(|| {
+            a.poll().unwrap();
+            b.poll().unwrap();
+            a.pending[&addr].remote_id.is_some()
+        });
+        assert_eq!(a.connection_id(addr), Some(id(1)));
+        assert_eq!(a.peer_id(addr), None);
+        let inbound = *b.pending.keys().next().unwrap();
+        assert_eq!(b.connection_id(inbound), Some(id(0)));
+        assert_eq!(b.peer_id(inbound), None);
+        a.disconnect_id(id(1));
+        until(|| {
+            a.poll().unwrap();
+            b.poll().unwrap();
+            a.connection_id(addr).is_none() && b.connection_id(inbound).is_none()
+        });
+    }
+}

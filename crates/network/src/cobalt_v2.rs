@@ -517,6 +517,22 @@ impl<'a> CobaltV2Transport<'a> {
         self.peers.get(&addr).map(|p| p.id)
     }
 
+    /// For cancellation only. A pending identity is not an authenticated peer.
+    pub fn connection_id(&self, addr: SocketAddr) -> Option<ValidatorId> {
+        self.peer_id(addr)
+            .or_else(|| {
+                self.pending
+                    .get(&addr)
+                    .and_then(|h| h.expected.or(h.remote_id))
+            })
+            .or_else(|| {
+                self.dials
+                    .get(&addr)
+                    .filter(|d| !d.cancelled)
+                    .and_then(|d| d.expected)
+            })
+    }
+
     pub fn open_portion_request(&self, addr: SocketAddr) -> Option<Message> {
         self.peers.get(&addr)?.requests.open_portion_request()
     }
@@ -570,6 +586,21 @@ impl<'a> CobaltV2Transport<'a> {
         {
             return Err(ErrorKind::InvalidInput.into());
         }
+        // WouldBlock lets the runtime register a matching target for later.
+        // Never use that signal for a conflicting or unidentified occupant.
+        if self.peers.contains_key(&addr)
+            || self.pending.contains_key(&addr)
+            || self.dials.get(&addr).is_some_and(|d| !d.cancelled)
+        {
+            return Err(
+                if expected.is_some() && self.connection_id(addr) == expected {
+                    ErrorKind::WouldBlock
+                } else {
+                    ErrorKind::AddrInUse
+                }
+                .into(),
+            );
+        }
         if let Some(id) = expected {
             if self.peers.values().any(|p| p.id == id)
                 || self
@@ -584,8 +615,6 @@ impl<'a> CobaltV2Transport<'a> {
         if self.dials.len() + self.pending.values().filter(|p| p.client).count()
             >= self.config.max_handshakes
             || self.dials.contains_key(&addr)
-            || self.pending.contains_key(&addr)
-            || self.peers.contains_key(&addr)
         {
             return Err(ErrorKind::WouldBlock.into());
         }

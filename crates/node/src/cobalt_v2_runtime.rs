@@ -325,16 +325,16 @@ struct PortionCursor {
 
 struct ConfiguredPeer {
     listener: SocketAddr,
-    // Preserve the inbound address through a loss so a concurrent removal
-    // by socket also cancels retries to the configured listener.
-    last_socket: Option<SocketAddr>,
+    // A removal may name a previous inbound socket even after reconnection.
+    recent_sockets: BTreeMap<SocketAddr, Instant>,
+    connection: Option<(SocketAddr, Instant)>,
     last_attempt: Instant,
     delay: Duration,
-    connected_since: Option<Instant>,
 }
 
 const REDIAL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_REDIAL_INTERVAL: Duration = Duration::from_secs(60);
+const SOCKET_HISTORY: Duration = Duration::from_secs(60);
 
 impl ConfiguredPeer {
     fn attempted(&mut self, now: Instant) {
@@ -342,19 +342,31 @@ impl ConfiguredPeer {
         self.delay = (self.delay * 2).clamp(REDIAL_INTERVAL, MAX_REDIAL_INTERVAL);
     }
 
-    fn due(&mut self, now: Instant, connected: bool, timeout: Duration) -> bool {
-        if connected {
-            self.connected_since.get_or_insert(now);
-            return false;
+    fn lost(&mut self, now: Instant, timeout: Duration) {
+        if let Some((addr, since)) = self.connection.take() {
+            self.recent_sockets.insert(addr, now);
+            // Count from the loss even when the previous dial was long ago.
+            self.last_attempt = now;
+            self.delay = if now.duration_since(since) >= timeout {
+                REDIAL_INTERVAL
+            } else {
+                self.delay.max(REDIAL_INTERVAL)
+            };
         }
-        if let Some(start) = self.connected_since.take() {
-            // A short-lived connection must not defeat the backoff.
-            if now.duration_since(start) >= timeout {
-                self.delay = REDIAL_INTERVAL;
-                self.last_attempt = now;
-            }
-        }
-        now.duration_since(self.last_attempt) >= self.delay
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        self.recent_sockets
+            .retain(|_, lost| now.duration_since(*lost) < SOCKET_HISTORY);
+        self.connection.is_none() && now.duration_since(self.last_attempt) >= self.delay
+    }
+
+    fn matches(&self, addr: SocketAddr, now: Instant) -> bool {
+        self.listener == addr
+            || self
+                .recent_sockets
+                .get(&addr)
+                .is_some_and(|lost| now.duration_since(*lost) < SOCKET_HISTORY)
     }
 }
 
@@ -771,10 +783,11 @@ impl<'a> CobaltV2Node<'a> {
     fn refresh_members(&mut self) {
         let members = self.engine.active_view_members();
         self.transport.set_view_members(members.clone());
-        self.configured_peers.retain(|id, _| {
+        self.configured_peers.retain(|id, target| {
             if members.contains(id) {
                 return true;
             }
+            self.transport.disconnect(target.listener);
             self.transport.disconnect_id(id.0);
             false
         });
@@ -814,11 +827,16 @@ impl<'a> CobaltV2Node<'a> {
     }
 
     pub fn disconnect(&mut self, addr: SocketAddr) {
-        let id = self.peers.get(&addr).map(|p| p.id).or_else(|| {
-            self.configured_peers.iter().find_map(|(&id, p)| {
-                (p.listener == addr || p.last_socket == Some(addr)).then_some(id)
-            })
-        });
+        let id = self
+            .transport
+            .connection_id(addr)
+            .map(ValidatorId)
+            .or_else(|| {
+                let now = Instant::now();
+                self.configured_peers
+                    .iter()
+                    .find_map(|(&id, p)| p.matches(addr, now).then_some(id))
+            });
         if let Some(id) = id {
             self.disconnect_id(id);
         }
@@ -827,7 +845,10 @@ impl<'a> CobaltV2Node<'a> {
     }
 
     pub fn disconnect_id(&mut self, id: ValidatorId) {
-        self.configured_peers.remove(&id);
+        if let Some(target) = self.configured_peers.remove(&id) {
+            // An unpinned dial may not have learned the remote ID yet.
+            self.transport.disconnect(target.listener);
+        }
         self.transport.disconnect_id(id.0);
         self.retain_connected();
     }
@@ -860,31 +881,41 @@ impl<'a> CobaltV2Node<'a> {
             .peers
             .iter()
             .find_map(|(&a, p)| (p.id == id).then_some(a));
-        if let Some(old) = self.configured_peers.get(&id) {
-            if old.listener == addr {
-                return Ok(());
-            }
-            if live != Some(old.listener) {
-                self.transport.disconnect(old.listener);
-            }
+        if self
+            .configured_peers
+            .get(&id)
+            .is_some_and(|old| old.listener == addr)
+        {
+            return Ok(());
         }
-        // A connected peer or a full handshake pool need not prevent
-        // recording the target. poll will retry when a place is free.
+        // Validate the address before retiring a previous listener.
         let now = Instant::now();
-        let mut target = ConfiguredPeer {
-            listener: addr,
-            last_socket: live,
-            last_attempt: now,
-            delay: Duration::ZERO,
-            connected_since: live.map(|_| now),
-        };
-        match self.transport.connect_expected(addr, id) {
-            Ok(_) => {
-                target.attempted(now);
-                self.last_dialed = Some(id);
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        let started = match self.transport.connect_expected(addr, id) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
             Err(e) => return Err(e),
+        };
+        let mut target = self
+            .configured_peers
+            .remove(&id)
+            .unwrap_or_else(|| ConfiguredPeer {
+                listener: addr,
+                recent_sockets: BTreeMap::new(),
+                connection: live.map(|a| (a, now)),
+                last_attempt: now,
+                delay: if live.is_some() {
+                    REDIAL_INTERVAL
+                } else {
+                    Duration::ZERO
+                },
+            });
+        if target.listener != addr && live != Some(target.listener) {
+            self.transport.disconnect(target.listener);
+        }
+        target.listener = addr;
+        if started {
+            target.attempted(now);
+            self.last_dialed = Some(id);
         }
         self.configured_peers.insert(id, target);
         Ok(())
@@ -904,11 +935,7 @@ impl<'a> CobaltV2Node<'a> {
         }
         let mut due = Vec::new();
         for (&id, peer) in &mut self.configured_peers {
-            let connected = peer
-                .last_socket
-                .and_then(|a| self.peers.get(&a))
-                .is_some_and(|p| p.id == id);
-            if peer.due(now, connected, self.peer_timeout) {
+            if peer.due(now) {
                 due.push(id);
             }
         }
@@ -932,8 +959,16 @@ impl<'a> CobaltV2Node<'a> {
 
     fn retain_connected(&mut self) {
         let before = self.peers.len();
-        self.peers
-            .retain(|&addr, peer| self.transport.peer_id(addr) == Some(peer.id.0));
+        let now = Instant::now();
+        self.peers.retain(|&addr, peer| {
+            if self.transport.peer_id(addr) == Some(peer.id.0) {
+                return true;
+            }
+            if let Some(target) = self.configured_peers.get_mut(&peer.id) {
+                target.lost(now, self.peer_timeout);
+            }
+            false
+        });
         if self.peers.len() != before {
             self.traffic.disconnects += (before - self.peers.len()) as u64;
             self.retain_cursors(self.engine.active_view_members());
@@ -1174,8 +1209,7 @@ impl<'a> CobaltV2Node<'a> {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.peers.entry(addr) {
                 let id = ValidatorId(self.transport.peer_id(addr).unwrap());
                 if let Some(target) = self.configured_peers.get_mut(&id) {
-                    target.last_socket = Some(addr);
-                    target.connected_since = Some(Instant::now());
+                    target.connection = Some((addr, Instant::now()));
                 }
                 entry.insert(Peer {
                     id,
@@ -1303,8 +1337,7 @@ impl<'a> CobaltV2Node<'a> {
             && matches!(event, PeerCharge::BadSignature | PeerCharge::Malformed);
         if self.transport.charge(received, event)? == ChargeResult::ShouldDrop || invalid_portion {
             self.transport.disconnect(received.addr);
-            self.peers.remove(&received.addr);
-            self.traffic.disconnects += 1;
+            self.retain_connected();
         }
         Ok(())
     }
@@ -3259,6 +3292,189 @@ mod tests {
         assert_eq!(decode_coins(&records), Err(Error::InvalidBit));
     }
 
+    fn poll_pair(left: &mut CobaltV2Node<'_>, right: &mut CobaltV2Node<'_>) {
+        left.poll().unwrap();
+        right.poll().unwrap();
+    }
+
+    fn assert_stays_removed(left: &mut CobaltV2Node<'_>, right: &mut CobaltV2Node<'_>) {
+        assert!(left.configured_peers.is_empty());
+        let until = Instant::now() + REDIAL_INTERVAL + Duration::from_millis(100);
+        while Instant::now() < until {
+            poll_pair(left, right);
+            assert!(left.peers().next().is_none());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(right.peers().next().is_none());
+    }
+
+    #[test]
+    fn removal_by_old_inbound_socket_survives_redial() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (signer(1), signer(2));
+        let mut left =
+            CobaltV2Node::create_new(dir.path().join("a"), remote_config(&a, &b), &a, &check)
+                .unwrap();
+        let mut right =
+            CobaltV2Node::create_new(dir.path().join("b"), remote_config(&b, &a), &b, &check)
+                .unwrap();
+        let listener = right.local_addr().unwrap();
+        right.connect(left.local_addr().unwrap(), None).unwrap();
+        drive_until(|| {
+            poll_pair(&mut left, &mut right);
+            left.peers().next().is_some()
+        });
+        let old = left.peers().next().unwrap().0;
+        left.connect(listener, Some(id(&b))).unwrap();
+        let lost = Instant::now();
+        right.disconnect(left.local_addr().unwrap());
+        drive_until(|| {
+            poll_pair(&mut left, &mut right);
+            left.peers().any(|(addr, _)| addr == listener)
+        });
+        assert!(lost.elapsed() >= REDIAL_INTERVAL);
+        left.disconnect(old);
+        assert_stays_removed(&mut left, &mut right);
+    }
+
+    #[test]
+    fn removal_by_id_stops_anonymous_dial_to_configured_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (signer(1), signer(2));
+        let mut left =
+            CobaltV2Node::create_new(dir.path().join("a"), remote_config(&a, &b), &a, &check)
+                .unwrap();
+        let mut right =
+            CobaltV2Node::create_new(dir.path().join("b"), remote_config(&b, &a), &b, &check)
+                .unwrap();
+        let addr = right.local_addr().unwrap();
+        left.connect(addr, Some(id(&b))).unwrap();
+        drive_until(|| {
+            poll_pair(&mut left, &mut right);
+            right.peers().next().is_some()
+        });
+        // Simulate a concurrent unpinned attempt below the runtime's address guard.
+        left.transport.disconnect(addr);
+        left.transport.connect(addr).unwrap();
+        left.disconnect_id(id(&b));
+        assert_stays_removed(&mut left, &mut right);
+    }
+
+    #[test]
+    fn removal_rejects_a_listener_occupied_by_an_unidentified_or_different_dial() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (signer(1), signer(2), signer(3));
+        let mut left =
+            CobaltV2Node::create_new(dir.path().join("a"), remote_config(&a, &b), &a, &check)
+                .unwrap();
+        for (name, pin) in [("anonymous", None), ("other", Some(id(&c)))] {
+            let mut right =
+                CobaltV2Node::create_new(dir.path().join(name), remote_config(&c, &a), &c, &check)
+                    .unwrap();
+            let addr = right.local_addr().unwrap();
+            left.connect(addr, pin).unwrap();
+            assert_eq!(
+                left.connect(addr, Some(id(&b))).unwrap_err().kind(),
+                io::ErrorKind::AddrInUse
+            );
+            drive_until(|| {
+                poll_pair(&mut left, &mut right);
+                right.peers().next().is_some()
+            });
+            assert!(left.configured_peers.is_empty());
+            left.disconnect(addr);
+            assert_stays_removed(&mut left, &mut right);
+        }
+    }
+
+    #[test]
+    fn removal_by_pending_address_cancels_other_paths_for_a_nonmember() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (signer(1), signer(2));
+        let mut left =
+            CobaltV2Node::create_new(dir.path().join("a"), config(&a), &a, &check).unwrap();
+        let mut right =
+            CobaltV2Node::create_new(dir.path().join("b"), remote_config(&b, &a), &b, &check)
+                .unwrap();
+        let addr = right.local_addr().unwrap();
+        right.connect(left.local_addr().unwrap(), None).unwrap();
+        // Poll both transports up to the dialer's first protected request.
+        // The listener has learned b's ID but has not confirmed it yet.
+        drive_until(|| {
+            poll_pair(&mut left, &mut right);
+            right.peers().next().is_some()
+        });
+        assert!(left.peers().next().is_none());
+        left.connect(addr, Some(id(&b))).unwrap();
+        assert!(left.configured_peers.is_empty());
+        left.disconnect(addr);
+        assert_stays_removed(&mut left, &mut right);
+    }
+
+    #[test]
+    fn removal_on_pruning_the_last_active_view_stops_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (signer(1), signer(2));
+        let cfg = remote_config(&a, &b);
+        assert!(cfg.transport.max_strangers > 0);
+        let chain = cfg.view.chain.clone();
+        let mut left = CobaltV2Node::create_new(dir.path().join("a"), cfg, &a, &check).unwrap();
+        let mut right =
+            CobaltV2Node::create_new(dir.path().join("b"), remote_config(&b, &a), &b, &check)
+                .unwrap();
+        let listener = right.local_addr().unwrap();
+        left.connect(listener, Some(id(&b))).unwrap();
+        drive_until(|| {
+            poll_pair(&mut left, &mut right);
+            left.traffic.received.contains_key(&31) && right.traffic.received.contains_key(&31)
+        });
+        left.install_view(
+            TrustView::new(
+                chain.clone(),
+                id(&a),
+                2,
+                2,
+                vec![EssentialSubset::new(vec![id(&a)], 0, 1).unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let amendment = Amendment {
+            chain,
+            slot: 1,
+            previous: Digest([7; 48]),
+            body: AmendmentBody::RuleSwitch {
+                name: "flag".into(),
+                enabled: true,
+            },
+        };
+        let value = Value {
+            time: 2 * STEP,
+            amendment_digest: amendment.digest().unwrap(),
+        };
+        left.propose(amendment).unwrap();
+        for body in [
+            MessageBody::ValueFinish { round: 0, value },
+            MessageBody::BinaryFinish {
+                cob10_round: 0,
+                round: 0,
+                bit: true,
+            },
+            MessageBody::Accept {
+                time: value.time,
+                amendment_digest: value.amendment_digest,
+            },
+        ] {
+            left.change(|e| e.receive(&encoded(&b, 1, body))).unwrap();
+        }
+        left.mark_block_final(value.time, [(1, value)]).unwrap();
+        assert!(left.configured_peers.contains_key(&id(&b)));
+        assert_eq!(left.peers().count(), 1);
+        left.prune_finalized().unwrap();
+        assert!(!left.transport.is_member(id(&b).0));
+        assert_stays_removed(&mut left, &mut right);
+    }
+
     #[test]
     fn configured_peer_survives_inbound_loss_until_removed_by_either_address() {
         let dir = tempfile::tempdir().unwrap();
@@ -3347,26 +3563,37 @@ mod tests {
         let mut now = Instant::now();
         let mut peer = ConfiguredPeer {
             listener: "127.0.0.1:1".parse().unwrap(),
-            last_socket: None,
+            recent_sockets: BTreeMap::new(),
+            connection: None,
             last_attempt: now,
             delay: Duration::ZERO,
-            connected_since: None,
         };
         let timeout = Duration::from_secs(5);
         for seconds in [2, 4, 8, 16, 32, 60, 60] {
             peer.attempted(now);
             now += Duration::from_secs(seconds);
-            assert!(!peer.due(now - Duration::from_nanos(1), false, timeout));
-            assert!(peer.due(now, false, timeout));
+            assert!(!peer.due(now - Duration::from_nanos(1)));
+            assert!(peer.due(now));
         }
         peer.attempted(now);
-        assert!(!peer.due(now, true, timeout));
-        assert!(!peer.due(now + timeout / 2, false, timeout));
+        let first = "127.0.0.1:2".parse().unwrap();
+        peer.connection = Some((first, now));
+        assert!(!peer.due(now));
+        now += timeout / 2;
+        peer.lost(now, timeout);
+        assert!(!peer.due(now));
         assert_eq!(peer.delay, MAX_REDIAL_INTERVAL);
-        assert!(!peer.due(now, true, timeout));
+        assert!(!peer.due(now + MAX_REDIAL_INTERVAL - Duration::from_secs(1)));
+        peer.connection = Some((peer.listener, now));
         now += timeout;
-        assert!(!peer.due(now, false, timeout));
-        assert!(peer.due(now + REDIAL_INTERVAL, false, timeout));
+        peer.lost(now, timeout);
+        assert!(!peer.due(now));
+        assert!(peer.due(now + REDIAL_INTERVAL));
+        assert!(peer.matches(
+            first,
+            now + SOCKET_HISTORY - timeout - Duration::from_secs(1)
+        ));
+        assert!(!peer.matches(first, now + SOCKET_HISTORY - timeout));
     }
 
     #[test]
