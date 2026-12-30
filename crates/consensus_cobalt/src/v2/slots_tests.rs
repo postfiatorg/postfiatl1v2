@@ -4,8 +4,8 @@ use super::slots::*;
 use super::tests::{chain, frame, read, six, subset, uniform, view, Schedule};
 use super::value::ValueEngine;
 use super::wire::{
-    Amendment, AmendmentBody, CoinKey, Digest, Error, Message, MessageBody, ParsedFrame, TrustView,
-    ValidatorAction, Value,
+    Amendment, AmendmentBody, BridgeKey, CoinKey, Digest, Error, Message, MessageBody, ParsedFrame,
+    TrustView, ValidatorAction, ValidatorKeys, Value,
 };
 use postfiat_crypto_provider::{signature, SignatureScheme::MlDsa87, ML_DSA_87_SIGNATURE_BYTES};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -26,7 +26,12 @@ fn genesis() -> GenesisConfig {
         start_digest: START,
         first_time: STEP,
         initial_validators: (0..2)
-            .map(|i| (six().ids[i], Box::new(six().public[i + 2])))
+            .map(|i| {
+                (
+                    six().ids[i],
+                    ValidatorKeys::new(six().public[i + 2], [i as u8 + 1; 64]),
+                )
+            })
             .collect(),
         initial_coin_subsets: BTreeMap::from([
             (coin_key(0), vec![subset(&six().ids, 1, 5)]),
@@ -814,11 +819,15 @@ fn cob_11_initial_state_and_catalog_validation() {
             Err(Error::InvalidTime)
         ));
     }
-    let invalid: [fn(&mut GenesisConfig); 8] = [
+    let invalid: [fn(&mut GenesisConfig); 9] = [
         |g| g.initial_validators.clear(),
         |g| {
             g.initial_validators
-                .insert(six().ids[1], Box::new(six().public[2]));
+                .insert(six().ids[1], ValidatorKeys::new(six().public[2], [9; 64]));
+        },
+        |g| {
+            g.initial_validators
+                .insert(six().ids[1], ValidatorKeys::new(six().public[4], [1; 64]));
         },
         |g| g.initial_coin_keys.clear(),
         |g| {
@@ -900,6 +909,15 @@ fn cob_11_committee_and_coin_book_never_support_removing_the_last_member() {
     use ValidatorAction::*;
     let mut n = solo();
     let pk = |i: usize| Box::new(six().public[i]);
+    let bk = |b: u8| -> BridgeKey { [b; 64] };
+    let add = |i: usize, b: u8| Add {
+        block_key: pk(i),
+        bridge_key: bk(b),
+    };
+    let replace = |i: usize, b: u8| Replace {
+        block_key: pk(i),
+        bridge_key: bk(b),
+    };
     let validator = |i: usize, action| AmendmentBody::Validator {
         id: six().ids[i],
         action,
@@ -914,34 +932,45 @@ fn cob_11_committee_and_coin_book_never_support_removing_the_last_member() {
         assert!(!n.supports(&a));
         assert_eq!(codes(&n.propose(a).unwrap()), [1]);
     };
+    // Initial validators: ids[0] -> (pk(2), bk(1)), ids[1] -> (pk(3), bk(2)).
+    // Zero bridge keys are invalid on the wire and rejected by both eligible and propose.
+    for body in [validator(4, add(1, 0)), validator(0, replace(4, 0))] {
+        let a = change(1, START, body);
+        assert!(!n.eligible(&a));
+        assert_eq!(n.propose(a), Err(Error::InvalidKey));
+    }
     for body in [
-        validator(0, Add(pk(1))),
-        validator(4, Add(pk(2))),
-        validator(4, Add(pk(3))),
-        validator(0, Replace(pk(2))),
-        validator(0, Replace(pk(3))),
-        validator(3, Replace(pk(4))),
-        validator(2, Remove),
+        validator(0, add(1, 9)),     // already listed
+        validator(4, add(2, 9)),     // duplicate block key
+        validator(4, add(3, 9)),     // duplicate block key
+        validator(4, add(1, 1)),     // duplicate bridge key
+        validator(0, replace(2, 1)), // no-op replace (neither key changed)
+        validator(0, replace(3, 9)), // another validator's block key
+        validator(0, replace(4, 2)), // another validator's bridge key
+        validator(3, replace(4, 9)), // not listed
+        validator(2, Remove),        // not listed
         removal(1, 0),
         removal(0, 4),
     ] {
         refuse(&mut n, change(1, START, body));
     }
-    assert!(n.eligible(&change(1, START, validator(4, Add(pk(0))))));
-    let first = change(1, START, validator(0, Replace(pk(4))));
+    // Replacing ONLY block key or ONLY bridge key is allowed (at least one changes).
+    assert!(n.eligible(&change(1, START, validator(0, replace(4, 1)))));
+    assert!(n.eligible(&change(1, START, validator(0, replace(2, 9)))));
+    assert!(n.eligible(&change(1, START, validator(4, add(0, 9)))));
+    let first = change(1, START, validator(0, replace(4, 1)));
     ratify_solo(&mut n, &first);
-    assert_eq!(n.slot_state().validators[&six().ids[0]], pk(4));
+    assert_eq!(
+        n.slot_state().validators[&six().ids[0]],
+        ValidatorKeys::new(six().public[4], bk(1))
+    );
     // Once pk(2) is no longer held by any active validator, another validator may take it.
-    assert!(n.eligible(&change(
-        2,
-        first.digest().unwrap(),
-        validator(4, Add(pk(2)))
-    )));
+    assert!(n.eligible(&change(2, first.digest().unwrap(), validator(4, add(2, 9)))));
     let second = change(2, first.digest().unwrap(), validator(0, Remove));
     ratify_solo(&mut n, &second);
     let prev = second.digest().unwrap();
     refuse(&mut n, change(3, prev, validator(1, Remove)));
-    assert!(n.eligible(&change(3, prev, validator(0, Add(pk(0))))));
+    assert!(n.eligible(&change(3, prev, validator(0, add(0, 1)))));
     let third = change(3, prev, removal(0, 0));
     ratify_solo(&mut n, &third);
     assert_eq!(
@@ -951,9 +980,12 @@ fn cob_11_committee_and_coin_book_never_support_removing_the_last_member() {
     for body in [removal(1, 1), removal(0, 0)] {
         assert!(!n.eligible(&change(4, third.digest().unwrap(), body)));
     }
-    let fourth = change(4, third.digest().unwrap(), validator(0, Add(pk(1))));
+    let fourth = change(4, third.digest().unwrap(), validator(0, add(1, 7)));
     ratify_solo(&mut n, &fourth);
-    assert_eq!(n.slot_state().validators[&six().ids[0]], pk(1));
+    assert_eq!(
+        n.slot_state().validators[&six().ids[0]],
+        ValidatorKeys::new(six().public[1], bk(7))
+    );
     assert!(restart(&mut n, 0, &mut Schedule(42)).is_empty());
 }
 
@@ -2415,7 +2447,12 @@ fn cob_11_validator_limit_allows_replacement_and_removal_at_capacity() {
         .map(|i| {
             let mut pk = six().public[2];
             pk[0] = i;
-            (super::wire::ValidatorId([i; 32]), Box::new(pk))
+            let mut bridge = [1u8; 64];
+            bridge[0] = i;
+            (
+                super::wire::ValidatorId([i; 32]),
+                ValidatorKeys::new(pk, bridge),
+            )
         })
         .collect();
     let build =
@@ -2426,10 +2463,23 @@ fn cob_11_validator_limit_allows_replacement_and_removal_at_capacity() {
     let eligible =
         |id, action| n.eligible(&change(1, START, AmendmentBody::Validator { id, action }));
     assert_eq!(n.slot_state().validators.len(), 255);
-    assert!(!eligible(new, Add(Box::new(six().public[3]))));
-    assert!(eligible(existing, Replace(Box::new(six().public[3]))));
+    assert!(!eligible(
+        new,
+        Add {
+            block_key: Box::new(six().public[3]),
+            bridge_key: [0xee; 64],
+        }
+    ));
+    assert!(eligible(
+        existing,
+        Replace {
+            block_key: Box::new(six().public[3]),
+            bridge_key: [0xee; 64],
+        }
+    ));
     assert!(eligible(existing, Remove));
-    g.initial_validators.insert(new, Box::new(six().public[3]));
+    g.initial_validators
+        .insert(new, ValidatorKeys::new(six().public[3], [0xee; 64]));
     assert!(matches!(build(g), Err(Error::InvalidGenesis)));
 }
 

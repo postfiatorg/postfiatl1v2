@@ -153,6 +153,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
         if path.ends_with("tests.rs")
             || path.ends_with("binary_tests.rs")
             || path.ends_with("blocks_tests.rs")
+            || path.ends_with("handover_tests.rs")
             || path.ends_with("value_tests.rs")
             || path.ends_with("slots_tests.rs")
             || path.ends_with("sync_tests.rs")
@@ -200,22 +201,30 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
         ] {
             assert!(!code.contains(banned), "{path:?} contains {banned}");
         }
-        // COB-14 and COB-16 take finality metadata as explicit inputs.
+        // Only the block, start-state and handover modules may reference blocks
+        // or block_key fields. Pure agreement modules remain independent of blocks.
+        let is_block_layer = path.ends_with("blocks.rs")
+            || path.ends_with("start_state.rs")
+            || path.ends_with("handover.rs");
         let code = if path.ends_with("slots.rs") || path.ends_with("sync.rs") {
             code.replace("mark_block_final", "")
                 .replace("final_block_z", "")
+                .replace("block_key", "")
+        } else if path.ends_with("wire.rs") {
+            code.replace("block_key", "")
         } else {
             code
         };
-        assert!(!code.contains("block_"), "{path:?} contains block_");
-        // Only the block rules may depend on slots. Wire carries fields
-        // shared by the codec, without importing the rules.
-        if !path.ends_with("blocks.rs") {
+        if !is_block_layer {
+            assert!(!code.contains("block_"), "{path:?} contains block_");
             let code = if path.ends_with("wire.rs") {
                 code.replace("CobaltBlockFields", "")
             } else if path.ends_with("mod.rs") {
                 code.replace("modblocks;", "")
                     .replace("modblocks_tests;", "")
+                    .replace("modhandover;", "")
+                    .replace("modhandover_tests;", "")
+                    .replace("modstart_state;", "")
             } else {
                 code
             };
@@ -232,8 +241,10 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
             "blocks.rs",
             "broadcast.rs",
             "coin.rs",
+            "handover.rs",
             "mod.rs",
             "slots.rs",
+            "start_state.rs",
             "sync.rs",
             "value.rs",
             "view.rs",
@@ -329,14 +340,28 @@ fn appendix_a_amendment_field_order_action_codes_and_switch_bytes() {
         );
     };
     let key = six().public[2];
+    let bridge = [0x42u8; 64];
     for (code, action) in [
-        (1, ValidatorAction::Add(Box::new(key))),
-        (2, ValidatorAction::Replace(Box::new(key))),
+        (
+            1,
+            ValidatorAction::Add {
+                block_key: Box::new(key),
+                bridge_key: bridge,
+            },
+        ),
+        (
+            2,
+            ValidatorAction::Replace {
+                block_key: Box::new(key),
+                bridge_key: bridge,
+            },
+        ),
         (3, ValidatorAction::Remove),
     ] {
         let mut fields = vec![1, code];
         fields.extend_from_slice(&[7; 32]);
         fields.extend_from_slice(if code == 3 { &[0; 2592] } else { &key });
+        fields.extend_from_slice(if code == 3 { &[0; 64] } else { &bridge });
         check(AmendmentBody::Validator { id: id(7), action }, fields);
     }
     for (enabled, flag) in [(false, 0), (true, 1)] {
@@ -486,11 +511,15 @@ fn appendix_a_sizes_domains_and_signed_round_trips() {
         chain: longest.clone(),
         body: AmendmentBody::Validator {
             id: sender,
-            action: ValidatorAction::Add(Box::new(six().public[2])),
+            action: ValidatorAction::Add {
+                block_key: Box::new(six().public[2]),
+                bridge_key: [0x11; 64],
+            },
         },
         ..a
     };
-    assert_eq!(largest.encode().unwrap().len(), 2799);
+    assert_eq!(largest.encode().unwrap().len(), MAX_AMENDMENT_BYTES);
+    assert_eq!(MAX_AMENDMENT_BYTES, 2_863);
     let init = Message {
         chain: longest.clone(),
         sender,
@@ -498,7 +527,7 @@ fn appendix_a_sizes_domains_and_signed_round_trips() {
         body: MessageBody::Init(largest),
     };
     let bytes = init.encode(Some(key)).unwrap();
-    assert_eq!(bytes.len() - 4, 7584);
+    assert_eq!(bytes.len() - 4, 7648);
     assert_eq!(read(0, &bytes), init);
 
     let one = subset(&[sender], 0, 1);
@@ -543,16 +572,23 @@ fn appendix_a_sizes_domains_and_signed_round_trips() {
 #[test]
 fn appendix_a_amendments_canonical_actions_and_lengths() {
     let key = Box::new(six().public[1]);
+    let bridge = [0x33u8; 64];
     let a = change(42);
     let offset = a.chain.encode().len() + 8 + 48;
     for body in [
         AmendmentBody::Validator {
             id: id(8),
-            action: ValidatorAction::Add(key.clone()),
+            action: ValidatorAction::Add {
+                block_key: key.clone(),
+                bridge_key: bridge,
+            },
         },
         AmendmentBody::Validator {
             id: id(9),
-            action: ValidatorAction::Replace(key),
+            action: ValidatorAction::Replace {
+                block_key: key,
+                bridge_key: bridge,
+            },
         },
         AmendmentBody::Validator {
             id: id(9),
@@ -585,9 +621,22 @@ fn appendix_a_amendments_canonical_actions_and_lengths() {
         match bytes[offset] {
             1 => {
                 if bytes[offset + 1] == 3 {
-                    assert_eq!(bytes[offset + 34..], [0; 2592]);
+                    assert_eq!(bytes[offset + 34..offset + 34 + 2592], [0; 2592]);
+                    assert_eq!(bytes[offset + 34 + 2592..], [0; 64]);
                     bytes[offset + 34] = 1;
                     assert!(Amendment::decode(&bytes, &fixture_key).is_err());
+                    bytes[offset + 34] = 0;
+                    bytes[offset + 34 + 2592] = 1;
+                    assert!(Amendment::decode(&bytes, &fixture_key).is_err());
+                } else {
+                    // Zero bridge key is refused on add and replace (COB-11).
+                    let saved = bytes[offset + 34 + 2592..].to_vec();
+                    bytes[offset + 34 + 2592..].fill(0);
+                    assert_eq!(
+                        Amendment::decode(&bytes, &fixture_key),
+                        Err(Error::InvalidKey)
+                    );
+                    bytes[offset + 34 + 2592..].copy_from_slice(&saved);
                 }
                 bytes[offset + 1] = 0;
             }

@@ -4,8 +4,10 @@
 pub mod binary;
 pub mod blocks;
 pub mod broadcast;
+pub mod handover;
 pub mod slots;
 pub use slots::{coin, sync};
+pub mod start_state;
 pub mod value;
 pub mod view;
 pub mod wire;
@@ -14,6 +16,8 @@ pub mod wire;
 mod binary_tests;
 #[cfg(test)]
 mod blocks_tests;
+#[cfg(test)]
+mod handover_tests;
 #[cfg(test)]
 mod slots_tests;
 #[cfg(test)]

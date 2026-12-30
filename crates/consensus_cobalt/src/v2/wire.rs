@@ -4,6 +4,7 @@
 use postfiat_crypto_provider::{
     hash_bytes, sha3_256_bytes, sha3_384_bytes, signature, SignatureError, SignatureKeyPair,
     SignatureScheme::MlDsa87, ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES,
+    SLH_DSA_256S_PUBLIC_KEY_BYTES,
 };
 
 use super::binary::BitSet;
@@ -19,8 +20,41 @@ pub const START_COIN_TAG: &str = "postfiat.cobalt.start.v2";
 pub const START_CONTENT_TAG: &str = "postfiat.cobalt.start-content.v2";
 pub const MESSAGE_TAG: &str = "postfiat.cobalt.message.v2";
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// COB-20 (4): with the longest chain ID (64 ASCII bytes), 4,795 + 56 * 65,535.
+pub const MAX_CHECK_BYTES: usize = 4_795 + 56 * (u16::MAX as usize);
+/// COB-17 (6): largest validator amendment with the longest chain ID (64 ASCII bytes).
+pub const MAX_AMENDMENT_BYTES: usize = 2_863;
 const MAX_MEMBERS: usize = 1_000;
 pub type PublicKey = [u8; ML_DSA_87_PUBLIC_KEY_BYTES];
+pub type BridgeKey = [u8; SLH_DSA_256S_PUBLIC_KEY_BYTES];
+
+pub fn validate_bridge_key(key: &BridgeKey) -> Result<(), Error> {
+    if *key == [0u8; SLH_DSA_256S_PUBLIC_KEY_BYTES] {
+        return Err(Error::InvalidKey);
+    }
+    Ok(())
+}
+
+/// Block (ML-DSA-87) and bridge (SLH-DSA-SHA2-256s) keys for a validator (COB-11, COB-21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatorKeys {
+    pub block_key: Box<PublicKey>,
+    pub bridge_key: BridgeKey,
+}
+
+impl ValidatorKeys {
+    pub fn new(block_key: PublicKey, bridge_key: BridgeKey) -> Self {
+        Self {
+            block_key: Box::new(block_key),
+            bridge_key,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        signature::validate_public_key(MlDsa87, self.block_key.as_ref())?;
+        validate_bridge_key(&self.bridge_key)
+    }
+}
 
 /// The signer and peer directory are shared across all fixed-view runs.
 pub(super) type Keyring = std::sync::Arc<std::collections::BTreeMap<ValidatorId, Box<PublicKey>>>;
@@ -650,8 +684,14 @@ impl CoinKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidatorAction {
-    Add(Box<PublicKey>),
-    Replace(Box<PublicKey>),
+    Add {
+        block_key: Box<PublicKey>,
+        bridge_key: BridgeKey,
+    },
+    Replace {
+        block_key: Box<PublicKey>,
+        bridge_key: BridgeKey,
+    },
     Remove,
 }
 
@@ -693,17 +733,29 @@ impl Amendment {
         out.extend_from_slice(&self.previous.0);
         match &self.body {
             AmendmentBody::Validator { id, action } => {
-                let (action, key): (u8, &PublicKey) = match action {
-                    ValidatorAction::Add(k) => (1, k),
-                    ValidatorAction::Replace(k) => (2, k),
-                    ValidatorAction::Remove => (3, &[0; ML_DSA_87_PUBLIC_KEY_BYTES]),
+                let (action, block_key, bridge_key): (u8, &PublicKey, &BridgeKey) = match action {
+                    ValidatorAction::Add {
+                        block_key,
+                        bridge_key,
+                    } => (1, block_key, bridge_key),
+                    ValidatorAction::Replace {
+                        block_key,
+                        bridge_key,
+                    } => (2, block_key, bridge_key),
+                    ValidatorAction::Remove => (
+                        3,
+                        &[0; ML_DSA_87_PUBLIC_KEY_BYTES],
+                        &[0; SLH_DSA_256S_PUBLIC_KEY_BYTES],
+                    ),
                 };
                 if action != 3 {
-                    signature::validate_public_key(MlDsa87, key)?;
+                    signature::validate_public_key(MlDsa87, block_key)?;
+                    validate_bridge_key(bridge_key)?;
                 }
                 out.extend_from_slice(&[1, action]);
                 out.extend_from_slice(&id.0);
-                out.extend_from_slice(key);
+                out.extend_from_slice(block_key);
+                out.extend_from_slice(bridge_key);
             }
             AmendmentBody::RuleSwitch { name, enabled } => {
                 out.push(2);
@@ -745,17 +797,29 @@ impl Amendment {
             1 => {
                 let action = r.byte()?;
                 let id = ValidatorId(r.array()?);
-                let key: PublicKey = r.array()?;
+                let block_key: PublicKey = r.array()?;
+                let bridge_key: BridgeKey = r.array()?;
                 let action = match action {
                     1 | 2 => {
-                        signature::validate_public_key(MlDsa87, &key)?;
+                        signature::validate_public_key(MlDsa87, &block_key)?;
+                        validate_bridge_key(&bridge_key)?;
                         if action == 1 {
-                            ValidatorAction::Add(Box::new(key))
+                            ValidatorAction::Add {
+                                block_key: Box::new(block_key),
+                                bridge_key,
+                            }
                         } else {
-                            ValidatorAction::Replace(Box::new(key))
+                            ValidatorAction::Replace {
+                                block_key: Box::new(block_key),
+                                bridge_key,
+                            }
                         }
                     }
-                    3 if key == [0; ML_DSA_87_PUBLIC_KEY_BYTES] => ValidatorAction::Remove,
+                    3 if block_key == [0; ML_DSA_87_PUBLIC_KEY_BYTES]
+                        && bridge_key == [0; SLH_DSA_256S_PUBLIC_KEY_BYTES] =>
+                    {
+                        ValidatorAction::Remove
+                    }
                     _ => return Err(Error::InvalidAction),
                 };
                 AmendmentBody::Validator { id, action }
@@ -795,6 +859,7 @@ impl Amendment {
 pub struct StartValidator {
     pub cobalt_public_key: PublicKey,
     pub public_key_for_blocks: PublicKey,
+    pub bridge_public_key: BridgeKey,
     pub ledger_name: String,
     pub first_view: SignedTrustView,
 }
@@ -802,6 +867,14 @@ pub struct StartValidator {
 impl StartValidator {
     pub fn validator_id(&self) -> ValidatorId {
         ValidatorId(sha3_256_bytes(&self.cobalt_public_key))
+    }
+
+    pub fn former_id(&self) -> [u8; 32] {
+        sha3_256_bytes(self.ledger_name.as_bytes())
+    }
+
+    pub fn committee_keys(&self) -> ValidatorKeys {
+        ValidatorKeys::new(self.public_key_for_blocks, self.bridge_public_key)
     }
 }
 
@@ -864,9 +937,14 @@ impl StartContent {
         Self::check_validator_count(validators.len())?;
         nonempty_ordered(validators, StartValidator::validator_id)?;
         let mut signing_keys = std::collections::BTreeSet::new();
+        let mut bridge_keys = std::collections::BTreeSet::new();
         let mut ledger_names = std::collections::BTreeSet::new();
         for validator in validators {
             if !signing_keys.insert(&validator.public_key_for_blocks) {
+                return Err(Error::InvalidGenesis);
+            }
+            validate_bridge_key(&validator.bridge_public_key)?;
+            if !bridge_keys.insert(&validator.bridge_public_key) {
                 return Err(Error::InvalidGenesis);
             }
             if !validator.ledger_name.is_ascii() {
@@ -932,12 +1010,18 @@ impl StartContent {
     pub(super) fn check_layout(&self) -> Result<(), Error> {
         Self::check_validators_layout(&self.validators)?;
         nonempty_ordered(&self.coin_keys, |k| *k.public_key.as_bytes())?;
+        let mut total_members = 0usize;
         for key in &self.coin_keys {
             if key.public_key.is_identity() {
                 return Err(Error::InvalidKey);
             }
             nonempty_ordered(&key.subsets, |s| s.subset.digest(&self.chain))?;
             for s in &key.subsets {
+                // COB-21 (3): at most 1,000 member occurrences across all subsets of all keys.
+                total_members = total_members.saturating_add(s.subset.members.len());
+                if total_members > MAX_MEMBERS {
+                    return Err(Error::InvalidGenesis);
+                }
                 if s.commitment.len() != s.subset.t() + 1
                     || s.commitment.first() != Some(&key.public_key)
                 {
@@ -1001,6 +1085,7 @@ impl StartContent {
         for v in &self.validators {
             out.extend_from_slice(&v.cobalt_public_key);
             out.extend_from_slice(&v.public_key_for_blocks);
+            out.extend_from_slice(&v.bridge_public_key);
             write_name(&mut out, &v.ledger_name)?;
             out.extend(v.first_view.encode());
         }
@@ -1041,6 +1126,7 @@ impl StartContent {
             validators.push(StartValidator {
                 cobalt_public_key: r.array()?,
                 public_key_for_blocks: r.array()?,
+                bridge_public_key: r.array()?,
                 ledger_name: r.name()?,
                 first_view: SignedTrustView {
                     view: TrustView::read(&mut r)?,
@@ -1050,13 +1136,18 @@ impl StartContent {
             });
         }
         let mut raw_coin_keys = Vec::new();
+        // COB-21 (3): at most 1,000 member occurrences across all subsets of all keys.
+        let mut remaining_members = MAX_MEMBERS;
         for _ in 0..r.u16()? {
             let dealer = ValidatorId(r.array()?);
             let public_key = r.array()?;
             let mut subsets = Vec::new();
             for _ in 0..r.u16()? {
-                let mut remaining = MAX_MEMBERS;
-                let subset = EssentialSubset::read(&mut r, &mut remaining)?;
+                let subset =
+                    EssentialSubset::read(&mut r, &mut remaining_members).map_err(|e| match e {
+                        Error::InvalidView => Error::InvalidGenesis,
+                        other => other,
+                    })?;
                 let commitment = (0..=subset.t())
                     .map(|_| r.array())
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1068,12 +1159,21 @@ impl StartContent {
                 subsets,
             });
         }
+        let total_members: usize = raw_coin_keys
+            .iter()
+            .flat_map(|k| &k.subsets)
+            .map(|s| s.subset.members.len())
+            .sum();
+        if total_members > MAX_MEMBERS {
+            return Err(Error::InvalidGenesis);
+        }
         let w_ms = r.u64()?;
         let d_ms = r.u64()?;
         r.finish()?;
 
-        // Check layout, trailing bytes, first slot, W/D, membership and
-        // subset coverage before any BLS point check or ML-DSA verify.
+        // Check layout, trailing bytes, first slot, W/D, membership, subset
+        // coverage and ALL G2 header bits (including higher coefficients)
+        // before any BLS point check or ML-DSA verify.
         Self::check_window_bounds(w_ms, d_ms)?;
         Self::check_validators_layout(&validators)?;
         nonempty_ordered(&raw_coin_keys, |k| k.public_key)?;
@@ -1081,8 +1181,15 @@ impl StartContent {
         let mut required = Vec::with_capacity(raw_coin_keys.len());
         let is_canonical_identity =
             |bytes: &[u8; 96]| bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0);
+        let valid_header_bits = |bytes: &[u8; 96], allow_identity: bool| {
+            if is_canonical_identity(bytes) {
+                allow_identity
+            } else {
+                (bytes[0] & 0x80) != 0 && (bytes[0] & 0x40) == 0
+            }
+        };
         for key in &raw_coin_keys {
-            if (key.public_key[0] & 0x80) == 0 || (key.public_key[0] & 0x40) != 0 {
+            if !valid_header_bits(&key.public_key, false) {
                 return Err(Error::InvalidKey);
             }
             if !ids.contains(&key.dealer) {
@@ -1095,6 +1202,11 @@ impl StartContent {
                     || s.commitment.first() != Some(&key.public_key)
                 {
                     return Err(Error::InvalidKey);
+                }
+                for (i, point) in s.commitment.iter().enumerate() {
+                    if !valid_header_bits(point, i != 0) {
+                        return Err(Error::InvalidKey);
+                    }
                 }
                 if s.subset.members.iter().any(|m| !ids.contains(m)) {
                     return Err(Error::InvalidGenesis);
@@ -1114,9 +1226,6 @@ impl StartContent {
                 } else {
                     Err(Error::InvalidKey)
                 };
-            }
-            if (bytes[0] & 0x80) == 0 || (bytes[0] & 0x40) != 0 {
-                return Err(Error::InvalidKey);
             }
             if checked_points.insert(bytes) && !check(&bytes) {
                 return Err(Error::InvalidKey);
@@ -1158,6 +1267,62 @@ impl StartContent {
             )?;
             validator.first_view.verified = true;
         }
+        Ok(Self {
+            chain,
+            validators,
+            coin_keys,
+            w_ms,
+            d_ms,
+        })
+    }
+
+    /// Structural decode of already-approved start content at Block C (COB-21 (5))
+    /// without repeating BLS point checks or ML-DSA view signature verifications.
+    pub(super) fn decode_approved_unchecked(bytes: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::bounded(bytes)?;
+        let chain = Chain::read(&mut r)?;
+        let count = usize::from(r.u16()?);
+        Self::check_validator_count(count)?;
+        let mut validators = Vec::with_capacity(count);
+        for _ in 0..count {
+            validators.push(StartValidator {
+                cobalt_public_key: r.array()?,
+                public_key_for_blocks: r.array()?,
+                bridge_public_key: r.array()?,
+                ledger_name: r.name()?,
+                first_view: SignedTrustView {
+                    view: TrustView::read(&mut r)?,
+                    signature: r.take(ML_DSA_87_SIGNATURE_BYTES)?.to_vec(),
+                    verified: true,
+                },
+            });
+        }
+        let mut coin_keys = Vec::new();
+        let mut remaining_members = MAX_MEMBERS;
+        for _ in 0..r.u16()? {
+            let dealer = ValidatorId(r.array()?);
+            let public_key = CoinKey(r.array()?);
+            let mut subsets = Vec::new();
+            for _ in 0..r.u16()? {
+                let subset =
+                    EssentialSubset::read(&mut r, &mut remaining_members).map_err(|e| match e {
+                        Error::InvalidView => Error::InvalidGenesis,
+                        other => other,
+                    })?;
+                let commitment = (0..=subset.t())
+                    .map(|_| Ok(CoinKey(r.array()?)))
+                    .collect::<Result<Vec<_>, Error>>()?;
+                subsets.push(StartCoinSubset { subset, commitment });
+            }
+            coin_keys.push(StartCoinKey {
+                dealer,
+                public_key,
+                subsets,
+            });
+        }
+        let w_ms = r.u64()?;
+        let d_ms = r.u64()?;
+        r.finish()?;
         Ok(Self {
             chain,
             validators,
@@ -1554,6 +1719,12 @@ impl Message {
                 if !pairs.windows(2).all(|w| w[0] < w[1]) {
                     return Err(Error::InvalidValueSet);
                 }
+                // COB-14 (1) / COB-20 (4): at most 9 open slot numbers in the sender's window.
+                if let (Some(&(lo, _)), Some(&(hi, _))) = (pairs.first(), pairs.last()) {
+                    if hi - lo > super::slots::MAX_FUTURE_SLOTS {
+                        return Err(Error::WrongSlot);
+                    }
+                }
                 Ok(())
             }
             Share { place: 0, .. } => Err(Error::InvalidSubset),
@@ -1734,12 +1905,21 @@ impl Message {
 
     pub fn encode(&self, keys: Option<&SignatureKeyPair>) -> Result<Vec<u8>, Error> {
         let mut bytes = self.payload()?;
-        if !matches!(self.body, MessageBody::GetKey(_) | MessageBody::Key(_)) {
+        let is_signed = !matches!(self.body, MessageBody::GetKey(_) | MessageBody::Key(_));
+        let signed_len = if is_signed {
+            bytes.len() + ML_DSA_87_SIGNATURE_BYTES
+        } else {
+            bytes.len()
+        };
+        if matches!(self.body, MessageBody::Check { .. }) && signed_len > MAX_CHECK_BYTES {
+            return Err(Error::MessageTooLarge);
+        }
+        if signed_len > MAX_MESSAGE_BYTES {
+            return Err(Error::Length);
+        }
+        if is_signed {
             let keys = keys.ok_or(Error::WrongSigner)?;
             bytes.extend(sign(self.sender, keys, MESSAGE_TAG, &bytes)?);
-        }
-        if bytes.len() > MAX_MESSAGE_BYTES {
-            return Err(Error::Length);
         }
         let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
         frame.extend(bytes);
@@ -1956,6 +2136,9 @@ impl<'a> ParsedFrame<'a> {
                 }
             }
             4 => {
+                if bytes.len() > MAX_CHECK_BYTES {
+                    return Err(Error::MessageTooLarge);
+                }
                 let time = fields.u64()?;
                 let count = usize::from(fields.u16()?);
                 if count > fields.0.len() / (8 + 48) {
