@@ -1837,8 +1837,15 @@ fn audit_coins(i: usize, log: &StoredState, k: u64) -> BTreeMap<Digest, Digest> 
     let mut signatures = BTreeMap::new();
     let offset = 4 + chain().encode().len();
     let ids: Vec<_> = (0..7).map(id).collect();
+    let coins = &log.stored_coins[&k];
+    let needs_relay = k == 1 && !coins.value.iter().any(|d| d.round == 0);
+    let mut inits = BTreeMap::<Value, BTreeSet<ValidatorId>>::new();
+    let mut relayed = false;
     for f in &log.stored_frames {
-        if !matches!(f[offset + 40], 15 | 16) || f[offset + 32..offset + 40] != k.to_be_bytes() {
+        let code = f[offset + 40];
+        if !(matches!(code, 15 | 16) || (needs_relay && code == 6))
+            || f[offset + 32..offset + 40] != k.to_be_bytes()
+        {
             continue;
         }
         let sender = ids
@@ -1849,6 +1856,17 @@ fn audit_coins(i: usize, log: &StoredState, k: u64) -> BTreeMap<Digest, Digest> 
         assert_eq!(m.slot, k);
         assert_ne!(sender, 6);
         match m.body {
+            // COB-10 (6): a slower validator may relay INIT before taking
+            // the value coin. Check weak support at the point of that send.
+            MessageBody::ValueInit { round: 1, value } => {
+                let prior = inits.entry(value).or_default();
+                if sender == i {
+                    assert!(threshold_view(i, 1).has_weak_support(prior));
+                    relayed = true;
+                }
+                prior.insert(m.sender);
+            }
+            MessageBody::ValueInit { .. } => {}
             MessageBody::Coin {
                 tag,
                 public_key,
@@ -1898,7 +1916,6 @@ fn audit_coins(i: usize, log: &StoredState, k: u64) -> BTreeMap<Digest, Digest> 
         assert_eq!(sigs.len(), keys.len());
         (tag, coin_value(tag, &sigs).unwrap())
     };
-    let coins = &log.stored_coins[&k];
     assert!(!coins.binary.is_empty());
     let mut results = BTreeMap::new();
     for (q, decision) in &coins.binary {
@@ -1906,9 +1923,10 @@ fn audit_coins(i: usize, log: &StoredState, k: u64) -> BTreeMap<Digest, Digest> 
         assert_eq!(decision.coin, coin_bit(actual));
         assert!(results.insert(tag, actual).is_none());
     }
-    if k == 1 {
-        assert!(!coins.value.is_empty());
-    }
+    assert!(
+        !needs_relay || relayed,
+        "validator {i} lacks a value coin or relay proof"
+    );
     for decision in &coins.value {
         let (tag, actual) = value(decision.round, None);
         assert_eq!(actual.0, decision.coin);
@@ -2046,6 +2064,16 @@ fn six_process_threshold_coins_survive_liar_dealer_loss_restarts_and_removal() {
     for k in 1..=3 {
         let nodes: &[usize] = if k == 3 { &survivors } else { &all };
         let results: Vec<_> = nodes.iter().map(|&i| audit_coins(i, &logs[i], k)).collect();
+        if k == 1 {
+            let tag = coin_tag(&chain(), k, 0, None).unwrap();
+            let takers = nodes
+                .iter()
+                .zip(&results)
+                .filter(|(_, coins)| coins.contains_key(&tag))
+                .map(|(&i, _)| id(i))
+                .collect();
+            assert!(threshold_view(0, 1).has_weak_support(&takers));
+        }
         // A FINISH quorum can end a run before a slower validator takes
         // its last coin. Compare every common tag, independent of arrival order.
         let mut seen = BTreeMap::new();
