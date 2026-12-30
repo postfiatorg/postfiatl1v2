@@ -831,6 +831,8 @@ fn late_predecessor_text_unblocks_value_coin_and_signing_under_changed_view() {
         .receive(&frame(5, 2, share(11, 5, tag)))
         .unwrap()
         .is_empty());
+    assert!(n.speculative_bytes(six().ids[5]) > 0);
+    n.assert_speculation_consistent();
     for body in [
         accept(values[0]),
         accept(values[1]),
@@ -841,10 +843,13 @@ fn late_predecessor_text_unblocks_value_coin_and_signing_under_changed_view() {
         assert!(!bodies(&sends)
             .iter()
             .any(|m| matches!(m.type_code(), 15 | 16)));
+        n.assert_speculation_consistent();
     }
     assert_eq!(n.value_run(2).unwrap().awaiting_value_coins(), [0]);
     assert!(n.stored_coins().is_empty());
     let out = n.receive(&frame(1, 0, MessageBody::Amendment(a))).unwrap();
+    assert_eq!(n.speculative_bytes(six().ids[5]), 0);
+    n.assert_speculation_consistent();
     let sent = bodies(&out);
     assert!(sent.contains(&share(11, 0, tag)));
     assert!(sent.contains(&whole(11, tag)));
@@ -1504,4 +1509,123 @@ fn later_value_round_uses_buffered_shares_and_whole_signature() {
     }
     assert_eq!(n.speculative_bytes(six().ids[5]), 0);
     assert_eq!(n.stored_coins()[&1].value[0].round, 6);
+}
+
+#[test]
+fn binary_finish_cancelling_awaited_coin_recharges_exempt_share() {
+    use crate::v2::binary::BitSet;
+    use MessageBody::{
+        Accept, BinaryAux, BinaryConf, BinaryFinish, BinaryInit, ValueCont, ValueElect,
+    };
+
+    let specs = vec![spec(11, 0), spec(23, 1)];
+    let mut n = SlotsEngine::new(
+        uniform(0),
+        &six().keys[0],
+        &six().public,
+        genesis(&specs),
+        &check_cobalt_coin_key,
+    )
+    .unwrap();
+    n.attach_coin_book(specs, LocalCoinSecrets::default())
+        .unwrap();
+
+    let values = [1u8, 2].map(|b| Value {
+        amendment_digest: Digest([b; 48]),
+        time: STEP,
+    });
+    for v in values {
+        for peer in 1..=5 {
+            n.receive(&frame(
+                peer,
+                1,
+                Accept {
+                    amendment_digest: v.amendment_digest,
+                    time: v.time,
+                },
+            ))
+            .unwrap();
+        }
+    }
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            ValueElect {
+                round: 0,
+                value: values[0],
+            },
+        ))
+        .unwrap();
+        n.receive(&frame(
+            peer,
+            1,
+            ValueCont {
+                round: 0,
+                values: values.to_vec(),
+            },
+        ))
+        .unwrap();
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryInit {
+                cob10_round: 0,
+                round: 0,
+                bit: false,
+            },
+        ))
+        .unwrap();
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryAux {
+                cob10_round: 0,
+                round: 0,
+                bit: false,
+            },
+        ))
+        .unwrap();
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryConf {
+                cob10_round: 0,
+                round: 0,
+                set: BitSet::Zero,
+            },
+        ))
+        .unwrap();
+    }
+    assert_eq!(n.awaiting_binary_coins(1), vec![(0, 0)]);
+
+    // Peer 5 sends a Share for the currently awaited binary coin: exempt!
+    let tag = coin_tag(&chain(), 1, 0, Some(0)).unwrap();
+    let share_frame = frame(5, 1, share(11, 5, tag));
+    n.receive(&share_frame).unwrap();
+    let before = n.speculative_bytes(six().ids[5]);
+    n.assert_speculation_consistent();
+
+    // Strong BinaryFinish(false) closes question 0 without consuming the binary coin!
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryFinish {
+                cob10_round: 0,
+                round: 0,
+                bit: false,
+            },
+        ))
+        .unwrap();
+        n.assert_speculation_consistent();
+    }
+    // Slot 1 is still open (awaiting value coin), and peer 5's share is now charged!
+    assert_eq!(n.lowest_unratified_slot(), 1);
+    assert!(n.awaiting_binary_coins(1).is_empty());
+    assert_eq!(
+        n.speculative_bytes(six().ids[5]),
+        before + (share_frame.len() - 4)
+    );
+    n.assert_speculation_consistent();
 }

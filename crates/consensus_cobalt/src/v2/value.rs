@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use postfiat_crypto_provider::SignatureKeyPair;
 
-use super::binary::{self, BinaryMessage, BinaryRun, CoinDecision};
+use super::binary::{self, BinaryMessage, BinaryRun, BinaryRunUndo, CoinDecision};
 pub use super::broadcast::Outbound;
 use super::view::Validators;
 pub use super::wire::Value;
@@ -101,6 +101,172 @@ fn is_subset_sorted(small: &[Value], big: &[Value]) -> bool {
     i == small.len()
 }
 
+pub(super) enum ValueRunUndoOp {
+    RoundCreated(u32),
+    ValueInsert(u32, Value),
+    InitInsert {
+        round: u32,
+        value: Value,
+        sender: ValidatorId,
+    },
+    ElectInsert(u32, ValidatorId),
+    FinishInsert {
+        round: u32,
+        sender: ValidatorId,
+        value: Value,
+    },
+    ContInsert {
+        round: u32,
+        sender: ValidatorId,
+        values: Arc<[Value]>,
+    },
+    LastContPrev(u32, Option<Arc<[Value]>>),
+    DecisionPrev(u32, Option<ValueCoinDecision>),
+    QuestionCreated(u32),
+    QuestionUndo(u32, BinaryRunUndo),
+}
+
+pub(super) struct ValueRunUndo {
+    pub(super) prev_current: u32,
+    prev_joined: usize,
+    prev_next_question: u32,
+    pub(super) prev_result: Option<(Value, u32)>,
+    pub(super) ops: Vec<ValueRunUndoOp>,
+}
+
+impl ValueRunUndo {
+    fn new(run: &ValueRun) -> Self {
+        Self {
+            prev_current: run.current,
+            prev_joined: run.joined,
+            prev_next_question: run.next_question,
+            prev_result: run.result,
+            ops: Vec::new(),
+        }
+    }
+
+    pub(super) fn rollback(self, run: &mut ValueRun) {
+        run.current = self.prev_current;
+        run.joined = self.prev_joined;
+        run.next_question = self.prev_next_question;
+        run.result = self.prev_result;
+        for op in self.ops.into_iter().rev() {
+            match op {
+                ValueRunUndoOp::RoundCreated(r) => {
+                    run.rounds.remove(&r);
+                }
+                ValueRunUndoOp::ValueInsert(r, v) => {
+                    if let Some(round) = run.rounds.get_mut(&r) {
+                        round.values.remove(&v);
+                    }
+                }
+                ValueRunUndoOp::InitInsert {
+                    round: r,
+                    value,
+                    sender,
+                } => {
+                    if let Some(round) = run.rounds.get_mut(&r) {
+                        if let Some(ids) = round.inits.get_mut(&value) {
+                            ids.remove(&sender);
+                            if ids.is_empty() {
+                                round.inits.remove(&value);
+                            }
+                        }
+                    }
+                }
+                ValueRunUndoOp::ElectInsert(r, sender) => {
+                    if let Some(round) = run.rounds.get_mut(&r) {
+                        round.elects.remove(&sender);
+                    }
+                }
+                ValueRunUndoOp::FinishInsert {
+                    round: r, sender, ..
+                } => {
+                    if let Some(round) = run.rounds.get_mut(&r) {
+                        round.finishes.remove(&sender);
+                    }
+                }
+                ValueRunUndoOp::ContInsert {
+                    round: r,
+                    sender,
+                    values,
+                } => {
+                    if let Some(round) = run.rounds.get_mut(&r) {
+                        let len = values.len();
+                        if let Some(chain) = round.conts_by_sender.get_mut(&sender) {
+                            chain.remove(&len);
+                            if chain.is_empty() {
+                                round.conts_by_sender.remove(&sender);
+                            }
+                        }
+                        if let Some(by_len) = round.conts.get_mut(&len) {
+                            if let Some(senders) = by_len.get_mut(&values) {
+                                senders.remove(&sender);
+                                if senders.is_empty() {
+                                    by_len.remove(&values);
+                                }
+                            }
+                            if by_len.is_empty() {
+                                round.conts.remove(&len);
+                            }
+                        }
+                    }
+                }
+                ValueRunUndoOp::LastContPrev(r, prev) => {
+                    if let Some(round) = run.rounds.get_mut(&r) {
+                        round.last_cont_sent = prev;
+                    }
+                }
+                ValueRunUndoOp::DecisionPrev(r, prev) => {
+                    if let Some(round) = run.rounds.get_mut(&r) {
+                        round.decision = prev;
+                    }
+                }
+                ValueRunUndoOp::QuestionCreated(r) => {
+                    run.questions.remove(&r);
+                }
+                ValueRunUndoOp::QuestionUndo(r, bin_undo) => {
+                    if let Some(q) = run.questions.get_mut(&r) {
+                        bin_undo.rollback(q);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct ValueEngineUndo {
+    pub(super) slot: u64,
+    run_created: bool,
+    pub(super) run_undo: ValueRunUndo,
+    added_valid: Option<(u64, Value, bool)>,
+    binary_coins_len: usize,
+    value_coins_len: usize,
+    stored_messages_len: usize,
+}
+
+impl ValueEngineUndo {
+    pub(super) fn rollback(self, engine: &mut ValueEngine<'_>) {
+        engine.stored_messages.truncate(self.stored_messages_len);
+        engine.stored_binary_coins.truncate(self.binary_coins_len);
+        engine.stored_value_coins.truncate(self.value_coins_len);
+        if let Some((slot, val, created_set)) = self.added_valid {
+            if let Some(set) = engine.stored_valid_values.get_mut(&slot) {
+                set.remove(&val);
+                if created_set && set.is_empty() {
+                    engine.stored_valid_values.remove(&slot);
+                }
+            }
+        }
+        if let Some(run) = engine.runs.get_mut(&self.slot) {
+            self.run_undo.rollback(run);
+        }
+        if self.run_created {
+            engine.runs.remove(&self.slot);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Round {
     values: BTreeSet<Value>,
@@ -147,8 +313,10 @@ impl Round {
     fn count_cont(
         &mut self,
         me: ValidatorId,
+        round: u32,
         sender: ValidatorId,
         values: Vec<Value>,
+        undo: Option<&mut ValueRunUndo>,
     ) -> Result<bool, Error> {
         if sender == me && values.len() < 2 {
             return Err(Error::InconsistentLog);
@@ -156,18 +324,36 @@ impl Round {
         if !self.check_cont(sender, &values)? {
             return Ok(false);
         }
-        self.insert_cont(me, sender, values.into());
+        self.insert_cont_undo(me, round, sender, values.into(), undo);
         Ok(true)
     }
 
-    fn insert_cont(&mut self, me: ValidatorId, sender: ValidatorId, values: Arc<[Value]>) {
+    fn insert_cont_undo(
+        &mut self,
+        me: ValidatorId,
+        round: u32,
+        sender: ValidatorId,
+        values: Arc<[Value]>,
+        undo: Option<&mut ValueRunUndo>,
+    ) {
         // Senders voting for the same set can share the map's existing key.
         let votes = self.conts.entry(values.len()).or_default().entry(values);
         let values = votes.key().clone();
         votes.or_default().insert(sender);
         let chain = self.conts_by_sender.entry(sender).or_default();
-        chain.insert(values.len(), values);
-        if sender == me {
+        chain.insert(values.len(), values.clone());
+        if let Some(undo) = undo {
+            undo.ops.push(ValueRunUndoOp::ContInsert {
+                round,
+                sender,
+                values,
+            });
+            if sender == me {
+                let prev = self.last_cont_sent.clone();
+                self.last_cont_sent = chain.last_key_value().map(|(_, last)| last.clone());
+                undo.ops.push(ValueRunUndoOp::LastContPrev(round, prev));
+            }
+        } else if sender == me {
             // The largest signed set was sent last, even in an unordered store.
             self.last_cont_sent = chain.last_key_value().map(|(_, last)| last.clone());
         }
@@ -213,8 +399,22 @@ impl Round {
         })
     }
 
-    fn finish(&mut self, me: ValidatorId, round: u32, value: Value, step: &mut Transition) {
+    fn finish(
+        &mut self,
+        me: ValidatorId,
+        round: u32,
+        value: Value,
+        step: &mut Transition,
+        undo: Option<&mut ValueRunUndo>,
+    ) {
         if record(&mut self.finishes, me, value).unwrap_or(false) {
+            if let Some(undo) = undo {
+                undo.ops.push(ValueRunUndoOp::FinishInsert {
+                    round,
+                    sender: me,
+                    value,
+                });
+            }
             step.sent.push(ValueFinish { round, value });
         }
     }
@@ -226,6 +426,7 @@ impl Round {
         view: &TrustView,
         round: u32,
         step: &mut Transition,
+        undo: Option<&mut ValueRunUndo>,
     ) -> Result<bool, Error> {
         if let Some(last) = &self.last_cont_sent {
             debug_assert!(self.contains_all(last));
@@ -235,7 +436,13 @@ impl Round {
         }
         let values: Vec<_> = self.values.iter().copied().collect();
         Value::check_cont(&view.chain, &values)?;
-        self.insert_cont(view.owner, view.owner, Arc::from(values.as_slice()));
+        self.insert_cont_undo(
+            view.owner,
+            round,
+            view.owner,
+            Arc::from(values.as_slice()),
+            undo,
+        );
         step.sent.push(ValueCont { round, values });
         Ok(true)
     }
@@ -254,6 +461,7 @@ impl Round {
         round: u32,
         question: &mut BinaryRun,
         step: &mut Transition,
+        mut undo: Option<&mut ValueRunUndo>,
     ) -> Result<(), Error> {
         let me = view.owner;
         // 1–2. Elect on the first insertion. If recovery finds multiple
@@ -261,13 +469,16 @@ impl Round {
         if let Some(&value) = self.values.first() {
             if let Entry::Vacant(entry) = self.elects.entry(me) {
                 entry.insert(value);
+                if let Some(u) = undo.as_deref_mut() {
+                    u.ops.push(ValueRunUndoOp::ElectInsert(round, me));
+                }
                 step.sent.push(ValueElect { round, value });
             }
             if self.voted(view) {
                 if self.values.len() == 1 {
-                    self.finish(me, round, value, step);
+                    self.finish(me, round, value, step, undo.as_deref_mut());
                 } else {
-                    self.send_cont(view, round, step)?;
+                    self.send_cont(view, round, step, undo.as_deref_mut())?;
                 }
             }
         }
@@ -275,9 +486,25 @@ impl Round {
         // 3. Never change a question's input. Local CONT counts before input.
         if question.output().is_none() && question.current_round().is_none() {
             if self.supported_finish(view, true).is_some() {
-                step.binary(round, question.input(true)?);
-            } else if self.good_cont() && self.send_cont(view, round, step)? {
-                step.binary(round, question.input(false)?);
+                let (qstep, qundo) = if undo.is_some() {
+                    question.input_undo(true)?
+                } else {
+                    (question.input(true)?, None)
+                };
+                if let (Some(u), Some(qu)) = (undo.as_deref_mut(), qundo) {
+                    u.ops.push(ValueRunUndoOp::QuestionUndo(round, qu));
+                }
+                step.binary(round, qstep);
+            } else if self.good_cont() && self.send_cont(view, round, step, undo.as_deref_mut())? {
+                let (qstep, qundo) = if undo.is_some() {
+                    question.input_undo(false)?
+                } else {
+                    (question.input(false)?, None)
+                };
+                if let (Some(u), Some(qu)) = (undo.as_deref_mut(), qundo) {
+                    u.ops.push(ValueRunUndoOp::QuestionUndo(round, qu));
+                }
+                step.binary(round, qstep);
             }
         }
 
@@ -285,11 +512,11 @@ impl Round {
         match question.output() {
             Some(true) if !self.finishes.contains_key(&me) => {
                 if let Some(value) = self.supported_finish(view, false) {
-                    self.finish(me, round, value, step);
+                    self.finish(me, round, value, step, undo.as_deref_mut());
                 }
             }
             Some(false) if self.good_cont() => {
-                self.send_cont(view, round, step)?;
+                self.send_cont(view, round, step, undo)?;
             }
             _ => {}
         }
@@ -306,6 +533,9 @@ pub struct ValueRun {
     // starts a round (step 7), even when questions complete out of order.
     current: u32,
     joined: usize,
+    // First question not yet known to have output `false` in the contiguous
+    // prefix 0..next_question. Keeps `check_result` O(1) after many false rounds.
+    next_question: u32,
     result: Option<(Value, u32)>,
 }
 
@@ -317,16 +547,13 @@ impl ValueRun {
             questions: BTreeMap::new(),
             current: 0,
             joined: 0,
+            next_question: 0,
             result: None,
         }
     }
 
     pub fn current_round(&self) -> u32 {
         self.current
-    }
-
-    pub(super) fn joined_count(&self) -> usize {
-        self.joined
     }
 
     pub fn result(&self) -> Option<(Value, u32)> {
@@ -380,6 +607,13 @@ impl ValueRun {
         self.rounds
             .get(&round)
             .is_some_and(|r| r.finishes.contains_key(&sender))
+    }
+
+    pub(super) fn finish_values(&self, round: u32) -> Vec<Value> {
+        self.rounds
+            .get(&round)
+            .map(|r| r.finishes.values().copied().collect())
+            .unwrap_or_default()
     }
 
     pub fn question(&self, round: u32) -> Option<&BinaryRun> {
@@ -441,13 +675,42 @@ impl ValueRun {
             .collect()
     }
 
-    fn question_mut(&mut self, round: u32) -> &mut BinaryRun {
+    fn round_mut(&mut self, round: u32, undo: Option<&mut ValueRunUndo>) -> &mut Round {
+        if !self.rounds.contains_key(&round) {
+            if let Some(u) = undo {
+                u.ops.push(ValueRunUndoOp::RoundCreated(round));
+            }
+        }
+        self.rounds.entry(round).or_default()
+    }
+
+    fn question_mut(&mut self, round: u32, undo: Option<&mut ValueRunUndo>) -> &mut BinaryRun {
+        if !self.questions.contains_key(&round) {
+            if let Some(u) = undo {
+                u.ops.push(ValueRunUndoOp::QuestionCreated(round));
+            }
+        }
         self.questions
             .entry(round)
             .or_insert_with(|| BinaryRun::new(self.view.clone()))
     }
 
-    fn evaluate(&mut self, round: u32, step: &mut Transition) -> Result<(), Error> {
+    fn evaluate(
+        &mut self,
+        round: u32,
+        step: &mut Transition,
+        mut undo: Option<&mut ValueRunUndo>,
+    ) -> Result<(), Error> {
+        if !self.questions.contains_key(&round) {
+            if let Some(u) = undo.as_deref_mut() {
+                u.ops.push(ValueRunUndoOp::QuestionCreated(round));
+            }
+        }
+        if !self.rounds.contains_key(&round) {
+            if let Some(u) = undo.as_deref_mut() {
+                u.ops.push(ValueRunUndoOp::RoundCreated(round));
+            }
+        }
         let question = self
             .questions
             .entry(round)
@@ -455,20 +718,23 @@ impl ValueRun {
         self.rounds
             .entry(round)
             .or_default()
-            .evaluate(&self.view, round, question, step)?;
+            .evaluate(&self.view, round, question, step, undo)?;
         self.check_result();
         Ok(())
     }
 
-    // Value.result_facts and same_round. Walk only the contiguous prefix
-    // of answers, even for a proof naming a very large, sparse round.
+    // Value.result_facts and same_round. Walk only from the first question
+    // not yet known to have output false, even after many sparse or false rounds.
     fn check_result(&mut self) {
-        for (expected, (&round, question)) in self.questions.iter().enumerate() {
-            if expected != round as usize {
-                return;
-            }
+        while let Some(question) = self.questions.get(&self.next_question) {
+            let round = self.next_question;
             match question.output() {
-                Some(false) => continue,
+                Some(false) => {
+                    let Some(next) = round.checked_add(1) else {
+                        return;
+                    };
+                    self.next_question = next;
+                }
                 Some(true) => {
                     if let Some(value) = self
                         .rounds
@@ -479,38 +745,74 @@ impl ValueRun {
                             self.result = Some((value, round));
                         }
                     }
+                    return;
                 }
-                None => {}
+                None => return,
             }
-            return;
         }
     }
 
     pub fn add_valid_value(&mut self, value: Value) -> Result<Transition, Error> {
+        self.add_valid_value_undo(value, None)
+    }
+
+    fn add_valid_value_undo(
+        &mut self,
+        value: Value,
+        undo: Option<&mut ValueRunUndo>,
+    ) -> Result<Transition, Error> {
         let mut step = Transition::default();
         if self.result.is_none() && !self.valid_values().contains(&value) {
             step.changed = true;
-            self.join(0, value, &mut step)?;
+            self.join(0, value, &mut step, undo)?;
         }
         Ok(step)
     }
 
     // 6–7. A local INIT counts immediately. Its confirmation may in turn
     // add a late value to another round whose estimate is already fixed.
-    fn init(&mut self, round: u32, value: Value, step: &mut Transition) -> bool {
+    fn init(
+        &mut self,
+        round: u32,
+        value: Value,
+        step: &mut Transition,
+        mut undo: Option<&mut ValueRunUndo>,
+    ) -> bool {
+        let me = self.view.owner;
+        if !self.rounds.contains_key(&round) {
+            if let Some(u) = undo.as_deref_mut() {
+                u.ops.push(ValueRunUndoOp::RoundCreated(round));
+            }
+        }
         let state = self.rounds.entry(round).or_default();
         let senders = state.inits.entry(value).or_default();
-        if senders.insert(self.view.owner) {
+        if senders.insert(me) {
+            if let Some(u) = undo {
+                u.ops.push(ValueRunUndoOp::InitInsert {
+                    round,
+                    value,
+                    sender: me,
+                });
+            }
             step.sent.push(ValueInit { round, value });
         }
         !state.values.contains(&value) && self.view.has_strong_support(senders)
     }
 
-    fn join(&mut self, mut round: u32, value: Value, step: &mut Transition) -> Result<(), Error> {
+    fn join(
+        &mut self,
+        mut round: u32,
+        value: Value,
+        step: &mut Transition,
+        mut undo: Option<&mut ValueRunUndo>,
+    ) -> Result<(), Error> {
         loop {
-            let state = self.rounds.entry(round).or_default();
+            let state = self.round_mut(round, undo.as_deref_mut());
             if !state.values.insert(value) {
                 return Ok(());
+            }
+            if let Some(u) = undo.as_deref_mut() {
+                u.ops.push(ValueRunUndoOp::ValueInsert(round, value));
             }
             self.current = self.current.max(round);
             self.joined += 1;
@@ -521,12 +823,12 @@ impl ValueRun {
                     return Ok(());
                 }
             }
-            self.evaluate(round, step)?;
+            self.evaluate(round, step, undo.as_deref_mut())?;
             if self.result.is_some() || self.decision(round).is_none_or(|d| !d.passes_on(value)) {
                 return Ok(());
             }
             round = round.checked_add(1).ok_or(Error::InvalidRound)?;
-            if !self.init(round, value, step) {
+            if !self.init(round, value, step, undo.as_deref_mut()) {
                 return Ok(());
             }
         }
@@ -536,25 +838,53 @@ impl ValueRun {
         &mut self,
         sender: ValidatorId,
         body: MessageBody,
+        mut undo: Option<&mut ValueRunUndo>,
     ) -> Result<(u32, bool), Error> {
         match body {
             ValueInit { round: 0, .. } => Err(Error::InvalidRound),
             ValueInit { round, value } => {
-                let state = self.rounds.entry(round).or_default();
-                Ok((round, state.inits.entry(value).or_default().insert(sender)))
+                let state = self.round_mut(round, undo.as_deref_mut());
+                let inserted = state.inits.entry(value).or_default().insert(sender);
+                if inserted {
+                    if let Some(u) = undo {
+                        u.ops.push(ValueRunUndoOp::InitInsert {
+                            round,
+                            value,
+                            sender,
+                        });
+                    }
+                }
+                Ok((round, inserted))
             }
             ValueElect { round, value } => {
-                let state = self.rounds.entry(round).or_default();
-                Ok((round, record(&mut state.elects, sender, value)?))
+                let state = self.round_mut(round, undo.as_deref_mut());
+                let inserted = record(&mut state.elects, sender, value)?;
+                if inserted {
+                    if let Some(u) = undo {
+                        u.ops.push(ValueRunUndoOp::ElectInsert(round, sender));
+                    }
+                }
+                Ok((round, inserted))
             }
             ValueFinish { round, value } => {
-                let state = self.rounds.entry(round).or_default();
-                Ok((round, record(&mut state.finishes, sender, value)?))
+                let state = self.round_mut(round, undo.as_deref_mut());
+                let inserted = record(&mut state.finishes, sender, value)?;
+                if inserted {
+                    if let Some(u) = undo {
+                        u.ops.push(ValueRunUndoOp::FinishInsert {
+                            round,
+                            sender,
+                            value,
+                        });
+                    }
+                }
+                Ok((round, inserted))
             }
             ValueCont { round, values } => {
                 Value::check_cont(&self.view.chain, &values)?;
-                let state = self.rounds.entry(round).or_default();
-                Ok((round, state.count_cont(self.view.owner, sender, values)?))
+                let me = self.view.owner;
+                let state = self.round_mut(round, undo.as_deref_mut());
+                Ok((round, state.count_cont(me, round, sender, values, undo)?))
             }
             _ => Err(Error::UnsupportedType(body.type_code())),
         }
@@ -598,6 +928,15 @@ impl ValueRun {
 
     /// The caller authenticates the sender. The engine below does so for wire frames.
     pub fn receive(&mut self, sender: ValidatorId, body: MessageBody) -> Result<Transition, Error> {
+        self.receive_undo(sender, body, None)
+    }
+
+    fn receive_undo(
+        &mut self,
+        sender: ValidatorId,
+        body: MessageBody,
+        mut undo: Option<&mut ValueRunUndo>,
+    ) -> Result<Transition, Error> {
         let mut step = Transition::default();
         if sender == self.view.owner
             || !self.view.trusts(sender)
@@ -610,7 +949,7 @@ impl ValueRun {
                 ValueInit { value, .. } => Some(value),
                 _ => None,
             };
-            let round = match self.record_value(sender, body) {
+            let round = match self.record_value(sender, body, undo.as_deref_mut()) {
                 Ok((round, true)) => round,
                 Ok((_, false)) | Err(Error::InconsistentLog) => return Ok(step),
                 Err(e) => return Err(e),
@@ -620,25 +959,33 @@ impl ValueRun {
                 if self
                     .view
                     .has_weak_support(&self.rounds[&round].inits[&value])
-                    && self.init(round, value, &mut step)
+                    && self.init(round, value, &mut step, undo.as_deref_mut())
                 {
-                    self.join(round, value, &mut step)?;
+                    self.join(round, value, &mut step, undo)?;
                 }
                 return Ok(step);
             }
             round
         } else {
             let (round, message) = BinaryMessage::from_body(&body)?;
-            let question = self.question_mut(round);
+            let question = self.question_mut(round, undo.as_deref_mut());
             let closed = question.output().is_some();
-            step.binary(round, question.receive(sender, message)?);
+            let (qstep, qundo) = if undo.is_some() {
+                question.receive_undo(sender, message)?
+            } else {
+                (question.receive(sender, message)?, None)
+            };
+            if let (Some(u), Some(qu)) = (undo.as_deref_mut(), qundo) {
+                u.ops.push(ValueRunUndoOp::QuestionUndo(round, qu));
+            }
+            step.binary(round, qstep);
             if closed {
                 return Ok(step);
             }
             round
         };
         if step.changed && self.result.is_none() {
-            self.evaluate(round, &mut step)?;
+            self.evaluate(round, &mut step, undo)?;
         }
         Ok(step)
     }
@@ -649,6 +996,16 @@ impl ValueRun {
         binary_round: u32,
         coin: bool,
     ) -> Result<Transition, Error> {
+        self.supply_binary_coin_undo(round, binary_round, coin, None)
+    }
+
+    fn supply_binary_coin_undo(
+        &mut self,
+        round: u32,
+        binary_round: u32,
+        coin: bool,
+        mut undo: Option<&mut ValueRunUndo>,
+    ) -> Result<Transition, Error> {
         if self.result.is_some() {
             return Err(Error::UnexpectedCoin);
         }
@@ -657,14 +1014,32 @@ impl ValueRun {
             .get_mut(&round)
             .ok_or(Error::UnexpectedCoin)?;
         let mut step = Transition::default();
-        step.binary(round, q.supply_coin(binary_round, coin)?);
-        self.evaluate(round, &mut step)?;
+        let (qstep, qundo) = if undo.is_some() {
+            let (s, qu) = q.supply_coin_undo(binary_round, coin)?;
+            (s, Some(qu))
+        } else {
+            (q.supply_coin(binary_round, coin)?, None)
+        };
+        if let (Some(u), Some(qu)) = (undo.as_deref_mut(), qundo) {
+            u.ops.push(ValueRunUndoOp::QuestionUndo(round, qu));
+        }
+        step.binary(round, qstep);
+        self.evaluate(round, &mut step, undo)?;
         Ok(step)
     }
 
     /// Only the live coin chooses an estimate. Later confirmations can
     /// trigger step 6 but never change that choice.
     pub fn supply_value_coin(&mut self, round: u32, coin: [u8; 48]) -> Result<Transition, Error> {
+        self.supply_value_coin_undo(round, coin, None)
+    }
+
+    fn supply_value_coin_undo(
+        &mut self,
+        round: u32,
+        coin: [u8; 48],
+        mut undo: Option<&mut ValueRunUndo>,
+    ) -> Result<Transition, Error> {
         if self.result.is_some() {
             return Err(Error::UnexpectedCoin);
         }
@@ -679,14 +1054,19 @@ impl ValueRun {
             .min_by_key(|v| v.rank(&coin))
             .ok_or(Error::UnexpectedCoin)?;
         let d = ValueCoinDecision { round, coin, est };
-        self.rounds.entry(round).or_default().decision = Some(d);
+        let rstate = self.round_mut(round, undo.as_deref_mut());
+        let prev_decision = rstate.decision.replace(d);
+        if let Some(u) = undo.as_deref_mut() {
+            u.ops
+                .push(ValueRunUndoOp::DecisionPrev(round, prev_decision));
+        }
         let mut step = Transition {
             changed: true,
             value_decision: Some(d),
             ..Transition::default()
         };
-        if self.init(next, est, &mut step) {
-            self.join(next, est, &mut step)?;
+        if self.init(next, est, &mut step, undo.as_deref_mut()) {
+            self.join(next, est, &mut step, undo)?;
         }
         Ok(step)
     }
@@ -762,10 +1142,10 @@ impl ValueRun {
         {
             return Ok(());
         }
-        self.evaluate(round, step)?;
+        self.evaluate(round, step, None)?;
         if self.result.is_none() {
             if let Some(&d) = self.decision(round) {
-                self.init(round + 1, d.est, step);
+                self.init(round + 1, d.est, step, None);
                 let lower: Vec<_> = self.rounds[&round]
                     .values
                     .iter()
@@ -773,7 +1153,7 @@ impl ValueRun {
                     .filter(|&value| d.passes_on(value))
                     .collect();
                 for value in lower {
-                    self.init(round + 1, value, step);
+                    self.init(round + 1, value, step, None);
                 }
             }
         }
@@ -842,7 +1222,7 @@ impl Recovery {
             return Err(Error::InconsistentLog);
         }
         if matches!(body.type_code(), 6..=9) {
-            return Ok(self.run.record_value(sender, body)?.1);
+            return Ok(self.run.record_value(sender, body, None)?.1);
         }
         let (round, vote) = BinaryMessage::from_body(&body)?;
         Ok(self
@@ -921,6 +1301,7 @@ impl Recovery {
                 deciding,
                 value,
                 &mut step,
+                None,
             );
         }
         for (&round, state) in &run.rounds {
@@ -1141,37 +1522,64 @@ impl<'a> ValueEngine<'a> {
         })
     }
 
-    // Stage the run until every send is signed and verified. A failed send
-    // cannot consume an input, a peer vote or either kind of coin.
-    fn apply(
+    // Mutate the run in place with an exact undo log until every send is signed
+    // and verified. A failed send rolls back completely without copying the run.
+    fn apply_undo(
         &mut self,
         slot: u64,
         received: Option<&[u8]>,
         valid: Option<Value>,
-        change: impl FnOnce(&mut ValueRun) -> Result<Transition, Error>,
-    ) -> Result<Vec<Outbound>, Error> {
+        change: impl FnOnce(&mut ValueRun, &mut ValueRunUndo) -> Result<Transition, Error>,
+    ) -> Result<(Vec<Outbound>, Option<ValueEngineUndo>), Error> {
         if slot == 0 {
             return Err(Error::WrongSlot);
         }
-        let existing = self.runs.get(&slot);
-        let mut run = if let Some(run) = existing {
+        let run_created = !self.runs.contains_key(&slot);
+        if run_created {
+            self.runs.insert(slot, ValueRun::new(self.view.clone()));
+        } else {
             #[cfg(test)]
             {
                 self.staged_clones += 1;
             }
-            run.clone()
-        } else {
-            ValueRun::new(self.view.clone())
-        };
-        let step = change(&mut run)?;
-        if !step.changed {
-            return Ok(Vec::new());
         }
-        let out = step
+        let run = self.runs.get_mut(&slot).unwrap();
+        let mut run_undo = ValueRunUndo::new(run);
+        let step = match change(run, &mut run_undo) {
+            Ok(step) if step.changed => step,
+            Ok(_) => {
+                run_undo.rollback(run);
+                if run_created {
+                    self.runs.remove(&slot);
+                }
+                return Ok((Vec::new(), None));
+            }
+            Err(err) => {
+                run_undo.rollback(run);
+                if run_created {
+                    self.runs.remove(&slot);
+                }
+                return Err(err);
+            }
+        };
+        let out = match step
             .sent
             .into_iter()
             .map(|body| self.sign(slot, body))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(out) => out,
+            Err(err) => {
+                run_undo.rollback(self.runs.get_mut(&slot).unwrap());
+                if run_created {
+                    self.runs.remove(&slot);
+                }
+                return Err(err);
+            }
+        };
+        let stored_messages_len = self.stored_messages.len();
+        let binary_coins_len = self.stored_binary_coins.len();
+        let value_coins_len = self.stored_value_coins.len();
         if let Some(frame) = received {
             self.stored_messages.push(frame.to_vec());
         }
@@ -1181,19 +1589,38 @@ impl<'a> ValueEngine<'a> {
         if let Some(d) = step.value_decision {
             self.stored_value_coins.push((slot, d));
         }
-        if let Some(value) = valid {
-            self.stored_valid_values
+        let added_valid = valid.and_then(|value| {
+            let created_set = !self.stored_valid_values.contains_key(&slot);
+            let inserted = self
+                .stored_valid_values
                 .entry(slot)
                 .or_default()
                 .insert(value);
-        }
+            inserted.then_some((slot, value, created_set))
+        });
         self.stored_messages
             .extend(out.iter().map(|o| o.frame.clone()));
-        self.runs.insert(slot, run);
-        Ok(out)
+        let undo = ValueEngineUndo {
+            slot,
+            run_created,
+            run_undo,
+            added_valid,
+            binary_coins_len,
+            value_coins_len,
+            stored_messages_len,
+        };
+        Ok((out, Some(undo)))
     }
 
     pub fn add_valid_value(&mut self, slot: u64, value: Value) -> Result<Vec<Outbound>, Error> {
+        Ok(self.add_valid_value_undo(slot, value)?.0)
+    }
+
+    pub(super) fn add_valid_value_undo(
+        &mut self,
+        slot: u64,
+        value: Value,
+    ) -> Result<(Vec<Outbound>, Option<ValueEngineUndo>), Error> {
         if slot == 0 {
             return Err(Error::WrongSlot);
         }
@@ -1202,9 +1629,11 @@ impl<'a> ValueEngine<'a> {
             .get(&slot)
             .is_some_and(|run| run.result().is_some() || run.valid_values().contains(&value))
         {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        self.apply(slot, None, Some(value), |run| run.add_valid_value(value))
+        self.apply_undo(slot, None, Some(value), |run, u| {
+            run.add_valid_value_undo(value, Some(u))
+        })
     }
 
     pub fn supply_binary_coin(
@@ -1214,6 +1643,18 @@ impl<'a> ValueEngine<'a> {
         binary_round: u32,
         coin: bool,
     ) -> Result<Vec<Outbound>, Error> {
+        Ok(self
+            .supply_binary_coin_undo(slot, cob10_round, binary_round, coin)?
+            .0)
+    }
+
+    pub(super) fn supply_binary_coin_undo(
+        &mut self,
+        slot: u64,
+        cob10_round: u32,
+        binary_round: u32,
+        coin: bool,
+    ) -> Result<(Vec<Outbound>, Option<ValueEngineUndo>), Error> {
         if slot == 0 {
             return Err(Error::WrongSlot);
         }
@@ -1224,8 +1665,8 @@ impl<'a> ValueEngine<'a> {
         {
             return Err(Error::UnexpectedCoin);
         }
-        self.apply(slot, None, None, |run| {
-            run.supply_binary_coin(cob10_round, binary_round, coin)
+        self.apply_undo(slot, None, None, |run, u| {
+            run.supply_binary_coin_undo(cob10_round, binary_round, coin, Some(u))
         })
     }
 
@@ -1235,6 +1676,15 @@ impl<'a> ValueEngine<'a> {
         round: u32,
         coin: [u8; 48],
     ) -> Result<Vec<Outbound>, Error> {
+        Ok(self.supply_value_coin_undo(slot, round, coin)?.0)
+    }
+
+    pub(super) fn supply_value_coin_undo(
+        &mut self,
+        slot: u64,
+        round: u32,
+        coin: [u8; 48],
+    ) -> Result<(Vec<Outbound>, Option<ValueEngineUndo>), Error> {
         if slot == 0 {
             return Err(Error::WrongSlot);
         }
@@ -1245,7 +1695,9 @@ impl<'a> ValueEngine<'a> {
         {
             return Err(Error::UnexpectedCoin);
         }
-        self.apply(slot, None, None, |run| run.supply_value_coin(round, coin))
+        self.apply_undo(slot, None, None, |run, u| {
+            run.supply_value_coin_undo(round, coin, Some(u))
+        })
     }
 
     fn verify(&self, parsed: ParsedFrame<'_>) -> Result<Message, Error> {
@@ -1269,22 +1721,22 @@ impl<'a> ValueEngine<'a> {
             return Ok(Vec::new());
         }
         let msg = self.verify(parsed)?;
-        self.authenticated(msg, frame)
+        Ok(self.authenticated_undo(msg, frame)?.0)
     }
 
-    pub(super) fn authenticated(
+    pub(super) fn authenticated_undo(
         &mut self,
         msg: Message,
         frame: &[u8],
-    ) -> Result<Vec<Outbound>, Error> {
+    ) -> Result<(Vec<Outbound>, Option<ValueEngineUndo>), Error> {
         let sender = msg.sender;
         if let Some(run) = self.runs.get(&msg.slot) {
             if run.would_ignore(sender, &msg.body)? {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             }
         }
-        self.apply(msg.slot, Some(frame), None, |run| {
-            run.receive(sender, msg.body)
+        self.apply_undo(msg.slot, Some(frame), None, |run, u| {
+            run.receive_undo(sender, msg.body, Some(u))
         })
     }
 }

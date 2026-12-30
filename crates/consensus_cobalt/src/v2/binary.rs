@@ -217,6 +217,53 @@ impl Round {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct BinaryRunUndo {
+    input: Option<bool>,
+    current: Option<u32>,
+    output: Option<bool>,
+    decisions_len: usize,
+    finishes: Vec<(ValidatorId, Option<bool>)>,
+    rounds: Vec<(u32, Option<Round>)>,
+}
+
+impl BinaryRunUndo {
+    pub(super) fn prev_current(&self) -> Option<u32> {
+        self.current
+    }
+
+    pub(super) fn prev_output(&self) -> Option<bool> {
+        self.output
+    }
+
+    pub(super) fn rollback(self, run: &mut BinaryRun) {
+        run.input = self.input;
+        run.current = self.current;
+        run.output = self.output;
+        run.decisions.truncate(self.decisions_len);
+        for (id, prev) in self.finishes.into_iter().rev() {
+            match prev {
+                Some(bit) => {
+                    run.finishes.insert(id, bit);
+                }
+                None => {
+                    run.finishes.remove(&id);
+                }
+            }
+        }
+        for (r, prev) in self.rounds.into_iter().rev() {
+            match prev {
+                Some(round) => {
+                    run.rounds.insert(r, round);
+                }
+                None => {
+                    run.rounds.remove(&r);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryRun {
     view: Arc<TrustView>,
@@ -435,6 +482,40 @@ impl BinaryRun {
         Ok(step)
     }
 
+    pub(super) fn input_undo(
+        &mut self,
+        bit: bool,
+    ) -> Result<(Transition, Option<BinaryRunUndo>), Error> {
+        if let Some(old) = self.input {
+            return if old == bit {
+                Ok((Transition::default(), None))
+            } else {
+                Err(Error::ConflictingInput)
+            };
+        }
+        if self.output.is_some() {
+            return Ok((Transition::default(), None));
+        }
+        let undo = BinaryRunUndo {
+            input: self.input,
+            current: self.current,
+            output: self.output,
+            decisions_len: self.decisions.len(),
+            finishes: Vec::new(),
+            rounds: vec![(0, self.rounds.get(&0).cloned())],
+        };
+        match self.input(bit) {
+            Ok(step) => {
+                let undo = step.changed.then_some(undo);
+                Ok((step, undo))
+            }
+            Err(err) => {
+                undo.rollback(self);
+                Err(err)
+            }
+        }
+    }
+
     // Steps 1 and 7, COB-6 (3). No future delivery can trigger a rule
     // until the initial estimate for that round has been sent.
     fn enter(&mut self, round: u32, est: bool, sent: &mut Vec<BinaryMessage>) {
@@ -491,6 +572,57 @@ impl BinaryRun {
         Ok(step)
     }
 
+    pub(super) fn receive_undo(
+        &mut self,
+        sender: ValidatorId,
+        msg: BinaryMessage,
+    ) -> Result<(Transition, Option<BinaryRunUndo>), Error> {
+        if sender == self.view.owner || !self.view.trusts(sender) || self.would_ignore(sender, msg)
+        {
+            return Ok((Transition::default(), None));
+        }
+        let undo = match msg {
+            Finish { .. } => {
+                let mut finishes = vec![(sender, self.finishes.get(&sender).copied())];
+                let me = self.view.owner;
+                if me != sender {
+                    finishes.push((me, self.finishes.get(&me).copied()));
+                }
+                BinaryRunUndo {
+                    input: self.input,
+                    current: self.current,
+                    output: self.output,
+                    decisions_len: self.decisions.len(),
+                    finishes,
+                    rounds: Vec::new(),
+                }
+            }
+            Init { round, .. } | Aux { round, .. } | Conf { round, .. } => {
+                if round == u32::MAX {
+                    return Err(Error::InvalidRound);
+                }
+                BinaryRunUndo {
+                    input: self.input,
+                    current: self.current,
+                    output: self.output,
+                    decisions_len: self.decisions.len(),
+                    finishes: Vec::new(),
+                    rounds: vec![(round, self.rounds.get(&round).cloned())],
+                }
+            }
+        };
+        match self.receive(sender, msg) {
+            Ok(step) => {
+                let undo = step.changed.then_some(undo);
+                Ok((step, undo))
+            }
+            Err(err) => {
+                undo.rollback(self);
+                Err(err)
+            }
+        }
+    }
+
     // Binary.rule finish and output, including a proof with no local input.
     fn evaluate_finish(&mut self, bit: bool, from_coin: bool, sent: &mut Vec<BinaryMessage>) {
         let mut support = senders(&self.finishes, |b| b == bit);
@@ -514,6 +646,36 @@ impl BinaryRun {
         let values = self.values(round).ok_or(Error::UnexpectedCoin)?;
         let est = values.single_bit().unwrap_or(coin);
         self.advance(CoinDecision { round, coin, est }, values)
+    }
+
+    pub(super) fn supply_coin_undo(
+        &mut self,
+        round: u32,
+        coin: bool,
+    ) -> Result<(Transition, BinaryRunUndo), Error> {
+        if self.awaiting_coin() != Some(round) {
+            return Err(Error::UnexpectedCoin);
+        }
+        let me = self.view.owner;
+        let rounds = round
+            .checked_add(1)
+            .map(|r| vec![(r, self.rounds.get(&r).cloned())])
+            .unwrap_or_default();
+        let undo = BinaryRunUndo {
+            input: self.input,
+            current: self.current,
+            output: self.output,
+            decisions_len: self.decisions.len(),
+            finishes: vec![(me, self.finishes.get(&me).copied())],
+            rounds,
+        };
+        match self.supply_coin(round, coin) {
+            Ok(step) => Ok((step, undo)),
+            Err(err) => {
+                undo.rollback(self);
+                Err(err)
+            }
+        }
     }
 
     fn advance(&mut self, d: CoinDecision, values: BitSet) -> Result<Transition, Error> {
@@ -735,7 +897,7 @@ impl<'a> BinaryEngine<'a> {
         if key.slot == 0 {
             return Err(Error::WrongSlot);
         }
-        self.apply(key, None, |run| run.input(bit))
+        self.apply(key, None, |run| run.input_undo(bit))
     }
 
     pub fn supply_coin(
@@ -744,7 +906,10 @@ impl<'a> BinaryEngine<'a> {
         round: u32,
         coin: bool,
     ) -> Result<Vec<Outbound>, Error> {
-        self.apply(key, None, |run| run.supply_coin(round, coin))
+        self.apply(key, None, |run| {
+            let (step, undo) = run.supply_coin_undo(round, coin)?;
+            Ok((step, Some(undo)))
+        })
     }
 
     fn sign(&self, key: BinaryRunKey, msg: BinaryMessage) -> Result<Outbound, Error> {
@@ -760,40 +925,61 @@ impl<'a> BinaryEngine<'a> {
         })
     }
 
-    // Stage the transition until all sends have been signed and verified.
-    // A signing failure cannot consume a vote or leave a partial coin write.
+    // Mutate the run in place with a round-local undo log until all sends have
+    // been signed and verified. A signing failure rolls back without cloning.
     fn apply(
         &mut self,
         key: BinaryRunKey,
         received: Option<&[u8]>,
-        change: impl FnOnce(&mut BinaryRun) -> Result<Transition, Error>,
+        change: impl FnOnce(&mut BinaryRun) -> Result<(Transition, Option<BinaryRunUndo>), Error>,
     ) -> Result<Vec<Outbound>, Error> {
-        let mut run = self
-            .runs
-            .get(&key)
-            .cloned()
-            .unwrap_or_else(|| BinaryRun::new(self.view.clone()));
-        let step = change(&mut run)?;
-        if !step.changed {
-            return Ok(Vec::new());
+        let created = !self.runs.contains_key(&key);
+        if created {
+            self.runs.insert(key, BinaryRun::new(self.view.clone()));
         }
-        let out = step
+        let (step, undo) = match change(self.runs.get_mut(&key).unwrap()) {
+            Ok((step, undo)) if step.changed => (step, undo),
+            Ok(_) => {
+                if created {
+                    self.runs.remove(&key);
+                }
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                if created {
+                    self.runs.remove(&key);
+                }
+                return Err(err);
+            }
+        };
+        let out = match step
             .sent
             .into_iter()
             .map(|msg| self.sign(key, msg))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(undo) = undo {
+                    undo.rollback(self.runs.get_mut(&key).unwrap());
+                }
+                if created {
+                    self.runs.remove(&key);
+                }
+                return Err(err);
+            }
+        };
         if let Some(frame) = received {
             self.stored_messages.push(frame.to_vec());
         }
         if let Some(d) = step.decision {
             self.stored_coins.push((key, d));
         }
-        if let Some(bit) = run.input {
+        if let Some(bit) = self.runs[&key].input {
             self.stored_inputs.insert(key, bit);
         }
         self.stored_messages
             .extend(out.iter().map(|o| o.frame.clone()));
-        self.runs.insert(key, run);
         Ok(out)
     }
 
@@ -821,7 +1007,7 @@ impl<'a> BinaryEngine<'a> {
             return Ok(Vec::new());
         }
         let (key, vote) = self.verify(parsed)?;
-        self.apply(key, Some(frame), |run| run.receive(sender, vote))
+        self.apply(key, Some(frame), |run| run.receive_undo(sender, vote))
     }
 }
 

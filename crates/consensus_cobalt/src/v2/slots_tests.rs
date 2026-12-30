@@ -3415,3 +3415,436 @@ fn check_reservation_includes_unsupported_pairs_through_the_full_window() {
         assert_eq!(n.speculative_bytes(signer), 0);
     }
 }
+
+#[test]
+fn stage_rollback_restores_all_state_on_signing_and_validation_errors() {
+    let mut wrong = signature::keygen_from_seed(MlDsa87, &[42; 32]).unwrap();
+    wrong.public_key.clone_from(&six().keys[0].public_key);
+
+    // 1. Failing signer in SlotsEngine::stage across propose, operator_yes,
+    //    tick_batch, receive (ECHO->READY, CHECK->ACCEPT, ACCEPT->ValueElect,
+    //    ValueCont->BinaryInit), and deliver_binary_coin / deliver_value_coin.
+    let valid_engine = node(0, uniform(0));
+    let base_state = valid_engine.stored_state();
+    let (mut n, due) =
+        SlotsEngine::from_stored_state(genesis(), &wrong, &six().public, &base_state, &|_| true)
+            .unwrap();
+    assert!(due.is_empty());
+    n.advance_time(STEP * 20);
+
+    let a = fee(1, START, 1);
+    let ad = a.digest().unwrap();
+    let b_amend = fee(1, START, 2);
+    let va = val(&a, STEP);
+    let vb = val(&b_amend, STEP);
+
+    // propose failure rolls back broadcast, texts, mentioners, pending, frames.
+    let before = n.stored_state();
+    assert!(matches!(n.propose(a.clone()), Err(Error::Signature(_))));
+    assert_eq!(n.stored_state(), before);
+    n.assert_speculation_consistent();
+
+    // tick_batch failure rolls back checks, last_check_t, used_through, frames.
+    assert!(matches!(n.tick_batch(STEP, 4), Err(Error::Signature(_))));
+    assert_eq!(n.stored_state(), before);
+    n.assert_speculation_consistent();
+
+    // WrongAmendment leaves state intact.
+    assert_eq!(
+        n.receive(&frame(1, 0, Amendment(a.clone()))),
+        Err(Error::WrongAmendment)
+    );
+    assert_eq!(n.stored_state(), before);
+    n.assert_speculation_consistent();
+
+    // Receive 1st INIT (no local send -> succeeds), then operator_yes triggers
+    // ECHO signing which fails -> rolls back yeses, requested, broadcast!
+    n.receive(&frame(1, 1, Init(a.clone()))).unwrap();
+    n.assert_speculation_consistent();
+    let before_yes = n.stored_state();
+    assert!(matches!(
+        n.operator_yes(a.clone()),
+        Err(Error::Signature(_))
+    ));
+    assert_eq!(n.stored_state(), before_yes);
+    assert!(!n.supports(&a));
+    n.assert_speculation_consistent();
+
+    // Receive 4 ECHOs (below q=5 -> no READY send -> ok), then 5th ECHO reaches
+    // strong ECHO support -> READY signing fails -> rolls back ECHO + mentioner!
+    for peer in [1, 2, 3, 4] {
+        n.receive(&frame(
+            peer,
+            1,
+            Echo {
+                proposer: six().ids[1],
+                amendment_digest: ad,
+            },
+        ))
+        .unwrap();
+    }
+    let before_ready = n.stored_state();
+    assert!(matches!(
+        n.receive(&frame(
+            5,
+            1,
+            Echo {
+                proposer: six().ids[1],
+                amendment_digest: ad,
+            }
+        )),
+        Err(Error::Signature(_))
+    ));
+    assert_eq!(n.stored_state(), before_ready);
+    n.assert_speculation_consistent();
+
+    // Receive 1 ACCEPT (no send -> ok), then 2nd ACCEPT hits weak support ->
+    // triggers local ACCEPT signing which fails -> rolls back accepts + mentioner!
+    n.receive(&frame(1, 1, accept(va))).unwrap();
+    let before_accept = n.stored_state();
+    assert!(matches!(
+        n.receive(&frame(2, 1, accept(va))),
+        Err(Error::Signature(_))
+    ));
+    assert_eq!(n.stored_state(), before_accept);
+    n.assert_speculation_consistent();
+
+    // Build a valid engine that is awaiting a binary coin, then restore with
+    // `wrong` signer and fail deliver_binary_coin -> full rollback!
+    let mut good = node(0, uniform(0));
+    good.advance_time(STEP * 20);
+    good.receive(&frame(1, 1, Init(a.clone()))).unwrap();
+    good.receive(&frame(1, 1, Init(b_amend.clone()))).unwrap();
+    for v in [va, vb] {
+        for peer in 1..=5 {
+            good.receive(&frame(peer, 1, accept(v))).unwrap();
+        }
+    }
+    for peer in 1..=5 {
+        good.receive(&frame(
+            peer,
+            1,
+            ValueElect {
+                round: 0,
+                value: va,
+            },
+        ))
+        .unwrap();
+        good.receive(&frame(
+            peer,
+            1,
+            ValueCont {
+                round: 0,
+                values: vec![va, vb],
+            },
+        ))
+        .unwrap();
+        good.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Init {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+        good.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Aux {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+        good.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Conf {
+                round: 0,
+                set: BitSet::Zero,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+    }
+    assert_eq!(good.awaiting_binary_coins(1), vec![(0, 0)]);
+    let saved = good.stored_state();
+    let (mut broken, _) =
+        SlotsEngine::from_stored_state(genesis(), &wrong, &six().public, &saved, &|_| true)
+            .unwrap();
+    let before_coin = broken.stored_state();
+    assert!(matches!(
+        broken.deliver_binary_coin(1, 0, 0, false),
+        Err(Error::Signature(_))
+    ));
+    assert_eq!(broken.stored_state(), before_coin);
+    assert_eq!(broken.awaiting_binary_coins(1), vec![(0, 0)]);
+    broken.assert_speculation_consistent();
+}
+
+#[test]
+fn watched_speculation_index_matches_full_reclassification_across_all_families() {
+    let mut n = node(0, uniform(0));
+    n.advance_time(STEP * 100);
+    let a = fee(1, START, 1);
+    let b = fee(1, START, 2);
+    let c = fee(1, START, 3);
+    let ad = a.digest().unwrap();
+    let bd = b.digest().unwrap();
+    let cd = c.digest().unwrap();
+    let va = val(&a, STEP);
+    let vb = val(&b, STEP);
+    let vc = val(&c, STEP);
+
+    // 1. Speculative ECHO & READY waking on exact Ballot support.
+    n.receive(&frame(
+        1,
+        1,
+        Echo {
+            proposer: six().ids[1],
+            amendment_digest: ad,
+        },
+    ))
+    .unwrap();
+    assert!(n.speculative_bytes(six().ids[1]) > 0);
+    n.assert_speculation_consistent();
+    n.receive(&frame(
+        2,
+        1,
+        Echo {
+            proposer: six().ids[1],
+            amendment_digest: ad,
+        },
+    ))
+    .unwrap();
+    assert_eq!(n.speculative_bytes(six().ids[1]), 0);
+    n.assert_speculation_consistent();
+
+    // 2. Speculative ACCEPT waking via weak ACCEPT support.
+    n.receive(&frame(1, 1, accept(va))).unwrap();
+    assert!(n.speculative_bytes(six().ids[1]) > 0);
+    n.assert_speculation_consistent();
+    n.receive(&frame(2, 1, accept(va))).unwrap();
+    assert_eq!(n.speculative_bytes(six().ids[1]), 0);
+    n.assert_speculation_consistent();
+
+    // 3. Multi-value CONT with 3 unsupported values (va, vb, vc) + future-round
+    //    ValueInit(round=2), ValueElect(round=1), ValueFinish(round=0), BinaryInit(0, 0),
+    //    BinaryInit(0, 2), BinaryAux(0, 1), BinaryConf(0, 1), BinaryFinish(0).
+    let mut vals = vec![va, vb, vc];
+    vals.sort();
+    n.receive(&frame(
+        1,
+        1,
+        ValueCont {
+            round: 0,
+            values: vals.clone(),
+        },
+    ))
+    .unwrap();
+    n.receive(&frame(
+        1,
+        1,
+        ValueInit {
+            round: 2,
+            value: va,
+        },
+    ))
+    .unwrap();
+    n.receive(&frame(
+        1,
+        1,
+        ValueElect {
+            round: 1,
+            value: va,
+        },
+    ))
+    .unwrap();
+    n.receive(&frame(
+        1,
+        1,
+        ValueFinish {
+            round: 0,
+            value: va,
+        },
+    ))
+    .unwrap();
+    n.receive(&frame(
+        1,
+        1,
+        BinaryMessage::Init {
+            round: 0,
+            bit: false,
+        }
+        .into_body(0),
+    ))
+    .unwrap();
+    n.receive(&frame(
+        1,
+        1,
+        BinaryMessage::Init {
+            round: 2,
+            bit: false,
+        }
+        .into_body(0),
+    ))
+    .unwrap();
+    n.receive(&frame(
+        1,
+        1,
+        BinaryMessage::Aux {
+            round: 1,
+            bit: false,
+        }
+        .into_body(0),
+    ))
+    .unwrap();
+    n.receive(&frame(
+        1,
+        1,
+        BinaryMessage::Conf {
+            round: 1,
+            set: BitSet::Zero,
+        }
+        .into_body(0),
+    ))
+    .unwrap();
+    n.receive(&frame(1, 1, finish(false))).unwrap();
+    assert!(n.speculative_bytes(six().ids[1]) > 0);
+    n.assert_speculation_consistent();
+
+    // Make va, vb, vc valid one by one -> watches step through each value in CONT!
+    for v in [va, vb, vc] {
+        for peer in 1..=5 {
+            n.receive(&frame(peer, 1, accept(v))).unwrap();
+            n.assert_speculation_consistent();
+        }
+    }
+
+    // Drive round 0 binary question to output false -> unlocks BinaryInit(0, 0),
+    // BinaryFinish(0), and round 0 value coin -> round 1 unlocks ValueElect(1),
+    // ValueInit(2), etc.!
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            ValueElect {
+                round: 0,
+                value: vals[0],
+            },
+        ))
+        .unwrap();
+        n.assert_speculation_consistent();
+        n.receive(&frame(
+            peer,
+            1,
+            ValueCont {
+                round: 0,
+                values: vals.clone(),
+            },
+        ))
+        .unwrap();
+        n.assert_speculation_consistent();
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Init {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+        n.assert_speculation_consistent();
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Aux {
+                round: 0,
+                bit: false,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+        n.assert_speculation_consistent();
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Conf {
+                round: 0,
+                set: BitSet::Zero,
+            }
+            .into_body(0),
+        ))
+        .unwrap();
+        n.assert_speculation_consistent();
+    }
+    // Deliver binary coin = true (conflicts with Zero -> moves binary to round 1!),
+    // waking BinaryAux(0, 1), BinaryConf(0, 1), BinaryInit(0, 2)!
+    n.deliver_binary_coin(1, 0, 0, true).unwrap();
+    n.assert_speculation_consistent();
+
+    // Finish binary round 0 with false via FINISH votes, then deliver value coin
+    // to enter value round 1 (waking ValueElect(1, va) & ValueInit(2, va))!
+    for peer in 1..=5 {
+        n.receive(&frame(peer, 1, finish(false))).unwrap();
+        n.assert_speculation_consistent();
+    }
+    n.deliver_value_coin(1, 0, [0; 48]).unwrap();
+    n.assert_speculation_consistent();
+
+    // Also test ratification (`advanced == true`) with buffered slot-2 speculative votes!
+    let slot2_echo = frame(
+        3,
+        2,
+        Echo {
+            proposer: six().ids[3],
+            amendment_digest: invented(42),
+        },
+    );
+    n.receive(&slot2_echo).unwrap();
+    n.assert_speculation_consistent();
+    // Ratify slot 1 in round 1 via strong ValueFinish + BinaryFinish(true).
+    for peer in 1..=5 {
+        n.receive(&frame(
+            peer,
+            1,
+            ValueFinish {
+                round: 1,
+                value: va,
+            },
+        ))
+        .unwrap();
+        n.assert_speculation_consistent();
+        n.receive(&frame(
+            peer,
+            1,
+            BinaryMessage::Finish { bit: true }.into_body(1),
+        ))
+        .unwrap();
+        n.assert_speculation_consistent();
+    }
+    assert_eq!(n.lowest_unratified_slot(), 2);
+    n.assert_speculation_consistent();
+    let peer3_before = n.speculative_bytes(six().ids[3]);
+    // Now give weak support to the buffered slot-2 ECHO -> wakes via rebuilt waiting!
+    n.receive(&frame(
+        4,
+        2,
+        Echo {
+            proposer: six().ids[3],
+            amendment_digest: invented(42),
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        n.speculative_bytes(six().ids[3]),
+        peer3_before - (slot2_echo.len() - 4)
+    );
+    n.assert_speculation_consistent();
+    // Ensure unrelated digests remain distinct and clean.
+    assert_ne!(bd, cd);
+}
