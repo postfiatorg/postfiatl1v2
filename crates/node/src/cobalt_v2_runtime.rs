@@ -3118,32 +3118,12 @@ mod tests {
         let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
         let (mut socket, request) = peer(&mut node, &remote);
         let old = node.store.load().unwrap();
-        for (domain, body) in [
-            (
-                chain.clone(),
-                MessageBody::Check {
-                    time: STEP,
-                    pairs: vec![],
-                },
-            ),
-            (
-                chain.clone(),
-                MessageBody::Amendment(Amendment {
-                    chain,
-                    slot: 1,
-                    previous: Digest([7; 48]),
-                    body: AmendmentBody::RuleSwitch {
-                        name: "unrequested".into(),
-                        enabled: true,
-                    },
-                }),
-            ),
-        ] {
+        let send = |socket: &mut CobaltV2Transport<'_>, body| {
             socket
                 .try_send(
                     request.addr,
                     &Message {
-                        chain: domain,
+                        chain: chain.clone(),
                         sender,
                         slot: 0,
                         body,
@@ -3152,9 +3132,34 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap();
-        }
+        };
         let end = Instant::now() + Duration::from_secs(3);
+        send(
+            &mut socket,
+            MessageBody::Check {
+                time: STEP,
+                pairs: vec![],
+            },
+        );
+        while node.traffic.malformed == 0 {
+            socket.poll().unwrap();
+            node.poll().unwrap();
+            assert!(Instant::now() < end);
+        }
+        assert_eq!(node.traffic.disconnects, 0);
         // The transport closes on a reply without a matching GET-AMENDMENT.
+        send(
+            &mut socket,
+            MessageBody::Amendment(Amendment {
+                chain: chain.clone(),
+                slot: 1,
+                previous: Digest([7; 48]),
+                body: AmendmentBody::RuleSwitch {
+                    name: "unrequested".into(),
+                    enabled: true,
+                },
+            }),
+        );
         while node.traffic.disconnects == 0 {
             socket.poll().unwrap();
             node.poll().unwrap();
