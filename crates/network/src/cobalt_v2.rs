@@ -16,7 +16,7 @@ use postfiat_crypto_provider::{SignatureKeyPair, ML_DSA_87_PUBLIC_KEY_BYTES};
 use requests::{Reply, Request, Requests};
 pub use requests::{SingleTarget, MAX_OPEN_SINGLES};
 use session::{FrameReader, Session, TAG_BYTES};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -27,6 +27,9 @@ pub const COBALT_V2_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const COBALT_V2_MAX_CONFIRM_FRAME_BYTES: usize = 1024 * 1024;
 const STRANGER_MEMORY: Duration = Duration::from_secs(60);
 const MAX_STRANGER_IPS: usize = 4096;
+// Per connection, for accounting only. Keep lookups independent of history size.
+const RECENT_LIVE_VOTES: usize = 4096;
+type VoteDigest = [u8; 16];
 const PREFIX: usize = 4;
 pub const COBALT_V2_MAX_WIRE_BYTES: usize = PREFIX + COBALT_V2_MAX_FRAME_BYTES + TAG_BYTES;
 
@@ -208,6 +211,7 @@ pub struct ReceivedFrame {
     /// Earlier deliveries in this poll can change the admission decision.
     /// Recheck them against the updated engine before charging Valid.
     pub deferred_charge: bool,
+    repeated_live: bool,
     pub checked: Option<Box<CheckedFrame>>,
     pub answered: Option<SingleTarget>,
     pub portion_complete: bool,
@@ -215,6 +219,14 @@ pub struct ReceivedFrame {
     pub next_request: Option<Message>,
     delivery: Arc<()>,
     connection: Arc<()>,
+}
+
+impl ReceivedFrame {
+    /// This connection already sent the same live vote payload. This
+    /// accounting hint never authorizes skipping signature verification.
+    pub fn repeated_live(&self) -> bool {
+        self.repeated_live
+    }
 }
 
 fn read_some(stream: &mut TcpStream, bytes: &mut [u8]) -> io::Result<usize> {
@@ -284,6 +296,8 @@ struct Peer {
     key: Arc<PublicKey>,
     connection: Arc<()>,
     charges: PeerChargeTracker,
+    live_votes: VecDeque<VoteDigest>,
+    live_vote_set: HashSet<VoteDigest>,
     requests: Requests,
     incoming: FrameReader,
     frame_started: Option<Instant>,
@@ -296,6 +310,25 @@ struct Peer {
 }
 
 impl Peer {
+    fn repeated_live_vote(&mut self, frame: &[u8]) -> bool {
+        // Re-signing a vote does not make it new. This history affects
+        // accounting only, never signature verification or delivery.
+        let payload = frame
+            .len()
+            .saturating_sub(postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES);
+        let digest = postfiat_crypto_provider::sha3_256_bytes(&frame[..payload]);
+        let short: VoteDigest = digest[..16].try_into().unwrap();
+        if !self.live_vote_set.insert(short) {
+            return true;
+        }
+        if self.live_votes.len() == RECENT_LIVE_VOTES {
+            self.live_vote_set
+                .remove(&self.live_votes.pop_front().unwrap());
+        }
+        self.live_votes.push_back(short);
+        false
+    }
+
     fn meter(
         &mut self,
         event: PeerCharge,
@@ -396,6 +429,7 @@ pub struct CobaltV2Transport<'a> {
     scratch: Box<[u8; QUANTUM]>,
     charge_drops: u64,
     stranger_charges: StrangerCharges,
+    identity_mismatches: Vec<(SocketAddr, ValidatorId)>,
 }
 
 impl<'a> CobaltV2Transport<'a> {
@@ -431,6 +465,7 @@ impl<'a> CobaltV2Transport<'a> {
             scratch: Box::new([0; QUANTUM]),
             charge_drops: 0,
             stranger_charges: BTreeMap::new(),
+            identity_mismatches: Vec::new(),
         })
     }
 
@@ -482,6 +517,22 @@ impl<'a> CobaltV2Transport<'a> {
         self.peers.get(&addr).map(|p| p.id)
     }
 
+    /// For cancellation only. A pending identity is not an authenticated peer.
+    pub fn connection_id(&self, addr: SocketAddr) -> Option<ValidatorId> {
+        self.peer_id(addr)
+            .or_else(|| {
+                self.pending
+                    .get(&addr)
+                    .and_then(|h| h.expected.or(h.remote_id))
+            })
+            .or_else(|| {
+                self.dials
+                    .get(&addr)
+                    .filter(|d| !d.cancelled)
+                    .and_then(|d| d.expected)
+            })
+    }
+
     pub fn open_portion_request(&self, addr: SocketAddr) -> Option<Message> {
         self.peers.get(&addr)?.requests.open_portion_request()
     }
@@ -526,11 +577,44 @@ impl<'a> CobaltV2Transport<'a> {
     }
 
     fn dial(&mut self, addr: SocketAddr, expected: Option<ValidatorId>) -> io::Result<SocketAddr> {
+        let local = self.local_addr()?;
+        if expected == Some(self.local.id)
+            || addr == local
+            || (local.ip().is_unspecified()
+                && addr.port() == local.port()
+                && addr.ip().is_loopback())
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // WouldBlock lets the runtime register a matching target for later.
+        // Never use that signal for a conflicting or unidentified occupant.
+        if self.peers.contains_key(&addr)
+            || self.pending.contains_key(&addr)
+            || self.dials.get(&addr).is_some_and(|d| !d.cancelled)
+        {
+            return Err(
+                if expected.is_some() && self.connection_id(addr) == expected {
+                    ErrorKind::WouldBlock
+                } else {
+                    ErrorKind::AddrInUse
+                }
+                .into(),
+            );
+        }
+        if let Some(id) = expected {
+            if self.peers.values().any(|p| p.id == id)
+                || self
+                    .dials
+                    .values()
+                    .any(|d| !d.cancelled && d.expected == Some(id))
+                || self.pending.values().any(|h| h.expected == Some(id))
+            {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+        }
         if self.dials.len() + self.pending.values().filter(|p| p.client).count()
             >= self.config.max_handshakes
             || self.dials.contains_key(&addr)
-            || self.pending.contains_key(&addr)
-            || self.peers.contains_key(&addr)
         {
             return Err(ErrorKind::WouldBlock.into());
         }
@@ -557,6 +641,23 @@ impl<'a> CobaltV2Transport<'a> {
         }
         self.pending.remove(&addr);
         self.remove_peer(addr, Instant::now());
+    }
+
+    /// Cancel all known paths for an identity, including handshakes which
+    /// have learned the remote key but have not received confirmation yet.
+    pub fn disconnect_id(&mut self, id: ValidatorId) {
+        for dial in self.dials.values_mut().filter(|d| d.expected == Some(id)) {
+            dial.cancelled = true;
+        }
+        self.pending
+            .retain(|_, h| h.expected != Some(id) && h.remote_id != Some(id));
+        if let Some((&addr, _)) = self.peers.iter().find(|(_, p)| p.id == id) {
+            self.remove_peer(addr, Instant::now());
+        }
+    }
+
+    pub fn is_member(&self, id: ValidatorId) -> bool {
+        self.view_members.contains(&id)
     }
 
     fn remove_peer(&mut self, addr: SocketAddr, now: Instant) {
@@ -610,7 +711,15 @@ impl<'a> CobaltV2Transport<'a> {
         Ok(())
     }
 
+    /// Pinned dials rejected for a different identity during the last poll.
+    pub fn take_identity_mismatches(
+        &mut self,
+    ) -> impl Iterator<Item = (SocketAddr, ValidatorId)> + '_ {
+        self.identity_mismatches.drain(..)
+    }
+
     fn authenticate(&mut self, now: Instant) {
+        self.identity_mismatches.clear();
         let finished: Vec<_> = self
             .dials
             .iter()
@@ -636,7 +745,14 @@ impl<'a> CobaltV2Transport<'a> {
             match h.advance(&self.local, &mut self.scratch, now) {
                 Ok(Some(peer)) => ready.push((addr, peer)),
                 Ok(None) => {}
-                Err(_) => return false,
+                Err(e) => {
+                    if e.kind() == ErrorKind::PermissionDenied {
+                        if let Some(expected) = h.expected {
+                            self.identity_mismatches.push((addr, expected));
+                        }
+                    }
+                    return false;
+                }
             }
             true
         });
@@ -660,14 +776,14 @@ impl<'a> CobaltV2Transport<'a> {
                 }
             }
             if let Some((&old_addr, old)) = self.peers.iter().find(|(_, p)| p.id == id) {
-                // COB-5 (1): only a confirmed handshake reaches here on the listener.
-                // If an inbound dial began before we received a frame on our outbound
-                // connection, treat it as simultaneous and keep the lower ID's dial;
-                // otherwise close the older connection.
-                let simultaneous = old.client != h.client
-                    && (h.start <= old.confirmed
-                        || (old.client && old.first_received.is_none_or(|t| h.start < t)));
-                if simultaneous && h.client != (self.local.id < id) {
+                // COB-5 (1): our outbound handshake has no protected
+                // confirmation yet. Only a confirmed inbound may replace.
+                if h.client {
+                    continue;
+                }
+                let simultaneous = old.client
+                    && (h.start <= old.confirmed || old.first_received.is_none_or(|t| h.start < t));
+                if simultaneous && self.local.id < id {
                     continue;
                 }
                 self.remove_peer(old_addr, now);
@@ -696,6 +812,8 @@ impl<'a> CobaltV2Transport<'a> {
                     member_answers: PeerChargeTracker::new(self.config.charges),
                     connection: Arc::new(()),
                     charges,
+                    live_votes: VecDeque::new(),
+                    live_vote_set: HashSet::new(),
                     requests: Requests::default(),
                     incoming: FrameReader::default(),
                     frame_started: None,
@@ -833,12 +951,11 @@ impl<'a> CobaltV2Transport<'a> {
             .get_mut(&received.addr)
             .filter(|p| Arc::ptr_eq(&p.connection, &received.connection))
             .ok_or(ErrorKind::NotConnected)?;
-        let code = requests::kind(&received.frame, &self.local.chain);
         let event = match event {
             PeerCharge::Valid if !received.deferred_charge => PeerCharge::Requested,
-            PeerCharge::Duplicate if received.requested || matches!(code, Some(15 | 16)) => {
-                PeerCharge::Requested
-            }
+            // The first live copy already paid Valid, even if another
+            // connection or a requested portion delivered it first.
+            PeerCharge::Duplicate if !received.repeated_live => PeerCharge::Requested,
             other => other,
         };
         let stranger = !self.view_members.contains(&peer.id);
@@ -892,7 +1009,6 @@ impl<'a> CobaltV2Transport<'a> {
         self.stranger_charges
             .retain(|_, (_, seen)| now.duration_since(*seen) < STRANGER_MEMORY);
         self.accept(now)?;
-        self.authenticate(now);
         let ms = now.duration_since(self.start).as_millis() as u64;
         let mut received = Vec::new();
         let mut disconnected = Vec::new();
@@ -978,10 +1094,9 @@ impl<'a> CobaltV2Transport<'a> {
                             Reply::Other => (None, false, None, None),
                         };
                         let member = self.view_members.contains(&p.id);
-                        if member
-                            && !requested
-                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13))
-                        {
+                        let live_vote = !requested
+                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13));
+                        if member && live_vote {
                             if let Some(msg) = engine.and_then(|n| {
                                 n.discarded_gossip(
                                     postfiat_consensus_cobalt::v2::wire::ValidatorId(p.id),
@@ -1002,11 +1117,8 @@ impl<'a> CobaltV2Transport<'a> {
                         // The engine is immutable for this whole poll. Another
                         // connection (or a portion) can fill the same signer's
                         // budget before the node reaches this frame.
-                        let deferred_charge = engine.is_some()
-                            && !requested
-                            && member
-                            && !received.is_empty()
-                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13));
+                        let deferred_charge =
+                            engine.is_some() && live_vote && member && !received.is_empty();
                         let charge = if requested || resuming || deferred_charge {
                             PeerCharge::Requested
                         } else {
@@ -1033,6 +1145,7 @@ impl<'a> CobaltV2Transport<'a> {
                                 Some(1..=13 | 15 | 16)
                             );
                         received.push(ReceivedFrame {
+                            repeated_live: live_vote && p.repeated_live_vote(&frame),
                             addr,
                             peer_id: p.id,
                             peer_key: p.key.clone(),
@@ -1061,6 +1174,9 @@ impl<'a> CobaltV2Transport<'a> {
         for addr in disconnected {
             self.remove_peer(addr, now);
         }
+        // Retire closed sockets before deciding whether a newly
+        // authenticated dial would displace a standing connection.
+        self.authenticate(now);
         Ok(received)
     }
 }

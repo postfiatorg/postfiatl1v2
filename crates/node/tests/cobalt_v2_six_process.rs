@@ -1106,6 +1106,7 @@ fn load(dir: &Path) -> StoredState {
 struct Progress {
     best: u64,
     advanced: Instant,
+    idle: Duration,
     stop: Instant,
 }
 
@@ -1115,18 +1116,54 @@ impl Progress {
         Self {
             best: 0,
             advanced: now,
+            idle: WAIT * 2,
             stop: now + WAIT * 10,
         }
     }
 
-    fn running(&mut self, work: u64) -> bool {
+    fn catch_up() -> Self {
         let now = Instant::now();
+        Self {
+            best: 0,
+            advanced: now,
+            idle: WAIT,
+            stop: now + WAIT + WAIT / 2,
+        }
+    }
+
+    fn running(&mut self, work: u64) -> bool {
+        self.running_at(work, Instant::now())
+    }
+
+    fn running_at(&mut self, work: u64, now: Instant) -> bool {
+        // A late observation cannot revive an already expired wait.
+        if now >= self.stop || now.duration_since(self.advanced) >= self.idle {
+            return false;
+        }
         if work > self.best {
             self.best = work;
             self.advanced = now;
         }
-        now < self.stop && now.duration_since(self.advanced) < WAIT * 2
+        true
     }
+}
+
+#[test]
+fn catch_up_deadlines_only_advance_on_a_new_applied_slot() {
+    let mut stalled = Progress::catch_up();
+    let start = stalled.advanced;
+    let second = Duration::from_secs(1);
+    assert!(stalled.running_at(0, start + 59 * second));
+    assert!(!stalled.running_at(0, start + 60 * second));
+
+    let mut progressing = Progress::catch_up();
+    let start = progressing.advanced;
+    assert!(progressing.running_at(1, start + 59 * second));
+    assert!(progressing.running_at(1, start + 61 * second));
+    assert!(!progressing.running_at(2, start + 90 * second));
+
+    let mut late = Progress::catch_up();
+    assert!(!late.running_at(1, late.advanced + 60 * second));
 }
 
 struct Cluster {
@@ -1629,7 +1666,7 @@ fn six_processes_kill_between_every_disk_write_and_send_never_contradicts() {
 
 impl Cluster {
     fn catch_up(&mut self, i: usize, expected: &Status) -> Status {
-        let mut progress = Progress::new();
+        let mut progress = Progress::catch_up();
         let mut asked_others = false;
         loop {
             let state = self.call(i, Control::Status(0));
@@ -1645,16 +1682,16 @@ impl Cluster {
                 }
                 asked_others = true;
             }
-            if state.slot_state.applied_through == expected.slot_state.applied_through {
-                assert_eq!(state.slot_state, expected.slot_state);
-                assert_eq!(state.ratified, expected.ratified);
-                return state;
-            }
             assert!(
                 progress.running(state.slot_state.applied_through),
                 "catch-up stalled {:?}",
                 state.traffic
             );
+            if state.slot_state.applied_through == expected.slot_state.applied_through {
+                assert_eq!(state.slot_state, expected.slot_state);
+                assert_eq!(state.ratified, expected.ratified);
+                return state;
+            }
             thread::sleep(Duration::from_millis(10));
         }
     }

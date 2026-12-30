@@ -327,7 +327,9 @@ fn on_large_stack(body: impl FnOnce() + Send + 'static) {
 }
 
 fn exercise_epoch(transactional: bool, deposit_only: bool) {
-    exercise_epoch_mode(transactional, deposit_only, None, Anchor::Transparent);
+    on_large_stack(move || {
+        exercise_epoch_mode(transactional, deposit_only, None, Anchor::Transparent)
+    });
 }
 
 /// `keyed_fee` runs the keyed ledger engine from height 1 and stops after one
