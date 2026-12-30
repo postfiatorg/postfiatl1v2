@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [features]
+cobalt-coin = ["dep:blst"]
 new-devnet-accounts = ["experimental-slh"]
 slh-sha2 = ["dep:fips205", "fips205/slh-dsa-sha2-256s"]
 admission-work-counts = []
@@ -22,6 +23,7 @@ mldsa-guest-acceleration = [
 sp1-cycle-tracking = ["fips204/sp1-cycle-tracking", "dep:sp1-zkvm"]
 
 [dependencies]
+blst = { version = "0.3.16", optional = true }
 fips205 = { version = "=0.5.0", optional = true, default-features = false, features = ["default-rng"] }
 fips204 = { workspace = true }
 sha3 = { workspace = true }
@@ -29,6 +31,7 @@ sp1-zkvm = { version = "=6.3.1", optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+bls12_381 = { version = "0.8.0", default-features = false, features = ["groups", "pairings", "alloc"] }
 fips204-reference = { package = "fips204", version = "=0.5.2", default-features = false, features = ["ml-dsa-65", "ml-dsa-87"] }
 serde_json = { workspace = true }
 

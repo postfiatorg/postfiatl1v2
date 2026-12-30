@@ -291,6 +291,7 @@ pub mod cobalt_handoff;
 pub mod cobalt_handoff_rehearsal;
 pub mod cobalt_shadow;
 pub mod cobalt_shadow_runtime;
+pub mod cobalt_v2_coin_store;
 pub mod cobalt_v2_runtime;
 pub mod halt_rescue;
 pub mod operator_attestations;

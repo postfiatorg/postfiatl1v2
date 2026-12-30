@@ -2,7 +2,7 @@
 use super::*;
 use postfiat_consensus_cobalt::v2::{
     sync::OpenPortion,
-    wire::{DontHaveRequest, Message, ValidatorId as Id},
+    wire::{check_cobalt_coin_key, DontHaveRequest, Message, ValidatorId as Id},
 };
 
 pub(super) fn kind(frame: &[u8], chain: &[u8]) -> Option<u8> {
@@ -18,7 +18,7 @@ pub(super) fn validate_confirmation(
     if !matches!(kind(frame, chain), Some(20 | 22 | 24 | 26)) {
         return Err(ErrorKind::InvalidData.into());
     }
-    let msg = Message::decode(frame, Some(key), &|_| true).map_err(invalid)?;
+    let msg = Message::decode(frame, Some(key), &check_cobalt_coin_key).map_err(invalid)?;
     if msg.chain.encode() != chain
         || msg.sender.0 != peer
         || msg.slot != 0
@@ -121,8 +121,12 @@ impl Requests {
                 if self.has_open_portion() {
                     return Err(ErrorKind::WouldBlock.into());
                 }
-                let request = Message::decode(frame, Some(&local.signer.public_key), &|_| false)
-                    .map_err(invalid)?;
+                let request = Message::decode(
+                    frame,
+                    Some(&local.signer.public_key),
+                    &check_cobalt_coin_key,
+                )
+                .map_err(invalid)?;
                 let open = OpenPortion::new(request, Id(peer)).map_err(invalid)?;
                 self.queued = true;
                 Ok(Some(Request::Messages(Box::new(open))))
@@ -134,7 +138,7 @@ impl Requests {
                 let request = Message::decode(
                     frame,
                     (kind != 26).then_some(local.signer.public_key.as_slice()),
-                    &|_| true,
+                    &check_cobalt_coin_key,
                 )
                 .map_err(invalid)?;
                 let target = match request.body {
@@ -167,9 +171,9 @@ impl Requests {
         &mut self,
         frame: &[u8],
         local: &Identity<'_>,
-        peer: ValidatorId,
-        peer_key: &PublicKey,
+        (peer, peer_key): (ValidatorId, &PublicKey),
         keys: &BTreeMap<ValidatorId, Box<PublicKey>>,
+        engine: Option<&SlotsEngine<'_>>,
     ) -> io::Result<Reply> {
         // The canonical Chain starts with its ID length. Require the entire
         // local encoding before dispatch, including for unsigned KEY replies.
@@ -185,15 +189,16 @@ impl Requests {
                 .is_some_and(|(p, _)| !p.awaiting_header())
         {
             let (open, _) = self.portion.as_mut().ok_or(ErrorKind::InvalidData)?;
-            // Authenticate the original envelope here. The agreement engine
-            // applies its own coin group checks before using a point.
-            open.receive(
-                frame,
-                peer_key,
-                |id| keys.get(&id.0).map(Box::as_ref),
-                &|_| true,
-            )
-            .map_err(invalid)?;
+            // Check G2 keys before advancing the cursor. The engine also
+            // verifies shares and signatures against its commitments.
+            let checked = open
+                .receive_checked_for(
+                    frame,
+                    peer_key,
+                    |id| keys.get(&id.0).map(Box::as_ref),
+                    engine,
+                )
+                .map_err(invalid)?;
             let next = if open.complete() {
                 let next = open.next_request();
                 self.portion = None;
@@ -202,6 +207,7 @@ impl Requests {
                 None
             };
             return Ok(Reply::Portion {
+                checked: Box::new(checked),
                 complete: self.portion.is_none(),
                 next: next.map(Box::new),
             });
@@ -220,12 +226,12 @@ impl Requests {
                 } else {
                     keys.get(&owner).map(|k| k.as_slice())
                 };
-                Message::decode_with_view_key(frame, Some(peer_key), owner_key, &|_| true)
+                CheckedFrame::reply(frame, peer_key, owner_key)
             } else {
-                Message::decode(frame, Some(peer_key), &|_| true)
+                CheckedFrame::reply(frame, peer_key, None)
             }
             .map_err(invalid)?;
-            let target = match answer.body {
+            let target = match &answer.message().body {
                 MessageBody::View(v) => SingleTarget::View(v.view().owner.0),
                 MessageBody::Amendment(a) => {
                     SingleTarget::Amendment(a.digest().map_err(invalid)?.0)
@@ -246,7 +252,18 @@ impl Requests {
                 .position(|&(t, _)| t == target)
                 .ok_or(ErrorKind::InvalidData)?;
             self.singles.remove(pos);
-            return Ok(Reply::Single(target));
+            return Ok(Reply::Single(target, Box::new(answer)));
+        }
+        if matches!(code, 15 | 16) {
+            match engine.map_or_else(|| CheckedFrame::coin(frame), |n| n.check_coin_gossip(frame)) {
+                Ok(checked) => return Ok(Reply::Coin(Box::new(checked))),
+                Err(postfiat_consensus_cobalt::v2::wire::Error::InvalidKey) => {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                // Preserve the node's malformed-frame charge for bad places,
+                // lengths and other structural errors.
+                Err(_) => {}
+            }
         }
         Ok(Reply::Other)
     }
@@ -254,8 +271,10 @@ impl Requests {
 
 pub(super) enum Reply {
     Other,
-    Single(SingleTarget),
+    Coin(Box<CheckedFrame>),
+    Single(SingleTarget, Box<CheckedFrame>),
     Portion {
+        checked: Box<CheckedFrame>,
         complete: bool,
         next: Option<Box<Message>>,
     },

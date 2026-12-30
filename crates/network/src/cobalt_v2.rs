@@ -10,7 +10,7 @@ mod tests;
 use handshake::{Handshake, Identity};
 use postfiat_consensus_cobalt::v2::{
     slots::SlotsEngine,
-    wire::{Message, MessageBody},
+    wire::{CheckedFrame, Message, MessageBody},
 };
 use postfiat_crypto_provider::{SignatureKeyPair, ML_DSA_87_PUBLIC_KEY_BYTES};
 use requests::{Reply, Request, Requests};
@@ -208,6 +208,7 @@ pub struct ReceivedFrame {
     /// Earlier deliveries in this poll can change the admission decision.
     /// Recheck them against the updated engine before charging Valid.
     pub deferred_charge: bool,
+    pub checked: Option<Box<CheckedFrame>>,
     pub answered: Option<SingleTarget>,
     pub portion_complete: bool,
     /// Present only on the last verified frame of a non-final portion.
@@ -311,32 +312,39 @@ impl Peer {
     }
 
     fn write_once(&mut self, now: Instant) -> io::Result<()> {
-        if let Some(queued) = self.outgoing.front() {
+        let mut budget = QUANTUM;
+        while budget > 0 {
+            let Some(queued) = self.outgoing.front() else {
+                break;
+            };
             if now < queued.not_before {
-                return Ok(());
+                break;
             }
             self.write_started.get_or_insert(now);
             let frame = &queued.wire;
-            let end = frame.len().min(self.written + QUANTUM);
+            let end = frame.len().min(self.written + budget);
             let n = write_some(&mut self.stream, &frame[self.written..end])?;
-            if n > 0 {
-                self.written += n;
-                self.last_write = Some(now);
-                // An ongoing write keeps an idle connection alive, but
-                // cannot hide a stalled partial frame in the other direction.
-                if self.incoming.len() == 0 {
-                    self.last_read = now;
-                }
+            if n == 0 {
+                break;
             }
-            if self.written == frame.len() {
-                self.queued_bytes -= frame.len();
-                if let Some(request) = self.outgoing.pop_front().unwrap().request {
-                    self.requests.sent(request, now);
-                }
-                self.written = 0;
-                self.write_started = None;
-                self.last_write = self.outgoing.front().map(|_| now);
+            budget -= n;
+            self.written += n;
+            self.last_write = Some(now);
+            // An ongoing write keeps an idle connection alive, but
+            // cannot hide a stalled partial frame in the other direction.
+            if self.incoming.len() == 0 {
+                self.last_read = now;
             }
+            if self.written < frame.len() {
+                break;
+            }
+            self.queued_bytes -= frame.len();
+            if let Some(request) = self.outgoing.pop_front().unwrap().request {
+                self.requests.sent(request, now);
+            }
+            self.written = 0;
+            self.write_started = None;
+            self.last_write = self.outgoing.front().map(|_| now);
         }
         Ok(())
     }
@@ -813,6 +821,7 @@ impl<'a> CobaltV2Transport<'a> {
     }
 
     /// Apply the node's classification. Requested duplicates are free.
+    /// Live SHARE and COIN already paid Valid, even if a portion won the race.
     /// Invalid signatures and malformed bodies are always chargeable.
     pub fn charge(
         &mut self,
@@ -824,9 +833,12 @@ impl<'a> CobaltV2Transport<'a> {
             .get_mut(&received.addr)
             .filter(|p| Arc::ptr_eq(&p.connection, &received.connection))
             .ok_or(ErrorKind::NotConnected)?;
+        let code = requests::kind(&received.frame, &self.local.chain);
         let event = match event {
             PeerCharge::Valid if !received.deferred_charge => PeerCharge::Requested,
-            PeerCharge::Duplicate if received.requested => PeerCharge::Requested,
+            PeerCharge::Duplicate if received.requested || matches!(code, Some(15 | 16)) => {
+                PeerCharge::Requested
+            }
             other => other,
         };
         let stranger = !self.view_members.contains(&peer.id);
@@ -850,8 +862,8 @@ impl<'a> CobaltV2Transport<'a> {
         self.poll_at(Instant::now())
     }
 
-    /// Poll with the validator's current COB-20 window, so discarded
-    /// verified member gossip incurs no points. Requested frames are already free.
+    /// Apply the COB-20 window to non-coin member gossip. Unsolicited
+    /// SHARE and COIN always pay the ordinary point, even when discarded.
     pub fn poll_for(&mut self, engine: &SlotsEngine<'_>) -> io::Result<Vec<ReceivedFrame>> {
         self.poll_inner(Instant::now(), Some(engine))
     }
@@ -917,10 +929,13 @@ impl<'a> CobaltV2Transport<'a> {
                 match read {
                     Ok(Some(frame)) => {
                         p.first_received.get_or_insert(now);
-                        let Ok(reply) =
-                            p.requests
-                                .consume(&frame, &self.local, p.id, &p.key, &self.keys)
-                        else {
+                        let Ok(reply) = p.requests.consume(
+                            &frame,
+                            &self.local,
+                            (p.id, &p.key),
+                            &self.keys,
+                            engine,
+                        ) else {
                             disconnected.push(addr);
                             break;
                         };
@@ -931,19 +946,23 @@ impl<'a> CobaltV2Transport<'a> {
                             disconnected.push(addr);
                             break;
                         }
-                        let requested = !matches!(reply, Reply::Other);
-                        let (answered, portion_complete, next_request) = match reply {
-                            Reply::Single(target) => (Some(target), false, None),
-                            Reply::Portion { complete, next } => (None, complete, next.map(|m| *m)),
-                            Reply::Other => (None, false, None),
+                        let requested = matches!(reply, Reply::Single(..) | Reply::Portion { .. });
+                        let (answered, portion_complete, next_request, checked) = match reply {
+                            Reply::Single(target, checked) => {
+                                (Some(target), false, None, Some(checked))
+                            }
+                            Reply::Portion {
+                                complete,
+                                next,
+                                checked,
+                            } => (None, complete, next.map(|m| *m), Some(checked)),
+                            Reply::Coin(checked) => (None, false, None, Some(checked)),
+                            Reply::Other => (None, false, None, None),
                         };
                         let member = self.view_members.contains(&p.id);
                         if member
                             && !requested
-                            && matches!(
-                                requests::kind(&frame, &self.local.chain),
-                                Some(1..=13 | 15 | 16)
-                            )
+                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13))
                             && engine.is_some_and(|n| {
                                 n.drops_future_gossip(
                                     postfiat_consensus_cobalt::v2::wire::ValidatorId(p.id),
@@ -961,14 +980,11 @@ impl<'a> CobaltV2Transport<'a> {
                         // The engine is immutable for this whole poll. Another
                         // connection (or a portion) can fill the same signer's
                         // budget before the node reaches this frame.
-                        let deferred_charge = member
-                            && engine.is_some()
+                        let deferred_charge = engine.is_some()
                             && !requested
+                            && member
                             && !received.is_empty()
-                            && matches!(
-                                requests::kind(&frame, &self.local.chain),
-                                Some(1..=13 | 15 | 16)
-                            );
+                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13));
                         let charge = if requested || resuming || deferred_charge {
                             PeerCharge::Requested
                         } else {
@@ -990,7 +1006,10 @@ impl<'a> CobaltV2Transport<'a> {
                         let drain = engine.is_some()
                             && !portion_complete
                             && budget > 0
-                            && matches!(requests::kind(&frame, &self.local.chain), Some(1..=13));
+                            && matches!(
+                                requests::kind(&frame, &self.local.chain),
+                                Some(1..=13 | 15 | 16)
+                            );
                         received.push(ReceivedFrame {
                             addr,
                             peer_id: p.id,
@@ -998,6 +1017,7 @@ impl<'a> CobaltV2Transport<'a> {
                             frame,
                             requested,
                             deferred_charge,
+                            checked,
                             answered,
                             portion_complete,
                             next_request,
