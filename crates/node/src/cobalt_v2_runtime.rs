@@ -323,11 +323,15 @@ struct PortionCursor {
     stored_any: bool,
 }
 
+const REDIAL_INTERVAL: Duration = Duration::from_secs(2);
+
 pub struct CobaltV2Node<'a> {
     engine: SlotsEngine<'a>,
     store: CobaltV2DiskStore,
     transport: CobaltV2Transport<'a>,
     peers: BTreeMap<SocketAddr, Peer>,
+    // Only configured, ID-pinned listener addresses, never inbound TCP ports.
+    configured_peers: BTreeMap<ValidatorId, (SocketAddr, Instant)>,
     signer: &'a SignatureKeyPair,
     key_count: usize,
     check: CheckCoinKey<'a>,
@@ -470,6 +474,7 @@ impl<'a> CobaltV2Node<'a> {
             interrupted_portions: BTreeMap::new(),
             transport,
             peers: BTreeMap::new(),
+            configured_peers: BTreeMap::new(),
             signer,
             key_count: 0,
             interval: config.sync_interval,
@@ -765,6 +770,9 @@ impl<'a> CobaltV2Node<'a> {
     }
 
     pub fn disconnect(&mut self, addr: SocketAddr) {
+        let connected = self.peers.get(&addr).map(|peer| peer.id);
+        self.configured_peers
+            .retain(|id, (target, _)| *target != addr && Some(*id) != connected);
         self.transport.disconnect(addr);
         self.retain_connected();
     }
@@ -776,14 +784,34 @@ impl<'a> CobaltV2Node<'a> {
         self.transport.open_portion_request(addr)
     }
 
+    /// A pinned dial configures a listener until disconnect. Anonymous
+    /// dials are one-shot and never turn an inbound port into a target.
     pub fn connect(&mut self, addr: SocketAddr, id: Option<ValidatorId>) -> io::Result<()> {
         self.running()?;
         if let Some(id) = id {
             self.transport.connect_expected(addr, id)?;
+            self.configured_peers.insert(id, (addr, Instant::now()));
         } else {
             self.transport.connect(addr)?;
         }
         Ok(())
+    }
+
+    // COB-5 (3): reconnect independently of the message sync timer.
+    // sync(&new) will resume any interrupted cursor on authentication.
+    fn redial_missing(&mut self) {
+        let now = Instant::now();
+        for (&id, (addr, last)) in &mut self.configured_peers {
+            if now.duration_since(*last) < REDIAL_INTERVAL {
+                continue;
+            }
+            *last = now;
+            if !self.peers.values().any(|p| p.id == id) {
+                // An outstanding dial, a full handshake window or a local
+                // resource failure can all wait until the next attempt.
+                let _ = self.transport.connect_expected(*addr, id);
+            }
+        }
     }
 
     fn retain_connected(&mut self) {
@@ -1041,6 +1069,7 @@ impl<'a> CobaltV2Node<'a> {
         }
         // Both sides must send the interrupted or fresh cursor first.
         self.sync(&new)?;
+        self.redial_missing();
         let mut dirty = false;
         let mut pending_sends = Vec::new();
         for mut received in incoming {
@@ -3059,6 +3088,48 @@ mod tests {
         assert!(decode_coins(&records).is_err());
         records[0][9] = 2;
         assert_eq!(decode_coins(&records), Err(Error::InvalidBit));
+    }
+
+    #[test]
+    fn periodic_sync_redials_a_lost_member_and_resumes_the_interrupted_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (signer(1), signer(2));
+        let mut left =
+            CobaltV2Node::create_new(dir.path().join("a"), remote_config(&a, &b), &a, &check)
+                .unwrap();
+        let mut right =
+            CobaltV2Node::create_new(dir.path().join("b"), remote_config(&b, &a), &b, &check)
+                .unwrap();
+        let target = right.local_addr().unwrap();
+        left.connect(target, Some(id(&b))).unwrap();
+        drive_until(|| {
+            left.poll().unwrap();
+            right.poll().unwrap();
+            left.traffic.received.contains_key(&31) && right.traffic.received.contains_key(&31)
+        });
+
+        // Let the request reach the wire, then lose the connection before
+        // the listener reads it. Only the dialer knows a listening address.
+        left.last_sync -= left.interval;
+        drive_until(|| {
+            left.poll().unwrap();
+            left.open_portion_request(target).is_some()
+        });
+        let incoming = right.peers().next().unwrap().0;
+        right.disconnect(incoming);
+        drive_until(|| {
+            left.poll().unwrap();
+            left.peers().next().is_none()
+        });
+        drive_until(|| {
+            left.poll().unwrap();
+            right.poll().unwrap();
+            left.traffic.received[&31] == 2
+        });
+        assert_eq!(left.traffic.resumed_portions, 1);
+        assert_eq!(left.peers().collect::<Vec<_>>(), [(target, id(&b))]);
+        left.disconnect(target);
+        assert!(left.configured_peers.is_empty());
     }
 
     #[test]
