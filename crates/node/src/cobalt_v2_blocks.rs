@@ -52,8 +52,8 @@ const FINALIZING: &str = "finalizing";
 const PENDING: &str = "pending";
 const TEMP: &str = "write.tmp";
 
-/// Local finality record. The hash covers height, X, Z and the full list.
-/// At height zero it binds the start anchor instead.
+/// Local finality record. The chained hash covers the start anchor and
+/// every committed block up to `height`.
 fn tip_bytes(height: u64, x_ms: u64, z_ms: u64, hash: [u8; 32]) -> Vec<u8> {
     let mut bytes = height.to_be_bytes().to_vec();
     bytes.extend(x_ms.to_be_bytes());
@@ -61,6 +61,13 @@ fn tip_bytes(height: u64, x_ms: u64, z_ms: u64, hash: [u8; 32]) -> Vec<u8> {
     bytes.extend(hash);
     bytes.extend(sha3_256_bytes(&bytes));
     bytes
+}
+
+fn chain_tip(previous: [u8; 32], block_hash: [u8; 32]) -> [u8; 32] {
+    let mut bytes = [0u8; 64];
+    bytes[..32].copy_from_slice(&previous);
+    bytes[32..].copy_from_slice(&block_hash);
+    sha3_256_bytes(&bytes)
 }
 
 fn read_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
@@ -78,6 +85,7 @@ fn read_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
 /// directory lock. Local framing is height, X, then Appendix A block fields.
 pub struct CobaltV2BlockStore {
     root: PathBuf,
+    tip_hash: [u8; 32],
 }
 
 impl CobaltV2BlockStore {
@@ -116,6 +124,7 @@ impl CobaltV2BlockStore {
     fn prepare(dir: &Path, anchor: [u8; 32], state: &BlockReplayState) -> io::Result<()> {
         let staged = Self {
             root: dir.join(STAGING),
+            tip_hash: anchor,
         };
         let root = dir.join(BLOCKS);
         Self::discard_preparation(&staged.root)?;
@@ -132,6 +141,7 @@ impl CobaltV2BlockStore {
     fn open(dir: &Path, anchor: [u8; 32]) -> io::Result<Self> {
         let store = Self {
             root: dir.join(BLOCKS),
+            tip_hash: anchor,
         };
         // Never bootstrap a missing block store or tip from a slots snapshot.
         if read_bounded(&store.root.join(START), anchor.len())? != anchor {
@@ -143,6 +153,14 @@ impl CobaltV2BlockStore {
             Err(e) => return Err(e),
         }
         Ok(store)
+    }
+
+    fn clear_pending(&self) -> io::Result<()> {
+        match fs::remove_file(self.root.join(PENDING)) {
+            Ok(()) => File::open(&self.root)?.sync_all(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn write(&self, name: &str, data: &[u8]) -> io::Result<()> {
@@ -191,17 +209,20 @@ impl CobaltV2BlockStore {
         Ok((block, hash))
     }
 
-    fn commit_final_block(&self, block: &CobaltBlock) -> io::Result<()> {
+    fn commit_final_block(&mut self, block: &CobaltBlock) -> io::Result<()> {
         // Only a final decision can create FINALIZING. Unlike TEMP and
         // PENDING, this checksummed record is durable and must be replayed.
-        let hash = self.save(FINALIZING, block)?;
-        self.publish_final(block, hash)
+        let block_hash = self.save(FINALIZING, block)?;
+        let tip_hash = chain_tip(self.tip_hash, block_hash);
+        self.publish_final(block, tip_hash)?;
+        self.tip_hash = tip_hash;
+        Ok(())
     }
 
-    fn publish_final(&self, block: &CobaltBlock, hash: [u8; 32]) -> io::Result<()> {
+    fn publish_final(&self, block: &CobaltBlock, tip_hash: [u8; 32]) -> io::Result<()> {
         self.write(
             TIP,
-            &tip_bytes(block.height, block.x_ms, block.fields.z_ms, hash),
+            &tip_bytes(block.height, block.x_ms, block.fields.z_ms, tip_hash),
         )?;
         fs::rename(
             self.root.join(FINALIZING),
@@ -210,12 +231,14 @@ impl CobaltV2BlockStore {
         File::open(&self.root)?.sync_all()
     }
 
-    fn replay(
-        &self,
+    /// Validate and replay all durable blocks without mutating disk yet.
+    /// Returns any staged `FINALIZING` block that still needs publication.
+    fn verify_replay(
+        &mut self,
         state: &mut BlockReplayState,
         anchor: [u8; 32],
         check: CheckCoinKey<'_>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<(CobaltBlock, [u8; 32])>> {
         let durable = read_bounded(&self.root.join(TIP), 88)?;
         let mut names = Vec::new();
         for file in fs::read_dir(&self.root)? {
@@ -236,7 +259,7 @@ impl CobaltV2BlockStore {
             }
             // Replay requires consecutive heights beginning at one.
             state.apply_block(&block).map_err(invalid)?;
-            hash = digest;
+            hash = chain_tip(hash, digest);
         }
         // Compare the entire record, including the checksum. A crash during
         // publication can leave only the old tip or the staged block's tip.
@@ -245,16 +268,26 @@ impl CobaltV2BlockStore {
         if self.root.join(FINALIZING).try_exists()? {
             let (block, digest) = self.read(FINALIZING, check)?;
             state.apply_block(&block).map_err(invalid)?;
+            let next_hash = chain_tip(hash, digest);
             if !matches_history
-                && durable != tip_bytes(state.last_height, state.last_x_ms, state.last_z_ms, digest)
+                && durable
+                    != tip_bytes(
+                        state.last_height,
+                        state.last_x_ms,
+                        state.last_z_ms,
+                        next_hash,
+                    )
             {
                 return Err(invalid(Error::InconsistentLog));
             }
-            self.publish_final(&block, digest)?;
+            self.tip_hash = next_hash;
+            Ok(Some((block, next_hash)))
         } else if !matches_history {
-            return Err(invalid(Error::InconsistentLog));
+            Err(invalid(Error::InconsistentLog))
+        } else {
+            self.tip_hash = hash;
+            Ok(None)
         }
-        Ok(())
     }
 }
 
@@ -377,6 +410,7 @@ impl<'a> CobaltV2BlockNode<'a> {
         };
         let mut state =
             BlockReplayState::new(start, initial_rules, initial_settings).map_err(invalid)?;
+        let mut opened: Option<(CobaltV2BlockStore, BTreeMap<u64, Value>, ReproposalCache)> = None;
         let mut node = if fresh {
             if !initial_view_matches(&state.start, &config.view) {
                 return Err(invalid(Error::InvalidView));
@@ -387,47 +421,70 @@ impl<'a> CobaltV2BlockNode<'a> {
                 CobaltV2BlockStore::prepare(root, anchor, &state)
             })?
         } else {
-            // Reject a wrong start before resuming any rounds. Recheck it
-            // below while holding the runtime's permanent lock.
-            if fs::read(dir.join(BLOCKS).join(START))? != anchor {
-                return Err(invalid(Error::InconsistentLog));
-            }
-            CobaltV2Node::open_existing(dir, config, signer, check)?
+            // Verify the start anchor (bounded), full block store, tip chain
+            // and snapshot compatibility under the exclusive directory lock
+            // BEFORE startup can rewrite the runtime snapshot.
+            CobaltV2Node::open_existing_with(
+                dir.to_owned(),
+                config,
+                signer,
+                check,
+                |root, snap| {
+                    let first_view = snap
+                        .views
+                        .first()
+                        .ok_or_else(|| invalid(Error::InvalidView))?;
+                    if !initial_view_matches(&state.start, first_view) {
+                        return Err(invalid(Error::InvalidView));
+                    }
+                    let mut store = CobaltV2BlockStore::open(root, anchor)?;
+                    let pending_publish = store.verify_replay(&mut state, anchor, check)?;
+                    let listed = state
+                        .listed()
+                        .values()
+                        .map(listed_value)
+                        .collect::<io::Result<BTreeMap<_, _>>>()?;
+                    if snap.final_block_z.is_some_and(|z| z > state.last_z_ms)
+                        || !snap
+                            .listed_amendments
+                            .iter()
+                            .all(|(slot, value)| listed.get(slot) == Some(value))
+                    {
+                        return Err(invalid(Error::InconsistentLog));
+                    }
+                    let mut cache = ReproposalCache::default();
+                    let mut stale_pending = false;
+                    if store.root.join(PENDING).try_exists()? {
+                        let (pending, _) = store.read(PENDING, check)?;
+                        if pending.height > state.last_height {
+                            if Some(pending.height) != state.last_height.checked_add(1) {
+                                return Err(invalid(Error::InconsistentLog));
+                            }
+                            cache = ReproposalCache::restore(pending);
+                        } else {
+                            stale_pending = true;
+                        }
+                    }
+                    if let Some((block, tip_hash)) = pending_publish {
+                        store.publish_final(&block, tip_hash)?;
+                    }
+                    if stale_pending {
+                        store.clear_pending()?;
+                    }
+                    opened = Some((store, listed, cache));
+                    Ok(())
+                },
+            )?
         };
-        if !initial_view_matches(&state.start, node.engine().view_for_slot(1)) {
-            return Err(invalid(Error::InvalidView));
-        }
-        let store = CobaltV2BlockStore::open(dir, anchor)?;
-        store.replay(&mut state, anchor, check)?;
-        let snapshot = node.engine().stored_state();
-        let listed = state
-            .listed()
-            .values()
-            .map(listed_value)
-            .collect::<io::Result<BTreeMap<_, _>>>()?;
-        // A crash after the block rename can leave the snapshot one block
-        // behind. Every entry already committed must match the replay.
-        if snapshot.final_block_z.is_some_and(|z| z > state.last_z_ms)
-            || !snapshot
-                .listed_amendments
-                .iter()
-                .all(|(slot, value)| listed.get(slot) == Some(value))
-        {
-            return Err(invalid(Error::InconsistentLog));
-        }
+        let (store, listed, cache) = if let Some(opened) = opened {
+            opened
+        } else {
+            let store = CobaltV2BlockStore::open(dir, anchor)?;
+            (store, BTreeMap::new(), ReproposalCache::default())
+        };
         node.mark_block_final(state.last_z_ms, listed)?;
         if state.last_height > 0 {
             node.prune_finalized()?;
-        }
-        let mut cache = ReproposalCache::default();
-        if store.root.join(PENDING).try_exists()? {
-            let (pending, _) = store.read(PENDING, check)?;
-            if pending.height > state.last_height {
-                if Some(pending.height) != state.last_height.checked_add(1) {
-                    return Err(invalid(Error::InconsistentLog));
-                }
-                cache = ReproposalCache::restore(pending);
-            }
         }
         Ok(Self {
             node,
@@ -526,6 +583,7 @@ impl<'a> CobaltV2BlockNode<'a> {
                     .mark_block_final(block.fields.z_ms, prepared.values().iter().copied())
             })
             .and_then(|()| self.node.prune_finalized())
+            .and_then(|()| self.store.clear_pending())
             .map_err(|e| {
                 io::Error::new(
                     e.kind(),

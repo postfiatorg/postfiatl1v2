@@ -409,7 +409,7 @@ impl<'a> CobaltV2Node<'a> {
     ) -> io::Result<Self> {
         let store = CobaltV2DiskStore::create_new(&data_dir)?;
         prepare(&data_dir)?;
-        Self::start(store, config, signer, check, true)
+        Self::start(store, config, signer, check, None)
     }
 
     pub fn open_existing(
@@ -418,13 +418,33 @@ impl<'a> CobaltV2Node<'a> {
         signer: &'a SignatureKeyPair,
         check: CheckCoinKey<'a>,
     ) -> io::Result<Self> {
-        Self::start(
-            CobaltV2DiskStore::open_existing(data_dir)?,
-            config,
-            signer,
-            check,
-            false,
-        )
+        Self::open_existing_with(data_dir.into(), config, signer, check, |_, _| Ok(()))
+    }
+
+    /// The block adapter verifies the block store and snapshot compatibility
+    /// under the exclusive directory lock before startup can rewrite the log.
+    pub(crate) fn open_existing_with(
+        data_dir: PathBuf,
+        config: NodeConfig,
+        signer: &'a SignatureKeyPair,
+        check: CheckCoinKey<'a>,
+        verify: impl FnOnce(&Path, &StoredState) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        if config.sync_interval.is_zero() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let store = CobaltV2DiskStore::open_existing(&data_dir)?;
+        let snapshot = store.load_existing()?.ok_or(io::ErrorKind::NotFound)?;
+        let state = decode_snapshot(snapshot, config.coin_key_check(check)).map_err(invalid)?;
+        if state
+            .views
+            .first()
+            .is_none_or(|v| v.chain != config.view.chain || v.owner != config.view.owner)
+        {
+            return Err(invalid(Error::InvalidView));
+        }
+        verify(&data_dir, &state)?;
+        Self::start(store, config, signer, check, Some(state))
     }
 
     fn start(
@@ -432,7 +452,7 @@ impl<'a> CobaltV2Node<'a> {
         config: NodeConfig,
         signer: &'a SignatureKeyPair,
         check: CheckCoinKey<'a>,
-        fresh: bool,
+        existing: Option<StoredState>,
     ) -> io::Result<Self> {
         if config.sync_interval.is_zero() {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -441,20 +461,8 @@ impl<'a> CobaltV2Node<'a> {
         let chain = config.view.chain.encode();
         let genesis_first_time = config.genesis.first_time;
         let now_ms = config.initial_now_ms.unwrap_or(genesis_first_time);
-        let (mut engine, mut sends, loaded_keys) = if fresh {
-            let mut engine = SlotsEngine::new(
-                config.view,
-                signer,
-                &config.known_keys,
-                config.genesis,
-                check,
-            )
-            .map_err(invalid)?;
-            engine.advance_time(now_ms);
-            (engine, Vec::new(), 0)
-        } else {
-            let snapshot = store.load_existing()?.ok_or(io::ErrorKind::NotFound)?;
-            let state = decode_snapshot(snapshot, check).map_err(invalid)?;
+        let fresh = existing.is_none();
+        let (mut engine, mut sends, loaded_keys) = if let Some(state) = existing {
             let loaded_keys = state.known_keys.len();
             if state
                 .views
@@ -473,6 +481,17 @@ impl<'a> CobaltV2Node<'a> {
             )
             .map_err(invalid)?;
             (engine, sends, loaded_keys)
+        } else {
+            let mut engine = SlotsEngine::new(
+                config.view,
+                signer,
+                &config.known_keys,
+                config.genesis,
+                check,
+            )
+            .map_err(invalid)?;
+            engine.advance_time(now_ms);
+            (engine, Vec::new(), 0)
         };
         if let Some(coin) = config.coin {
             let view = engine.view_for_slot(1);

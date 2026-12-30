@@ -848,14 +848,24 @@ impl StartContent {
         Ok(())
     }
 
-    // EssentialSubset, TrustView and CoinKey have private, checked constructors.
-    // The commitment has no independent count on the wire.
-    pub(super) fn check_layout(&self) -> Result<(), Error> {
-        Self::check_validator_count(self.validators.len())?;
-        nonempty_ordered(&self.validators, StartValidator::validator_id)?;
-        nonempty_ordered(&self.coin_keys, |k| *k.public_key.as_bytes())?;
+    fn check_window_bounds(w_ms: u64, d_ms: u64) -> Result<(), Error> {
+        use super::slots::CHECK_INTERVAL_MS;
+        if [w_ms, d_ms]
+            .iter()
+            .any(|&v| v < CHECK_INTERVAL_MS || !v.is_multiple_of(CHECK_INTERVAL_MS))
+            || w_ms.checked_add(d_ms).is_none()
+        {
+            return Err(Error::InvalidTime);
+        }
+        Ok(())
+    }
+
+    fn check_validators_layout(validators: &[StartValidator]) -> Result<(), Error> {
+        Self::check_validator_count(validators.len())?;
+        nonempty_ordered(validators, StartValidator::validator_id)?;
         let mut signing_keys = std::collections::BTreeSet::new();
-        for validator in &self.validators {
+        let mut ledger_names = std::collections::BTreeSet::new();
+        for validator in validators {
             if !signing_keys.insert(&validator.public_key_for_blocks) {
                 return Err(Error::InvalidGenesis);
             }
@@ -865,7 +875,63 @@ impl StartContent {
             if !(1..=usize::from(u8::MAX)).contains(&validator.ledger_name.len()) {
                 return Err(Error::Length);
             }
+            if !ledger_names.insert(validator.ledger_name.as_str()) {
+                return Err(Error::InvalidGenesis);
+            }
         }
+        Ok(())
+    }
+
+    fn check_validator_identities(
+        chain: &Chain,
+        validators: &[StartValidator],
+    ) -> Result<std::collections::BTreeSet<ValidatorId>, Error> {
+        let mut ids = std::collections::BTreeSet::new();
+        for v in validators {
+            let view = v.first_view.view();
+            if view.chain != *chain {
+                return Err(Error::WrongChain);
+            }
+            if view.first_slot != 1 {
+                return Err(Error::InvalidView);
+            }
+            ValidatorId::from_public_key(&v.public_key_for_blocks)?;
+            // A caller can freely reassemble the public validator list, so
+            // always bind the immutable signed view to this validator's key.
+            if ValidatorId::from_public_key(&v.cobalt_public_key)? != view.owner {
+                return Err(Error::WrongSigner);
+            }
+            ids.insert(view.owner);
+        }
+        Ok(ids)
+    }
+
+    fn check_views_cover_coin_subsets(
+        chain: &Chain,
+        validators: &[StartValidator],
+        ids: &std::collections::BTreeSet<ValidatorId>,
+        required: &[std::collections::BTreeSet<Digest>],
+    ) -> Result<(), Error> {
+        for v in validators {
+            let mut view_subsets = std::collections::BTreeSet::new();
+            for s in &v.first_view.view().subsets {
+                if s.members.iter().any(|m| !ids.contains(m)) {
+                    return Err(Error::InvalidGenesis);
+                }
+                view_subsets.insert(s.digest(chain));
+            }
+            if required.iter().any(|key| key.is_disjoint(&view_subsets)) {
+                return Err(Error::InvalidGenesis);
+            }
+        }
+        Ok(())
+    }
+
+    // EssentialSubset, TrustView and CoinKey have private, checked constructors.
+    // The commitment has no independent count on the wire.
+    pub(super) fn check_layout(&self) -> Result<(), Error> {
+        Self::check_validators_layout(&self.validators)?;
+        nonempty_ordered(&self.coin_keys, |k| *k.public_key.as_bytes())?;
         for key in &self.coin_keys {
             if key.public_key.is_identity() {
                 return Err(Error::InvalidKey);
@@ -883,24 +949,9 @@ impl StartContent {
     }
 
     fn check_content(&self) -> Result<(), Error> {
+        Self::check_window_bounds(self.w_ms, self.d_ms)?;
         self.check_layout()?;
-        let mut ids = std::collections::BTreeSet::new();
-        for v in &self.validators {
-            let view = v.first_view.view();
-            if view.chain != self.chain {
-                return Err(Error::WrongChain);
-            }
-            if view.first_slot != 1 {
-                return Err(Error::InvalidView);
-            }
-            ValidatorId::from_public_key(&v.public_key_for_blocks)?;
-            // A caller can freely reassemble the public validator list, so
-            // always bind the immutable signed view to this validator's key.
-            if ValidatorId::from_public_key(&v.cobalt_public_key)? != view.owner {
-                return Err(Error::WrongSigner);
-            }
-            ids.insert(view.owner);
-        }
+        let ids = Self::check_validator_identities(&self.chain, &self.validators)?;
         // COB-21 (3): every dealer and every member of a coin subset or first
         // view must be a start validator, and each first view must contain a
         // subset of each coin key. Check these cheaply before ML-DSA verifies.
@@ -918,18 +969,7 @@ impl StartContent {
             }
             required.push(key_subsets);
         }
-        for v in &self.validators {
-            let mut view_subsets = std::collections::BTreeSet::new();
-            for s in &v.first_view.view().subsets {
-                if s.members.iter().any(|m| !ids.contains(m)) {
-                    return Err(Error::InvalidGenesis);
-                }
-                view_subsets.insert(s.digest(&self.chain));
-            }
-            if required.iter().any(|key| key.is_disjoint(&view_subsets)) {
-                return Err(Error::InvalidGenesis);
-            }
-        }
+        Self::check_views_cover_coin_subsets(&self.chain, &self.validators, &ids, &required)?;
         for v in &self.validators {
             if !v.first_view.verified {
                 let view = v.first_view.view();
@@ -947,15 +987,8 @@ impl StartContent {
 
     /// COB-21 (3), excluding the ledger and running-committee checks.
     pub fn validate(&self, start_x_ms: u64) -> Result<(), Error> {
-        use super::slots::CHECK_INTERVAL_MS;
-        if [self.w_ms, self.d_ms]
-            .iter()
-            .any(|&v| v < CHECK_INTERVAL_MS || !v.is_multiple_of(CHECK_INTERVAL_MS))
-            || self
-                .w_ms
-                .checked_add(self.d_ms)
-                .is_none_or(|sum| sum >= start_x_ms)
-        {
+        Self::check_window_bounds(self.w_ms, self.d_ms)?;
+        if self.w_ms + self.d_ms >= start_x_ms {
             return Err(Error::InvalidTime);
         }
         self.check_content()
@@ -989,6 +1022,16 @@ impl StartContent {
     }
 
     pub fn decode(bytes: &[u8], check: CheckCoinKey<'_>) -> Result<Self, Error> {
+        struct RawCoinSubset {
+            subset: EssentialSubset,
+            commitment: Vec<[u8; 96]>,
+        }
+        struct RawCoinKey {
+            dealer: ValidatorId,
+            public_key: [u8; 96],
+            subsets: Vec<RawCoinSubset>,
+        }
+
         let mut r = Reader::bounded(bytes)?;
         let chain = Chain::read(&mut r)?;
         let count = usize::from(r.u16()?);
@@ -1006,38 +1049,122 @@ impl StartContent {
                 },
             });
         }
-        let mut coin_keys = Vec::new();
+        let mut raw_coin_keys = Vec::new();
         for _ in 0..r.u16()? {
             let dealer = ValidatorId(r.array()?);
-            let public_key = CoinKey::new(r.array()?, check)?;
+            let public_key = r.array()?;
             let mut subsets = Vec::new();
             for _ in 0..r.u16()? {
                 let mut remaining = MAX_MEMBERS;
                 let subset = EssentialSubset::read(&mut r, &mut remaining)?;
                 let commitment = (0..=subset.t())
-                    .map(|_| CoinKey::checked_coefficient(r.array()?, check))
-                    .collect::<Result<_, _>>()?;
-                subsets.push(StartCoinSubset { subset, commitment });
+                    .map(|_| r.array())
+                    .collect::<Result<Vec<_>, _>>()?;
+                subsets.push(RawCoinSubset { subset, commitment });
             }
-            coin_keys.push(StartCoinKey {
+            raw_coin_keys.push(RawCoinKey {
                 dealer,
                 public_key,
                 subsets,
             });
         }
-        let mut content = Self {
+        let w_ms = r.u64()?;
+        let d_ms = r.u64()?;
+        r.finish()?;
+
+        // Check layout, trailing bytes, first slot, W/D, membership and
+        // subset coverage before any BLS point check or ML-DSA verify.
+        Self::check_window_bounds(w_ms, d_ms)?;
+        Self::check_validators_layout(&validators)?;
+        nonempty_ordered(&raw_coin_keys, |k| k.public_key)?;
+        let ids = Self::check_validator_identities(&chain, &validators)?;
+        let mut required = Vec::with_capacity(raw_coin_keys.len());
+        let is_canonical_identity =
+            |bytes: &[u8; 96]| bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0);
+        for key in &raw_coin_keys {
+            if (key.public_key[0] & 0x80) == 0 || (key.public_key[0] & 0x40) != 0 {
+                return Err(Error::InvalidKey);
+            }
+            if !ids.contains(&key.dealer) {
+                return Err(Error::InvalidGenesis);
+            }
+            nonempty_ordered(&key.subsets, |s| s.subset.digest(&chain))?;
+            let mut key_subsets = std::collections::BTreeSet::new();
+            for s in &key.subsets {
+                if s.commitment.len() != s.subset.t() + 1
+                    || s.commitment.first() != Some(&key.public_key)
+                {
+                    return Err(Error::InvalidKey);
+                }
+                if s.subset.members.iter().any(|m| !ids.contains(m)) {
+                    return Err(Error::InvalidGenesis);
+                }
+                key_subsets.insert(s.subset.digest(&chain));
+            }
+            required.push(key_subsets);
+        }
+        Self::check_views_cover_coin_subsets(&chain, &validators, &ids, &required)?;
+
+        // Check each distinct non-identity G2 point once.
+        let mut checked_points = std::collections::BTreeSet::new();
+        let mut validate_point = |bytes: [u8; 96], allow_identity: bool| {
+            if is_canonical_identity(&bytes) {
+                return if allow_identity {
+                    Ok(CoinKey(bytes))
+                } else {
+                    Err(Error::InvalidKey)
+                };
+            }
+            if (bytes[0] & 0x80) == 0 || (bytes[0] & 0x40) != 0 {
+                return Err(Error::InvalidKey);
+            }
+            if checked_points.insert(bytes) && !check(&bytes) {
+                return Err(Error::InvalidKey);
+            }
+            Ok(CoinKey(bytes))
+        };
+        let mut coin_keys = Vec::with_capacity(raw_coin_keys.len());
+        for key in raw_coin_keys {
+            let public_key = validate_point(key.public_key, false)?;
+            let mut subsets = Vec::with_capacity(key.subsets.len());
+            for s in key.subsets {
+                let commitment = s
+                    .commitment
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| validate_point(p, i != 0))
+                    .collect::<Result<Vec<_>, _>>()?;
+                subsets.push(StartCoinSubset {
+                    subset: s.subset,
+                    commitment,
+                });
+            }
+            coin_keys.push(StartCoinKey {
+                dealer: key.dealer,
+                public_key,
+                subsets,
+            });
+        }
+
+        // Verify ML-DSA signatures last.
+        for validator in &mut validators {
+            let view = validator.first_view.view();
+            verify(
+                view.owner,
+                &validator.cobalt_public_key,
+                VIEW_TAG,
+                &view.encode(),
+                &validator.first_view.signature,
+            )?;
+            validator.first_view.verified = true;
+        }
+        Ok(Self {
             chain,
             validators,
             coin_keys,
-            w_ms: r.u64()?,
-            d_ms: r.u64()?,
-        };
-        r.finish()?;
-        content.check_content()?;
-        for validator in &mut content.validators {
-            validator.first_view.verified = true;
-        }
-        Ok(content)
+            w_ms,
+            d_ms,
+        })
     }
 
     /// Digest of a canonical start content. Validate locally constructed content first.

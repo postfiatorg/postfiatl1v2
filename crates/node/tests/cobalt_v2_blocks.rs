@@ -1416,3 +1416,206 @@ fn coin_book_must_match_the_start_commitments_on_create_and_restart() {
     assert!(start(true, false).is_err());
     assert!(!snapshot.exists());
 }
+
+#[test]
+fn discard_preparation_and_reopen_enforce_store_bounds_and_refusals() {
+    let c = setup(false);
+
+    // Unexpected file inside cobalt-v2.blocks prevents fresh creation cleanup.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("0");
+    let blocks = root.join("cobalt-v2.blocks");
+    fs::create_dir_all(&blocks).unwrap();
+    fs::write(blocks.join("00000000000000000001.block"), b"final").unwrap();
+    assert!(create(tmp.path(), 0, &c).is_err());
+
+    // Corrupt tip checksum inside cobalt-v2.blocks prevents fresh creation cleanup.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("0");
+    let blocks = root.join("cobalt-v2.blocks");
+    fs::create_dir_all(&blocks).unwrap();
+    fs::write(blocks.join("tip"), vec![0u8; 88]).unwrap();
+    assert!(create(tmp.path(), 0, &c).is_err());
+
+    // Non-zero height tip (even with valid checksum) prevents fresh creation cleanup.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("0");
+    let blocks = root.join("cobalt-v2.blocks");
+    fs::create_dir_all(&blocks).unwrap();
+    let mut tip = 1u64.to_be_bytes().to_vec();
+    tip.extend([0u8; 48]);
+    tip.extend(sha3_256_bytes(&tip));
+    fs::write(blocks.join("tip"), tip).unwrap();
+    assert!(create(tmp.path(), 0, &c).is_err());
+
+    // Symlink in place of cobalt-v2.blocks prevents fresh creation cleanup.
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("0");
+        let target = tmp.path().join("target");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("cobalt-v2.blocks")).unwrap();
+        assert!(create(tmp.path(), 0, &c).is_err());
+    }
+
+    // Oversized start file is rejected with bounded read on reopen.
+    let tmp = tempfile::tempdir().unwrap();
+    drop(create(tmp.path(), 0, &c).unwrap());
+    fs::write(tmp.path().join("0/cobalt-v2.blocks/start"), vec![0u8; 64]).unwrap();
+    assert!(matches!(
+        open(tmp.path(), 0, &c),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+}
+
+#[test]
+fn start_refusals_chained_tip_pending_cleanup_and_snapshot_preservation() {
+    let c = setup(false);
+
+    // CobaltV2BlockNode::start refusals: wrong z_ms, wrong view chain, wrong genesis,
+    // rejected coin commitment key, mismatched initial view.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut bad_z = c.clone();
+    bad_z.start.z_ms += STEP;
+    assert!(create(tmp.path(), 0, &bad_z).is_err());
+
+    let mut bad_chain_cfg = config(0, &c);
+    bad_chain_cfg.view.chain.protocol_version += 1;
+    assert!(Node::create_new(
+        tmp.path().join("bad-chain"),
+        bad_chain_cfg,
+        c.clone(),
+        signer(0),
+        &check_cobalt_coin_key,
+    )
+    .is_err());
+
+    let mut bad_genesis_cfg = config(0, &c);
+    bad_genesis_cfg.genesis.first_time += STEP;
+    assert!(Node::create_new(
+        tmp.path().join("bad-genesis"),
+        bad_genesis_cfg,
+        c.clone(),
+        signer(0),
+        &check_cobalt_coin_key,
+    )
+    .is_err());
+
+    assert!(Node::create_new(
+        tmp.path().join("bad-coin-check"),
+        config(0, &c),
+        c.clone(),
+        signer(0),
+        &|_| false,
+    )
+    .is_err());
+
+    let mut bad_view_cfg = config(0, &c);
+    bad_view_cfg.view = TrustView::new(
+        chain(),
+        id(0),
+        1,
+        1,
+        vec![EssentialSubset::new(vec![id(0)], 0, 1).unwrap()],
+    )
+    .unwrap();
+    assert!(Node::create_new(
+        tmp.path().join("bad-view"),
+        bad_view_cfg,
+        c.clone(),
+        signer(0),
+        &check_cobalt_coin_key,
+    )
+    .is_err());
+
+    // Commit two blocks, verify pending is removed on commit, chained tip catches
+    // tampering with block 1 even with a recomputed block-1 checksum, and a bad
+    // block store fails BEFORE rewriting the runtime snapshot.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut node = create(dir, 0, &c).unwrap();
+    let t = c.start.first_check_t_ms();
+    let store = dir.join("0/cobalt-v2.blocks");
+    let b1 = CobaltBlock {
+        height: 1,
+        x_ms: t + W,
+        fields: CobaltBlockFields {
+            z_ms: t - STEP,
+            listed: vec![],
+        },
+    };
+    let proposed = node.propose_block(1, t + W).unwrap().unwrap();
+    assert_eq!(proposed, b1);
+    assert!(store.join("pending").exists());
+    node.commit_block(b1.clone()).unwrap();
+    assert!(
+        !store.join("pending").exists(),
+        "pending file must be removed once its block is committed"
+    );
+
+    let b2 = CobaltBlock {
+        height: 2,
+        x_ms: t + W + STEP,
+        fields: CobaltBlockFields {
+            z_ms: t - STEP,
+            listed: vec![],
+        },
+    };
+    node.commit_block(b2).unwrap();
+    drop(node);
+
+    // A pending file with height > last_height + 1 is rejected on reopen.
+    let bad_pending = CobaltBlock {
+        height: 4,
+        x_ms: t + W + 2 * STEP,
+        fields: CobaltBlockFields {
+            z_ms: t - STEP,
+            listed: vec![],
+        },
+    };
+    let mut pbytes = bad_pending.height.to_be_bytes().to_vec();
+    pbytes.extend(bad_pending.x_ms.to_be_bytes());
+    pbytes.extend(bad_pending.fields.encode().unwrap());
+    pbytes.extend(sha3_256_bytes(&pbytes));
+    fs::write(store.join("pending"), &pbytes).unwrap();
+    assert!(open(dir, 0, &c).is_err());
+    fs::remove_file(store.join("pending")).unwrap();
+
+    // Tamper with block 1's x_ms (keeping height 2 and tip untouched and
+    // recomputing block 1's own checksum validly). Chained tip MUST reject it,
+    // and cobalt-v2.snapshot must NOT be rewritten even with a new initial_now_ms.
+    let snap_path = dir.join("0/cobalt-v2.snapshot");
+    let snap_before = fs::read(&snap_path).unwrap();
+    let block1_path = store.join("00000000000000000001.block");
+    let block1_orig = fs::read(&block1_path).unwrap();
+    let mut b1_tampered = b1.clone();
+    b1_tampered.x_ms += 1;
+    let mut tbytes = b1_tampered.height.to_be_bytes().to_vec();
+    tbytes.extend(b1_tampered.x_ms.to_be_bytes());
+    tbytes.extend(b1_tampered.fields.encode().unwrap());
+    tbytes.extend(sha3_256_bytes(&tbytes));
+    fs::write(&block1_path, &tbytes).unwrap();
+
+    let mut reopen_cfg = config(0, &c);
+    reopen_cfg.initial_now_ms = Some(t + 4 * STEP);
+    reopen_cfg.known_keys.push(public(REPLACEMENT));
+    assert!(Node::open_existing(
+        dir.join("0"),
+        reopen_cfg,
+        c.clone(),
+        signer(0),
+        &check_cobalt_coin_key,
+    )
+    .is_err());
+    assert_eq!(
+        fs::read(&snap_path).unwrap(),
+        snap_before,
+        "failed block-store verification must not rewrite cobalt-v2.snapshot"
+    );
+
+    // Restore block 1 and verify reopen succeeds cleanly.
+    fs::write(&block1_path, &block1_orig).unwrap();
+    assert_eq!(open(dir, 0, &c).unwrap().state().last_height, 2);
+}

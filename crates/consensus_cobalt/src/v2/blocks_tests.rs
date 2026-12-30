@@ -1570,3 +1570,314 @@ fn cob_11_start_block_rejects_duplicate_block_keys() {
         Err(Error::InvalidGenesis)
     );
 }
+
+#[test]
+fn start_content_decode_orders_cheap_checks_before_deduped_points_and_signatures() {
+    use postfiat_crypto_provider::take_signature_verifications;
+    use std::cell::Cell;
+
+    let c = content(false);
+    let wire = c.encode().unwrap();
+    let point_checks = Cell::new(0usize);
+    let counting = |point: &[u8; 96]| {
+        point_checks.set(point_checks.get() + 1);
+        check(point)
+    };
+    take_signature_verifications();
+    let decoded = StartContent::decode(&wire, &counting).unwrap();
+    assert_eq!(decoded, c);
+    // Two coin keys share only two distinct non-identity G2 points (0x81, 0x82)
+    // across 10 wire positions; decode checks each distinct point once.
+    assert_eq!(point_checks.get(), 2);
+    assert_eq!(take_signature_verifications(), 6);
+
+    let reject_early = |bad: &[u8], expected: Error| {
+        point_checks.set(0);
+        take_signature_verifications();
+        assert_eq!(StartContent::decode(bad, &counting), Err(expected));
+        assert_eq!(point_checks.get(), 0, "point check ran before cheap check");
+        assert_eq!(
+            take_signature_verifications(),
+            0,
+            "ML-DSA verify ran before cheap check"
+        );
+    };
+
+    // Trailing byte rejected before any point or signature check.
+    let mut trailing = wire.clone();
+    trailing.push(0);
+    reject_early(&trailing, Error::TrailingBytes);
+
+    // Bad W and D (0, non-multiple of 15s, sum overflow) rejected in decode
+    // before any point or signature check.
+    let tail = wire.len() - 16;
+    for (w_ms, d_ms) in [
+        (0, D),
+        (W, 0),
+        (W + 1, D),
+        (W, D + 1),
+        (u64::MAX / STEP * STEP, STEP),
+    ] {
+        let mut bad = wire.clone();
+        bad[tail..tail + 8].copy_from_slice(&w_ms.to_be_bytes());
+        bad[tail + 8..].copy_from_slice(&d_ms.to_be_bytes());
+        reject_early(&bad, Error::InvalidTime);
+    }
+
+    // Duplicate ledger_name rejected in validate, encode and decode (COB-21 (3)).
+    let mut dup_name = c.clone();
+    dup_name.validators[1].ledger_name = dup_name.validators[0].ledger_name.clone();
+    assert_eq!(dup_name.validate(NOON), Err(Error::InvalidGenesis));
+    assert_eq!(dup_name.encode(), Err(Error::InvalidGenesis));
+    let mut dup_name_wire = wire.clone();
+    let v0_offset = chain().encode().len() + 2;
+    let v_width = 2 * 2592 + 3 + c.validators[0].first_view.encode().len();
+    let name_pos_0 = v0_offset + 2 * 2592 + 1;
+    let name_pos_1 = v0_offset + v_width + 2 * 2592 + 1;
+    dup_name_wire.copy_within(name_pos_0..name_pos_0 + 2, name_pos_1);
+    reject_early(&dup_name_wire, Error::InvalidGenesis);
+
+    // Identity coin public key (on the last key so sorted order holds) rejected
+    // in validate and wire decode before any point check or ML-DSA verify.
+    let mut bad_id_key = c.clone();
+    let mut id_point = [0u8; 96];
+    id_point[0] = 0xc0;
+    let id_key = CoinKey::coefficient(id_point).unwrap();
+    let last_key = bad_id_key.coin_keys.last_mut().unwrap();
+    last_key.public_key = id_key.clone();
+    for s in &mut last_key.subsets {
+        s.commitment[0] = id_key.clone();
+    }
+    assert_eq!(bad_id_key.validate(NOON), Err(Error::InvalidKey));
+    let mut identity_wire = wire.clone();
+    let needle = [
+        c.coin_keys[1].dealer.0.as_slice(),
+        c.coin_keys[1].public_key.as_bytes().as_slice(),
+    ]
+    .concat();
+    let last_pk_offset = identity_wire
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .unwrap()
+        + 32;
+    identity_wire[last_pk_offset..last_pk_offset + 96].copy_from_slice(&id_point);
+    reject_early(&identity_wire, Error::InvalidKey);
+
+    // Bad first_slot rejected in decode before any point or signature check.
+    let mut bad_slot = c.clone();
+    let i0 = six()
+        .ids
+        .iter()
+        .position(|&id| id == c.validators[0].validator_id())
+        .unwrap();
+    let mut v = uniform(i0);
+    v.first_slot = 2;
+    bad_slot.validators[0].first_view = v.sign(&six().keys[i0]).unwrap();
+    let bad_slot_wire = bad_slot.encode().unwrap();
+    reject_early(&bad_slot_wire, Error::InvalidView);
+}
+
+#[test]
+fn check_block_rejects_wrong_chain_and_invalid_listed_times() {
+    let start = start();
+    let t = start.first_check_t_ms();
+    let z = t + 2 * STEP;
+    let x = z + W;
+
+    let mut wrong_chain = amendment(1, ID, fee(1));
+    wrong_chain.chain.protocol_version += 1;
+    let b = block(
+        1,
+        x,
+        z,
+        vec![ListedAmendment {
+            time_ms: t,
+            amendment: wrong_chain,
+        }],
+    );
+    assert_eq!(
+        state(&start).apply_block(&b),
+        Err(BlockApplyError::WrongChain)
+    );
+
+    // Non-multiple of 15s, earlier than first_check_t_ms, and later than Z.
+    for bad_time in [t + 1, t - STEP, z + STEP] {
+        let b = block(
+            1,
+            x,
+            z,
+            vec![ListedAmendment {
+                time_ms: bad_time,
+                amendment: amendment(1, ID, fee(1)),
+            }],
+        );
+        assert_eq!(
+            state(&start).apply_block(&b),
+            Err(BlockApplyError::InvalidListedTime)
+        );
+    }
+
+    // Decreasing time between slot 1 and slot 2 in the same block.
+    let a1 = amendment(1, ID, fee(1));
+    let a2 = amendment(2, a1.digest().unwrap(), fee(2));
+    let decreasing = block(
+        1,
+        x,
+        z,
+        vec![
+            ListedAmendment {
+                time_ms: t + STEP,
+                amendment: a1,
+            },
+            ListedAmendment {
+                time_ms: t,
+                amendment: a2,
+            },
+        ],
+    );
+    assert_eq!(
+        state(&start).apply_block(&decreasing),
+        Err(BlockApplyError::InvalidListedTime)
+    );
+}
+
+#[test]
+fn check_prefix_rejects_mismatched_first_time_and_chain() {
+    let s = start();
+    let e = engine(&s, 0);
+    let z = s.z_ms;
+    let b = block(1, z + W + STEP, z, vec![]);
+
+    // Mismatched first_time (different start block x_ms shifts first_check_t_ms).
+    let other_start = StartBlock::new(s.x_ms + STEP, s.id, s.content.clone()).unwrap();
+    let other_state = state(&other_start);
+    let b2 = block(1, other_start.z_ms + W + STEP, other_start.z_ms, vec![]);
+    assert_eq!(
+        may_vote(&e, &other_state, &capable(), &b2),
+        VoteOutcome::Refuse(BlockVoteRefusal::WrongStart)
+    );
+
+    // Mismatched chain on engine vs replay state.
+    let mut other_chain = chain();
+    other_chain.protocol_version += 1;
+    let other_view = TrustView::new(
+        other_chain,
+        six().ids[0],
+        1,
+        1,
+        vec![subset(&six().ids, 1, 5)],
+    )
+    .unwrap();
+    let mut other_genesis = s.genesis(catalog());
+    other_genesis.start_digest = s.id;
+    let other_engine = SlotsEngine::new(
+        other_view,
+        &six().keys[0],
+        &six().public,
+        other_genesis,
+        &check,
+    )
+    .unwrap();
+    assert_eq!(
+        may_vote(&other_engine, &state(&s), &capable(), &b),
+        VoteOutcome::Refuse(BlockVoteRefusal::WrongStart)
+    );
+}
+
+#[test]
+fn proof_without_text_blocks_proposal_and_verifies_supplied_text_by_digest() {
+    let s = start();
+    let t = s.first_check_t_ms();
+    let a = amendment(1, ID, fee(7));
+    let other = amendment(1, ID, fee(8));
+    let mut net = network(&s);
+    net.propose(0, &a);
+    net.drain();
+    for i in 0..6 {
+        net.tick(i, t);
+    }
+    net.settle(1, false, false);
+
+    // Build a fresh validator that receives ONLY the ratified proof (ACCEPT + FINISH)
+    // and the CHECKs for T, WITHOUT the amendment text.
+    let mut proof_only = engine(&s, 5);
+    proof_only.advance_time(t);
+    let _ = proof_only.tick(t).unwrap();
+    for frame in &net.nodes[0].slot_proof(1).unwrap().frames {
+        let _ = proof_only.receive(frame);
+    }
+    for frame in net.nodes[0].stored_messages() {
+        let code = frame[4 + chain().encode().len() + 40];
+        if code == 4 {
+            let _ = proof_only.receive(frame);
+        }
+    }
+    assert!(proof_only.is_complete_at_t(t));
+    assert!(proof_only.ratified().contains_key(&1));
+    assert!(proof_only.amendment(a.digest().unwrap()).is_none());
+
+    let replay = state(&s);
+    // Cannot propose without the amendment text.
+    assert_eq!(
+        propose_block(&proof_only, &replay, 1, t + W),
+        Err(BlocksStopped)
+    );
+    // Voting still authenticates a proposal carrying the matching text by digest.
+    let good = block(
+        1,
+        t + W,
+        t,
+        vec![ListedAmendment {
+            time_ms: t,
+            amendment: a,
+        }],
+    );
+    assert_eq!(
+        may_vote(&proof_only, &replay, &capable(), &good),
+        VoteOutcome::Vote
+    );
+    // Voting refuses a proposal carrying a different text whose digest does not match.
+    let mismatched = block(
+        1,
+        t + W,
+        t,
+        vec![ListedAmendment {
+            time_ms: t,
+            amendment: other,
+        }],
+    );
+    assert_eq!(
+        may_vote(&proof_only, &replay, &capable(), &mismatched),
+        VoteOutcome::Refuse(BlockVoteRefusal::ListMismatch)
+    );
+}
+
+#[test]
+fn is_fastpay_setting_matches_all_fourteen_spec_names_only() {
+    let expected = [
+        "storage_price",
+        "V",
+        "load_limit",
+        "max_bytes",
+        "max_work",
+        "order_min_fee",
+        "fee_bytes_per_unit",
+        "order_ml_dsa_87_fee",
+        "order_slh_dsa_fee",
+        "deposit_min_fee",
+        "deposit_new_coin_fee",
+        "deposit_ml_dsa_87_fee",
+        "deposit_slh_dsa_fee",
+        "accepted_signature_kinds",
+    ];
+    assert_eq!(expected.len(), 14);
+    for name in expected {
+        assert!(is_fastpay_setting(name), "missing FastPay setting {name}");
+    }
+    for non_fastpay in ["fee", "reference_price", "upgrade", "v", ""] {
+        assert!(
+            !is_fastpay_setting(non_fastpay),
+            "unexpected FastPay setting {non_fastpay}"
+        );
+    }
+}
