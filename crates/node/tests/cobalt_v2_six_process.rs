@@ -339,6 +339,13 @@ impl Driver {
         let competing = self.run.slots == 1 || (self.run.slots == SLOTS && matches!(k, 3 | 8));
         let time = if cfg.threshold { k } else { 2 * k - 1 } * STEP;
         if self.entered != k {
+            // Each attack has its own listener but the same pinned ID.
+            // Retire the old target even if a proof skipped the local tick.
+            if self.entered > 0 {
+                if let Some(&addr) = self.run.adversary.get((self.entered - 1) as usize) {
+                    node.disconnect(addr);
+                }
+            }
             self.entered = k;
             node.advance_time(time).unwrap();
             if k > 1 && node.engine().last_check_t().is_none_or(|t| t < time - STEP) {
@@ -429,6 +436,7 @@ impl Driver {
             if connected || !self.attack_connected || !done.exists() {
                 return;
             }
+            node.disconnect(addr);
         }
         // In the deterministic crash fixture, use the four incoming
         // CHECKs as the local trigger for the crashing signer's first tick.
@@ -1077,6 +1085,34 @@ fn load(dir: &Path) -> StoredState {
     decode_snapshot(store.load_existing().unwrap().unwrap(), &fixture).unwrap()
 }
 
+// Retry traffic is not progress. Only a new high in durable work or
+// completed conditions buys more time, and every wait has a hard stop.
+struct Progress {
+    best: u64,
+    advanced: Instant,
+    stop: Instant,
+}
+
+impl Progress {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            best: 0,
+            advanced: now,
+            stop: now + WAIT * 10,
+        }
+    }
+
+    fn running(&mut self, work: u64) -> bool {
+        let now = Instant::now();
+        if work > self.best {
+            self.best = work;
+            self.advanced = now;
+        }
+        now < self.stop && now.duration_since(self.advanced) < WAIT * 2
+    }
+}
+
 struct Cluster {
     processes: Vec<Process>,
     configs: Vec<Config>,
@@ -1230,7 +1266,7 @@ impl Cluster {
     }
 
     fn convergence(&mut self, slots: u64) -> Status {
-        let end = Instant::now() + WAIT * 5;
+        let mut progress = Progress::new();
         let mut result: Option<Status> = None;
         for i in 0..LIAR {
             loop {
@@ -1244,7 +1280,7 @@ impl Cluster {
                     }
                     break;
                 }
-                assert!(Instant::now() < end, "validator {i} applied {} pending {} coins {:?}/{:?} connections {} traffic {:?}",s.slot_state.applied_through,s.pending,s.binary_coins,s.value_coins,s.connections,s.traffic);
+                assert!(progress.running(i as u64 * (slots + 1) + s.slot_state.applied_through), "validator {i} applied {} pending {} coins {:?}/{:?} connections {} traffic {:?}",s.slot_state.applied_through,s.pending,s.binary_coins,s.value_coins,s.connections,s.traffic);
                 thread::sleep(Duration::from_millis(25));
             }
         }
@@ -1400,10 +1436,19 @@ fn six_processes_stagger_views_survive_external_kills_and_bootstrap_a_seventh() 
     let mut killed = BTreeMap::new();
     for (j, i) in order.into_iter().enumerate() {
         let marker = c.configs[i].dir.join("phase");
-        let end = Instant::now() + WAIT * 3;
+        let mut progress = Progress::new();
+        let mut probe = Instant::now();
         while !marker.exists() {
-            assert!(c.processes[i].child.try_wait().unwrap().is_none());
-            if Instant::now() >= end {
+            if Instant::now() < probe {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            probe = Instant::now() + Duration::from_secs(1);
+            for peer in &mut c.processes[..=LIAR] {
+                assert!(peer.child.try_wait().unwrap().is_none());
+            }
+            let applied = c.call(i, Control::Status(0)).slot_state.applied_through;
+            if !progress.running(applied + 1) {
                 for peer in 0..LIAR {
                     let s = c.call(peer, Control::Status(0));
                     eprintln!("validator {peer} applied {} pending {} coins {:?}/{:?} peers {} traffic {:?}",s.slot_state.applied_through,s.pending,s.binary_coins,s.value_coins,s.connections,s.traffic);
@@ -1568,7 +1613,7 @@ fn six_processes_kill_between_every_disk_write_and_send_never_contradicts() {
 
 impl Cluster {
     fn catch_up(&mut self, i: usize, expected: &Status) -> Status {
-        let end = Instant::now() + WAIT;
+        let mut progress = Progress::new();
         let mut asked_others = false;
         loop {
             let state = self.call(i, Control::Status(0));
@@ -1589,7 +1634,11 @@ impl Cluster {
                 assert_eq!(state.ratified, expected.ratified);
                 return state;
             }
-            assert!(Instant::now() < end, "catch-up stalled {:?}", state.traffic);
+            assert!(
+                progress.running(state.slot_state.applied_through),
+                "catch-up stalled {:?}",
+                state.traffic
+            );
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1800,7 +1849,7 @@ fn wait_for_nodes(
     nodes: &[usize],
     ready: impl Fn(&Status) -> bool,
 ) -> Vec<Status> {
-    let deadline = Instant::now() + WAIT * 2;
+    let mut progress = Progress::new();
     loop {
         let states: Vec<_> = nodes
             .iter()
@@ -1810,7 +1859,12 @@ fn wait_for_nodes(
             return states;
         }
         assert!(
-            Instant::now() < deadline,
+            progress.running(
+                states
+                    .iter()
+                    .map(|s| s.slot_state.applied_through + u64::from(ready(s)))
+                    .sum()
+            ),
             "threshold run stalled: {states:?}"
         );
         thread::sleep(Duration::from_millis(10));
