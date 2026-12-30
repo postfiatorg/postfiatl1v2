@@ -388,6 +388,26 @@ fn coin_gossip() -> [MessageBody; 2] {
 }
 
 #[test]
+fn live_vote_history_remembers_a_full_rotation_and_evicts_the_oldest() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    let (remote, _) = connect(&mut a, &mut b);
+    let peer = a.peers.get_mut(&remote).unwrap();
+    // Only exercise accounting. Vary the payload without signing 4097 votes.
+    let mut frame = vote(1, 1);
+    let mut repeated = |index: u32| {
+        frame[4..8].copy_from_slice(&index.to_be_bytes());
+        peer.repeated_live_vote(&frame)
+    };
+    for index in 0..4096 {
+        assert!(!repeated(index));
+    }
+    assert!(repeated(0));
+    assert!(!repeated(4096));
+    assert!(!repeated(0));
+}
+
+#[test]
 fn duplicate_charge_preserves_the_ordinary_coin_point_and_non_coin_penalty() {
     let mut cfg = TransportConfig::default();
     cfg.charges.decay_per_sec = 0;
@@ -395,7 +415,7 @@ fn duplicate_charge_preserves_the_ordinary_coin_point_and_non_coin_penalty() {
     let mut b = server(1, cfg);
     let (remote, other) = connect(&mut a, &mut b);
     let [share, coin] = coin_gossip().map(|body| message(1, 1, body).encode(Some(key(1))).unwrap());
-    for (frame, total) in [(share, 1), (coin, 2), (vote(1, 1), 19)] {
+    for (frame, total) in [(share, 1), (coin, 2), (vote(1, 1), 3), (vote(1, 1), 20)] {
         let received = deliver_at(&mut a, &mut b, other, &frame, Instant::now());
         assert!(!received.requested);
         assert_eq!(
@@ -2171,5 +2191,197 @@ fn a_frame_started_before_the_header_deadline_can_finish_but_cannot_buy_more_tim
         if is_header {
             assert_idle_deadline(&mut a, remote, finish);
         }
+    }
+}
+
+#[test]
+fn later_higher_id_dial_does_not_close_the_confirmed_lower_id_connection() {
+    assert!(id(0) < id(1));
+    let mut lower = server(0, TransportConfig::default());
+    let mut higher = server(1, TransportConfig::default());
+    let (outbound, inbound) = connect(&mut lower, &mut higher);
+    assert!(lower.peers[&outbound].first_received.is_none());
+    let target = lower.local_addr().unwrap();
+    // Without an expected ID the higher dialer only learns of the
+    // collision after the listener has authenticated its hello.
+    higher.connect(target).unwrap();
+    until(|| {
+        lower.poll().unwrap();
+        higher.poll().unwrap();
+        higher.dials.is_empty() && higher.pending.is_empty()
+    });
+    assert_eq!(higher.peers().collect::<Vec<_>>(), [inbound]);
+    answer_confirmation(&mut lower, &mut higher, inbound);
+    assert!(lower.peers[&outbound].first_received.is_some());
+    assert_eq!(
+        higher.connect_expected(target, id(0)).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn pinned_dial_is_unique_by_identity_even_at_a_different_address() {
+    let mut a = server(0, TransportConfig::default());
+    let b = server(1, TransportConfig::default());
+    let other = server(2, TransportConfig::default()).local_addr().unwrap();
+    a.connect_expected(b.local_addr().unwrap(), id(1)).unwrap();
+    let check = |a: &mut CobaltV2Transport<'_>| {
+        assert_eq!(
+            a.connect_expected(other, id(1)).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    };
+    check(&mut a);
+    until(|| {
+        a.poll().unwrap();
+        !a.pending.is_empty()
+    });
+    check(&mut a);
+}
+
+#[test]
+fn first_live_check_batch_after_catch_up_is_ordinary_but_repeats_are_penalized() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut a = server(0, cfg);
+    let mut b = server(1, cfg);
+    a.set_view_members(BTreeSet::from([id(1)]));
+    let (remote, other) = connect(&mut a, &mut b);
+    let checks: Vec<_> = (1..=64)
+        .map(|t| {
+            message(
+                1,
+                0,
+                MessageBody::Check {
+                    time: t * 15000,
+                    pairs: vec![],
+                },
+            )
+            .encode(Some(key(1)))
+            .unwrap()
+        })
+        .collect();
+    // The engine already knows all these votes from another connection.
+    for frame in &checks {
+        let event = deliver_at(&mut a, &mut b, other, frame, Instant::now());
+        assert_eq!(
+            a.charge(&event, PeerCharge::Duplicate).unwrap(),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(a.peers[&remote].charges.score, 64_000);
+    for frame in &checks {
+        let event = deliver_at(&mut a, &mut b, other, frame, Instant::now());
+        if a.charge(&event, PeerCharge::Duplicate).unwrap() == ChargeResult::ShouldDrop {
+            break;
+        }
+    }
+    assert_eq!(a.charge_drops(), 1);
+}
+
+#[test]
+fn anonymous_reverse_dial_cannot_evict_a_confirmed_higher_id_listener() {
+    assert!(id(0) < id(1));
+    let mut lower = server(0, TransportConfig::default());
+    let mut higher = server(1, TransportConfig::default());
+    let (_, inbound) = connect(&mut higher, &mut lower);
+    lower.connect(higher.local_addr().unwrap()).unwrap();
+    until(|| {
+        higher.poll().unwrap();
+        lower.poll().unwrap();
+        lower.dials.is_empty() && lower.pending.is_empty()
+    });
+    assert_eq!(lower.peers().collect::<Vec<_>>(), [inbound]);
+    deliver_at(
+        &mut higher,
+        &mut lower,
+        inbound,
+        &vote(0, 1),
+        Instant::now(),
+    );
+}
+
+#[test]
+fn closed_socket_is_retired_before_a_ready_dial_is_admitted() {
+    let mut lower = server(0, TransportConfig::default());
+    let mut higher = server(1, TransportConfig::default());
+    let (old, _) = connect(&mut lower, &mut higher);
+    let target = lower.local_addr().unwrap();
+    higher.connect(target).unwrap();
+    until(|| {
+        lower.poll().unwrap();
+        higher.poll().unwrap();
+        higher
+            .pending
+            .get(&target)
+            .is_some_and(|h| h.progress_stage() == 1)
+    });
+    lower.disconnect(old);
+    higher.poll().unwrap();
+    assert_eq!(higher.peer_id(target), Some(id(0)));
+}
+
+#[test]
+fn removal_by_id_cancels_a_dial_and_an_inbound_waiting_for_confirmation() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    let listener = b.local_addr().unwrap();
+    a.connect_expected(listener, id(1)).unwrap();
+    a.disconnect_id(id(1));
+    assert!(a.dials[&listener].cancelled);
+    until(|| {
+        a.poll().unwrap();
+        b.poll().unwrap();
+        a.dials.is_empty() && b.pending.is_empty()
+    });
+    a.connect_expected(listener, id(1)).unwrap();
+    until(|| {
+        a.poll().unwrap();
+        b.poll().unwrap();
+        a.peer_id(listener).is_some()
+    });
+    assert_eq!(b.pending.len(), 1);
+    b.disconnect_id(id(0));
+    assert!(b.pending.is_empty());
+    until(|| {
+        a.poll().unwrap();
+        a.peers.is_empty()
+    });
+}
+
+#[test]
+fn pending_address_distinguishes_expected_learned_and_confirmed_ids() {
+    for pin in [None, Some(id(1))] {
+        let mut a = server(0, TransportConfig::default());
+        let mut b = server(1, TransportConfig::default());
+        let addr = b.local_addr().unwrap();
+        a.dial(addr, pin).unwrap();
+        assert_eq!(a.connection_id(addr), pin);
+        until(|| {
+            a.poll().unwrap();
+            b.poll().unwrap();
+            a.pending.contains_key(&addr)
+        });
+        assert_eq!(a.connection_id(addr), pin);
+        assert_eq!(
+            a.connect_expected(addr, id(2)).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+        until(|| {
+            a.poll().unwrap();
+            b.poll().unwrap();
+            a.pending[&addr].remote_id.is_some()
+        });
+        assert_eq!(a.connection_id(addr), Some(id(1)));
+        assert_eq!(a.peer_id(addr), None);
+        let inbound = *b.pending.keys().next().unwrap();
+        assert_eq!(b.connection_id(inbound), Some(id(0)));
+        assert_eq!(b.peer_id(inbound), None);
+        a.disconnect_id(id(1));
+        until(|| {
+            a.poll().unwrap();
+            b.poll().unwrap();
+            a.connection_id(addr).is_none() && b.connection_id(inbound).is_none()
+        });
     }
 }
