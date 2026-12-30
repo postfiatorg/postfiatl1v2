@@ -501,7 +501,7 @@ Constant-time WASM32 model (*projected*, throughputs unmeasured). PFSH03 proving
 
 Even ideal four-worker scaling misses the 10 s target.
 
-**Prover memory.** Measure peak live arrays during the first fold separately from total prover memory. Ten weight arrays of `2^19` 48-byte elements use `240 MiB` (`circuit.rs:882-900`). Originally `b_cur` and `wb_cur` added `60 MiB` each before freeing `wb_full` (≈ 360 MiB). Phase 1-A folds `wb` first (≈ 300 MiB, identical proofs, `binius_pcs.rs:1476-1501`). Building `wb` and `wc` in separate passes (≈ 240 MiB) remains part of PFSH04 and browser qualification.
+**Prover memory.** Projected at `360 MiB`, `300 MiB` after the bit-identical first-fold reorder and `240 MiB` with two passes for browser qualification. Report peak RSS and setup separately from warm medians over at least 20 trials with two inputs and two outputs, at 1 and 16 threads. Record load, proof and payment bytes, proving with encoding and verification with decoding. Count grinding separately from sampling error.
 
 ### 7.2 Transport and DoS posture
 
