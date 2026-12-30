@@ -45,7 +45,7 @@ PFSH04 retains PFSH03 settlement and initially uses binary-tower Binius over a f
 | Exit liveness | Blocked by NAV halt, route expiry or non-`ACTIVE` bucket | Never depends on route, NAV or bucket liveness |
 | Impaired bucket | Shielded holders trapped | Exit credits the public trustline 1:1; impairment shared pari passu |
 | Freeze | Quorum `min(n, floor(5n/6)+1)` (6 of 6); renewable without limit | Quorum `ceil(5n/6)` (5 of 6); ≤ `604,800` blocks; 1 renewal; equal cooldown |
-| Blast radius | Reserve bound only | Outflow limiter `max(5% of reserve, floor)` per `14,400` blocks + launch reserve ceiling |
+| Blast radius | Reserve bound only | Shared 14,400-block limit with a wind-down allowance for fees (§5.6) and a launch reserve ceiling |
 | Hash/KDF boundary | SHA-512 (compiler) + SHA-384 (`tx_ctx`, auth digests, KDFs) + SHAKE256 (notes) | SHA-512 (compiler only) + SHAKE256/KMAC256 (pool) |
 | Envelope KDF | Two truncated HMAC-SHA-384 calls | One KMAC256 SP 800-227 combiner, ACVP vectors |
 | Viewing keys | None; all secrets from one spend seed | `ivk = dk`, `fvk = (A, dk, nk)`, independent `ovk` |
@@ -90,14 +90,14 @@ The canonical public statement is 467 bytes, in this order.
 
 `anchor_0[48] ‖ anchor_1[48] ‖ LE32(epoch_0)[4] ‖ LE32(epoch_1)[4] ‖ k_0[1] ‖ k_1[1] ‖ wind_down[1] ‖ SN_0[48] ‖ SN_1[48] ‖ C_out0[48] ‖ C_out1[48] ‖ LE64(v_mint)[8] ‖ LE64(v_unshield)[8] ‖ LE64(fee)[8] ‖ ctx[48] ‖ auth_0[48] ‖ auth_1[48]`
 
-After the counter and domain tag, absorb the proof selector first, then six LE32 parameters in order. Use interpolation width `H`, proof tree height `h`, query count `t`, degree bound `D`, work bits and committed base-field rows `M_K`. The baseline prefix is `"PFSHPK01" ‖ LE32(512) ‖ LE32(21) ‖ LE32(52) ‖ LE32(565) ‖ LE32(20) ‖ LE32(168)`. Its 32 bytes are shown in hex.
+In the initial hash, place the 32-byte prefix immediately after `0x00 ‖ "PFSH04ST"` and before the 467-byte statement. It consists of the eight-byte proof selector followed by six LE32 parameters. Use interpolation width `H`, proof tree height `h`, query count `t`, degree bound `D`, work bits and committed base-field rows `M_K`. The baseline prefix is `"PFSHPK01" ‖ LE32(512) ‖ LE32(21) ‖ LE32(52) ‖ LE32(565) ‖ LE32(20) ‖ LE32(168)`. Its 32 bytes are shown in hex.
 
 ```
 50 46 53 48 50 4b 30 31  00 02 00 00  15 00 00 00
 34 00 00 00  35 02 00 00  14 00 00 00  a8 00 00 00
 ```
 
-Use the selected parameters (§7.4). The verifier reconstructs the prefix. It adds no payment bytes. [Appendix B](#appendix-b-byte-conventions) gives the initial hash and the baseline proof order. Freeze shared transcript vectors before activation.
+The verifier reconstructs the prefix from the selected parameters (§7.4). It adds no payment bytes. [Appendix B](#appendix-b-byte-conventions) defines the field, column, proof and transcript encodings. Shared PFSH04 transcript vectors MUST be frozen before activation.
 
 The fixed proof takes 5,676 bytes for the selector (8), root (48), 116 extension scalars (5,568), nonce (48) and two counts (4). Add two vectors of `D` extension elements, `c` opened columns and `s` siblings.
 
@@ -130,10 +130,11 @@ Inner body, in wire order. PFSH03 offsets are `wire.rs:26-42` and `crates/types/
 | `pk_in0 ‖ pk_in1` (`2 × 1,952`) | 3,904 | — |
 | `sig_in0 ‖ sig_in1` (`2 × 3,309`) | 6,618 | — |
 | `auth_0 ‖ auth_1` | — | 96 |
+| Optional custody `pk_i ‖ sig_i` for each `k_i = 1` in slot order | — | `5,261·(k_0 + k_1)` |
 | `proof_len` (LE32) | 4 | 4 |
-| **Inner prefix** | **`14,170`** | **`3,792`** |
+| **Inner prefix** | **`14,170`** | **`3,792 + 5,261·(k_0 + k_1)`** |
 
-`3,792 = 14,170 − 10,522 + 96 + 48`. Totals:
+`3,792 = 14,170 − 10,522 + 96 + 48`. Totals for `k_0 = k_1 = 0` follow.
 
 | Layer | PFSH03 B | PFSH04 B |
 |---|---:|---:|
@@ -150,9 +151,9 @@ Inner body, in wire order. PFSH03 offsets are `wire.rs:26-42` and `crates/types/
 
 The archive framing is the 408-byte detached reference, one multi-payment byte, and `PQ_REHEARSAL_ARCHIVE_OVERHEAD = 334` (`crates/types/src/shielded_bridge_governance.rs:228`, `crates/types/src/pq_proof_quota.rs:288-306`, `docs/specs/pq-proof-block-quota-v1.md:32`). PFSH04 default overhead above the proof is `3,792 + 72 + 5,289 + 743 = 9,896 B`. `ARCHIVE_LIMIT` stays `160,000` (`pq_payment.rs:8`); `INNER_LIMIT` becomes `141,660 + 5,261·(k_0 + k_1)`.
 
-**Version dispatch.** At the block height, select the verifier by (outer version, inner magic, proof selector). The baseline tuple is `(2, "PFSH04", "PFSHPK01")`. Read the six-byte inner magic separately from the two kinds. Each new proof engine needs a distinct selector and an activation height. Reject unknown, mismatched, premature or retired tuples without fallback. Keep historical readers for replay. [Appendix B](#appendix-b-byte-conventions) defines the fields. The old eight-byte epoch field now holds the two read epochs (§3.6).
+**Version dispatch.** At the block height, select the verifier by (outer version, inner magic, proof selector). The baseline tuple is `(2, "PFSH04", "PFSHPK01")`. Dispatch uses the first six bytes of the eight-byte inner magic. The last two are authorization kinds `k_0` and `k_1`. Each new proof engine needs a distinct selector and an activation height. Validators MUST reject unknown, mismatched, premature or retired tuples without fallback. Keep historical readers for replay. [Appendix B](#appendix-b-byte-conventions) defines the fields. The old eight-byte epoch field now holds the two read epochs (§3.6).
 
-**Custody inputs.** Reject kinds other than 0 and 1. After both tags, append `pk_i` (1,952 bytes) then `sig_i` (3,309 bytes) for each kind 1 slot in slot order. Shield still permits real and dummy inputs together (`payment.rs:270-274,352-365`). Standard wallets use two dummies.
+**Custody inputs.** Parsers MUST reject `k_i ∉ {0, 1}`. Between `auth_0 ‖ auth_1` and `proof_len`, insert `pk_i` (1,952 bytes) then `sig_i` (3,309 bytes) for each kind 1 slot, in order from slot 0 to slot 1. Shield still permits real and dummy inputs together (`payment.rs:270-274,352-365`). Standard wallets use two dummies.
 
 | Inputs with `auth_kind = 1` | Max payment B | Max archived payment B | Max archived Shield B |
 |---:|---:|---:|---:|
@@ -317,7 +318,7 @@ The reduction MUST extract on the real winning proof while the reduction still h
 | Wallet key hierarchy | Hand-rolled HMAC-SHA-384 expand (`crates/privacy_binius_wallet/src/keys.rs:34-62`) | KMAC256 |
 | Address framing, admission & review digests, `PqFrame` metadata digest | SHA-384 (`pq_address.rs:40-43,57-58`, `private_action_admission.rs:277-280`, `wallet.rs:471-483`, `pq_proof_quota.rs:845-857,910-923`) | SHAKE256 |
 
-Only the Binius compiler uses SHA-512. PFSH04 removes SHA-384. Keep the PFSH03 hash rules for decoding and replay. [Appendix B](#appendix-b-byte-conventions) specifies the address, envelope and digest bytes.
+Only the Binius compiler uses SHA-512. PFSH04 removes SHA-384. Existing L1 payer IDs keep FIPS-202 SHA3-384. Keep the PFSH03 hash rules for decoding and replay. [Appendix B](#appendix-b-byte-conventions) specifies the address, envelope and digest bytes.
 
 ### 4.2 Envelope encryption
 
@@ -364,13 +365,13 @@ dk      = ML-KEM-1024.KeyGen(d = dk_seed[0..32], z = dk_seed[32..64])   (matches
 ### 5.1 Per-asset depth-24 trees with per-input anchors
 
 - One depth-24 SHAKE256 tree per asset series, with epochs of `2^24` leaves and a 256-anchor window (`crates/types/src/pq_tree.rs:11-13`). The asset selector stays public.
-- **Independent anchors.** For each slot check the retained root as specified in [Appendix B](#appendix-b-byte-conventions). Persist both pairs (§3.3). The inputs may come from different epochs. Each reveals its epoch, with up to `2^24` leaves.
-- **Position counters.** Pool state and wallets use `u64` for the 56-bit position (§3.4). Check conversion of `PqAsset.epoch` before use. Upgrade the format before epoch `2^32` becomes writable.
+- **Independent anchors.** Validators MUST check each retained root under [Appendix B](#appendix-b-byte-conventions). The versioned `PqPair` MUST store `(epoch_0, anchor_0)` and `(epoch_1, anchor_1)` (§3.3). The inputs may come from different epochs. Each reveals its epoch, with up to `2^24` leaves.
+- **Position counters.** Pool state and wallets use `u64` for the 56-bit position (§3.4). Before packing `pos`, implementations MUST check the `u64` to `u32` conversion of `PqAsset.epoch` and reject epochs ≥ `2^32` without truncation. Upgrade the format before epoch `2^32` becomes writable.
 - **Versioned extension.** Tag each pool head with its version. Dispatch payments under §2.3.
 
 ### 5.2 Lifecycle state machine
 
-Each asset series moves only forward through these states. The table shows PFSH04 permissions. See §7.3 for PFSH03.
+Consensus records one irreversible lifecycle per asset series. The table shows PFSH04 permissions. See §7.3 for PFSH03.
 
 | State | Shield | Internal | Exit | Collector withdrawal | Issued Exit fee |
 |---|---|---|---|---|---|
@@ -383,9 +384,9 @@ Each asset series moves only forward through these states. The table shows PFSH0
 |---|---|
 | `ACTIVE → EXIT_ONLY` | Automatic, at the first height where any holds: the family NAV is halted; the governed route has expired (`height >= expires_at_height`, `crates/types/src/shielded_bridge_governance.rs:1903-1905`) or is otherwise inactive; the backing bucket is not `ACTIVE`; or a disclosure policy activates for the series/family/registry (`pq_payment_actions.rs:413-418`, `shielded_bridge_governance.rs:3232-3248`). A governance pause also enters `EXIT_ONLY`. Irreversible for the affected series; resuming deposits requires a new governed series/route. |
 | `EXIT_ONLY → DRAINING` | Governance wind-down amendment. Irreversible. |
-| `DRAINING → CLOSED` | Automatic when `reserve == 0 && collected_fees == 0`. |
+| `DRAINING → CLOSED` | Automatic only when `aggregate_reserve == 0 && collected_fees == 0`. |
 
-Reject route retirement while `reserve + collected_fees > 0`. A successor must assume the liabilities explicitly. In PFSH04, consensus sets `wind_down` in `EXIT_ONLY` and `DRAINING` and clears it in `ACTIVE`. The 450 constraints in §2.1 allow only one real input in slot 0. Any change returns to its exact address. No transfer or merge is possible.
+For closure and route retirement, sum reserves and collected fees separately across PFSH03 and PFSH04 for the series. Consensus MUST reject retirement while `aggregate_reserve + collected_fees > 0`. A successor MUST explicitly assume outstanding liabilities. In PFSH04, consensus sets `wind_down` in `EXIT_ONLY` and `DRAINING` and clears it in `ACTIVE`. The 450 constraints in §2.1 allow only one real input in slot 0. Any change returns to its exact address. No transfer or merge is possible.
 
 ### 5.3 PFSH04 Exit liveness and impaired-bucket accounting
 
@@ -410,14 +411,16 @@ Collector withdrawal: R' = R,           C' = C − W,   L' = L + W   (R' + C' + 
 
 Outstanding bridge liabilities and backing assets are unchanged. Exit never credits a healthier series and never manufactures collateral. Holders of the original series bear any impairment pari passu under that series' public redemption rules; exiting converts a shielded claim into the same public claim and creates no treasury guarantee.
 
-**Disclosure.** Only PFSH04 Exits with proven self-change under §5.2 qualify for exemption from `pq_unsupported_disclosure`. Once disclosure takes effect, each remaining positive PFSH04 note either predates it or holds the same owner’s change.
+**Disclosure.** Consensus MUST exempt PFSH04 Exits in `EXIT_ONLY` and `DRAINING` from `pq_unsupported_disclosure`. These Exits prove self-change under §5.2. PFSH03 Exits MUST still pass the disclosure check.
 
 ### 5.4 Wind-down and dust
 
 - **Collector withdrawal.** `pq_private_fee_withdraw_v1` (`shielded_bridge_governance.rs:186`) is allowed from `EXIT_ONLY` onward without reopening deposits. Today `withdraw_fees` requires active settlement and a live route (`pq_payment_actions.rs:490-543`, `:499-508`, `:523-531`), so a paused pool cannot be drained. Withdrawal enforces the checked pre/post backing transition of §5.3 (`R' = R`, `C' = C − W`, `L' = L + W`, `outstanding >= R + C`).
-- **Dust.** Apply the §5.2 zero fee only to issued PFSH04 Exits with `wind_down = 1`. This lets one atom leave. Every Exit reduces the reserve. The proof quota and admission limits still apply. Apply the exception at the same height in governance, pricing, the separate minimum in `check_pq_fee_at_height`, candidate checks, settlement, RPC quotes, native wallet, CLI and browser. Keep positive active fees and all native fees.
+- **Dust.** The issued Exit fee MUST be zero for PFSH04 with `wind_down = 1` and positive otherwise. At PFSH04 activation, governance, pricing, candidate checks, settlement, RPC quotes, the native wallet, CLI and browser MUST apply this exception together. It includes the `fee_schedule_v1` minimum (`pq_minimum_v1` in `check_pq_fee_at_height`). Keep positive active fees and all native fee rules. Every Exit reduces the reserve. Proof quotas and admission limits still apply.
 
 ### 5.5 Reformed emergency exit-freeze
+
+At PFSH04 activation, `pq_series_exit_freeze_v2` MUST replace `PQ_EXIT_FREEZE_UNTIL_V1` for both pool versions of each series. Use the old rule for earlier heights.
 
 | Rule | PFSH03 (`shielded_bridge_governance.rs:173-181,2359-2378`; `consensus_artifacts.rs:4497-4511`; `execution_actions.rs:2294-2313`) | PFSH04 (`pq_series_exit_freeze_v2(asset_id)`) |
 |---|---|---|
@@ -430,21 +433,26 @@ The two quorum formulas differ only when 6 divides `n` (`n = 25 → 21`, `n = 35
 
 ### 5.6 Automatic exit-outflow limiter and launch ceiling
 
+Both versions share one counter per series. For an Exit from version `v`, let `F` be the actual fee. At the candidate height, `F_min` is the lowest accepted issued Exit fee or the minimum PFT Exit fee for an existing destination. Use the actual payment size when computing the minimum. Exclude optional overpayment and account creation charges from `F_min`. Reject if no fee is admissible.
+
 ```
-window w          = floor(height / 14,400), per asset series (aggregate across active pool versions)
-(R_w, floor_w)    = frozen from parent state of the first block of window w (R_w = sum of reserves across versions)
+w                 = floor(height / 14,400)
+R_w               = R_03_w + R_04_w
 effective_floor_w = max(floor_w, 1) if R_w > 0 in EXIT_ONLY/DRAINING, else floor_w
-cap_w             = max(u64(u128(R_w) × 5 / 100), effective_floor_w)     (checked u128 arithmetic)
-admit Exit iff      consumed_w + X + F ≤ cap_w                           (checked u64 add; else reject)
+cap_w             = max(floor(R_w × 5 / 100), effective_floor_w)
+limit             = cap_w
+if in EXIT_ONLY/DRAINING and F_min > 0:
+    limit         = max(cap_w, min(R_v_w, 2 × F_min + 1))
+pass outflow check iff consumed_w + X + F ≤ limit
 ```
 
-- Consensus stores an authenticated per-series tuple `(window_id, R_w, floor_w, consumed_w)`. At genesis or newly created series creation at height `H_create` (no prior series state), consensus initializes `(floor(H_create / 14,400), 0, initial_floor, 0)`, where `initial_floor = 0` unless explicitly configured by genesis or the series-creation amendment. On mid-window PFSH04 activation for an existing series at height `H_act`, consensus initializes `(floor(H_act / 14,400), parent_reserve(H_act − 1), parent_floor(H_act − 1), 0)` from the prior block's state. On the first block of each new window `w > window_id`, consensus lazily snapshots `(R_w, floor_w)` from parent state and resets `consumed_w = 0`. Updates to `consumed_w` apply strictly in transaction execution order.
-- Collector withdrawals (`C' = C − W`, `R' = R`) do not touch reserve `R` and are NOT charged against `cap_w`. Governance-floor changes take effect at window `w + 1`, never mid-window. Lifecycle transitions and freezes do not reset `consumed_w`. During PFSH03/PFSH04 coexistence, both pool versions share one per-series aggregate `(R_w, floor_w, consumed_w)` so migration never doubles the per-series governance floor or exceeds the 5%/window cap. Setting `effective_floor_w ≥ 1` for nonempty wind-down reserves allows a one-atom PFSH04 Exit even when `R_w < 20` and `floor_w = 0`.
-- **Drain bound:** Assuming no intervening Shield inflows and inactive `floor_w`, two aligned windows at 28,800 blocks/day bound drain at `1 − 0.95² = 9.75%` (~10%/day); an unaligned 28,800-block interval straddling three fixed windows can drain up to `1 − 0.95³ = 14.2625%`. Intervening inflows increase subsequent `R_{w+1}` snapshots proportionally; when `effective_floor_w > floor(R_w × 5 / 100)`, `effective_floor_w` governs for small pools.
-- A partial Exit must fit `X + F` in the remaining allowance. For PFSH04 change during wind-down, see §5.2.
+- Consensus MUST authenticate `(w, R_03_w, R_04_w, floor_w, consumed_w)`. At the first block of every window, even an empty block, snapshot each version’s reserve `R_v_w` and the governance floor from its parent. At mid-window activation use the activation block’s parent. At genesis or series creation start with zero reserves and the configured initial floor (default zero).
+- Start consumption at zero. Add `X + F` for every admitted Exit in execution order. Use checked `u128` for the cap and limit calculations and checked `u64` for consumption. Reject overflow. Collector withdrawals do not count. Only a new window resets consumption. Neither freezes nor lifecycle changes reset it. Floor changes take effect next window.
+- A zero-fee Exit always uses `cap_w`. Extra room for a fee applies only to that Exit. During wind-down, assume an eligible existing recipient, a fixed fee at the minimum `f` and a fresh window. A wallet can spend a note of value `V > f` in full if `V ≤ 2f + 1`. Otherwise it can debit `f + 1` and retain more than `f`. Repeat in later windows (§5.2).
+- With no inflows and only the 5% term binding, two aligned windows allow at most 9.75% outflow. An unaligned 28,800-block interval can touch three windows and allow up to 14.2625%. These percentages exclude floor and fee allowances.
 - **Launch ceiling.** Shield MUST be rejected when `R + v_mint` would exceed the per-asset governance reserve ceiling.
 
-Per-asset reserve accounting already bounds counterfeit exits by the reserve. The limiter converts any soundness failure from a drained pool into a bounded, detectable loss per window, with no human quorum required; the freeze is the second line.
+Per-asset reserve accounting already bounds counterfeit exits by the reserve. The limiter bounds outflow each window without a vote. A freeze can halt further Exits.
 
 ## 6. Honest Soundness & Formal Verification Posture
 
@@ -517,7 +525,7 @@ Constant-time WASM32 model (*projected*, throughputs unmeasured). PFSH03 proving
 
 Even ideal four-worker scaling misses the 10 s target.
 
-**Prover memory.** The two-pass prover measured `215.7 MiB`. Browser qualification remains open. Report peak RSS and setup separately from warm medians over at least 20 trials with two inputs and two outputs, at 1 and 16 threads. Record load, proof and payment bytes, proving with encoding and verification with decoding. Count grinding separately from sampling error.
+**Prover memory.** At commit `9a6dbaed1`, the two-pass PFSH04 circuit prover measured `215.7 MiB` peak process RSS across 20 runs on box c (128 cores, 16 threads, Rust 1.95 release build). Browser qualification remains open. Report peak RSS and setup separately from warm medians over at least 20 trials with two inputs and two outputs, at 1 and 16 threads. Record load, proof and payment bytes, proving with encoding and verification with decoding. Count grinding separately from sampling error.
 
 ### 7.2 Transport and DoS posture
 
@@ -565,9 +573,11 @@ byte-for-byte replay across every client.
 - [ ] Lifecycle, Shield health checks and paused collector withdrawal (§§5.2–5.4), with an archived-chain replay test. Keep the legacy rule below for all PFSH03 notes.
 - [ ] Live `PqFrame` transport wiring (§7.2).
 
-**PFSH03 wind-down.** Close Shield and Internal. Old notes leave under exactly the PFSH03 Exit rules and fees. Keep the old proof, anchor, disclosure and eligibility checks. PFSH03 cannot prove the 450 self-change checks in §2.1. Neither the dust nor the disclosure exemption applies. The shared outflow limit (§5.6) counts both versions. Claim a complete drain of the old pool only when its reserve is zero. Closure also requires an empty collector (§5.2).
+**PFSH03 wind-down.** Close Shield and Internal. Old notes MUST retain PFSH03 proof, anchor, fee, disclosure and `enabled_issue` eligibility checks. At PFSH04 activation, the per-series freeze (§5.5) and shared outflow limit (§5.6) also apply.
 
-**Phase 2 — PFSH04 activation.** Activate the new pool, format, proof, keys and controls (§§2–5) only after §7.4. Keep PFSH03 decoding and redemption. Warn that a public Exit followed by a new Shield can link the two payments. Support the Python CLI and then the user-facing wallet.
+A positive PFSH03 note at or below the required fee cannot exit alone. Wallets MUST combine such notes before Shield and Internal close where possible. PFSH03 allows at most two inputs from one epoch. Any stranded value stays backed in reserve and prevents closure and route retirement. Claim a complete PFSH03 drain only when its reserve is zero.
+
+**Phase 2 — PFSH04 activation.** Activate the new pool, format, proof, keys and controls (§§2–5) only after §7.4. Keep PFSH03 decoding and redemption. Warn that a public Exit followed by a new Shield can link the two payments. The milestone is complete only when the functionality works through the Python CLI and then the user-facing wallet.
 
 ### 7.4 Non-waivable activation gates
 
@@ -621,33 +631,42 @@ Offsets start at zero in the named object. Ranges exclude the end. Reject noncan
 | Outer 5 | Profile 2 for issued Internal and issued Exit. Profile 1 otherwise. |
 | Outer 6 | Internal 0, Shield 1, Exit 2. |
 | Outer 7..55 | PFT uses 48 zero bytes. An issued asset uses the exact source-series ID. |
-| Outer 63..71 and inner 152..160 | Issued Shield requires a positive public fee and zero inner fee. Otherwise the public fee is zero and consensus sets the inner fee. |
+| Outer 63..71 and inner 152..160 | Issued Shield requires a positive public fee and zero inner fee. Otherwise the public fee is zero. The PFT inner fee MUST meet the minimum. Issued Internal and Exit require an exact accepted fee, including zero under §5.4. |
 | Outer 71 | Payer flag 1 for Shield and 0 otherwise. The inner body starts at 72 without a payer. |
 | Shield 72..92 | Use the first 20 bytes of `SHA3-384("postfiat.address.v1" ‖ 0x00 ‖ pk)`, the existing L1 payer ID. Omit the text prefix `pf`. Reject the all-zero ID. |
 | Shield 92..100, 100..2052, 2052..5361 | Positive LE64 sequence, payer key, signature. The §3.6 prefix ends just before the signature at 2052. The inner body starts at 5361. |
 | Inner 104..112, 112..120 | Mint and exit must pass §2.1. |
 | Inner 120..152 | Exit uses twelve zero bytes then the nonzero raw 20-byte L1 recipient ID. Other modes use 32 zero bytes. |
-| Inner `3788 + 5261(k_0 + k_1)` | The LE32 proof length counts all remaining bytes, including the selector at proof 0..8 (§2.3). Require 9 through 137,868 bytes for baseline framing. Then parse and verify the full proof. |
+| Inner `(3788 + 5261(k_0 + k_1))..(3792 + 5261(k_0 + k_1))` | The LE32 length counts all remaining proof bytes. Baseline framing requires 9 through 137,868 bytes, including the eight-byte selector and at least one payload byte. Parsers MUST then read and verify the complete proof. |
 | Statement 106 | Encode `wind_down` as 0 for false or 1 for true. No payment byte carries it. |
-| Chain ID | Count exact UTF-8 bytes without normalization or terminator. Use LE64 for the length in §3.6 and BE32 in §4.3. |
+| Chain ID | Count exact UTF-8 bytes without normalization or terminator. Use LE64 for the length in §3.6 and BE32 in §4.3. The network frame requires 1 through 255 chain ID bytes. |
 | Coin preimage 0..135 | For inputs and outputs, `Coin = X(0x01 ‖ A[48] ‖ LE64(value) ‖ blinding[78])`. |
-| Pool leaf and parent | The empty leaf is 48 zero bytes. A parent is `X(0x03 ‖ left[48] ‖ right[48])`. Hash two copies of each empty node for 24 levels to get the empty root. |
+| Pool leaf and parent | The empty leaf is 48 zero bytes. A parent is `X(0x03 ‖ left[48] ‖ right[48])`. Hash two copies of each empty node for 24 levels to get the empty root. Each empty epoch starts with this root as its only retained anchor. |
 | Path `48j..48(j+1)` | Start with the coin. For siblings 0 through 23 use leaf-index bits from least significant to most significant. A zero bit puts the running node on the left. A one bit puts it on the right. |
 | Input anchor | Even for a dummy, require a retained root for that series, pool version and epoch. A dummy skips only the membership equality. The empty root is valid only if retained. |
 | Envelope 0..1568, 1568..1654, 1654..1670 | KEM ciphertext, GCM encryption of `LE64(value) ‖ blinding[78]`, then the full 16-byte tag. Derive the nonce under §4.2. Omit it from the envelope. |
 | Decoded address 0..1665 | `0x02 ‖ X(network_frame) ‖ A[48] ‖ ek[1568]`. Require a canonical ML-KEM-1024 key. |
 | Decoded address 1665..1677 | Append the first 12 bytes of `X(address[0..1665])`. |
 | Text address 0..2241 | ASCII `pfpq2` followed by unpadded URL-safe Base64 of all 1,677 decoded bytes. |
-| Digests 0..48 | Identify the statement for review and admission by `ctx`. The conflict rule in §3.6 still applies. For detached frames use `X(exact metadata bytes)`. |
-| Proof 8..56, 56..104, 4760..4808 | Read the root, `s_g1` and, ahead of the second sumcheck, `s_mask2`. Initialize with `SHA-512(0x00 ‖ "PFSH04ST" ‖ prefix[32] ‖ statement[467] ‖ root ‖ s_g1 ‖ s_mask2)` using §2.2. |
+| Digests 0..48 | Identify the statement for review and admission by `ctx`. The conflict rule in §3.6 still applies. Before PFSH04 activation, detached frames use `PQD1` with `PQC1` chunks and SHA-384. From activation, even mixed batches MUST use `PQD2` with `PQC2` chunks and `X(exact metadata bytes)`. The header and every chunk MUST carry the same digest. Reject wrong or mixed versions. |
+| Base fields | `K16 = GF(2)[x]/(x^16 + x^5 + x^3 + x + 1)`. Bit `i` is the coefficient of `x^i`, least significant first. `K = K16[Z]/(Z^2 + Z + x^11)`. Encode `a + bZ` as LE32 with `a` in the low 16 bits and `b` in the high 16. |
+| Extension scalars | `E = K[Y]/(Y^12 + Y^3 + Y + (Z + x))`. Each scalar is 48 bytes. Write the twelve `K` coefficients of `Y^0` through `Y^11` in ascending order, including zeros. Concatenate scalars in the listed order without lengths or padding. |
+| Novel basis | For each set bit `i` of coefficient index `j`, multiply the basis factors `W_i(u)/W_i(2^i)`. Here `W_i(u)` is the product of `u − a` over `K` words `0 ≤ a < 2^i`. The empty product is one. Column `q` uses the field word `0x00200000 XOR q`. |
+| Proof 0..8 | The eight ASCII selector bytes from §2.3. |
+| Proof 8..56, 56..104, 4760..4808 | Read the root and `s_g1`. During initialization read ahead to `4760..4808` for `s_mask2`. The initial state is `SHA-512(0x00 ‖ "PFSH04ST" ‖ prefix[32] ‖ statement[467] ‖ root[48] ‖ s_g1[48] ‖ s_mask2[48])` (§2.2). |
 | Absorb | Replace the state with `SHA-512(0x00 ‖ "PFS-ABS" ‖ 0x20 ‖ label ‖ state ‖ bytes)`. Labels are ASCII. |
 | Squeeze | Compute `SHA-512(counter ‖ "PFS-CH" ‖ 0x20 ‖ 0x20 ‖ label ‖ state)` twice from the same state. Byte 0x00 gives the challenge in the first 48 bytes. Byte 0x01 gives the next state. |
-| Proof 104..2840 | Squeeze `C02`. Absorb 19 rounds of 144 bytes under `S100` through `S118`. After each, squeeze the corresponding label from `C03` through `C21`. |
-| Proof 2840..2936, 2936..3224, 3224..4760 | Absorb `DEG2C`, `DEG2Z` and `RSSP` in order. Squeeze `C22`, `C23` and `C24` respectively after each absorption. |
-| Proof 4808..5576 | Absorb eight rounds of 96 bytes under `S200` through `S207`. After each, squeeze the corresponding label from `C25` through `C32`. |
-| Proof 5576..5624, 5624..32744, 32744..59864 | Absorb `BEVAL`, squeeze `C33P`, absorb `VPROX`, squeeze `C33O`, absorb `VOPEN`. Record all 64 state bytes after initialization, each squeeze and this final absorption (35 checkpoints). |
-| Proof 59864..59912 | For one-byte counters 0, 1, 2 concatenate `SHA-512(counter ‖ "PFS-C4" ‖ 0x20 ‖ 0x20 ‖ final state ‖ nonce)`. Require the low 20 bits of the first three little-endian bytes to be zero. Starting at byte 3 read 52 consecutive 21-bit indices, low bit first. Remove duplicates and sort ascending. |
-| Proof 59912..end | Read the LE16 distinct count `c`, then `c` ordered 768-byte openings. At `59914 + 768c` read the LE16 sibling count `s`, then `s` ordered 48-byte hashes. From level zero up, visit parents in ascending order and consume missing children left to right. |
+| Proof 104..2840 | Squeeze `C02`. Absorb 19 rounds of 144 bytes each, `(c_0, c_2, c_3)`, under `S100` through `S118`. After each, squeeze the corresponding label from `C03` through `C21`. |
+| Proof 2840..2936, 2936..3224, 3224..4760 | Absorb `DEG2C` with `(eval_c1, eval_c2)`, `DEG2Z` with `eval_z[0..5] ‖ eval_zg`, then `RSSP` with `rs_s_prime[0..32]`. These ranges index scalars. Squeeze `C22`, `C23` and `C24` respectively after each absorption. |
+| Proof 4808..5576 | Absorb eight rounds of 96 bytes each, `(c_0, c_2)`, under `S200` through `S207`. After each, squeeze the corresponding label from `C25` through `C32`. |
+| Proof 5576..5624, 5624..32744, 32744..59864 | Absorb `b_eval` under `BEVAL`, squeeze `C33P`, absorb `VPROX`, squeeze `C33O`, absorb `VOPEN`. `VPROX` and `VOPEN` each carry `D = 565` novel-basis coefficients in order from 0 through `D − 1`. Record all 64 state bytes after initialization, each squeeze and this final absorption (35 checkpoints). |
+| Proof 59864..59912 | This is the 48-byte nonce. Form `B[0..192]` by concatenating `SHA-512(byte(c) ‖ "PFS-C4" ‖ 0x20 ‖ 0x20 ‖ final_state[64] ‖ nonce[48])` for `c = 0, 1, 2`. Require `B[0] = B[1] = 0` and `(B[2] & 0x0f) = 0`. Ignore the high four bits of `B[2]`. Bit 0 of the little-endian stream is the low bit of `B[3]`. For `q` from 0 through 51 read bits `[21q, 21q + 21)` as an unsigned integer, least significant bit first. Deduplicate and sort ascending. |
+| Proof 59912..59914 | LE16 `c` MUST equal the distinct query count, `1 ≤ c ≤ t`. Read `c` openings in ascending query index order. No index bytes appear on the wire. |
+| Opening 0..672 | Write 168 `K` values in increasing active row order. Reserve virtual rows `0, 1, 2, 3, 4, 6, 7, 8, 10, 12, 16, 19, 20, 34, 65, 128` for second sumcheck masks. Fill the first 152 other rows in ascending order with five witness polynomials of 29 subrows each (polynomial first, then subrow), five RS mask rows and two G1 rows. The sorted union is rows 0 through 167. |
+| Opening 672..720, 720..768 | Write `b_pcs` then `b_prox`, both in `E`. |
+| Proof leaf | For column index `q` use `SHA-512(0x00 ‖ "PFS-LEAF" ‖ LE32(q) ‖ opening[768])[0..48]`. |
+| Proof from `59914 + 768c` | Read LE16 `s` then `s` sibling hashes of 48 bytes each. For each level from 0 through 20 visit the distinct touched parents `p = child_pos >> 1` in ascending order. Use known children at `2p` and `2p + 1` as left and right. For a missing child consume the next sibling. Reject a missing hash. |
+| Proof parent | Compute `SHA-512(0x00 ‖ "PFS-NODE" ‖ byte(level) ‖ LE32(p) ‖ left[48] ‖ right[48])[0..48]`. All `s` hashes MUST be consumed exactly. The sole level-21 root at position zero MUST equal proof bytes `8..56`. |
 
 ## Implementation boundary
 
