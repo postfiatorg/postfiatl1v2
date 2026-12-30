@@ -599,7 +599,6 @@ impl SignedTrustView {
     /// Structural decode of an already-approved start view from state without
     /// repeating ML-DSA verification (COB-21 (5)). Keeps `verified = false` so
     /// `StartContent::validate` will never treat it as freshly verified.
-    #[cfg(test)]
     pub(super) fn decode_approved_unchecked(bytes: &[u8]) -> Result<Self, Error> {
         let (payload, sig) = split_signature(bytes)?;
         let view = TrustView::decode(payload)?;
