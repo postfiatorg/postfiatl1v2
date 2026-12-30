@@ -1462,6 +1462,11 @@ impl<'a> CobaltV2Node<'a> {
                 return Ok(false);
             }
         };
+        // A fresh signature changes the stored-frame hash. Let the engine
+        // process it normally before applying the same live repeat charge.
+        if received.repeated_live() {
+            self.charge(&received, PeerCharge::Duplicate)?;
+        }
         *self.traffic.received.entry(code).or_default() += 1;
         let keys_changed = self.engine.known_keys().len() != key_count;
         if keys_changed {
@@ -1476,7 +1481,7 @@ impl<'a> CobaltV2Node<'a> {
         let start = self.index_start(start);
         let added = &self.engine.stored_messages()[start..];
         let dirty = !added.is_empty() || keys_changed || view_changed;
-        if !dirty && out.is_empty() && code != 25 {
+        if !dirty && out.is_empty() && code != 25 && !received.repeated_live() {
             self.traffic.unsolicited += 1;
         }
         // Include newly authenticated frames in duplicate checks in this batch.
@@ -2853,6 +2858,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             [15]
         );
+    }
+
+    #[test]
+    fn signing_a_live_check_again_still_costs_the_duplicate_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let (owner, remote) = (signer(1), signer(2));
+        let mut cfg = remote_config(&owner, &remote);
+        cfg.transport.charges.decay_per_sec = 0;
+        cfg.transport.charges.drop_threshold = 16;
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+        let (mut client, request) = peer(&mut node, &remote);
+        let check = message(
+            &remote,
+            0,
+            MessageBody::Check {
+                time: 3 * STEP,
+                pairs: vec![],
+            },
+        );
+        let [first, second] = std::array::from_fn(|_| check.encode(Some(&remote)).unwrap());
+        assert_ne!(first, second);
+        client.try_send(request.addr, &first).unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.stored.contains(&sha3_256_bytes(&first))
+        });
+        assert_eq!(node.traffic.charge_drops, 0);
+        let ignored = node.traffic.unsolicited;
+        client.try_send(request.addr, &second).unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            node.poll().unwrap();
+            node.traffic.duplicates > 0 || node.traffic.unsolicited > ignored
+        });
+        assert_eq!(node.traffic.duplicates, 1);
+        assert_eq!(node.traffic.charge_drops, 1);
     }
 
     #[test]

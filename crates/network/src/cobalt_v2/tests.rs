@@ -388,6 +388,26 @@ fn coin_gossip() -> [MessageBody; 2] {
 }
 
 #[test]
+fn live_vote_history_remembers_a_full_rotation_and_evicts_the_oldest() {
+    let mut a = server(0, TransportConfig::default());
+    let mut b = server(1, TransportConfig::default());
+    let (remote, _) = connect(&mut a, &mut b);
+    let peer = a.peers.get_mut(&remote).unwrap();
+    // Only exercise accounting. Vary the payload without signing 4097 votes.
+    let mut frame = vote(1, 1);
+    let mut repeated = |index: u32| {
+        frame[4..8].copy_from_slice(&index.to_be_bytes());
+        peer.repeated_live_vote(&frame)
+    };
+    for index in 0..4096 {
+        assert!(!repeated(index));
+    }
+    assert!(repeated(0));
+    assert!(!repeated(4096));
+    assert!(!repeated(0));
+}
+
+#[test]
 fn duplicate_charge_preserves_the_ordinary_coin_point_and_non_coin_penalty() {
     let mut cfg = TransportConfig::default();
     cfg.charges.decay_per_sec = 0;

@@ -16,7 +16,7 @@ use postfiat_crypto_provider::{SignatureKeyPair, ML_DSA_87_PUBLIC_KEY_BYTES};
 use requests::{Reply, Request, Requests};
 pub use requests::{SingleTarget, MAX_OPEN_SINGLES};
 use session::{FrameReader, Session, TAG_BYTES};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -27,8 +27,9 @@ pub const COBALT_V2_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const COBALT_V2_MAX_CONFIRM_FRAME_BYTES: usize = 1024 * 1024;
 const STRANGER_MEMORY: Duration = Duration::from_secs(60);
 const MAX_STRANGER_IPS: usize = 4096;
-// One full burst of ordinary votes under the default point budget.
-const RECENT_LIVE_VOTES: usize = 512;
+// Per connection, for accounting only. Keep lookups independent of history size.
+const RECENT_LIVE_VOTES: usize = 4096;
+type VoteDigest = [u8; 16];
 const PREFIX: usize = 4;
 pub const COBALT_V2_MAX_WIRE_BYTES: usize = PREFIX + COBALT_V2_MAX_FRAME_BYTES + TAG_BYTES;
 
@@ -220,6 +221,14 @@ pub struct ReceivedFrame {
     connection: Arc<()>,
 }
 
+impl ReceivedFrame {
+    /// This connection already sent the same live vote payload. This
+    /// accounting hint never authorizes skipping signature verification.
+    pub fn repeated_live(&self) -> bool {
+        self.repeated_live
+    }
+}
+
 fn read_some(stream: &mut TcpStream, bytes: &mut [u8]) -> io::Result<usize> {
     match stream.read(bytes) {
         Ok(0) => Err(ErrorKind::UnexpectedEof.into()),
@@ -287,7 +296,8 @@ struct Peer {
     key: Arc<PublicKey>,
     connection: Arc<()>,
     charges: PeerChargeTracker,
-    live_votes: VecDeque<[u8; 32]>,
+    live_votes: VecDeque<VoteDigest>,
+    live_vote_set: HashSet<VoteDigest>,
     requests: Requests,
     incoming: FrameReader,
     frame_started: Option<Instant>,
@@ -307,13 +317,15 @@ impl Peer {
             .len()
             .saturating_sub(postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES);
         let digest = postfiat_crypto_provider::sha3_256_bytes(&frame[..payload]);
-        if self.live_votes.contains(&digest) {
+        let short: VoteDigest = digest[..16].try_into().unwrap();
+        if !self.live_vote_set.insert(short) {
             return true;
         }
         if self.live_votes.len() == RECENT_LIVE_VOTES {
-            self.live_votes.pop_front();
+            self.live_vote_set
+                .remove(&self.live_votes.pop_front().unwrap());
         }
-        self.live_votes.push_back(digest);
+        self.live_votes.push_back(short);
         false
     }
 
@@ -772,6 +784,7 @@ impl<'a> CobaltV2Transport<'a> {
                     connection: Arc::new(()),
                     charges,
                     live_votes: VecDeque::new(),
+                    live_vote_set: HashSet::new(),
                     requests: Requests::default(),
                     incoming: FrameReader::default(),
                     frame_started: None,
