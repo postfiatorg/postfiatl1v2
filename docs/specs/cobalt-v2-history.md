@@ -85,7 +85,7 @@ assert sound(6, 1, 5) and sound(100, 33, 67) and not sound(100, 34, 67)
 | ECHO or READY | 4,819 |
 | CHECK, empty / with one pair | 4,749 / 4,805 |
 | AUX | 4,748 |
-| Largest proposal (one validator, longest chain ID) | 7,648 |
+| Largest proposal (addressed add, longest chain ID) | 12,533 |
 | Proof of a slot from one sender, decided in round 0, without the Cobalt key | 14,342 |
 | Largest view (1,000 subsets of one member, longest chain ID) | 42,794 |
 
@@ -98,9 +98,9 @@ head = chain() + 32 + 8 + 1
 assert head + 32 + 48 + SIG == 4819                              # ECHO, READY
 assert (head + 8 + 2 + SIG, head + 8 + 2 + 56 + SIG) == (4749, 4805)
 assert head + 4 + 4 + 1 + SIG == 4748                            # AUX
-largest_amendment = chain(64) + 8 + 48 + 1 + 1 + 32 + 2592 + 64
-assert largest_amendment == 2863
-assert chain(64) + 32 + 8 + 1 + largest_amendment + SIG == 7648
+largest_amendment = chain(64) + 8 + 48 + 1 + 1 + 32 + 2592 + 64 + 2 + 256 + SIG
+assert largest_amendment == 7748
+assert chain(64) + 32 + 8 + 1 + largest_amendment + SIG == 12533
 view = lambda sizes: chain(64) + 32 + 8 + 2 + sum(6 + 32 * n for n in sizes) + SIG + 8
 assert view([1] * 1000) == 42794 and all(view([n] * (1000 // n)) <= 42794 for n in range(1, 1001))
 accept, answer, result = head + 48 + 8 + SIG, head + 4 + 4 + 1 + SIG, head + 4 + 56 + SIG

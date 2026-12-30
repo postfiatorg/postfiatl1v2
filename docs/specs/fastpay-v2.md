@@ -102,7 +102,7 @@ value of the coins spent + sum of give(p) over them
 
 All values are whole atoms, and the arithmetic is checked. Every output is above zero, and so is the amount credited by an exit. All coins are PFT. 1 PFT is 1,000,000 atoms.
 
-**FPAY-4. The fee.** The smallest fee is
+**FPAY-4. The fee.** The smallest fee at the initial [settings](cobalt-v2.md#appendix-b-settings-and-switches) is
 
 ```text
 units = 25 + ceil(B / 512) + 16 × q + number of coins spent + 128 if the owner signs with SLH-DSA
@@ -111,7 +111,7 @@ fee  ≥ units × reference price of the epoch
 
 `B` is the size in bytes of the certificate for this order with exactly q votes (Appendix A). The kind of the owner's key fixes the length of the owner's signature, so everybody computes the same B before the first vote exists. The fee is burned.
 
-The **reference price** is an amount in atoms for each unit, fixed for an epoch. Each member quotes the lowest price at which it is willing to work, in its Ready word (FPAY-24). At the handover the quotes are sorted from high to low, and the one at place n − q + 1 becomes the price. For six members this is the second highest. The start decision sets the price of epoch 1 (FPAY-33). Each member of the next committee counts with exactly one quote:
+The **reference price** is an amount in atoms for each unit, fixed for an epoch. Each member quotes the lowest price at which it is willing to work, in its Ready word (FPAY-24). At handover sort the bounded contributions below from high to low and take the one at place n − q + 1 as the price. For six members this is the second highest. The start decision sets the price of epoch 1 (FPAY-33). Each member of the next committee counts with exactly one quote:
 
 | Member | Its quote |
 | --- | --- |
@@ -119,9 +119,18 @@ The **reference price** is an amount in atoms for each unit, fixed for an epoch.
 | It has none, but it is in the running committee and has named a quote in a Ready word that came into force at or since it last joined | The last such quote |
 | Everybody else, also one that was away and comes back | The running price |
 
-The ledger keeps each member's last quote from a Ready word that came into force, beside the committee. At the start of [Cobalt](cobalt-v2.md#7-start), the former and new IDs count as one member (COB-21). A running price that only stood in for a missing quote is never kept as one.
+**Bound for the incoming epoch.** Let `M = 2^64 − 1`. For the first four fee settings `(a, b, c, d)` in Appendix A take
 
-*Why:* the fee pays for the work and for the room in blocks. The 128 units are what this chain already adds for an SLH-DSA signature in an ordinary transaction. The limit for signature work counts the same number (FPAY-20), so filling blocks with such orders costs nearly as much as filling them with ordinary ones. A quorum is willing to work at the price, and one member alone cannot push it up. Members earn nothing from it, because fees are burned. They still have a reason to quote well: they carry the cost of the load, and a price that is too low fills their blocks.
+```text
+U(a,b,c,d) = a + ceil(824830 / b) + 171 × c + 64 + d
+bound = floor(M / max(U(25,512,16,128), U(a,b,c,d)))
+```
+
+Use the incoming settings. This allows for 255 members, q = 171 and a 64-input certificate of 3,593 + 29,792 + 57 + 171 × 4,628 bytes. The original ceiling still applies if fees fall. Require the opening price and each new Ready quote in 1 through the bound for its epoch. When signing Ready with no own quote set, a quote left over from an earlier candidacy or a previously valid quote above the new bound, send the bound. Never change a received signed word to make it valid.
+
+For each member selected by the table count `min(quote, bound)`, including when the running price stands in. Apply this only to the calculation. The ledger keeps each member's last quote from a Ready word that came into force, beside the committee. Keep the actual signed amount even when it exceeds a later bound. Replay and restart must accept that history. At the start of [Cobalt](cobalt-v2.md#7-start), the former and new IDs count as one member (COB-21). A running price that only stood in for a missing quote is never kept as one.
+
+*Why:* the fee pays for the work and for the room in blocks. The 128 units are what this chain already adds for an SLH-DSA signature in an ordinary transaction. The limit for signature work counts the same number (FPAY-20), so filling blocks with such orders costs nearly as much as filling them with ordinary ones. At least q bounded contributions are at or below the price. A carried quote need not express present willingness. Members earn nothing from it, because fees are burned. They still have a reason to quote well: they carry the cost of the load, and a price that is too low fills their blocks.
 
 **FPAY-5. Only a certificate spends a coin.** Within an epoch a coin leaves the ledger only through a certificate (SL 3.3).
 
@@ -199,7 +208,7 @@ The **receipt** signs the order digest, the epoch, the committee root and the di
 - it checks a new order and writes the lock, but holds back the vote and answers "try again later",
 - it takes no new certificate from a user or another validator and answers "try again later". It has not carried it out and gives no receipt.
 
-After ten seconds the wallet retries the same order or certificate. All validators use the same V throughout the epoch. V is ten times the number of largest certificates that fit in a block (FPAY-20), or 10 × 30 = 300. The factor ten is provisional until measured (part 11).
+After ten seconds the wallet retries the same order or certificate. All validators use the same V throughout the epoch. V is the single setting `load_limit`. Its initial value for six validators is ten times the number of largest certificates that fit in a block (FPAY-20), or 10 × 30 = 300. Changing a block limit does not recalculate V. The factor ten is provisional until measured (part 11).
 
 Even under continuous payment requests and retries, the validator must be able to persist votes, timeouts and blocks. RPC must serve queries from a finished copy without opening the validator's live database.
 
@@ -210,7 +219,7 @@ Even under continuous payment requests and retries, the validator must be able t
 **FPAY-14. The storage price.** There is no limit on the number of coins. Whoever makes a coin pays for its place, and most of that comes back when the coin is spent.
 
 - The amount for a new coin is `p = 88 × storage price of the epoch`. A coin has 88 bytes: ID (32), version (8), account (32), value (8) and `p` (8). The coin remembers `p`.
-- When the coin is spent, the order gets back `give(p) = floor((9,900 × p + 5,000) / 10,000)`, which is 99 percent, rounded.
+- When the coin is spent, the order gets back `give(p) = floor((9,900 × p + 5,000) / 10,000)`, which is 99 percent, rounded. Use at least 128 bits for the numerator.
 - The ledger keeps a **storage fund**. Every `p` goes in and every `give(p)` comes out. The rest stays in the fund for good and is not burned.
 
 Governance sets the price from the measured cost of keeping a coin (part 11). Coins from before the start have `p = 0` and give nothing back.
@@ -289,7 +298,7 @@ An epoch can begin closing after one day. Its end frees coins that are stuck bet
 
 Once the day has ended and e is known, each candidate member with the full ledger signs Ready. Its quote counts under FPAY-4. When blocks hold a candidate quorum of Ready words, closing begins. The candidate is then fixed. Later decisions wait for the following handover, including candidate changes due in the closing block (COB-17).
 
-**Admission.** Broadcast both kinds free to running validators (FPAY-22). Check each signature against the membership, epoch and root at block start. For Ready check both signed block IDs, ID(o) and ID(e). Reject invalid words. Reject repeat signers per kind throughout this candidacy.
+**Admission.** Broadcast both kinds free to running validators (FPAY-22). Check each signature against the membership, epoch and root at block start. For Ready check both signed block IDs, ID(o) and ID(e), and the incoming quote bound (FPAY-4). Reject invalid words. Reject repeat signers per kind throughout this candidacy.
 
 | Word | Committee for signer, epoch and root | Required at block start |
 | --- | --- | --- |
@@ -305,6 +314,8 @@ Once the day has ended and e is known, each candidate member with the full ledge
 **FPAY-26. "All mine are in."** This word is possible only while the epoch is closing and the validator has stopped under FPAY-25. When a committed block holds every certificate on a validator's hand-in list, the validator writes the word **End** to disk, signs it and sends it out. It says that everything this validator has carried out in this epoch is in the ledger. After that word it carries out certificates of this epoch only from blocks.
 
 **FPAY-27. Handover.** Let H be the block that brings the number of End words of the running committee to q. All certificates in H still count. Block H + 1 is the handover block. It records the next epoch number, the next committee and the state *open*, and it carries out the recorded wishes of FPAY-5. It holds no words, no certificates and no other transactions, so nobody has to ask which epoch they belong to. The old committee signs H + 1, the new one signs from H + 2 on. The first votes of the new epoch are given after H + 1 is committed.
+
+From C, freeze the candidate’s network addresses with the candidate under FPAY-24. An address alone changes neither committee root nor candidacy. Changes in the closing block through H + 1 wait one more handover. After commitment use the [incoming routes](networking-v1.md#r2-match-the-topology-to-the-round) for H + 2 even for a member absent from every start file. A missing connection never changes the signing set.
 
 **FPAY-28. A clean start.** When a validator commits H + 1 it
 
@@ -333,7 +344,7 @@ Both happen in one write to disk together with the block, before its first vote 
 
 An order that had some votes under the old key when the change came may never reach q votes. Its coin is free after the epoch. A wallet that changes a key on purpose therefore finishes its open orders first. A thief can use a stolen key until enough validators have committed the change.
 
-**FPAY-31. Deposit.** A signed account transaction in a block takes the amount, the fee and the storage amount `p` from the account and creates one coin of that amount for the same account. The amount is above zero. The deposit puts `p` in the fund and burns the fee. The deposit names `p`, and the block refuses it if that is not the amount of the running epoch. It also names the last block height at which it may stand in a block. The account's present key signs the deposit, and its kind must be accepted in this epoch. If the guard of the account is switched on, its root key signs the same bytes as well, as today. A validator can vote on the coin once it has committed the block. The smallest fee, in atoms, is
+**FPAY-31. Deposit.** A signed account transaction in a block takes the amount, the fee and the storage amount `p` from the account and creates one coin of that amount for the same account. The amount is above zero. The deposit puts `p` in the fund and burns the fee. The deposit names `p`, and the block refuses it if that is not the amount of the running epoch. It also names the last block height at which it may stand in a block. The account's present key signs the deposit, and its kind must be accepted in this epoch. If the guard of the account is switched on, its root key signs the same bytes as well, as today. A validator can vote on the coin once it has committed the block. The smallest fee, in atoms, at the initial settings is
 
 ```text
 max(22, ceil(B / 512) + price of each signature + 10)
@@ -422,7 +433,7 @@ The Lean theorems are in [`formal/lean/fastpay-epoch`](https://github.com/postfi
 | FPAY-1 order | SL 3.1, A.2. FP 4.1 | `T/transaction.rs` · `TransactionDataV1`, `TransactionExpiration` | Base: `types/src/fastpay_recovery_types.rs` · `OwnedTransferOrderV3`, `OwnedUnwrapOrderV3` | none | none |
 | FPAY-2 coin ID | SL lemma 7 | `T/base_types.rs` · `derive_id` | To build. Replaces `execution/src/owned_transfer.rs` · `owned_output_id`. Base for deposits: `owned_deposit_object_id` | none | to prove: IDs are unique |
 | FPAY-3 sums | FP A.2 | `F/authority.rs` · `handle_confirmation_order` | Base: `execution/src/owned_transfer.rs` · `prepare_fastpay_transfer`, `prepare_fastpay_unwrap` | `execution/src/owned_transfer.rs` · `applies_conserving_transfer`, `rejects_non_conserving_wrong_owner_and_version` | `conservation`, without "above zero" |
-| FPAY-4 fee | SL A.4 check 2. The price: left open | `T/gas.rs` · `SuiGasStatus`. `T/transaction.rs` · `GasData`. `crates/sui-framework/packages/sui-system/sources/validator_set.move` · `derive_reference_gas_price` | Base: `execution/src/fee_schedule_v1.rs` · `minimum_fee_v1`, without its storage parts | `node/src/tests/fastpay_payment_safety.rs` · `fastpay_votes_price_the_settlement_quorum` | `same_price` |
+| FPAY-4 fee | SL A.4 check 2. The price: left open | `T/gas.rs` · `SuiGasStatus`. `T/transaction.rs` · `GasData`. `crates/sui-framework/packages/sui-system/sources/validator_set.move` · `derive_reference_gas_price` | Base: `execution/src/fee_schedule_v1.rs` · `minimum_fee_v1`, without its storage parts | `node/src/tests/fastpay_payment_safety.rs` · `fastpay_votes_price_the_settlement_quorum` | `same_price` covers selection before bounding. The bound and sender default are outside the model |
 | FPAY-5 certificates only | SL 3.3, 4.2 | `S/execution_cache/object_locks.rs` · `acquire_transaction_locks` | To build. The recovery to change: `types/src/transactions_mempool_receipts.rs` · `RecoverOwnedObject` | none | `coin_leaves_only_by_certificate` |
 | FPAY-6 checks | SL alg. 1. FP fig. 2, 4.2. Replies are ours | `S/authority.rs` · `handle_transaction_impl` | Base: `node/src/fastpay_recovery_node.rs` · `owned_sign_v3_typed` | none | `honest_order_settles` |
 | FPAY-7 lock | SL A.3, alg. 1. FP 4.1 | `S/execution_cache/object_locks.rs` · `acquire_transaction_locks` | Base: `node/src/consensus_artifacts.rs` · `reserve_owned_input_locks` | `node/src/tests/fastpay_payment_safety.rs` · `concurrent_conflicting_owned_sign_calls_emit_at_most_one_vote` | `no_two_certificates` |
@@ -507,7 +518,7 @@ Before the start, a shared test history has to run in the model and in Rust: two
 | **Receipt** `postfiat.fastpay.receipt.v2` | Write Chain, order digest (48), epoch (u64), committee root (48) and result digest (48). | `SignedTransactionEffects` |
 | **Deposit** `postfiat.fastpay.deposit.v2` | Write Chain, account (32), key number (u64), account sequence number (u64), amount (u64), fee (u64), `p` (u64) and last permitted block height (u64). | authors' `FundingTransaction` |
 | **Committee** `postfiat.fastpay.committee.v2`, its digest is the root | Write Chain, epoch (u64) and member count (u8, 1 to 255). For each member in ID order give ID (32, FPAY-33 and COB-21), block key (2,592) and distinct bridge public key (64). Append the settings digest (48). | `Committee::authority_index` in `T/committee.rs` |
-| **Settings** `postfiat.fastpay.settings.v2` | Write storage price (u64), V (u32), block byte limit (`max_bytes`, u32) and signature work limit (`max_work`, u32). Write 25, 512, 16 and 128 from FPAY-4 as u32 each. Follow with 22, 10, 10 and 128 from FPAY-31 for minimum fee, new coin, ML-DSA-87 and SLH-DSA (u32 each). Both fees use 512. Give the count (u8) of accepted owner signature kinds. Write each kind (u8) in rising order (1 for ML-DSA-87, 2 for SLH-DSA-SHAKE-256s). | `EpochStartConfiguration` |
+| **Settings** `postfiat.fastpay.settings.v2` | Write storage price (u64), V (u32), block byte limit (`max_bytes`, u32) and signature work limit (`max_work`, u32). Write the eight current fee values (u32 each) in [COB-11 table order](cobalt-v2.md#appendix-b-settings-and-switches), four for FPAY-4 then four for FPAY-31. Both fees use `fee_bytes_per_unit`. Give the count (u8) of accepted owner signature kinds. Write each kind (u8) in rising order (1 for ML-DSA-87, 2 for SLH-DSA-SHAKE-256s). | `EpochStartConfiguration` |
 | **Ready** `postfiat.fastpay.ready.v2` | Write Chain, next epoch (u64), next committee root (48), ID(o) and ID(e) (48 each, FPAY-24), then price quote (u64). | algorithm 5, `Ready` |
 | **End** `postfiat.fastpay.end.v2` | Write Chain, epoch (u64) and committee root (48). | `EndOfPublish` |
 

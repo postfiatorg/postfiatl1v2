@@ -83,7 +83,7 @@ Keep authenticated IDs for heights a checkpoint references. When a field needs t
 
 **Batch IDs for BLK-5–7.** In `GovernanceActionBatch` insert `fastpay_start`, `cobalt_name`, `cobalt_start`, `pq_freeze` in that order before `root_approval`, then `batch_id`. Keep `profile_approval` after `batch_id`. Include exactly one action. In step 2 `decision` always means its bare JSON value without the field name or enclosing batch. Use BLK-4 JSON. Quote substituted hex and Base64 strings. Reject mismatched IDs.
 
-1. Write `{"height":<height>,"settings":<settings bytes>,"price":<price>,"bridge":<key list>}`. Write height and price as decimal U(8) values. The epoch 1 reference price must be positive and counts atoms, the smallest PFT units. Write `settings` as a JSON array of decimal integers from 0 to 255, one per [Settings byte](fastpay-v2.md#appendix-a-formats) in order. Give 4–255 `[formerID,key]` pairs in strictly increasing ID order. Encode the 32-byte former ID (SHA3-256 of the registered ASCII name) and 64-byte bridge key in lowercase hex. Keys must be distinct and nonzero even with no routes. Validators refuse malformed or unproved lists at inclusion.
+1. Write `{"height":<height>,"settings":<settings bytes>,"price":<price>,"bridge":<key list>}`. Write height and price as decimal U(8) values. The epoch 1 reference price must be positive, fit the FPAY-4 bound for the approved settings and count atoms, the smallest PFT units. Write `settings` as a JSON array of decimal integers from 0 to 255, one per [Settings byte](fastpay-v2.md#appendix-a-formats) in order. Give 4–255 `[formerID,key]` pairs in strictly increasing ID order. Encode the 32-byte former ID (SHA3-256 of the registered ASCII name) and 64-byte bridge key in lowercase hex. Keys must be distinct and nonzero even with no routes. Validators refuse malformed or unproved lists at inclusion.
 2. Write `[chain_id,genesis_hash,protocol_version,"governance",decision]` with 96 lowercase genesis hex digits and U(4) version. The ID is SHA3-384 of this JSON under the decision’s tag (`postfiat.fastpay.start.batch.v2` here), in lowercase hex.
 3. For BLK-5 and BLK-6 hash `{"fastpay_start":decision,"batch_id":ID}` without `profile_approval`, substituting the applicable field name. Use untagged `genesis.root_account_hash` (SHA3-384 or SHA-384).
 
@@ -138,7 +138,7 @@ Both Cobalt decisions follow BLK-5 for approvals, nonce and ID. Index `profile_a
 
 Naming authorizes uploads, never installation. Validators refuse a naming decision for a completed digest or one without the required signatures. A newer naming decision can replace the payer immediately, even for the same digest. It discards the old decision and all staged chunks.
 
-**Send parts.** Before start approval the payer submits [initial Cobalt content](cobalt-v2.md#appendix-a-formats). It includes the validators, whom they trust, the keys for Cobalt’s shared random choices and the waits W to learn a change and D to install it. Validators accept parts only for the currently named digest in blocks after naming. They refuse parts at or before F, at or after C, or for an already completed digest. Each ordinary part transaction carries these bytes in padded standard Base64.
+**Send parts.** Before start approval the payer submits [initial Cobalt content](cobalt-v2.md#appendix-a-formats). It includes the validators, their network addresses, whom they trust, the keys for Cobalt’s shared random choices and the waits W to learn a change and D to install it. Validators accept parts only for the currently named digest in blocks after naming. They refuse parts at or before F, at or after C, or for an already completed digest. Each ordinary part transaction carries these bytes in padded standard Base64.
 
 | Field | Bytes |
 | --- | --- |
@@ -154,7 +154,7 @@ Validators require consecutive indices starting at zero and a fixed count from 1
 
 **Completion.** When the last part succeeds, validators store the content by digest. Clear the naming decision and the staged chunks. Completed content survives subsequent naming decisions. At C clear the naming decision, parts and content after installation.
 
-**Approve the start.** Use `cobalt_start` with the lowercase hex digest and tag `postfiat.cobalt.start.batch.v2`. [COB-21](cobalt-v2.md#7-start) checks complete matching content once at inclusion. Handover installs it.
+**Approve the start.** Use `cobalt_start` with the lowercase hex digest and tag `postfiat.cobalt.start.batch.v2`. [COB-21](cobalt-v2.md#7-start) checks complete matching content once at inclusion. Check the addresses at this step, never on part arrival. The digest covers the address list after D. Handover installs it. An already approved older digest keeps its original content.
 
 *Why.* A new payer starts with a fresh progress count even if the previous payer sent unusable parts. Resending the same prefix cannot keep a decision alive. A bad last part costs the payer only that part. Checking the whole proposal at inclusion lets voters judge it against the committee it would actually start.
 
@@ -250,7 +250,7 @@ Settings give storage price (U(8)), certificate, byte and work limits (U(4) each
 | `deferred` | `Pair?` | Following candidate | Change deferred during closing |
 | `candidacy_height` | `U(8)?` | Height when this candidate first stood in this candidacy | FPAY-24 opening or change |
 | `e` | `U(8)?` | First qualifying final height | When FPAY-24 permits Ready evidence |
-| `quotes` | `{B(32):U(8)}` | Member ID to last effective quote | Handover |
+| `quotes` | `{B(32):U(8)}` | Member ID to last signed quote that took effect, before the FPAY-4 bound | Handover |
 | `wishes` | `[(B(32),U(8))]` | Sorted set of coin IDs and versions | Request for recovery at handover |
 | `keys` | `{(B(32),U(8)):(U(8),U(8)?)}` | Account and key number to first and replacement epochs | F and key changes (FPAY-30) |
 
@@ -291,12 +291,20 @@ Order signatures by increasing zero-based position in the FastPay start decision
 | `settings` | `{text:U(8)}` | Settings by ASCII name | Applied kind 3 |
 | `coins` | `{B(96):Coin}` | Keys for shared randomness | Installation and removal |
 | `validators` | `{B(32):Validator}` | Start validators by Cobalt ID | Fixed at installation |
+| `addresses` | `Routes` | Running member addresses | C and each handover |
+| `next_addresses` | `Routes` | Candidate addresses | At opening and open changes |
+| `deferred_addresses` | `Routes?` | Following candidate’s addresses | Changes deferred during closing |
 
 ```text
 Coin(dealer:B(32),subsets:{B(48):Subset})
 Subset(body:B(*),points:[B(96)])
 Validator(name:text,cobalt:B(2592),block:B(2592),bridge:B(64),view:B(*))
+Routes = {B(32):text}
 ```
+
+**Member addresses.** Each entry pairs a Cobalt ID with its exact [R1 address](networking-v1.md#r1-build-the-address-list) text. At C copy the approved list into both running and next maps. Leave the deferred map null. Apply kind 1 in slot order after Ready and End. While open update the next map. From the block that closes the epoch through H + 1, write changes to the deferred map, copying the frozen next map on the first change. Add or replace the addressed entry, preserve it on key replacement and erase it on removal. At the end of H + 1 promote the frozen map to running, use the deferred map if present (otherwise a copy of running) for next and clear deferred. A route alone can be deferred even when the committee bytes are unchanged.
+
+Keep exactly the IDs of each corresponding roster except for legacy members still without addresses. For a historical start without the list, omit all three new keys in both encodings until the first addressed amendment. Then initialize from empty maps for the corresponding rosters, write all three keys from then on and allow a legacy ID to acquire an entry by action 5. Never commit a local fallback, DNS answer or connection status. These maps enter the state root. Committee and Settings bytes stay unchanged.
 
 In labelled form retain chunks in index order and raw content by digest. For bounded SBK1 values, give each completed content and staged chunk its own tag 67 (0x43) key and JSON hex value. Append the digest (96 hex digits) for completed content. For chunks append payer (64 hex digits), digest (96) and zero-based index (4). Use lowercase ASCII hex, most significant digit first, padded with leading zeros. Leave `Upload.chunks` and `complete` empty in the unsuffixed record. Omit that record if otherwise empty. Remove superseded chunks on restart, replacement, expiry or completion.
 
@@ -523,7 +531,7 @@ bridge.replay_cache_count=0
 
 Cobalt puts one change in each numbered **slot**. [COB-11](cobalt-v2.md#5-from-a-proposal-to-a-rule) assigns kind 1 to a validator change, 2 to a rule switch, 3 to a setting and 4 to removal of a coin key. Reserve kind 6 for the bridge. Here n counts block signers and the closing height is the block where End reaches quorum.
 
-**Kind 5 is disabled.** A freeze temporarily stops exits for one series. Only a rule switch can enable it. If enabled, the entire amendment is the [Cobalt prefix](cobalt-v2.md#appendix-a-formats) through kind 5, followed by exactly 56 bytes. Write recording height U(8), then recording block ID B(48). Reject a reference unless its height precedes listing and its ID matches that final block.
+**Kind 5 is disabled.** A freeze temporarily stops exits for one series. The [COB-11 table](cobalt-v2.md#appendix-b-settings-and-switches) reserves `pq_series_exit_freeze_v2` for the enabling switch. Its only allowed value today is off. If enabled, the entire amendment is the [Cobalt prefix](cobalt-v2.md#appendix-a-formats) through kind 5, followed by exactly 56 bytes. Write recording height U(8), then recording block ID B(48). Reject a reference unless its height precedes listing and its ID matches that final block.
 
 **Record.** A relayer submits `pq_freeze` with this record in padded standard Base64. Use BLK-5 step 2 with tag `postfiat.cobalt.freeze.batch.v2` and Appendix A’s `cobalt.freeze` batch order.
 

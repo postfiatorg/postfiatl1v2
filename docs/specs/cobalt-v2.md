@@ -228,7 +228,7 @@ The signatures are BLS12-381 threshold signatures. A quantum computer could pred
 
 **COB-11. Amendments.** An amendment changes one thing. Use the kind numbers of Appendix A.
 
-1. Add or remove one block validator or replace its block key, bridge key or both.
+1. Add or remove one block validator, replace one or both committee keys, or change its network address.
 2. Set a rule switch.
 3. Set a setting.
 4. Remove a coin key.
@@ -237,7 +237,11 @@ For disabled kind 5 and reserved kind 6 see [BLK-7](chain-state-v1.md#blk-7-exte
 
 Each amendment also names its slot k and the digest of the amendment ratified for slot k − 1. So the digest of an amendment stands for one change in one place.
 
-The program has a list of all switches and settings with their smallest and largest values. A new name or a wider range comes with a rule switch. A validator refuses support (COB-13), whatever its operator has said, if the name is unknown, the value is out of range or nothing would change.
+Use the [single list of names, bounds and joint checks](#appendix-b-settings-and-switches). A new name or a wider range comes with a rule switch. A validator refuses support (COB-13), whatever its operator has said, if the name is unknown, the value is out of range or nothing would change.
+
+**Where to reach a member.** On addition require one validator P2P address. Only the member can authorize its address or a change to it (Appendix A). Any validator can carry the signed request through COB-12. It still needs COB-13 support and ratification. A key change keeps the address. Removal needs no consent and drops the address with the seat. A return requires a fresh address and consent.
+
+Check the signature, [R1 format](networking-v1.md#r1-build-the-address-list) and uniqueness before support. Refuse an unchanged address or one assigned to another ID after lower slots. Compare canonical bytes, never DNS answers. An unreachable address costs the member its ability to receive traffic there. Count a silent member among the faulty ones. Its votes still need its key and its seat still counts towards quorum. Operators can remove it under this rule. No fine, automatic removal or vote for a substitute follows from a failed dial.
 
 A validator refuses support for any of these changes to the block committee:
 
@@ -307,8 +311,8 @@ W and D are fixed at the start:
 2. The block lists, with their full text, their times T and in the order of their slots, all amendments with T ≤ Z that no earlier block lists.
 3. A validator votes for the block only if it is complete up to Z and has the same list, times included. For a new block, the proposer names the latest Z that step 1 allows and up to which it is complete itself. A block that the block consensus makes it propose again keeps its X, Z and list.
 4. A block applies the changes that take effect in it by COB-15. Rule switches and settings then hold for the whole block. Changes for the next committee and for FastPay count at the end of the block, after its Ready and End words (FPAY-24). A signature kind that a rule switch retires is retired at the height of the block in which the switch takes effect (FPAY-23).
-5. A change of membership, either committee key or a FastPay setting is then carried out at the next handover that can still take it. A change that takes effect in a handover block counts for the epoch after the one that this block opens. FPAY-27 fixes the signing committee at each height. See [BLK-8](block-rules-v1.md#blk-8-handover-in-three-blocks).
-6. The block votes cover X, Z and the digest of the list, including the times T (Appendix A). In block C they cover the digest of the start content in place of the list. A handover block carries these fields too. They are outside the transaction limits of [BLK-2](block-rules-v1.md#blk-2-limits-on-bytes-and-work). The list is not optional, so a limit could stop the blocks. It stays short by itself: an amendment has at most 2,863 bytes, and in a strongly connected network no two get the same time T (`Slots.times_rise`). So for each minute that Z moves on, at most four can come in.
+5. A change of membership, either committee key, network address or a FastPay setting is then carried out at the next handover that can still take it. A change that takes effect in a handover block counts for the epoch after the one that this block opens. FPAY-27 fixes the signing committee at each height. See [BLK-8](block-rules-v1.md#blk-8-handover-in-three-blocks).
+6. The block votes cover X, Z and the digest of the list, including the times T (Appendix A). In block C they cover the digest of the start content in place of the list. A handover block carries these fields too. They are outside the transaction limits of [BLK-2](block-rules-v1.md#blk-2-limits-on-bytes-and-work). The list is not optional, so a limit could stop the blocks. It stays short by itself: an amendment has at most 7,748 bytes, and in a strongly connected network no two get the same time T (`Slots.times_rise`). So for each minute that Z moves on, at most four can come in.
 
 *What holds* in a strongly connected network, if at least one healthy validator of it voted for each block: no block misses a rule switch that is due, because T + W + D ≤ X means T ≤ Z (`Blocks.no_due_change_missed`). The signature of a new validator never counts for the block that admits it, or for an earlier one (`Replay.not_its_own_admission`). The same holds for one that was removed and comes back (`Replay.not_its_own_return`).
 
@@ -376,15 +380,16 @@ One order and full knowledge are in COB-15 and COB-16. Besides them (paper 2, 4.
 
 **COB-21. Start.** The **Cobalt start block C** is a handover after the [FastPay start block F](fastpay-v2.md#8-start-and-questions-to-validators). Require signatures from more than two thirds of the running validators.
 
-1. **Content.** List W, D, the first validators with Cobalt, block and bridge keys, former ledger names and first trust views. List the coin keys with each sharing subset once and one commitment per subset.
+1. **Content.** List W, D, the first validators with Cobalt, block and bridge keys, former ledger names, first trust views and one network address per validator. List the coin keys with each sharing subset once and one commitment per subset.
 2. **Shares.** Before agreeing, check each coin key against every validator’s view. In at least one subset of that view require proofs from 2t + 1 or more members. Show that each share fits its commitment with a start SHARE (Appendix A). Sign it with the holder's Cobalt key. The dealer could sign with every share. On `postfiat-testnet-1` require all six for every key. Count a member losing its share before C as faulty. Operators should know of the loss before agreeing.
 3. **Decision.** Use the parts and decision format in [BLK-6](chain-state-v1.md#blk-6-parts-of-the-cobalt-start). At inclusion require FastPay running. Require complete content matching that digest in the ledger. Perform these checks once, at inclusion.
+    - Require one distinct [R1 address](networking-v1.md#r1-build-the-address-list) per member in the approved content. The approvals bind all addresses. Never fill a missing entry from a local file.
     - Match names and both committee keys to the 1–255 members in step 4. Require all keys to be nonzero and distinct within kind.
     - Check this chain in the content and every view. Require each validator's own view from slot 1. Check its numbers (COB-2). Verify its signature with the accompanying Cobalt key.
     - Require dealers and listed members to be start validators. Require at least one subset per coin key. Count at most 1,000 member occurrences across all subsets of all keys. Require each first view to contain a subset of each key. Check each subset's numbers. Require t + 1 commitment points starting with the key.
     - Require W and D to be positive multiples of 15 seconds. Require their sum below block time.
 4. **Committee.** Apply the decision to the next committee still open to change (FPAY-24). Assign its members their Cobalt IDs. Record the digest beside that committee. The IDs enter the root. The digest stays outside it. Replace both on a newer start decision for that committee. If membership or either committee key changes, discard the digest. Restore [former IDs](fastpay-v2.md#8-start-and-questions-to-validators). Require a fresh decision.
-5. **Block C** opens the epoch of a committee with that digest. Install the approved content without repeating checks. The old committee signs C. Name the new committee for C + 1 in the header. Later committees keep the IDs without the digest. Treat both IDs as one member for FPAY-4. From C carry each running member's last quote under its new ID. Leave other entries unchanged. For Z take the last multiple of 15 seconds at or before X_C − W, where X_C is block time.
+5. **Block C** opens the epoch of a committee with that digest. Install the approved content without repeating checks. Use its addresses from C + 1. For an older start already approved without addresses, preserve the original bytes and use the [R2 fallback](networking-v1.md#r2-match-the-topology-to-the-round) until each member registers one. The old committee signs C. Name the new committee for C + 1 in the header. Later committees keep the IDs without the digest. Treat both IDs as one member for FPAY-4. From C carry each running member's last quote under its new ID. Leave other entries unchanged. For Z take the last multiple of 15 seconds at or before X_C − W, where X_C is block time.
 6. Start at slot 1. Use the ID of block C, signed by the committee, as predecessor. Take the first multiple of 15 seconds after X_C as the first T.
 7. Start `postfiat-testnet-1` with one subset of all six validators, t = 1 and q = 5.
 8. From C change validators, rules and settings only through COB-17. Older decisions still ineffective at C lapse. Propose them anew.
@@ -396,7 +401,7 @@ One order and full knowledge are in COB-15 and COB-16. Besides them (paper 2, 4.
 
 More of them are on the [page with the checks](cobalt-v2-history.md#further-examples).
 
-**A change of a price outside FastPay.** Six validators, one shared subset, t = 1, q = 5. All earlier switches are in force. Validator 1 proposes A for slot 7 at 12:00:03. Validators 1 to 5 support it at first. Validator 6 never does.
+**A change of a price outside FastPay (hypothetical, after a switch adds it to Appendix B).** Six validators, one shared subset, t = 1, q = 5. All earlier switches are in force. Validator 1 proposes A for slot 7 at 12:00:03. Validators 1 to 5 support it at first. Validator 6 never does.
 
 | Time | What happens |
 | --- | --- |
@@ -501,14 +506,16 @@ Types 26 and 27 carry the sending peer's handshake ID in Sender. They need no ML
 
 **Digest of a subset** `postfiat.cobalt.subset.v2`: Chain, then the subset as in the view.
 
-**Amendment** `postfiat.cobalt.amendment.v2`: Chain. Slot (u64). Digest of the amendment before (48). Kind (u8). Content. The kind and the length of the name fix the length of the content.
+**Amendment** `postfiat.cobalt.amendment.v2`: Chain. Slot (u64). Digest of the amendment before (48). Kind (u8). Content. Read the kind, then the action or name length and any address length below.
 
 | Kind | Content |
 | --- | --- |
-| 1 one validator | Action (u8) 1 add, 2 replace keys (at least one changes), 3 remove. ID (32), block key (2,592), bridge key (64). Both keys zero for removal |
+| 1 one validator | Action (u8), ID (32). For 1 (historical add), 2 (replace keys, at least one changes), 3 (remove) and 4 (add) write block key (2,592) and bridge key (64), both zero for removal. For 5 (change address) omit both keys. For 4 and 5 finish with Address and the member’s signature (4,627) |
 | 2 rule switch | Length of the name (u8), name in ASCII, u8: 0 off, 1 on |
 | 3 setting | Length of the name (u8), name in ASCII, value (u64) |
 | 4 coin key | u8: 2 remove (1 is kept free for the draft). Dealer (32), public key (96) |
+
+**Address** is a u16 byte count from 1 to 256 followed by that many ASCII bytes in R1 form. For actions 4 and 5 sign the amendment from Chain through Address under the amendment tag and context above. Use the joining block key for 4 and the member’s block key after lower slots for 5. The signature binds the slot, predecessor and ID. Include the signature in the amendment digest. Never support action 1 for a new addition. Replay old additions unchanged.
 
 Use [BLK-7](chain-state-v1.md#blk-7-extensions-to-the-amendment-list) for kinds 5 and 6.
 
@@ -575,6 +582,9 @@ Use [BLK-6](chain-state-v1.md#blk-6-parts-of-the-cobalt-start) to put the follow
 - the validators: count (u16, 1 to 255), then for each, by strictly rising Cobalt ID, its Cobalt public key (2,592), its block (2,592) and bridge (64) public keys, its name in the ledger so far (length u8, then ASCII, see FPAY-33 for the former ID), and its first view with the signature,
 - the coin keys: count (u16, at least 1), then for each, by rising key, the dealer (32), the public key (96) and its subsets: count (u16, at least 1), then for each, by rising digest, the subset as in a view and the t + 1 points of its commitment (96 each), and
 - W (u64) and D (u64).
+- For a new start append exactly one Address per validator in the same order, with no second count. Only historical content can end just after D. Reject a partial list or trailing bytes.
+
+This follows Sui’s [validator metadata](https://github.com/MystenLabs/sui/blob/62b9f371e37e618b7048417e2d232d6cd678c967/crates/sui-framework/packages/sui-system/sources/validator.move#L698-L710) and [epoch change](https://github.com/MystenLabs/sui/blob/62b9f371e37e618b7048417e2d232d6cd678c967/crates/sui-framework/packages/sui-system/sources/validator.move#L868-L879). Cobalt authorizes a named member’s request by slot. Only the validator transport needs a route here.
 
 **How often (COB-20).** Per sender count one ECHO and one READY per broadcast run, one ACCEPT per amendment and time, one CHECK per T and one type 12 per COB-8 run. Per round count one each of types 7, 8, 11 and 13, and one each of types 6 and 10 per value. Count a type 9 set only if it contains or is contained in every set already counted from that sender this round. Honest sets fit in any order.
 
@@ -587,3 +597,44 @@ FINISH of type 12 is sent once in a run, with round 0. The tag of a coin is the 
 **The coin** is the digest `postfiat.cobalt.coin-value.v2` of the tag (48), the number of keys (u16) and their signatures (48 each) in the order of the keys. COB-8 uses the lowest bit of its last byte.
 
 The sizes of the messages are on the [page with the checks](cobalt-v2-history.md#programs-that-check-the-numbers).
+
+## Appendix B. Settings and switches
+
+**Support under COB-11.** Match these ASCII names byte for byte. Kind 3 carries a u64. Check the range before narrowing to the type shown. Kind 2 carries a u8. Refuse support for unknown names, wrong kinds, no change or a failed joint check after applying every lower slot. Use COB-15 and COB-17 for effect. A range limits a vote. It changes no fee, balance, transfer amount or number of users.
+
+The list follows the [XRP Ledger feature list](https://github.com/XRPLF/rippled/blob/11de3ab5c29e4b5a985922738f21adea3ff0c312/include/xrpl/protocol/detail/features.macro) and Sui’s [typed protocol configuration](https://github.com/MystenLabs/sui/blob/62b9f371e37e618b7048417e2d232d6cd678c967/crates/sui-protocol-config/src/lib.rs#L833-L850). **Initial** gives the published starting values. At C read the actual FastPay settings from the opening epoch and the effective private quotas from C − 1. Empty change maps in [tag 67](chain-state-v1.md#appendix-a-state-rows) mean no overrides. The reference price comes from FPAY-4. It has no setting. Below, `M32` is 4,294,967,295. Both ends are inclusive.
+
+| Exact ASCII name | Kind and type | Initial | Minimum | Maximum | Owner | Joint check |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `storage_price` | 3 u64 | F decision | 0 | 209,622,091,746,699,450 | FastPay FPAY-14 | 88 times price fits u64. Compute refund in u128 |
+| `load_limit` | 3 u32 | 300 | 1 | M32 | FastPay FPAY-13 | V certificates per validator. One setting |
+| `max_bytes` | 3 u32 | 2,000,000 | B | M32 | Block rules BLK-2 | Both block limits must fit |
+| `max_work` | 3 u32 | 4,096 | Wk | M32 | Block rules BLK-2 | Both block limits must fit |
+| `order_min_fee` | 3 u32 | 25 | 0 | M32 | FastPay FPAY-4 | Base units a |
+| `fee_bytes_per_unit` | 3 u32 | 512 | 1 | M32 | FastPay FPAY-4, 31 | Divisor b for orders and deposits |
+| `order_ml_dsa_87_fee` | 3 u32 | 16 | 0 | M32 | FastPay FPAY-4 | Units c per quorum vote |
+| `order_slh_dsa_fee` | 3 u32 | 128 | 0 | M32 | FastPay FPAY-4 | Extra units d for an SLH owner |
+| `deposit_min_fee` | 3 u32 | 22 | 0 | M32 | FastPay FPAY-31 | Floor in atoms |
+| `deposit_new_coin_fee` | 3 u32 | 10 | 0 | M32 | FastPay FPAY-31 | Add once per new coin |
+| `deposit_ml_dsa_87_fee` | 3 u32 | 10 | 0 | M32 | FastPay FPAY-31 | Per ML signature, including guard |
+| `deposit_slh_dsa_fee` | 3 u32 | 128 | 0 | M32 | FastPay FPAY-31 | Per SLH signature, including guard |
+| `accepted_signature_kinds` | Derived list of u8 | [1, 2] less retirements | 1 | 2 | FastPay FPAY-23, Appendix A | Bounds per element. Strictly increasing. No kind-3 value |
+| `pq_max_proofs_per_block_v1` | 3 u32 | 4 | 1 | 16 | PQ quota B.3.4 | P. Check steps and U_cap |
+| `pq_max_verify_units_per_block_v1` | 3 u32 | 1,024 | 256 | 4,096 | PQ quota B.3.4 | U_cap ≥ 255 × P |
+| `retire_ml_dsa_87` | 2 u8 | 0 | 0 | 1 | COB-17(4), FastPay FPAY-23 | Once on, remove owner kind 1 permanently |
+| `retire_slh_dsa_shake_256s` | 2 u8 | 0 | 0 | 1 | COB-17(4), FastPay FPAY-23 | Once on, remove owner kind 2 permanently |
+| `key_registry_v1` | 2 u8 | 0 | 0 | 1 | Key registry KEY-12 | Whole block, both directions |
+| `pq_series_exit_freeze_v2` | Reserved 2 u8 | 0 | 0 | 0 | Chain state BLK-7, PFSH04 §5.5 | Disabled. No vote enables kind 5 yet |
+
+**FastPay.** [FPAY-23](fastpay-v2.md#6-the-epoch-and-its-end) fixes settings within an epoch. `V` is notation only. Refuse it as a new wire name. In historical data interpret either spelling as the same value in slot order, preserving signed bytes. Apply the eight fee rows in order to the two formulas. Recompute the [incoming price bound](fastpay-v2.md#3-orders-and-coins) with the first four. Fee votes leave signature work weights unchanged. For a deposit take the greater of its floor and the sum of rounded-up byte units, new coin fee and both applicable signature charges. Never multiply that sum by the reference price.
+
+**Fit.** For B take the largest byte requirement and for Wk the largest work requirement in [BLK-2](block-rules-v1.md#blk-2-limits-on-bytes-and-work). For the largest certificate take 3,593 + owner signature bytes + 57 + 4,628 × q bytes and q + owner work units. Use (29,792, 128) if kind 2 is accepted, otherwise (4,627, 1). Even at q = 1 these limits must be at least 12,905 bytes and 2 work units. Include the largest required bridge piece with outer signatures where applicable. Check each proposed configuration, including a new route. With six members, both kinds and no route the minima are 56,582 and 133.
+
+**Private quotas.** From C only the two numeric parameters pass to Cobalt. Earlier pending changes lapse under COB-21(8). The activation heights remain outside this list. Refuse quota changes before quota activation. For active quotas replace the old batch and 64-block lead with one parameter per slot and COB-15 timing. Keep [B.3.4](pq-proof-block-quota-v1.md#b34-signed-governance-and-historical-execution) coupling and qualification. Raise U_cap first if necessary. Increases above four must go 4 → 8 → 16, each separately qualified under B.5.3 after the previous count takes effect. Archive bytes follow 160,000 × P.
+
+**Switches.** Zero means off, one on. Retirement is one-way, covers only FastPay owner kinds and cannot restore an earlier retirement. Use the list at F less all effective retirements under FPAY-23. Refuse support for retirement of an absent kind. A vote cannot write a second copy as a mask. The key registry specification (KEY-12, `key-registry-v1.md`) selects the registry format for the whole effective block, including replay. The [BLK-7 freeze](chain-state-v1.md#blk-7-extensions-to-the-amendment-list) stays unavailable until its implementation and enabling rule are approved.
+
+### Founder choices still open
+
+- **Fees and storage.** The bounds above enforce arithmetic only. Propose keeping the eight launch values and the storage price approved at F until the cost measurements in FastPay part 11 justify narrower voting bands. The example price of 100 is illustrative.
+- **Capacity.** Propose retaining the launch budgets and V until full blocks and closing queues have been measured for the target committee. The u32 ceiling gives no assurance a machine can handle that load.
