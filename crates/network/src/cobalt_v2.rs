@@ -96,10 +96,15 @@ pub enum ChargeResult {
 }
 
 /// Provisional tuning, subject to measurement under part 10.
-#[derive(Debug, Clone, Copy)]
+/// COB-20 (3): burst and fade allowances grow with the active coin-key count K
+/// (one honest round can cost 2K points; default headroom is 4 honest rounds
+/// fading over 4 seconds, matching the base 512 / 128 ratio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerChargeConfig {
     pub drop_threshold: u64,
     pub decay_per_sec: u64,
+    pub drop_threshold_per_coin_key: u64,
+    pub decay_per_sec_per_coin_key: u64,
     pub valid: u64,
     pub duplicate: u64,
     pub malformed: u64,
@@ -113,6 +118,8 @@ impl Default for PeerChargeConfig {
         Self {
             drop_threshold: 512,
             decay_per_sec: 128,
+            drop_threshold_per_coin_key: 8,
+            decay_per_sec_per_coin_key: 2,
             valid: 1,
             duplicate: 16,
             malformed: 128,
@@ -121,6 +128,43 @@ impl Default for PeerChargeConfig {
             // A full 64 MiB answer costs about half the burst budget.
             bytes_per_point: 256 * 1024,
         }
+    }
+}
+
+impl PeerChargeConfig {
+    /// COB-20 (3): raise the connection point allowance with the number K of
+    /// active coin keys while preserving explicit zero-threshold / zero-decay
+    /// overrides and any single-shot fatal penalty (`weight > drop_threshold`).
+    pub fn for_coin_keys(mut self, active_coin_keys: usize) -> Self {
+        let base_threshold = self.drop_threshold;
+        let extra_keys = active_coin_keys.saturating_sub(1) as u64;
+        if self.drop_threshold > 0 {
+            let scaled = self
+                .drop_threshold
+                .saturating_add(extra_keys.saturating_mul(self.drop_threshold_per_coin_key));
+            self.drop_threshold = if base_threshold < u64::MAX {
+                scaled.min(u64::MAX - 1)
+            } else {
+                u64::MAX
+            };
+        }
+        if self.decay_per_sec > 0 {
+            self.decay_per_sec = self
+                .decay_per_sec
+                .saturating_add(extra_keys.saturating_mul(self.decay_per_sec_per_coin_key));
+        }
+        let fatal = self.drop_threshold.saturating_add(1);
+        for weight in [
+            &mut self.duplicate,
+            &mut self.malformed,
+            &mut self.oversized,
+            &mut self.bad_signature,
+        ] {
+            if *weight > base_threshold {
+                *weight = (*weight).max(fatal);
+            }
+        }
+        self
     }
 }
 
@@ -141,13 +185,31 @@ impl PeerChargeTracker {
         }
     }
 
-    pub fn charge(&mut self, event: PeerCharge, now_ms: u64) -> ChargeResult {
-        let cfg = self.config;
+    pub fn config(&self) -> PeerChargeConfig {
+        self.config
+    }
+
+    // Score is stored in thousandths of a point, so `elapsed_ms * decay_per_sec`
+    // equals `(elapsed_ms / 1000) * (decay_per_sec * 1000)`.
+    fn decay_to(&mut self, now_ms: u64) {
         let elapsed = now_ms.saturating_sub(self.last_ms);
         self.last_ms = now_ms.max(self.last_ms);
         self.score = self
             .score
-            .saturating_sub(u128::from(elapsed) * u128::from(cfg.decay_per_sec));
+            .saturating_sub(u128::from(elapsed) * u128::from(self.config.decay_per_sec));
+    }
+
+    /// Switch to a newly scaled allowance at `now_ms` without resetting prior
+    /// penalty history: decay elapsed time up to `now_ms` at the previous rate,
+    /// then apply the new allowance for all subsequent time and events.
+    pub fn update_config(&mut self, config: PeerChargeConfig, now_ms: u64) {
+        self.decay_to(now_ms);
+        self.config = config;
+    }
+
+    pub fn charge(&mut self, event: PeerCharge, now_ms: u64) -> ChargeResult {
+        self.decay_to(now_ms);
+        let cfg = self.config;
         let points = match event {
             PeerCharge::Valid => cfg.valid,
             PeerCharge::Duplicate => cfg.duplicate,
@@ -425,6 +487,8 @@ pub struct CobaltV2Transport<'a> {
     pending: BTreeMap<SocketAddr, Handshake>,
     peers: BTreeMap<SocketAddr, Peer>,
     config: TransportConfig,
+    base_charges: PeerChargeConfig,
+    active_coin_keys: usize,
     start: Instant,
     scratch: Box<[u8; QUANTUM]>,
     charge_drops: u64,
@@ -452,11 +516,17 @@ impl<'a> CobaltV2Transport<'a> {
         let local = Identity::new(chain.into(), signer)?;
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
+        let base_charges = config.charges;
+        let active_coin_keys = 1;
+        let mut config = config;
+        config.charges = base_charges.for_coin_keys(active_coin_keys);
         Ok(Self {
             listener,
             local,
             view_members: view_members.into_iter().map(Into::into).collect(),
             config,
+            base_charges,
+            active_coin_keys,
             keys: BTreeMap::new(),
             dials: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -489,6 +559,35 @@ impl<'a> CobaltV2Transport<'a> {
             remaining -= 1;
             true
         });
+    }
+
+    pub fn active_coin_keys(&self) -> usize {
+        self.active_coin_keys
+    }
+
+    pub fn effective_charges(&self) -> PeerChargeConfig {
+        self.config.charges
+    }
+
+    /// COB-20 (3): scale connection point allowances to the active coin-key
+    /// count `K` across all live peers, member answer meters, and remembered
+    /// stranger scores without discarding accumulated penalties.
+    pub fn set_active_coin_keys(&mut self, active_coin_keys: usize) {
+        let active_coin_keys = active_coin_keys.max(1);
+        if self.active_coin_keys == active_coin_keys {
+            return;
+        }
+        self.active_coin_keys = active_coin_keys;
+        let scaled = self.base_charges.for_coin_keys(active_coin_keys);
+        self.config.charges = scaled;
+        let ms = Instant::now().duration_since(self.start).as_millis() as u64;
+        for peer in self.peers.values_mut() {
+            peer.charges.update_config(scaled, ms);
+            peer.member_answers.update_config(scaled, ms);
+        }
+        for (tracker, _) in self.stranger_charges.values_mut() {
+            tracker.update_config(scaled, ms);
+        }
     }
 
     /// Keys used only to verify forwarded portion messages. No connection
@@ -768,6 +867,7 @@ impl<'a> CobaltV2Transport<'a> {
                     if now.duration_since(seen) < STRANGER_MEMORY {
                         charges = previous;
                         let ms = now.duration_since(self.start).as_millis() as u64;
+                        charges.update_config(self.config.charges, ms);
                         if charges.charge(PeerCharge::Requested, ms) == ChargeResult::ShouldDrop {
                             self.charge_drops += 1;
                             continue;

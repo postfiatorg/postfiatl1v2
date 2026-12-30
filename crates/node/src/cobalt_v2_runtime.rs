@@ -562,13 +562,14 @@ impl<'a> CobaltV2Node<'a> {
         {
             return Err(invalid(Error::InvalidGenesis));
         }
-        let transport = CobaltV2Transport::bind(
+        let mut transport = CobaltV2Transport::bind(
             config.bind,
             config.transport,
             chain.clone(),
             signer,
             engine.active_view_members(),
         )?;
+        transport.set_active_coin_keys(engine.slot_state().coin_keys.len());
         // Only the first snapshot claims a new identity. Configuration,
         // coin loading and binding failures leave the reservation retryable.
         let mut node = Self {
@@ -677,6 +678,8 @@ impl<'a> CobaltV2Node<'a> {
         self.halted = true;
         let snapshot = encode_snapshot(self.engine.stored_state()).map_err(invalid)?;
         self.store.commit(&snapshot)?;
+        self.transport
+            .set_active_coin_keys(self.engine.slot_state().coin_keys.len());
         let keys = self.engine.known_keys();
         if self.key_count != keys.len() {
             self.transport
@@ -4845,5 +4848,142 @@ mod tests {
                 assert_eq!(node.transport.peer_id(addr).is_some(), n < limit);
             }
         }
+    }
+
+    #[test]
+    fn connection_point_allowances_scale_with_active_coin_keys_removal_and_restart() {
+        use postfiat_crypto_provider::cobalt_coin::CoinSecretShare;
+        let (owner, remote) = (signer(1), signer(2));
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = [1u8, 2, 3, 4].map(|i| CoinSecretShare::from_bytes(&[i; 32]).unwrap());
+        let keys = secrets
+            .each_ref()
+            .map(|s| CoinKey::coefficient(s.public_key().unwrap()).unwrap());
+        let make_cfg = || {
+            let (mut cfg, _) = coin_config(&owner, &remote, dir.path(), &keys[0]);
+            for key in &keys[1..] {
+                let (other, _) = coin_config(&owner, &remote, dir.path(), key);
+                cfg.genesis
+                    .initial_coin_keys
+                    .extend(other.genesis.initial_coin_keys);
+                cfg.genesis
+                    .initial_coin_subsets
+                    .extend(other.genesis.initial_coin_subsets);
+                cfg.coin
+                    .as_mut()
+                    .unwrap()
+                    .specs
+                    .extend(other.coin.unwrap().specs);
+            }
+            cfg
+        };
+        let cfg = make_cfg();
+        let chain = cfg.view.chain.clone();
+        let mut node = CobaltV2Node::create_new(dir.path(), cfg, &owner, &check).unwrap();
+
+        // 1. Startup synchronizes transport to K = 4 active coin keys.
+        assert_eq!(node.engine.slot_state().coin_keys.len(), 4);
+        assert_eq!(node.transport.active_coin_keys(), 4);
+        let c4 = node.transport.effective_charges();
+        assert_eq!(c4.drop_threshold, 512 + 8 * 3);
+        assert_eq!(c4.decay_per_sec, 128 + 2 * 3);
+        assert_eq!(c4.oversized, 512 + 8 * 3 + 1);
+
+        // Connect a live peer and verify live connected-peer charge enforcement after
+        // `K: 4 -> 3 -> 2` key removals.
+        let (mut client, req) = peer(&mut node, &remote);
+        assert_eq!(node.peers().count(), 1);
+
+        // 2. Remove 2 coin keys in slots 1 and 2 (`K: 4 -> 3 -> 2`) and confirm live scaling.
+        let mut prev = node.engine.slot_state().previous;
+        for (slot_idx, key_idx) in [(1u64, 0usize), (2, 1)] {
+            let a = Amendment {
+                chain: chain.clone(),
+                slot: slot_idx,
+                previous: prev,
+                body: AmendmentBody::RemoveCoinKey {
+                    dealer: id(&owner),
+                    key: keys[key_idx].clone(),
+                },
+            };
+            prev = a.digest().unwrap();
+            node.propose(a.clone()).unwrap();
+            node.operator_yes(a).unwrap();
+            node.tick((slot_idx + 1) * STEP).unwrap();
+            let remaining_keys = &keys[key_idx..];
+            let remaining_secrets = &secrets[key_idx..];
+            for round in 0..32 {
+                let tag = Digest::coin_tag(&chain, slot_idx, 0, Some(round));
+                for (pk, sec) in remaining_keys.iter().zip(remaining_secrets.iter()) {
+                    let f = encoded(
+                        &remote,
+                        slot_idx,
+                        MessageBody::Coin {
+                            tag,
+                            public_key: pk.clone(),
+                            signature: sec.sign_tag(&tag.0).unwrap(),
+                        },
+                    );
+                    node.change(|e| e.receive(&f)).unwrap();
+                }
+                if node.engine.slot_state().applied_through == slot_idx {
+                    break;
+                }
+            }
+            let expected_k = 4 - slot_idx as usize;
+            assert_eq!(node.engine.slot_state().coin_keys.len(), expected_k);
+            assert_eq!(node.transport.active_coin_keys(), expected_k);
+            let scaled = node.transport.effective_charges();
+            let extra = (expected_k - 1) as u64;
+            assert_eq!(scaled.drop_threshold, 512 + 8 * extra);
+            assert_eq!(scaled.decay_per_sec, 128 + 2 * extra);
+            assert_eq!(scaled.oversized, 512 + 8 * extra + 1);
+        }
+
+        // Verify the live peer's tracker itself was updated to K = 2 (`drop_threshold = 520`):
+        // arrival Valid (1) + 2 * BadSignature (256) = 513 <= 520 (Keep — would drop at K = 1!),
+        // third BadSignature = 769 > 520 (ShouldDrop)!
+        assert_eq!(node.peers().count(), 1);
+        let live_frame = encoded(
+            &remote,
+            99,
+            MessageBody::Accept {
+                amendment_digest: Digest([0xaa; 48]),
+                time: STEP,
+            },
+        );
+        client.try_send(req.addr, &live_frame).unwrap();
+        drive_until(|| {
+            client.poll().unwrap();
+            let mut got = node.transport.poll().unwrap();
+            if let Some(f) = got.pop() {
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::Keep
+                );
+                assert_eq!(
+                    node.transport.charge(&f, PeerCharge::BadSignature).unwrap(),
+                    ChargeResult::ShouldDrop
+                );
+                true
+            } else {
+                false
+            }
+        });
+        drop(client);
+        drop(node);
+
+        // 3. Reopening from stored state restores K = 2 and exact scaled allowances!
+        let reopened = CobaltV2Node::open_existing(dir.path(), make_cfg(), &owner, &check).unwrap();
+        assert_eq!(reopened.engine.slot_state().coin_keys.len(), 2);
+        assert_eq!(reopened.transport.active_coin_keys(), 2);
+        let c2 = reopened.transport.effective_charges();
+        assert_eq!(c2.drop_threshold, 520);
+        assert_eq!(c2.decay_per_sec, 130);
+        assert_eq!(c2.oversized, 521);
     }
 }

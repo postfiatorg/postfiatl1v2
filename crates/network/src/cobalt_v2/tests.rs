@@ -2388,3 +2388,279 @@ fn pending_address_distinguishes_expected_learned_and_confirmed_ids() {
         });
     }
 }
+
+#[test]
+fn coin_key_allowances_grow_with_k_fade_within_seconds_and_preserve_penalties() {
+    use PeerCharge::*;
+
+    // 1. With fixed K = 1 defaults (512), a single honest K = 300 round (2K = 600 points)
+    //    drops an honest peer!
+    let base = PeerChargeConfig::default();
+    let mut fixed = PeerChargeTracker::new(base);
+    let mut fixed_dropped = false;
+    for _ in 0..600 {
+        if fixed.charge(Valid, 0) == ChargeResult::ShouldDrop {
+            fixed_dropped = true;
+            break;
+        }
+    }
+    assert!(
+        fixed_dropped,
+        "fixed K=1 defaults must drop a 600-point burst (proving why COB-20 scaling is needed)"
+    );
+
+    // 2. Scaled for K = 300 (`drop_threshold = 512 + 8*299 = 2,904`, `decay_per_sec = 726`):
+    //    - 4 honest rounds (2,400 points) stay Keep,
+    //    - 1 honest round (600 points) fades completely within 1 second (1,000 ms),
+    //    - full burst fades within 4 seconds (4,000 ms),
+    //    - a single Oversized charge still drops immediately!
+    let scaled_300 = base.for_coin_keys(300);
+    assert_eq!(scaled_300.drop_threshold, 2_904);
+    assert_eq!(scaled_300.decay_per_sec, 726);
+    assert_eq!(scaled_300.oversized, 2_905);
+
+    let mut honest = PeerChargeTracker::new(scaled_300);
+    for _ in 0..2_400 {
+        assert_eq!(honest.charge(Valid, 0), ChargeResult::Keep);
+    }
+    assert_eq!(honest.score, 2_400_000);
+    // After 4 seconds at 726/s (2,904 points decay), the entire burst has faded to 0.
+    assert_eq!(honest.charge(Requested, 4_000), ChargeResult::Keep);
+    assert_eq!(honest.score, 0);
+    // One honest round (600 points) fades to 0 within 1 second.
+    for _ in 0..600 {
+        assert_eq!(honest.charge(Valid, 5_000), ChargeResult::Keep);
+    }
+    assert_eq!(honest.charge(Requested, 6_000), ChargeResult::Keep);
+    assert_eq!(honest.score, 0);
+
+    let mut oversized_peer = PeerChargeTracker::new(scaled_300);
+    assert_eq!(
+        oversized_peer.charge(Oversized, 0),
+        ChargeResult::ShouldDrop
+    );
+
+    // 3. `update_config` decays elapsed time at the OLD rate before switching to the NEW rate,
+    //    preserving accumulated penalty history when K shrinks!
+    let mut tracker = PeerChargeTracker::new(scaled_300);
+    for _ in 0..1_000 {
+        assert_eq!(tracker.charge(Valid, 1_000), ChargeResult::Keep);
+    }
+    assert_eq!(tracker.score, 1_000_000);
+    // At t = 1_500 (500 ms later), K drops 300 -> 1:
+    // 500 ms * 726/s = 363,000 decays first -> score becomes 637,000 (NOT reset!).
+    tracker.update_config(base.for_coin_keys(1), 1_500);
+    assert_eq!(tracker.config(), base.for_coin_keys(1));
+    assert_eq!(tracker.score, 637_000);
+    // 1,000 ms later (t = 2_500), decay runs at the NEW K=1 rate (128/s):
+    // 637,000 - 128,000 = 509,000 <= 512,000 -> Keep!
+    assert_eq!(tracker.charge(Requested, 2_500), ChargeResult::Keep);
+    assert_eq!(tracker.score, 509_000);
+    // 4 more valid events at t = 2_500 push 509 + 4 = 513 > 512 -> ShouldDrop!
+    assert_eq!(tracker.charge(Valid, 2_500), ChargeResult::Keep);
+    assert_eq!(tracker.charge(Valid, 2_500), ChargeResult::Keep);
+    assert_eq!(tracker.charge(Valid, 2_500), ChargeResult::Keep);
+    assert_eq!(tracker.charge(Valid, 2_500), ChargeResult::ShouldDrop);
+
+    // 4. Explicit zero-threshold, zero-decay, zero-per-key, fatal-penalty, and non-fatal
+    //    overrides are strictly preserved.
+    let zero_budget = PeerChargeConfig {
+        drop_threshold: 0,
+        decay_per_sec: 0,
+        ..base
+    }
+    .for_coin_keys(300);
+    assert_eq!(zero_budget.drop_threshold, 0);
+    assert_eq!(zero_budget.decay_per_sec, 0);
+
+    let fatal_bad_sig = PeerChargeConfig {
+        bad_signature: base.drop_threshold + 1,
+        oversized: 100, // explicitly non-fatal (<= base.drop_threshold)
+        ..base
+    }
+    .for_coin_keys(300);
+    assert_eq!(fatal_bad_sig.drop_threshold, 2_904);
+    assert_eq!(fatal_bad_sig.bad_signature, 2_905);
+    assert_eq!(fatal_bad_sig.oversized, 100);
+    assert_eq!(
+        PeerChargeTracker::new(fatal_bad_sig).charge(BadSignature, 0),
+        ChargeResult::ShouldDrop
+    );
+
+    let frozen = PeerChargeConfig {
+        drop_threshold: 4,
+        decay_per_sec: 0,
+        ..base
+    }
+    .for_coin_keys(10);
+    assert_eq!(frozen.decay_per_sec, 0);
+    assert_eq!(frozen.drop_threshold, 4 + 8 * 9);
+    let fixed_override = PeerChargeConfig {
+        drop_threshold: 4,
+        decay_per_sec: 0,
+        drop_threshold_per_coin_key: 0,
+        decay_per_sec_per_coin_key: 0,
+        ..base
+    }
+    .for_coin_keys(300);
+    assert_eq!(fixed_override.drop_threshold, 4);
+    assert_eq!(fixed_override.decay_per_sec, 0);
+    assert_eq!(fixed_override.oversized, 513);
+
+    // 5. Saturation boundary: extreme K caps drop_threshold at u64::MAX - 1 so
+    //    Oversized (u64::MAX) remains strictly fatal on a fresh tracker.
+    let extreme = base.for_coin_keys(usize::MAX);
+    assert_eq!(extreme.drop_threshold, u64::MAX - 1);
+    assert_eq!(extreme.oversized, u64::MAX);
+    assert_eq!(
+        PeerChargeTracker::new(extreme).charge(Oversized, 0),
+        ChargeResult::ShouldDrop
+    );
+}
+
+#[test]
+fn transport_updates_live_member_and_stranger_allowances_when_coin_keys_change() {
+    let mut cfg = TransportConfig::default();
+    cfg.charges.decay_per_sec = 0;
+    let mut a = server(0, cfg);
+    let mut member = server(1, TransportConfig::default());
+    let mut stranger = server(2, TransportConfig::default());
+    a.set_view_members(BTreeSet::from([id(1)]));
+
+    let (member_addr, member_out) = connect(&mut a, &mut member);
+    let (stranger_addr, stranger_out) = connect(&mut a, &mut stranger);
+
+    // Give both connections a recorded score, then disconnect the stranger so its
+    // tracker lives in `stranger_charges`.
+    let m_evt = deliver_at(&mut a, &mut member, member_out, &vote(1, 1), Instant::now());
+    assert_eq!(
+        a.charge(&m_evt, PeerCharge::Valid).unwrap(),
+        ChargeResult::Keep
+    );
+    let s_evt = deliver_at(
+        &mut a,
+        &mut stranger,
+        stranger_out,
+        &vote(2, 1),
+        Instant::now(),
+    );
+    assert_eq!(
+        a.charge(&s_evt, PeerCharge::Valid).unwrap(),
+        ChargeResult::Keep
+    );
+    let stranger_ip = stranger_addr.ip().to_canonical();
+    a.disconnect(stranger_addr);
+    assert!(a.stranger_charges.contains_key(&stranger_ip));
+
+    // Record a penalty on `member_answers` too so we verify rescaling preserves it.
+    let now0 = Instant::now();
+    let ms0 = now0.duration_since(a.start).as_millis() as u64;
+    assert_eq!(
+        a.peers
+            .get_mut(&member_addr)
+            .unwrap()
+            .member_answers
+            .charge(PeerCharge::Valid, ms0),
+        ChargeResult::Keep
+    );
+    assert_eq!(a.peers[&member_addr].member_answers.score, 1_000);
+
+    // Clamp K = 0 -> 1 and verify idempotent repeated calls.
+    a.set_active_coin_keys(0);
+    assert_eq!(a.active_coin_keys(), 1);
+    a.set_active_coin_keys(1);
+    assert_eq!(a.active_coin_keys(), 1);
+
+    // Raise K to 300: live member, member_answers, and remembered stranger all scale to 2,904
+    // without losing prior scores!
+    a.set_active_coin_keys(300);
+    a.set_active_coin_keys(300); // idempotent same-K call
+    assert_eq!(a.active_coin_keys(), 300);
+    assert_eq!(a.effective_charges().drop_threshold, 2_904);
+    assert_eq!(a.peers[&member_addr].charges.config().drop_threshold, 2_904);
+    assert_eq!(
+        a.peers[&member_addr].member_answers.config().drop_threshold,
+        2_904
+    );
+    assert_eq!(a.peers[&member_addr].charges.score, 1_000);
+    assert_eq!(a.peers[&member_addr].member_answers.score, 1_000);
+    assert_eq!(
+        a.stranger_charges[&stranger_ip].0.config().drop_threshold,
+        2_904
+    );
+    assert_eq!(a.stranger_charges[&stranger_ip].0.score, 1_000);
+
+    // Stranger reconnects at K = 300: `authenticate` restores its remembered score with the
+    // scaled 2,904 threshold intact!
+    let mut stranger_reconn = server(2, TransportConfig::default());
+    let (reconn_addr, _) = connect(&mut a, &mut stranger_reconn);
+    assert_eq!(a.peers[&reconn_addr].charges.config().drop_threshold, 2_904);
+    assert_eq!(a.peers[&reconn_addr].charges.score, 1_000);
+    // Charge 600 points on the reconnected stranger (fits under K = 300), then disconnect it.
+    let now = Instant::now();
+    for _ in 0..600 {
+        assert_eq!(
+            a.peers.get_mut(&reconn_addr).unwrap().meter(
+                PeerCharge::Valid,
+                now,
+                a.start,
+                Some((&mut a.stranger_charges, stranger_ip)),
+            ),
+            ChargeResult::Keep
+        );
+    }
+    a.disconnect(reconn_addr);
+    assert_eq!(a.stranger_charges[&stranger_ip].0.score, 601_000);
+
+    // Charge 600 points (one honest K=300 round, > 512 base limit!) on the live member -> Keep!
+    for _ in 0..600 {
+        assert_eq!(
+            a.peers
+                .get_mut(&member_addr)
+                .unwrap()
+                .meter(PeerCharge::Valid, now, a.start, None),
+            ChargeResult::Keep
+        );
+    }
+    assert_eq!(a.peers[&member_addr].charges.score, 601_000);
+
+    // Lower K back to 1: threshold shrinks to 512 while preserving the 601-point score,
+    // so both the live member's next valid charge AND a reconnecting stranger drop!
+    a.set_active_coin_keys(1);
+    assert_eq!(a.active_coin_keys(), 1);
+    assert_eq!(a.effective_charges().drop_threshold, 512);
+    assert_eq!(a.peers[&member_addr].charges.config().drop_threshold, 512);
+    assert_eq!(a.peers[&member_addr].member_answers.score, 1_000);
+    assert_eq!(
+        a.stranger_charges[&stranger_ip].0.config().drop_threshold,
+        512
+    );
+    assert_eq!(a.peers[&member_addr].charges.score, 601_000);
+    assert_eq!(
+        a.peers
+            .get_mut(&member_addr)
+            .unwrap()
+            .meter(PeerCharge::Valid, now, a.start, None),
+        ChargeResult::ShouldDrop
+    );
+
+    // Reconnecting stranger with 601 > 512 is immediately dropped during `authenticate`!
+    let drops_before = a.charge_drops();
+    let a_addr = a.local_addr().unwrap();
+    let mut stranger_blocked = server(2, TransportConfig::default());
+    stranger_blocked.connect(a_addr).unwrap();
+    until(|| {
+        a.poll().unwrap();
+        stranger_blocked.poll().unwrap();
+        stranger_blocked.peer_id(a_addr).is_some()
+    });
+    stranger_blocked
+        .try_send(a_addr, &confirmation(&stranger_blocked))
+        .unwrap();
+    until(|| {
+        stranger_blocked.poll().unwrap();
+        assert!(a.poll().unwrap().is_empty());
+        a.charge_drops() == drops_before + 1
+    });
+    assert!(a.peers.values().all(|p| p.id != id(2)));
+}
