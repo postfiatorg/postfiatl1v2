@@ -353,7 +353,16 @@ impl Driver {
             }
             if let Some(&addr) = self.run.adversary.get((k - 1) as usize) {
                 self.attack_connected = false;
-                node.connect(addr, Some(id(LIAR))).unwrap();
+                // A process scheduled to die during approval must not
+                // open the attack barrier and then lose half its batch.
+                let interrupted = self
+                    .run
+                    .interrupt
+                    .as_ref()
+                    .is_some_and(|(slot, phase)| *slot == k && phase == "approving");
+                if cfg.resume || !interrupted {
+                    node.connect(addr, Some(id(LIAR))).unwrap();
+                }
             }
             self.note(cfg, k, "sync");
             let change_view = if cfg.threshold {
@@ -635,17 +644,19 @@ impl<'a> Adversary<'a> {
         }
     }
 
+    fn listens(&self, i: usize, side: bool) -> bool {
+        let first = if i == 3 && self.slot >= RESTORE {
+            RESTORE
+        } else if self.slot >= CHANGE[i] {
+            CHANGE[i]
+        } else {
+            1
+        };
+        (i > 1) == side && view(i, first).trusts(id(LIAR))
+    }
+
     fn side_delivered(&self, side: bool) -> bool {
-        self.delivered.iter().any(|&i| {
-            let first = if i == 3 && self.slot >= RESTORE {
-                RESTORE
-            } else if self.slot >= CHANGE[i] {
-                CHANGE[i]
-            } else {
-                1
-            };
-            (i > 1) == side && view(i, first).trusts(id(LIAR))
-        })
+        self.delivered.iter().any(|&i| self.listens(i, side))
     }
 
     fn both_sides_delivered(&self) -> bool {
@@ -703,14 +714,19 @@ impl<'a> Adversary<'a> {
                 }
             }
         }
-        // Start both sides together once one validator from each side is connected
-        // so a killed fifth process cannot trigger the 10-second portion timeout.
-        let both_waiting =
-            self.waiting.values().any(|&i| i <= 1) && self.waiting.values().any(|&i| i > 1);
-        if self.delivered.is_empty() && !both_waiting {
-            return;
-        }
         if let Some(sides) = &self.sides {
+            // Use the same live, trusting recipients as the delivery check.
+            // Otherwise a restarted listener can learn the opposite side's
+            // vote via GET-MESSAGES before seeing its own side's vote.
+            if self.delivered.is_empty()
+                && ![false, true].into_iter().all(|side| {
+                    self.waiting.iter().any(|(&addr, &i)| {
+                        self.socket.peer_id(addr) == Some(id(i).0) && self.listens(i, side)
+                    })
+                })
+            {
+                return;
+            }
             for (addr, i) in std::mem::take(&mut self.waiting) {
                 if self.socket.peer_id(addr).is_some() {
                     for frame in &sides[usize::from(i > 1)] {
