@@ -12,9 +12,11 @@ pub const COBALT_SIGNATURE_CONTEXT: &[u8] = b"postfiat.cobalt.v2";
 pub const VIEW_TAG: &str = "postfiat.cobalt.view.v2";
 pub const SUBSET_TAG: &str = "postfiat.cobalt.subset.v2";
 pub const AMENDMENT_TAG: &str = "postfiat.cobalt.amendment.v2";
+pub const AMENDMENT_LIST_TAG: &str = "postfiat.cobalt.amendments.v2";
 pub const COIN_TAG: &str = "postfiat.cobalt.coin.v2";
 pub const COIN_VALUE_TAG: &str = "postfiat.cobalt.coin-value.v2";
 pub const START_COIN_TAG: &str = "postfiat.cobalt.start.v2";
+pub const START_CONTENT_TAG: &str = "postfiat.cobalt.start-content.v2";
 pub const MESSAGE_TAG: &str = "postfiat.cobalt.message.v2";
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEMBERS: usize = 1_000;
@@ -99,6 +101,13 @@ impl std::error::Error for Error {}
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
+    fn bounded(bytes: &'a [u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_MESSAGE_BYTES {
+            return Err(Error::MessageTooLarge);
+        }
+        Ok(Self(bytes))
+    }
+
     fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
         let (bytes, rest) = self.0.split_at_checked(len).ok_or(Error::Length)?;
         self.0 = rest;
@@ -473,7 +482,13 @@ impl TrustView {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut r = Reader(bytes);
-        let chain = Chain::read(&mut r)?;
+        let view = Self::read(&mut r)?;
+        r.finish()?;
+        Ok(view)
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+        let chain = Chain::read(r)?;
         let owner = ValidatorId(r.array()?);
         let (number, first_slot) = (r.u64()?, r.u64()?);
         let count = usize::from(r.u16()?);
@@ -483,9 +498,8 @@ impl TrustView {
         let mut remaining = MAX_MEMBERS;
         let mut subsets = Vec::with_capacity(count);
         for _ in 0..count {
-            subsets.push(EssentialSubset::read(&mut r, &mut remaining)?);
+            subsets.push(EssentialSubset::read(r, &mut remaining)?);
         }
-        r.finish()?;
         Self::new(chain, owner, number, first_slot, subsets)
     }
 
@@ -498,14 +512,24 @@ impl TrustView {
         Ok(SignedTrustView {
             view: self,
             signature,
+            verified: true,
         })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct SignedTrustView {
     view: TrustView,
     signature: Vec<u8>,
+    // Private and immutable together with the exact signed bytes. A parsed
+    // envelope can still be awaiting verification of its owner's signature.
+    verified: bool,
+}
+
+impl PartialEq for SignedTrustView {
+    fn eq(&self, other: &Self) -> bool {
+        self.view == other.view && self.signature == other.signature
+    }
 }
 
 impl SignedTrustView {
@@ -526,6 +550,7 @@ impl SignedTrustView {
         Ok(Self {
             view,
             signature: sig.to_vec(),
+            verified: true,
         })
     }
 }
@@ -604,10 +629,18 @@ impl CoinKey {
 
     /// Higher coefficients, unlike keys, may be the identity.
     pub fn coefficient(bytes: [u8; 96]) -> Result<Self, Error> {
+        Self::checked_coefficient(bytes, &check_cobalt_coin_key)
+    }
+
+    fn checked_coefficient(bytes: [u8; 96], check: CheckCoinKey<'_>) -> Result<Self, Error> {
         if bytes[0] == 0xc0 && bytes[1..].iter().all(|b| *b == 0) {
             return Ok(Self(bytes));
         }
-        Self::new(bytes, &check_cobalt_coin_key)
+        Self::new(bytes, check)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.0[0] & 0x40 != 0
     }
 
     pub fn as_bytes(&self) -> &[u8; 96] {
@@ -755,6 +788,500 @@ impl Amendment {
 
     pub fn digest(&self) -> Result<Digest, Error> {
         Ok(Digest::tagged(AMENDMENT_TAG, &self.encode()?))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartValidator {
+    pub cobalt_public_key: PublicKey,
+    pub public_key_for_blocks: PublicKey,
+    pub ledger_name: String,
+    pub first_view: SignedTrustView,
+}
+
+impl StartValidator {
+    pub fn validator_id(&self) -> ValidatorId {
+        ValidatorId(sha3_256_bytes(&self.cobalt_public_key))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartCoinSubset {
+    pub subset: EssentialSubset,
+    pub commitment: Vec<CoinKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartCoinKey {
+    pub dealer: ValidatorId,
+    pub public_key: CoinKey,
+    pub subsets: Vec<StartCoinSubset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartContent {
+    pub chain: Chain,
+    pub validators: Vec<StartValidator>,
+    pub coin_keys: Vec<StartCoinKey>,
+    pub w_ms: u64,
+    pub d_ms: u64,
+}
+
+fn count16(len: usize) -> Result<[u8; 2], Error> {
+    Ok(u16::try_from(len).map_err(|_| Error::Length)?.to_be_bytes())
+}
+
+fn nonempty_ordered<T, K: Ord>(items: &[T], key: impl Fn(&T) -> K) -> Result<(), Error> {
+    count16(items.len())?;
+    if items.is_empty() || !items.iter().map(key).is_sorted_by(|a, b| a < b) {
+        return Err(Error::InvalidGenesis);
+    }
+    Ok(())
+}
+
+impl StartContent {
+    // COB-21 (3) limits the validator list even though its wire count is u16.
+    fn check_validator_count(count: usize) -> Result<(), Error> {
+        if !(1..=255).contains(&count) {
+            return Err(Error::InvalidGenesis);
+        }
+        Ok(())
+    }
+
+    fn check_window_bounds(w_ms: u64, d_ms: u64) -> Result<(), Error> {
+        use super::slots::CHECK_INTERVAL_MS;
+        if [w_ms, d_ms]
+            .iter()
+            .any(|&v| v < CHECK_INTERVAL_MS || !v.is_multiple_of(CHECK_INTERVAL_MS))
+            || w_ms.checked_add(d_ms).is_none()
+        {
+            return Err(Error::InvalidTime);
+        }
+        Ok(())
+    }
+
+    fn check_validators_layout(validators: &[StartValidator]) -> Result<(), Error> {
+        Self::check_validator_count(validators.len())?;
+        nonempty_ordered(validators, StartValidator::validator_id)?;
+        let mut signing_keys = std::collections::BTreeSet::new();
+        let mut ledger_names = std::collections::BTreeSet::new();
+        for validator in validators {
+            if !signing_keys.insert(&validator.public_key_for_blocks) {
+                return Err(Error::InvalidGenesis);
+            }
+            if !validator.ledger_name.is_ascii() {
+                return Err(Error::InvalidAscii);
+            }
+            if !(1..=usize::from(u8::MAX)).contains(&validator.ledger_name.len()) {
+                return Err(Error::Length);
+            }
+            if !ledger_names.insert(validator.ledger_name.as_str()) {
+                return Err(Error::InvalidGenesis);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_validator_identities(
+        chain: &Chain,
+        validators: &[StartValidator],
+    ) -> Result<std::collections::BTreeSet<ValidatorId>, Error> {
+        let mut ids = std::collections::BTreeSet::new();
+        for v in validators {
+            let view = v.first_view.view();
+            if view.chain != *chain {
+                return Err(Error::WrongChain);
+            }
+            if view.first_slot != 1 {
+                return Err(Error::InvalidView);
+            }
+            ValidatorId::from_public_key(&v.public_key_for_blocks)?;
+            // A caller can freely reassemble the public validator list, so
+            // always bind the immutable signed view to this validator's key.
+            if ValidatorId::from_public_key(&v.cobalt_public_key)? != view.owner {
+                return Err(Error::WrongSigner);
+            }
+            ids.insert(view.owner);
+        }
+        Ok(ids)
+    }
+
+    fn check_views_cover_coin_subsets(
+        chain: &Chain,
+        validators: &[StartValidator],
+        ids: &std::collections::BTreeSet<ValidatorId>,
+        required: &[std::collections::BTreeSet<Digest>],
+    ) -> Result<(), Error> {
+        for v in validators {
+            let mut view_subsets = std::collections::BTreeSet::new();
+            for s in &v.first_view.view().subsets {
+                if s.members.iter().any(|m| !ids.contains(m)) {
+                    return Err(Error::InvalidGenesis);
+                }
+                view_subsets.insert(s.digest(chain));
+            }
+            if required.iter().any(|key| key.is_disjoint(&view_subsets)) {
+                return Err(Error::InvalidGenesis);
+            }
+        }
+        Ok(())
+    }
+
+    // EssentialSubset, TrustView and CoinKey have private, checked constructors.
+    // The commitment has no independent count on the wire.
+    pub(super) fn check_layout(&self) -> Result<(), Error> {
+        Self::check_validators_layout(&self.validators)?;
+        nonempty_ordered(&self.coin_keys, |k| *k.public_key.as_bytes())?;
+        for key in &self.coin_keys {
+            if key.public_key.is_identity() {
+                return Err(Error::InvalidKey);
+            }
+            nonempty_ordered(&key.subsets, |s| s.subset.digest(&self.chain))?;
+            for s in &key.subsets {
+                if s.commitment.len() != s.subset.t() + 1
+                    || s.commitment.first() != Some(&key.public_key)
+                {
+                    return Err(Error::InvalidKey);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_content(&self) -> Result<(), Error> {
+        Self::check_window_bounds(self.w_ms, self.d_ms)?;
+        self.check_layout()?;
+        let ids = Self::check_validator_identities(&self.chain, &self.validators)?;
+        // COB-21 (3): every dealer and every member of a coin subset or first
+        // view must be a start validator, and each first view must contain a
+        // subset of each coin key. Check these cheaply before ML-DSA verifies.
+        let mut required = Vec::with_capacity(self.coin_keys.len());
+        for k in &self.coin_keys {
+            if !ids.contains(&k.dealer) {
+                return Err(Error::InvalidGenesis);
+            }
+            let mut key_subsets = std::collections::BTreeSet::new();
+            for s in &k.subsets {
+                if s.subset.members.iter().any(|m| !ids.contains(m)) {
+                    return Err(Error::InvalidGenesis);
+                }
+                key_subsets.insert(s.subset.digest(&self.chain));
+            }
+            required.push(key_subsets);
+        }
+        Self::check_views_cover_coin_subsets(&self.chain, &self.validators, &ids, &required)?;
+        for v in &self.validators {
+            if !v.first_view.verified {
+                let view = v.first_view.view();
+                verify(
+                    view.owner,
+                    &v.cobalt_public_key,
+                    VIEW_TAG,
+                    &view.encode(),
+                    &v.first_view.signature,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// COB-21 (3), excluding the ledger and running-committee checks.
+    pub fn validate(&self, start_x_ms: u64) -> Result<(), Error> {
+        Self::check_window_bounds(self.w_ms, self.d_ms)?;
+        if self.w_ms + self.d_ms >= start_x_ms {
+            return Err(Error::InvalidTime);
+        }
+        self.check_content()
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        self.check_layout()?;
+        let mut out = self.chain.encode();
+        out.extend(count16(self.validators.len())?);
+        for v in &self.validators {
+            out.extend_from_slice(&v.cobalt_public_key);
+            out.extend_from_slice(&v.public_key_for_blocks);
+            write_name(&mut out, &v.ledger_name)?;
+            out.extend(v.first_view.encode());
+        }
+        out.extend(count16(self.coin_keys.len())?);
+        for k in &self.coin_keys {
+            out.extend(k.dealer.0);
+            out.extend_from_slice(k.public_key.as_bytes());
+            out.extend(count16(k.subsets.len())?);
+            for s in &k.subsets {
+                s.subset.write(&mut out);
+                for point in &s.commitment {
+                    out.extend_from_slice(point.as_bytes());
+                }
+            }
+        }
+        out.extend(self.w_ms.to_be_bytes());
+        out.extend(self.d_ms.to_be_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8], check: CheckCoinKey<'_>) -> Result<Self, Error> {
+        struct RawCoinSubset {
+            subset: EssentialSubset,
+            commitment: Vec<[u8; 96]>,
+        }
+        struct RawCoinKey {
+            dealer: ValidatorId,
+            public_key: [u8; 96],
+            subsets: Vec<RawCoinSubset>,
+        }
+
+        let mut r = Reader::bounded(bytes)?;
+        let chain = Chain::read(&mut r)?;
+        let count = usize::from(r.u16()?);
+        Self::check_validator_count(count)?;
+        let mut validators = Vec::with_capacity(count);
+        for _ in 0..count {
+            validators.push(StartValidator {
+                cobalt_public_key: r.array()?,
+                public_key_for_blocks: r.array()?,
+                ledger_name: r.name()?,
+                first_view: SignedTrustView {
+                    view: TrustView::read(&mut r)?,
+                    signature: r.take(ML_DSA_87_SIGNATURE_BYTES)?.to_vec(),
+                    verified: false,
+                },
+            });
+        }
+        let mut raw_coin_keys = Vec::new();
+        for _ in 0..r.u16()? {
+            let dealer = ValidatorId(r.array()?);
+            let public_key = r.array()?;
+            let mut subsets = Vec::new();
+            for _ in 0..r.u16()? {
+                let mut remaining = MAX_MEMBERS;
+                let subset = EssentialSubset::read(&mut r, &mut remaining)?;
+                let commitment = (0..=subset.t())
+                    .map(|_| r.array())
+                    .collect::<Result<Vec<_>, _>>()?;
+                subsets.push(RawCoinSubset { subset, commitment });
+            }
+            raw_coin_keys.push(RawCoinKey {
+                dealer,
+                public_key,
+                subsets,
+            });
+        }
+        let w_ms = r.u64()?;
+        let d_ms = r.u64()?;
+        r.finish()?;
+
+        // Check layout, trailing bytes, first slot, W/D, membership and
+        // subset coverage before any BLS point check or ML-DSA verify.
+        Self::check_window_bounds(w_ms, d_ms)?;
+        Self::check_validators_layout(&validators)?;
+        nonempty_ordered(&raw_coin_keys, |k| k.public_key)?;
+        let ids = Self::check_validator_identities(&chain, &validators)?;
+        let mut required = Vec::with_capacity(raw_coin_keys.len());
+        let is_canonical_identity =
+            |bytes: &[u8; 96]| bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0);
+        for key in &raw_coin_keys {
+            if (key.public_key[0] & 0x80) == 0 || (key.public_key[0] & 0x40) != 0 {
+                return Err(Error::InvalidKey);
+            }
+            if !ids.contains(&key.dealer) {
+                return Err(Error::InvalidGenesis);
+            }
+            nonempty_ordered(&key.subsets, |s| s.subset.digest(&chain))?;
+            let mut key_subsets = std::collections::BTreeSet::new();
+            for s in &key.subsets {
+                if s.commitment.len() != s.subset.t() + 1
+                    || s.commitment.first() != Some(&key.public_key)
+                {
+                    return Err(Error::InvalidKey);
+                }
+                if s.subset.members.iter().any(|m| !ids.contains(m)) {
+                    return Err(Error::InvalidGenesis);
+                }
+                key_subsets.insert(s.subset.digest(&chain));
+            }
+            required.push(key_subsets);
+        }
+        Self::check_views_cover_coin_subsets(&chain, &validators, &ids, &required)?;
+
+        // Check each distinct non-identity G2 point once.
+        let mut checked_points = std::collections::BTreeSet::new();
+        let mut validate_point = |bytes: [u8; 96], allow_identity: bool| {
+            if is_canonical_identity(&bytes) {
+                return if allow_identity {
+                    Ok(CoinKey(bytes))
+                } else {
+                    Err(Error::InvalidKey)
+                };
+            }
+            if (bytes[0] & 0x80) == 0 || (bytes[0] & 0x40) != 0 {
+                return Err(Error::InvalidKey);
+            }
+            if checked_points.insert(bytes) && !check(&bytes) {
+                return Err(Error::InvalidKey);
+            }
+            Ok(CoinKey(bytes))
+        };
+        let mut coin_keys = Vec::with_capacity(raw_coin_keys.len());
+        for key in raw_coin_keys {
+            let public_key = validate_point(key.public_key, false)?;
+            let mut subsets = Vec::with_capacity(key.subsets.len());
+            for s in key.subsets {
+                let commitment = s
+                    .commitment
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| validate_point(p, i != 0))
+                    .collect::<Result<Vec<_>, _>>()?;
+                subsets.push(StartCoinSubset {
+                    subset: s.subset,
+                    commitment,
+                });
+            }
+            coin_keys.push(StartCoinKey {
+                dealer: key.dealer,
+                public_key,
+                subsets,
+            });
+        }
+
+        // Verify ML-DSA signatures last.
+        for validator in &mut validators {
+            let view = validator.first_view.view();
+            verify(
+                view.owner,
+                &validator.cobalt_public_key,
+                VIEW_TAG,
+                &view.encode(),
+                &validator.first_view.signature,
+            )?;
+            validator.first_view.verified = true;
+        }
+        Ok(Self {
+            chain,
+            validators,
+            coin_keys,
+            w_ms,
+            d_ms,
+        })
+    }
+
+    /// Digest of a canonical start content. Validate locally constructed content first.
+    pub fn digest(&self) -> Digest {
+        Digest::tagged(
+            START_CONTENT_TAG,
+            &self.encode().expect("canonical start content"),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedAmendment {
+    pub time_ms: u64,
+    pub amendment: Amendment,
+}
+
+fn check_list_order(entries: &[ListedAmendment]) -> Result<(), Error> {
+    if !entries.is_sorted_by(|a, b| a.amendment.slot < b.amendment.slot) {
+        return Err(Error::WrongSlot);
+    }
+    Ok(())
+}
+
+fn visit_amendments(
+    entries: &[ListedAmendment],
+    header_bytes: usize,
+    mut visit: impl FnMut(&ListedAmendment, Vec<u8>),
+) -> Result<(), Error> {
+    count16(entries.len())?;
+    check_list_order(entries)?;
+    let mut len = header_bytes + 2;
+    for entry in entries {
+        let amendment = entry.amendment.encode()?;
+        len += 8 + amendment.len();
+        if len > MAX_MESSAGE_BYTES {
+            return Err(Error::MessageTooLarge);
+        }
+        visit(entry, amendment);
+    }
+    Ok(())
+}
+
+fn write_amendment_list(out: &mut Vec<u8>, entries: &[ListedAmendment]) -> Result<(), Error> {
+    let header_bytes = out.len();
+    out.extend(count16(entries.len())?);
+    visit_amendments(entries, header_bytes, |entry, amendment| {
+        out.extend(entry.time_ms.to_be_bytes());
+        out.extend(amendment);
+    })
+}
+
+/// COB-17 (6). The voted list starts with its count. Z has its own header field.
+pub fn encode_amendment_list(entries: &[ListedAmendment]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    write_amendment_list(&mut out, entries)?;
+    Ok(out)
+}
+
+pub fn decode_amendment_list(
+    bytes: &[u8],
+    check: CheckCoinKey<'_>,
+) -> Result<Vec<ListedAmendment>, Error> {
+    let mut r = Reader::bounded(bytes)?;
+    let mut entries = Vec::new();
+    for _ in 0..r.u16()? {
+        entries.push(ListedAmendment {
+            time_ms: r.u64()?,
+            amendment: Amendment::read(&mut r, check)?,
+        });
+    }
+    r.finish()?;
+    check_list_order(&entries)?;
+    Ok(entries)
+}
+
+pub fn amendment_list_digest(entries: &[ListedAmendment]) -> Result<Digest, Error> {
+    Ok(Digest::tagged(
+        AMENDMENT_LIST_TAG,
+        &encode_amendment_list(entries)?,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CobaltBlockFields {
+    pub z_ms: u64,
+    pub listed: Vec<ListedAmendment>,
+}
+
+impl CobaltBlockFields {
+    /// Validate the canonical encodings and size without buffering a second
+    /// copy of the list. Replay also needs each original ratification value.
+    pub(super) fn checked_values(&self) -> Result<Vec<(u64, Value)>, Error> {
+        let mut values = Vec::new();
+        visit_amendments(&self.listed, 8, |entry, bytes| {
+            values.push((
+                entry.amendment.slot,
+                Value {
+                    amendment_digest: Digest::tagged(AMENDMENT_TAG, &bytes),
+                    time: entry.time_ms,
+                },
+            ));
+        })?;
+        Ok(values)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut out = self.z_ms.to_be_bytes().to_vec();
+        write_amendment_list(&mut out, &self.listed)?;
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8], check: CheckCoinKey<'_>) -> Result<Self, Error> {
+        let mut r = Reader::bounded(bytes)?;
+        let z_ms = r.u64()?;
+        let listed = decode_amendment_list(r.0, check)?;
+        Ok(Self { z_ms, listed })
     }
 }
 
@@ -1536,6 +2063,7 @@ impl<'a> ParsedFrame<'a> {
                 MessageBody::View(SignedTrustView {
                     view: TrustView::decode(view)?,
                     signature: sig.to_vec(),
+                    verified: false,
                 })
             }
             25 => MessageBody::DontHave(DontHaveRequest::read(fields.byte()?, &mut fields)?),

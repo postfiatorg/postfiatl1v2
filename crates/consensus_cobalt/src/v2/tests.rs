@@ -152,6 +152,7 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
         let path = file.unwrap().path();
         if path.ends_with("tests.rs")
             || path.ends_with("binary_tests.rs")
+            || path.ends_with("blocks_tests.rs")
             || path.ends_with("value_tests.rs")
             || path.ends_with("slots_tests.rs")
             || path.ends_with("sync_tests.rs")
@@ -193,26 +194,42 @@ fn cob_6_pure_modules_have_no_io_clocks_or_block_dependencies() {
             "now(",
             "clock",
             "timestamp",
-            "Block",
-            "block::",
             "include!(",
             "include_str!(",
             "include_bytes!(",
-            "modblock",
         ] {
             assert!(!code.contains(banned), "{path:?} contains {banned}");
         }
-        // COB-14 and COB-16 take final block metadata as explicit inputs.
-        let code = code
-            .replace("mark_block_final", "")
-            .replace("final_block_z", "");
+        // COB-14 and COB-16 take finality metadata as explicit inputs.
+        let code = if path.ends_with("slots.rs") || path.ends_with("sync.rs") {
+            code.replace("mark_block_final", "")
+                .replace("final_block_z", "")
+        } else {
+            code
+        };
         assert!(!code.contains("block_"), "{path:?} contains block_");
+        // Only the block rules may depend on slots. Wire carries fields
+        // shared by the codec, without importing the rules.
+        if !path.ends_with("blocks.rs") {
+            let code = if path.ends_with("wire.rs") {
+                code.replace("CobaltBlockFields", "")
+            } else if path.ends_with("mod.rs") {
+                code.replace("modblocks;", "")
+                    .replace("modblocks_tests;", "")
+            } else {
+                code
+            };
+            for banned in ["Block", "block::", "blocks::", "modblock"] {
+                assert!(!code.contains(banned), "{path:?} contains {banned}");
+            }
+        }
         checked.insert(path.file_name().unwrap().to_str().unwrap().to_owned());
     }
     assert_eq!(
         checked,
         [
             "binary.rs",
+            "blocks.rs",
             "broadcast.rs",
             "coin.rs",
             "mod.rs",
