@@ -371,28 +371,37 @@ dk      = ML-KEM-1024.KeyGen(d = dk_seed[0..32], z = dk_seed[32..64])   (matches
 
 ### 5.2 Lifecycle state machine
 
-At every height, including empty blocks, consensus MUST evaluate each series from the ledger. Apply changes in execution order. Recheck permissions, fees and the proof flag at settlement, even on cache hits. The table covers PFSH04 (§7.3 covers PFSH03).
+Before any action at each height, including empty blocks, consensus MUST apply scheduled events, expiry, §5.6 snapshots and all resulting transitions through closure. Execute actions in canonical order. Recompute transitions after each action. Before each settlement recheck stops, permissions, fees and `wind_down`, even on cache or pin hits.
 
-| State | Shield | Internal | Exit | Collector withdrawal | Issued Exit fee |
+| PFSH04 state | Shield | Internal | Exit | Collector withdrawal | Issued Exit fee |
 |---|---|---|---|---|---|
 | `ACTIVE` | yes | yes | yes | yes | scheduled |
-| `ACTIVE` under temporary stop | no | no | yes | yes | scheduled |
+| `ACTIVE` + HEALTH | no | yes | yes | yes | scheduled |
+| `ACTIVE` + PAUSE | no | no | yes | yes | scheduled |
 | `EXIT_ONLY` or `DRAINING` | no | no | yes | yes | `0` |
 | `CLOSED` | no | no | no | no | — |
 
-**Temporary stop.** While `ACTIVE`, derive the stop without storing it. A pause, NAV halt, impaired or inactive bucket, inactive route or open reserve challenge blocks Shield and Internal. Exit keeps all active rules. Resume automatically when all causes clear. Lifting a NAV halt alone cannot clear an unresolved challenge. A newer route epoch alone cannot force wind-down.
+| Effect | Trigger |
+|---|---|
+| HEALTH | Family NAV halted, unresolved family reserve challenge, paused or impaired bucket, or inactive governing route. |
+| PAUSE | Effective PQ pool pause (`pq_payment_rehearsal_v1` with `value = 0`). `orchard_pool_paused` excludes isolated PQ batches. |
+| `ACTIVE → EXIT_ONLY` | Ratified `pq_series_wind_down_v2:<asset_id>`, governance reserve-failure ruling naming this series, retired bucket, active disclosure rule for this exact series, or governing route expiry or retirement without a successor. |
+| `EXIT_ONLY → DRAINING` | Ratified governance order to drain. |
+| `DRAINING → CLOSED` | Automatic when aggregate reserve and collected fees both reach zero. |
 
-**Final stop.** At the first qualifying event, consensus MUST persist `ACTIVE → EXIT_ONLY`. A governance decision to end deposits, a finally upheld reserve challenge against this series or an active disclosure rule for this exact series triggers wind-down. A family or registry record alone does not qualify. Expiry (`height >= expires_at_height`) or retirement of the series’ own route also qualifies if no successor has assumed its liabilities by then. Final triggers take precedence. No final transition can be reversed.
+Consensus MUST persist all lifecycle transitions. None can reverse. Derive HEALTH and PAUSE from the ledger without storage or timeout. Final transitions override PAUSE, which overrides HEALTH. Remove each stop automatically when its causes clear. Internal can combine notes without minting.
 
-Governance advances `EXIT_ONLY` to `DRAINING`. Enter `CLOSED` automatically only from `DRAINING` when both reserves and collected fees total zero across versions. Consensus MUST reject route retirement with outstanding liabilities. A successor MUST explicitly assume those liabilities.
+A family reserve challenge is unresolved while its packet has `state = challenged` and `epoch > finalized_epoch` unless governance dismisses it. Finalizing a same-epoch replacement or a later epoch clears it. A challenge alone never ends a series.
 
-Consensus MUST derive `wind_down = 1` in `EXIT_ONLY` and `DRAINING`, and `0` in `ACTIVE` even during stops. Verify the proof against that statement. The 450 constraints (§2.1) return change to the sole real input’s address.
+Each series has one governing route, initially its own. A ratified record naming the series and a live successor that assumes its liabilities transfers all route checks to that successor. A newer family epoch alone changes nothing. Expiry (`height >= expires_at_height`) precedes same-block actions. A later handover cannot reverse it.
+
+For closure and route retirement, sum each series’ reserves and collected fees separately across PFSH03 and PFSH04. Consensus MUST reject scheduling or executing retirement while either sum is positive unless a successor assumes both.
+
+Consensus MUST verify PFSH04 with `wind_down = 0` throughout `ACTIVE`. In `EXIT_ONLY` and `DRAINING`, require `1` and self-change (§2.1).
 
 ### 5.3 PFSH04 Exit liveness and impaired-bucket accounting
 
-Baseline `enabled_issue` gates Exit on deposit health (`crates/node/src/pq_payment_actions.rs`). PFSH04 credits the original public trustline without touching the bucket.
-
-PFSH04 Exit MUST pass these settlement checks in addition to §5.2 and the applicable fee and disclosure rules.
+PFSH04 Exit MUST pass §5.2, fee, disclosure and settlement checks.
 
 1. structural validity (issue and family identity, immutable series ID, bucket record well-formed);
 2. `reserve >= outflow`, with `outflow = X + F`, in checked arithmetic;
@@ -400,7 +409,7 @@ PFSH04 Exit MUST pass these settlement checks in addition to §5.2 and the appli
 4. recipient eligibility and trustline authorization and capacity;
 5. the freeze (§5.5) and outflow limiter (§5.6).
 
-Exit MUST NOT require a live route, running NAV or active bucket.
+Exit MUST NOT require a live route, running NAV or active bucket. Credit only the original series.
 
 With shielded reserve `R`, collector custody `C`, exit amount `X`, fee `F` and recipient trustline balance `L`:
 
@@ -411,12 +420,12 @@ Collector withdrawal: R' = R,           C' = C − W,   L' = L + W   (R' + C' + 
 
 Outstanding liabilities and backing assets are unchanged. Holders share impairment pari passu under the original series’ redemption rules. Exit gives no treasury guarantee.
 
-**Disclosure.** Consensus MUST exempt PFSH04 Exits proving `wind_down = 1` from `pq_unsupported_disclosure`. All other Exits MUST pass their usual disclosure checks.
+**Disclosure.** For PFSH04 only an active rule for this exact series triggers `pq_unsupported_disclosure`. Consensus MUST exempt Exits proving `wind_down = 1`. PFSH03 MUST check series, family and registry.
 
 ### 5.4 Wind-down and dust
 
-- **Collector withdrawal.** Allow `pq_private_fee_withdraw_v1` through `DRAINING`, including during temporary stops. Enforce §5.3 backing checks without reopening deposits.
-- **Dust.** Issued Exits MUST pay zero only for PFSH04 with `wind_down = 1` and positive fees otherwise. At PFSH04 activation, governance, pricing, candidate checks, settlement, RPC quotes, native wallet, CLI and browser MUST apply this exception together, including `pq_minimum_v1` in `check_pq_fee_at_height`. Native fees, proof quotas and admission limits remain in force.
+- **Collector withdrawal.** Allow `pq_private_fee_withdraw_v1` until `CLOSED`. Bypass `enabled_issue` deposit health and disclosure checks. Enforce §5.3 backing.
+- **Dust.** Issued Internal fees MUST be positive. Issued Exit fees MUST be zero for PFSH04 with `wind_down = 1` and positive otherwise. At PFSH04 activation, governance, pricing, candidate checks, settlement, RPC quotes, native wallet, CLI and browser MUST apply the exception together, including `pq_minimum_v1` in `check_pq_fee_at_height`. Native fees, quotas and admission limits remain unchanged.
 
 ### 5.5 Reformed emergency exit-freeze
 
@@ -538,7 +547,7 @@ At the baseline `PqFrame` (`crates/types/src/pq_proof_quota.rs:809-817`) and its
 3. bounded missing-body retrieval;
 4. full body availability before a validator votes;
 5. per-peer invalid-body rate limits;
-6. a 1,024-entry FIFO negative cache for definite `InvalidProof` and `Encoding` only. Both verdict caches MUST key on `(chain_id, genesis, protocol, payment_digest)` and include the derived `wind_down` for PFSH04. Never cache `Aborted`, `AdmissionTimeout`, `LocalUnavailable` or ordered-state failures.
+6. a 1,024-entry FIFO negative cache for definite `InvalidProof` and `Encoding` only. Both verdict caches and scoped batch pins (`PqPins`) MUST key on `(chain_id, genesis, protocol, payment_digest)` and include the derived `wind_down` for PFSH04. Never cache `Aborted`, `AdmissionTimeout`, `LocalUnavailable` or ordered-state failures.
 
 Attack surface at the hard ceiling of 16 proofs per block (`PQ_QUOTA_MAX_PROOFS`, `PQ_QUOTA_MAX_BYTES = 2,560,000`; `pq_proof_quota.rs:12-15`), six validators:
 
@@ -573,9 +582,9 @@ byte-for-byte replay across every client.
 - [ ] Lifecycle, temporary stops and collector withdrawal (§§5.2–5.4), with archived-chain replay.
 - [ ] Live `PqFrame` transport wiring (§7.2).
 
-**PFSH03.** Before PFSH04 activation, allow Shield and Internal only in `ACTIVE` without a temporary stop. From activation consensus MUST reject both permanently and apply §§5.5–5.6 to both versions. Until `CLOSED`, Exit remains available subject to PFSH03 proof, anchor, fee, disclosure and `enabled_issue` eligibility checks.
+**PFSH03.** Before PFSH04 activation, §5.2 governs Shield and Internal permissions. From activation consensus MUST reject both permanently and apply §§5.5–5.6 to both versions. Until `CLOSED`, Exit retains PFSH03 proof, anchor, fee, disclosure and `enabled_issue` eligibility checks.
 
-A positive PFSH03 note at or below the fee cannot exit alone. Wallets MUST combine where possible before permanent closure of deposits, using at most two inputs from one epoch. Stranded value stays backed. Claim a full PFSH03 drain only at zero reserve.
+A positive PFSH03 note at or below the fee cannot exit alone. Wallets MUST combine where possible before permanent deposit closure, using at most two same-epoch inputs. Stranded value stays backed in reserve and prevents closure. It blocks route retirement unless a successor assumes it (§5.2). Claim a full PFSH03 drain only at zero reserve.
 
 **Phase 2 — PFSH04 activation.** Activate the new pool, format, proof, keys and controls (§§2–5) only after §7.4. Keep PFSH03 decoding and redemption. Warn that a public Exit followed by a new Shield can link the two payments. The milestone is complete only when the functionality works through the Python CLI and then the user-facing wallet.
 
