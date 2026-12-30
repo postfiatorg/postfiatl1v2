@@ -4545,11 +4545,23 @@ mod tests {
             .unwrap()
         };
         let old_hex = bytes_to_hex(&old.public_key);
-        let mut owner = postfiat_types::Account::new(&root, 1000, Some(old_hex));
+        // Mirror advance_epoch. Reissuing a certified exit verifies the
+        // original signature against the retained appointment history.
+        let epoch_row =
+            |epoch, public_key_hex, guard| postfiat_types::root_accounts::EverydayEpoch {
+                rotated_root: None,
+                epoch,
+                public_key_hex,
+                everyday_scheme: EVERYDAY.algorithm_id().into(),
+                guard,
+                active_from_height: epoch,
+                superseded_at_height: None,
+            };
+        let mut owner = postfiat_types::Account::new(&root, 1000, Some(old_hex.clone()));
         owner.root_authority = Some(postfiat_types::RootAuthority {
             root_sequence: None,
             spending: Default::default(),
-            epochs: vec![],
+            epochs: vec![epoch_row(1, old_hex.clone(), false)],
             epoch: 1,
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             root_public_key_hex: String::new(),
@@ -4603,17 +4615,8 @@ mod tests {
         let mut guarded = ledger.clone();
         let authority = guarded.accounts[0].root_authority.as_mut().unwrap();
         authority.epoch = 2;
-        authority
-            .epochs
-            .push(postfiat_types::root_accounts::EverydayEpoch {
-                rotated_root: None,
-                epoch: 1,
-                public_key_hex: bytes_to_hex(&old.public_key),
-                everyday_scheme: EVERYDAY.algorithm_id().into(),
-                guard: false,
-                active_from_height: 1,
-                superseded_at_height: Some(2),
-            });
+        authority.epochs[0].superseded_at_height = Some(2);
+        authority.epochs.push(epoch_row(2, old_hex, true));
         guarded
             .everyday_key_owners
             .as_mut()
@@ -4627,7 +4630,12 @@ mod tests {
             node.exit(&signed).unwrap().signing_bytes().unwrap()
         );
         ledger.accounts[0].public_key_hex = Some(bytes_to_hex(&next.public_key));
-        ledger.accounts[0].root_authority.as_mut().unwrap().epoch = 2;
+        let authority = ledger.accounts[0].root_authority.as_mut().unwrap();
+        authority.epoch = 2;
+        authority.epochs[0].superseded_at_height = Some(2);
+        authority
+            .epochs
+            .push(epoch_row(2, bytes_to_hex(&next.public_key), false));
         ledger.everyday_key_owners.as_mut().unwrap().insert(
             everyday_key_fingerprint(&next.public_key),
             KeyAppointment {
